@@ -38,6 +38,7 @@ from litellm import Router
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import AwsErrorTypeProxyException, ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.openai_error_payload import OverloadedProxyException
 from litellm.proxy.proxy_server import (
     ProxyConfig,
     _close_dangling_otel_server_span,
@@ -184,20 +185,8 @@ async def test_openai_exception_handler_returns_mapped_payload():
 
 
 @pytest.mark.asyncio
-async def test_openai_exception_handler_invalid_empty_code_defaults_to_500():
-    """openai_exception_handler falls back to 500 when ``code`` is falsy.
-
-    Constructing via __new__ bypasses __init__ — the production __init__ always
-    coerces None to the string "None", which is truthy. To exercise the falsy
-    fallback branch we hand-craft an exception with an empty code."""
-    exc = ProxyException.__new__(ProxyException)
-    exc.message = "boom"
-    exc.type = "server_error"
-    exc.param = None
-    exc.openai_code = None
-    exc.code = ""
-    exc.headers = {}
-    exc.provider_specific_fields = None
+async def test_openai_exception_handler_answers_an_error_raised_without_a_status_as_json_500():
+    exc = ProxyException(message="guardrail rejected the prompt", type="server_error", param=None)
     request = _make_request()
 
     response = await openai_exception_handler(request=request, exc=exc)
@@ -206,12 +195,63 @@ async def test_openai_exception_handler_invalid_empty_code_defaults_to_500():
     assert response.status_code == 500
     assert body == {
         "error": {
-            "message": "boom",
+            "message": "guardrail rejected the prompt",
             "type": "server_error",
             "param": None,
-            "code": "",
+            "code": "500",
         }
     }
+
+
+@pytest.mark.asyncio
+async def test_openai_exception_handler_keeps_a_redirect_a_guardrail_raised():
+    exc = ProxyException(
+        message="sign in first",
+        type="auth_error",
+        param=None,
+        code=302,
+        headers={"location": "https://sso.example.com/login"},
+    )
+
+    response = await openai_exception_handler(request=_make_request(), exc=exc)
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://sso.example.com/login"
+    assert json.loads(response.body)["error"]["code"] == "302"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [102, 204, 205, 304])
+async def test_openai_exception_handler_answers_500_for_a_code_no_error_body_can_carry(code):
+    exc = ProxyException(message="still working", type="server_error", param=None, code=code)
+
+    response = await openai_exception_handler(request=_make_request(), exc=exc)
+
+    assert response.status_code == 500
+    assert json.loads(response.body)["error"]["code"] == "500"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [" 429", "+429", "4_29", "429\n"])
+async def test_openai_exception_handler_reads_a_padded_code_the_way_int_does(code):
+    exc = ProxyException(message="slow down", type="rate_limit_error", param=None, code=code)
+
+    response = await openai_exception_handler(request=_make_request(), exc=exc)
+
+    assert response.status_code == 429
+    assert json.loads(response.body)["error"]["code"] == code
+
+
+@pytest.mark.asyncio
+async def test_openai_exception_handler_keeps_an_overloaded_errors_own_code():
+    exc = OverloadedProxyException(message="Overloaded", headers=None, provider_specific_fields=None)
+    request = _make_request()
+
+    response = await openai_exception_handler(request=request, exc=exc)
+    body = json.loads(response.body)
+
+    assert response.status_code == 503
+    assert body["error"]["code"] == "server_is_overloaded"
 
 
 def _call_id_exception(headers):
@@ -360,6 +400,34 @@ async def test_openai_exception_handler_keeps_the_status_of_a_budget_failure_on_
     assert body["error"]["message"] == "Budget exceeded"
     assert body["error"]["litellm_error_type"] == "budget_exceeded"
     assert "param" not in body["error"] and "code" not in body["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [0, 100, 102, 204, 205, 304, 600, "²"])
+async def test_openai_exception_handler_answers_an_anthropic_500_for_a_code_no_error_response_can_carry(
+    code: int | str,
+) -> None:
+    exc: Final = ProxyException(message="custom auth rejected", type="auth_error", param=None, code=code)
+
+    response: Final = await openai_exception_handler(request=_make_request(path="/v1/messages"), exc=exc)
+
+    assert response.status_code == 500
+    assert json.loads(response.body) == {
+        "type": "error",
+        "error": {"type": "api_error", "message": "custom auth rejected", "litellm_error_type": "auth_error"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [302, 418, " 429", "+429", "429\n"])
+async def test_openai_exception_handler_answers_messages_with_the_status_other_routes_answer(code: int | str) -> None:
+    exc: Final = ProxyException(message="rejected", type="auth_error", param=None, code=code)
+
+    messages: Final = await openai_exception_handler(request=_make_request(path="/v1/messages"), exc=exc)
+    chat: Final = await openai_exception_handler(request=_make_request(path="/v1/chat/completions"), exc=exc)
+
+    assert messages.status_code == chat.status_code
+    assert json.loads(messages.body)["type"] == "error"
 
 
 @pytest.mark.asyncio

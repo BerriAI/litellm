@@ -29,6 +29,7 @@ import {
 import { Field, FieldDescription, FieldError, FieldLabel, FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { toast } from "@/lib/toast";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import {
   TEAM_KEY_BULK_LIMIT,
   applyToEachKey,
@@ -85,9 +86,13 @@ export function TeamKeysBulkActions({
         return tokens.map((key) => ({ key, error: null }));
       }
       if (action === "block" || action === "unblock") {
+        const isSameSession = captureProxySession();
         return applyToEachKey(
           targets,
-          (keyToken) => setKeyBlockedState(accessToken, { keyToken, blocked: action === "block" }),
+          async (keyToken) => {
+            if (!isSameSession()) throw new Error(t("controlPlane.dataplaneChanged"));
+            return setKeyBlockedState(accessToken, { keyToken, blocked: action === "block" });
+          },
           parseErrorMessage,
         );
       }

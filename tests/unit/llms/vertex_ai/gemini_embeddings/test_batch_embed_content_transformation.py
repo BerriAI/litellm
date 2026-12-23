@@ -21,7 +21,7 @@ import respx
 import litellm
 from litellm.caching.caching import Cache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.exceptions import BadRequestError
 from litellm.llms.vertex_ai.common_utils import gemini_video_metadata_from_openai
 from litellm.llms.vertex_ai.gemini_embeddings.batch_embed_content_transformation import (
@@ -43,6 +43,7 @@ PDF_GCS_URL = "gs://my-bucket/invoice.pdf"
 VIDEO_DATA_URI = "data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAA"
 AUDIO_DATA_URI = "data:audio/mpeg;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU4Ljc2LjEwMAAAAAAAAAAAAAAA"
 FILES_URI = "https://generativelanguage.googleapis.com/v1beta/files/clip123"
+_VERTEX_ONLY_IMAGE_MIME_TYPES: Final = ("image/webp", "image/bmp", "image/heic", "image/heif", "image/avif")
 AUDIO_TRACK_EXTRACTION_ON: Final = (
     {"audio_track_extraction": True},
     {"extra_body": {"embedContentConfig": {"audioTrackExtraction": True}}},
@@ -120,6 +121,41 @@ class TestBuildPartForInput:
         assert part["file_data"] is not None
         assert part["file_data"]["mime_type"] == "image/png"
         assert part["file_data"]["file_uri"] == GCS_URL
+
+    @pytest.mark.parametrize("mime_type", _VERTEX_ONLY_IMAGE_MIME_TYPES)
+    def test_data_uri_of_an_image_type_only_vertex_embeds_reaches_vertex_as_inline_data(self, mime_type: str) -> None:
+        request: Final = transform_openai_input_gemini_embed_content(
+            input=[f"data:{mime_type};base64,AAAA"], model="gemini-embedding-2", optional_params={}
+        )
+        assert request["content"] == {"parts": [{"inline_data": {"mime_type": mime_type, "data": "AAAA"}}]}
+
+    @pytest.mark.parametrize(
+        ("extension", "mime_type"),
+        [
+            (".webp", "image/webp"),
+            (".bmp", "image/bmp"),
+            (".heic", "image/heic"),
+            (".heif", "image/heif"),
+            (".AVIF", "image/avif"),
+        ],
+    )
+    def test_gcs_url_of_an_image_type_only_vertex_embeds_reaches_vertex_as_file_data(
+        self, extension: str, mime_type: str
+    ) -> None:
+        gcs_url: Final = f"gs://bucket/photo{extension}"
+        request: Final = transform_openai_input_gemini_embed_content(
+            input=[gcs_url], model="gemini-embedding-2", optional_params={}
+        )
+        assert request["content"] == {"parts": [{"file_data": {"mime_type": mime_type, "file_uri": gcs_url}}]}
+
+    @pytest.mark.parametrize(
+        "source",
+        [f"data:{mime_type};base64,AAAA" for mime_type in _VERTEX_ONLY_IMAGE_MIME_TYPES]
+        + [f"gs://bucket/photo{extension}" for extension in (".webp", ".bmp", ".heic", ".heif", ".avif")],
+    )
+    def test_image_type_only_vertex_embeds_is_rejected_on_the_gemini_api_route(self, source: str) -> None:
+        with pytest.raises(BadRequestError):
+            transform_openai_input_gemini_content(input=[source], model="gemini-embedding-2", optional_params={})
 
     def test_file_reference_resolved(self):
         resolved = {"files/abc": {"mime_type": "image/jpeg", "uri": "https://example.com/abc"}}
@@ -845,6 +881,8 @@ class TestFileContentBlocks:
             ([_file_block(file_data=IMAGE_DATA_URI)], 258),
             ([IMAGE_DATA_URI], 258),
             ([GCS_URL], 258),
+            (["data:image/webp;base64,AAAA"], 258),
+            (["gs://my-bucket/photo.avif"], 258),
             ([PDF_GCS_URL], 258),
             ([_file_block(file_data=PDF_GCS_URL)], 258),
             ([IMAGE_DATA_URI, PDF_GCS_URL], 258),
@@ -856,6 +894,8 @@ class TestFileContentBlocks:
             "image-block",
             "bare-image-data-uri",
             "bare-image-gcs-url",
+            "bare-vertex-only-image-data-uri",
+            "bare-vertex-only-image-gcs-url",
             "bare-pdf-gcs-url",
             "pdf-block",
             "image-and-pdf",

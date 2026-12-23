@@ -1,5 +1,10 @@
 import asyncio
+import base64
+import functools
+import hashlib
+import hmac
 import html as _html
+import itertools
 import json
 import secrets
 import time
@@ -24,13 +29,15 @@ import httpx
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from mcp.client.auth.utils import get_client_metadata_scopes, union_scopes
-from mcp.shared.auth import OAuthMetadata
+from mcp.shared.auth import OAuthMetadata, ProtectedResourceMetadata
 from pydantic import ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
 from typing_extensions import Buffer
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.constants import MCP_METADATA_TIMEOUT
 from litellm.litellm_core_utils.core_helpers import SupportsGet, require_get, unpackable_mapping
+from litellm.litellm_core_utils.url_utils import SSRFError, async_get_configured_url
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -40,6 +47,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
+    get_salt_key,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -104,6 +112,7 @@ from litellm.proxy.mcp_server.idp_token_exchange import (
     exchange_idp_subject_token,
     token_exchange_available,
 )
+from litellm.proxy.mcp_server.mcp_catalog import missing_client_detail
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshOwnershipProven,
     RefreshTokenPresented,
@@ -121,7 +130,10 @@ from litellm.proxy.mcp_server.oauth_utils import (
     get_request_base_url,
     needs_cimd_discovery,
     oauth_client_registration_matches,
+    post_mcp_oauth_endpoint,
     resolve_upstream_resource,
+    should_follow_mcp_oauth_redirects,
+    validate_mcp_oauth_endpoint,
     validate_trusted_redirect_uri,
     well_known_root_suffix,
 )
@@ -147,6 +159,7 @@ if TYPE_CHECKING:
 _OAUTH_METADATA_CACHE: Final[dict[tuple[str, str], tuple[float, dict[str, object] | None]]] = {}
 _OAUTH_METADATA_CACHE_TTL_SECONDS: Final = 300
 _OAUTH_METADATA_NEGATIVE_CACHE_TTL_SECONDS: Final = 60
+_CONFIGURED_METADATA_FAILURE_TTL_SECONDS: Final = 30
 _OAUTH_METADATA_CACHE_MAX_SIZE: Final = 128
 # Per-(server_id, resource_url) async locks so concurrent discovery requests
 # coalesce onto a single upstream fetch instead of issuing N parallel calls.
@@ -165,7 +178,7 @@ router: Final = APIRouter(
 )
 
 
-def _prune_oauth_metadata_cache(now: float | None = None) -> None:
+def _prune_oauth_metadata_cache(now: float | None = None, *, keep: tuple[str, str] | None = None) -> None:
     now = now if now is not None else time.time()
     expired_cache_keys: Final = [
         cache_key for cache_key, (expires_at, _payload) in _OAUTH_METADATA_CACHE.items() if expires_at <= now
@@ -177,7 +190,7 @@ def _prune_oauth_metadata_cache(now: float | None = None) -> None:
         overflow: Final = len(_OAUTH_METADATA_CACHE) - _OAUTH_METADATA_CACHE_MAX_SIZE
         cache_keys_by_expiry: Final = sorted(
             _OAUTH_METADATA_CACHE,
-            key=lambda cache_key: _OAUTH_METADATA_CACHE[cache_key][0],
+            key=lambda cache_key: (cache_key == keep, _OAUTH_METADATA_CACHE[cache_key][0]),
         )
         for cache_key in cache_keys_by_expiry[:overflow]:
             _OAUTH_METADATA_CACHE.pop(cache_key, None)
@@ -331,7 +344,7 @@ class _ManagedAuthorizationCode(LiteLLMBaseModel):
     upstream_code: str = Field(min_length=1)
     mcp_server_id: str = Field(min_length=1)
     issuer: str | None = None
-    requested_scope: str
+    requested_scope: str | None
     scope_user_id: str | None = None
 
 
@@ -533,6 +546,15 @@ def _redirect_to_litellm_login(request: Request) -> RedirectResponse:
 _OAUTH_STATE_COOKIE_PREFIX: Final = "mcp_oauth_state_"
 _OAUTH_STATE_COOKIE_TTL_SECONDS: Final = 600
 _OAUTH_STATE_HANDLE_BYTES: Final = 32
+_OAUTH_STATE_HANDLE_CHARS: Final = (4 * _OAUTH_STATE_HANDLE_BYTES + 2) // 3
+_OAUTH_STATE_HANDLE_ALPHABET: Final = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+_BROWSER_COOKIE_BYTES: Final = 4096
+_OAUTH_STATE_REDIS_KEY_PREFIX: Final = "mcp_oauth_state:"
+_OAUTH_STATE_REDIS_COOKIE_PREFIX: Final = "redis:"
+_OAUTH_STATE_REDIS_COOKIE_SEPARATOR: Final = "."
+_OAUTH_STATE_REDIS_VALUE_PREFIX: Final = "redis_v1:"
+_OAUTH_STATE_REDIS_MAX_BYTES: Final = 128 * 1024
+_CALLBACK_REDIRECT_URL_WARN_BYTES: Final = 8 * 1024
 
 
 def _oauth_state_cookie_name(relay_state: str) -> str:
@@ -562,6 +584,176 @@ def _set_oauth_state_cookie(
     )
 
 
+def _widest_scope_whose_state_fits_a_cookie(
+    request: Request, relay_state: str, scope_choices: tuple[str | None, ...], seal_state: Callable[[str | None], str]
+) -> tuple[str | None, str]:
+    sealed: Final = tuple((choice, seal_state(choice)) for choice in scope_choices)
+    return next(
+        itertools.chain(
+            (candidate for candidate in sealed if _fits_in_browser_cookie(request, relay_state, candidate[1])),
+            (candidate for candidate in sealed if not _browser_drops_cookie(request, relay_state, candidate[1])),
+        ),
+        sealed[0],
+    )
+
+
+def _oauth_state_set_cookie_header(request: Request, relay_state: str, encoded_state: str) -> str:
+    probe: Final = Response()
+    _set_oauth_state_cookie(probe, request, relay_state, encoded_state)
+    return probe.headers["set-cookie"]
+
+
+def _fits_in_browser_cookie(request: Request, relay_state: str, encoded_state: str) -> bool:
+    return len(_oauth_state_set_cookie_header(request, relay_state, encoded_state)) <= _BROWSER_COOKIE_BYTES
+
+
+def _refuse_a_cookie_the_browser_drops(request: Request, relay_state: str, encoded_state: str, server_id: str) -> None:
+    if _browser_drops_cookie(request, relay_state, encoded_state):
+        verbose_logger.warning(
+            "mcp oauth: refusing to authorize server %s, since its sealed state passes the browser's %d-byte "
+            "cookie limit even at the narrowest scope; configure Redis "
+            "(general_settings.coordination_redis, a Redis litellm_settings.cache, or REDIS_* env vars) "
+            "to store oversized OAuth state",
+            server_id,
+            _BROWSER_COOKIE_BYTES,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=f"The OAuth sign-in state for this server is larger than the {_BROWSER_COOKIE_BYTES}-byte cookie "
+            "browsers accept, so this sign-in cannot complete",
+        )
+
+
+def _browser_drops_cookie(request: Request, relay_state: str, encoded_state: str) -> bool:
+    name, _, value = (
+        _oauth_state_set_cookie_header(request, relay_state, encoded_state).partition(";")[0].partition("=")
+    )
+    return len(name) + len(value) > _BROWSER_COOKIE_BYTES
+
+
+class _OAuthStateRedisCache(Protocol):
+    async def async_set_cache(self, key: str | None, value: object, *, ttl: int | None = None) -> bool | None: ...
+    async def async_get_cache(self, key: str) -> object: ...
+    async def async_delete_cache(self, key: str) -> object: ...
+
+
+def _oauth_state_redis_cache() -> _OAuthStateRedisCache | None:
+    from litellm.proxy.proxy_server import redis_usage_cache  # noqa: PLC0415  # circular import at module load
+
+    return redis_usage_cache
+
+
+def _sign_oauth_state_redis_nonce(relay_state: str, browser_nonce: str) -> str | None:
+    signing_key: Final = get_salt_key()
+    if not signing_key:
+        return None
+    digest: Final = hmac.new(
+        signing_key.encode(),
+        f"{_OAUTH_STATE_REDIS_KEY_PREFIX}{relay_state}:{browser_nonce}".encode(),
+        hashlib.sha256,
+    ).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def _verified_oauth_state_redis_nonce(relay_state: str, cookie_value: str) -> str | None:
+    if not cookie_value.startswith(_OAUTH_STATE_REDIS_COOKIE_PREFIX):
+        return None
+    browser_nonce, separator, provided_sig = cookie_value.removeprefix(_OAUTH_STATE_REDIS_COOKIE_PREFIX).partition(
+        _OAUTH_STATE_REDIS_COOKIE_SEPARATOR
+    )
+    if not separator or not browser_nonce or not provided_sig:
+        return None
+    expected_sig: Final = _sign_oauth_state_redis_nonce(relay_state, browser_nonce)
+    if expected_sig is None or not hmac.compare_digest(provided_sig, expected_sig):
+        return None
+    return browser_nonce
+
+
+def _seal_oauth_state_for_redis(encoded_state: str) -> str:
+    return (
+        f"{_OAUTH_STATE_REDIS_VALUE_PREFIX}{encrypt_value_helper(f'{_OAUTH_STATE_REDIS_VALUE_PREFIX}{encoded_state}')}"
+    )
+
+
+def _unseal_oauth_state_from_redis(stored: str) -> str | None:
+    if not stored.startswith(_OAUTH_STATE_REDIS_VALUE_PREFIX):
+        return None
+    decrypted: Final = decrypt_value_helper(
+        stored.removeprefix(_OAUTH_STATE_REDIS_VALUE_PREFIX),
+        "oauth_state_redis",
+    )
+    if not isinstance(decrypted, str) or not decrypted.startswith(_OAUTH_STATE_REDIS_VALUE_PREFIX):
+        return None
+    return decrypted.removeprefix(_OAUTH_STATE_REDIS_VALUE_PREFIX)
+
+
+async def _stash_oauth_state_in_redis(relay_state: str, encoded_state: str) -> str | None:
+    redis_cache: Final = _oauth_state_redis_cache()
+    if redis_cache is None:
+        return None
+    sealed_for_redis: Final = _seal_oauth_state_for_redis(encoded_state)
+    sealed_bytes: Final = len(sealed_for_redis.encode())
+    if sealed_bytes > _OAUTH_STATE_REDIS_MAX_BYTES:
+        verbose_logger.warning(
+            "mcp oauth state: refusing to stash %d-byte sealed state above the %d-byte Redis limit, falling back to cookie",
+            sealed_bytes,
+            _OAUTH_STATE_REDIS_MAX_BYTES,
+        )
+        return None
+    browser_nonce: Final = secrets.token_urlsafe(_OAUTH_STATE_HANDLE_BYTES)
+    signature: Final = _sign_oauth_state_redis_nonce(relay_state, browser_nonce)
+    if signature is None:
+        return None
+    try:
+        written: Final = await redis_cache.async_set_cache(
+            key=f"{_OAUTH_STATE_REDIS_KEY_PREFIX}{relay_state}:{browser_nonce}",
+            value=sealed_for_redis,
+            ttl=_OAUTH_STATE_COOKIE_TTL_SECONDS,
+        )
+    except Exception as e:  # noqa: BLE001  # fall back to the stateless cookie if Redis is unreachable
+        verbose_logger.warning("mcp oauth state: redis write failed, falling back to cookie: %s", e)
+        return None
+    if not written:
+        verbose_logger.warning("mcp oauth state: redis write returned no confirmation, falling back to cookie")
+        return None
+    verbose_logger.info(
+        "mcp oauth state: stored %d-byte sealed state in Redis (ttl=%ds)",
+        sealed_bytes,
+        _OAUTH_STATE_COOKIE_TTL_SECONDS,
+    )
+    return f"{_OAUTH_STATE_REDIS_COOKIE_PREFIX}{browser_nonce}{_OAUTH_STATE_REDIS_COOKIE_SEPARATOR}{signature}"
+
+
+async def _store_oauth_state(
+    request: Request,
+    relay_state: str,
+    scope_choices: tuple[str | None, ...],
+    seal_state: Callable[[str | None], str],
+) -> tuple[str | None, str]:
+    widest_scope: Final = scope_choices[0]
+    widest_state: Final = seal_state(widest_scope)
+    if _fits_in_browser_cookie(request, relay_state, widest_state):
+        return widest_scope, widest_state
+    redis_cookie: Final = await _stash_oauth_state_in_redis(relay_state, widest_state)
+    if redis_cookie is not None:
+        return widest_scope, redis_cookie
+    selected_scope, selected_state = _widest_scope_whose_state_fits_a_cookie(
+        request, relay_state, scope_choices, seal_state
+    )
+    if selected_scope != widest_scope:
+        verbose_logger.warning(
+            "mcp oauth state: oversized state exceeded the %d-byte browser cookie limit and could not be stored in Redis; "
+            "narrowed requested scopes to fit in a cookie (configure general_settings.coordination_redis, "
+            "a Redis litellm_settings.cache, or REDIS_* env vars to preserve full scopes in Redis)",
+            _BROWSER_COOKIE_BYTES,
+        )
+    return selected_scope, selected_state
+
+
+def _is_oauth_state_handle(state: str) -> bool:
+    return len(state) == _OAUTH_STATE_HANDLE_CHARS and all(ch in _OAUTH_STATE_HANDLE_ALPHABET for ch in state)
+
+
 def _resolve_encoded_oauth_state(request: Request, state: str) -> str:
     """Return the encrypted OAuth session for a ``/callback`` request.
 
@@ -573,6 +765,59 @@ def _resolve_encoded_oauth_state(request: Request, state: str) -> str:
     """
     cookie_value: Final = request.cookies.get(_oauth_state_cookie_name(state))
     return cookie_value if cookie_value else state
+
+
+async def _load_encoded_oauth_state(request: Request, state: str) -> str | None:
+    cookie_value: Final = request.cookies.get(_oauth_state_cookie_name(state))
+    if cookie_value and cookie_value.startswith(_OAUTH_STATE_REDIS_COOKIE_PREFIX):
+        cookie_nonce: Final = _verified_oauth_state_redis_nonce(state, cookie_value)
+        if cookie_nonce is None:
+            verbose_logger.warning(
+                "mcp oauth callback: no usable Redis OAuth state for state=%s... (invalid or unsigned Redis cookie)",
+                state[:8],
+            )
+            return None
+        redis_cache: Final = _oauth_state_redis_cache()
+        if redis_cache is None:
+            verbose_logger.warning(
+                "mcp oauth callback: no usable Redis OAuth state for state=%s... (Redis cache is not configured)",
+                state[:8],
+            )
+            return None
+        redis_key: Final = f"{_OAUTH_STATE_REDIS_KEY_PREFIX}{state}:{cookie_nonce}"
+        try:
+            stored: Final = await redis_cache.async_get_cache(key=redis_key)
+            if isinstance(stored, str):
+                unsealed: Final = _unseal_oauth_state_from_redis(stored)
+                if unsealed is not None:
+                    deleted: Final = await redis_cache.async_delete_cache(key=redis_key)
+                    if deleted:
+                        return unsealed
+        except Exception as e:  # noqa: BLE001  # Redis fault rejects callback cleanly rather than 500
+            verbose_logger.warning("mcp oauth state: redis read failed, rejecting callback: %s", e)
+            return None
+        verbose_logger.warning(
+            "mcp oauth callback: no usable Redis OAuth state for state=%s... "
+            "(Redis entry missing, expired, already consumed, or failed to unseal)",
+            state[:8],
+        )
+        return None
+    resolved: Final = _resolve_encoded_oauth_state(request, state)
+    if resolved == state and _is_oauth_state_handle(state):
+        verbose_logger.warning(
+            "mcp oauth callback: no usable state cookie for state=%s... "
+            "(cookie not sent, already consumed by an earlier callback, dropped by the browser, "
+            "or authorization server returned a different state)",
+            state[:8],
+        )
+        return None
+    return resolved
+
+
+def _clear_oauth_state_cookie_unless_retryable(response: Response, request: Request, state: str) -> None:
+    cookie_value: Final = request.cookies.get(_oauth_state_cookie_name(state), "")
+    if not cookie_value.startswith(_OAUTH_STATE_REDIS_COOKIE_PREFIX):
+        _clear_oauth_state_cookie(response, request, state)
 
 
 def _clear_oauth_state_cookie(response: Response, request: Request, state: str) -> None:
@@ -600,7 +845,7 @@ def _get_validated_client_redirect_uri(request: Request, state_data: Mapping[str
     return redirect_uri
 
 
-def _append_query_params(url: str, params: dict[str, str]) -> str:
+def _append_query_params(url: str, params: Mapping[str, str]) -> str:
     parsed: Final = urlparse(url)
     query_params: Final = parse_qsl(parsed.query, keep_blank_values=True)
     query_params.extend(params.items())
@@ -888,7 +1133,7 @@ async def _server_with_oauth_endpoints(
         global_mcp_server_manager,
     )
 
-    if needed_endpoint(mcp_server) is None:
+    if needed_endpoint(mcp_server) is None and not mcp_server.upstream_resource_metadata_url:
         return await global_mcp_server_manager.ensure_oauth_metadata_discovered(mcp_server)
     return await global_mcp_server_manager.ensure_oauth_metadata_discovered(mcp_server, needed_endpoint=needed_endpoint)
 
@@ -1071,8 +1316,8 @@ async def _resolve_oauth_authorization_user(
 
 async def _managed_authorization_scope(
     request: Request, server: MCPServer, scope: str | None, authorized_user_id: str | None
-) -> tuple[str | None, str | None]:
-    from litellm.proxy.mcp_server.db import get_user_oauth_credential
+) -> tuple[tuple[str | None, ...], str | None]:
+    from litellm.proxy.mcp_server.db import get_user_oauth_credential, oauth_grant_state
     from litellm.proxy.proxy_server import prisma_client
 
     gateway_credential: Final = authorized_user_id is None and await oauth_authorization_uses_gateway_credential(
@@ -1103,16 +1348,38 @@ async def _managed_authorization_scope(
     kept_scope: Final = (
         None
         if prior_grant is None or asks_for_wildcard(scope)
-        else " ".join(name for name in prior_scopes if not requestable or requestable.issuperset(name.split(",")))
+        else " ".join(
+            name
+            for name in prior_scopes
+            if not requestable or name in requestable or requestable.issuperset(name.split(","))
+        )
     )
     refused_scope: Final = " ".join(prior_grant.get("needs_scopes") or ()) if prior_grant is not None else None
     merged_scope: Final = union_scopes(union_scopes(kept_scope, refused_scope), scope)
+    grant_still_works: Final = oauth_grant_state(prior_grant) != "absent"
+    narrower_scopes: Final = (
+        () if grant_still_works else (union_scopes(refused_scope, scope), union_scopes(kept_scope, scope), scope)
+    )
+    return (
+        tuple(
+            dict.fromkeys(
+                (
+                    _selected_managed_scope(server, metadata, merged_scope),
+                    *(_selected_managed_scope(server, metadata, narrower) or "" for narrower in narrower_scopes),
+                )
+            )
+        ),
+        scope_user_id,
+    )
+
+
+def _selected_managed_scope(server: MCPServer, metadata: OAuthMetadata | None, scope: str | None) -> str | None:
     selected_scope: Final = (
-        get_client_metadata_scopes(merged_scope, None, metadata, ["authorization_code", "refresh_token"])
-        if merged_scope is not None
+        get_client_metadata_scopes(scope, None, metadata, ["authorization_code", "refresh_token"])
+        if scope is not None
         else None
     )
-    return _with_server_refresh_scope(selected_scope, server.scopes), scope_user_id
+    return _with_server_refresh_scope(selected_scope, server.scopes)
 
 
 def _with_server_refresh_scope(selected_scope: str | None, server_scopes: Sequence[str] | None) -> str | None:
@@ -1136,6 +1403,19 @@ async def _hydrate_bridge_shared_client(mcp_server: MCPServer, request: Request)
     await _reuse_persisted_dcr_client_if_available(mcp_server, f"{get_request_base_url(request)}/callback")
 
 
+def _raise_if_client_missing(server: MCPServer) -> None:
+    if detail := missing_client_detail(server):
+        raise HTTPException(status_code=400, detail=dict(detail))
+
+
+async def _raise_if_client_is_placeholder(server: MCPServer, client_id: str) -> None:
+    """Registering a server answers with the server's own name as the client ID when the gateway keeps the real one.
+    Another worker may have saved that client after this one loaded the server, so the database is read first."""
+    if client_id in (server.alias, server.server_name, server.name, server.server_id) and missing_client_detail(server):
+        await _reuse_persisted_dcr_client_if_available(server)
+        _raise_if_client_missing(server)
+
+
 async def authorize_with_server(
     request: Request,
     mcp_server: MCPServer,
@@ -1147,13 +1427,14 @@ async def authorize_with_server(
     response_type: str | None = None,
     scope: str | None = None,
     ephemeral_dcr_client: "EphemeralDcrClient | None" = None,
-):
+) -> RedirectResponse:
     raise_if_not_oauth2(mcp_server)
     resolved_server: Final = await _server_with_oauth_endpoints(mcp_server, _register_flow_needed_endpoint)
     if not oauth_client_registration_matches(
         resolved_server.dcr_issuer, resolved_server.dcr_server_url, resolved_server.issuer, resolved_server.url
     ):
         raise HTTPException(status_code=400, detail="OAuth client belongs to a different issuer; register a new client")
+    await _raise_if_client_is_placeholder(resolved_server, client_id)
     if resolved_server.effective_authorization_url is None:
         raise HTTPException(
             status_code=400,
@@ -1218,14 +1499,15 @@ async def authorize_with_server(
         "openid" if enforce_binding else None,
         scope or (" ".join(resolved_server.scopes) if resolved_server.scopes else None),
     )
-    selected_scope, scope_user_id = (
+    scope_choices, scope_user_id = (
         await _managed_authorization_scope(request, resolved_server, initial_scope, litellm_user_id)
         if managed_per_user
-        else (initial_scope, None)
+        else ((initial_scope,), None)
     )
 
     oauth_nonce: Final = secrets.token_urlsafe(32) if enforce_binding else None
-    encoded_state: Final = encode_state_with_base_url(
+    seal_state: Final = functools.partial(
+        encode_state_with_base_url,
         base_url=base_url,
         original_state=state,
         oauth_nonce=oauth_nonce,
@@ -1236,7 +1518,6 @@ async def authorize_with_server(
         mcp_server_id=resolved_server.server_id
         if (litellm_user_id or ephemeral_dcr_client or managed_per_user)
         else None,
-        managed_scope=selected_scope if managed_per_user else None,
         scope_user_id=scope_user_id,
         dcr_client_id=ephemeral_dcr_client.client_id if ephemeral_dcr_client else None,
         dcr_client_secret=ephemeral_dcr_client.client_secret if ephemeral_dcr_client else None,
@@ -1247,6 +1528,20 @@ async def authorize_with_server(
         authorization_response_iss_parameter_supported=resolved_server.authorization_response_iss_parameter_supported,
     )
     relay_state: Final = secrets.token_urlsafe(_OAUTH_STATE_HANDLE_BYTES)
+    selected_scope, cookie_value = await _store_oauth_state(
+        request,
+        relay_state,
+        scope_choices,
+        lambda choice: seal_state(managed_scope=choice if managed_per_user else None),
+    )
+    if selected_scope != scope_choices[0]:
+        verbose_logger.warning(
+            "mcp oauth: re-authorizing server %s with a narrower scope than the user's prior grant, since sealing "
+            "the full scope would push the state cookie past the browser's %d-byte limit",
+            resolved_server.server_id,
+            _BROWSER_COOKIE_BYTES,
+        )
+    _refuse_a_cookie_the_browser_drops(request, relay_state, cookie_value, resolved_server.server_id)
 
     params: Final = {
         "client_id": resolved_server.client_id or cimd_client_id or client_id,
@@ -1271,7 +1566,7 @@ async def authorize_with_server(
     response: Final = RedirectResponse(
         build_upstream_authorize_url(resolved_server.effective_authorization_url, params)
     )
-    _set_oauth_state_cookie(response, request, relay_state, encoded_state)
+    _set_oauth_state_cookie(response, request, relay_state, cookie_value)
     return response
 
 
@@ -1426,7 +1721,7 @@ async def exchange_token_with_server(
         # identity, and unwrap the real upstream refresh token BEFORE building token_data, so the exchange
         # sends the upstream token and never the envelope. A failure returns without touching the upstream.
         if is_bridge:
-            prepared_refresh: Final = await prepare_bridge_refresh(resolved_server, refresh_token)
+            prepared_refresh: Final = await prepare_bridge_refresh(request, resolved_server, refresh_token)
             if not isinstance(prepared_refresh, _BridgeRefreshReady):
                 return bridge_mint_error_response(prepared_refresh)
             bridge_mint_ready = prepared_refresh.ready
@@ -1524,12 +1819,28 @@ async def exchange_token_with_server(
             refresh_ownership=refresh_ownership,
         )
 
+    try:
+        pinned_ips: Final = await validate_mcp_oauth_endpoint(token_url, resolved_server, "token")
+    except SSRFError as exc:
+        verbose_logger.warning(
+            "Blocked OAuth token endpoint URL for server %s: %s",
+            resolved_server.server_id,
+            exc,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Blocked OAuth token endpoint URL",
+        ) from exc
+
     async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
     try:
-        response: Final = await async_client.post(
+        response: Final = await post_mcp_oauth_endpoint(
+            async_client,
             token_url,
+            pinned_ips=pinned_ips,
             headers={"Accept": "application/json", **token_request.headers},
             data=token_data,
+            follow_redirects=should_follow_mcp_oauth_redirects(),
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
@@ -1754,12 +2065,12 @@ def _apply_persisted_dcr_credentials(mcp_server: MCPServer, credentials: _Persis
 
 
 async def _load_store_dcr_credentials(
-    mcp_server: MCPServer, *, raise_on_error: bool = False
+    mcp_server: MCPServer, *, for_write: bool = False
 ) -> _PersistedDcrCredentials | None:
     """DCR client persisted in the server-scoped OAuth-client store for a config-declared server
     (which has no LiteLLM_MCPServerTable row). Returns None when the store has no usable client_id
-    or the DB is unreachable. Registration writes request strict reads so a failed lookup cannot
-    be mistaken for an absent client."""
+    or the DB is unreachable. ``for_write`` reads the primary and raises on a failed lookup, so a save
+    cannot mistake a lagging or unreachable database for an absent client."""
     from litellm.proxy.mcp_server.db import (  # noqa: PLC0415  # avoids circular import
         get_mcp_server_oauth_client_credentials,
     )
@@ -1768,10 +2079,10 @@ async def _load_store_dcr_credentials(
     try:
         prisma_client = get_prisma_client_or_throw("Database not connected. Cannot read MCP OAuth client registration.")
         blob: Final = await get_mcp_server_oauth_client_credentials(
-            prisma_client=prisma_client, server_id=mcp_server.server_id
+            prisma_client=prisma_client, server_id=mcp_server.server_id, use_writer=for_write
         )
     except Exception as exc:  # noqa: BLE001  # best-effort read; DB may be unreachable
-        if raise_on_error:
+        if for_write:
             raise
         verbose_logger.debug(
             "register_client_with_server: failed to read stored DCR client for server_id=%s: %s",
@@ -1831,7 +2142,7 @@ async def hydrate_config_dcr_clients(servers: Sequence[MCPServer]) -> bool:
 async def _resolve_persisted_dcr_client(
     mcp_server: MCPServer,
     *,
-    raise_on_error: bool = False,
+    for_write: bool = False,
 ) -> tuple[Optional["LiteLLM_MCPServerTable"], _PersistedDcrCredentials | None]:
     """Resolve a server's persisted DCR client using the same two-level rule the write path uses, so
     read and write always agree. First, whether the server HAS a LiteLLM_MCPServerTable row: a row is
@@ -1841,7 +2152,10 @@ async def _resolve_persisted_dcr_client(
     than a store fallback. Second, among rowless servers: a config-declared server keeps its client in
     the server-scoped store, while a rowless non-config server is a throwaway temp/session server with
     no persisted client. Returns (row_or_None, credentials_or_None); the row is only needed by the
-    reuse path to refresh the registry for a DB-declared server."""
+    reuse path to refresh the registry for a DB-declared server.
+
+    ``for_write`` is for the caller about to save a client: the row comes from the primary, so the save is
+    neither conditioned on nor merged into a stale copy, and a failed read raises."""
     from litellm.proxy.mcp_server.db import get_mcp_server  # noqa: PLC0415  # avoids circular import
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # avoids circular import
         global_mcp_server_manager,
@@ -1850,9 +2164,11 @@ async def _resolve_persisted_dcr_client(
 
     try:
         prisma_client = get_prisma_client_or_throw("Database not connected. Cannot read MCP OAuth client registration.")
-        row: Final = await get_mcp_server(prisma_client=prisma_client, server_id=mcp_server.server_id)
+        row: Final = await get_mcp_server(
+            prisma_client=prisma_client, server_id=mcp_server.server_id, use_writer=for_write
+        )
     except Exception as exc:  # noqa: BLE001  # best-effort read; DB may be unreachable
-        if raise_on_error:
+        if for_write:
             raise
         verbose_logger.debug(
             "register_client_with_server: failed to read persisted DCR client for server_id=%s: %s",
@@ -1869,14 +2185,14 @@ async def _resolve_persisted_dcr_client(
             return row, credentials
         return row, None
     if global_mcp_server_manager.is_config_declared_server(mcp_server.server_id):
-        return None, await _load_store_dcr_credentials(mcp_server, raise_on_error=raise_on_error)
+        return None, await _load_store_dcr_credentials(mcp_server, for_write=for_write)
     return None, None
 
 
 async def _reuse_persisted_dcr_client_if_available(
-    mcp_server: MCPServer, current_redirect_uri: str | None = None
+    mcp_server: MCPServer, current_redirect_uri: str | None = None, *, for_write: bool = False
 ) -> bool:
-    persisted_mcp_server, credentials = await _resolve_persisted_dcr_client(mcp_server)
+    persisted_mcp_server, credentials = await _resolve_persisted_dcr_client(mcp_server, for_write=for_write)
     if credentials is None:
         return False
     if current_redirect_uri is not None and _redirect_uri_not_registered(credentials, current_redirect_uri):
@@ -2039,7 +2355,7 @@ async def _persist_dcr_client_registration(
         return "persisted"
 
     try:
-        stored, latest_credentials = await _resolve_persisted_dcr_client(mcp_server, raise_on_error=True)
+        stored, latest_credentials = await _resolve_persisted_dcr_client(mcp_server, for_write=True)
         if stored is not None and (
             stored.url != mcp_server.url
             or stored.auth_type != mcp_server.auth_type
@@ -2089,7 +2405,7 @@ async def _persist_dcr_client_registration(
         if stored is not None:
             return (
                 "reused"
-                if await _reuse_persisted_dcr_client_if_available(mcp_server, current_redirect_uri)
+                if await _reuse_persisted_dcr_client_if_available(mcp_server, current_redirect_uri, for_write=True)
                 else "failed"
             )
         if global_mcp_server_manager.is_config_declared_server(mcp_server.server_id):
@@ -2104,7 +2420,7 @@ async def _persist_dcr_client_registration(
                 server_id=mcp_server.server_id,
                 credentials=credentials,
             ):
-                winner: Final = await _load_store_dcr_credentials(mcp_server, raise_on_error=True)
+                winner: Final = await _load_store_dcr_credentials(mcp_server, for_write=True)
                 return "reused" if winner and _apply_persisted_dcr_credentials(mcp_server, winner) else "failed"
         _apply_persisted_dcr_credentials(mcp_server, _PersistedDcrCredentials.model_validate(credentials))
         return "persisted"
@@ -2144,24 +2460,43 @@ def client_supplied_application_type(value: object) -> Literal["native", "web"] 
 async def _post_dcr_registration(
     registration_url: str,
     register_data: Mapping[str, object],
-    server_id: str,
+    server: MCPServer,
 ) -> httpx.Response:
     """POST an RFC 7591 registration to the upstream and return its response, relaying a classified
     upstream rejection instead of a generic 500 and failing loud on an absent response."""
+    try:
+        pinned_ips: Final = await validate_mcp_oauth_endpoint(registration_url, server, "registration")
+    except SSRFError as exc:
+        verbose_logger.warning(
+            "Blocked OAuth registration endpoint URL for server %s: %s",
+            server.server_id,
+            exc,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Blocked OAuth registration endpoint URL",
+        ) from exc
+
     headers: Final = {
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
     async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Register)
     try:
-        response: Final = await async_client.post(
+        response: Final = await post_mcp_oauth_endpoint(
+            async_client,
             registration_url,
+            pinned_ips=pinned_ips,
             headers=headers,
             json=register_data,
+            follow_redirects=should_follow_mcp_oauth_redirects(),
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        status_code, detail = dcr_fault_detail(classify_upstream_dcr_rejection(exc.response, log_context=server_id))
+        fault: Final = classify_upstream_dcr_rejection(exc.response, log_context=server.server_id)
+        if exc.response.status_code in (401, 403):
+            _raise_if_client_missing(server)
+        status_code, detail = dcr_fault_detail(fault)
         raise HTTPException(status_code=status_code, detail=detail) from exc
     return response
 
@@ -2199,7 +2534,7 @@ async def mint_ephemeral_dcr_client(request: Request, mcp_server: MCPServer) -> 
     if registration_url is None:
         return None
     request_base_url: Final = get_request_base_url(request)
-    cache_key: Final = f"mcp_ephemeral_dcr_client:{mcp_server.server_id}:{request_base_url}"
+    cache_key: Final = f"mcp_ephemeral_dcr_client:{mcp_server.server_id}:{request_base_url}:{registration_url}"
     cached: Final = _EPHEMERAL_DCR_CLIENT_CACHE.get_cache(cache_key)
     if isinstance(cached, EphemeralDcrClient):
         return cached
@@ -2218,7 +2553,7 @@ async def mint_ephemeral_dcr_client(request: Request, mcp_server: MCPServer) -> 
         response: Final = await _post_dcr_registration(
             registration_url=registration_url,
             register_data=register_data,
-            server_id=mcp_server.server_id,
+            server=mcp_server,
         )
         try:
             registration: Final = _DcrClientRegistration.model_validate_json(response.text)
@@ -2262,14 +2597,20 @@ async def resolve_ephemeral_dcr_client(
     usable to generate orphan IdP clients)."""
     if not (mcp_server.is_true_passthrough or (mcp_server.is_oauth_delegate and not mcp_server.is_dcr_bridge)):
         return None
-    if mcp_server.effective_authorization_url is None:
+    if mcp_server.upstream_resource_metadata_url or mcp_server.effective_authorization_url is not None:
+        _require_s256_pkce(code_challenge, code_challenge_method)
+        validate_trusted_redirect_uri(request, redirect_uri)
+    resolved: Final = (
+        await _server_with_oauth_endpoints(mcp_server, _register_flow_needed_endpoint)
+        if mcp_server.upstream_resource_metadata_url
+        else mcp_server
+    )
+    if resolved.effective_authorization_url is None:
         raise HTTPException(
             status_code=400,
             detail="MCP server authorization url is not set",
         )
-    _require_s256_pkce(code_challenge, code_challenge_method)
-    validate_trusted_redirect_uri(request, redirect_uri)
-    return await mint_ephemeral_dcr_client(request, mcp_server)
+    return await mint_ephemeral_dcr_client(request, resolved)
 
 
 def _register_flow_needed_endpoint(mcp_server: MCPServer) -> str | None:
@@ -2277,8 +2618,8 @@ def _register_flow_needed_endpoint(mcp_server: MCPServer) -> str | None:
     client can only register callers through the upstream's registration endpoint
     (``oauth_endpoints_unresolved`` keeps its discovery slot armed for exactly this shape), so
     the flow must keep joining discovery while registration is still missing instead of silently
-    degrading to the dummy short-circuit. Every other shape only needs the authorization url."""
-    if mcp_server.is_dcr_bridge and not mcp_server.client_id and mcp_server.effective_registration_url is None:
+    degrading to the dummy short-circuit. Delegated browser sign-in also needs a temporary client."""
+    if mcp_server.needs_registration_discovery:
         return None
     return mcp_server.effective_authorization_url
 
@@ -2338,6 +2679,8 @@ async def register_client_with_server(
     ):
         return dummy_return
 
+    if resolved_server.effective_registration_url is None:
+        _raise_if_client_missing(resolved_server)
     if resolved_server.effective_authorization_url is None:
         raise HTTPException(
             status_code=400,
@@ -2406,7 +2749,7 @@ async def register_client_with_server(
     response: Final = await _post_dcr_registration(
         registration_url=registration_url,
         register_data=register_data,
-        server_id=resolved_server.server_id,
+        server=resolved_server,
     )
 
     token_response: Final = _DECODED_JSON.validate_python(response.json())
@@ -2485,6 +2828,7 @@ async def authorize(
     response_type: str | None = None,
     scope: str | None = None,
     resource: str | None = None,
+    team: str | None = None,
 ):
     # Redirect to real OAuth provider with PKCE support
     if mcp_server_name is None and client_id and is_gateway_dcr_client_id(client_id):
@@ -2501,6 +2845,7 @@ async def authorize(
                 lookup_consent_teams=lookup_consent_teams,
                 lookup_teams_from_database=lookup_consent_teams_from_database,
                 lookup_hosted_redirect_origin=_connected_moyai_url,
+                team_hint=team,
             )
         return aggregate_authorize(
             request=request,
@@ -2796,6 +3141,59 @@ def _authorization_response_issuer_is_trusted(response_issuer: str | None, state
     return isinstance(expected_issuer, str) and bool(expected_issuer) and response_issuer == expected_issuer
 
 
+async def _handle_callback_idp_error(
+    *,
+    request: Request,
+    state: str | None,
+    iss: str | None,
+    error: str,
+    error_description: str | None,
+    error_uri: str | None,
+) -> Response:
+    verbose_logger.info(
+        "MCP /callback received IdP error: error=%s, error_description=%s",
+        error,
+        error_description,
+    )
+    if not state:
+        return _render_oauth_error_html(error, error_description)
+
+    encoded_state: Final = await _load_encoded_oauth_state(request, state)
+    if encoded_state is None:
+        missing_error_state_response: Final = _render_oauth_error_html(error, error_description)
+        _clear_oauth_state_cookie_unless_retryable(missing_error_state_response, request, state)
+        return missing_error_state_response
+
+    try:
+        error_issuer_state: Final = TypeAdapter(dict[str, object]).validate_python(decode_state_hash(encoded_state))
+        if not _authorization_response_issuer_is_trusted(iss, error_issuer_state):
+            rejected_error: Final = _render_oauth_error_html("invalid_issuer", "Unexpected authorization issuer")
+            _clear_oauth_state_cookie(rejected_error, request, state)
+            return rejected_error
+        original_state_raw: Final = error_issuer_state.get("original_state")
+        original_state: Final = original_state_raw if isinstance(original_state_raw, str) else None
+        redirect_uri: Final = _get_validated_client_redirect_uri(request, error_issuer_state)
+    except Exception:  # noqa: BLE001  # untrusted redirect_uri or undecryptable state renders IdP error inline
+        error_response: Final = _render_oauth_error_html(error, error_description)
+        _clear_oauth_state_cookie_unless_retryable(error_response, request, state)
+        return error_response
+
+    error_params: Final[Mapping[str, str]] = {
+        key: value
+        for key, value in (
+            ("error", error),
+            ("error_description", error_description),
+            ("error_uri", error_uri),
+            ("state", original_state),
+        )
+        if value is not None and (key == "state" or bool(value))
+    }
+    complete_returned_url: Final = _append_query_params(redirect_uri, error_params)
+    redirect_response: Final = RedirectResponse(url=complete_returned_url, status_code=302)
+    _clear_oauth_state_cookie(redirect_response, request, state)
+    return redirect_response
+
+
 @router.get("/callback")
 async def callback(
     request: Request,
@@ -2805,7 +3203,7 @@ async def callback(
     error: str | None = None,
     error_description: str | None = None,
     error_uri: str | None = None,
-):
+) -> Response:
     """OAuth 2.0 authorization response handler for MCP loopback clients.
 
     Accepts either:
@@ -2823,47 +3221,14 @@ async def callback(
     """
     # 1. IdP-reported error path (e.g. ``?error=access_denied``).
     if error:
-        verbose_logger.info(
-            "MCP /callback received IdP error: error=%s, error_description=%s",
-            error,
-            error_description,
+        return await _handle_callback_idp_error(
+            request=request,
+            state=state,
+            iss=iss,
+            error=error,
+            error_description=error_description,
+            error_uri=error_uri,
         )
-        if state:
-            encoded_state = _resolve_encoded_oauth_state(request, state)
-            try:
-                state_data = decode_state_hash(encoded_state)
-                error_issuer_state: Final = TypeAdapter(dict[str, object]).validate_python(state_data)
-                if not _authorization_response_issuer_is_trusted(iss, error_issuer_state):
-                    rejected_error: Final = _render_oauth_error_html(
-                        "invalid_issuer", "Unexpected authorization issuer"
-                    )
-                    _clear_oauth_state_cookie(rejected_error, request, state)
-                    return rejected_error
-                original_state = state_data.get("original_state")
-                redirect_uri = _get_validated_client_redirect_uri(request, state_data)
-            except Exception:
-                # Untrusted/invalid client redirect_uri (HTTPException), or an
-                # undecryptable state (expired key, tampered): surface the IdP
-                # error inline rather than forwarding it to an attacker-controlled
-                # URL, and drop the one-time cookie we can no longer consume.
-                response = _render_oauth_error_html(error, error_description)
-                _clear_oauth_state_cookie(response, request, state)
-                return response
-
-            params: dict[str, str] = {"error": error}
-            if error_description:
-                params["error_description"] = error_description
-            if error_uri:
-                params["error_uri"] = error_uri
-            if original_state is not None:
-                params["state"] = original_state
-            complete_returned_url = _append_query_params(redirect_uri, params)
-            response = RedirectResponse(url=complete_returned_url, status_code=302)
-            _clear_oauth_state_cookie(response, request, state)
-            return response
-
-        # No state — nothing to round-trip to. Show the user the error.
-        return _render_oauth_error_html(error, error_description)
 
     # 2. Neither success nor error parameters present — most likely a stray
     #    GET / dropped SSO redirect chain. Surface a 400 instead of 422.
@@ -2876,7 +3241,15 @@ async def callback(
 
     # 3. Successful authorization response.
     try:
-        encoded_state = _resolve_encoded_oauth_state(request, state)
+        encoded_state: Final = await _load_encoded_oauth_state(request, state)
+        if encoded_state is None:
+            missing_state_response: Final = _render_oauth_error_html(
+                "invalid_state",
+                "The OAuth sign-in session cookie was not found or has already expired. "
+                "Please close this window and start the sign-in flow again.",
+            )
+            _clear_oauth_state_cookie_unless_retryable(missing_state_response, request, state)
+            return missing_state_response
         state_data = decode_state_hash(encoded_state)
         original_state = state_data["original_state"]
 
@@ -2944,7 +3317,7 @@ async def callback(
                 upstream_code=forwarded_code,
                 mcp_server_id=mcp_server_id,
                 issuer=expected_issuer,
-                requested_scope=managed_scope,
+                requested_scope=managed_scope or None,
                 scope_user_id=scope_owner,
             )
             if isinstance(managed_scope, str) and isinstance(mcp_server_id, str) and not litellm_user_id
@@ -2957,6 +3330,16 @@ async def callback(
         )
         params = {"code": returned_code, "state": original_state}
         complete_returned_url = _append_query_params(redirect_uri, params)
+        redirect_url_bytes: Final = len(complete_returned_url.encode())
+        if redirect_url_bytes > _CALLBACK_REDIRECT_URL_WARN_BYTES:
+            scope_count: Final = len(managed_scope.split()) if isinstance(managed_scope, str) else 0
+            verbose_logger.warning(
+                "mcp oauth callback: redirect URL is %d bytes (%d scopes), exceeding %d bytes; "
+                "reverse proxies with tight URI or header limits (for example nginx large_client_header_buffers) may reject it",
+                redirect_url_bytes,
+                scope_count,
+                _CALLBACK_REDIRECT_URL_WARN_BYTES,
+            )
         response = RedirectResponse(url=complete_returned_url, status_code=302)
         _clear_oauth_state_cookie(response, request, state)
         return response
@@ -2967,7 +3350,7 @@ async def callback(
         raise
     except Exception:
         response = HTMLResponse("<html><body>Authentication incomplete. You can close this window.</body></html>")
-        _clear_oauth_state_cookie(response, request, state)
+        _clear_oauth_state_cookie_unless_retryable(response, request, state)
         return response
 
 
@@ -2993,6 +3376,25 @@ async def callback(
 """
 
 
+async def _fetch_configured_resource_metadata(url: str) -> Mapping[str, object] | None:
+    client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
+    try:
+        response: Final = await client.get_with_response_limit(
+            url,
+            headers=httpx.Headers({"Accept": "application/json"}),
+            follow_redirects=False,
+            timeout=httpx.Timeout(MCP_METADATA_TIMEOUT),
+            max_bytes=1024 * 1024,
+        )
+        if response.status_code != 200:
+            return None
+        document: Final = TypeAdapter(dict[str, object]).validate_json(response.content)
+        ProtectedResourceMetadata.model_validate(document)
+    except (ValueError, httpx.HTTPError):
+        return None
+    return document
+
+
 async def fetch_upstream_oauth_protected_resource(
     mcp_server: MCPServer,
 ) -> dict[str, object] | None:
@@ -3004,20 +3406,18 @@ async def fetch_upstream_oauth_protected_resource(
     cover upstreams that scope metadata per resource path.
 
     Responses are cached in-process for ~5 minutes keyed on
-    ``(server_id, resource_url)`` so we do not hammer the IdP.
+    ``(server_id, discovery_source)`` by default. An explicit URL replaces both probes.
 
     Returns the parsed JSON dict on success, or ``None`` if neither form
     responds with a 2xx JSON payload. Raises on network/connection errors so
     the caller can emit HTTP 502 rather than fabricate a gateway response.
     """
-    if not mcp_server.url:
-        return None
-
-    upstream: Final = urlparse(mcp_server.url)
+    upstream: Final = urlparse(mcp_server.url or "")
     if not upstream.scheme or not upstream.netloc:
         return None
 
-    cache_key: Final = (mcp_server.server_id, mcp_server.url)
+    metadata_url: Final = mcp_server.upstream_resource_metadata_url
+    cache_key: Final = (mcp_server.server_id, f"prm:{metadata_url}" if metadata_url else mcp_server.url or "")
     now = time.time()
     _prune_oauth_metadata_cache(now)
     cached = _OAUTH_METADATA_CACHE.get(cache_key)
@@ -3036,7 +3436,15 @@ async def fetch_upstream_oauth_protected_resource(
                 return
             stored_at: Final = time.time()
             _OAUTH_METADATA_CACHE[cache_key] = (stored_at + ttl_seconds, payload)
-            _prune_oauth_metadata_cache(stored_at)
+            custom: Final = metadata_url is not None or mcp_server.resource_metadata_cache_ttl_seconds is not None
+            _prune_oauth_metadata_cache(stored_at, keep=cache_key if custom else None)
+
+        ttl: Final = mcp_server.resource_metadata_cache_ttl_seconds or _OAUTH_METADATA_CACHE_TTL_SECONDS
+        if metadata_url:
+            configured: Final = await _fetch_configured_resource_metadata(metadata_url)
+            document: Final = dict(configured) if configured is not None else None
+            store(document, ttl if document is not None else min(ttl, _CONFIGURED_METADATA_FAILURE_TTL_SECONDS))
+            return document
 
         host_base: Final = f"{upstream.scheme}://{upstream.netloc}"
         candidates: Final = [f"{host_base}/.well-known/oauth-protected-resource"]
@@ -3049,7 +3457,8 @@ async def fetch_upstream_oauth_protected_resource(
         network_errors: Final[list[Exception]] = []
         for candidate in candidates:
             try:
-                response = await async_client.get(
+                response = await async_get_configured_url(
+                    async_client,
                     candidate,
                     headers={"Accept": "application/json"},
                 )
@@ -3078,7 +3487,7 @@ async def fetch_upstream_oauth_protected_resource(
                     )
                     continue
                 if isinstance(payload, dict):
-                    store(payload, _OAUTH_METADATA_CACHE_TTL_SECONDS)
+                    store(payload, ttl)
                     return payload
 
         if len(network_errors) == len(candidates):
@@ -3087,14 +3496,14 @@ async def fetch_upstream_oauth_protected_resource(
         # Negative-result caching: when no candidate yielded a usable payload,
         # remember that for a shorter TTL so we don't re-fetch on every
         # subsequent discovery request (and so the per-key lock can be pruned).
-        store(None, _OAUTH_METADATA_NEGATIVE_CACHE_TTL_SECONDS)
+        store(None, min(ttl, _OAUTH_METADATA_NEGATIVE_CACHE_TTL_SECONDS))
         return None
 
 
 def is_network_error(exc: Exception) -> bool:
-    """True for transport-layer failures (connection refused, DNS, TLS, timeout)
-    as opposed to HTTP protocol errors (4xx/5xx with a valid response)."""
-    return isinstance(exc, httpx.TransportError)
+    """True for transport-layer failures (connection refused, DNS, TLS, timeout) and refused
+    redirect targets, as opposed to HTTP protocol errors (4xx/5xx with a valid response)."""
+    return isinstance(exc, (httpx.TransportError, SSRFError))
 
 
 @public_catalog_operation
@@ -3109,11 +3518,11 @@ async def _build_oauth_protected_resource_response(
     For pass-through MCP servers, the gateway proxies the upstream's own
     ``oauth-protected-resource`` metadata so standards-compliant MCP clients
     discover the **upstream** IdP instead of the gateway. For ``true_passthrough``
-    and ``oauth_delegate`` the metadata is returned verbatim (``resource`` stays
+    and default ``oauth_delegate`` the metadata is returned verbatim (``resource`` stays
     the upstream): the caller's token is forwarded to and validated by the
     upstream, so its audience must be the upstream — rewriting it to the gateway
     would make a strict IdP (e.g. Entra) refuse to mint it or the upstream reject
-    it. Only the legacy ``is_oauth_passthrough`` opt-in rewrites ``resource`` to
+    it. The legacy passthrough and delegated ``use_litellm_resource_url`` opt-ins rewrite ``resource`` to
     the gateway's own URL so clients present the bearer token back to the gateway.
 
     An explicitly named server with gateway-owned sign-in advertises the gateway's own
@@ -3171,7 +3580,7 @@ async def _build_oauth_protected_resource_response(
             verbose_logger.warning(
                 "Failed to fetch upstream oauth-protected-resource metadata for pass-through MCP server %r: %s",
                 mcp_server.name,
-                exc,
+                type(exc).__name__ if mcp_server.upstream_resource_metadata_url else exc,
             )
             raise HTTPException(
                 status_code=502,
@@ -3181,7 +3590,7 @@ async def _build_oauth_protected_resource_response(
             )
 
         if upstream_metadata is not None:
-            if mcp_server.is_client_forwarded_token:
+            if mcp_server.is_client_forwarded_token and not mcp_server.use_litellm_resource_url:
                 return upstream_metadata
             return {**upstream_metadata, "resource": resource_url}
 

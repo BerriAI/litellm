@@ -66,6 +66,9 @@ def split_reported_cost_by_cost_map_ratio(
     return input_cost, reported_total - input_cost
 
 
+PROVIDERS_BILLED_AT_REPORTED_COST: Final = frozenset({"fireworks_ai"})
+
+
 def adjusted_provider_billed_cost(
     reported_cost: float,
     custom_llm_provider: str | None,
@@ -78,6 +81,27 @@ def adjusted_provider_billed_cost(
     service_tier: str | None,
     data_residency: str | None,
 ) -> float:
+    if custom_llm_provider in PROVIDERS_BILLED_AT_REPORTED_COST:
+        reported_input_cost, reported_output_cost = split_reported_cost_by_cost_map_ratio(
+            reported_total=reported_cost,
+            model=model,
+            custom_llm_provider=pricing_provider,
+            usage=usage,
+            call_type=call_type,
+            service_tier=service_tier,
+            data_residency=data_residency,
+        )
+        store_cost_breakdown_in_logging_obj(
+            litellm_logging_obj=litellm_logging_obj,
+            prompt_tokens_cost_usd_dollar=reported_input_cost,
+            completion_tokens_cost_usd_dollar=reported_output_cost,
+            cost_for_built_in_tools_cost_usd_dollar=0.0,
+            total_cost_usd_dollar=reported_cost,
+            original_cost=reported_cost,
+            service_tier=service_tier,
+            data_residency=data_residency,
+        )
+        return reported_cost
     adjusted: Final = adjusted_cost(reported_cost, custom_llm_provider, model, region_name)
     input_cost, output_cost = split_reported_cost_by_cost_map_ratio(
         reported_total=adjusted.cost,

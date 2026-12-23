@@ -24,4 +24,6 @@ def image_cost(request: CostRequest, resolved: ResolvedCandidate) -> float:
         vertex_location=request.vertex_location,
         service_tier=served_image_service_tier(request.completion_response, request.usage),
         logging_obj=request.litellm_logging_obj,
+        discount_model=request.custom_priced_request_model or resolved.model,
+        region_name=resolved.region_name,
     )

@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::UNIX_EPOCH};
 
-use litellm_db::{Call, ClientIdentity, Endpoint, Observer, Outcome, Pools, QueryEvent};
+use litellm_db::{Call, ClientIdentity, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
 use litellm_db_resolve::{
     Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, REPLICA_URL, Rule, WRITER_URL,
 };
@@ -74,7 +74,7 @@ impl Observer for PythonEvents {
 
 /// The Rust pool's endpoint for the url Prisma connects with.
 #[pyclass(frozen, name = "DatabaseEndpoint")]
-pub(crate) struct DatabaseEndpoint(Endpoint);
+pub(crate) struct DatabaseEndpoint(ConnectOptions);
 
 #[pymethods]
 impl DatabaseEndpoint {
@@ -121,8 +121,8 @@ impl DatabaseEndpoint {
 
 #[pyclass(frozen)]
 pub(crate) struct RustDatabase {
-    writer_endpoint: Endpoint,
-    reader_endpoint: Option<Endpoint>,
+    writer_endpoint: ConnectOptions,
+    reader_endpoint: Option<ConnectOptions>,
     pools: Pools,
     events: Arc<dyn Observer>,
 }
@@ -169,7 +169,7 @@ impl RustDatabase {
             && self
                 .reader_endpoint
                 .as_ref()
-                .is_none_or(Endpoint::names_statements);
+                .is_none_or(ConnectOptions::names_statements);
         Ok(litellm_repositories::Database::new(
             self.pools.clone(),
             Arc::clone(&self.events),
@@ -203,22 +203,18 @@ impl RustDatabase {
     }
 
     fn set_writer_password(&self, password: String) {
-        self.pools.writer().set_connect_options(
-            self.writer_endpoint
-                .with_password(SecretValue::new(password))
-                .connect_options(),
-        );
+        let endpoint = self
+            .writer_endpoint
+            .with_password(SecretValue::new(password));
+        self.pools.writer().set_connect_options((&endpoint).into());
     }
 
     fn set_reader_password(&self, password: String) -> PyResult<()> {
         let (Some(endpoint), Some(pool)) = (&self.reader_endpoint, self.pools.reader_pool()) else {
             return Err(PyValueError::new_err("no read replica is configured"));
         };
-        pool.set_connect_options(
-            endpoint
-                .with_password(SecretValue::new(password))
-                .connect_options(),
-        );
+        let endpoint = endpoint.with_password(SecretValue::new(password));
+        pool.set_connect_options((&endpoint).into());
         Ok(())
     }
 

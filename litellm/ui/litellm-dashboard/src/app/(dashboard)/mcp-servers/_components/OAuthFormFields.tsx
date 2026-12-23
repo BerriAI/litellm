@@ -23,6 +23,8 @@ import {
   textControl,
 } from "./mcpFieldRules";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 
 interface OAuthFlowStatus {
   startOAuthFlow: () => void;
@@ -88,6 +90,7 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
 }) => {
   const { t } = useTranslation();
   const oauthFlowItems = OAUTH_FLOW_ITEMS.map((item) => ({ value: item.value, label: t(item.labelKey) }));
+  const unavailableReason = useControlPlane() ? t("controlPlane.actionUnavailable") : undefined;
   const requiredWhenCreating = (message: string) =>
     isEditing ? undefined : { validate: { required: requiredRule(message) } };
 
@@ -403,17 +406,21 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
               <p className="text-sm text-muted-foreground">
                 {t("mcpServers.oauthFormFields.interactive.authorize.description")}
               </p>
-              <Button
-                variant="secondary"
-                onClick={oauthFlow.startOAuthFlow}
-                disabled={oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"}
-              >
-                {oauthFlow.status === "authorizing"
-                  ? t("mcpServers.oauthFormFields.interactive.authorize.authorizing")
-                  : oauthFlow.status === "exchanging"
-                    ? t("mcpServers.oauthFormFields.interactive.authorize.exchanging")
-                    : t("mcpServers.oauthFormFields.interactive.authorize.start")}
-              </Button>
+              <ControlPlaneActionTooltip reason={unavailableReason}>
+                <Button
+                  variant="secondary"
+                  onClick={oauthFlow.startOAuthFlow}
+                  disabled={
+                    !!unavailableReason || oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"
+                  }
+                >
+                  {oauthFlow.status === "authorizing"
+                    ? t("mcpServers.oauthFormFields.interactive.authorize.authorizing")
+                    : oauthFlow.status === "exchanging"
+                      ? t("mcpServers.oauthFormFields.interactive.authorize.exchanging")
+                      : t("mcpServers.oauthFormFields.interactive.authorize.start")}
+                </Button>
+              </ControlPlaneActionTooltip>
               {oauthFlow.error && <p className="text-sm text-destructive">{oauthFlow.error}</p>}
               {oauthFlow.status === "success" && oauthFlow.tokenResponse?.access_token && (
                 <p className="text-sm text-success">

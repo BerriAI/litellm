@@ -23,6 +23,7 @@ import pytest
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.responses.litellm_completion_transformation.streaming_iterator import (
     LiteLLMCompletionStreamingIterator,
 )
@@ -1374,6 +1375,38 @@ def test_streamed_unrecognized_tool_choice_is_echoed_as_auto() -> None:
     assert [event.response.tool_choice for event in response_events] == ["auto", "auto", "auto"]
 
 
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        ({"effort": "high"}, {"effort": "high", "summary": None}),
+        ({"summary": "auto"}, {"effort": None, "summary": "auto"}),
+    ],
+)
+def test_streamed_response_events_echo_requested_reasoning_with_both_keys(
+    requested: dict[str, object], expected: dict[str, object]
+) -> None:
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper([_tool_call_chunk(finish_reason="tool_calls")]),
+        request_input="Run the command pwd.",
+        responses_api_request={"reasoning": requested},
+        custom_llm_provider="anthropic",
+        litellm_metadata={},
+    )
+
+    echoed: Final = {
+        event.type: event.model_dump(mode="json")["response"]["reasoning"]
+        for event in iterator
+        if getattr(event, "type", None) in RESPONSE_ID_EVENT_TYPES
+    }
+
+    assert echoed == {
+        "response.created": expected,
+        "response.in_progress": expected,
+        "response.completed": expected,
+    }
+
+
 def _reasoning_chunk(reasoning: str, finish_reason: str | None = None) -> ModelResponseStream:
     return ModelResponseStream(
         id=CHAT_COMPLETION_ID,
@@ -2564,6 +2597,32 @@ def test_a_cut_stream_bills_the_relayed_text_when_the_wrapper_kept_no_chunks_of_
     )
 
 
+def _input_tokens_billed_for_a_cut_stream(request_input: list[dict[str, object]]) -> int:
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(  # pyright: ignore[reportArgumentType]  # the fake stands in for CustomStreamWrapper, as in _build_iterator
+            [_chunk("Hello"), _chunk(" world", finish_reason="stop")]
+        ),
+        request_input=request_input,
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+    next(event for event in iterator if isinstance(event, OutputTextDeltaEvent))
+    incomplete: Final = iterator.partial_response_on_disconnect()
+    assert incomplete is not None and incomplete.response.usage is not None
+    return incomplete.response.usage.input_tokens
+
+
+def test_a_cut_stream_bills_no_input_for_resent_gemini_web_searches() -> None:
+    question: Final = {"role": "user", "content": "Find a fruit tree"}
+    follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+
+    with_searches: Final = _input_tokens_billed_for_a_cut_stream([question, *searches, follow_up])
+
+    assert with_searches == _input_tokens_billed_for_a_cut_stream([question, follow_up])
+
+
 def test_a_cut_stream_still_bills_the_relayed_text_when_the_kept_chunks_cannot_be_rebuilt() -> None:
     wrapper: Final = _FakeStreamWrapper([_chunk("Hello"), _chunk(" world", finish_reason="stop")])
     iterator: Final = LiteLLMCompletionStreamingIterator(
@@ -2710,3 +2769,52 @@ async def test_streamed_refusal_deltas_become_one_refusal_part_of_the_message(sy
     assert [event.refusal for event in refusal_done] == [expected_content[0]["refusal"]]
     assert [item.model_dump()["content"] for item in message_done] == [expected_content]
     assert [item.model_dump()["content"] for item in finished.response.output] == [expected_content]
+
+
+def _thinking_text_chunk(thinking: str) -> ModelResponseStream:
+    chunk: Final = _reasoning_chunk(thinking)
+    delta: Final = Delta(
+        **{**chunk.choices[0].delta.model_dump(), "thinking_blocks": [{"type": "thinking", "thinking": thinking}]}
+    )
+    return chunk.model_copy(update={"choices": [StreamingChoices(index=0, delta=delta, finish_reason=None)]})
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_reasoning_item_done_carries_the_signed_thinking_the_completed_response_carries(sync_mode: bool):
+    iterator: Final = _build_iterator(
+        [
+            _thinking_text_chunk("let me "),
+            _thinking_text_chunk("think"),
+            _signature_only_thinking_chunk("sig_streamed"),
+            _tool_call_chunk(),
+            _chunk("", finish_reason="tool_calls"),
+        ]
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    done_items: Final = [
+        event.item.model_dump()
+        for event in events
+        if event.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and event.item.type == "reasoning"
+    ]
+    completed_items: Final = [item for item in events[-1].response.output if item.type == "reasoning"]
+    assert [json.loads(item["encrypted_content"]) for item in done_items] == [
+        [{"type": "thinking", "thinking": "let me think", "signature": "sig_streamed"}]
+    ]
+    assert [item["encrypted_content"] for item in done_items] == [item.encrypted_content for item in completed_items]
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_unsigned_reasoning_item_done_has_no_encrypted_content(sync_mode: bool):
+    events: Final = await _collect_events(_build_iterator(_reasoning_then_text_chunks()), sync_mode)
+
+    done_items: Final = [
+        event.item.model_dump()
+        for event in events
+        if event.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and event.item.type == "reasoning"
+    ]
+    assert len(done_items) == 1
+    assert "encrypted_content" not in done_items[0]

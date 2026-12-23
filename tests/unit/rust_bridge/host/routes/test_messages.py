@@ -208,6 +208,26 @@ def test_additional_drop_params_keep_only_string_paths(configured: object, expec
     assert settings["additional_drop_params"] == expected
 
 
+def test_rust_messages_keep_authenticated_metadata_when_filtering_optional_fields() -> None:
+    from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
+
+    with messages_key_hash_stamp(MessagesKeyHashStamp("authenticated-id", None)):
+        body: Final = messages_host.body_params(
+            {
+                "model": "claude-sonnet-4-5",
+                "messages": [],
+                "max_tokens": 8,
+                "metadata": {"user_id": "caller-id"},
+                "additional_drop_params": ["metadata", ".metadata..user_id"],
+            },
+            asynchronous=True,
+        )
+        settings: Final = messages_host.settings({"additional_drop_params": ["metadata", ".metadata..user_id"]})
+
+    assert body["metadata"] == {"user_id": "authenticated-id"}
+    assert settings["additional_drop_params"] == ()
+
+
 def test_native_request_rejections_map_to_the_public_400() -> None:
     from types import MappingProxyType
 
@@ -1158,6 +1178,20 @@ def test_settings_resolve_a_latest_alias_keeping_the_provider_prefix(
         ({"api_base": _OPENCODE, "session_id": "s-1", "extra_headers": {"x-opencode-session": "mine"}}, None),
         ({"api_base": "https://other.example/v1", "session_id": "s-1"}, None),
         ({"api_base": _OPENCODE, "session_id": "s-1", "mock_response": "hi"}, None),
+        ({"provider_affinity_header": "x-session-affinity", "session_id": "s-1"}, {"x-session-affinity": "s-1"}),
+        (
+            {"api_base": _OPENCODE, "provider_affinity_header": "x-session-affinity", "session_id": "s-1"},
+            {"x-session-affinity": "s-1"},
+        ),
+        (
+            {
+                "provider_affinity_header": "x-session-affinity",
+                "session_id": "s-1",
+                "extra_headers": {"X-Session-Affinity": "mine"},
+            },
+            None,
+        ),
+        ({"provider_affinity_header": "x-session-affinity"}, None),
     ],
 )
 def test_settings_add_only_the_affinity_header_the_caller_did_not_send(
@@ -1166,6 +1200,30 @@ def test_settings_add_only_the_affinity_header_the_caller_did_not_send(
     settings: Final = messages_host.settings({}, {**_CALL, "model": "anthropic/claude-sonnet-4-5", **extra})
 
     assert settings["extra_headers"] == expected
+
+
+@pytest.mark.parametrize(
+    "target",
+    [{"provider_affinity_header": "x-session-affinity"}, {"api_base": _OPENCODE}],
+    ids=["configured", "default"],
+)
+@pytest.mark.parametrize(
+    "control", ["\r\nx-injected: 1", "\nx-injected: 1", "\0", "\u00e9"], ids=["crlf", "lf", "nul", "non_ascii"]
+)
+def test_settings_reject_a_session_id_the_affinity_header_cannot_carry(target: dict[str, object], control: str) -> None:
+    with pytest.raises(litellm.BadRequestError, match=r"session_id (cannot contain HTTP header control|must be ASCII)"):
+        messages_host.settings(
+            {}, {**_CALL, "model": "anthropic/claude-sonnet-4-5", "session_id": f"s{control}", **target}
+        )
+
+
+@pytest.mark.parametrize("header", ["anthropic-version", "Anthropic-Beta"])
+def test_settings_never_send_the_session_id_as_an_anthropic_protocol_header(header: str) -> None:
+    settings: Final = messages_host.settings(
+        {}, {**_CALL, "model": "anthropic/claude-sonnet-4-5", "session_id": "s-1", "provider_affinity_header": header}
+    )
+
+    assert settings["extra_headers"] is None
 
 
 @pytest.mark.parametrize("variable", ["ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL"])
@@ -4119,8 +4177,8 @@ async def test_anthropic_messages_refuses_diagnostics_a_provider_rejects_without
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "drop",
-    ({"drop_params": True}, {"additional_drop_params": ["diagnostics"]}),
-    ids=("drop_params", "additional_drop_params"),
+    ({"drop_params": True}, {"best_effort": True}, {"additional_drop_params": ["diagnostics"]}),
+    ids=("drop_params", "best_effort", "additional_drop_params"),
 )
 async def test_anthropic_messages_drops_diagnostics_a_provider_rejects_when_asked(
     recording_upstream: tuple[str, list[dict[str, object]]],
@@ -4290,7 +4348,56 @@ def test_settings_hand_the_route_the_deployment_facts_its_logging_would_price_wi
 ) -> None:
     logger: Final = _priced_logger(litellm_params)
 
-    settings: Final = messages_host.settings({"litellm_logging_obj": logger}, {**_CALL, "model": model})
+    settings: Final = messages_host.settings(
+        {"litellm_logging_obj": logger}, {**_CALL, **litellm_params, "model": model}
+    )
+
+    assert settings["pricing"] == expected
+
+
+_FAILED_DEPLOYMENT: Final = MappingProxyType(
+    {"litellm_metadata": {"model_info": {"id": "failed-deployment", "base_model": "claude-haiku-4-5"}}}
+)
+
+
+@pytest.mark.parametrize(
+    ("routed", "expected"),
+    [
+        pytest.param(
+            {"litellm_metadata": {"model_info": {"id": "answering-deployment", "base_model": "claude-opus-5-5"}}},
+            {
+                "deployment_id": "answering-deployment",
+                "base_model": "claude-opus-5-5",
+                "region": None,
+                "vertex_location": None,
+                "data_residency": None,
+            },
+            id="another-base-model",
+        ),
+        pytest.param(
+            {
+                "litellm_metadata": {"model_info": {"id": "answering-deployment"}},
+                "input_cost_per_token": 7e-6,
+                "output_cost_per_token": 7e-6,
+            },
+            None,
+            id="a-custom-price-python-prices",
+        ),
+        pytest.param(
+            {"litellm_metadata": {"model_info": {"id": "answering-deployment", "pricing_provider": "bedrock"}}},
+            None,
+            id="a-pricing-provider-python-prices",
+        ),
+    ],
+)
+def test_a_retry_or_fallback_is_priced_as_the_deployment_it_was_routed_to_not_the_one_that_failed(
+    routed: Mapping[str, object], expected: Mapping[str, object] | None
+) -> None:
+    logger: Final = _priced_logger(_FAILED_DEPLOYMENT)
+
+    settings: Final = messages_host.settings(
+        {"litellm_logging_obj": logger}, {**_CALL, **routed, "model": "anthropic/claude-opus-5-5"}
+    )
 
     assert settings["pricing"] == expected
 
@@ -4385,3 +4492,114 @@ def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> N
     )
 
     assert settings["pricing"] is None
+
+
+@pytest.mark.parametrize("enable_prompt_caching", [False, True])
+@pytest.mark.parametrize(
+    ("advisor_model", "sent_model"),
+    [
+        ("code/claude-opus-4-8", "claude-opus-4-8"),
+        ("opus-alias", "claude-opus-4-8"),
+        ("wild/claude-opus-4-8", "claude-opus-4-8"),
+        ("bedrock-opus", "bedrock-opus"),
+        ("claude-opus-4-8", "claude-opus-4-8"),
+        ("claude-not-in-the-router", "claude-not-in-the-router"),
+    ],
+)
+def test_body_params_send_an_advisor_tool_with_the_model_its_proxy_model_group_serves(
+    monkeypatch: pytest.MonkeyPatch, advisor_model: str, sent_model: str, enable_prompt_caching: bool
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {"model_name": "wild/*", "litellm_params": {"model": "anthropic/*"}},
+                {"model_name": "bedrock-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
+            ],
+            model_group_alias={"opus-alias": "code/claude-opus-4-8"},
+        ),
+    )
+    lookup_tool: Final = {"name": "lookup_record", "input_schema": {"type": "object", "properties": {}}}
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model, "max_uses": 2}
+    request: Final[dict[str, object]] = {
+        "model": "claude-sonnet-5",
+        "custom_llm_provider": "anthropic",
+        "messages": [{"role": "user", "content": "is 91 prime"}],
+        "max_tokens": 8,
+        "tools": [lookup_tool, advisor_tool],
+        "enable_prompt_caching": enable_prompt_caching,
+    }
+
+    body: Final = messages_host.body_params(request, asynchronous=True)
+
+    assert body["tools"] == [lookup_tool, {**advisor_tool, "model": sent_model}]
+    assert advisor_tool["model"] == advisor_model, "the caller's tool must not be rewritten in place"
+
+
+@pytest.mark.parametrize("enable_prompt_caching", [False, True])
+@pytest.mark.parametrize("metadata_bucket", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(
+    ("team_id", "advisor_model", "sent_model"),
+    [
+        ("team-a", "team-advisor", "claude-opus-4-7"),
+        ("team-b", "team-advisor", "claude-opus-4-6"),
+        ("team-c", "team-advisor", "team-advisor"),
+        (None, "team-advisor", "team-advisor"),
+        ("team-a", "shared-advisor", "claude-opus-4-7"),
+        ("team-b", "shared-advisor", "claude-opus-4-8"),
+    ],
+)
+def test_body_params_send_an_advisor_tool_with_the_model_the_callers_team_serves_under_that_name(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_prompt_caching: bool,
+    metadata_bucket: str,
+    team_id: str | None,
+    advisor_model: str,
+    sent_model: str,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "shared-advisor", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {
+                    "model_name": "model_name_team-a_1",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "team-advisor"},
+                },
+                {
+                    "model_name": "model_name_team-b_1",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-6"},
+                    "model_info": {"team_id": "team-b", "team_public_model_name": "team-advisor"},
+                },
+                {
+                    "model_name": "model_name_team-a_2",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "shared-advisor"},
+                },
+            ]
+        ),
+    )
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model}
+    request: Final[dict[str, object]] = {
+        "model": "claude-sonnet-5",
+        "custom_llm_provider": "anthropic",
+        "messages": [{"role": "user", "content": "is 91 prime"}],
+        "max_tokens": 8,
+        "tools": [advisor_tool],
+        "enable_prompt_caching": enable_prompt_caching,
+        metadata_bucket: {"user_api_key_team_id": team_id},
+    }
+
+    body: Final = messages_host.body_params(request, asynchronous=True)
+
+    assert body["tools"] == [{**advisor_tool, "model": sent_model}]

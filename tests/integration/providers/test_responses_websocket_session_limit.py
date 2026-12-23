@@ -35,8 +35,11 @@ from integration._support.upstream import (
 )
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from websockets.asyncio.server import ServerConnection, serve
+from websockets.client import ClientProtocol
 from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.frames import Close
 from websockets.typing import Subprotocol
+from websockets.uri import parse_uri
 
 OWNED_PROXY_CELL_SECONDS: Final = 2 * graceful_stop_seconds() + 180
 pytestmark: Final = pytest.mark.timeout(max(360.0, OWNED_PROXY_CELL_SECONDS))
@@ -1355,6 +1358,39 @@ def test_session_cap_closes_never_started_socket(cap_results: CapResults) -> Non
     assert_enforced_within(
         cap_results.idle.elapsed, configured=CAP_SECONDS, slack=CAP_CLOSE_SLACK_SECONDS, not_before=CAP_SECONDS - 1
     )
+
+
+async def test_session_cap_keeps_transport_open_until_peer_replies_to_close(tmp_path: Path) -> None:
+    config: Final = _session_config(tmp_path / "config.yaml", CAP_SECONDS)
+    with (
+        gateway_from_environment() as base,
+        owned_proxy(base, tmp_path, {}, config=config) as candidate,
+    ):
+        uri: Final = parse_uri(_proxy_ws_url(candidate, "/v1/responses"))
+        reader, writer = await asyncio.open_connection(uri.host, uri.port)
+        try:
+            protocol: Final = ClientProtocol(uri)
+            request: Final = protocol.connect()
+            request.headers["Authorization"] = f"Bearer {candidate.key}"
+            protocol.send_request(request)
+
+            async with asyncio.timeout(CAP_SECONDS + CAP_CLOSE_SLACK_SECONDS):
+                while protocol.close_rcvd is None:
+                    writer.writelines(protocol.data_to_send())
+                    await writer.drain()
+                    data: Final = await reader.read(65536)
+                    assert data, "TCP closed before the WebSocket close frame arrived"
+                    protocol.receive_data(data)
+
+            assert protocol.close_rcvd == Close(1000, LIMIT_CLOSE_REASON)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(reader.read(1), timeout=1)
+            writer.writelines(protocol.data_to_send())
+            await writer.drain()
+            assert await asyncio.wait_for(reader.read(1), timeout=5) == b""
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
 
 def test_session_cap_closes_active_socket_and_provider(cap_results: CapResults) -> None:

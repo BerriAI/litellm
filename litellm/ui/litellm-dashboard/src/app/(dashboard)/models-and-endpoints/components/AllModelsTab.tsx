@@ -76,6 +76,9 @@ interface AllModelsTabProps {
   setSelectedTeamId: (id: string) => void;
 }
 
+const storedSpelling = (name: string, knownNames: readonly string[]): string =>
+  knownNames.includes(name) ? name : name.trim();
+
 const AllModelsTab = ({
   selectedModelGroup,
   setSelectedModelGroup,
@@ -86,7 +89,7 @@ const AllModelsTab = ({
 }: AllModelsTabProps) => {
   const { t } = useTranslation();
   const { data: modelCostMapData, isLoading: isLoadingModelCostMap } = useModelCostMap();
-  const { accessToken, userId, userRole, isViewOnly } = useAuthorized();
+  const { accessToken, userId, userRole, isViewOnly, premiumUser } = useAuthorized();
   const { data: teams, isLoading: isLoadingTeams } = useTeams();
   const { data: credentialsResponse } = useCredentials({ enabled: isProxyAdminRole(userRole ?? "") });
   const credentialLabels = useMemo(
@@ -122,10 +125,11 @@ const AllModelsTab = ({
     Boolean(selectedModelGroup) &&
     selectedModelGroup !== ALL_MODEL_GROUPS_VALUE &&
     selectedModelGroup !== WILDCARD_MODEL_GROUP_VALUE;
-  const modelNameForQuery = isConcreteModelGroup ? selectedModelGroup ?? undefined : undefined;
+  const modelNameForQuery =
+    isConcreteModelGroup && selectedModelGroup ? storedSpelling(selectedModelGroup, availableModelGroups) : undefined;
   const accessGroupForQuery =
     selectedModelAccessGroupFilter && selectedModelAccessGroupFilter !== ALL_MODEL_GROUPS_VALUE
-      ? selectedModelAccessGroupFilter
+      ? storedSpelling(selectedModelAccessGroupFilter, availableModelAccessGroups)
       : undefined;
   const wildcardOnlyForQuery = selectedModelGroup === WILDCARD_MODEL_GROUP_VALUE;
 
@@ -346,6 +350,7 @@ const AllModelsTab = ({
           userRole={userRole}
           userID={userId ?? ""}
           isViewOnly={isViewOnly}
+          premiumUser={premiumUser}
           onModelIdClick={setSelectedModelId}
           onTeamIdClick={setSelectedTeamId}
           onDeleteClick={handleDeleteClick}
