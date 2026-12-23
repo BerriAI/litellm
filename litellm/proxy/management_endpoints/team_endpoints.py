@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Se
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from itertools import chain
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -312,8 +312,6 @@ if TYPE_CHECKING:
 
 router: Final = APIRouter()
 
-_DbRecordT = TypeVar("_DbRecordT")
-
 
 class _TeamIdKeyCount(TypedDict):
     team_id: int
@@ -358,12 +356,6 @@ def _reject_invalid_team_budget_alert_emails(
     error: Final = team_max_budget_alert_emails_error(alert_emails, max_budget)
     if error is not None:
         raise HTTPException(status_code=400, detail={"error": error})
-
-
-def _as_list(rows: Sequence[_DbRecordT]) -> list[_DbRecordT]:  # mutable-ok: pydantic list[...] fields reject Sequence
-    return cast(  # cast-ok: prisma-client-py find_many returns a list; TableActions only widens it to Sequence
-        "list[_DbRecordT]", rows
-    )
 
 
 class _UserIdRow(Protocol):
@@ -7027,6 +7019,21 @@ async def _authorize_and_filter_teams(
     ]
 
 
+class _TeamOwned(Protocol):
+    @property
+    def team_id(self) -> str | None: ...
+
+
+_TeamOwnedT = TypeVar("_TeamOwnedT", bound=_TeamOwned)
+
+
+def _rows_by_team_id(rows: Iterable[_TeamOwnedT]) -> Mapping[str | None, tuple[_TeamOwnedT, ...]]:
+    def team_id(row: _TeamOwnedT) -> str:
+        return row.team_id or ""
+
+    return {key: tuple(group) for key, group in groupby(sorted(rows, key=team_id), key=team_id)}
+
+
 @router.get("/team/list", tags=["team management"], dependencies=[Depends(user_api_key_auth)])
 @management_endpoint_wrapper
 async def list_team(
@@ -7065,25 +7072,22 @@ async def list_team(
         proxy_logging_obj=proxy_logging_obj,
     )
 
-    _team_ids: Final = [team.team_id for team in filtered_response]
-    returned_tm: Final = await get_all_team_memberships(prisma_client, _team_ids, user_id=user_id)
+    _team_ids: Final[tuple[str, ...]] = tuple(team.team_id for team in filtered_response)
+    returned_tm: Final = await get_all_team_memberships(prisma_client, list(_team_ids), user_id=user_id)
+
+    memberships_by_team: Final = _rows_by_team_id(returned_tm)
+    keys_by_team: Final = _rows_by_team_id(
+        await _tokens_db(prisma_client).find_many(where={"team_id": {"in": list(_team_ids)}})
+    )
 
     returned_responses: list[TeamListResponseObject] = []
-    for team in filtered_response:
-        _team_memberships: list[LiteLLM_TeamMembership] = []
-        for tm in returned_tm:
-            if tm.team_id == team.team_id:
-                _team_memberships.append(tm)
-
-        # add all keys that belong to the team
-        keys = _as_list(await _tokens_db(prisma_client).find_many(where={"team_id": team.team_id}))
-
+    for team, team_id in zip(filtered_response, _team_ids, strict=True):
         try:
             returned_responses.append(
                 TeamListResponseObject(
                     **team.model_dump(),
-                    team_memberships=_team_memberships,
-                    keys=keys,
+                    team_memberships=list(memberships_by_team.get(team_id, ())),
+                    keys=list(keys_by_team.get(team_id, ())),
                 )
             )
         except Exception as e:

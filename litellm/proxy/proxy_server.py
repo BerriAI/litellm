@@ -646,7 +646,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
-from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
+from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket, load_yaml_file
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
@@ -6034,8 +6034,7 @@ class ProxyConfig:
         Load and parse a YAML file
         """
         try:
-            with open(file_path, "r") as file:
-                return yaml.safe_load(file) or {}
+            return cast("dict[str, object]", load_yaml_file(file_path) or {})  # cast-ok: yaml.safe_load was untyped
         except Exception as e:
             raise Exception(f"Error loading yaml file {file_path}: {e}")
 
@@ -6055,8 +6054,7 @@ class ProxyConfig:
         # Load existing config
         ## Yaml
         if os.path.exists(f"{file_path}"):
-            with open(f"{file_path}", "r") as config_file:
-                config = yaml.safe_load(config_file)
+            config = cast("dict[str, object] | None", load_yaml_file(f"{file_path}"))  # cast-ok: as above
         elif file_path is not None:
             raise Exception(f"Config file not found: {file_path}")
         else:

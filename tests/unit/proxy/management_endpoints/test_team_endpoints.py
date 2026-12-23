@@ -12214,6 +12214,9 @@ async def test_list_team_v1_batches_key_queries():
         assert result[0].keys == [key1, key2]
         assert result[1].team_id == "team-2"
         assert result[1].keys == [key3]
+        assert mock_prisma_client.db.litellm_verificationtoken.find_many.await_count == 1, (
+            "list_team must fetch keys for all teams in one query, not one per team"
+        )
 
 
 def test_new_team_request_accepts_team_member_budget_duration():

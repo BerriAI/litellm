@@ -1,7 +1,9 @@
 import asyncio
+import copy
 import os
 import posixpath
 from collections.abc import Awaitable, Mapping
+from functools import lru_cache
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Protocol
 
@@ -17,8 +19,25 @@ from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_pro
 if TYPE_CHECKING:
     from litellm.integrations.gcs_bucket.gcs_bucket_base import GCSBucketBase
 
+try:
+    from yaml import CSafeLoader as _YamlLoader
+except ImportError:
+    from yaml import SafeLoader as _YamlLoader
+
 _BUCKET_CONFIG_ADAPTER: Final = TypeAdapter(dict[str, object])
 _DECODED_YAML: Final = TypeAdapter(object)
+
+
+@lru_cache(maxsize=8)
+def _parse_yaml_file(file_path: str, _version: tuple[int, int, int]) -> object:
+    with open(file_path) as file:
+        return _DECODED_YAML.validate_python(yaml.load(file, Loader=_YamlLoader))
+
+
+def load_yaml_file(file_path: str) -> object:
+    """Parse a YAML file, reparsing only when its mtime, size, or inode changed. Callers own the returned copy."""
+    stat: Final = os.stat(file_path)
+    return copy.deepcopy(_parse_yaml_file(file_path, (stat.st_mtime_ns, stat.st_size, stat.st_ino)))
 
 
 class _ConfigBucketAWS(BaseAWSLLM):
