@@ -44552,7 +44552,7 @@ export interface components {
             status: "upcoming" | "imminent" | "deprecated";
             /**
              * Successor Model
-             * @description The model to migrate to: model_info.successor_model on the deployment when set, else the successor_model the cost map names for the deprecated model.
+             * @description The model to migrate to: model_info.successor_model on the deployment when set, else the successor_model the cost map names for the deprecated model, skipping any that are past their own deprecation date.
              */
             successor_model?: string | null;
             /** @description Whether the recommended successor comes from the model cost map or deployment configuration. */

@@ -165,6 +165,18 @@ def _resolve_deployment_deprecation(
     )
 
 
+def _live_successor(model: str, today: date, catalog: Mapping[str, object], passed: frozenset[str]) -> str | None:
+    """The first model on the cost map's successor chain that is not past its own deprecation date"""
+    if model in passed:
+        return None
+    row: Final = _cost_map_lookup(model, catalog)
+    if row is None or row.deprecation_date >= today:
+        return model
+    if row.successor_model is None:
+        return None
+    return _live_successor(row.successor_model, today, catalog, passed | {model})
+
+
 def _classify(days_until: int, warn_within_days: int) -> DeprecationStatus:
     if days_until < 0:
         return "deprecated"
@@ -213,6 +225,11 @@ def _build_info(
     days_until: Final = (resolved.deprecation_date - today).days
     model_info: Final = _mapping_field(deployment, "model_info")
     configured: Final = _checked_successor(model_name, model_info, llm_router, successor_log_level)
+    from_cost_map: Final = (
+        _live_successor(resolved.successor_model, today, catalog, frozenset(filter(None, (resolved.litellm_model,))))
+        if resolved.successor_model is not None
+        else None
+    )
     team_public_model_name_value: Final = model_info.get("team_public_model_name")
     team_public_model_name: Final = (
         team_public_model_name_value
@@ -228,12 +245,12 @@ def _build_info(
             days_until_deprecation=days_until,
             status=_classify(days_until, warn_within_days),
             litellm_provider=resolved.litellm_provider,
-            successor_model=configured or resolved.successor_model,
+            successor_model=configured or from_cost_map,
             successor_model_source=(
                 SuccessorModelSource.DEPLOYMENT_CONFIG
                 if configured is not None
                 else SuccessorModelSource.MODEL_COST_MAP
-                if resolved.successor_model
+                if from_cost_map
                 else None
             ),
             deprecation_source=resolved.deprecation_source,
