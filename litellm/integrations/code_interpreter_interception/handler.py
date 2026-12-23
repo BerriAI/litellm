@@ -274,13 +274,18 @@ def _extract_identity(kwargs: Mapping[str, object]) -> str:
     return "" if caller is None else _caller_identity(caller)
 
 
+def _built_by_proxy(kwargs: Mapping[str, object]) -> bool:
+    slots: Final = (as_str_mapping(kwargs.get(slot)) for slot in ("metadata", "litellm_metadata"))
+    return "proxy_server_request" in kwargs or any("user_api_key_hash" in slot for slot in slots if slot is not None)
+
+
 def _session_sandbox_key(kwargs: Mapping[str, object], identity: str) -> str | None:
     session_id: Final = _extract_session_id(kwargs)
     if not session_id:
         return None
     if identity:
         return f"{identity}:{session_id}"
-    if "proxy_server_request" in kwargs:
+    if _built_by_proxy(kwargs):
         return None
     return session_id
 
