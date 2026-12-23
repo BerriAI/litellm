@@ -33,6 +33,8 @@ REPLY_MODERATION: Final = "reply-moderation"
 REPLY_MODERATION_LISTED_LAST: Final = "reply-moderation-listed-last"
 REPLY_MASKER: Final = "reply-masker"
 REPLY_MASKER_LISTED_LAST: Final = "reply-masker-listed-last"
+REPLY_BLOCKER: Final = "reply-blocker"
+BLOCKED_REPLY: Final = "the reply names a recipient"
 HIDDEN_WORD: Final = "[HIDDEN]"
 MODEL: Final = "token-map-model"
 DOWN_MODEL: Final = "token-map-down"
@@ -81,6 +83,13 @@ def _pii_service(request: Request) -> Reply:
     body: Final = _JSON.validate_json(request.body)
     params: Final = object_value(body.get("additional_provider_specific_params") or {})
     texts: Final = [str(text) for text in list_value(body.get("texts") or [])]
+    if params.get("kind") == "reply_blocker":
+        blocks: Final = any(" to " in text for text in texts)
+        return Reply(
+            body=json.dumps(
+                {"action": "BLOCKED", "blocked_reason": BLOCKED_REPLY} if blocks else {"action": "NONE"}
+            ).encode()
+        )
     if body["input_type"] == "response":
         swapped: Final = ("Writing", HIDDEN_WORD) if params.get("kind") == "reply_words" else (EMAIL_PLACEHOLDER, EMAIL)
         rewritten: Final = [text.replace(*swapped) for text in texts]
@@ -304,6 +313,9 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _guardrail(TOKEN_MAP_EMPTY, pii.url, token_map="empty"),
                         _guardrail(TOKEN_MAP_MALFORMED, pii.url, token_map="malformed"),
                         _guardrail(TOKEN_MAP_MALFORMED_FAILS_OPEN, pii.url, fail_on_error=False, token_map="malformed"),
+                        _guardrail(
+                            REPLY_BLOCKER, pii.url, incremental=False, mode=("post_call",), kind="reply_blocker"
+                        ),
                         _guardrail(REPLY_MASKER_LISTED_LAST, pii.url, mode=("post_call",), kind="reply_words"),
                         _moderation(REPLY_MODERATION_LISTED_LAST, moderation.url),
                     ],
@@ -547,13 +559,16 @@ def test_a_reply_that_took_a_retry_is_restored(rig: Rig, stream: bool) -> None:
     _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL)
 
 
-def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it(rig: Rig) -> None:
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it(rig: Rig, stream: bool) -> None:
     marker: Final = _marker()
 
-    first: Final = _chat(rig, marker, f"Email {EMAIL}", [TOKEN_MAP])
+    first: Final = _chat(rig, marker, f"Email {EMAIL}", [TOKEN_MAP], stream=stream)
     _ = rig.provider.drain()
-    _ = eventually(lambda: _chat(rig, marker, f"Email {EMAIL}", [TOKEN_MAP]), lambda _: not _provider_bodies(rig))
-    second: Final = _chat(rig, marker, f"Email {OTHER_EMAIL}", [TOKEN_MAP])
+    _ = eventually(
+        lambda: _chat(rig, marker, f"Email {EMAIL}", [TOKEN_MAP], stream=stream), lambda _: not _provider_bodies(rig)
+    )
+    second: Final = _chat(rig, marker, f"Email {OTHER_EMAIL}", [TOKEN_MAP], stream=stream)
 
     assert first.text == f"Writing to {EMAIL}."
     assert second.text == f"Writing to {OTHER_EMAIL}."
@@ -599,6 +614,11 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
             },
             TOKEN_MAP,
         ),
+        (
+            "/v1/chat/completions",
+            {"model": f"{MODEL},{GUARDED_MODEL}", "messages": [{"role": "user", "content": f"Email {EMAIL}"}]},
+            TOKEN_MAP,
+        ),
         ("/v1/responses", {"input": f"Email {EMAIL}"}, TOKEN_MAP),
         ("/v1/messages", {"messages": [{"role": "user", "content": f"Email {EMAIL}"}], "max_tokens": 64}, TOKEN_MAP),
     ],
@@ -607,6 +627,7 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
         "legacy_functions",
         "custom_tool",
         "mcp_tool_the_proxy_runs_itself",
+        "one_reply_from_each_of_two_models",
         "responses_api",
         "messages_api",
     ],
@@ -744,3 +765,12 @@ def test_the_logs_of_a_restored_reply_keep_what_another_guardrail_hid_wherever_i
     logs: Final = _spend_rows(rig, marker)
     assert f"{HIDDEN_WORD} to {EMAIL_PLACEHOLDER}." in logs
     assert "Writing to" not in logs and EMAIL not in logs, logs
+
+
+def test_a_stream_another_guardrail_blocks_half_way_ends_with_its_message(rig: Rig) -> None:
+    marker: Final = _marker()
+
+    served: Final = _chat(rig, marker, f"Email {EMAIL}", [REPLY_BLOCKER, TOKEN_MAP], stream=True)
+
+    assert BLOCKED_REPLY in served.raw, served.raw
+    assert EMAIL not in served.raw + _spend_rows(rig, marker)

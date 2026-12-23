@@ -64,7 +64,7 @@ def test_a_value_restored_into_json_is_read_back_unchanged(value: str) -> None:
     assert json.loads(restored) == {"field": value, value: 1}
 
 
-@pytest.mark.parametrize("placeholder", ["\u27e8PERSON_1\u27e9", '<P "1">', "<P\\1>"])
+@pytest.mark.parametrize("placeholder", ["\u27e8PERSON_1\u27e9", "<NOM\u00c9_1>", '<P "1">', "<P\\1>"])
 @pytest.mark.parametrize("ascii_only", [True, False])
 def test_a_placeholder_json_has_to_escape_is_still_found_in_json(placeholder: str, ascii_only: bool) -> None:
     written: Final = json.dumps({"name": f"Dr. {placeholder}"}, ensure_ascii=ascii_only)
@@ -195,6 +195,15 @@ def test_a_token_map_is_not_kept_for_a_guardrail_without_a_slot() -> None:
     token_maps.keep("other", {"<EMAIL_1>": EMAIL})
     assert not token_maps.answered("other")
     assert not token_maps.restores_reply()
+
+
+def test_a_second_guardrail_entry_with_the_same_name_adds_to_the_token_map_of_the_first() -> None:
+    token_maps: Final = _open_for("pii")
+    assert _park(token_maps, "pii", {"<EMAIL_1>": EMAIL}) is None
+    token_maps.open_slot("pii")
+    assert token_maps.answered("pii")
+    assert _park(token_maps, "pii", {"<EMAIL_2>": "john@example.com"}) is None
+    assert _values(token_maps) == {"<EMAIL_1>": EMAIL, "<EMAIL_2>": "john@example.com"}
 
 
 def test_the_limit_covers_every_answer_of_one_request() -> None:

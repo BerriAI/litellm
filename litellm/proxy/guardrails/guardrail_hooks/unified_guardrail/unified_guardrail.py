@@ -204,6 +204,10 @@ def _runs_or_hides_tool_calls(data: Mapping[str, object]) -> bool:
     return unrestorable or bool(data.get("functions") or data.get("function_call"))
 
 
+def _asks_every_listed_model(data: Mapping[str, object]) -> bool:
+    return "," in str(data.get("model")) and not data.get("fastest_response")
+
+
 def _held_choices(held_chars_per_choice: Mapping[int, int]) -> frozenset[int]:
     return frozenset(idx for idx, held in held_chars_per_choice.items() if held > 0)
 
@@ -454,7 +458,7 @@ class UnifiedLLMGuardrails(CustomLogger):
             return
         if call_type != CallTypes.acompletion.value:
             return
-        if _runs_or_hides_tool_calls(data):
+        if _runs_or_hides_tool_calls(data) or _asks_every_listed_model(data):
             return
         events: Final = (GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call)
         if not all(guardrail.should_run_guardrail(data=data, event_type=event) is True for event in events):
@@ -471,8 +475,7 @@ class UnifiedLLMGuardrails(CustomLogger):
     async def restored_reply(
         self, response: object, request_data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
     ) -> object:
-        """The last thing the proxy does to a reply, so no other guardrail and no log reads the values of a token_map.
-        The success log and the response cache hold ``response`` itself, so the values go into a copy."""
+        """The success log and the response cache hold ``response`` itself, so the values go into a copy."""
         logging_obj: Final = request_data.get("litellm_logging_obj")
         token_maps: Final = token_maps_of(logging_obj)
         if not token_maps.restores_reply():
@@ -495,14 +498,14 @@ class UnifiedLLMGuardrails(CustomLogger):
         request_data: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth,
     ) -> AsyncGenerator[object, None]:
-        errors: Final[list[str]] = []  # mutable-ok: the error text another guardrail ended the stream with
+        block_frames: Final[list[str | bytes]] = []  # mutable-ok: what another guardrail ended the stream with
 
         async def chunks() -> AsyncGenerator[object, None]:
             async for item in stream:
-                if isinstance(item, str):
-                    errors.append(item)
-                    return
-                yield item
+                if isinstance(item, (str, bytes)):
+                    block_frames.append(item)
+                else:
+                    yield item
 
         restored_items: Final = self._run_incremental_transform_stream(
             guardrail_to_apply=_REPLY_RESTORER,
@@ -518,11 +521,11 @@ class UnifiedLLMGuardrails(CustomLogger):
         try:
             async with contextlib.aclosing(restored_items):
                 async for item in restored_items:
-                    if errors:
+                    if block_frames:
                         break
                     yield item
-            for error in errors:
-                yield error
+            for frame in block_frames:
+                yield frame
         finally:
             token_maps_of(request_data.get("litellm_logging_obj")).drop()
             await stream.aclose()

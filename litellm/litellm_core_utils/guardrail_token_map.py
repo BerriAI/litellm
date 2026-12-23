@@ -26,9 +26,9 @@ CONFLICTING_TOKEN_MAP: Final = (
 UNRESTORABLE_TOKEN_MAP: Final = (
     "the guardrail returned a token_map, which is only restored on proxy /chat/completions requests that run the "
     "guardrail in pre_call and post_call mode (not in a policy pipeline, with run_in_parallel, with "
-    "scan_raw_request or on a fallback model alone), use no legacy functions, custom tools or MCP tools with "
-    "require_approval: never, and set streaming_transform_mode: incremental_diff on the guardrail when they stream, "
-    "so the request was refused"
+    "scan_raw_request or on a fallback model alone), use no legacy functions, custom tools, comma-separated models or "
+    "MCP tools with require_approval: never, and set streaming_transform_mode: incremental_diff on the guardrail when "
+    "they stream, so the request was refused"
 )
 
 _HTML_SAFE: Final = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"})
@@ -147,7 +147,6 @@ class GuardrailTokenMaps:
         self._returned = MappingProxyType({guardrail_name: None, **self._returned})
 
     def merged(self, guardrail_name: str | None, returned: object) -> Mapping[str, str] | str:
-        """What to ``keep`` for this guardrail after it returned a token_map, or why the request has to be refused."""
         try:
             values: Final = _VALUES.validate_python(returned)
             _ = "".join(chain.from_iterable(values.items())).encode()

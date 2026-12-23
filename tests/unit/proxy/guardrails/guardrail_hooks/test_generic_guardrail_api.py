@@ -3387,11 +3387,13 @@ class TestTokenMap:
             input_type="request",
             logging_obj=log,
         )
+        kept_a_map: Final = token_maps_of(log).restores_reply()
         reply: Final = await guardrail.apply_guardrail(
             inputs={"texts": ["a reply"]}, request_data={}, input_type="response", logging_obj=log
         )
 
         assert sent_on["texts"] == [f"My email is {EMAIL}"]
+        assert not kept_a_map
         assert reply["texts"] == ["checked"]
         assert [received.get_nowait() for _ in range(received.qsize())] == ["request", "response"]
 

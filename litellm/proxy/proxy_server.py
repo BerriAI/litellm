@@ -10901,7 +10901,8 @@ async def async_data_generator(
         if needs_iterator_wrap
         else response
     )
-    restores_reply: Final = token_maps_of(request_data.get("litellm_logging_obj")).restores_reply()
+    stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed below
+    restores_reply: Final = token_maps_of(stream_logging_obj).restores_reply()
     stream_iterator: Final = (
         unified_guardrail.restored_stream(
             _through_chunk_hooks(guarded_stream, user_api_key_dict, request_data), request_data, user_api_key_dict
@@ -10939,7 +10940,6 @@ async def async_data_generator(
         # ``get_response_string`` work per chunk on every deployment that
         # happened to ship a streaming-iterator override (the default).
         needs_per_chunk_hook: Final = not restores_reply and proxy_logging_obj.needs_per_chunk_streaming_hook()
-        stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed below
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
         is_raw_sse_stream: Final = bool(request_data.get("_litellm_raw_sse_stream"))
         strip_stream_usage: Final = bool(request_data.get("_litellm_strip_stream_usage"))

@@ -1,7 +1,10 @@
 from collections.abc import Mapping
 from typing import ClassVar, Final, Literal
 
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import (
+    CustomGuardrail,
+    log_guardrail_information,  # pyright: ignore[reportUnknownVariableType]  # decorator is untyped upstream
+)
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.guardrail_token_map import TokenMap, restored_text, token_maps_of
 from litellm.types.utils import GenericGuardrailAPIInputs
@@ -24,11 +27,9 @@ def _with_restored_arguments(tool_call: object, token_map: TokenMap) -> object:
 
 
 class ReplyRestorer(CustomGuardrail):
-    """Stand-in handed to the endpoint translation in place of a guardrail service. It writes the values of the
-    request's token maps into the reply and records nothing about it."""
-
     records_own_guardrail_information: ClassVar[bool] = True
 
+    @log_guardrail_information
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,

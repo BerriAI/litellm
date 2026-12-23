@@ -3809,8 +3809,16 @@ class TestTokenMapReplies:
             ({}, {"tools": [{"type": "function", "function": {"name": "lookup_profile", "parameters": {}}}]}),
             ({}, {"tools": [{**MCP_TOOL, "require_approval": "always"}]}),
             ({}, {"n": 2}),
+            ({}, {"model": "first-model,second-model", "fastest_response": True}),
         ],
-        ids=["plain", "stream_with_incremental_diff", "tools", "mcp_tool_the_client_approves", "two_choices"],
+        ids=[
+            "plain",
+            "stream_with_incremental_diff",
+            "tools",
+            "mcp_tool_the_client_approves",
+            "two_choices",
+            "the_fastest_of_two_models",
+        ],
     )
     async def test_a_chat_request_keeps_the_token_map_and_goes_out_masked(
         self, params: dict[str, object], fields: dict[str, object]
@@ -3838,6 +3846,7 @@ class TestTokenMapReplies:
             ({}, {"function_call": "auto"}, "acompletion", CHAT_KEY),
             ({}, {"tools": [{"type": "custom", "custom": {"name": "shell"}}]}, "acompletion", CHAT_KEY),
             ({}, {"tools": [{**MCP_TOOL, "require_approval": "never"}]}, "acompletion", CHAT_KEY),
+            ({}, {"model": "first-model,second-model"}, "acompletion", CHAT_KEY),
             ({}, {}, "acompletion", UserAPIKeyAuth(api_key="test-key")),
             ({}, {}, "acompletion", UserAPIKeyAuth(api_key="test-key", request_route="/v1/files")),
             ({"event_hook": "pre_call"}, {}, "acompletion", CHAT_KEY),
@@ -3865,6 +3874,7 @@ class TestTokenMapReplies:
             "legacy_function_call",
             "custom_tool",
             "mcp_tool_the_proxy_runs_itself",
+            "one_reply_from_each_of_two_models",
             "unknown_route",
             "chat_record_of_an_uploaded_batch_file",
             "no_post_call_mode",
@@ -3979,6 +3989,23 @@ class TestTokenMapReplies:
                 )
 
         logged: Final = "\n".join(record.getMessage() for record in caplog.records)
+        assert "Processed output" in logged
+        assert EMAIL not in logged
+
+    @pytest.mark.asyncio
+    async def test_debug_logs_of_a_refused_stream_that_stops_early_never_show_the_real_value(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        refusal: Final = ModelResponseStream(
+            choices=[StreamingChoices(index=0, delta=Delta(refusal="I cannot do that"))]
+        )
+
+        with _debug_logs(caplog):
+            served: Final = await _served_stream(request, [_stream_chunk(f"Hello {PLACEHOLDER}"), refusal])
+
+        logged: Final = "\n".join(record.getMessage() for record in caplog.records)
+        assert EMAIL in "".join(map(_delta_text, served))
         assert "Processed output" in logged
         assert EMAIL not in logged
 
@@ -4183,21 +4210,31 @@ class TestTokenMapReplies:
         assert released_early
 
     @pytest.mark.asyncio
-    async def test_the_error_another_guardrail_ends_a_stream_with_reaches_the_client(self) -> None:
+    @pytest.mark.parametrize(
+        "block_frames",
+        [
+            ('data: {"error": {"message": "blocked"}}\n\n',),
+            (b'data: {"choices": [{"delta": {"content": "blocked"}}]}\n\n', b'data: {"choices": []}\n\n'),
+        ],
+        ids=["error_text", "encoded_block_message"],
+    )
+    async def test_what_another_guardrail_ends_a_blocked_stream_with_reaches_the_client(
+        self, block_frames: tuple[str | bytes, ...]
+    ) -> None:
         _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
-        error: Final = 'data: {"error": {"message": "blocked"}}\n\n'
 
         async def guarded() -> AsyncGenerator[object, None]:
             yield _stream_chunk(f"Writing to {PLACEHOLDER}")
             yield _tool_call_chunk(0, call_id="call_1", name="lookup_profile", arguments="{}")
-            yield error
+            for frame in block_frames:
+                yield frame
             yield _stream_chunk("never served", finish_reason="stop")
 
         served: Final = [item async for item in UnifiedLLMGuardrails().restored_stream(guarded(), request, CHAT_KEY)]
 
-        assert served[-1] == error
+        assert tuple(served[-len(block_frames) :]) == block_frames
         assert "never served" not in str(served)
-        assert not any(getattr(item, "choices", ()) and item.choices[0].delta.tool_calls for item in served[:-1])
+        assert not _streamed_tool_call_arguments(served[: -len(block_frames)])
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("read_to_the_end", [True, False], ids=["stream_ends", "client_disconnects"])
