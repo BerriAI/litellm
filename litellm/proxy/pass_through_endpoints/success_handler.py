@@ -1317,7 +1317,7 @@ class PassThroughEndpointLogging:
 
     def is_assemblyai_route(self, url_route: str):
         parsed_url: Final = urlparse(url_route)
-        if parsed_url.hostname == "api.assemblyai.com" or "/transcript" in parsed_url.path:
+        if parsed_url.hostname in ("api.assemblyai.com", "api.eu.assemblyai.com") or "/transcript" in parsed_url.path:
             return True
         return False
 
