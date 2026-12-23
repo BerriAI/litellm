@@ -3335,13 +3335,6 @@ async def update_team(
                 cache_keys=(AuthObject.team_alias(existing_team.team_alias).key,),
                 user_api_key_cache=user_api_key_cache,
             )
-        if destination_org is not None and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
-            await _auto_add_team_members_to_organization(
-                team=LiteLLM_TeamTable.model_validate(existing_team_row.model_dump()),
-                organization=destination_org,
-                prisma_client=prisma_client,
-            )
-        await sync_team_access_group_membership(prisma_client=prisma_client, team_id=team_row.team_id)
 
         if is_audit_logging_enabled():
             await _create_team_update_audit_log(
@@ -3352,6 +3345,14 @@ async def update_team(
                 user_api_key_dict=user_api_key_dict,
                 litellm_proxy_admin_name=litellm_proxy_admin_name,
             )
+
+        if destination_org is not None and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+            await _auto_add_team_members_to_organization(
+                team=LiteLLM_TeamTable.model_validate(existing_team_row.model_dump()),
+                organization=destination_org,
+                prisma_client=prisma_client,
+            )
+        await sync_team_access_group_membership(prisma_client=prisma_client, team_id=team_row.team_id)
 
         return {"team_id": team_row.team_id, "data": team_row}
     except Exception as e:
