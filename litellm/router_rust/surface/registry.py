@@ -61,7 +61,7 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost.shared.batch_rates import carries_half_of_its_real_time_rate
+from litellm.cost.shared.batch_rates import carries_half_of_its_real_time_rate, flat_batch_field
 from litellm.cost.shared.model_resolution import (
     base_model_declares_rates,
     base_model_for_pricing,
@@ -506,9 +506,10 @@ def _inherited_unset_prices(
         if value is not None
         and model_info.get(field) is None
         and field not in superseded
+        and not (sets_flat_input and _discounts_an_own_cache_rate(field, resolved, backend_entry))
         and not (
-            _discounts_an_own_cache_rate(field, resolved, backend_entry)
-            and (sets_flat_input or carries_half_of_its_real_time_rate(backend_entry, field))
+            _discounts_an_own_cache_rate(flat_batch_field(field), resolved, backend_entry)
+            and carries_half_of_its_real_time_rate(backend_entry, flat_batch_field(field))
         )
     }
 
