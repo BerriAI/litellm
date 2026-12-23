@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import IO, Optional, Union
 
 from litellm_proxy_extras._logging import logger
+from litellm_proxy_extras.lazy_prisma_types import PRISMA_CLI_WITH_DEFERRED_MODEL_TYPES
 
 try:
     from prisma import config as prisma_config
@@ -199,19 +200,24 @@ def prisma_cli_available() -> bool:
     return importlib.util.find_spec(PRISMA_CONSOLE_SCRIPT) is not None
 
 
-def resolve_prisma_argv(argv: Sequence[str]) -> tuple[str, ...]:
-    """Route a bare ``prisma`` command through ``python -m prisma`` when the console script is not on PATH.
+def _is_this_interpreters_script(script: str) -> bool:
+    return Path(script).parent == Path(sys.executable).parent
 
-    The console script and ``python -m prisma`` are the same entry point, but
-    only the module form survives an interpreter whose ``bin`` directory is
-    missing from PATH, which is how the proxy gets started under launchers and
-    init systems. Any other executable name is left untouched.
+
+def resolve_prisma_argv(argv: Sequence[str]) -> tuple[str, ...]:
+    """Route a bare ``prisma`` command through this interpreter, unless PATH names some other install's script.
+
+    The console script, ``python -m prisma``, and ``prisma.cli.main`` are the same entry point. Running it in this
+    interpreter survives a ``bin`` directory that is missing from PATH, which is how the proxy gets started under
+    launchers and init systems, and lets the command skip the generated model types it never reads, which otherwise
+    cost every Prisma command several seconds. Any other executable name is left untouched.
     """
     if not argv or argv[0] != PRISMA_CONSOLE_SCRIPT:
         return tuple(argv)
-    if shutil.which(PRISMA_CONSOLE_SCRIPT) is not None:
+    script = shutil.which(PRISMA_CONSOLE_SCRIPT)
+    if script is not None and not _is_this_interpreters_script(script):
         return tuple(argv)
-    return (sys.executable, "-m", PRISMA_CONSOLE_SCRIPT, *argv[1:])
+    return (sys.executable, "-c", PRISMA_CLI_WITH_DEFERRED_MODEL_TYPES, *argv[1:])
 
 
 def run_prisma(

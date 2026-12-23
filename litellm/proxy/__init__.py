@@ -1,10 +1,15 @@
 import importlib
 from types import ModuleType
+from typing import Final
 
 from . import *
-from ._lazy_prisma_types import defer_prisma_model_types
 
-defer_prisma_model_types()
+try:
+    _lazy_prisma_types: Final = importlib.import_module("litellm_proxy_extras.lazy_prisma_types")
+except ImportError:
+    pass
+else:
+    _lazy_prisma_types.defer_prisma_model_types()
 
 
 def __getattr__(name: str) -> ModuleType:

@@ -3,6 +3,8 @@ and running it costs seconds and hundreds of MB in every process that imports ``
 of that file, which ``prisma`` itself imports names from, and the per-model rest on the first lookup of any other
 name."""
 
+from __future__ import annotations
+
 import re
 import sys
 import threading
@@ -11,8 +13,6 @@ from importlib.machinery import ModuleSpec, PathFinder, SourceFileLoader
 from itertools import takewhile
 from types import ModuleType
 from typing import Final, final
-
-from typing_extensions import override
 
 _PRISMA_TYPES: Final = "prisma.types"
 _FIRST_MODEL_SECTION: Final = re.compile(r"# \w+ types\n")
@@ -26,7 +26,6 @@ def _shared_head(path: str) -> str | None:
 
 @final
 class _LazyPrismaTypesLoader(SourceFileLoader):
-    @override
     def exec_module(self, module: ModuleType) -> None:
         head: Final = _shared_head(self.path)
         if head is None:
@@ -66,6 +65,12 @@ class _LazyPrismaTypesFinder:
         if spec is not None and type(spec.loader) is SourceFileLoader:
             spec.loader = _LazyPrismaTypesLoader(spec.loader.name, spec.loader.path)
         return spec
+
+
+PRISMA_CLI_WITH_DEFERRED_MODEL_TYPES: Final = (
+    "import sys; from litellm_proxy_extras.lazy_prisma_types import defer_prisma_model_types; "
+    "defer_prisma_model_types(); from prisma.cli import main; sys.exit(main())"
+)
 
 
 def defer_prisma_model_types() -> None:

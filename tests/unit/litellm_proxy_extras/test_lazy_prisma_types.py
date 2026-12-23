@@ -4,7 +4,7 @@ from types import ModuleType
 
 import pytest
 
-from litellm.proxy._lazy_prisma_types import _LazyPrismaTypesLoader
+from litellm_proxy_extras.lazy_prisma_types import _LazyPrismaTypesLoader
 
 _GENERATED = """\
 Shared = "shared"

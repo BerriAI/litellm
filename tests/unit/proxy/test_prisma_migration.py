@@ -6,6 +6,7 @@ from typing import Final
 from unittest.mock import MagicMock, patch
 
 import pytest
+from litellm_proxy_extras.lazy_prisma_types import PRISMA_CLI_WITH_DEFERRED_MODEL_TYPES
 
 from litellm.proxy import prisma_migration
 
@@ -65,7 +66,12 @@ class TestPrismaMigration:
         with patch.dict(os.environ, {"PATH": str(empty_bin)}, clear=True):
             assert prisma_migration.main(can_generate=lambda: True) == 0
 
-        assert mock_subprocess_run.call_args.args[0] == (sys.executable, "-m", "prisma", "generate")
+        assert mock_subprocess_run.call_args.args[0] == (
+            sys.executable,
+            "-c",
+            PRISMA_CLI_WITH_DEFERRED_MODEL_TYPES,
+            "generate",
+        )
 
     @patch(
         "litellm.proxy.prisma_migration.subprocess.run"
