@@ -11,6 +11,7 @@ import sysconfig
 import time
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from types import FrameType
 from typing import Final, TextIO
 
 import click
@@ -50,6 +51,11 @@ REINSTALL_HINT: Final = (
 ROOT_UPGRADE_REFUSAL: Final = (
     "lite does not upgrade another user's install as root, since that user's later upgrades cannot replace the "
     "root-owned files it would leave. Run `lite update` without sudo"
+)
+UPGRADE_STILL_RUNNING: Final = (
+    f"A lite upgrade has been running for over {UPGRADE_TIMEOUT_SECONDS // 60} minutes, most likely on a slow "
+    "download, and carries on in the background. Try again later, or stop it with "
+    "`pkill -f 'uv tool upgrade litellm'`"
 )
 
 
@@ -99,7 +105,16 @@ def upgrade_lock(state_dir: Path, timeout: float = UPGRADE_TIMEOUT_SECONDS) -> B
     return FileLock(str(state_dir / UPGRADE_LOCK_NAME), timeout=timeout, mode=0o600)
 
 
-def acquire_announcing_any_wait(lock: BaseFileLock, announcement: str) -> None:
+def acquire_upgrade_lock(lock: BaseFileLock, announcement: str) -> None:
+    try:
+        _acquire_announcing_any_wait(lock, announcement)
+    except Timeout:
+        raise click.ClickException(UPGRADE_STILL_RUNNING)
+    except OSError as e:
+        raise click.ClickException(unusable_upgrade_lock_help(lock, e))
+
+
+def _acquire_announcing_any_wait(lock: BaseFileLock, announcement: str) -> None:
     try:
         lock.acquire(timeout=0)
     except Timeout:
@@ -448,6 +463,17 @@ def background_update(
             run(compile_files, _without_proxy_credentials(environ), state_dir, compile_timeout)
 
 
+def _interrupt(_signum: int, _frame: FrameType | None) -> None:
+    raise KeyboardInterrupt
+
+
+def _interrupt_on_hangup() -> None:
+    """The bytecode step runs in its own session, out of reach of a terminal that closes, so lite stops it itself,
+    as it does on Ctrl-C"""
+    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, _interrupt)
+
+
 @click.command()
 def update() -> None:
     """Upgrade lite to the latest release"""
@@ -462,17 +488,13 @@ def update() -> None:
     if unchangeable is not None:
         raise click.ClickException(unchangeable_install_help(prefix, unchangeable))
     lock: Final = upgrade_lock(state_dir)
-    try:
-        acquire_announcing_any_wait(lock, "Waiting for a lite upgrade that is already running to finish")
-    except Timeout:
-        raise click.ClickException("Another lite upgrade is still running, try again in a few minutes")
-    except OSError as e:
-        raise click.ClickException(unusable_upgrade_lock_help(lock, e))
+    acquire_upgrade_lock(lock, "Waiting for a lite upgrade that is already running to finish")
     try:
         returncode: Final = subprocess.run(command, env=package_manager_env(os.environ, prefix), check=False).returncode
         compile_files: Final = compile_command(prefix, os.environ) if returncode == 0 else None
         if compile_files is not None:
             ensure_private_dir(state_dir)
+            _interrupt_on_hangup()
             run_quietly(
                 compile_files, _without_proxy_credentials(os.environ), cwd=state_dir, timeout=COMPILE_TIMEOUT_SECONDS
             )

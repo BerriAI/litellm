@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import signal
 import subprocess
 import sys
 import sysconfig
@@ -23,6 +24,7 @@ from litellm.proxy.client.cli.commands.update import (
     CHECK_INTERVAL_SECONDS,
     MANUAL_UPGRADE_HINT,
     UpdateState,
+    acquire_upgrade_lock,
     background_update,
     latest_stable_version,
     notify_and_schedule_update,
@@ -32,6 +34,7 @@ from litellm.proxy.client.cli.commands.update import (
     schedule_update_check,
     update_state_path,
     upgrade_command,
+    upgrade_lock,
     write_state,
 )
 
@@ -537,6 +540,48 @@ def test_lite_update_says_it_is_waiting_for_an_upgrade_already_running_and_upgra
     assert result.exit_code == 0, result.output
     assert "Waiting for a lite upgrade that is already running to finish" in result.output
     assert upgrades.read_text() == "ran\n"
+
+
+def test_an_upgrade_still_running_when_the_wait_ends_comes_with_the_command_that_stops_it(tmp_path: Path):
+    with FileLock(str(tmp_path / "upgrade.lock")):
+        with pytest.raises(click.ClickException) as refusal:
+            acquire_upgrade_lock(upgrade_lock(tmp_path, timeout=0.2), "Waiting for a lite upgrade")
+    assert "pkill -f 'uv tool upgrade litellm'" in refusal.value.message
+
+
+LITE_UPDATE_WITH_A_SLOW_BYTECODE_STEP: Final = """
+import importlib, sys
+from litellm.proxy.client.cli import cli
+update = importlib.import_module("litellm.proxy.client.cli.commands.update")
+sys.prefix = sys.argv[1]
+update.compile_command = lambda prefix, environ: tuple(sys.argv[2:])
+cli(["update"])
+"""
+
+
+def test_closing_the_terminal_during_lite_updates_bytecode_step_stops_its_workers_and_frees_the_lock(tmp_path: Path):
+    _uv_in_home_recording_upgrades(tmp_path)
+    (tmp_path / ".litellm").mkdir(mode=0o700)
+    heartbeat: Final = tmp_path / "heartbeat"
+    step: Final = (sys.executable, "-c", STEP_WITH_A_WORKER, WORKER_HEARTBEAT, str(heartbeat))
+    lite: Final = subprocess.Popen(
+        (sys.executable, "-I", "-c", LITE_UPDATE_WITH_A_SLOW_BYTECODE_STEP, str(_tool_env(tmp_path, UNPINNED)), *step),
+        env={**os.environ, "HOME": str(tmp_path), "PATH": str(tmp_path / "empty")},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline: Final = time.monotonic() + 60
+    while not heartbeat.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    lite.send_signal(signal.SIGHUP)
+    lite.wait(30)
+    time.sleep(0.3)
+    last_beat: Final = heartbeat.read_text()
+    time.sleep(0.5)
+    assert heartbeat.read_text() == last_beat
+    with FileLock(str(tmp_path / ".litellm" / "upgrade.lock"), timeout=0):
+        pass
 
 
 @pytest.mark.parametrize(
