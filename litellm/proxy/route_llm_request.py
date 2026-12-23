@@ -2,8 +2,9 @@ import asyncio
 import hashlib
 import json
 import math
+import re
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -352,11 +353,67 @@ def spend_endpoint(call_type: str, metadata: Mapping[str, object]) -> str | None
 _AVAILABLE_MODELS_HINT: Final = "Call `/v1/models` to view available models for your key."
 
 
+_LOCAL_STR_TUPLE_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
+_LOCAL_STR_DICT_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def _extract_str_keys(value: object) -> tuple[str, ...]:
+    try:
+        return tuple(_LOCAL_STR_DICT_ADAPTER.validate_python(value).keys())
+    except ValidationError:
+        pass
+    try:
+        return _LOCAL_STR_TUPLE_ADAPTER.validate_python(value)
+    except ValidationError:
+        return ()
+
+
+def _unmatched_local_mode_model(
+    *,
+    requested_model: object,
+    default_deployment: object,
+    patterns: object,
+) -> str | None:
+    from litellm.proxy.local_mode import is_local_mode_enabled
+
+    if not is_local_mode_enabled() or default_deployment is not None or not isinstance(requested_model, str):
+        return None
+    if any(re.fullmatch(pattern, requested_model) for pattern in _extract_str_keys(patterns)):
+        return None
+    return requested_model
+
+
+def _sorted_string_names(names: object) -> tuple[str, ...]:
+    return tuple(sorted(_extract_str_keys(names)))
+
+
 class ProxyModelNotFoundError(HTTPException):
-    def __init__(self, route: str, model_name: str, retryable_with_model_read_through: bool = True):
+    def __init__(
+        self,
+        route: str,
+        model_name: str,
+        retryable_with_model_read_through: bool = True,
+        available_models: Sequence[str] | None = None,
+    ):
+        from litellm.proxy.local_mode import (
+            format_local_model_not_found_hint,
+            is_local_mode_enabled,
+        )
+
         self.retryable_with_model_read_through: Final = retryable_with_model_read_through
-        self.spend_log_error_message: Final = f"{route}: Invalid model name passed in. {_AVAILABLE_MODELS_HINT}"
-        detail: Final = {"error": f"{route}: Invalid model name passed in model={model_name}. {_AVAILABLE_MODELS_HINT}"}
+        use_local_hint: Final = available_models is not None and is_local_mode_enabled()
+        spend_msg: Final = (
+            format_local_model_not_found_hint(route, model_name, available_models)
+            if use_local_hint and available_models is not None
+            else f"{route}: Invalid model name passed in. {_AVAILABLE_MODELS_HINT}"
+        )
+        detail_msg: Final = (
+            spend_msg
+            if use_local_hint
+            else f"{route}: Invalid model name passed in model={model_name}. {_AVAILABLE_MODELS_HINT}"
+        )
+        self.spend_log_error_message: Final = spend_msg
+        detail: Final = {"error": detail_msg}
         super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
 
@@ -1397,6 +1454,22 @@ async def _route_request_single_attempt(
                 llm_router.settings().default_deployment is not None
                 or len(llm_router.registry().patterns().patterns) > 0
             ):
+                unmatched_local_model: Final = _unmatched_local_mode_model(
+                    requested_model=data["model"],  # pyright: ignore[reportUnknownArgumentType]  # legacy untyped data dict
+                    default_deployment=llm_router.settings().default_deployment,
+                    patterns=llm_router.registry().patterns().patterns,  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # legacy untyped router patterns
+                )
+                if unmatched_local_model is not None:
+                    local_route_name: Final = ROUTE_ENDPOINT_MAPPING.get(route_type, route_type)
+                    available_names: Final = _sorted_string_names(
+                        router_model_names  # pyright: ignore[reportUnknownArgumentType]  # legacy router_model_names union
+                    )
+                    raise ProxyModelNotFoundError(
+                        route=local_route_name,
+                        model_name=unmatched_local_model,
+                        retryable_with_model_read_through=False,
+                        available_models=available_names,
+                    )
                 return _named_endpoint(llm_router, route_type)(**data)
             elif data["model"] in llm_router.registry().names(kind="deployment_names"):
                 # Only match deployment_names if no wildcard matched

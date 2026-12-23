@@ -1354,7 +1354,12 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     default=False,
     help="Use prisma db push instead of prisma migrate for database schema updates",
 )
-@click.option("--local", is_flag=True, default=False, help="no-op, kept for backwards compatibility")
+@click.option(
+    "--local",
+    is_flag=True,
+    default=False,
+    help="Zero-config DB-free local mode on 127.0.0.1: auto-discovers provider API keys in env and local Ollama models.",
+)
 @click.option(
     "--skip_server_startup",
     is_flag=True,
@@ -1636,6 +1641,51 @@ def run_server(
             max_request_header_size=max_request_header_size,
         )
         return
+
+    if local and not utility_command and not skip_server_startup:
+        from litellm.proxy.local_mode import (
+            DEFAULT_LOCAL_HOST,
+            LOCAL_MODE_ENV_VAR,
+            LOCAL_MODE_IGNORED_DB_ENV_VARS,
+            LocalModeError,
+            discover_local_providers,
+            format_local_banner,
+            generate_ephemeral_local_token,
+            is_loopback_host,
+            validate_local_host,
+            write_ephemeral_local_config,
+            write_local_proxy_rendezvous,
+        )
+
+        host_source: Final = ctx.get_parameter_source("host")
+        if host_source is click.core.ParameterSource.DEFAULT:
+            host = DEFAULT_LOCAL_HOST  # rebind-ok: --local defaults bind address to loopback
+        master_key_env: Final = os.environ.get("LITELLM_MASTER_KEY")
+        try:
+            validate_local_host(host, master_key_env)
+        except LocalModeError as err:
+            raise click.ClickException(str(err)) from None
+
+        resolved_local_port: Final = ProxyInitializationHelpers.serving_port(port)
+        port = resolved_local_port  # rebind-ok: resolve serving port before writing rendezvous
+        if ProxyInitializationHelpers.is_port_in_use(port):
+            raise click.ClickException(f"Port {port} is already in use.")
+
+        os.environ[LOCAL_MODE_ENV_VAR] = "true"
+        has_explicit_master_key: Final = bool(master_key_env and master_key_env.strip())
+        local_banner_api_key: Final[str | None] = None if has_explicit_master_key else generate_ephemeral_local_token()
+        if local_banner_api_key is not None and is_loopback_host(host):
+            os.environ["LITELLM_MASTER_KEY"] = local_banner_api_key
+            write_local_proxy_rendezvous(host=host, port=port, token=local_banner_api_key)
+        if config is None:
+            for db_env_var in LOCAL_MODE_IGNORED_DB_ENV_VARS:
+                os.environ.pop(db_env_var, None)
+            try:
+                discovery: Final = discover_local_providers(os.environ)
+                config = str(write_ephemeral_local_config(discovery))  # rebind-ok: --local generates ephemeral config
+            except LocalModeError as err:
+                raise click.ClickException(str(err)) from None
+            click.echo(format_local_banner(discovery, host=host, port=port, api_key=local_banner_api_key))
 
     from pydantic import ValidationError
 

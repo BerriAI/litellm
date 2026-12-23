@@ -1079,13 +1079,13 @@ class TestProxyInitializationHelpers:
             }
 
             # --- skip startup ---
-            result = runner.invoke(run_server, ["--local", "--skip_server_startup"])
+            result = runner.invoke(run_server, ["--skip_server_startup"])
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
             assert "Skipping server startup" in result.output
             mock_uvicorn_run.assert_not_called()
 
-            result = runner.invoke(run_server, ["--local", "--skip_server_startup", "--telemetry", "False"])
+            result = runner.invoke(run_server, ["--skip_server_startup", "--telemetry", "False"])
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
             assert "Skipping server startup" in result.output
             assert "telemetry" not in runner.invoke(run_server, ["--help"]).output
@@ -1094,7 +1094,7 @@ class TestProxyInitializationHelpers:
             # --- normal startup ---
             mock_uvicorn_run.reset_mock()
 
-            result = runner.invoke(run_server, ["--local"])
+            result = runner.invoke(run_server, [])
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
             mock_uvicorn_run.assert_called_once()
@@ -1168,13 +1168,13 @@ class TestProxyInitializationHelpers:
                 "port": 8000,
             }
 
-            result = runner.invoke(run_server, ["--local", "--limit_concurrency", "250"])
+            result = runner.invoke(run_server, ["--limit_concurrency", "250"])
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
             mock_uvicorn_run.assert_called_once()
             assert mock_uvicorn_run.call_args.kwargs.get("limit_concurrency") == 250
 
             mock_uvicorn_run.reset_mock()
-            result = runner.invoke(run_server, ["--local"])
+            result = runner.invoke(run_server, [])
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
             mock_uvicorn_run.assert_called_once()
             assert "limit_concurrency" not in mock_uvicorn_run.call_args.kwargs
@@ -1183,7 +1183,7 @@ class TestProxyInitializationHelpers:
                 mock_uvicorn_run.reset_mock()
                 result = runner.invoke(
                     run_server,
-                    ["--local", "--limit_concurrency", invalid_value],
+                    ["--limit_concurrency", invalid_value],
                 )
                 assert result.exit_code == 2
                 assert "Invalid value for '--limit_concurrency'" in result.output
@@ -1257,7 +1257,7 @@ class TestProxyInitializationHelpers:
 
             result = runner.invoke(
                 run_server,
-                ["--local", "--host", "127.0.0.1", "--port", "4000", "--prometheus_metrics_port", "4001"],
+                ["--host", "127.0.0.1", "--port", "4000", "--prometheus_metrics_port", "4001"],
             )
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
             mock_popen.assert_called_once()
@@ -1273,7 +1273,7 @@ class TestProxyInitializationHelpers:
             mock_popen.return_value = MagicMock(pid=4243, **{"poll.return_value": 1})
             result = runner.invoke(
                 run_server,
-                ["--local", "--port", "4000", "--prometheus_metrics_port", "4001"],
+                ["--port", "4000", "--prometheus_metrics_port", "4001"],
             )
             assert result.exit_code == 1, f"exit_code={result.exit_code}, output={result.output}"
             assert "Prometheus metrics server exited with code 1 before serving 0.0.0.0:4001" in result.output
@@ -1281,7 +1281,7 @@ class TestProxyInitializationHelpers:
 
             mock_popen.reset_mock()
             mock_uvicorn_run.reset_mock()
-            result = runner.invoke(run_server, ["--local"])
+            result = runner.invoke(run_server, [])
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
             mock_popen.assert_not_called()
             mock_uvicorn_run.assert_called_once()
@@ -1289,14 +1289,14 @@ class TestProxyInitializationHelpers:
             mock_uvicorn_run.reset_mock()
             result = runner.invoke(
                 run_server,
-                ["--local", "--port", "4000", "--prometheus_metrics_port", "4000"],
+                ["--port", "4000", "--prometheus_metrics_port", "4000"],
             )
             assert result.exit_code == 2
             assert "--prometheus_metrics_port must differ from --port" in result.output
             mock_popen.assert_not_called()
             mock_uvicorn_run.assert_not_called()
 
-            result = runner.invoke(run_server, ["--local", "--prometheus_metrics_port", "0"])
+            result = runner.invoke(run_server, ["--prometheus_metrics_port", "0"])
             assert result.exit_code == 2
             assert "Invalid value for '--prometheus_metrics_port'" in result.output
             mock_popen.assert_not_called()
@@ -1379,7 +1379,7 @@ class TestProxyInitializationHelpers:
 
             result = runner.invoke(
                 run_server,
-                ["--local", "--config", "test-config.yaml", "--skip_server_startup"],
+                ["--config", "test-config.yaml", "--skip_server_startup"],
             )
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
@@ -1498,7 +1498,7 @@ class TestProxyInitializationHelpers:
 
             result = runner.invoke(
                 run_server,
-                ["--local", "--config", "test-config.yaml", "--skip_server_startup"],
+                ["--config", "test-config.yaml", "--skip_server_startup"],
             )
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
@@ -1609,7 +1609,7 @@ class TestProxyInitializationHelpers:
 
             result = runner.invoke(
                 run_server,
-                ["--local", "--config", "test-config.yaml", "--skip_server_startup"],
+                ["--config", "test-config.yaml", "--skip_server_startup"],
             )
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
@@ -1696,7 +1696,7 @@ class TestProxyInitializationHelpers:
 
             result = runner.invoke(
                 run_server,
-                ["--local", "--config", "test-config.yaml", "--skip_server_startup"],
+                ["--config", "test-config.yaml", "--skip_server_startup"],
             )
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
@@ -1769,7 +1769,7 @@ class TestProxyInitializationHelpers:
 
             result = runner.invoke(
                 run_server,
-                ["--local", "--config", "test-config.yaml", "--skip_server_startup"],
+                ["--config", "test-config.yaml", "--skip_server_startup"],
             )
 
             assert isinstance(result.exception, ValueError), f"exit_code={result.exit_code}, output={result.output}"
@@ -1813,7 +1813,7 @@ class TestProxyInitializationHelpers:
                 "host": "localhost",
                 "port": 8000,
             }
-            result = runner.invoke(run_server, ["--local", "--skip_server_startup"])
+            result = runner.invoke(run_server, ["--skip_server_startup"])
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
             mock_proxy_module.save_worker_config.assert_called_once()
             call_kwargs = mock_proxy_module.save_worker_config.call_args[1]
@@ -1868,7 +1868,7 @@ class TestProxyInitializationHelpers:
                 "timeout_keep_alive": 30,
             }
 
-            result = runner.invoke(run_server, ["--local", "--keepalive_timeout", "30"])
+            result = runner.invoke(run_server, ["--keepalive_timeout", "30"])
 
             assert result.exit_code == 0
             mock_get_args.assert_called_once_with(
@@ -1933,7 +1933,7 @@ class TestProxyInitializationHelpers:
                 "port": 8000,
             }
 
-            result: Final = runner.invoke(run_server, ["--local", "--timeout_worker_healthcheck", "15"])
+            result: Final = runner.invoke(run_server, ["--timeout_worker_healthcheck", "15"])
 
             assert result.exit_code == 0
             mock_get_args.assert_called_once_with(
@@ -1987,7 +1987,7 @@ class TestProxyInitializationHelpers:
                 "port": 8000,
             }
 
-            result: Final = runner.invoke(run_server, ["--local", "--max_requests_before_restart", "123"])
+            result: Final = runner.invoke(run_server, ["--max_requests_before_restart", "123"])
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
             mock_run_with_recycling.assert_called_once()
@@ -2033,7 +2033,6 @@ class TestProxyInitializationHelpers:
             result = runner.invoke(
                 run_server,
                 [
-                    "--local",
                     "--max_requests_before_restart",
                     "1000",
                     "--max_requests_before_restart_jitter",
@@ -2085,7 +2084,6 @@ class TestProxyInitializationHelpers:
             result = runner.invoke(
                 run_server,
                 [
-                    "--local",
                     "--run_gunicorn",
                     "--max_requests_before_restart",
                     "900",
@@ -2169,7 +2167,7 @@ class TestProxyInitializationHelpers:
                 "port": 8000,
             }
 
-            result: Final = runner.invoke(run_server, ["--local", "--max_requests_before_restart", "123"])
+            result: Final = runner.invoke(run_server, ["--max_requests_before_restart", "123"])
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
             assert "--max_requests_before_restart 123 with --num_workers 1" in result.output
@@ -2212,7 +2210,7 @@ class TestProxyInitializationHelpers:
 
             result = runner.invoke(
                 run_server,
-                ["--local", "--num_workers", "2", "--max_requests_before_restart", "123"],
+                ["--num_workers", "2", "--max_requests_before_restart", "123"],
             )
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
@@ -2254,7 +2252,7 @@ class TestProxyInitializationHelpers:
 
             result = runner.invoke(
                 run_server,
-                ["--local", "--run_gunicorn", "--max_requests_before_restart", "123"],
+                ["--run_gunicorn", "--max_requests_before_restart", "123"],
             )
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
@@ -2298,7 +2296,7 @@ class TestProxyInitializationHelpers:
 
             result = runner.invoke(
                 run_server,
-                ["--local", "--run_hypercorn", "--max_requests_before_restart", "5"],
+                ["--run_hypercorn", "--max_requests_before_restart", "5"],
             )
 
             assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
@@ -2713,7 +2711,7 @@ class TestProxyInitializationHelpers:
                 }
 
                 # Test with no config parameter (config=None)
-                result = runner.invoke(run_server, ["--local"])
+                result = runner.invoke(run_server, [])
 
                 assert result.exit_code == 0, (
                     f"run_server failed with exit_code={result.exit_code}, "
@@ -2727,7 +2725,7 @@ class TestProxyInitializationHelpers:
                 mock_uvicorn_run.reset_mock()
 
                 # Test with explicit --config None (should behave the same)
-                result = runner.invoke(run_server, ["--local", "--config", "None"])
+                result = runner.invoke(run_server, ["--config", "None"])
 
                 assert result.exit_code == 0, (
                     f"run_server failed with exit_code={result.exit_code}, "
@@ -2776,26 +2774,26 @@ class TestQueryEngineReaperWiring:
         return result, mock_uvicorn_run, mock_start_reaper
 
     def test_multi_worker_uvicorn_starts_reaper(self):
-        result, mock_uvicorn_run, mock_start_reaper = self._invoke_run_server(["--local", "--num_workers", "2"])
+        result, mock_uvicorn_run, mock_start_reaper = self._invoke_run_server(["--num_workers", "2"])
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
         mock_uvicorn_run.assert_called_once()
         mock_start_reaper.assert_called_once()
 
     def test_single_worker_uvicorn_does_not_start_reaper(self):
-        result, mock_uvicorn_run, mock_start_reaper = self._invoke_run_server(["--local", "--num_workers", "1"])
+        result, mock_uvicorn_run, mock_start_reaper = self._invoke_run_server(["--num_workers", "1"])
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
         mock_uvicorn_run.assert_called_once()
         mock_start_reaper.assert_not_called()
 
     def test_num_workers_env_var_sets_uvicorn_workers(self):
-        result, mock_uvicorn_run, _ = self._invoke_run_server(["--local"], env={"NUM_WORKERS": "3"})
+        result, mock_uvicorn_run, _ = self._invoke_run_server([], env={"NUM_WORKERS": "3"})
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
         mock_uvicorn_run.assert_called_once()
         assert mock_uvicorn_run.call_args.kwargs["workers"] == 3
 
     def test_num_workers_flag_beats_env_var(self):
         result, mock_uvicorn_run, _ = self._invoke_run_server(
-            ["--local", "--num_workers", "2"], env={"NUM_WORKERS": "3"}
+            ["--num_workers", "2"], env={"NUM_WORKERS": "3"}
         )
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
         mock_uvicorn_run.assert_called_once()
@@ -2881,7 +2879,7 @@ class TestRunServerDbSetup:
 
             # Test 1: Without --use_prisma_db_push flag (default behavior)
             # use_prisma_db_push should be False (default), so use_migrate should be True
-            run_server.main(["--local", "--skip_server_startup"], standalone_mode=False)
+            run_server.main(["--skip_server_startup"], standalone_mode=False)
             mock_setup_database.assert_called_with(use_migrate=True, use_v2_resolver=True)
 
             # Reset mocks
@@ -2892,7 +2890,7 @@ class TestRunServerDbSetup:
             # Test 2: With --use_prisma_db_push flag set
             # use_prisma_db_push should be True, so use_migrate should be False
             run_server.main(
-                ["--local", "--skip_server_startup", "--use_prisma_db_push"],
+                ["--skip_server_startup", "--use_prisma_db_push"],
                 standalone_mode=False,
             )
             mock_setup_database.assert_called_with(use_migrate=False, use_v2_resolver=True)
@@ -2956,7 +2954,7 @@ class TestRunServerDbSetup:
                 "port": 8000,
             }
 
-            run_server.main(["--local", "--skip_server_startup"], standalone_mode=False)
+            run_server.main(["--skip_server_startup"], standalone_mode=False)
 
         assert "prisma CLI is neither on PATH" not in capsys.readouterr().out
         mock_setup_database.assert_called_once_with(use_migrate=True, use_v2_resolver=True)
@@ -3007,7 +3005,7 @@ class TestRunServerDbSetup:
             patch.object(prisma_toolchain.importlib.util, "find_spec", side_effect=hide_prisma),
             pytest.raises(SystemExit) if exits else nullcontext() as exit_info,
         ):
-            run_server.main(["--local", "--skip_server_startup"], standalone_mode=False)
+            run_server.main(["--skip_server_startup"], standalone_mode=False)
 
         out = capsys.readouterr().out
         if exits:
@@ -3057,7 +3055,7 @@ class TestRunServerDbSetup:
             ),
             pytest.raises(SystemExit) as exit_info,
         ):
-            run_server.main(["--local", "--skip_server_startup"], standalone_mode=False)
+            run_server.main(["--skip_server_startup"], standalone_mode=False)
 
         error: Final = capsys.readouterr().err
         assert exit_info.value.code == 1
@@ -3114,7 +3112,7 @@ class TestRunServerDbSetup:
             }
 
             with pytest.raises(SystemExit) as exc_info:
-                run_server.main(["--local", "--skip_server_startup"], standalone_mode=False)
+                run_server.main(["--skip_server_startup"], standalone_mode=False)
             assert exc_info.value.code == 1
             mock_setup_database.assert_called_once_with(use_migrate=True, use_v2_resolver=True)
 
@@ -3162,7 +3160,7 @@ class TestRunServerDbSetup:
             ),
         ):
             with pytest.raises(SystemExit) as exc_info:
-                run_server.main(["--local", "--skip_server_startup"], standalone_mode=False)
+                run_server.main(["--skip_server_startup"], standalone_mode=False)
             assert exc_info.value.code == 1
             mock_setup_database.assert_not_called()
         err: Final = capsys.readouterr().err
@@ -3218,7 +3216,7 @@ class TestRunServerDbSetup:
                 },
             ),
         ):
-            run_server.main(["--local", "--skip_server_startup"], standalone_mode=False)
+            run_server.main(["--skip_server_startup"], standalone_mode=False)
 
         mock_setup_database.assert_called_once_with(use_migrate=True, use_v2_resolver=True)
         assert "--use_v2_migration_resolver is deprecated" not in capsys.readouterr().out
@@ -3261,7 +3259,7 @@ class TestRunServerDbSetup:
                 {"proxy_server": mock_proxy_module, "litellm.proxy.proxy_server": mock_proxy_module},
             ),
         ):
-            run_server.main(["--local", "--skip_server_startup", "--use_v2_migration_resolver"], standalone_mode=False)
+            run_server.main(["--skip_server_startup", "--use_v2_migration_resolver"], standalone_mode=False)
 
         mock_setup_database.assert_called_once_with(use_migrate=True, use_v2_resolver=True)
         assert "--use_v2_migration_resolver is deprecated and has no effect" in capsys.readouterr().out
@@ -3269,9 +3267,9 @@ class TestRunServerDbSetup:
     @pytest.mark.parametrize(
         ("arguments", "environment", "warned"),
         (
-            (("--local", "--skip_server_startup", "--enforce_prisma_migration_check"), {}, True),
-            (("--local", "--skip_server_startup"), {"ENFORCE_PRISMA_MIGRATION_CHECK": "true"}, False),
-            (("--local", "--skip_server_startup"), {"ENFORCE_PRISMA_MIGRATION_CHECK": "false"}, False),
+            (("--skip_server_startup", "--enforce_prisma_migration_check"), {}, True),
+            (("--skip_server_startup",), {"ENFORCE_PRISMA_MIGRATION_CHECK": "true"}, False),
+            (("--skip_server_startup",), {"ENFORCE_PRISMA_MIGRATION_CHECK": "false"}, False),
         ),
         ids=("cli-flag", "env-true", "env-false"),
     )
@@ -3373,7 +3371,7 @@ class TestRunServerDbSetup:
             ),
         ):
             run_server.main(
-                ["--local", "--skip_server_startup", "--enforce_prisma_migration_check"],
+                ["--skip_server_startup", "--enforce_prisma_migration_check"],
                 standalone_mode=False,
             )
 
@@ -3457,7 +3455,6 @@ class TestRunServerDbSetup:
         ):
             run_server.main(
                 [
-                    "--local",
                     "--skip_server_startup",
                     "--use_legacy_migration_resolver",
                 ],
@@ -3469,9 +3466,9 @@ class TestRunServerDbSetup:
     @pytest.mark.parametrize(
         ("arguments", "migrated", "exits", "waits_for_the_build"),
         (
-            (("--local", "--skip_server_startup"), True, True, True),
-            (("--local",), True, False, False),
-            (("--local",), False, True, False),
+            (("--skip_server_startup",), True, True, True),
+            ((), True, False, False),
+            ((), False, True, False),
         ),
         ids=("migration-job", "serving-proxy", "serving-proxy-whose-migrations-failed"),
     )
@@ -3906,7 +3903,7 @@ def _run_server_and_capture_urls(
         patch("litellm.proxy.db.check_migration.check_prisma_schema_diff"),
     ):
         run_server.main(
-            ["--config", config_path, "--local", "--skip_server_startup", *extra_args],
+            ["--config", config_path, "--skip_server_startup", *extra_args],
             standalone_mode=False,
         )
         return {k: os.environ[k] for k in _CAPTURED_DB_ENV_VARS if k in os.environ}
@@ -4458,7 +4455,7 @@ class TestTokenAuthCliFlags:
         return result, database_url, toggle
 
     def test_azure_flag_assembles_a_token_bearing_database_url(self):
-        result, database_url, toggle = self._invoke_with_azure_host(["--local", "--azure_postgresql_auth"])
+        result, database_url, toggle = self._invoke_with_azure_host(["--azure_postgresql_auth"])
 
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
         assert database_url is not None
@@ -4467,7 +4464,7 @@ class TestTokenAuthCliFlags:
         assert toggle == "True"
 
     def test_without_the_flag_no_token_is_minted(self):
-        result, database_url, toggle = self._invoke_with_azure_host(["--local"])
+        result, database_url, toggle = self._invoke_with_azure_host([])
 
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
         assert "ENTRA_TOKEN" not in (database_url or "")
@@ -4772,7 +4769,7 @@ class TestJsonLogsConfigReachesSpawnedWorkers:
             patch("atexit.register"),
             patch("litellm.turn_on_json"),  # test-quality-ok: it swaps every logger handler in this pytest worker
         ):
-            run_server.main([*config_args, "--local", "--skip_server_startup"], standalone_mode=False)
+            run_server.main([*config_args, "--skip_server_startup"], standalone_mode=False)
             return os.environ.get(name)
 
     def test_json_logs_true_exports_json_logs_to_spawned_workers(
@@ -5381,7 +5378,7 @@ def test_uvicorn_serves_the_effective_keepalive_timeout(
         monkeypatch.setenv("KEEPALIVE_TIMEOUT", env_timeout)
 
     with patch("uvicorn.run") as serve:
-        result: Final = CliRunner().invoke(run_server, ["--local", "--port", "45999", *argv])
+        result: Final = CliRunner().invoke(run_server, ["--port", "45999", *argv])
 
     assert result.exit_code == 0, result.output
     serve.assert_called_once()
