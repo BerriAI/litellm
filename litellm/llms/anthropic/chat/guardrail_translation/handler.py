@@ -1551,6 +1551,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                         model=model,
                         llm_provider="anthropic",
                         rewrites_tool_use_ids=False,
+                        drops_final_thinking=False,
                     )
                 )
 

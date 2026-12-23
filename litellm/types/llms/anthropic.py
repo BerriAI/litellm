@@ -3,7 +3,7 @@ from enum import Enum
 from typing import Final, Literal, TypeAlias
 
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
-from pydantic import ConfigDict, NonNegativeInt, TypeAdapter, ValidationError
+from pydantic import ConfigDict, JsonValue, NonNegativeInt, PositiveInt, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -283,6 +283,7 @@ class AnthropicMessagesTextParam(TypedDict, total=False):
     text: Required[str]
     cache_control: dict | ChatCompletionCachedContent | None
     prompt_cache_breakpoint: ReadOnly[PromptCacheBreakpoint]
+    citations: ReadOnly[Sequence[Mapping[str, JsonValue]]]
 
 
 class AnthropicSearchResultParam(TypedDict, total=False):
@@ -829,6 +830,16 @@ class AnthropicResponseContentBlockWebSearchToolResult(LiteLLMBaseModel):
     type: Literal["web_search_tool_result"]
     tool_use_id: str
     content: Sequence[Mapping[str, object]] | Mapping[str, object]
+
+
+class AnthropicContentBlockOrderEntry(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+    id: str | None = None
+    tool_use_id: str | None = None
+    length: NonNegativeInt | None = None
+    citation_count: PositiveInt | None = None
 
 
 class AnthropicResponseUsageBlock(LiteLLMBaseModel):

@@ -5,6 +5,7 @@ Tests the handler's ability to process streaming output for Anthropic Messages A
 with guardrail transformations, specifically testing edge cases with empty choices.
 """
 
+import itertools
 import json
 import logging
 import re
@@ -2780,6 +2781,37 @@ class StructuredMessagesRewritingGuardrail(CustomGuardrail):
             json.loads(json.dumps(message).replace("POISON", "[BLOCKED]")) for message in structured
         ]
         return inputs
+
+
+@pytest.mark.asyncio
+async def test_structured_write_back_keeps_thinking_that_ends_an_earlier_assistant_message():
+    data = {
+        "model": "claude-haiku-4-5",
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "messages": [
+            {"role": "user", "content": "add 2 and 2 with the calculator"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "call it", "signature": "sig-tool"}]},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "tu1", "name": "calc", "input": {"expr": "2+2"}}],
+            },
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "4"}]},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "it is 4", "signature": "sig-answer"}]},
+            {"role": "user", "content": "now double it"},
+        ],
+    }
+
+    await AnthropicMessagesHandler().process_input_messages(
+        data=data, guardrail_to_apply=StructuredMessagesRewritingGuardrail()
+    )
+
+    assistant_blocks = itertools.chain.from_iterable(
+        message["content"] for message in data["messages"] if message["role"] == "assistant"
+    )
+    assert [block["signature"] for block in assistant_blocks if block["type"] == "thinking"] == [
+        "sig-tool",
+        "sig-answer",
+    ]
 
 
 class TestAnthropicMessagesScanOnlyToolResults:

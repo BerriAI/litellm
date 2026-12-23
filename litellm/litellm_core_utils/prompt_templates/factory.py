@@ -1,5 +1,7 @@
 import base64
+import bisect
 import copy
+import functools
 import hashlib
 import itertools
 import json
@@ -24,7 +26,7 @@ from typing import (
     overload,
 )
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, TypeAdapter, ValidationError, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, JsonValue, TypeAdapter, ValidationError, model_validator
 from pydantic_core import ErrorDetails, PydanticCustomError
 
 import litellm
@@ -2442,6 +2444,15 @@ def _last_block_id_among(blocks: Sequence[Mapping[str, object]], ids: frozenset[
     return next(block_id for block in reversed(blocks) if (block_id := _block_id(block)) in ids)
 
 
+def _paused_turn_dropped_ids(
+    tool_invokes: Sequence[_AnthropicToolInvokeItem], *, is_final_message: bool
+) -> frozenset[object]:
+    unrun_ids: Final = _paused_server_tool_use_ids(tool_invokes)
+    if not (unrun_ids and is_final_message):
+        return unrun_ids
+    return unrun_ids - frozenset((_last_block_id_among(tool_invokes, unrun_ids),))
+
+
 def _paused_turn_replay(
     tool_invokes: Sequence[_AnthropicToolInvokeItem],
     thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
@@ -2451,12 +2462,9 @@ def _paused_turn_replay(
     tuple[_AnthropicToolInvokeItem, ...],
     tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
 ]:
-    unrun_ids: Final = _paused_server_tool_use_ids(tool_invokes)
-    if not unrun_ids:
+    if not _paused_server_tool_use_ids(tool_invokes):
         return tuple(tool_invokes), tuple(thinking_blocks)
-    dropped_ids: Final = (
-        unrun_ids - frozenset((_last_block_id_among(tool_invokes, unrun_ids),)) if is_final_message else unrun_ids
-    )
+    dropped_ids: Final = _paused_turn_dropped_ids(tool_invokes, is_final_message=is_final_message)
     return tuple(block for block in tool_invokes if _block_id(block) not in dropped_ids), ()
 
 
@@ -3526,6 +3534,55 @@ def _without_repeated_thinking(
     )
 
 
+def _cannot_end_a_final_assistant_message(block: object) -> bool:
+    match _dict_block(block):
+        case {"type": "thinking" | "redacted_thinking"}:
+            return True
+        case _:
+            return _is_empty_text_block(block)
+
+
+def _without_unsendable_ending(blocks: Sequence[_Replayed], drops_thinking: bool) -> tuple[_Replayed, ...]:
+    unsendable_ending: Final = _cannot_end_a_final_assistant_message if drops_thinking else _is_empty_text_block
+    unsendable: Final = sum(1 for _ in itertools.takewhile(unsendable_ending, reversed(blocks)))
+    return tuple(blocks[: len(blocks) - unsendable])
+
+
+def _cache_control_of(block: object) -> object:
+    fields: Final = _dict_block(block)
+    return None if fields is None else fields.get("cache_control")
+
+
+def _accepts_cache_control(block: object) -> bool:
+    match _dict_block(block):
+        case None | {"type": "thinking" | "redacted_thinking"}:
+            return False
+        case _:
+            return True
+
+
+def _with_breakpoint(block: _Replayed, source: Mapping[str, object]) -> _Replayed:
+    fields: Final = _dict_block(block)
+    if fields is None:
+        return block
+    return cast(  # cast-ok: a copy of the same block with cache_control added
+        _Replayed,
+        add_cache_control_to_content(anthropic_content_element=dict(fields), original_content_element=source),
+    )
+
+
+def _final_assistant_blocks(blocks: Sequence[_Replayed], drops_thinking: bool) -> tuple[_Replayed, ...]:
+    kept: Final = _without_unsendable_ending(blocks, drops_thinking)
+    dropped_breakpoint: Final = next(
+        (fields for fields in map(_dict_block, reversed(blocks[len(kept) :])) if _cache_control_of(fields) is not None),
+        None,
+    )
+    target: Final = next((index for index in reversed(range(len(kept))) if _accepts_cache_control(kept[index])), None)
+    if dropped_breakpoint is None or target is None or _cache_control_of(kept[target]) is not None:
+        return kept
+    return (*kept[:target], _with_breakpoint(kept[target], dropped_breakpoint), *kept[target + 1 :])
+
+
 def _interleave(
     content: Sequence[_Replayed],
     before: Mapping[int, Sequence[_Replayed]],
@@ -3546,6 +3603,320 @@ def _thinking_in_replay_order(
         for item in _with_missing_thinking_blocks(content_items, thinking_blocks or ())
         if (block := _as_thinking_block(item)) is not None
     )
+
+
+_CONTENT_BLOCK_ORDER: Final = TypeAdapter(tuple[AnthropicContentBlockOrderEntry, ...])
+_THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
+
+
+def _recorded_content_block_order(order: object) -> tuple[AnthropicContentBlockOrderEntry, ...] | None:
+    if order is None:
+        return None
+    try:
+        return _CONTENT_BLOCK_ORDER.validate_python(order)
+    except ValidationError:
+        return None
+
+
+_CITATION_GROUPS: Final = TypeAdapter(tuple[tuple[Mapping[str, JsonValue], ...], ...])
+
+
+def _without_supported_text(citation: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    return {key: value for key, value in citation.items() if key != "supported_text"}
+
+
+def _recorded_citations(citations: object) -> tuple[Mapping[str, JsonValue], ...] | None:
+    if citations is None:
+        return ()
+    try:
+        groups: Final = _CITATION_GROUPS.validate_python(citations)
+    except ValidationError:
+        return None
+    return tuple(map(_without_supported_text, itertools.chain.from_iterable(groups)))
+
+
+class _PlainTextPart(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    type: Literal["text"]
+    text: str
+    cache_control: Mapping[str, JsonValue] | None = None
+
+
+_PLAIN_TEXT_PARTS: Final = TypeAdapter(tuple[_PlainTextPart, ...])
+
+
+def _plain_text_parts(content: object) -> tuple[_PlainTextPart, ...] | None:
+    if content is None or isinstance(content, str):
+        return (_PlainTextPart(type="text", text=content or ""),)
+    try:
+        return _PLAIN_TEXT_PARTS.validate_python(content)
+    except ValidationError:
+        return None
+
+
+_TextBreakpoint: TypeAlias = tuple[int, Mapping[str, JsonValue] | AllMessageValues]
+
+
+def _text_breakpoints(parts: Sequence[_PlainTextPart], message: AllMessageValues) -> tuple[_TextBreakpoint, ...]:
+    ends: Final = tuple(itertools.accumulate(len(part.text) for part in parts))
+    from_parts: Final = tuple(
+        (end, {"cache_control": dict(part.cache_control)})
+        for end, part in zip(ends, parts)
+        if part.cache_control is not None
+    )
+    return from_parts or ((ends[-1] if ends else 0, message),)
+
+
+def _breakpoint_ending_in(
+    text_breakpoints: Sequence[_TextBreakpoint], start: int, end: int
+) -> Mapping[str, JsonValue] | AllMessageValues | None:
+    last: Final = bisect.bisect_right(text_breakpoints, end, key=lambda text_breakpoint: text_breakpoint[0]) - 1
+    if last < 0 or text_breakpoints[last][0] <= start:
+        return None
+    return text_breakpoints[last][1]
+
+
+def _block_field(block: Mapping[str, object], key: str) -> object:
+    return block.get(key)
+
+
+_ReplayedBlock: TypeAlias = AnthropicMessagesAssistantMessageValues | _AnthropicToolInvokeItem
+
+
+def _recorded_block(
+    entry: AnthropicContentBlockOrderEntry,
+    thinking_seen: int,
+    text_end: int,
+    citation_end: int,
+    *,
+    thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    text: str,
+    citations: Sequence[Mapping[str, JsonValue]],
+    tool_uses: Mapping[object, _AnthropicToolInvokeItem],
+    tool_results: Mapping[object, _AnthropicToolInvokeItem],
+    drop_params: bool,
+    text_breakpoints: Sequence[_TextBreakpoint],
+) -> tuple[_ReplayedBlock, ...]:
+    match entry:
+        case AnthropicContentBlockOrderEntry(type="thinking" | "redacted_thinking"):
+            return tuple(_replayable_thinking_blocks([thinking_blocks[thinking_seen - 1]], drop_params=drop_params))
+        case AnthropicContentBlockOrderEntry(type="text", length=int() as length) if length:
+            written: Final = text[text_end - length : text_end]
+            cited: Final = citations[citation_end - (entry.citation_count or 0) : citation_end]
+            text_block: Final = (
+                AnthropicMessagesTextParam(type="text", text=written, citations=list(cited))
+                if cited
+                else AnthropicMessagesTextParam(type="text", text=written)
+            )
+            breakpoint_source: Final = _breakpoint_ending_in(text_breakpoints, text_end - length, text_end)
+            if breakpoint_source is not None:
+                add_cache_control_to_content(
+                    anthropic_content_element=text_block, original_content_element=breakpoint_source
+                )
+            return (text_block,)
+        case AnthropicContentBlockOrderEntry(id=str() as block_id) if block_id in tool_uses:
+            return (tool_uses[block_id],)
+        case AnthropicContentBlockOrderEntry(tool_use_id=str() as tool_use_id) if tool_use_id in tool_results:
+            return (tool_results[tool_use_id],)
+        case _:
+            return ()
+
+
+def _blocks_in_recorded_order(
+    order: tuple[AnthropicContentBlockOrderEntry, ...],
+    thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    tool_invokes: Sequence[_AnthropicToolInvokeItem],
+    text: str,
+    citations: Sequence[Mapping[str, JsonValue]],
+    *,
+    drop_params: bool,
+    text_breakpoints: Sequence[_TextBreakpoint],
+) -> tuple[_ReplayedBlock, ...] | None:
+    tool_uses: Final = MappingProxyType(
+        {
+            _block_field(item, "id"): item
+            for item in tool_invokes
+            if _block_field(item, "type") in ("server_tool_use", "tool_use")
+        }
+    )
+    tool_results: Final = MappingProxyType(
+        {
+            _block_field(item, "tool_use_id"): item
+            for item in tool_invokes
+            if str(_block_field(item, "type")).endswith("_tool_result")
+        }
+    )
+    recorded_server_tool_uses: Final = frozenset(entry.id for entry in order if entry.type == "server_tool_use")
+    trailing_server_tool_use: Final = frozenset(entry.id for entry in order[-1:] if entry.type == "server_tool_use")
+    server_tool_uses: Final = frozenset(
+        block_id for block_id, item in tool_uses.items() if _block_field(item, "type") == "server_tool_use"
+    )
+    recorded_ids: Final = tuple(entry.id for entry in order if entry.id is not None)
+    recorded_tool_results: Final = tuple(entry.tool_use_id for entry in order if entry.tool_use_id is not None)
+    order_is_stale: Final = (
+        tuple(entry.type for entry in order if entry.type in _THINKING_BLOCK_TYPES)
+        != tuple(_block_field(block, "type") for block in thinking_blocks),
+        sum(entry.length or 0 for entry in order if entry.type == "text") != len(text),
+        sum(entry.citation_count or 0 for entry in order if entry.type == "text") != len(citations),
+        recorded_server_tool_uses != server_tool_uses,
+        not (recorded_server_tool_uses - trailing_server_tool_use).issubset(tool_results),
+        len(frozenset(recorded_ids)) != len(recorded_ids),
+        len(recorded_tool_results) != len(tool_results),
+        frozenset(recorded_tool_results) != frozenset(tool_results),
+    )
+    if any(order_is_stale):
+        return None
+    placed: Final = tuple(
+        itertools.chain.from_iterable(
+            _recorded_block(
+                entry,
+                thinking_seen,
+                text_end,
+                citation_end,
+                thinking_blocks=thinking_blocks,
+                text=text,
+                citations=citations,
+                tool_uses=tool_uses,
+                tool_results=tool_results,
+                drop_params=drop_params,
+                text_breakpoints=text_breakpoints,
+            )
+            for entry, thinking_seen, text_end, citation_end in zip(
+                order,
+                itertools.accumulate(int(entry.type in _THINKING_BLOCK_TYPES) for entry in order),
+                itertools.accumulate((entry.length or 0) if entry.type == "text" else 0 for entry in order),
+                itertools.accumulate((entry.citation_count or 0) if entry.type == "text" else 0 for entry in order),
+            )
+        )
+    )
+    placed_objects: Final = frozenset(map(id, placed))
+    return (*placed, *(item for item in tool_invokes if id(item) not in placed_objects))
+
+
+def _blocks_not_sent_before(
+    blocks: Sequence[_ReplayedBlock], sent_tool_ids: Container[object]
+) -> tuple[_ReplayedBlock, ...]:
+    repeated_ids: Final = frozenset(
+        block_id for block in blocks if (block_id := _block_field(block, "id")) in sent_tool_ids
+    )
+    return tuple(
+        block
+        for block in blocks
+        if _block_field(block, "id") not in repeated_ids and _block_field(block, "tool_use_id") not in repeated_ids
+    )
+
+
+def _replay_in_recorded_order(
+    message: ChatCompletionAssistantMessage,
+    tool_invokes: Sequence[_AnthropicToolInvokeItem],
+    *,
+    drop_params: bool,
+    is_final_message: bool,
+) -> tuple[_ReplayedBlock, ...] | None:
+    fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
+    order: Final = _recorded_content_block_order(fields.get("content_block_order"))
+    parts: Final = _plain_text_parts(message.get("content"))
+    citations: Final = _recorded_citations(fields.get("citations"))
+    if order is None or parts is None or citations is None:
+        return None
+    if _paused_server_tool_use_ids(tool_invokes) and not is_final_message:
+        return None
+    dropped_ids: Final = _paused_turn_dropped_ids(tool_invokes, is_final_message=is_final_message)
+    return _blocks_in_recorded_order(
+        tuple(entry for entry in order if entry.id not in dropped_ids),
+        message.get("thinking_blocks") or (),
+        tuple(block for block in tool_invokes if _block_id(block) not in dropped_ids),
+        "".join(part.text for part in parts),
+        citations,
+        drop_params=drop_params,
+        text_breakpoints=_text_breakpoints(parts, message),
+    )
+
+
+def _provider_fields_of(message: object) -> Mapping[str, object]:
+    return as_str_mapping(message_field(message, "provider_specific_fields")) or {}
+
+
+def _is_paused_turn_with_block_order(message: object) -> bool:
+    fields: Final = _provider_fields_of(message)
+    return (
+        fields.get("stop_reason") == "pause_turn"
+        and _recorded_content_block_order(fields.get("content_block_order")) is not None
+    )
+
+
+def _text_parts_with_message_cache_control(message: object) -> tuple[_PlainTextPart, ...] | None:
+    parts: Final = _plain_text_parts(message_field(message, "content"))
+    cache_control: Final = as_str_mapping(message_field(message, "cache_control"))
+    if not parts or cache_control is None or any(part.cache_control is not None for part in parts):
+        return parts
+    return (*parts[:-1], parts[-1].model_copy(update={"cache_control": cache_control}))
+
+
+def _continues_paused_turn(previous: object, message: object) -> bool:
+    return all(
+        (
+            message_field(previous, "role") == "assistant",
+            message_field(message, "role") == "assistant",
+            _is_paused_turn_with_block_order(previous),
+            _recorded_content_block_order(_provider_fields_of(message).get("content_block_order")) is not None,
+            _plain_text_parts(message_field(previous, "content")) is not None,
+            _plain_text_parts(message_field(message, "content")) is not None,
+        )
+    )
+
+
+def _joined_list_field(previous: object, message: object, key: str) -> Sequence[object] | None:
+    joined: Final = [*parts_of(message_field(previous, key)), *parts_of(message_field(message, key))]
+    return joined or None
+
+
+def _paused_turn_with_continuation(paused: object, continuation: object) -> AllMessageValues:
+    paused_fields: Final = _provider_fields_of(paused)
+    continuation_fields: Final = _provider_fields_of(continuation)
+    paused_parts: Final = _text_parts_with_message_cache_control(paused) or ()
+    continuation_parts: Final = _text_parts_with_message_cache_control(continuation) or ()
+    return cast(  # cast-ok: both halves are assistant messages, so their joined fields keep that shape
+        AllMessageValues,
+        {
+            "role": "assistant",
+            "content": [part.model_dump(exclude_none=True) for part in (*paused_parts, *continuation_parts)],
+            "thinking_blocks": _joined_list_field(paused, continuation, "thinking_blocks"),
+            "tool_calls": _joined_list_field(paused, continuation, "tool_calls"),
+            "provider_specific_fields": {
+                **continuation_fields,
+                **{
+                    key: [*parts_of(value), *parts_of(continuation_fields.get(key))]
+                    for key, value in paused_fields.items()
+                    if parts_of(value)
+                },
+            },
+        },
+    )
+
+
+def _with_continuation_joined(
+    joined: tuple[AllMessageValues, ...], message: AllMessageValues
+) -> tuple[AllMessageValues, ...]:
+    match joined[-1:]:
+        case (previous,) if _continues_paused_turn(previous, message):
+            return (*joined[:-1], _paused_turn_with_continuation(previous, message))
+        case _:
+            return (*joined, message)
+
+
+def _paused_turns_joined_with_their_continuations(
+    messages: Sequence[AllMessageValues],
+) -> Sequence[AllMessageValues]:
+    """
+    Anthropic binds each thinking signature to everything before it, and a turn that
+    paused mid-search was continued with its blocks in their original places. Replaying
+    the paused turn and its continuation as one recorded turn keeps that layout.
+    """
+    if not any(map(_is_paused_turn_with_block_order, messages)):
+        return messages
+    return functools.reduce(_with_continuation_joined, messages, ())
 
 
 _STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index"})
@@ -3626,6 +3997,7 @@ def anthropic_messages_pt(
     llm_provider: str,
     drop_params: bool = False,
     rewrites_tool_use_ids: bool = True,
+    drops_final_thinking: bool = True,
 ) -> _AnthropicMessageList:
     """
     format messages for anthropic
@@ -3651,7 +4023,7 @@ def anthropic_messages_pt(
     # request will always 400 otherwise. The richer tool-call sanitization
     # (Cases A/B/D in `sanitize_messages_for_tool_calling`) remains gated on
     # `modify_params` because it actually mutates conversation structure.
-    messages = [_sanitize_empty_text_content(m) for m in messages]
+    messages = list(_paused_turns_joined_with_their_continuations([_sanitize_empty_text_content(m) for m in messages]))
     replaced_server_tool_answers: Final = server_tool_answers_replaced_by_their_result(messages)
     client_answered_tool_ids: Final = _tool_call_ids_in_tool_messages(messages) - replaced_server_tool_answers
     rename_tool_use_id: Final = sanitize_anthropic_tool_use_id if rewrites_tool_use_ids else _callers_tool_use_id
@@ -3876,10 +4248,35 @@ def anthropic_messages_pt(
                 tool_invoke_results, thinking_blocks or (), is_final_message=msg_i == len(messages) - 1
             )
 
-            if (
+            _recorded_replay = (
+                _replay_in_recorded_order(
+                    assistant_content_block,
+                    tool_invoke_results,
+                    drop_params=drop_params,
+                    is_final_message=msg_i == len(messages) - 1,
+                )
+                if thinking_blocks is not None and _has_server_tool_calls
+                else None
+            )
+
+            if _recorded_replay is not None:
+                for block in _blocks_not_sent_before(_recorded_replay, unique_tool_ids):
+                    item_id = _block_field(block, "id")
+                    if isinstance(item_id, str) and item_id in unique_tool_ids:
+                        continue
+                    if isinstance(item_id, str):
+                        unique_tool_ids.add(item_id)
+                    assistant_content.append(
+                        cast(  # cast-ok: server tool blocks are Anthropic-native dicts the content union does not model
+                            AnthropicMessagesAssistantMessageValues, block
+                        )
+                    )
+                assistant_tool_calls = None
+
+            elif (
                 thinking_blocks is not None
                 and _has_server_tool_calls
-                and isinstance(assistant_content_block.get("content", None), (str, type(None)))
+                and (_acb_parts := _plain_text_parts(assistant_content_block.get("content", None))) is not None
             ):
                 # INTERLEAVED MODE: When we have both thinking blocks and server
                 # tool calls (e.g. web search), Anthropic's original response
@@ -3913,15 +4310,15 @@ def anthropic_messages_pt(
 
                 # Build the text block if content is a non-empty string
                 text_element = None
-                _acb_content = assistant_content_block.get("content")
-                if isinstance(_acb_content, str) and _acb_content:
+                _acb_content = "".join(part.text for part in _acb_parts)
+                if _acb_content:
                     _anthropic_text_content_element = AnthropicMessagesTextParam(
                         type="text",
                         text=_acb_content,
                     )
                     _content_element = add_cache_control_to_content(
                         anthropic_content_element=_anthropic_text_content_element,
-                        original_content_element=dict(assistant_content_block),
+                        original_content_element=_text_breakpoints(_acb_parts, assistant_content_block)[-1][1],
                     )
                     if "cache_control" in _content_element:
                         _anthropic_text_content_element["cache_control"] = _content_element["cache_control"]
@@ -3929,7 +4326,9 @@ def anthropic_messages_pt(
 
                 # Interleave: each thinking block precedes its server tool group.
                 # Pattern: thinking[0], group[0], thinking[1], group[1], ...
-                # Any remaining thinking blocks (after all groups) go before text.
+                # Only the last remaining thinking block goes before text, since
+                # Anthropic rejects thinking blocks that were apart in the original
+                # response and sit side by side in the replay.
                 # Any remaining groups (after all thinking blocks) go after.
                 tb_idx = 0
                 grp_idx = 0
@@ -3950,8 +4349,8 @@ def anthropic_messages_pt(
                             assistant_content.append(cast(AnthropicMessagesAssistantMessageValues, block))
                         grp_idx += 1
                     elif tb_idx < num_tb:
-                        # More thinking blocks than tool groups - emit before text
-                        assistant_content.append(replayed_thinking_blocks[tb_idx])
+                        if tb_idx == num_tb - 1:
+                            assistant_content.append(replayed_thinking_blocks[tb_idx])
                         tb_idx += 1
                     else:
                         # More tool groups than thinking blocks - emit remaining
@@ -4101,7 +4500,10 @@ def anthropic_messages_pt(
         if isinstance(new_messages[-1]["content"], str):
             new_messages[-1]["content"] = new_messages[-1]["content"].rstrip()
         elif isinstance(new_messages[-1]["content"], list):
-            for content in new_messages[-1]["content"]:
+            new_messages[-1]["content"] = list(
+                _final_assistant_blocks(new_messages[-1]["content"], drops_thinking=drops_final_thinking)
+            )
+            for content in new_messages[-1]["content"][-1:]:
                 if isinstance(content, dict) and content["type"] == "text":
                     content["text"] = content["text"].rstrip()  # no trailing whitespace for final assistant message
 

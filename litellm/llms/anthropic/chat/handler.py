@@ -47,6 +47,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
 from litellm.types.llms.anthropic import (
+    AnthropicContentBlockOrderEntry,
     ContentBlockDelta,
     ContentBlockStart,
     ContentBlockStop,
@@ -94,6 +95,8 @@ from .transformation import (
     STRICT_FORWARDED_TOOL_NAMES_PARAM,
     AnthropicConfig,
     JsonModeRequest,
+    content_block_order_entry,
+    recorded_content_block_order,
     with_extra_body_fields,
 )
 
@@ -955,6 +958,9 @@ class ModelResponseIterator:
         self._current_server_tool_name: str = ""
         self._server_tool_calls: tuple[ChatCompletionToolCallChunk, ...] = ()
         self._container_id: object = None
+        self._content_block_order: tuple[AnthropicContentBlockOrderEntry, ...] = ()
+        self._open_text_length: int = 0
+        self._open_text_citations: int = 0
 
     @property
     def accumulated_json(self) -> str:
@@ -1021,6 +1027,7 @@ class ModelResponseIterator:
         thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] = []
 
         if "text" in content_block["delta"]:
+            self._open_text_length += len(content_block["delta"]["text"])
             return (
                 self._hold_prose(content_block["delta"]["text"]),
                 tool_use,
@@ -1046,6 +1053,7 @@ class ModelResponseIterator:
                     },
                 )
         elif "citation" in content_block["delta"]:
+            self._open_text_citations += 1
             provider_specific_fields["citation"] = content_block["delta"]["citation"]
         elif "thinking" in content_block["delta"] or "signature" in content_block["delta"]:
             thinking_content: Final = content_block["delta"].get("thinking")
@@ -1097,6 +1105,21 @@ class ModelResponseIterator:
             provider_specific_fields,
             reasoning_content,
         )
+
+    def _content_block_order_so_far(self) -> tuple[AnthropicContentBlockOrderEntry, ...]:
+        match self._content_block_order[-1:]:
+            case (AnthropicContentBlockOrderEntry(type="text", length=length, citation_count=citation_count) as entry,):
+                return (
+                    *self._content_block_order[:-1],
+                    entry.model_copy(
+                        update={
+                            "length": (length or 0) + self._open_text_length,
+                            "citation_count": ((citation_count or 0) + self._open_text_citations) or None,
+                        }
+                    ),
+                )
+            case _:
+                return self._content_block_order
 
     def _handle_redacted_thinking_content(
         self,
@@ -1225,6 +1248,12 @@ class ModelResponseIterator:
 
                 content_block_start: Final = self.get_content_block_start(chunk=chunk)
                 self.content_blocks = []  # reset content blocks when new block starts
+                self._content_block_order = (
+                    *self._content_block_order_so_far(),
+                    content_block_order_entry(content_block_start["content_block"]),
+                )
+                self._open_text_length = 0
+                self._open_text_citations = 0
                 # Track current content block type for filtering deltas
                 self.current_content_block_type = content_block_start["content_block"]["type"]
                 if self.current_content_block_type in _THINKING_BLOCK_TYPES:
@@ -1389,6 +1418,9 @@ class ModelResponseIterator:
             elif type_chunk == "message_delta":
                 finish_reason, usage, container, stop_reason_fields = self._handle_message_delta(chunk)
                 provider_specific_fields.update(stop_reason_fields)
+                block_order: Final = recorded_content_block_order(self._content_block_order_so_far())
+                if block_order is not None:
+                    provider_specific_fields["content_block_order"] = block_order
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
                 if container:
                     provider_specific_fields["container"] = container

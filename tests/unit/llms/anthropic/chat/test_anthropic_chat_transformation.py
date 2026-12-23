@@ -4262,6 +4262,227 @@ def _as_returned_before_server_tool_calls_moved(message: Message) -> Mapping[str
     }
 
 
+def _thought(signature: str) -> dict[str, object]:
+    return {"type": "thinking", "thinking": f"Reasoning {signature}", "signature": signature}
+
+
+def _searches(*numbers: int) -> list[dict[str, object]]:
+    uses: Final = [
+        {"type": "server_tool_use", "id": f"srvtoolu_0{n}", "name": "web_search", "input": {"query": f"step {n}"}}
+        for n in numbers
+    ]
+    results: Final = [
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": f"srvtoolu_0{n}",
+            "content": [{"type": "web_search_result", "url": f"https://example.com/{n}", "title": f"Step {n}"}],
+        }
+        for n in numbers
+    ]
+    return [*uses, *results]
+
+
+def _said(text: str) -> dict[str, object]:
+    return {"type": "text", "text": text}
+
+
+def _cited(text: str, *numbers: int) -> dict[str, object]:
+    return {
+        "type": "text",
+        "text": text,
+        "citations": [
+            {
+                "type": "web_search_result_location",
+                "cited_text": f"Step {n} says so.",
+                "url": f"https://example.com/{n}",
+                "title": f"Step {n}",
+                "encrypted_index": f"index_{n}",
+            }
+            for n in numbers
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("content", "stop_reason", "follow_up"),
+    [
+        pytest.param(
+            [
+                _thought("sig_1"),
+                _said("I will look up each step."),
+                *_searches(1),
+                _thought("sig_2"),
+                _thought("sig_3"),
+                *_searches(2),
+                _thought("sig_4"),
+                _said("Two more lookups."),
+                *_searches(3, 4),
+                _thought("sig_5"),
+                _said("The answer is 42."),
+                _said(" Source: step 4."),
+            ],
+            "end_turn",
+            {"role": "user", "content": "Summarize it in one sentence."},
+            id="more_thinking_blocks_than_searches",
+        ),
+        pytest.param(
+            [_thought("sig_1"), _said("First a plan."), _thought("sig_2"), *_searches(1), _said("Done.")],
+            "end_turn",
+            {"role": "user", "content": "Thanks."},
+            id="text_between_two_thinking_blocks",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "redacted_thinking",
+                    "data": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpP",
+                },
+                *_searches(1),
+                _thought("sig_1"),
+                _said("It is in Paris."),
+                _thought("sig_2"),
+                _WEATHER_TOOL_USE,
+            ],
+            "tool_use",
+            {"role": "tool", "tool_call_id": "toolu_01Weather", "content": "18C"},
+            id="redacted_thinking_and_a_client_tool_call",
+        ),
+        pytest.param(
+            [
+                _thought("sig_1"),
+                *_searches(1, 2),
+                _cited("Koechlin was born in 1856.", 1),
+                _said(" The bridge "),
+                _cited("opened that April.", 1, 2),
+                _thought("sig_2"),
+                _said("Both happened in 1856."),
+            ],
+            "end_turn",
+            {"role": "user", "content": "Which came first?"},
+            id="cited_sentences_before_a_later_thinking_block",
+        ),
+    ],
+)
+def test_thinking_turn_with_web_search_replays_in_the_order_claude_returned_it(
+    content: list[dict[str, object]], stop_reason: str, follow_up: dict[str, str]
+):
+    message: Final = _parsed_assistant_message(content, stop_reason)
+
+    replayed: Final = _replayed({"role": "user", "content": "Chain eight lookups."}, message.model_dump(), follow_up)
+
+    assert replayed[1]["content"] == content
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param([_thought("sig_1"), _said("No search needed.")], id="thinking_without_server_tools"),
+        pytest.param([*_searches(1), _said("Found it.")], id="server_tools_without_thinking"),
+    ],
+)
+def test_finished_turns_without_thinking_around_server_tools_carry_no_content_block_order(
+    content: list[dict[str, object]],
+):
+    message: Final = _parsed_assistant_message(content, "end_turn")
+
+    assert "content_block_order" not in (message.provider_specific_fields or {})
+
+
+_PAUSED_SEARCH: Final = {"type": "server_tool_use", "id": "srvtoolu_09", "name": "web_search", "input": {"query": "9"}}
+_PAUSED_SEARCH_RESULT: Final = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_09",
+    "content": [{"type": "web_search_result", "url": "https://example.com/9", "title": "Step 9"}],
+}
+_PAUSED_CONTENT: Final = [
+    _thought("sig_1"),
+    _said("Step 1 first."),
+    *_searches(1),
+    _thought("sig_2"),
+    _PAUSED_SEARCH,
+]
+_CONTINUATION_CASES: Final = pytest.mark.parametrize(
+    "continuation_content",
+    [
+        pytest.param(
+            [_PAUSED_SEARCH_RESULT, _thought("sig_3"), *_searches(2), _thought("sig_4"), _said("Done.")],
+            id="continuation_searches_again",
+        ),
+        pytest.param(
+            [_PAUSED_SEARCH_RESULT, _thought("sig_3"), _said("Done.")],
+            id="continuation_only_answers",
+        ),
+    ],
+)
+
+
+def test_paused_web_search_turn_is_continued_with_its_blocks_where_claude_wrote_them():
+    paused: Final = _parsed_assistant_message(_PAUSED_CONTENT, "pause_turn")
+
+    replayed: Final = _replayed({"role": "user", "content": "Chain the lookups."}, paused.model_dump())
+
+    assert replayed[-1]["content"] == _PAUSED_CONTENT
+
+
+@_CONTINUATION_CASES
+def test_follow_up_after_a_continued_paused_turn_replays_both_parts_as_claude_returned_them(
+    continuation_content: list[dict[str, object]],
+):
+    paused: Final = _parsed_assistant_message(_PAUSED_CONTENT, "pause_turn")
+    continuation: Final = _parsed_assistant_message(continuation_content, "end_turn")
+
+    replayed: Final = _replayed(
+        {"role": "user", "content": "Chain the lookups."},
+        paused.model_dump(),
+        continuation.model_dump(),
+        {"role": "user", "content": "Summarize it in one sentence."},
+    )
+
+    assert [message["role"] for message in replayed] == ["user", "assistant", "user"]
+    assert replayed[1]["content"] == [*_PAUSED_CONTENT, *continuation_content]
+
+
+_SECOND_PAUSED_SEARCH: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_10",
+    "name": "web_search",
+    "input": {"query": "10"},
+}
+_CONTINUATION_THAT_PAUSES_WITHOUT_THINKING: Final = [_PAUSED_SEARCH_RESULT, _said("Still looking."), _SECOND_PAUSED_SEARCH]
+_FINAL_CONTINUATION: Final = [
+    {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_10", "content": []},
+    _thought("sig_3"),
+    _said("Done."),
+]
+
+
+@pytest.mark.parametrize(
+    ("messages_sent", "expected_content"),
+    [
+        pytest.param(3, [*_PAUSED_CONTENT, *_CONTINUATION_THAT_PAUSES_WITHOUT_THINKING], id="continuing_the_second_pause"),
+        pytest.param(
+            5,
+            [*_PAUSED_CONTENT, *_CONTINUATION_THAT_PAUSES_WITHOUT_THINKING, *_FINAL_CONTINUATION],
+            id="follow_up_after_the_last_continuation",
+        ),
+    ],
+)
+def test_search_that_paused_twice_replays_as_one_turn_even_when_a_continuation_did_not_think(
+    messages_sent: int, expected_content: list[dict[str, object]]
+):
+    history: Final = (
+        {"role": "user", "content": "Chain the lookups."},
+        _parsed_assistant_message(_PAUSED_CONTENT, "pause_turn").model_dump(),
+        _parsed_assistant_message(_CONTINUATION_THAT_PAUSES_WITHOUT_THINKING, "pause_turn").model_dump(),
+        _parsed_assistant_message(_FINAL_CONTINUATION, "end_turn").model_dump(),
+        {"role": "user", "content": "Summarize it in one sentence."},
+    )
+
+    replayed: Final = _replayed(*history[:messages_sent])
+
+    assert replayed[1]["content"] == expected_content
+
+
 _SEARCH_THAT_FOUND_NOTHING: Final = _tool_search_turn(
     [], {"type": "text", "text": "I have no tool that books flights."}
 )
