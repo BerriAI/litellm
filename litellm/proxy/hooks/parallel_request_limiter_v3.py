@@ -27,6 +27,7 @@ from typing import (
     TypeAlias,
 )
 
+import anyio
 from fastapi import HTTPException
 from pydantic import Field, TypeAdapter, ValidationError
 from starlette.status import HTTP_400_BAD_REQUEST, HTTP_503_SERVICE_UNAVAILABLE
@@ -57,12 +58,14 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 )
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.deployment_pricing import provider_qualified_model
 from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
+    embedding_media_source_images,
     instruction_text,
     split_media_for_tpm,
 )
@@ -138,7 +141,7 @@ if TYPE_CHECKING:
         ParallelRequestLimiterState,
     )
     from litellm.types.agents import AgentResponse
-    from litellm.types.responses.streaming_websocket import ResponsesWsQuotaRefund
+    from litellm.types.responses.streaming_websocket import ResponsesWsFrameQuotaSettlement
 
     Span = _Span
     InternalUsageCache = _InternalUsageCache
@@ -364,10 +367,23 @@ def model_limit_borrowers(user_api_key_dict: UserAPIKeyAuth, model: RateLimitedM
     return tuple(borrower for borrower in candidates if borrower.limits != NO_BORROWING)
 
 
+def _media_model_of(entry: Mapping[str, object]) -> str:
+    from litellm.router_rust.surface.registry import cost_map_backend_model
+    from litellm.types.router import Deployment
+
+    deployment: Final = Deployment.model_validate(entry)
+    return provider_qualified_model(
+        cost_map_backend_model(deployment),
+        deployment.litellm_params.model,
+        deployment.litellm_params.custom_llm_provider,
+    )
+
+
 def _resolve_media_models(router: "Router | None", model: str, team_id: str | None) -> tuple[str, ...]:
     if router is None:
         return (model,)
-    return tuple(dict.fromkeys(router.registry().names(model, kind="litellm_base_models", team_id=team_id))) or (model,)
+    listed: Final = router.registry().deployments(model, team_id=team_id) or ()
+    return tuple(dict.fromkeys(filter(None, map(_media_model_of, listed)))) or (model,)
 
 
 def _media_models(
@@ -827,6 +843,7 @@ class RequestRateLimiterStash:
     rate_limit_response: RateLimitResponse | None = None
     parallel_slot: ParallelSlotAcquisition | None = None
     parallel_slot_reused_at: datetime | None = None
+    parallel_slot_passes_to_realtime_session: bool = False
     parallel_slot_release_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     reserved_tokens: int = 0
     reserved_model: RateLimitedModel | None = None
@@ -858,6 +875,9 @@ class RequestRateLimiterStash:
         default_factory=lambda: MappingProxyType({})
     )
     native_state: "ParallelRequestLimiterState | None" = None
+    native_limiter: "ParallelRequestLimiter | None" = None
+    slot_lender: "ParallelRequestLimiterState | None" = None
+    keeps_own_limiter_state: bool = False
     native_capacity_state: "ModelCapacityState | None" = None
 
     def native_capacity(self, create: Callable[[], "ModelCapacityState"]) -> "ModelCapacityState":
@@ -926,6 +946,22 @@ def get_or_create_request_stash() -> RequestRateLimiterStash:
     return stash
 
 
+@asynccontextmanager
+async def borrowing_request_slot(lender: RequestRateLimiterStash | None) -> AsyncGenerator[None]:
+    """Run the calls made inside on the lender's parallel slot, which stays held until the last of them ends."""
+    lender_state: Final = None if lender is None else lender.native_state
+    native: Final = None if lender is None else lender.native_limiter
+    lent: Final = native is not None and lender_state is not None and native.lend_parallel_slot(lender_state)
+    token: Final = _request_stash.set(RequestRateLimiterStash(slot_lender=lender_state, keeps_own_limiter_state=True))
+    try:
+        yield
+    finally:
+        _request_stash.reset(token)
+        if lent and native is not None and lender_state is not None:
+            with anyio.CancelScope(shield=True):
+                await native.return_borrowed_slot(lender_state)
+
+
 def claim_request_stash_for_data(data: Mapping[str, object]) -> RequestRateLimiterStash:
     stash: Final = get_or_create_request_stash()
     owner_call_id: Final = data.get("litellm_call_id")
@@ -938,6 +974,13 @@ def mark_parallel_slot_reused_by_tool_calls() -> None:
     stash: Final = get_request_stash()
     if stash is not None:
         stash.parallel_slot_reused_at = datetime.now()  # noqa: DTZ005  # naive like the logged end_time it is compared with
+
+
+def pass_parallel_slot_to_realtime_session() -> None:
+    """Let the realtime session the request starts next keep the request's slot instead of taking a second one."""
+    stash: Final = get_request_stash()
+    if stash is not None:
+        stash.parallel_slot_passes_to_realtime_session = True
 
 
 def _ended_before_slot_reuse(ended_at: datetime | None, reused_at: datetime | None) -> bool:
@@ -1272,7 +1315,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         requested_model: str | None,
         estimated_input_tokens: int,
         estimated_output_tokens: int,
-    ) -> "ResponsesWsQuotaRefund | None":
+    ) -> "ResponsesWsFrameQuotaSettlement | None":
         """Reserve one WebSocket ``response.create`` frame's tokens against
         the caller's project ITPM/OTPM quota.
 
@@ -1280,41 +1323,42 @@ class ParallelRequestLimiterHook(CustomLogger):
         per connection, but a connection accepts many ``response.create``
         frames over its lifetime. Without this, a project caller could send
         unlimited high-token generations after a single minimal reservation.
-        There is no per-frame post-call hook to reconcile against, so --
-        like the batch rate limiter -- this charges the estimate immediately.
-        The returned refund gives the charge back for a turn refused before it
-        reached the provider, and is a no-op once the charged window has rolled.
+        The returned settlement moves each counter from the estimate to the
+        tokens the turn used in one write, as an HTTP request settles, and
+        only while the reservation's window is still open.
         """
         if user_api_key_dict is None:
             return None
+        held: Final = (max(0, estimated_input_tokens), max(0, estimated_output_tokens))
         scoped: Final = await run_scoped(
             self,
             user_api_key_dict,
             MappingProxyType({"model": requested_model}),
             {"kind": "project_io"},
-            {
-                "kind": "reserve_io",
-                "input_tokens": estimated_input_tokens,
-                "output_tokens": estimated_output_tokens,
-            },
+            {"kind": "reserve_io", "input_tokens": held[0], "output_tokens": held[1]},
         )
         response: Final = _native_reply(scoped.reply)
         if response["overall_code"] == "OVER_LIMIT":
             handle_rate_limit_error(self, response, scoped.descriptors, requested_model)
-        refund_operations: Final = _project_io_refund_operations(
-            scoped.descriptors,
-            response.get("reservation_windows", frozenset()),
-            estimated_input_tokens,
-            estimated_output_tokens,
-            self.window_size,
-        )
-        if not refund_operations:
+        if not scoped.descriptors:
             return None
+        descriptors: Final = scoped.descriptors
+        reservation_windows: Final = response.get("reservation_windows", frozenset())
 
-        async def refund() -> None:
-            await increment_reservation_aware_tokens(self, refund_operations, user_api_key_dict.parent_otel_span)
+        async def settle(input_tokens: int, output_tokens: int) -> None:
+            await increment_reservation_aware_tokens(
+                self,
+                _project_io_settlement_operations(
+                    descriptors,
+                    reservation_windows,
+                    held,
+                    (input_tokens, output_tokens),
+                    self.window_size,
+                ),
+                user_api_key_dict.parent_otel_span,
+            )
 
-        return refund
+        return settle
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def enforce_token_limits_for_frame(
@@ -2403,6 +2447,7 @@ def estimate_precise_input_tokens(
             lambda: limiter.media_model_resolver(model or "", team_id),
             model,
             _embedding_input_type(request),
+            embedding_media_source_images(request, _embedding_input_type(request)),
         )
         if is_embedding_request
         else (None, 0)
@@ -2641,6 +2686,57 @@ async def _release_request_capacity_when_admitted(
         )
 
 
+async def replacement_model_allowed(limiter: ParallelRequestLimiterHook, caller: UserAPIKeyAuth, model: str) -> bool:
+    """Reserve only model limits the pre-call hook did not already charge, including when aliases share a group."""
+    stash: Final = get_request_stash()
+    admitted: Final = stash.rate_limit_response if stash is not None else None
+    statuses: Final = admitted["statuses"] if admitted is not None else ()
+    usage: Final = {
+        (s["descriptor_key"], s.get("descriptor_value"), s["rate_limit_type"]): s["current_limit"]
+        - s["limit_remaining"]
+        for s in statuses
+    }
+    target: Final = await run_scoped(
+        limiter, caller, {"model": model}, {"kind": "fallback_target"}, {"kind": "build"}, call_type="aembedding"
+    )
+
+    def outstanding(descriptor: RateLimitDescriptor) -> RateLimitDescriptor | None:
+        limits: Final = descriptor["rate_limit"] or RateLimitDescriptorRateLimitObject()
+        identity: Final = descriptor["key"], descriptor["value"]
+        requests: Final = usage.get((*identity, "requests"))
+        tokens: Final = usage.get((*identity, "tokens"))
+        rpm: Final = limits.get("requests_per_unit")
+        tpm: Final = limits.get("tokens_per_unit")
+        if requests is not None and rpm is not None and requests > rpm:
+            return None
+        if tokens is not None and tpm is not None and tokens > tpm:
+            return None
+        return RateLimitDescriptor(
+            key=descriptor["key"],
+            value=descriptor["value"],
+            rate_limit=RateLimitDescriptorRateLimitObject(
+                requests_per_unit=rpm if requests is None else None,
+                tokens_per_unit=tpm if tokens is None else None,
+                window_size=limits.get("window_size"),
+            ),
+        )
+
+    checked: Final = tuple(outstanding(d) for d in target.descriptors)
+    if None in checked:
+        return False
+    remaining: Final = tuple(
+        d
+        for d in checked
+        if d is not None
+        and d["rate_limit"]
+        and (d["rate_limit"].get("requests_per_unit") is not None or d["rate_limit"].get("tokens_per_unit") is not None)
+    )
+    if not remaining:
+        return True
+    response: Final = await should_rate_limit(limiter, remaining, skip_parallel_check=True)
+    return response["overall_code"] != "OVER_LIMIT"
+
+
 async def fallback_target_allowed(
     limiter: ParallelRequestLimiterHook,
     user_api_key_dict: UserAPIKeyAuth,
@@ -2705,31 +2801,40 @@ async def request_capacity(
             raise cancellation
 
 
-def _project_io_refund_operations(
+def _project_io_settlement_operations(
     descriptors: Sequence[RateLimitDescriptor],
     reservation_windows: frozenset[ReservationWindowIdentity],
-    input_tokens: int,
-    output_tokens: int,
+    reserved: tuple[int, int],
+    used: tuple[int, int],
     ttl: int,
-) -> tuple[WindowGuardedIncrement, ...]:
-    reserved: Final = MappingProxyType(
+) -> tuple[ReservationOperation, ...]:
+    windows: Final = MappingProxyType({window[0]: window for window in reservation_windows})
+    held_and_used: Final = MappingProxyType(
         {
             RateLimitScope(descriptor["key"], descriptor["value"]).counter("tokens"): (
-                input_tokens if descriptor["key"] in ITPM_DESCRIPTOR_KEYS else output_tokens
+                (reserved[0], used[0]) if descriptor["key"] in ITPM_DESCRIPTOR_KEYS else (reserved[1], used[1])
             )
             for descriptor in descriptors
             if descriptor["key"] in ITPM_DESCRIPTOR_KEYS | OTPM_DESCRIPTOR_KEYS
         }
     )
     return tuple(
-        WindowGuardedIncrement(
-            increment=CounterIncrement(counter=counter, amount=-reserved[counter], ttl=ttl),
-            expected_window_start=window_start,
-            reservation_backend=backend,
+        _io_settlement_operation(
+            CounterIncrement(counter=counter, amount=tokens_used - tokens_held, ttl=ttl),
+            windows.get(counter),
         )
-        for counter, window_start, backend in sorted(reservation_windows)
-        if reserved.get(counter)
+        for counter, (tokens_held, tokens_used) in sorted(held_and_used.items())
+        if tokens_used != tokens_held
     )
+
+
+def _io_settlement_operation(
+    increment: CounterIncrement, reservation_window: ReservationWindowIdentity | None
+) -> ReservationOperation:
+    if reservation_window is None:
+        return increment
+    _, window_start, backend = reservation_window
+    return WindowGuardedIncrement(increment=increment, expected_window_start=window_start, reservation_backend=backend)
 
 
 def socket_turn_reservation_id(kwargs: Mapping[str, object], key: str) -> str | None:
@@ -3015,6 +3120,7 @@ def estimate_tokens_and_unpriced_media(
             lambda: _media_models(media_model_resolver, fallback_model or "", team_id),
             fallback_model,
             _embedding_input_type(estimable_data),
+            embedding_media_source_images(estimable_data, _embedding_input_type(estimable_data)),
         )
         if include_media and is_embedding_call
         else (original_input, 0, False)

@@ -733,6 +733,9 @@ def _cache_bucket(turns: int, hits: int) -> AutoRouterCacheBucket:
     return AutoRouterCacheBucket(turns=turns, hits=hits, hit_rate_pct=_pct(hits, turns))
 
 
+_SAVINGS_COMPARED_ROUTER_TYPES: Final = frozenset({"complexity", "switchyard"})
+
+
 def _savings_cohort(
     turns: int, estimated_turns: int, spend: float, saved_spend: float
 ) -> tuple[float | None, float | None]:
@@ -743,17 +746,31 @@ def _savings_cohort(
 
 def _compared_row(row: _SessionAggRow) -> _SessionAggRow:
     _, baseline_spend = _savings_cohort(row.turns, row.savings_estimated_turns, row.spend, row.saved_spend)
-    compared: Final = row.router_type == "complexity" and baseline_spend is not None
+    compared: Final = row.router_type in _SAVINGS_COMPARED_ROUTER_TYPES and baseline_spend is not None
+    if not compared:
+        return row.model_copy(
+            update={
+                "savings_estimated_turns": 0,
+                "savings_estimated_actual_spend": 0.0,
+                "savings_estimated_classifier_cost": 0.0,
+                "savings_estimated_saved_spend": 0.0,
+            }
+        )
+    classifier_cost: Final = row.classifier_cost if row.classifier_cost_recorded_turns == row.turns else None
+    if row.router_type == "switchyard":
+        return row.model_copy(
+            update={
+                "savings_estimated_classifier_cost": (
+                    classifier_cost if row.savings_estimated_turns == row.turns else None
+                )
+            }
+        )
     return row.model_copy(
         update={
-            "savings_estimated_turns": row.turns if compared else 0,
-            "savings_estimated_actual_spend": row.spend if compared else 0.0,
-            "savings_estimated_classifier_cost": (
-                row.classifier_cost if row.classifier_cost_recorded_turns == row.turns else None
-            )
-            if compared
-            else 0.0,
-            "savings_estimated_saved_spend": row.saved_spend if compared else 0.0,
+            "savings_estimated_turns": row.turns,
+            "savings_estimated_actual_spend": row.spend,
+            "savings_estimated_classifier_cost": classifier_cost,
+            "savings_estimated_saved_spend": row.saved_spend,
         }
     )
 
@@ -1067,18 +1084,20 @@ async def get_auto_router_session(
 
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
+    api_key: Final = user_api_key_dict.api_key
+    if api_key is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Session {session_id!r} has no per-key auto-router record, because the caller has no key",
+        )
     row: Final = await AutoRouterSessionRepository(prisma_client).find_latest_for_key(
-        user_api_key_dict.api_key, bounded_session_id(session_id)
+        api_key, bounded_session_id(session_id)
     )
     if row is None:
         raise HTTPException(
             status_code=404, detail=f"No auto-routed turns recorded for session {session_id!r} under this key"
         )
-    total: Final = (
-        await proxy_logging_obj.session_spend_totals.read(user_api_key_dict.api_key, session_id)
-        if user_api_key_dict.api_key
-        else None
-    )
+    total: Final = await proxy_logging_obj.session_spend_totals.read(api_key, session_id) if api_key else None
     saved_spend, baseline_spend = _savings_cohort(row.turns, row.savings_estimated_turns, row.spend, row.saved_spend)
     _, estimated_baseline_spend = _savings_cohort(
         row.turns, row.savings_estimated_turns, row.savings_estimated_actual_spend, row.savings_estimated_saved_spend

@@ -223,11 +223,11 @@ class DirectToolCaller(TypedDict, total=False):
     type: Required[Literal["direct"]]
 
 
-class CodeExecutionToolCaller(TypedDict, total=False):
+class CodeExecutionToolCaller(TypedDict):
     """Indicates a tool was called programmatically from code execution."""
 
-    type: Required[Literal["code_execution_20250825"]]
-    tool_id: Required[str]  # ID of the code execution tool that made the call
+    type: ReadOnly[str]
+    tool_id: ReadOnly[str]  # ID of the code execution tool that made the call
 
 
 ToolCaller = DirectToolCaller | CodeExecutionToolCaller
@@ -290,6 +290,8 @@ class AnthropicSearchResultParam(TypedDict, total=False):
     source: Required[ReadOnly[str]]
     title: Required[ReadOnly[str]]
     content: Required[ReadOnly[Iterable[AnthropicMessagesTextParam]]]
+    citations: ReadOnly["CitationsObject"]
+    cache_control: ReadOnly[ChatCompletionCachedContent]
 
 
 class AnthropicMessagesToolUseParam(TypedDict, total=False):
@@ -298,7 +300,7 @@ class AnthropicMessagesToolUseParam(TypedDict, total=False):
     name: str
     input: ReadOnly[object]
     cache_control: dict | ChatCompletionCachedContent | None
-    caller: ToolCaller | None
+    caller: ReadOnly[NotRequired[ToolCaller]]
 
 
 class CompactionBlock(TypedDict, total=False):
@@ -843,7 +845,14 @@ class AnthropicOutputTokensDetails(LiteLLMBaseModel):
 
 
 AnthropicFinishReason = Literal[
-    "end_turn", "max_tokens", "stop_sequence", "tool_use", "refusal", "pause_turn", "compaction"
+    "end_turn",
+    "max_tokens",
+    "stop_sequence",
+    "tool_use",
+    "refusal",
+    "pause_turn",
+    "compaction",
+    "schema_enforcement_failed",
 ]
 
 
@@ -910,7 +919,9 @@ class AnthropicThinkingParam(TypedDict, total=False):
     block_binding: ReadOnly[AnthropicThinkingBlockBinding]
 
 
-LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS: Final = frozenset(("anthropic", "azure_ai", "vertex_ai"))
+FIRST_PARTY_ANTHROPIC_API_PROVIDERS: Final = frozenset({"anthropic", "anthropic_google_cloud"})
+
+LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai", "vertex_ai"}
 
 
 class ANTHROPIC_HOSTED_TOOLS(str, Enum):

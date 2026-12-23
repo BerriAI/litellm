@@ -42,12 +42,15 @@ _EXPECTED_MODELS: Final = frozenset(
     f"modapi/{name}"
     for name in (
         "claude-fable-5-2",
+        "claude-opus-5-6",
         "claude-opus-5-5",
+        "claude-sonnet-5-6",
         "claude-sonnet-5-5",
         "claude-sonnet-4-6",
         "gemini-4-carbon",
         "gemini-4-neon",
         "gemini-4-hydrogen",
+        "gemini-helium",
         "qwen4-max",
         "kimi-k3.1-pro",
         "glm-5.3-flash",
@@ -56,16 +59,19 @@ _EXPECTED_MODELS: Final = frozenset(
         "mimo-v2.6-flash",
     )
 )
-# ModAPI public prices (lowest public Tier group, https://modapi.ai/api/pricing, 2026-12-11) in USD per 1M tokens:
+# ModAPI public prices (lowest public Tier group, https://modapi.ai/api/pricing, 2026-12-23) in USD per 1M tokens:
 # input, output, cache read, 5-minute cache write, 1-hour cache write. None = not priced (no cache on ModAPI verified).
 _EXPECTED_PRICES: Final = {
-    "modapi/claude-fable-5-2": (2.4, 12.0, 0.06, 3.0, 4.8),
-    "modapi/claude-opus-5-5": (0.4, 2.0, 0.02, 0.5, 0.8),
-    "modapi/claude-sonnet-5-5": (0.2, 1.0, 0.01, 0.25, 0.4),
-    "modapi/claude-sonnet-4-6": (0.6, 3.0, 0.06, 0.75, 1.2),
+    "modapi/claude-fable-5-2": (1.2, 6.0, 0.03, 1.5, 2.4),
+    "modapi/claude-opus-5-6": (0.6, 3.0, None, None, None),
+    "modapi/claude-opus-5-5": (0.6, 3.0, 0.03, 0.75, 1.2),
+    "modapi/claude-sonnet-5-6": (0.3, 1.5, None, None, None),
+    "modapi/claude-sonnet-5-5": (0.3, 1.5, 0.015, 0.375, 0.6),
+    "modapi/claude-sonnet-4-6": (0.45, 2.25, 0.045, 0.5625, 0.9),
     "modapi/gemini-4-carbon": (0.6, 3.0, None, None, None),
-    "modapi/gemini-4-neon": (0.45, 2.25, None, None, None),
-    "modapi/gemini-4-hydrogen": (0.225, 1.125, None, None, None),
+    "modapi/gemini-4-neon": (0.3, 1.5, None, None, None),
+    "modapi/gemini-4-hydrogen": (0.15, 0.75, None, None, None),
+    "modapi/gemini-helium": (0.15, 0.75, None, None, None),
     "modapi/qwen4-max": (0.9, 2.7, 0.045, 1.125, 1.8),
     "modapi/kimi-k3.1-pro": (0.4, 2.0, None, None, None),
     "modapi/glm-5.3-flash": (0.09, 0.3, 0.018, None, None),
@@ -219,10 +225,10 @@ def test_modapi_prices_match_modapi_configuration(model: str):
 @pytest.mark.parametrize(
     ("model", "write_5m", "write_1h"),
     [
-        ("modapi/claude-fable-5-2", 3.0, 4.8),
-        ("modapi/claude-opus-5-5", 0.5, 0.8),
-        ("modapi/claude-sonnet-5-5", 0.25, 0.4),
-        ("modapi/claude-sonnet-4-6", 0.75, 1.2),
+        ("modapi/claude-fable-5-2", 1.5, 2.4),
+        ("modapi/claude-opus-5-5", 0.75, 1.2),
+        ("modapi/claude-sonnet-5-5", 0.375, 0.6),
+        ("modapi/claude-sonnet-4-6", 0.5625, 0.9),
         ("modapi/qwen4-max", 1.125, 1.8),
     ],
 )

@@ -495,6 +495,12 @@ async def test_responses_sse_without_done_preserves_terminal_usage(
         "Hello",
         "Thinking",
     )
+    reasoning_part: Final = next(
+        chunk.part
+        for chunk in chunks
+        if chunk.type == "response.content_part.done" and chunk.part.type == "reasoning_text"
+    )
+    assert reasoning_part.model_dump() == {"type": "reasoning_text", "text": "Thinking"}
 
 
 @respx.mock
