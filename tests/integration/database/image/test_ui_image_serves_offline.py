@@ -149,3 +149,24 @@ def test_ui_serves_as_arbitrary_uid_read_only(ui_container: tuple[str, str]) -> 
     for path in ("/ui/login/__next.missing.txt", "/ui/missing.txt", "/missing.txt"):
         missing: Final = _probe(network, container, path)
         assert missing.stdout.strip() == "404", f"GET {path} must not fall back to HTML, got {missing.stdout!r}"
+
+    for path in ("/ui/login", "/missing.txt"):
+        headers: Final = _docker(
+            "run", "--rm", "--network", network, CURL_IMAGE,
+            "--silent", "--show-error", "--max-time", "10", "--dump-header", "-", "--output", "/dev/null",
+            f"http://{container}:{UI_PORT}{path}",
+        ).stdout
+        server = next(
+            (line for line in headers.splitlines() if line.lower().startswith("server:")), ""
+        )
+        assert server and not any(ch.isdigit() for ch in server), (
+            f"GET {path} must not disclose the nginx version, got {server!r}"
+        )
+
+    error_page: Final = _docker(
+        "run", "--rm", "--network", network, CURL_IMAGE,
+        "--silent", "--show-error", "--max-time", "10", f"http://{container}:{UI_PORT}/missing.txt",
+    ).stdout
+    assert not any(ch.isdigit() for ch in error_page.replace("404", "")), (
+        f"the 404 page must not disclose the nginx version.\n{error_page}"
+    )
