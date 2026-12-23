@@ -88,13 +88,11 @@ export function MCPServerPermissions({
   const toolsetIdsKey = mcpToolsets.join(",");
   // Fetch toolset details
   useEffect(() => {
-    const toolsetIds = toolsetIdsKey ? toolsetIdsKey.split(",") : [];
     const fetchToolsets = async () => {
-      if (accessToken && toolsetIds.length > 0) {
+      if (accessToken && toolsetIdsKey) {
         try {
           const all = await fetchMCPToolsets(accessToken);
-          const filtered = Array.isArray(all) ? all.filter((t: MCPToolset) => toolsetIds.includes(t.toolset_id)) : [];
-          setToolsetDetails(filtered);
+          setToolsetDetails(Array.isArray(all) ? all : []);
         } catch (error) {
           console.error("Error fetching toolsets:", error);
         }
