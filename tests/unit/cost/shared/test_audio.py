@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Mapping
 from typing import Final
 
@@ -41,6 +42,7 @@ def test_the_named_provider_picks_the_price() -> None:
         ({"input_cost_per_second": 0.25, "output_cost_per_second": None}, (1.0, 0.0)),
         ({"input_cost_per_second": None, "output_cost_per_second": None}, (0.0, 0.0)),
         ({}, (0.0, 0.0)),
+        ({"input_cost_per_second": "unused", "output_cost_per_second": 0.25}, (0.0, 1.0)),
     ],
 )
 def test_a_given_row_prices_the_call_instead_of_the_cost_map(
@@ -49,6 +51,16 @@ def test_a_given_row_prices_the_call_instead_of_the_cost_map(
     _register("openai", input_cost_per_second=0.5)
 
     assert cost_per_second(model=MODEL, custom_llm_provider="openai", duration=4.0, row=row) == expected
+
+
+def test_the_priced_rate_is_logged_once_debug_logging_is_turned_on(caplog: pytest.LogCaptureFixture) -> None:
+    row: Final = {"input_cost_per_second": 0.25}
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        cost_per_second(MODEL, "openai", 4.0, row)
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
+        cost_per_second(MODEL, "openai", 4.0, row)
+
+    assert [record.levelno for record in caplog.records if MODEL in record.getMessage()] == [logging.DEBUG]
 
 
 def test_a_call_without_a_duration_is_free() -> None:

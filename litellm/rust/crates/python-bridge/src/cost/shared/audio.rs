@@ -24,12 +24,17 @@ pub(crate) fn cost_per_second(
             model_info(py, model, provider)?
         }
     };
-    let input_rate = rate(&row, "input_cost_per_second")?;
-    let output_rate = rate(&row, "output_cost_per_second")?;
+    let output_rate = rate(&row, "output_cost_per_second")?.filter(|rate| *rate > 0.0);
+    let input_rate = match output_rate {
+        Some(_) => None,
+        None => rate(&row, "input_cost_per_second")?,
+    };
     let cost = litellm_cost::cost_per_second(input_rate, output_rate, duration);
-    tracing::debug!(
-        "For model={model} - input_cost_per_second: {input_rate:?}; output_cost_per_second: {output_rate:?}; duration: {duration}"
-    );
+    crate::logger::capture(py).scope(|| {
+        tracing::debug!(
+            "For model={model} - input_cost_per_second: {input_rate:?}; output_cost_per_second: {output_rate:?}; duration: {duration}"
+        );
+    });
     Ok((cost.input, cost.output))
 }
 
