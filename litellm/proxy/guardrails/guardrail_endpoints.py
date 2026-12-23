@@ -632,6 +632,14 @@ def _signer_options_error(guardrail: Guardrail) -> str | None:
     return invalid_options_reason(litellm_params, guardrail)
 
 
+def _reject_invalid_signer_update(guardrail: Guardrail) -> None:
+    options_error: Final = _signer_options_error(guardrail)
+    if options_error is not None:
+        raise HTTPException(
+            status_code=422, detail=f"Invalid guardrail configuration, update rejected: {options_error}"
+        )
+
+
 async def _save_admin_guardrail(
     guardrail: Guardrail,
     prisma_client: "PrismaClient",
@@ -889,11 +897,7 @@ async def update_guardrail(
 
         if existing_guardrail is None:
             raise HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
-        options_error: Final = _signer_options_error(request.guardrail)
-        if options_error is not None:
-            raise HTTPException(
-                status_code=422, detail=f"Invalid guardrail configuration, update rejected: {options_error}"
-            )
+        _reject_invalid_signer_update(request.guardrail)
 
         requested_guardrail: Final[Guardrail] = {
             **request.guardrail,
@@ -1776,11 +1780,7 @@ async def patch_guardrail(
             guardrail_info=guardrail_info,
             team_id=_as_str_object_mapping(existing_guardrail).get("team_id"),
         )
-        options_error: Final = _signer_options_error(guardrail)
-        if options_error is not None:
-            raise HTTPException(
-                status_code=422, detail=f"Invalid guardrail configuration, update rejected: {options_error}"
-            )
+        _reject_invalid_signer_update(guardrail)
         result: Final = _as_str_object_mapping(
             await _save_admin_guardrail(
                 guardrail_id=guardrail_id,

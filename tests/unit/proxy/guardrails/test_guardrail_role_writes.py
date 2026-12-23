@@ -450,7 +450,8 @@ def _opened_by_role_alone(monkeypatch: pytest.MonkeyPatch, table: _Table, *permi
 def test_what_a_role_reads_can_be_sent_back_and_only_the_edit_is_saved(
     monkeypatch: pytest.MonkeyPatch, kind: str, route: str
 ) -> None:
-    table: Final = _Table(_row("one", {**SETTINGS, "guardrail": kind}))
+    only_mode: Final = {SupportedGuardrailIntegrations.MCP_JWT_SIGNER.value: {"mode": "pre_mcp_call"}}.get(kind, {})
+    table: Final = _Table(_row("one", {**SETTINGS, "guardrail": kind, **only_mode}))
     admin: Final = _client(monkeypatch, table, role=LitellmUserRoles.PROXY_ADMIN)
     assert admin.patch("/guardrails/one", json={}).status_code == 200
     before: Final = dict(table.rows["one"].litellm_params)
