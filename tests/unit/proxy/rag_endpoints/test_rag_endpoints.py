@@ -571,6 +571,33 @@ def test_rag_ingest_refuses_a_caller_credential_name_the_admin_did_not_opt_in(cl
     mock_aingest.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "user_role, status", [(LitellmUserRoles.PROXY_ADMIN, 200), (LitellmUserRoles.INTERNAL_USER, 400)]
+)
+def test_rag_ingest_lets_only_a_proxy_admin_name_a_stored_credential(user_role: LitellmUserRoles, status: int):
+    caller: Final = UserAPIKeyAuth(user_id="credential-caller", user_role=user_role)
+    aingest_patch, registry_patch = _patched_ingest_boundary(
+        None,
+        {"status": "completed", "vector_store_id": "vs_new", "file_id": "file_123"},
+    )
+    original_overrides: Final = app.dependency_overrides.copy()
+    app.dependency_overrides[user_api_key_auth] = lambda: caller
+    try:
+        with aingest_patch as mock_aingest, registry_patch, _patched_prisma_client(None):
+            response: Final = TestClient(app).post(
+                "/v1/rag/ingest",
+                **_ingest_form({"custom_llm_provider": "openai", "litellm_credential_name": "admin-openai"}),
+            )
+    finally:
+        app.dependency_overrides = original_overrides
+
+    assert response.status_code == status, response.json()
+    if status != 200:
+        mock_aingest.assert_not_awaited()
+        return
+    assert mock_aingest.await_args.kwargs["ingest_options"]["vector_store"]["litellm_credential_name"] == "admin-openai"
+
+
 def test_rag_ingest_caller_credential_name_suppresses_team_provider_credentials(client_team_a):
     aingest_patch, registry_patch = _patched_ingest_boundary(
         None,
