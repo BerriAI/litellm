@@ -831,3 +831,38 @@ def test_file_list_error_leaves_out_providers_whose_files_config_cannot_list(cus
         litellm.file_list(custom_llm_provider="cohere")
 
     assert custom_llm_provider not in exc_info.value.message
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "expected_authorization"),
+    (("hosted_vllm", "Bearer vllm-own-key"), ("openai", "Bearer openai-canary")),
+)
+def test_create_file_sends_the_openai_key_only_to_openai(
+    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, expected_authorization: str
+):
+    for attribute in ("api_key", "openai_key"):
+        monkeypatch.setattr(litellm, attribute, None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    monkeypatch.setenv("HOSTED_VLLM_API_KEY", "vllm-own-key")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://files.unit-test/v1/files").respond(
+            200,
+            json={
+                "id": "file-1",
+                "object": "file",
+                "bytes": 2,
+                "created_at": 1,
+                "filename": "f.jsonl",
+                "purpose": "batch",
+            },
+        )
+        litellm.create_file(
+            file=("f.jsonl", b"{}"),
+            purpose="batch",
+            custom_llm_provider=custom_llm_provider,
+            api_base="https://files.unit-test/v1",
+        )
+
+    assert route.calls.last.request.headers["authorization"] == expected_authorization

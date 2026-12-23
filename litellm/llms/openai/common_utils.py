@@ -49,6 +49,7 @@ from litellm.llms.custom_httpx.http_handler import (
     http2_enabled,
     normalize_keepalive_timeout,
 )
+from litellm.llms.openai_like.common_utils import accepts_openai_key
 from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
 
 
@@ -768,10 +769,20 @@ class OpenAICredentials(NamedTuple):
     organization: str | None
 
 
+def resolve_openai_compatible_api_key(api_key: str | None, custom_llm_provider: str | None) -> str | None:
+    own_api_key: Final = api_key or litellm.api_key
+    if accepts_openai_key(custom_llm_provider):
+        return own_api_key or litellm.openai_key or os.getenv("OPENAI_API_KEY")
+    if custom_llm_provider == "hosted_vllm":
+        return litellm.HostedVLLMChatConfig().get_openai_compatible_provider_info(None, own_api_key)[1]
+    return own_api_key
+
+
 def get_openai_credentials(
     api_base: str | None = None,
     api_key: str | None = None,
     organization: str | None = None,
+    custom_llm_provider: str | None = None,
 ) -> OpenAICredentials:
     """Resolve OpenAI credentials from params, litellm globals, and env vars."""
     resolved_api_base: Final = (
@@ -782,7 +793,7 @@ def get_openai_credentials(
         or "https://api.openai.com/v1"
     )
     resolved_organization = organization or litellm.organization or os.getenv("OPENAI_ORGANIZATION", None) or None
-    resolved_api_key: Final = api_key or litellm.api_key or litellm.openai_key or os.getenv("OPENAI_API_KEY")
+    resolved_api_key: Final = resolve_openai_compatible_api_key(api_key, custom_llm_provider)
     return OpenAICredentials(
         api_base=resolved_api_base,
         api_key=resolved_api_key,

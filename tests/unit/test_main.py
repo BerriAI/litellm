@@ -17939,3 +17939,66 @@ def test_caller_authorization_header_replaces_the_openai_key_on_another_provider
     )
 
     assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+_OTHER_PROVIDER_MODERATION_BASE: Final = "https://other-provider.unit-test/v1"
+_MODERATION_RESPONSE: Final = MappingProxyType({"id": "modr_1", "model": "some-model", "results": [{"flagged": False}]})
+
+
+def _moderate_sync(model: str) -> object:
+    return litellm.moderation(input="hi", model=model, api_base=_OTHER_PROVIDER_MODERATION_BASE)
+
+
+def _moderate_async(model: str) -> object:
+    return asyncio.run(litellm.amoderation(input="hi", model=model, api_base=_OTHER_PROVIDER_MODERATION_BASE))
+
+
+@pytest.fixture
+def only_the_openai_key_is_set(monkeypatch: pytest.MonkeyPatch) -> str:
+    for name in ("CEREBRAS_API_KEY", "HOSTED_VLLM_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for attribute in ("api_key", "openai_key"):
+        monkeypatch.setattr(litellm, attribute, None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    return "openai-canary"
+
+
+@pytest.mark.parametrize("moderate", (_moderate_sync, _moderate_async), ids=("sync", "async"))
+def test_moderation_for_another_provider_without_its_key_never_sends_the_openai_key(
+    only_the_openai_key_is_set: str, moderate: Callable[[str], object]
+):
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.route().respond(200, json=dict(_MODERATION_RESPONSE))
+        with pytest.raises(litellm.AuthenticationError, match="No API key found for cerebras"):
+            moderate("cerebras/some-model")
+
+    assert route.call_count == 0
+
+
+@pytest.mark.parametrize("moderate", (_moderate_sync, _moderate_async), ids=("sync", "async"))
+@pytest.mark.parametrize(
+    ("model", "provider_key_env", "expected_authorization"),
+    (
+        ("cerebras/some-model", "CEREBRAS_API_KEY", "Bearer cerebras-own-key"),
+        ("openai/omni-moderation-latest", "CEREBRAS_API_KEY", "Bearer openai-canary"),
+    ),
+    ids=("other-provider-sends-its-own-key", "openai-keeps-the-openai-key"),
+)
+def test_moderation_sends_each_provider_its_own_key(
+    monkeypatch: pytest.MonkeyPatch,
+    only_the_openai_key_is_set: str,
+    moderate: Callable[[str], object],
+    model: str,
+    provider_key_env: str,
+    expected_authorization: str,
+):
+    monkeypatch.setenv(provider_key_env, "cerebras-own-key")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        moderate(model)
+
+    assert route.calls.last.request.headers["authorization"] == expected_authorization

@@ -7668,12 +7668,21 @@ def adapter_completion(*, adapter_id: str, **kwargs: object) -> BaseModel | Adap
 
 
 def moderation(input: str, model: str | None = None, api_key: str | None = None, **kwargs) -> OpenAIModerationResponse:
-    static_api_key: Final = api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
-    api_base: Final = kwargs.get("api_base", None)
+    optional_params: Final = GenericLiteLLMParams.model_validate({**kwargs, "api_key": api_key})
+    _, custom_llm_provider, dynamic_api_key, _ = _moderation_provider_route(
+        model, optional_params.custom_llm_provider, optional_params
+    )
+    static_api_key: Final = _moderation_api_key(custom_llm_provider, api_key, dynamic_api_key)
+    if (
+        no_moderation_key_error := missing_openai_compatible_provider_key_error(
+            custom_llm_provider, model or "", static_api_key, kwargs.get("client", None) is not None
+        )
+    ) is not None:
+        raise no_moderation_key_error
 
     openai_client: Final = kwargs.get("client", None) or build_openai_client(
         api_key=static_api_key,
-        api_base=api_base,
+        api_base=optional_params.api_base,
         litellm_params=kwargs,
     )
 
@@ -7702,6 +7711,14 @@ def _moderation_provider_route(
         return model, custom_llm_provider, None, None
 
 
+def _moderation_api_key(
+    custom_llm_provider: str | None, api_key: str | None, dynamic_api_key: str | None
+) -> str | None:
+    if accepts_openai_key(custom_llm_provider):
+        return api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
+    return api_key or dynamic_api_key or litellm.api_key
+
+
 @client
 async def amoderation(
     input: str,
@@ -7725,9 +7742,13 @@ async def amoderation(
         custom_llm_provider, model or "", provider_api_key, isinstance(openai_client, AsyncOpenAI)
     ):
         raise missing_key_error
-    static_api_key: Final = (
-        provider_api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
-    )
+    static_api_key: Final = _moderation_api_key(custom_llm_provider, provider_api_key, _dynamic_api_key)
+    if (
+        no_moderation_key_error := missing_openai_compatible_provider_key_error(
+            custom_llm_provider, model or "", static_api_key, isinstance(openai_client, AsyncOpenAI)
+        )
+    ) is not None:
+        raise no_moderation_key_error
     if openai_client is None or not isinstance(openai_client, AsyncOpenAI):
         # call helper to get OpenAI client
         # _get_openai_client maintains in-memory caching logic for OpenAI clients
