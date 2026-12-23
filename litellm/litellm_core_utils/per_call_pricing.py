@@ -13,7 +13,7 @@ _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
 _REQUEST_SET_PRICES: Final = "_request_set_prices"
 # Custom pricing fields that adjust or describe a price without being one: sent alone they price nothing.
-_NOT_A_RATE: Final = frozenset(
+NOT_A_RATE: Final = frozenset(
     {
         "output_vector_size",
         "regional_processing_uplift_multiplier_eu",
@@ -22,7 +22,7 @@ _NOT_A_RATE: Final = frozenset(
         "regional_endpoint_uplift_multiplier",
     }
 )
-_RATE_FIELDS: Final = tuple(field for field in CustomPricingLiteLLMParams.model_fields if field not in _NOT_A_RATE)
+_RATE_FIELDS: Final = tuple(field for field in CustomPricingLiteLLMParams.model_fields if field not in NOT_A_RATE)
 
 
 def model_info_with_request_prices(
@@ -118,6 +118,17 @@ def per_call_model_info(
             "mode": catalog.get("mode") or mode,
         }
     )
+
+
+def priced_as_looked_up_model(model_info: ModelInfo, base_model: str) -> ModelInfo:
+    """A profile lookup only runs when the call set no rate, so its entry's rates came from no catalog row. The entry
+    is moved onto the looked-up model's row, keeping only the fields that adjust or describe a price."""
+    row: Final = _catalog_row(base_model, model_info["litellm_provider"])
+    if row is None:
+        return model_info
+    fields: Final = _STR_MAPPING.validate_python(model_info)
+    kept: Final = {field: fields[field] for field in NOT_A_RATE.intersection(fields) if fields[field] is not None}
+    return _MODEL_INFO.validate_python({**row, **kept})
 
 
 _FLAT_TOKEN_RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")

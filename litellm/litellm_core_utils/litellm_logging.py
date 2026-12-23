@@ -212,7 +212,11 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages_async,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
-from litellm.litellm_core_utils.per_call_pricing import without_request_price_mark
+from litellm.litellm_core_utils.per_call_pricing import (
+    NOT_A_RATE,
+    priced_as_looked_up_model,
+    without_request_price_mark,
+)
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
@@ -496,6 +500,8 @@ _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
+_CUSTOM_RATE_KEYS: Final = _CUSTOM_PRICING_KEYS - NOT_A_RATE
+_MODEL_INFO_CUSTOM_RATE_KEYS: Final = _MODEL_INFO_CUSTOM_PRICING_KEYS - NOT_A_RATE
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success"})
 
 
@@ -3771,7 +3777,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.price_region = region
 
     def has_configured_pricing(self) -> bool:
-        return get_base_model_from_metadata(self.model_call_details) is not None or use_custom_pricing_for_model(
+        return get_base_model_from_metadata(self.model_call_details) is not None or sets_custom_rates_for_model(
             self._litellm_params_view
         )
 
@@ -3782,6 +3788,8 @@ class Logging(LiteLLMLoggingBaseClass):
     def price_as_base_model(self, base_model: str) -> None:
         self._looked_up_base_model = base_model
         self._set_base_model(base_model)
+        if self.custom_model_info is not None:
+            self.custom_model_info = priced_as_looked_up_model(self.custom_model_info, base_model)
 
     def _set_base_model(self, base_model: str | None) -> None:
         own: Final = self._litellm_params_view
@@ -3806,6 +3814,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def custom_pricing_for(self, result: object) -> bool:
         if self.spilled_over_ptu_for(result):
+            return False
+        if self._looked_up_base_model is not None and self.custom_model_info is None:
             return False
         return use_custom_pricing_for_model(litellm_params=getattr(self, "litellm_params", None))
 
@@ -9137,11 +9147,20 @@ def use_custom_pricing_for_model(litellm_params: object) -> bool:
     any custom pricing or deployment-scoped pricing field (such as
     ``off_peak_pricing``) is present in the metadata ``model_info``
     """
+    return _sets_any_pricing_key(litellm_params, _CUSTOM_PRICING_KEYS, _MODEL_INFO_CUSTOM_PRICING_KEYS)
+
+
+def sets_custom_rates_for_model(litellm_params: object) -> bool:
+    """``use_custom_pricing_for_model`` without the fields that only adjust or describe a price, like an uplift."""
+    return _sets_any_pricing_key(litellm_params, _CUSTOM_RATE_KEYS, _MODEL_INFO_CUSTOM_RATE_KEYS)
+
+
+def _sets_any_pricing_key(litellm_params: object, keys: frozenset[str], model_info_keys: frozenset[str]) -> bool:
     params: Final = as_str_mapping(litellm_params) or {}
-    if any(params[key] is not None for key in _CUSTOM_PRICING_KEYS.intersection(params)):
+    if any(params[key] is not None for key in keys.intersection(params)):
         return True
     return any(
-        any(model_info[key] is not None for key in _MODEL_INFO_CUSTOM_PRICING_KEYS.intersection(model_info))
+        any(model_info[key] is not None for key in model_info_keys.intersection(model_info))
         for model_info in _router_model_infos(params)
     )
 

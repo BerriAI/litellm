@@ -60,6 +60,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     resolve_mantle_region_for_cost,
     resolve_vertex_location_for_cost,
     router_pricing_provider,
+    sets_custom_rates_for_model,
     use_custom_pricing_for_model,
 )
 from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
@@ -1843,7 +1844,7 @@ def _profile_pricing(request: Mapping[str, object]) -> ApplicationProfilePricing
     resolved: Final = _with_named_credential(request)
     if (
         resolved.get("mock_response") is not None
-        or use_custom_pricing_for_model(litellm_params=resolved)
+        or sets_custom_rates_for_model(litellm_params=resolved)
         or _configured_base_model(resolved) is not None
     ):
         return None

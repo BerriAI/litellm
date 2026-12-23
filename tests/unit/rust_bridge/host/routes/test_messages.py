@@ -4549,6 +4549,35 @@ def test_a_profile_looked_up_with_a_named_credential_prices_the_messages_call(mo
     assert len(lookups) == 1
 
 
+def test_an_uplift_alone_on_a_profile_messages_call_prices_it_as_its_looked_up_model() -> None:
+    arn: Final = f"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/{uuid.uuid4().hex[:12]}"
+    transport, lookups = _profile_readable_only_with("uplift-key-id")
+    logger: Final = _priced_logger({})
+    request: Final = {
+        **_CALL,
+        "model": f"bedrock/invoke/anthropic/{arn}",
+        "aws_region_name": "us-east-1",
+        "aws_access_key_id": "uplift-key-id",
+        "aws_secret_access_key": "test-secret",
+        "regional_endpoint_uplift_multiplier": 1.5,
+        "client": HTTPHandler(client=httpx.Client(transport=transport)),
+        "litellm_logging_obj": logger,
+    }
+
+    lookup: Final = messages_host.profile_lookup(request)
+    assert lookup is not None
+    looked_up: Final = asyncio.run(lookup)
+    assert looked_up is not None
+    messages_host.settings({"litellm_logging_obj": logger}, request)
+    messages_host.log_resolved_call(request, "bedrock")
+    price: Final = litellm.model_cost[looked_up]
+
+    assert logger.response_cost_calculator(
+        result=ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=1000, total_tokens=2000))
+    ) == pytest.approx(1000 * (price["input_cost_per_token"] + price["output_cost_per_token"]))
+    assert len(lookups) == 1
+
+
 @pytest.mark.parametrize(
     "prices_the_call",
     [

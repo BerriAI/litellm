@@ -3977,6 +3977,57 @@ def test_a_price_set_for_an_application_profile_arn_prices_it_without_a_lookup(
 
 @pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("uplift", ["regional_endpoint_uplift_multiplier", "fedramp_uplift_multiplier"])
+def test_an_uplift_alone_on_an_application_profile_arn_leaves_it_priced_by_its_lookup(
+    uplift: str, is_async: bool, respx_mock: respx.MockRouter
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
+
+    cost: Final = _cost({**_chat(f"bedrock/converse/{arn}"), uplift: 1.5}, transport, is_async)
+
+    assert cost == pytest.approx(_model_id_cost("bedrock/converse/{}", _PROFILE_MODEL))
+    assert lookups == [f"/inference-profiles/{urllib.parse.quote(arn, safe='')}"]
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+def test_an_uplift_a_failed_attempt_left_on_a_reused_logger_leaves_an_application_profile_arn_priced_by_its_lookup(
+    respx_mock: respx.MockRouter,
+) -> None:
+    arn: Final = _fresh_application_profile_arn()
+    transport, lookups = _bedrock_with_control_plane(arn, _profile_runs(_foundation_model_arn("us-east-1")), respx_mock)
+    client: Final = HTTPHandler(client=httpx.Client(transport=transport))
+    reused: Final = {
+        "litellm_call_id": "reused-call",
+        "litellm_logging_obj": LiteLLMLoggingObj(
+            model=arn,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=False,
+            call_type="completion",
+            start_time=datetime.datetime.now(),
+            litellm_call_id="reused-call",
+            function_id="reused-call",
+        ),
+    }
+    with pytest.raises(litellm.NotFoundError):
+        litellm.completion(
+            client=client,
+            **_chat(f"bedrock/converse/{_PROFILE_MODEL}"),
+            regional_endpoint_uplift_multiplier=1.5,
+            num_retries=0,
+            **reused,
+        )
+
+    fallback: Final = litellm.completion(client=client, **_chat(f"bedrock/converse/{arn}"), **reused)
+
+    assert fallback._hidden_params["response_cost"] == pytest.approx(
+        _model_id_cost("bedrock/converse/{}", _PROFILE_MODEL)
+    )
+    assert lookups == [f"/inference-profiles/{urllib.parse.quote(arn, safe='')}"]
+
+
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 def test_a_model_id_target_prices_an_application_profile_arn_call_as_that_target_without_a_lookup(
     is_async: bool, respx_mock: respx.MockRouter
 ) -> None:
