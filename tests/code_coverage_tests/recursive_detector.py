@@ -8,6 +8,7 @@ NON_SDK_SOURCE_DIRS: Final = frozenset(
 )
 
 IGNORE_FUNCTIONS = [
+    "_send_repairing_rejected_requests",  # _MAX_REQUEST_REPAIRS bound, one tool-id rename, one strict drop, and one thinking strip.
     "_with_turns_before_missed_lookups",  # DEFAULT_MAX_RECURSE_DEPTH bound, and each call grows the path it has read.
     "_with_original_numbers",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values keep the guardrail's decoded JSON.
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
@@ -28,6 +29,7 @@ IGNORE_FUNCTIONS = [
     "filter_schema_fields",
     "text_completion",
     "_check_for_os_environ_vars",
+    "_secret_references",  # bounded at DEFAULT_MAX_RECURSE_DEPTH, the depth _check_for_os_environ_vars resolves to.
     "clean_message",
     "unpack_defs",
     "convert_anyof_null_to_nullable",  # has a set max depth

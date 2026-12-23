@@ -455,6 +455,9 @@
       "team": "团队 {{team}}",
       "restored": "恢复自版本 {{version}}",
       "decisionBy": "处理人 {{actor}}",
+      "you": "你",
+      "decidedByYou": "由你处理",
+      "decidedByAdmin": "由管理员处理",
       "snapshot": "完整配置",
       "yours": "您提议的内容",
       "noDiff": "无法读取此变更，只能拒绝。",
@@ -479,7 +482,35 @@
       "restore": "恢复此版本",
       "confirmRestore": "恢复",
       "cancel": "取消",
-      "restoreHint": "版本 {{source}} 的名片和模型设置将作为新版本生效。密钥和请求头保持当前值。版本 {{expected}} 仍保留在历史中。"
+      "restoreHint": "版本 {{source}} 的名片和模型设置将作为新版本生效。密钥和请求头保持当前值。版本 {{expected}} 仍保留在历史中。",
+      "moved": "在您编辑期间智能体已被修改。您输入的内容已保留，请检查后提交。",
+      "nowOnAgent": "智能体当前值：{{value}}",
+      "advanced": "更多设置",
+      "advancedHint": "以 JSON 填写。隐藏的值不会显示在这里；仅在需要替换时填写。",
+      "emptyChange": "修改内容后才能提交。",
+      "invalid": "请检查字段：{{field}}。",
+      "fields": {
+        "name": "名称",
+        "description": "描述",
+        "url": "智能体 URL",
+        "streaming": "支持流式输出",
+        "model": "模型",
+        "cost": "每次请求费用（美元）",
+        "skills": "技能",
+        "options": "其他模型设置",
+        "headers": "要发送的请求头",
+        "forward": "要转发的请求头"
+      },
+      "submit": "提交审核",
+      "propose": "提议修改",
+      "proposeHint": "管理员审核通过后才会生效。",
+      "revise": "修改后重新提交",
+      "teamLabel": "团队",
+      "selectTeam": "选择团队",
+      "agent": "智能体",
+      "create": "新建智能体",
+      "noTeams": "您需要先加入团队才能提议修改。请让管理员添加您。",
+      "cannotEdit": "该团队无法编辑此智能体。请选择其他团队。"
     },
     "discovery": {
       "title": "已发现",
@@ -4963,26 +4994,32 @@
     },
     "cacheLeakage": {
       "sortBy": "按{{label}}排序",
-      "subjects": {
-        "models": "模型",
-        "keys": "密钥"
-      },
       "columns": {
         "model": "模型",
         "key": "密钥",
         "uncachedTokens": {
-          "label": "未缓存输入 Token",
-          "info": "此时间范围内发送的输入 Token 中，既未命中缓存也未写入缓存的部分"
+          "label": "未缓存 / 总输入",
+          "info": "未缓存输入 Token 占总输入 Token 的数量及比例（总输入减去缓存读取和缓存写入）。"
+        },
+        "cacheReads": {
+          "label": "缓存读取",
+          "info": "此时间范围内从提供商缓存读取的输入 Token。"
+        },
+        "cacheWrites": {
+          "label": "缓存写入",
+          "info": "此时间范围内写入提供商缓存的输入 Token。"
         },
         "cacheHitRate": {
           "label": "缓存命中率",
-          "info": "输入 Token 中由缓存提供的比例"
+          "info": "从提供商缓存读取的输入 Token 占总输入 Token 的比例（缓存读取 ÷ 总输入 Token）。缓存写入单独显示，不计入命中。"
         },
         "potentialSavings": {
-          "label": "潜在节省费用",
-          "info": "估算这些未缓存输入使用提示词缓存后可节省的费用。计算方式为未缓存输入 Token 数，乘以现有缓存流量每个 Token 的净节省额（扣除写入溢价后的实际节省额，除以缓存读取和写入 Token 总数）。当前缓存整体没有节省费用时留空。"
+          "label": "预计潜在节省",
+          "info": "估算这些未缓存输入使用提示词缓存后可节省的费用：未缓存输入 Token 数乘以现有缓存流量每个 Token 的净节省额（扣除写入溢价后的实际节省额 ÷ 缓存读取和写入 Token 总数）。当前缓存整体没有节省费用时显示为破折号。"
         }
       },
+      "uncachedOfTotal": "{{uncached}} / {{total}}",
+      "uncachedShare": "（{{percent}}）",
       "nouns": {
         "model": "模型",
         "key": "密钥",
@@ -4991,7 +5028,10 @@
       "keyLoadFailed": "无法加载此时间范围的密钥用量。",
       "empty": "此时间范围内没有{{noun}}用量。",
       "title": "按{{dimension}}统计的缓存流失",
-      "description": "发送大量未缓存输入且缓存命中率较低的{{subject}}很可能未使用提示词缓存。潜在节省额为估算值：未缓存输入按您现有缓存流量每个缓存 Token 的净节省额计价（已扣除缓存写入溢价）。",
+      "descriptions": {
+        "key": "从按非缓存读取输入排名前 20 的候选密钥中筛选出最多 10 个包含未缓存输入的密钥，按预计潜在节省（当整体缓存未产生净节省时按未缓存输入）排序。缓存命中率是指从提供商缓存读取的输入 Token 占比，与缓存写入分开统计；全部为缓存写入且无未缓存输入的密钥不会出现在此列表中。潜在节省为估算值。",
+        "model": "按预计潜在节省（当整体缓存未产生净节省时按未缓存输入）排名前 10 的包含未缓存输入的模型。缓存命中率是指从提供商缓存读取的输入 Token 占比，与缓存写入分开统计；全部为缓存写入且无未缓存输入的模型不会出现在此列表中。潜在节省为估算值。"
+      },
       "tabs": {
         "byKey": "按虚拟密钥",
         "byModel": "按模型"
@@ -7723,6 +7763,8 @@
       "enterpriseFeature": "✨ 企业版功能",
       "saveChanges": "保存更改",
       "testAlerts": "测试告警",
+      "loadFailed": "无法加载已保存的告警设置，加载成功前无法保存",
+      "retryLoad": "重试",
       "toasts": {
         "saved": "告警已更新",
         "testTriggered": "已触发告警测试并向 Slack 发送请求，请在 Slack 查看日志或告警以验证"

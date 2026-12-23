@@ -83,6 +83,7 @@ from litellm.proxy.auth.model_checks import (
     WildcardDeployment,
     deployment_model_info,
     model_info_cost_map_entry,
+    run_model_info_lookup,
     wildcard_deployment_priced_model,
     wildcard_row_filled_model,
 )
@@ -2579,8 +2580,14 @@ async def _update_team_model_in_db(
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
         return await write_row(
-            update_db_model(
-                db_model=db_model, updated_patch=patch_data, llm_router=llm_router, caller_aliases=caller_aliases
+            await run_model_info_lookup(
+                partial(
+                    update_db_model,
+                    db_model=db_model,
+                    updated_patch=patch_data,
+                    llm_router=llm_router,
+                    caller_aliases=caller_aliases,
+                )
             )
         )
 
@@ -2604,12 +2611,15 @@ async def _update_team_model_in_db(
         }
     )
     row: Final = await write_row(
-        update_db_model(
-            db_model=db_model,
-            updated_patch=team_patch,
-            llm_router=llm_router,
-            caller_aliases=caller_aliases,
-            listed_name=patch_data.model_name,
+        await run_model_info_lookup(
+            partial(
+                update_db_model,
+                db_model=db_model,
+                updated_patch=team_patch,
+                llm_router=llm_router,
+                caller_aliases=caller_aliases,
+                listed_name=patch_data.model_name,
+            )
         )
     )
     if isinstance(row, _ModelRowChangedBeforeLock):

@@ -12933,3 +12933,19 @@ def test_a_tool_call_record_carries_the_id_of_the_server_that_owns_the_tool() ->
     record: Final = operations._get_standard_logging_mcp_tool_call(name="echo", arguments={}, server_name="other")
 
     assert record["mcp_server_id"] == "id-2"
+
+
+def test_a_tool_call_record_carries_the_called_servers_id_when_the_tool_name_matches_nothing() -> None:
+    from litellm.proxy.mcp_server import operations
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    called_server: Final = MCPServer(
+        server_id="id-called", name="called", transport=MCPTransport.http, url="http://upstream"
+    )
+
+    record: Final = operations._get_standard_logging_mcp_tool_call(
+        name="no_such_tool", arguments={}, server_name="called", resolved_server=called_server
+    )
+
+    assert record["mcp_server_id"] == "id-called"

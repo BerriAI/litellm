@@ -590,6 +590,7 @@ class SlackAlerting(CustomBatchLogger):
         self,
         request_data: dict[str, object] | None = None,
         user_api_key_dict: UserAPIKeyAuth | None = None,
+        is_tool_call: bool = False,
     ):
         if self.alerting is None or self.alert_types is None:
             return
@@ -598,7 +599,7 @@ class SlackAlerting(CustomBatchLogger):
             return
 
         await self.hanging_request_check.add_request_to_hanging_request_check(
-            request_data=request_data, user_api_key_dict=user_api_key_dict
+            request_data=request_data, user_api_key_dict=user_api_key_dict, is_tool_call=is_tool_call
         )
 
     async def failed_tracking_alert(self, error_message: str, failing_model: str):

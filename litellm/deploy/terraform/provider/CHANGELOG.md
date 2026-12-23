@@ -20,6 +20,7 @@ longer signal it.
 
 ### Fixed
 
+- **model**: The first `terraform apply -refresh=false` after upgrading from a version without `access_groups` no longer updates every `litellm_model` that omits it. That update reset values changed outside Terraform, such as `tpm` and token prices, and replaced resources that use `replace_triggered_by` on a model
 - **team_member, team_member_add**: An omitted `max_budget_in_team` is no longer sent as `0`, which gave the member a $0 budget and failed every request with `Budget has been exceeded`. The provider now reads the raw configuration, so an omitted budget is left out of `/team/member_add` and `/team/member_update`, an explicit `0` is still sent, and removing the argument sends `null` to clear the member budget. Both resources gain a computed `max_budget_in_team_configured` attribute so that switching between omitted and `0` shows up as a change. Members created by an earlier provider version keep their $0 budget until `max_budget_in_team` is set or the member is recreated, because Terraform sees no change to apply
 
 ### Added
@@ -64,6 +65,8 @@ longer signal it.
 - **import**: `terraform import` support for `litellm_team`, `litellm_model`, `litellm_organization`, `litellm_mcp_server`, `litellm_vector_store` and every new resource
 
 ### Fixed
+
+- **unified_access_group**: Removing `description` from a `litellm_unified_access_group`, or setting it to `""`, now clears it on the proxy. Before, the update left the field out, the proxy kept the old text, and every plan showed the same change again. A description cleared outside Terraform now shows up as drift. Destroying a group that is already gone on the proxy (a 404) now succeeds, for example with `terraform destroy -refresh=false`. A description typed in the Admin UI on a group whose config has no `description` is cleared by the next apply, where it used to survive. To keep it, copy it into the config or add `lifecycle { ignore_changes = [description] }`
 
 - Destroying `litellm_team_member` or `litellm_team_member_add` now succeeds when the proxy returns 400 with `User not found in team`. This lets Terraform finish destroy after organization cleanup removes the membership. Other errors still fail destroy and keep the resource in state.
 - **model**: Turning off `thinking_enabled`, clearing `reasoning_effort`, or removing an entry from `additional_litellm_params` now removes that value from the deployment. This covers keys `/model/update` does not declare as fields, such as `guardrails`, `request_timeout`, and `additional_drop_params`. Removing a declared one, such as `tags` or `timeout`, still keeps the stored value, as before. On a proxy that includes the fix for [#48407](https://github.com/BerriAI/litellm/issues/48407), `/model/update` keeps a stored value the request leaves out, so the provider now sends these keys as `null`, which that proxy treats as a removal. An older proxy treats `null` as keep, so against one these values stay on the deployment until the proxy is upgraded
