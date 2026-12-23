@@ -112,6 +112,7 @@ from litellm.types.utils import (
     PromptTokensDetailsWrapper,
     TopLogprob,
     Usage,
+    UsageCount,
 )
 from litellm.utils import (
     CustomStreamWrapper,
@@ -5288,7 +5289,21 @@ class ModelResponseIterator:
             usage, self._grounding_through_this_hop(grounding_metadata), self._search_tool_call_queries
         )
 
-        return usage
+        unreported: Final[frozenset[UsageCount]] = frozenset(
+            count
+            for count, missing in (
+                ("prompt_tokens", usage.prompt_tokens == 0 and usage_metadata.get("promptTokenCount") is None),
+                (
+                    "completion_tokens",
+                    usage.completion_tokens == 0
+                    and usage_metadata.get("candidatesTokenCount") is None
+                    and usage_metadata.get("responseTokenCount") is None,
+                ),
+                ("total_tokens", usage.total_tokens == 0 and usage_metadata.get("totalTokenCount") is None),
+            )
+            if missing
+        )
+        return usage.with_unreported(unreported) if unreported else usage
 
     def chunk_parser(self, chunk: dict) -> Optional["ModelResponseStream"]:
         try:

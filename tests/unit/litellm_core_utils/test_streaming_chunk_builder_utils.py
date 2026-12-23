@@ -32,6 +32,38 @@ from litellm.types.utils import (
 )
 
 
+@pytest.mark.parametrize(
+    ("counters", "missing_prompt", "missing_output", "missing_total"),
+    [
+        ({}, True, True, True),
+        ({"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0}, False, False, False),
+        ({"promptTokenCount": 0}, False, True, True),
+        ({"candidatesTokenCount": 0}, True, False, True),
+    ],
+)
+def test_gemini_stream_keeps_defaulted_zeros_distinct_from_reported_zeros(
+    counters: Mapping[str, int], missing_prompt: bool, missing_output: bool, missing_total: bool
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+        ModelResponseIterator as GeminiResponseIterator,
+    )
+
+    stream: Final = GeminiResponseIterator(streaming_response=[], sync_stream=True, logging_obj=MagicMock())
+    chunk: Final = stream.chunk_parser(
+        {
+            "candidates": [{"content": {"parts": [{"text": "Hello"}], "role": "model"}}],
+            "usageMetadata": {"promptTokensDetails": [{"modality": "TEXT"}], **counters},
+        }
+    )
+    assert chunk is not None and isinstance(chunk.usage, Usage)
+    for usage in (chunk.usage, ModelResponseStream(usage=chunk.usage).usage):
+        assert isinstance(usage, Usage)
+        assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (0, 0, 0)
+        assert usage.is_unreported("prompt_tokens") is missing_prompt
+        assert usage.is_unreported("completion_tokens") is missing_output
+        assert usage.is_unreported("total_tokens") is missing_total
+
+
 @pytest.mark.parametrize("routed_provider", (False, True))
 @pytest.mark.parametrize(
     ("profile_rates", "registered_rates", "expected_cost"),
