@@ -28,7 +28,6 @@ import uvicorn
 import yaml
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
-from gunicorn.config import Config as GunicornConfig
 from pydantic import SecretStr, TypeAdapter
 from uvicorn.config import LOOP_FACTORIES
 from uvicorn.importer import import_from_string
@@ -48,7 +47,7 @@ from litellm.proxy.db.db_url_settings import PRISMA_APPLICATION_NAME
 from litellm.proxy.proxy_cli import CliDependencies, ProxyInitializationHelpers, run_server
 from litellm.proxy.rust_forward.mode import Supervised, supervised_environment
 from litellm.proxy.rust_forward.server import Listener, Server
-from litellm.proxy.server_listener import AssignedPort, InheritedFd
+from litellm.proxy.server_listener import NO_TRUSTED_PROXIES, AssignedPort, InheritedFd
 from litellm.proxy.shutdown.graceful_shutdown_manager import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, GracefulShutdownManager
 from tests.unit.proxy.control_plane.support import MASTER_KEY, Licensed
 
@@ -161,6 +160,63 @@ async def test_segmented_request_headers(
         assert response.startswith(f"HTTP/1.1 {expected_status if parser == 'h11' else 200} ".encode())
     finally:
         protocol.connection_lost(None)
+
+
+def _client_and_scheme_seen(config: uvicorn.Config) -> tuple[str, str]:
+    seen: Final[list[tuple[str, str]]] = []
+
+    async def probe(scope, receive, send) -> None:
+        seen.append((scope["client"][0], scope["scheme"]))
+
+    config.app = probe
+    config.load()
+    request_from_loopback: Final = {
+        "type": "http",
+        "scheme": "http",
+        "client": ("127.0.0.1", 5555),
+        "headers": [(b"x-forwarded-for", b"203.0.113.7"), (b"x-forwarded-proto", b"https")],
+    }
+    asyncio.run(config.loaded_app(request_from_loopback, AsyncMock(), AsyncMock()))
+    return seen[0]
+
+
+def _gunicorn_application(**listener: object):
+    captured: Final[list] = []
+
+    def capture_run(application) -> None:
+        captured.append(application)
+
+    with (
+        patch("gunicorn.app.base.BaseApplication.run", capture_run),
+        patch(  # test-quality-ok: option tests must not start a thread or change the pytest worker's child ownership
+            "litellm.proxy.proxy_cli.start_query_engine_reaper"
+        ),
+    ):
+        ProxyInitializationHelpers._run_gunicorn_server(
+            host="0.0.0.0",
+            port=4012,
+            app=MagicMock(),
+            num_workers=2,
+            ssl_certfile_path=None,
+            ssl_keyfile_path=None,
+            **listener,
+        )
+    return captured[0]
+
+
+def _gunicorn_worker_config(monkeypatch: pytest.MonkeyPatch, **listener: object) -> uvicorn.Config:
+    import gunicorn.config
+    import gunicorn.glogging
+
+    for name in ("uvicorn.error", "uvicorn.access"):
+        uvicorn_logger = logging.getLogger(name)
+        for attr in ("handlers", "level", "propagate"):
+            monkeypatch.setattr(uvicorn_logger, attr, getattr(uvicorn_logger, attr))
+    application: Final = _gunicorn_application(**listener)
+    worker: Final = application.options["worker_class"](
+        0, os.getpid(), [], MagicMock(), 30, application.cfg, gunicorn.glogging.Logger(gunicorn.config.Config())
+    )
+    return worker.config
 
 
 _CLI_TEST_PROXY: Final = "http://127.0.0.1:24871"
@@ -602,6 +658,23 @@ class TestProxyInitializationHelpers:
                 "localhost", 8000, timeout_worker_healthcheck=15
             )
             assert args["timeout_worker_healthcheck"] == 15
+
+    @pytest.mark.parametrize(
+        ("environ", "seen"),
+        [
+            ({}, ("127.0.0.1", "http")),
+            ({"FORWARDED_ALLOW_IPS": ""}, ("127.0.0.1", "http")),
+            ({"FORWARDED_ALLOW_IPS": "127.0.0.1"}, ("203.0.113.7", "https")),
+        ],
+    )
+    def test_uvicorn_takes_the_client_from_forwarding_headers_only_when_the_operator_trusts_the_peer(
+        self, monkeypatch: pytest.MonkeyPatch, environ: dict[str, str], seen: tuple[str, str]
+    ) -> None:
+        monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+        for name, value in environ.items():
+            monkeypatch.setenv(name, value)
+        args: Final = ProxyInitializationHelpers.get_default_unvicorn_init_args("127.0.0.1", 4000)
+        assert _client_and_scheme_seen(uvicorn.Config(**{**args, "log_config": None})) == seen
 
     @pytest.mark.parametrize(
         ("raw_timeout", "expected"),
@@ -2407,40 +2480,24 @@ class TestProxyInitializationHelpers:
         assert worker.config.h11_max_incomplete_event_size == max_request_header_size
         assert captured["options"]["graceful_timeout"] == 8 + GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS
 
-    @staticmethod
-    def _gunicorn_application(**listener: object):
-        captured: Final[list] = []
-
-        def capture_run(application) -> None:
-            captured.append(application)
-
-        with (
-            patch("gunicorn.app.base.BaseApplication.run", capture_run),
-            patch(  # test-quality-ok: option tests must not start a thread or change the pytest worker's child ownership
-                "litellm.proxy.proxy_cli.start_query_engine_reaper"
-            ),
-        ):
-            ProxyInitializationHelpers._run_gunicorn_server(
-                host="0.0.0.0",
-                port=4012,
-                app=MagicMock(),
-                num_workers=2,
-                ssl_certfile_path=None,
-                ssl_keyfile_path=None,
-                **listener,
-            )
-        return captured[0]
+    @pytest.mark.skipif(os.name == "nt", reason="gunicorn server path skips Windows")
+    def test_gunicorn_serving_clients_directly_keeps_its_host_and_port(self):
+        pytest.importorskip("gunicorn")
+        assert _gunicorn_application().cfg.address == [("0.0.0.0", 4012)]
 
     @pytest.mark.skipif(os.name == "nt", reason="gunicorn server path skips Windows")
-    def test_gunicorn_serving_clients_directly_keeps_its_host_port_and_its_own_trusted_proxies(self):
+    @pytest.mark.parametrize(
+        ("environ", "seen"),
+        [({}, ("127.0.0.1", "http")), ({"FORWARDED_ALLOW_IPS": "127.0.0.1"}, ("203.0.113.7", "https"))],
+    )
+    def test_gunicorn_workers_take_the_client_from_forwarding_headers_only_when_the_operator_trusts_the_peer(
+        self, monkeypatch: pytest.MonkeyPatch, environ: dict[str, str], seen: tuple[str, str]
+    ) -> None:
         pytest.importorskip("gunicorn")
-        import gunicorn.config
-
-        config: Final = self._gunicorn_application().cfg
-        assert (config.address, config.forwarded_allow_ips) == (
-            [("0.0.0.0", 4012)],
-            gunicorn.config.Config().forwarded_allow_ips,
-        )
+        monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+        for name, value in environ.items():
+            monkeypatch.setenv(name, value)
+        assert _client_and_scheme_seen(_gunicorn_worker_config(monkeypatch)) == seen
 
     @pytest.mark.skipif(os.name == "nt", reason="gunicorn server path skips Windows")
     def test_gunicorn_listens_on_the_socket_it_is_handed_instead_of_its_host_and_port(self):
@@ -2453,7 +2510,7 @@ class TestProxyInitializationHelpers:
         with socket.socket() as handed:
             handed.bind(("127.0.0.1", 0))
             handed.listen()
-            config: Final = self._gunicorn_application(private_listener=InheritedFd(os.dup(handed.fileno()))).cfg
+            config: Final = _gunicorn_application(private_listener=InheritedFd(os.dup(handed.fileno()))).cfg
             listeners: Final = gunicorn.sock.create_sockets(config, gunicorn.glogging.Logger(config))
             try:
                 assert [listener.getsockname() for listener in listeners] == [handed.getsockname()]
@@ -2461,34 +2518,16 @@ class TestProxyInitializationHelpers:
                 gunicorn.sock.close_sockets(listeners, unlink=False)
 
     @pytest.mark.skipif(os.name == "nt", reason="gunicorn server path skips Windows")
-    def test_gunicorn_workers_on_a_private_listener_ignore_a_forwarded_client(self, monkeypatch):
+    @pytest.mark.parametrize("environ", [{}, {"FORWARDED_ALLOW_IPS": "127.0.0.1"}])
+    def test_gunicorn_workers_on_a_private_listener_ignore_a_forwarded_client(
+        self, monkeypatch: pytest.MonkeyPatch, environ: dict[str, str]
+    ) -> None:
         pytest.importorskip("gunicorn")
-        import gunicorn.config
-        import gunicorn.glogging
-
-        for name in ("uvicorn.error", "uvicorn.access"):
-            uvicorn_logger = logging.getLogger(name)
-            for attr in ("handlers", "level", "propagate"):
-                monkeypatch.setattr(uvicorn_logger, attr, getattr(uvicorn_logger, attr))
-        application: Final = self._gunicorn_application(private_listener=AssignedPort(45556))
-        worker: Final = application.options["worker_class"](
-            0, os.getpid(), [], MagicMock(), 30, application.cfg, gunicorn.glogging.Logger(gunicorn.config.Config())
-        )
-        seen: Final[list[str]] = []
-
-        async def probe(scope, receive, send) -> None:
-            seen.append(scope["client"][0])
-
-        worker.config.app = probe
-        worker.config.load()
-        request_from_loopback: Final = {
-            "type": "http",
-            "client": ("127.0.0.1", 51234),
-            "headers": [(b"x-forwarded-for", b"203.0.113.9")],
-        }
-        asyncio.run(worker.config.loaded_app(request_from_loopback, AsyncMock(), AsyncMock()))
-
-        assert seen == ["127.0.0.1"]
+        monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+        for name, value in environ.items():
+            monkeypatch.setenv(name, value)
+        config: Final = _gunicorn_worker_config(monkeypatch, private_listener=AssignedPort(45556))
+        assert _client_and_scheme_seen(config) == ("127.0.0.1", "http")
 
     @pytest.mark.skipif(os.name == "nt", reason="gunicorn server path skips Windows")
     def test_gunicorn_master_is_reserved_for_forking_before_it_runs(self, fork_reservation):
@@ -5155,7 +5194,7 @@ class TestRustForwardServer:
     @staticmethod
     def _served_by_python(params: dict[str, object]) -> tuple[object, ...]:
         if params["run_gunicorn"]:
-            gunicorn: Final = GunicornConfig()
+            gunicorn: Final = _gunicorn_application().cfg
             return gunicorn.keepalive, GracefulShutdownManager.get_timeout(), ",".join(gunicorn.forwarded_allow_ips)
         served: Final = uvicorn.Config(
             **ProxyInitializationHelpers.get_default_unvicorn_init_args(
@@ -5171,6 +5210,7 @@ class TestRustForwardServer:
             (["--keepalive_timeout", "2"], {"GRACEFUL_SHUTDOWN_TIMEOUT": "12.5"}),
             ([], {"KEEPALIVE_TIMEOUT": "7", "FORWARDED_ALLOW_IPS": "10.0.0.5"}),
             (["--run_gunicorn", "--keepalive_timeout", "9"], {}),
+            (["--run_gunicorn"], {"FORWARDED_ALLOW_IPS": "10.0.0.5"}),
         ],
     )
     def test_rust_follows_the_keepalive_drain_and_trust_python_serves_with(
@@ -5186,6 +5226,26 @@ class TestRustForwardServer:
             server.graceful_timeout_seconds,
             server.trusted_proxies,
         ) == self._served_by_python(params)
+
+    @pytest.mark.parametrize(
+        ("argv", "environ", "trust"),
+        [
+            ([], {}, NO_TRUSTED_PROXIES),
+            ([], {"FORWARDED_ALLOW_IPS": "10.0.0.5"}, "10.0.0.5"),
+            (["--run_gunicorn"], {}, NO_TRUSTED_PROXIES),
+            (["--run_gunicorn"], {"FORWARDED_ALLOW_IPS": "10.0.0.5"}, "10.0.0.5"),
+            (["--run_hypercorn"], {"FORWARDED_ALLOW_IPS": "10.0.0.5"}, NO_TRUSTED_PROXIES),
+            (["--run_granian"], {"FORWARDED_ALLOW_IPS": "10.0.0.5"}, NO_TRUSTED_PROXIES),
+        ],
+    )
+    def test_rust_trusts_only_the_forwarders_python_would_trust(
+        self, argv: list[str], environ: dict[str, str], trust: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+        for name, value in environ.items():
+            monkeypatch.setenv(name, value)
+        _, server = self._server(argv)
+        assert server.trusted_proxies == trust
 
     @patch("uvicorn.run")
     @patch("atexit.register")

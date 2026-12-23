@@ -40,7 +40,12 @@ from litellm.proxy.db.pgbouncer import (
 )
 from litellm.proxy.db.query_engine_reaper import start_query_engine_reaper
 from litellm.proxy.granian_respawn import serve_replacing_dead_workers
-from litellm.proxy.server_listener import PrivateListener, gunicorn_overrides
+from litellm.proxy.server_listener import (
+    NO_TRUSTED_PROXIES,
+    PrivateListener,
+    forwarded_allow_ips,
+    gunicorn_overrides,
+)
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -548,6 +553,7 @@ class ProxyInitializationHelpers:
             "h11_max_incomplete_event_size": (
                 max_request_header_size if max_request_header_size is not None else DEFAULT_MAX_REQUEST_HEADER_SIZE
             ),
+            "forwarded_allow_ips": forwarded_allow_ips(os.environ),
         }
         if log_config is not None:
             print_startup_message(f"Using log_config: {log_config}")
@@ -899,6 +905,7 @@ class ProxyInitializationHelpers:
             "accesslog": "-",  # Log to stdout
             "timeout": 600,  # default to very high number, bedrock/anthropic.claude-v2:1 can take 30+ seconds for the 1st chunk to come in
             "access_log_format": '%(h)s %(l)s %(u)s %(t)s "%(r)s" %(s)s %(b)s',
+            "forwarded_allow_ips": forwarded_allow_ips(os.environ),
             **gunicorn_overrides(private_listener),
         }
 
@@ -978,17 +985,10 @@ class ProxyInitializationHelpers:
         tls: bool,
         config: str | None,
     ) -> "PythonServer":
-        """``run_gunicorn_server`` never hands ``--keepalive_timeout`` or forwarded IPs to gunicorn, so its workers keep
-        gunicorn's keep-alive and gunicorn's trusted proxies, which include ``::1`` where uvicorn's do not."""
+        """``run_gunicorn_server`` never hands ``--keepalive_timeout`` to gunicorn, so its workers keep gunicorn's."""
         import uvicorn
 
-        from litellm.proxy.rust_forward.server import (
-            Listener,
-            PythonServer,
-            Server,
-            local_config_path,
-            uvicorn_trusted_proxies,
-        )
+        from litellm.proxy.rust_forward.server import Listener, PythonServer, Server, local_config_path
         from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
         server: Final = (
@@ -1000,19 +1000,19 @@ class ProxyInitializationHelpers:
             if run_gunicorn
             else Server.UVICORN
         )
-        keepalive, trusted_proxies = (
-            ProxyInitializationHelpers.gunicorn_keepalive_and_trusted_proxies()
+        keepalive: Final = (
+            ProxyInitializationHelpers.gunicorn_keepalive()
             if server is Server.GUNICORN
             else (
-                (
-                    DEFAULT_UVICORN_KEEPALIVE_TIMEOUT_SECONDS
-                    if server is Server.UVICORN
-                    else uvicorn.Config(app="", log_config=None).timeout_keep_alive
-                )
-                if keepalive_timeout is None
-                else keepalive_timeout,
-                uvicorn_trusted_proxies(None),
+                DEFAULT_UVICORN_KEEPALIVE_TIMEOUT_SECONDS
+                if server is Server.UVICORN
+                else uvicorn.Config(app="", log_config=None).timeout_keep_alive
             )
+            if keepalive_timeout is None
+            else keepalive_timeout
+        )
+        trusted_proxies: Final = (
+            forwarded_allow_ips(os.environ) if server in (Server.UVICORN, Server.GUNICORN) else NO_TRUSTED_PROXIES
         )
         return PythonServer(
             server=server,
@@ -1026,13 +1026,9 @@ class ProxyInitializationHelpers:
         )
 
     @staticmethod
-    def gunicorn_keepalive_and_trusted_proxies() -> tuple[int, str]:
+    def gunicorn_keepalive() -> int:
         """Loaded only when gunicorn is the server, because gunicorn imports ``fcntl``, which Windows lacks."""
-        config: Final = _gunicorn_settings()
-        return (
-            TypeAdapter(int).validate_python(config.keepalive),
-            ",".join(TypeAdapter(list[str]).validate_python(config.forwarded_allow_ips)),
-        )
+        return TypeAdapter(int).validate_python(_gunicorn_settings().keepalive)
 
     @staticmethod
     def get_loop_type():

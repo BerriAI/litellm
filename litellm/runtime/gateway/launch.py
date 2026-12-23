@@ -33,21 +33,40 @@ if TYPE_CHECKING:
 
 GATEWAY_APP: Final = "gateway.launch:worker_app"
 KEEPALIVE_FLAG: Final = "--timeout-keep-alive"
+FORWARDED_ALLOW_IPS_FLAG: Final = "--forwarded-allow-ips"
 
 
-def uvicorn_argv(argv: Sequence[str], environ: Mapping[str, str]) -> tuple[str, ...]:
-    """Honor ``KEEPALIVE_TIMEOUT`` like ``proxy_cli.py`` does, unless the flag was passed explicitly."""
-    if any(arg == KEEPALIVE_FLAG or arg.startswith(f"{KEEPALIVE_FLAG}=") for arg in argv):
-        return (GATEWAY_APP, "--factory", *argv)
+def _passed(flag: str, argv: Sequence[str]) -> bool:
+    return any(arg == flag or arg.startswith(f"{flag}=") for arg in argv)
+
+
+def _keepalive_flags(argv: Sequence[str], environ: Mapping[str, str]) -> tuple[str, ...]:
+    if _passed(KEEPALIVE_FLAG, argv):
+        return ()
     keepalive: Final = environ.get("KEEPALIVE_TIMEOUT")
     if keepalive is not None:
-        return (GATEWAY_APP, "--factory", *argv, KEEPALIVE_FLAG, keepalive)
+        return (KEEPALIVE_FLAG, keepalive)
     if environ.get("UVICORN_TIMEOUT_KEEP_ALIVE"):
-        return (GATEWAY_APP, "--factory", *argv)
+        return ()
 
     from litellm.constants import DEFAULT_UVICORN_KEEPALIVE_TIMEOUT_SECONDS
 
-    return (GATEWAY_APP, "--factory", *argv, KEEPALIVE_FLAG, str(DEFAULT_UVICORN_KEEPALIVE_TIMEOUT_SECONDS))
+    return (KEEPALIVE_FLAG, str(DEFAULT_UVICORN_KEEPALIVE_TIMEOUT_SECONDS))
+
+
+def _trust_flags(argv: Sequence[str], environ: Mapping[str, str]) -> tuple[str, ...]:
+    if _passed(FORWARDED_ALLOW_IPS_FLAG, argv) or environ.get("UVICORN_FORWARDED_ALLOW_IPS"):
+        return ()
+
+    from litellm.proxy.server_listener import forwarded_allow_ips
+
+    return (f"{FORWARDED_ALLOW_IPS_FLAG}={forwarded_allow_ips(environ)}",)
+
+
+def uvicorn_argv(argv: Sequence[str], environ: Mapping[str, str]) -> tuple[str, ...]:
+    """Honor ``KEEPALIVE_TIMEOUT`` like ``proxy_cli.py`` does, and trust only forwarders the operator configured,
+    unless the matching flag was passed explicitly."""
+    return (GATEWAY_APP, "--factory", *argv, *_keepalive_flags(argv, environ), *_trust_flags(argv, environ))
 
 
 def pool_database_url(

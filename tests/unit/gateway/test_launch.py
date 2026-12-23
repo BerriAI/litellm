@@ -149,10 +149,14 @@ class TestUvicornArgv:
     @pytest.mark.parametrize(
         ("argv", "environ", "trust"),
         [
-            ((), {}, "127.0.0.1"),
+            ((), {}, NO_TRUSTED_PROXIES),
+            ((), {"FORWARDED_ALLOW_IPS": ""}, NO_TRUSTED_PROXIES),
             ((), {"FORWARDED_ALLOW_IPS": "10.9.9.9"}, "10.9.9.9"),
+            ((), {"UVICORN_FORWARDED_ALLOW_IPS": "10.8.8.8", "FORWARDED_ALLOW_IPS": "10.9.9.9"}, "10.8.8.8"),
+            (("--forwarded-allow-ips", "10.0.0.5"), {}, "10.0.0.5"),
             (("--forwarded-allow-ips", "10.0.0.5"), {"FORWARDED_ALLOW_IPS": "10.9.9.9"}, "10.0.0.5"),
             (("--forwarded-allow-ips=*",), {}, "*"),
+            (("--no-proxy-headers",), {"FORWARDED_ALLOW_IPS": "*"}, NO_TRUSTED_PROXIES),
             (("--no-proxy-headers", "--forwarded-allow-ips=*"), {}, NO_TRUSTED_PROXIES),
         ],
     )
@@ -164,11 +168,28 @@ class TestUvicornArgv:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+        monkeypatch.delenv("UVICORN_FORWARDED_ALLOW_IPS", raising=False)
         for name, value in environ.items():
             monkeypatch.setenv(name, value)
         server: Final = python_server(("--host", "0.0.0.0", "--port", "4000", *argv))
         assert (server.host, server.port) == ("0.0.0.0", 4000)
         assert server.trusted_proxies == trust
+
+    @pytest.mark.parametrize(
+        ("argv", "environ", "trust"),
+        [
+            ((), {}, NO_TRUSTED_PROXIES),
+            ((), {"FORWARDED_ALLOW_IPS": "10.9.9.9"}, "10.9.9.9"),
+            (("--forwarded-allow-ips", "10.0.0.5"), {"FORWARDED_ALLOW_IPS": "10.9.9.9"}, "10.0.0.5"),
+            (("--timeout-keep-alive", "2"), {}, NO_TRUSTED_PROXIES),
+            ((), {"UVICORN_TIMEOUT_KEEP_ALIVE": "0"}, NO_TRUSTED_PROXIES),
+        ],
+    )
+    def test_the_served_uvicorn_trusts_only_the_forwarders_the_operator_configured(
+        self, argv: tuple[str, ...], environ: dict[str, str], trust: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("UVICORN_FORWARDED_ALLOW_IPS", raising=False)
+        assert _uvicorn_params(uvicorn_argv(("--workers", "4", *argv), environ))["forwarded_allow_ips"] == trust
 
     @pytest.mark.parametrize(
         ("argv", "environ"),

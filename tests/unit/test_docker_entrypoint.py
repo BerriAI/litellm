@@ -10,6 +10,7 @@ from typing import Final
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
+from uvicorn.main import main as uvicorn_main
 
 from litellm.constants import PROMETHEUS_ADMITTED_SERIES_FILE_PREFIX
 
@@ -28,6 +29,7 @@ TRUTHY_USE_DDTRACE: Final = ("true", "True", "TRUE", "tRuE")
 FALSY_USE_DDTRACE: Final = (None, "", "false", "False", "1", "yes", "on", "truex")
 
 PYTHONPATH_SENTINEL: Final = "/lit-entrypoint-sentinel:/app"
+BACKEND_ARGS: Final = "litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001 --forwarded-allow-ips="
 
 _STUB_TEMPLATE: Final = """#!/bin/sh
 {{
@@ -69,7 +71,15 @@ def _write_stubs(bin_dir: Path, names: tuple[str, ...]) -> None:
 
 
 def _entrypoint_env(bin_dir: Path, record: Path, overrides: dict[str, str | None]) -> dict[str, str]:
-    cleared = ("USE_DDTRACE", "DD_TRACE_OPENAI_ENABLED", "LITELLM_COMPONENT", "NUM_WORKERS", *overrides)
+    cleared = (
+        "USE_DDTRACE",
+        "DD_TRACE_OPENAI_ENABLED",
+        "LITELLM_COMPONENT",
+        "NUM_WORKERS",
+        "FORWARDED_ALLOW_IPS",
+        "UVICORN_FORWARDED_ALLOW_IPS",
+        *overrides,
+    )
     return {
         **{k: v for k, v in os.environ.items() if k not in cleared},
         **{k: v for k, v in overrides.items() if v is not None},
@@ -168,8 +178,8 @@ def _entrypoint_argv(dockerfile: Path) -> tuple[str, ...]:
             "exec=python",
             "args=-m gateway.launch --workers 1 --host 0.0.0.0 --port 4000 --port 8080",
         ),
-        (("backend",), "exec=uvicorn", "args=litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001"),
-        (("backend", "--port", "9001"), "exec=uvicorn", "args=litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001 --port 9001"),
+        (("backend",), "exec=uvicorn", f"args={BACKEND_ARGS}"),
+        (("backend", "--port", "9001"), "exec=uvicorn", f"args={BACKEND_ARGS} --port 9001"),
         (("ui",), "exec=nginx", "args=-g daemon off;"),
         (("migrations",), "exec=python", "args=-m litellm.runtime.migrations.run"),
         (("metrics", "--port", "9090"), "exec=python", "args=-m litellm.proxy.prometheus_metrics_server --port 9090"),
@@ -212,7 +222,7 @@ def test_the_dockerfile_leaves_the_command_empty_so_the_env_var_can_pick_the_com
 @pytest.mark.parametrize(
     "component, argv, expected_exec, expected_args",
     [
-        ("backend", (), "exec=uvicorn", "args=litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001"),
+        ("backend", (), "exec=uvicorn", f"args={BACKEND_ARGS}"),
         (
             "gateway",
             ("--port", "4100"),
@@ -228,6 +238,25 @@ def test_litellm_component_env_selects_the_component_when_the_command_has_none(
     recorded = _run_entrypoint(argv, tmp_path, LITELLM_COMPONENT=component)
 
     assert recorded[:2] == (expected_exec, expected_args)
+
+
+@pytest.mark.parametrize(
+    ("argv", "environ", "trust"),
+    [
+        ((), {}, ""),
+        ((), {"FORWARDED_ALLOW_IPS": ""}, ""),
+        ((), {"FORWARDED_ALLOW_IPS": "10.9.9.9"}, "10.9.9.9"),
+        ((), {"FORWARDED_ALLOW_IPS": "10.9.9.9", "UVICORN_FORWARDED_ALLOW_IPS": "10.8.8.8"}, "10.8.8.8"),
+        (("--forwarded-allow-ips", "10.0.0.5"), {"FORWARDED_ALLOW_IPS": "10.9.9.9"}, "10.0.0.5"),
+        (("--forwarded-allow-ips=*",), {}, "*"),
+    ],
+)
+def test_the_backend_trusts_only_the_forwarders_the_operator_configured(
+    argv: tuple[str, ...], environ: dict[str, str], trust: str, tmp_path: Path
+) -> None:
+    recorded: Final = _run_entrypoint(("backend", *argv), tmp_path, **environ)
+    served: Final = recorded[1].removeprefix("args=").split()
+    assert uvicorn_main.make_context("uvicorn", served).params["forwarded_allow_ips"] == trust
 
 
 def test_an_explicit_component_argument_beats_the_env_var(tmp_path: Path) -> None:
@@ -324,7 +353,7 @@ def test_ddtrace_disabled_execs_the_command_directly(tmp_path: Path) -> None:
 
     assert recorded == (
         "exec=uvicorn",
-        "args=litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001 --workers 2",
+        f"args={BACKEND_ARGS} --workers 2",
         "DD_TRACE_OPENAI_ENABLED=<unset>",
         f"PYTHONPATH={PYTHONPATH_SENTINEL}",
     )

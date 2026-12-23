@@ -10,6 +10,7 @@ from litellm._logging import _get_uvicorn_json_log_config
 from litellm.proxy.control_plane.app import LicenseRequired
 from litellm.proxy.control_plane.main import Tls, _uvicorn, serve
 from litellm.proxy.control_plane.settings import ControlPlaneSettings
+from litellm.proxy.server_listener import NO_TRUSTED_PROXIES
 from tests.unit.proxy.control_plane.support import MASTER_KEY
 
 
@@ -74,6 +75,7 @@ class _UvicornCall:
     limit_concurrency: int | None
     log_config: str | dict[str, object] | None | _LogConfigUnset
     log_level: int | None | _LogLevelUnset
+    forwarded_allow_ips: str | None
 
 
 @dataclass
@@ -95,6 +97,7 @@ class _UvicornCallRecorder:  # mutable-ok: records calls made to the injected Uv
         limit_concurrency: int | None,
         log_config: str | dict[str, object] | None | _LogConfigUnset = _LOG_CONFIG_UNSET,
         log_level: int | None | _LogLevelUnset = _LOG_LEVEL_UNSET,
+        forwarded_allow_ips: str | None = None,
     ) -> None:
         self.calls.append(
             _UvicornCall(
@@ -110,6 +113,7 @@ class _UvicornCallRecorder:  # mutable-ok: records calls made to the injected Uv
                 limit_concurrency,
                 log_config,
                 log_level,
+                forwarded_allow_ips,
             )
         )
 
@@ -235,3 +239,24 @@ def test_uvicorn_forwards_an_explicit_logging_config() -> None:
     assert len(runner.calls) == 1
     assert runner.calls[0].log_config == "logging.yaml"
     assert runner.calls[0].log_level is _LOG_LEVEL_UNSET
+
+
+@pytest.mark.parametrize(
+    ("environ", "trust"), [({}, NO_TRUSTED_PROXIES), ({"FORWARDED_ALLOW_IPS": "10.0.0.5"}, "10.0.0.5")]
+)
+def test_uvicorn_trusts_only_the_forwarders_the_operator_configured(environ: dict[str, str], trust: str) -> None:
+    runner: Final = _UvicornCallRecorder()
+    _uvicorn(
+        FastAPI(),
+        host="0.0.0.0",
+        port=8100,
+        tls=None,
+        limit_concurrency=None,
+        log_config=None,
+        keepalive_timeout=None,
+        max_request_header_size=None,
+        uvicorn_runner=runner,
+        json_logs=False,
+        environ=environ,
+    )
+    assert runner.calls[0].forwarded_allow_ips == trust
