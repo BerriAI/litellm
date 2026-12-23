@@ -1,7 +1,7 @@
 import base64
 import binascii
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, Literal
 from urllib.parse import urlparse, urlunparse
@@ -56,7 +56,7 @@ class TranscriptionSessionUpdate:
     turn_detection: Mapping[str, JsonValue] | None
     turn_detection_disabled: bool
     unsupported_session_keys: tuple[str, ...] = ()
-    transcription_settings: Mapping[str, JsonValue] = EMPTY_JSON_OBJECT
+    transcription_settings: Mapping[str, JsonValue] = field(default_factory=lambda: EMPTY_JSON_OBJECT)
 
     @property
     def turn_detection_type(self) -> JsonValue | None:

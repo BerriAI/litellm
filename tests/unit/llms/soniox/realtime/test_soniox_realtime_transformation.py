@@ -231,6 +231,58 @@ def test_session_transcription_settings_cannot_change_once_the_stream_has_starte
         config.transform_realtime_request(_session_update({"transcription": {"prompt": "another briefing"}}), MODEL)
 
 
+@pytest.mark.parametrize(
+    ("deployment_context", "prompt"),
+    [(None, "p" * 60_000), ({"terms": ["Gaza"], "text": "d" * 9_000}, "p" * 3_000)],
+    ids=["prompt_alone_too_long", "prompt_plus_deployment_text_too_long"],
+)
+def test_a_session_context_too_long_for_soniox_is_dropped_and_the_session_still_starts(deployment_context, prompt):
+    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
+
+    frames = config.transform_realtime_request(
+        _session_update({"transcription": {"prompt": prompt, "enable_speaker_diarization": True}}), MODEL
+    )
+
+    start = _start_request(frames)
+    assert start.get("context") == deployment_context
+    assert start["enable_speaker_diarization"] is True
+
+
+def test_a_deployment_context_past_the_limit_is_still_sent_when_the_session_adds_none():
+    deployment_context = {"text": "d" * 20_000}
+    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
+
+    frames = config.transform_realtime_request(_session_update({"transcription": {"model": MODEL}}), MODEL)
+
+    assert _start_request(frames)["context"] == deployment_context
+
+
+def test_a_later_session_update_leaves_the_settings_it_omits_unchanged():
+    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context={"text": "deployment"}))
+    config.transform_realtime_request(
+        _session_update(
+            {
+                "transcription": {
+                    "prompt": "UN briefing",
+                    "context": {"terms": ["Rafah"], "text": "Security Council"},
+                    "enable_speaker_diarization": True,
+                }
+            }
+        ),
+        MODEL,
+    )
+
+    assert config.transform_realtime_request(_session_update({"transcription": {"prompt": "UN briefing"}}), MODEL) == ()
+    assert (
+        config.transform_realtime_request(
+            _session_update({"transcription": {"context": {"terms": ["Rafah"], "text": "Security Council"}}}), MODEL
+        )
+        == ()
+    )
+    with pytest.raises(SonioxProtocolError, match="once the stream has started"):
+        config.transform_realtime_request(_session_update({"transcription": {"prompt": None}}), MODEL)
+
+
 def test_a_later_session_update_that_restates_an_unset_flag_as_false_is_not_a_change():
     config = SonioxRealtimeConfig()
 
