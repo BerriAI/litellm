@@ -435,9 +435,10 @@ def for_bedrock_json_tool_retry(litellm_params: Mapping[str, object]) -> Mapping
     }
 
 
+_BEDROCK_TOP_LEVEL_OUTPUT_CONFIG_REJECTED: Final = re.compile(
+    r"(?<![\w.])output_config(?:\.format)?: Extra inputs are not permitted"
+)
 _BEDROCK_NATIVE_OUTPUT_UNSUPPORTED: Final = (
-    "output_config.format: Extra inputs are not permitted",
-    "output_config: Extra inputs are not permitted",
     "doesn't support the outputConfig field",
     "does not support output format",
 )
@@ -449,8 +450,17 @@ _BEDROCK_NATIVE_OUTPUT_REJECTIONS: Final = (
 )
 
 
+def _names_native_output_unsupported(error_text: str) -> bool:
+    return _BEDROCK_TOP_LEVEL_OUTPUT_CONFIG_REJECTED.search(error_text) is not None or any(
+        unsupported in error_text for unsupported in _BEDROCK_NATIVE_OUTPUT_UNSUPPORTED
+    )
+
+
 def is_bedrock_native_output_rejection(status_code: int, error_text: str) -> bool:
-    return status_code == 400 and any(rejection in error_text for rejection in _BEDROCK_NATIVE_OUTPUT_REJECTIONS)
+    return status_code == 400 and (
+        _names_native_output_unsupported(error_text)
+        or any(rejection in error_text for rejection in _BEDROCK_NATIVE_OUTPUT_REJECTIONS)
+    )
 
 
 def warn_bedrock_native_output_rejected(
@@ -463,7 +473,7 @@ def warn_bedrock_native_output_rejected(
 ) -> None:
     opt_out_advice: Final = (
         " Set `supports_native_structured_output: false` in this deployment's model_info to skip the rejected call."
-        if any(unsupported in error_text for unsupported in _BEDROCK_NATIVE_OUTPUT_UNSUPPORTED)
+        if _names_native_output_unsupported(error_text)
         else ""
     )
     verbose_logger.warning(

@@ -83,6 +83,7 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     declared_provider,
+    inferred_provider,
     is_registered_custom_provider,
     resolve_model_and_provider_for_metadata,
 )
@@ -754,7 +755,7 @@ _BEDROCK_PROVIDERS: Final = frozenset({LlmProviders.BEDROCK.value, LlmProviders.
 def _without_bedrock_native_output_flag(
     shared_model_info: Mapping[str, object], model: str, custom_llm_provider: str | None
 ) -> Mapping[str, object]:
-    provider: Final = custom_llm_provider or model.partition("/")[0]
+    provider: Final = custom_llm_provider or inferred_provider(model)
     if provider in _BEDROCK_PROVIDERS and "supports_native_structured_output" in shared_model_info:
         return without(shared_model_info, "supports_native_structured_output")
     return shared_model_info

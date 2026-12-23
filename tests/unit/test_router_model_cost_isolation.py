@@ -1374,7 +1374,8 @@ def _live_box_router(backend_model: str, deployments: tuple[tuple[str, bool | No
         router.retire()
 
 
-def test_a_bedrock_native_output_opt_out_leaves_its_sibling_on_native_output() -> None:
+@pytest.mark.parametrize("opted_out_prefix", ["bedrock/", ""], ids=["prefixed", "unprefixed-model-name"])
+def test_a_bedrock_native_output_opt_out_leaves_its_sibling_on_native_output(opted_out_prefix: str) -> None:
     from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
 
     bare_model: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
@@ -1387,7 +1388,7 @@ def test_a_bedrock_native_output_opt_out_leaves_its_sibling_on_native_output() -
             model_list=[
                 {
                     "model_name": "native-opt-out",
-                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "litellm_params": {"model": f"{opted_out_prefix}{bare_model}", "aws_region_name": "us-east-1"},
                     "model_info": {"id": "opted-out-id", "supports_native_structured_output": False},
                 },
                 {
@@ -1404,14 +1405,15 @@ def test_a_bedrock_native_output_opt_out_leaves_its_sibling_on_native_output() -
 
 
 @pytest.mark.parametrize(
-    "model",
+    ("model", "opted_in_prefix"),
     [
-        "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/sibling-opt-in",
-        "us.amazon.nova-lite-v1:0",
+        ("arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/sibling-opt-in", "bedrock/"),
+        ("us.amazon.nova-lite-v1:0", "bedrock/"),
+        ("us.amazon.nova-lite-v1:0", ""),
     ],
-    ids=["profile-arn-without-base-model", "named-model"],
+    ids=["profile-arn-without-base-model", "named-model", "unprefixed-model-name"],
 )
-def test_a_bedrock_native_output_opt_in_stays_on_its_own_deployment(model: str) -> None:
+def test_a_bedrock_native_output_opt_in_stays_on_its_own_deployment(model: str, opted_in_prefix: str) -> None:
     from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
 
     backend_model: Final = f"bedrock/{model}"
@@ -1423,7 +1425,7 @@ def test_a_bedrock_native_output_opt_in_stays_on_its_own_deployment(model: str) 
             model_list=[
                 {
                     "model_name": "native-opt-in",
-                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "litellm_params": {"model": f"{opted_in_prefix}{model}", "aws_region_name": "us-east-1"},
                     "model_info": {"id": "opted-in-id", "supports_native_structured_output": True},
                 },
                 {
