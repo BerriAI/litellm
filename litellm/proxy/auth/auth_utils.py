@@ -3023,6 +3023,21 @@ def _extract_model_candidates_from_request(
         if requested_model is not None and not isinstance(requested_model, str):
             raise HTTPException(status_code=400, detail="eu_jev model must be a string")
         return [f"eu_jev/{eu_jev_registry_model(requested_model)}"]
+    if route == "/bivia" or route.startswith("/bivia/"):
+        bivia_request: Final = (
+            TypeAdapter(Mapping[str, object]).validate_python(request_data)
+            if isinstance(request_data, Mapping)
+            else {}
+        )
+        bivia_model: Final = bivia_request.get("model")
+        if bivia_model is not None and not isinstance(bivia_model, str):
+            raise HTTPException(status_code=400, detail="bivia model must be a string")
+        normalized_bivia_model: Final = (
+            bivia_model.strip() if isinstance(bivia_model, str) and bivia_model.strip() else "dec-1"
+        )
+        if normalized_bivia_model.startswith("bivia/"):
+            return [normalized_bivia_model]
+        return [f"bivia/{normalized_bivia_model}"]
     if route == "/cost/predict-cache":
         prediction_models: Final = _cache_prediction_model_candidates(request_data, llm_router, team_id)  # pyright: ignore[reportUnknownArgumentType]  # the typed reader validates each deployment ID from this legacy payload
         return _dedupe_model_candidates(prediction_models)

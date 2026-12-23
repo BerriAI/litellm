@@ -1221,6 +1221,12 @@ async def bivia_proxy_route(
             status_code=404,
             detail=f"Unsupported Bivia endpoint: {request.method} /{normalized_endpoint}",
         )
+    if request.method == "POST":
+        body: Final = TypeAdapter(dict[str, object]).validate_python(await read_request_body(request))
+        if "custom_body" in body:
+            raise HTTPException(status_code=400, detail="custom_body is not supported for bivia requests")
+        if body.get("stream"):
+            raise HTTPException(status_code=400, detail="Streaming is not supported for bivia requests")
     bivia_credentials: Final = passthrough_endpoint_router.get_proxy_wide_credentials(custom_llm_provider="bivia")
     bivia_api_key: Final = (
         (bivia_credentials.api_key if bivia_credentials is not None else None)
