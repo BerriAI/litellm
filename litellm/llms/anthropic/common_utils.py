@@ -2211,15 +2211,29 @@ def _deployments_for_request(
         return ()
 
 
-def _shared_deployments(registry: "RouterRegistry", advisor_model: str) -> Sequence[Mapping[str, object]]:
-    """The deployments every team may use under ``advisor_model``, which a team's own model of that name hides."""
+def _shared_deployments(
+    registry: "RouterRegistry", advisor_model: str, *, exact_name: bool = False
+) -> Sequence[Mapping[str, object]]:
+    """The deployments every team may use under ``advisor_model``, which a team's own model of that name hides.
+
+    ``exact_name`` leaves out the ones an alias or a wildcard route of that name leads to.
+    """
     from litellm.router_api import deployment_usable_by_team
 
-    return [
-        deployment
-        for deployment in registry.deployments(advisor_model) or ()
-        if deployment_usable_by_team(deployment, None)
-    ]
+    found: Final = (
+        registry.deployments(advisor_model, source="all") if exact_name else registry.deployments(advisor_model)
+    )
+    return [deployment for deployment in found or () if deployment_usable_by_team(deployment, None)]
+
+
+def _named_group_deployments(
+    registry: "RouterRegistry", advisor_model: str, request: Mapping[str, object] | None
+) -> Sequence[Mapping[str, object]]:
+    """The model group named exactly ``advisor_model``, never the target of an alias of that name."""
+    named: Final = registry.deployments(advisor_model, source="all", team_id=get_request_team_id(request))
+    if named or registry.deployments(advisor_model, source="alias"):
+        return named
+    return _deployments_for_request(registry, advisor_model, request)
 
 
 def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, object] | None = None) -> str:
@@ -2229,7 +2243,9 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
     The name is looked up for the caller of ``request`` the way its ``model`` is, so a team's own deployments win
     and another team's are never used. A lookup whose matches Anthropic can't run is passed over for the next one,
     down to the deployments every team shares, and a routing group is read before the wildcard routes its name
-    matches. Names the proxy router doesn't serve from an Anthropic deployment are returned as written.
+    matches. Names the proxy router doesn't serve from an Anthropic deployment are returned as written, and so is
+    one of Anthropic's own model ids unless a model group has exactly that name: an alias or a wildcard route never
+    replaces it.
     """
     llm_router: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "llm_router")
     if llm_router is None:
@@ -2241,11 +2257,18 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
     registry: Final = llm_router.registry()
     team_id: Final = get_request_team_id(request)
     lookups: Final = (
-        lambda: _deployments_for_request(registry, advisor_model, request),
-        lambda: registry.deployments(advisor_model, source="routing_groups"),
-        lambda: registry.deployments(advisor_model, source="wildcard", team_id=team_id),
-        lambda: registry.deployments(advisor_model, team_id=team_id) or (),
-        lambda: _shared_deployments(registry, advisor_model) if team_id is not None else (),
+        (
+            lambda: _named_group_deployments(registry, advisor_model, request),
+            lambda: _shared_deployments(registry, advisor_model, exact_name=True) if team_id is not None else (),
+        )
+        if _native_advisor_upstream(advisor_model, None) == advisor_model
+        else (
+            lambda: _deployments_for_request(registry, advisor_model, request),
+            lambda: registry.deployments(advisor_model, source="routing_groups"),
+            lambda: registry.deployments(advisor_model, source="wildcard", team_id=team_id),
+            lambda: registry.deployments(advisor_model, team_id=team_id) or (),
+            lambda: _shared_deployments(registry, advisor_model) if team_id is not None else (),
+        )
     )
     deployments: Final = chain.from_iterable(lookup() for lookup in lookups)
     params: Final = (as_str_mapping(deployment.get("litellm_params")) or {} for deployment in deployments)
