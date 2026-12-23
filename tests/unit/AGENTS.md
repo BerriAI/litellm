@@ -5,6 +5,10 @@ and only the `interactions-spec-canary` workflow passes `--interactions-spec-url
 `interactions/conftest.py`, so name that file or directory on the command line) with `ai.google.dev` allowed, to run
 the same tests against Google's live spec
 
+A request the Rust bridge sends upstream skips httpx, so respx never sees it. Serve that upstream from a
+`ThreadingHTTPServer` thread on `127.0.0.1` port 0 inside the test process, as
+`rust_bridge/host/routes/test_messages.py` does, and reach nothing outside the machine
+
 Unit tests must not depend on the current time or execution speed. Use fixed timestamps for fixtures
 and controlled clocks for time-dependent behavior. Incidental clock reads inside production code are allowed
 

@@ -23,6 +23,7 @@ import litellm.constants as _c
 from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.url_utils import validate_url
 from litellm.llms.anthropic.common_utils import (
+    routed_advisor_deployments,
     send_dropping_mismatched_thinking,
     strip_advisor_blocks_from_messages,
 )
@@ -121,8 +122,10 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
         advisor_router: Final = (
             None if (advisor_api_key or advisor_api_base) else _resolve_advisor_router(advisor_model)
         )
-        advisor_upstreams: Final = (
-            () if advisor_router is None else advisor_router.registry().resolve(advisor_model, kind="upstreams")
+        advisor_deployments: Final = (
+            None
+            if advisor_router is None
+            else routed_advisor_deployments(advisor_router.registry(), advisor_model, {"metadata": advisor_metadata})
         )
         iteration = 0
 
@@ -188,7 +191,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                         **advisor_drop_params,
                     },
                     caller_request=kwargs,
-                    upstreams=advisor_upstreams,
+                    deployments=advisor_deployments,
                 )
             except Exception as advisor_sub_call_exception:
                 mark_advisor_orchestration_failure(advisor_sub_call_exception)

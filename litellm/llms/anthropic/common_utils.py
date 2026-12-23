@@ -2202,6 +2202,16 @@ def _native_advisor_upstream(model: object, provider: object) -> str | None:
     return model.removeprefix(f"{declared}/") if declared in ADVISOR_NATIVE_PROVIDERS else None
 
 
+def routed_advisor_deployments(
+    registry: "RouterRegistry", advisor_model: str, request: Mapping[str, object]
+) -> Sequence[Mapping[str, object]]:
+    """The deployments the proxy router can send an advisor call to: the group it names for this caller, else
+    the wildcard routes it matches, each with the settings the router merges into the call."""
+    return _deployments_for_request(registry, advisor_model, request) or registry.deployments(
+        advisor_model, source="wildcard", team_id=get_request_team_id(request)
+    )
+
+
 def _deployments_for_request(
     registry: "RouterRegistry", advisor_model: str, request: Mapping[str, object] | None
 ) -> Sequence[Mapping[str, object]]:
@@ -3101,13 +3111,37 @@ def anthropic_request_dropping_mismatched_thinking(
     return MappingProxyType({**request, "thinking": {**thinking, "block_binding": drop_block}})
 
 
-def _dropping_mismatched_thinking_on_every_upstream(
-    request: Mapping[str, object], upstreams: Sequence[tuple[str, str | None]]
-) -> Mapping[str, object]:
-    bound: Final = tuple(
-        anthropic_request_dropping_mismatched_thinking(request, model, provider or "") for model, provider in upstreams
+def _litellm_params_of(deployment: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = deployment.get("litellm_params")
+    return _REQUEST_MAPPING.validate_python(params) if isinstance(params, dict) else MappingProxyType({})
+
+
+def _as_routed_to(request: Mapping[str, object], deployment: Mapping[str, object]) -> Mapping[str, object]:
+    """The router fills a thinking setting the request leaves out from the deployment's own."""
+    params: Final = _litellm_params_of(deployment)
+    if "thinking" in request or "thinking" not in params:
+        return request
+    return MappingProxyType({**request, "thinking": params["thinking"]})
+
+
+def _sent_to_deployment(request: Mapping[str, object], deployment: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = _litellm_params_of(deployment)
+    model: Final = params.get("model")
+    if not isinstance(model, str):
+        return request
+    provider: Final = params.get("custom_llm_provider")
+    routed: Final = _as_routed_to(request, deployment)
+    bound: Final = anthropic_request_dropping_mismatched_thinking(
+        routed, model, declared_provider(model, provider if isinstance(provider, str) else None) or ""
     )
-    return bound[0] if all(each == bound[0] for each in bound) else request
+    return request if bound == routed else bound
+
+
+def _dropping_mismatched_thinking_on_every_deployment(
+    request: Mapping[str, object], deployments: Sequence[Mapping[str, object]]
+) -> Mapping[str, object]:
+    sent: Final = tuple(_sent_to_deployment(request, deployment) for deployment in deployments)
+    return sent[0] if sent and all(each == sent[0] for each in sent) else request
 
 
 def _requested_model(request: Mapping[str, object]) -> tuple[str, str]:
@@ -3119,22 +3153,30 @@ def _requested_model(request: Mapping[str, object]) -> tuple[str, str]:
     )
 
 
+def _bound_to_its_prefix(
+    request: Mapping[str, object], deployments: Sequence[Mapping[str, object]] | None
+) -> Mapping[str, object]:
+    if deployments is None:
+        return anthropic_request_dropping_mismatched_thinking(request, *_requested_model(request))
+    return _dropping_mismatched_thinking_on_every_deployment(request, deployments)
+
+
 async def send_dropping_mismatched_thinking(
     send: Callable[[Mapping[str, object]], Awaitable[_SentT]],
     request: Mapping[str, object],
     *,
     caller_request: Mapping[str, object],
-    upstreams: Sequence[tuple[str, str | None]] = (),
+    deployments: Sequence[Mapping[str, object]] | None = None,
 ) -> _SentT:
     """For a request LiteLLM built, whose thinking the provider binds to a prefix the caller never sent. One
-    with no thinking setting to carry the binding is resent once without thinking. A request to a router group
-    names the ``upstreams`` it can route to, and gets the drop only when every one of them takes it the same way."""
-    pinned: Final = anthropic_request_errors_on_thinking_binding_mismatch(caller_request)
-    bound: Final = (
-        request
-        if pinned
-        else _dropping_mismatched_thinking_on_every_upstream(request, upstreams or (_requested_model(request),))
+    with no thinking setting to carry the binding is resent once without thinking. A request the proxy router
+    sends to one of ``deployments`` gets the drop only when each of them, its own thinking setting filled in,
+    would take it the same way, and no resend when any of them asks for the binding error."""
+    pinned: Final = anthropic_request_errors_on_thinking_binding_mismatch(caller_request) or any(
+        anthropic_request_errors_on_thinking_binding_mismatch(_as_routed_to(request, deployment))
+        for deployment in deployments or ()
     )
+    bound: Final = request if pinned else _bound_to_its_prefix(request, deployments)
     try:
         return await send(bound)
     except litellm.BadRequestError as error:
