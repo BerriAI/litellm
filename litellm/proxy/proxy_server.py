@@ -19702,7 +19702,7 @@ async def model_info_v2(
             sort_order=sortOrder or "asc",
         )
 
-    verbose_proxy_logger.debug("all_models: %s", all_models)
+    verbose_proxy_logger.debug("all_models count: %s", len(all_models))
 
     # Append A2A agents to models list
     from litellm.proxy.agent_endpoints.model_list_helpers import (

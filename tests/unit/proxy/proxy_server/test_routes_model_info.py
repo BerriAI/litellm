@@ -2710,11 +2710,16 @@ def test_v2_model_info_without_new_filters_returns_everything(client, auth_as, a
     ],
 )
 def test_v2_model_info_enriches_the_returned_page_unless_the_sort_reads_enriched_fields(
-    client, auth_as, access_group_router, monkeypatch, params, enriched_ids
-):
-    seen = []
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    access_group_router: None,
+    monkeypatch: pytest.MonkeyPatch,
+    params: Mapping[str, int | str],
+    enriched_ids: list[str],
+) -> None:
+    seen: Final[list[str]] = []
 
-    def enrich(model, **kw):
+    def enrich(model: Mapping[str, Mapping[str, str]], **kw: object) -> dict[str, object]:
         seen.append(model["model_info"]["id"])
         return {**model, "enriched": True}
 
@@ -2724,6 +2729,24 @@ def test_v2_model_info_enriches_the_returned_page_unless_the_sort_reads_enriched
     assert [row.get("enriched") for row in payload["data"]] == [True], payload
     assert payload["total_count"] == 3
     assert seen == enriched_ids, "cost-map enrichment must run for the returned page only, not every deployment"
+
+
+def test_v2_model_info_debug_log_omits_credentials_of_rows_outside_the_page(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    access_group_router: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    header_value: Final = "-".join(["opaque", "upstream", "token"])
+    proxy_server.llm_model_list[0]["litellm_params"]["extra_headers"] = {"X-Auth-Token": header_value}
+    logged: Final[list[str]] = []
+    monkeypatch.setattr(
+        proxy_server.verbose_proxy_logger, "debug", lambda msg, *args, **kw: logged.append(str(msg) % args)
+    )
+    with auth_as():
+        payload = client.get("/v2/model/info", params={"page": 2, "size": 1}).json()
+    assert [row["model_info"]["id"] for row in payload["data"]] == ["sales-wildcard"], payload
+    assert header_value not in "\n".join(logged), "rows left unmasked for a later page must not reach the debug log"
 
 
 def test_v2_model_info_access_group_filters_rows_and_total(client, auth_as, access_group_router):
