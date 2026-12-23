@@ -32062,6 +32062,7 @@
         ]
     },
     "elevenlabs/eleven_v4_turbo": {
+        "elevenlabs_supports_realtime_dialogue": true,
         "input_cost_per_character": 4e-05,
         "litellm_provider": "elevenlabs",
         "metadata": {
