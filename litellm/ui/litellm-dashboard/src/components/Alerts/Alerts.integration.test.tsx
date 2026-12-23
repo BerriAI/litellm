@@ -51,6 +51,15 @@ const cacheIncident: SavedAlert = {
     ttl_seconds: 300,
   },
 };
+const userReliabilityAlert: SavedAlert = {
+  ...alert,
+  id: "9007199254740994",
+  type: "reliability",
+  resource_type: "user",
+  resource_id: "user-alice",
+  resource_name: "alice@example.com",
+  evidence: { value: 0.45, baseline: 0.05, unit: "ratio", sample_size: 500 },
+};
 let cacheIncidents: SavedAlert[] = [];
 let cacheNextCursor: string | null = null;
 const calls: { path: string; query: URLSearchParams; method: string; body: unknown }[] = [];
@@ -186,6 +195,12 @@ describe("Alerts", () => {
       if (promptCache) return promptCache;
       if (url.pathname === `/alerts/${alert.id}`)
         return response({ ...alert, status, history: rejectHistory ? null : alert.history });
+      if (url.pathname === `/alerts/${userReliabilityAlert.id}`)
+        return response({
+          ...userReliabilityAlert,
+          status,
+          history: rejectHistory ? null : userReliabilityAlert.history,
+        });
       if (url.pathname === "/alerts") {
         if (url.searchParams.has("cursor"))
           return response({ data: [{ ...alert, id: "7", resource_name: "Second key" }], next_cursor: null });
@@ -648,5 +663,18 @@ describe("Alerts", () => {
     rejectMonitoring = false;
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("switch", { name: "Performance monitoring" })).toBeChecked();
+  });
+
+  it("renders View sessions alongside View user activity on user reliability alerts", async () => {
+    renderWithProviders(<Alerts />, { searchParams: { alert: userReliabilityAlert.id } });
+    const sessionsAnchor = await screen.findByRole("link", { name: "View sessions" });
+    expect(sessionsAnchor).toHaveAttribute(
+      "href",
+      "/ui/logs?user_id=user-alice&start_time=2026-01-08T00%3A00%3A00Z&end_time=2026-01-09T00%3A00%3A00Z&status=failure",
+    );
+    expect(screen.getByRole("link", { name: "View user activity" })).toHaveAttribute(
+      "href",
+      "/ui/users?user=user-alice&detail_tab=activity&activity_from=2026-01-01&activity_to=2026-01-08",
+    );
   });
 });

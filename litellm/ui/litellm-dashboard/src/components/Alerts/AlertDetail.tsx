@@ -63,13 +63,19 @@ export default function AlertDetail({
                   </div>
                 ))}
               </dl>
-              {alert.href && (
-                <a
-                  className={buttonVariants({ variant: "outline", size: "sm", className: "order-2 lg:order-3" })}
-                  href={alert.href}
-                >
-                  {alert.linkLabel}
-                </a>
+              {(alert.sessionsHref || alert.href) && (
+                <div className="order-2 flex flex-wrap items-center gap-2 lg:order-3">
+                  {alert.sessionsHref && (
+                    <a className={buttonVariants({ variant: "outline", size: "sm" })} href={alert.sessionsHref}>
+                      {alert.sessionsLinkLabel}
+                    </a>
+                  )}
+                  {alert.href && (
+                    <a className={buttonVariants({ variant: "outline", size: "sm" })} href={alert.href}>
+                      {alert.linkLabel}
+                    </a>
+                  )}
+                </div>
               )}
             </li>
           </ul>

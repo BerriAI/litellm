@@ -930,4 +930,53 @@ describe("RequestLogsPanel", () => {
     expect(alert).toHaveTextContent("Request timed out after 30s");
     expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
   });
+
+  describe("URL filter prefill", () => {
+    it("hydrates user_id, status, and exact UTC window from URL without clobbering saved live tail preference", async () => {
+      const user = userEvent.setup();
+      sessionStorage.setItem("isLiveTail", "true");
+      respondWith([]);
+      renderPanel(
+        "?user_id=user-tech1-alice&start_time=2026-12-20T00%3A00%3A00Z&end_time=2026-12-21T00%3A00%3A00Z&status=failure",
+      );
+
+      await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalled());
+      const call = lastCall();
+      expect(call?.start_date).toBe("2026-12-20 00:00:00");
+      expect(call?.end_date).toBe("2026-12-21 00:00:00");
+      expect(call?.params?.user_id).toBe("user-tech1-alice");
+      expect(call?.params?.status_filter).toBe("failure");
+      expect(call?.params?.group_by_session).toBe(true);
+      expect(screen.getByRole("switch", { name: "Live Tail" })).not.toBeChecked();
+      expect(sessionStorage.getItem("isLiveTail")).toBe("true");
+      expect(screen.getByTestId("filter-chip-user_id")).toHaveTextContent("user-tech1-alice");
+      expect(screen.getByTestId("filter-chip-status")).toHaveTextContent("failure");
+      expect(await screen.findByText("No matching requests")).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Reset Filters" }));
+
+      await waitFor(() => {
+        const lastUpdate = onUrlUpdate.mock.calls.at(-1)?.[0];
+        expect(lastUpdate?.queryString).toBe("");
+      });
+      await waitFor(() => {
+        const resetCall = lastCall();
+        expect(resetCall?.params?.user_id).toBeUndefined();
+        expect(resetCall?.params?.status_filter).toBeUndefined();
+      });
+    });
+
+    it("ignores invalid status and reversed time window params", async () => {
+      respondWith([]);
+      renderPanel(
+        "?user_id=user-tech1-alice&start_time=2026-12-21T00%3A00%3A00Z&end_time=2026-12-20T00%3A00%3A00Z&status=bogus",
+      );
+
+      await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalled());
+      const call = lastCall();
+      expect(call?.params?.user_id).toBe("user-tech1-alice");
+      expect(call?.params?.status_filter).toBeUndefined();
+      expect(call?.start_date).not.toBe("2026-12-21 00:00:00");
+    });
+  });
 });

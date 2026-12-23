@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { activityLink, presentAlert, type SavedAlert } from "./alertPresentation";
+import { activityLink, presentAlert, sessionsLink, type SavedAlert } from "./alertPresentation";
+import { DEFAULT_PROXY_ADMIN_USER_ID } from "@/utils/sentinels";
 
 const saved: SavedAlert = {
   id: "1",
@@ -123,5 +124,34 @@ describe("alert presentation", () => {
       ["Last used", "2026-01-08"],
     ]);
     expect(presentation.status).toBe("open");
+    expect(presentation.sessionsHref).toBeUndefined();
+  });
+
+  it("links user reliability alerts to sessions with user, exact window, and failure status", () => {
+    const userReliability: SavedAlert = {
+      ...saved,
+      type: "reliability",
+      resource_type: "user",
+      resource_id: "user-alice",
+      evidence: { value: 0.45, baseline: 0.05, unit: "ratio", sample_size: 500 },
+    };
+    expect(sessionsLink(userReliability)).toBe(
+      "/ui/logs?user_id=user-alice&start_time=2026-01-08T00%3A00%3A00Z&end_time=2026-01-09T00%3A00%3A00Z&status=failure",
+    );
+    const presentation = presentAlert({ source: "performance", alert: userReliability });
+    expect(presentation.sessionsHref).toBe(sessionsLink(userReliability));
+    expect(presentation.sessionsLinkLabel).toBe("View sessions");
+    expect(presentation.href).toBe(
+      "/ui/users?user=user-alice&detail_tab=activity&activity_from=2026-01-01&activity_to=2026-01-08",
+    );
+  });
+
+  it("omits status filter for non-reliability user alerts and omits sessions link for non-user or sentinel alerts", () => {
+    const userSpend: SavedAlert = { ...saved, type: "spend", resource_type: "user", resource_id: "user-alice" };
+    expect(sessionsLink(userSpend)).toBe(
+      "/ui/logs?user_id=user-alice&start_time=2026-01-08T00%3A00%3A00Z&end_time=2026-01-09T00%3A00%3A00Z",
+    );
+    expect(sessionsLink(saved)).toBeUndefined();
+    expect(sessionsLink({ ...userSpend, resource_id: DEFAULT_PROXY_ADMIN_USER_ID })).toBeUndefined();
   });
 });

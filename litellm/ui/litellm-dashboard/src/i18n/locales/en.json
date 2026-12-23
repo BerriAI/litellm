@@ -7326,7 +7326,8 @@
         "model": "View model routing",
         "key": "View key activity",
         "team": "View team activity",
-        "user": "View user activity"
+        "user": "View user activity",
+        "sessions": "View sessions"
       },
       "observed": "Observed",
       "firstDetected": "First detected",

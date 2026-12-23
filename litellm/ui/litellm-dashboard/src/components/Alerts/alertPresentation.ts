@@ -3,6 +3,8 @@ import i18n from "@/i18n/i18n";
 import type { DeprecationAlert } from "@/components/ModelDeprecationAlerts/deprecationAlerts";
 import { effectiveAlertStatus } from "@/components/ModelDeprecationAlerts/migrationState";
 import { keyDetailHref, teamDetailHref, userDetailHref, modelGroupHref } from "@/utils/entityLinks";
+import { logsSessionsHref } from "@/components/logs/request/logFilterRouting";
+import { DEFAULT_PROXY_ADMIN_USER_ID } from "@/utils/sentinels";
 import { uiHref } from "@/utils/uiHref";
 
 export type SavedAlert = components["schemas"]["AlertView"];
@@ -91,6 +93,17 @@ export function activityLink(alert: SavedAlert): string | undefined {
   return `${href}${href.includes("?") ? "&" : "?"}${query}`;
 }
 
+export function sessionsLink(alert: SavedAlert): string | undefined {
+  if (alert.resource_type !== "user" || alert.resource_id === DEFAULT_PROXY_ADMIN_USER_ID) return undefined;
+  const params = {
+    userId: alert.resource_id,
+    startTime: alert.window_start,
+    endTime: alert.window_end,
+    status: alert.type === "reliability" ? ("failure" as const) : undefined,
+  };
+  return logsSessionsHref(params);
+}
+
 export function presentAlert(item: AlertItem) {
   if (item.source === "deprecation") {
     const alert = item.alert;
@@ -112,6 +125,8 @@ export function presentAlert(item: AlertItem) {
       resourceName: alert.usageModel,
       href: modelGroupHref(alert.model.model_name),
       linkLabel: i18n.t("alerts.unified.links.model"),
+      sessionsHref: undefined,
+      sessionsLinkLabel: "",
       unit: "requests" as MetricUnit,
       history: alert.history ?? null,
       baseline: undefined,
@@ -156,6 +171,8 @@ export function presentAlert(item: AlertItem) {
       resourceName: name,
       href: undefined,
       linkLabel: "",
+      sessionsHref: undefined,
+      sessionsLinkLabel: "",
       unit: "requests" as MetricUnit,
       history: null,
       baseline: undefined,
@@ -175,6 +192,8 @@ export function presentAlert(item: AlertItem) {
       resourceName: name,
       href: modelGroupHref(alert.resource_id),
       linkLabel: i18n.t("alerts.unified.links.model"),
+      sessionsHref: undefined,
+      sessionsLinkLabel: "",
       unit: "requests" as MetricUnit,
       history: null,
       baseline: undefined,
@@ -212,6 +231,8 @@ export function presentAlert(item: AlertItem) {
     resourceName: name,
     href: activityLink(alert),
     linkLabel: linkLabel(alert.resource_type),
+    sessionsHref: sessionsLink(alert),
+    sessionsLinkLabel: i18n.t("alerts.unified.links.sessions"),
     unit: evidence.unit,
     history: alert.history,
     baseline: evidence.baseline,

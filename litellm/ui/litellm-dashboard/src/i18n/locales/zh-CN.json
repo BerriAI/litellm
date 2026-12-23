@@ -7026,7 +7026,8 @@
         "model": "查看模型路由",
         "key": "查看密钥活动",
         "team": "查看团队活动",
-        "user": "查看用户活动"
+        "user": "查看用户活动",
+        "sessions": "查看会话"
       },
       "observed": "观测值",
       "firstDetected": "首次检测时间",

@@ -26,6 +26,7 @@ import {
   useLogFilterLogic,
 } from "./useLogFilterLogic";
 import { isMultiRequestSession, useLogDetailRouting } from "./logDetailRouting";
+import { useLogFilterUrlState } from "./logFilterRouting";
 import { RequestLogTimeZone } from "./RequestLogTimeZone";
 import type { DateCellTimeZone } from "@/components/shared/table_cells/date_cell";
 import { LogDetailsDrawer } from "../detail";
@@ -57,13 +58,14 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   const { t } = useTranslation();
   const [isExporting, setIsExporting] = useState(false);
   const resetDetailState = useResetDetailState();
+  const { initialFilters, initialTimeRange, hasCustomUrlWindow, clearUrlFilters } = useLogFilterUrlState();
   const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: PAGE_SIZE });
   const [sorting, setSorting] = useState<SortingState>(DEFAULT_LOGS_SORTING);
-  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
+  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>(() => initialFilters);
   const [sessionCursors, setSessionCursors] = useState<Record<number, string>>({});
 
-  const [timeZone, setTimeZone] = useState<DateCellTimeZone>("local");
-  const [timeRange, setTimeRange] = useState<LogsTimeRange>(defaultLogsTimeRange);
+  const [timeZone, setTimeZone] = useState<DateCellTimeZone>(() => (hasCustomUrlWindow ? "UTC" : "local"));
+  const [timeRange, setTimeRange] = useState<LogsTimeRange>(() => initialTimeRange ?? defaultLogsTimeRange());
   const { startTime, endTime, isCustomDate } = timeRange;
 
   const [selectedKeyIdInfoView, setSelectedKeyIdInfoView] = useState<string | null>(null);
@@ -79,13 +81,15 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   } = useLogDetailRouting();
 
   const [isLiveTail, setIsLiveTail] = useState<boolean>(() => {
+    if (hasCustomUrlWindow) return false;
     const storedValue = sessionStorage.getItem("isLiveTail");
     return storedValue !== null ? JSON.parse(storedValue) : true;
   });
 
-  useEffect(() => {
-    sessionStorage.setItem("isLiveTail", JSON.stringify(isLiveTail));
-  }, [isLiveTail]);
+  const handleLiveTailChange = useCallback((checked: boolean) => {
+    setIsLiveTail(checked);
+    sessionStorage.setItem("isLiveTail", JSON.stringify(checked));
+  }, []);
 
   const [excludeInternalHealthChecks, setExcludeInternalHealthChecks] = useState<boolean>(
     () => sessionStorage.getItem("excludeInternalHealthChecks") === "true",
@@ -258,8 +262,9 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   const handleResetFilters = useCallback(() => {
     setColumnFilters([]);
     setTimeRange(defaultLogsTimeRange());
+    clearUrlFilters();
     resetToFirstPage();
-  }, [resetToFirstPage]);
+  }, [clearUrlFilters, resetToFirstPage]);
 
   const handleRowClick = useCallback(
     (log: LogEntry) => {
@@ -367,7 +372,7 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
               <LogsToolbarSwitch
                 label={t("logs.request.panel.liveTail")}
                 checked={isLiveTail}
-                onCheckedChange={setIsLiveTail}
+                onCheckedChange={handleLiveTailChange}
               />
               {isLiveTail && pagination.pageIndex === 0 && (
                 <span role="status" className="whitespace-nowrap text-xs text-muted-foreground">
