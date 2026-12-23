@@ -118,6 +118,22 @@ def test_user_without_a_cap_runs_calls_in_parallel(gateway: Gateway) -> None:
         assert held.result().status_code == 200
 
 
+@pytest.mark.parametrize("saved_cap", [0, -1])
+def test_user_with_a_saved_cap_of_zero_or_below_is_not_capped(gateway: Gateway, saved_cap: int) -> None:
+    release: Final = threading.Event()
+    with gateway.scenario() as scenario, wire_server(_provider(release)) as wire, ThreadPoolExecutor(1) as pool:
+        model: Final = scenario.model(api_base=wire.url)
+        key: Final = scenario.key(models=[model], user_id=scenario.user(max_parallel_requests=saved_cap))
+        held: Final = pool.submit(_chat, gateway, model, key, HOLD)
+        try:
+            eventually(wire.received.qsize, lambda count: count == 1)
+            served: Final = _chat(gateway, model, key)
+            assert served.status_code == 200, served.text
+        finally:
+            release.set()
+        assert held.result().status_code == 200, held.result().text
+
+
 def test_user_slot_is_held_until_the_provider_fails_the_call(gateway: Gateway) -> None:
     release: Final = threading.Event()
     with gateway.scenario() as scenario, wire_server(_provider(release)) as wire, ThreadPoolExecutor(1) as pool:
