@@ -4119,6 +4119,28 @@ class TestTokenMapReplies:
         assert served.choices[0].message.content == f'"{served_value}"'
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model_params", "served_value"),
+        [
+            ({"response_format": {"type": "json_object"}}, json.dumps(QUOTED_NAME)[1:-1]),
+            ({"response_format": {"type": "text"}}, QUOTED_NAME),
+            ({"temperature": 0}, QUOTED_NAME),
+        ],
+        ids=["json_object", "text", "no_response_format"],
+    )
+    async def test_a_value_is_escaped_when_the_model_itself_is_set_to_reply_in_json(
+        self, model_params: dict[str, object], served_value: str
+    ) -> None:
+        log, request = _restoring_request({PLACEHOLDER: QUOTED_NAME}, stream=True)
+        log.update_environment_variables(litellm_params={}, optional_params=model_params)
+
+        out: Final = await _served_stream(
+            request, [_stream_chunk(f'"{PLACEHOLDER}"'), _stream_chunk("", finish_reason="stop")]
+        )
+
+        assert "".join(_delta_text(item) for item in out) == f'"{served_value}"'
+
+    @pytest.mark.asyncio
     async def test_a_streamed_json_reply_stays_valid_json_once_restored(self) -> None:
         _, request = _restoring_request(
             {PLACEHOLDER: QUOTED_NAME}, stream=True, response_format={"type": "json_object"}

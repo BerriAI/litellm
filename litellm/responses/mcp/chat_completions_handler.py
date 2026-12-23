@@ -148,7 +148,7 @@ async def acompletion_with_mcp(
         mcp_tools_with_litellm_proxy=mcp_tools_with_litellm_proxy
     )
     if should_auto_execute and token_maps_of(kwargs.get("litellm_logging_obj")).restores_reply():
-        raise RefusedTokenMap(message=UNRESTORABLE_TOKEN_MAP)
+        raise RefusedTokenMap(message=UNRESTORABLE_TOKEN_MAP, should_wrap_with_default_message=False)
 
     user_api_key_auth: Final = await resolve_inference_mcp_auth(MCPRequestContext.caller_auth(kwargs))
     context: Final = MCPRequestContext.resolve(

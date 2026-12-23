@@ -44,6 +44,7 @@ MODEL: Final = "token-map-model"
 DOWN_MODEL: Final = "token-map-down"
 GUARDED_MODEL: Final = "token-map-guarded"
 MCP_MODEL: Final = "token-map-mcp"
+JSON_MODEL: Final = "token-map-json"
 PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
 SLOW_READER: Final = "reads-a-slow-stream"
 MCP_TOOL_THE_PROXY_RUNS: Final[dict[str, JsonValue]] = {
@@ -330,6 +331,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _model(DOWN_MODEL, provider.url, model=f"openai/{DOWN_MODEL}"),
                         _model(GUARDED_MODEL, provider.url, guardrails=[TOKEN_MAP]),
                         _model(MCP_MODEL, provider.url, tools=[MCP_TOOL_THE_PROXY_RUNS]),
+                        _model(JSON_MODEL, provider.url, response_format={"type": "json_object"}),
                         _model(PERMISSIVE_POLICY_MODEL, provider.url),
                     ],
                     "policies": {
@@ -525,10 +527,15 @@ def test_an_agent_tool_call_carries_the_real_values_as_valid_json(rig: Rig, stre
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
-def test_a_json_reply_stays_valid_json_once_a_value_with_quotes_is_restored(rig: Rig, stream: bool) -> None:
-    served: Final = _chat(
-        rig, _marker(), f"List {NAME}", [TOKEN_MAP_NAMES], stream=stream, response_format={"type": "json_object"}
-    )
+@pytest.mark.parametrize(
+    ("model", "fields"),
+    [(MODEL, {"response_format": {"type": "json_object"}}), (JSON_MODEL, {})],
+    ids=["asked_by_the_client", "set_on_the_model"],
+)
+def test_a_json_reply_stays_valid_json_once_a_value_with_quotes_is_restored(
+    rig: Rig, model: str, fields: Mapping[str, JsonValue], stream: bool
+) -> None:
+    served: Final = _chat(rig, _marker(), f"List {NAME}", [TOKEN_MAP_NAMES], model=model, stream=stream, **fields)
 
     assert served.status == 200, served.raw
     assert json.loads(served.text) == {"recipients": [NAME]}

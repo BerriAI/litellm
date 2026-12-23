@@ -5,16 +5,18 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,  # pyright: ignore[reportUnknownVariableType]  # decorator is untyped upstream
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.guardrail_token_map import TokenMap, restored_text, token_maps_of
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 _JSON_REPLY_FORMATS: Final = ("json_object", "json_schema")
 
 
-def _asks_for_a_json_reply(request_data: Mapping[str, object]) -> bool:
-    response_format: Final = as_str_mapping(request_data.get("response_format"))
-    return response_format is not None and response_format.get("type") in _JSON_REPLY_FORMATS
+def _asks_for_a_json_reply(request_data: Mapping[str, object], logging_obj: object) -> bool:
+    """A model can set ``response_format`` in its own params, which only the logged call shows."""
+    logged_call: Final = as_str_mapping(attribute_or_none(logging_obj, "model_call_details")) or {}
+    formats: Final = (as_str_mapping(asked.get("response_format")) for asked in (request_data, logged_call))
+    return any(asked is not None and asked.get("type") in _JSON_REPLY_FORMATS for asked in formats)
 
 
 def _with_restored_arguments(tool_call: object, token_map: TokenMap) -> object:
@@ -38,7 +40,7 @@ class ReplyRestorer(CustomGuardrail):
         logging_obj: object = None,
     ) -> GenericGuardrailAPIInputs:
         token_map: Final = token_maps_of(logging_obj).restoring
-        as_json: Final = _asks_for_a_json_reply(request_data)
+        as_json: Final = _asks_for_a_json_reply(request_data, logging_obj)
         texts: Final = tuple(restored_text(text, token_map, as_json=as_json) for text in inputs.get("texts", []))
         tool_calls: Final = [_with_restored_arguments(call, token_map) for call in inputs.get("tool_calls") or ()]
         return {
