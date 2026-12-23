@@ -1603,14 +1603,20 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         logging_obj: LiteLLMLoggingObj,
     ) -> LegacyAPIResponse[CreateEmbeddingResponse]:
         bypass_request: Final = _embedding_request_without_sdk_transform(data, timeout)
-        if bypass_request is not None:
-            body, options = bypass_request
-            bypass_response: Final = await openai_aclient.post(
-                "/embeddings", body=body, options=options, cast_to=CreateEmbeddingResponse
-            )
-            assert isinstance(bypass_response, LegacyAPIResponse)
-            return bypass_response
-        return await openai_aclient.embeddings.with_raw_response.create(**data, timeout=timeout)
+        try:
+            if bypass_request is not None:
+                body, options = bypass_request
+                bypass_response: Final = await openai_aclient.post(
+                    "/embeddings", body=body, options=options, cast_to=CreateEmbeddingResponse
+                )
+                assert isinstance(bypass_response, LegacyAPIResponse)
+                return bypass_response
+            return await openai_aclient.embeddings.with_raw_response.create(**data, timeout=timeout)
+        except UnicodeEncodeError as e:
+            api_key_error: Final = _non_ascii_api_key_error(e, openai_aclient.api_key)
+            if api_key_error is None:
+                raise
+            raise api_key_error from e
 
     @track_llm_api_timing()
     def make_sync_openai_embedding_request(
@@ -1621,14 +1627,20 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         logging_obj: LiteLLMLoggingObj,
     ) -> LegacyAPIResponse[CreateEmbeddingResponse]:
         bypass_request: Final = _embedding_request_without_sdk_transform(data, timeout)
-        if bypass_request is not None:
-            body, options = bypass_request
-            bypass_response: Final = openai_client.post(
-                "/embeddings", body=body, options=options, cast_to=CreateEmbeddingResponse
-            )
-            assert isinstance(bypass_response, LegacyAPIResponse)
-            return bypass_response
-        return openai_client.embeddings.with_raw_response.create(**data, timeout=timeout)
+        try:
+            if bypass_request is not None:
+                body, options = bypass_request
+                bypass_response: Final = openai_client.post(
+                    "/embeddings", body=body, options=options, cast_to=CreateEmbeddingResponse
+                )
+                assert isinstance(bypass_response, LegacyAPIResponse)
+                return bypass_response
+            return openai_client.embeddings.with_raw_response.create(**data, timeout=timeout)
+        except UnicodeEncodeError as e:
+            api_key_error: Final = _non_ascii_api_key_error(e, openai_client.api_key)
+            if api_key_error is None:
+                raise
+            raise api_key_error from e
 
     async def aembedding(
         self,
