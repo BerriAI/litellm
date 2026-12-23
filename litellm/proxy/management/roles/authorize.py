@@ -1,19 +1,30 @@
 """What roles add to a caller. A role only widens today's rules, so roles that cannot be read add nothing."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import cache
 from itertools import chain
-from typing import Final
+from typing import Final, TypeVar
 
-from fastapi import Request
+from fastapi import HTTPException, Request, status
+from typing_extensions import ParamSpec
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.models.role import HeldRole
-from litellm.proxy._types import UI_TEAM_ID, UserAPIKeyAuth
+from litellm.proxy._types import UI_TEAM_ID, LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.db.db_lookup_gate import DBLookupStallTracker, bounded_db_lookup
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management.roles.feature_flag import roles_enabled
-from litellm.proxy.management.roles.permissions import BUILT_IN_ROLES, Permission, known_permissions
+from litellm.proxy.management.roles.permissions import (
+    BUILT_IN_ROLES,
+    Needs,
+    NeedsPermissions,
+    Permission,
+    known_permissions,
+)
+from litellm.proxy.management.roles.role_reads import held_roles
 from litellm.repositories.role_repository import RoleRepository
 
 # Set on requests the gateway makes for an MCP client, which never use roles.
@@ -23,15 +34,35 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
     {
         Permission.MCP_SERVER_READ,
         Permission.MCP_SERVER_HEALTH_RUN,
+        Permission.MCP_SERVER_LIMITS_UPDATE,
+        Permission.MCP_SERVER_METADATA_UPDATE,
         Permission.MCP_SUBMISSION_READ,
+        Permission.MCP_AUDIT_READ,
         Permission.MCP_TOOLSET_READ,
+        Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
+        Permission.GUARDRAIL_CREATE,
+        Permission.GUARDRAIL_UPDATE,
+        Permission.GUARDRAIL_DELETE,
+        Permission.GUARDRAIL_APPROVE,
     }
 )
 # The table does not exist, or the gateway's database login was never given it.
 _NOT_SET_UP: Final = frozenset({"42P01", "42501"})
 # Its own tracker, so a slow role read is not counted as a stall of the reads that sign-in needs.
 _STALLS: Final = DBLookupStallTracker()
+# The attribute a marked endpoint carries: the permissions that open it.
+_OPENED_BY: Final = "litellm_opened_by"
+_OPENED_BY_ROLE: Final = "litellm_opened_by_role"
+
+
+@dataclass(frozen=True, slots=True)
+class _Opens:
+    permissions: frozenset[Permission]
+
+
+_Endpoint = TypeVar("_Endpoint", bound=Callable[..., object])
+_RuleArguments = ParamSpec("_RuleArguments")
 
 
 @cache
@@ -49,11 +80,13 @@ def _granted(role: HeldRole) -> frozenset[Permission]:
 
 
 def _is_the_person(caller: UserAPIKeyAuth) -> bool:
-    """An agent's key acts for the agent. A team's admins can reissue its keys, whoever a key names."""
+    """Someone who signed in, or whom an admin's key acts for. No other virtual key carries a person's roles."""
     if caller.agent_id is not None:
         return False
-    signed_in: Final = caller.is_session_token or caller.via_oauth2_introspection
-    return signed_in or caller.token is None or caller.team_id in (None, UI_TEAM_ID)
+    signed_in: Final = caller.is_session_token or caller.via_oauth2_introspection or caller.team_id == UI_TEAM_ID
+    if signed_in or caller.impersonated_by is not None:
+        return True
+    return caller.token is None and caller.jwt_claims is not None
 
 
 async def permissions_from_roles(request: Request, caller: UserAPIKeyAuth) -> frozenset[Permission]:
@@ -66,7 +99,7 @@ async def permissions_from_roles(request: Request, caller: UserAPIKeyAuth) -> fr
         return frozenset()
     try:
         roles: Final = await bounded_db_lookup(
-            RoleRepository(prisma_client).held_roles(caller.user_id), name="role", tracker=_STALLS
+            held_roles(RoleRepository(prisma_client), caller.user_id), name="role", tracker=_STALLS
         )
     except Exception as exc:  # noqa: BLE001  # whatever fails, a role must not change today's answer
         if PrismaDBExceptionHandler.postgres_sqlstate(exc) in _NOT_SET_UP:
@@ -78,3 +111,93 @@ async def permissions_from_roles(request: Request, caller: UserAPIKeyAuth) -> fr
         return frozenset()
     granted: Final = frozenset(chain.from_iterable(map(_granted, roles)))
     return granted - _NOT_FOR_LIMITED_KEYS if attribute_or_none(caller, "allowed_routes") else granted
+
+
+def role_route(*permissions: Permission) -> Callable[[_Endpoint], _Endpoint]:
+    """Any one of these permissions opens this endpoint. Auth reads roles only on endpoints marked like this."""
+
+    def mark(endpoint: _Endpoint) -> _Endpoint:
+        setattr(endpoint, _OPENED_BY, _Opens(frozenset(permissions)))
+        return endpoint
+
+    return mark
+
+
+def _opened_by(request: Request) -> frozenset[Permission]:
+    marked: Final[object] = getattr(request.scope.get("endpoint"), _OPENED_BY, None)
+    return marked.permissions if isinstance(marked, _Opens) else frozenset[Permission]()
+
+
+def _kept_for_proxy_admins(route: str) -> bool:
+    """Whether ``admin_only_routes`` lists the route, which no role overrides."""
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    try:
+        RouteChecks.custom_admin_only_route_check(route)
+    except HTTPException:
+        return True
+    return False
+
+
+async def with_role_permissions(request: Request, caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    """``caller`` carrying what its roles grant on this endpoint, and nothing left from an earlier request.
+
+    The same object when nothing changes. Otherwise a copy, because ``caller`` may be the cached key other requests share.
+    """
+    reads: Final = (
+        bool(_opened_by(request))
+        and caller.user_role != LitellmUserRoles.PROXY_ADMIN
+        and not _kept_for_proxy_admins(get_request_route(request))
+    )
+    granted: Final = await permissions_from_roles(request, caller) if reads else frozenset[Permission]()
+    return caller if granted == caller.role_permissions else caller.with_role_permissions(granted)
+
+
+def widened_by_roles(
+    rule: Callable[_RuleArguments, object], request: Request, caller: UserAPIKeyAuth | None
+) -> Callable[_RuleArguments, object]:
+    """``rule`` itself, unless a role the caller holds opens this endpoint. Then ``rule`` decides first and the role second."""
+    if caller is None or not caller.role_permissions or caller.role_permissions.isdisjoint(_opened_by(request)):
+        return rule
+
+    def rule_then_role(
+        *args: _RuleArguments.args,
+        **kwargs: _RuleArguments.kwargs,  # kwargs-ok: the wrapped rule's own parameters, typed by ParamSpec
+    ) -> object:
+        try:
+            return rule(*args, **kwargs)
+        except (HTTPException, ProxyException):
+            request.scope[_OPENED_BY_ROLE] = True
+            return True
+
+    return rule_then_role
+
+
+def held(caller: UserAPIKeyAuth) -> frozenset[Permission]:
+    """Only what roles gave the caller on this endpoint. Empty for a proxy admin, whose power is not from a role."""
+    return known_permissions(caller.role_permissions)
+
+
+def opened_by_role(request: Request) -> bool:
+    """Whether today's rules refused this request and a role let it in."""
+    return request.scope.get(_OPENED_BY_ROLE) is True
+
+
+def may(caller: UserAPIKeyAuth, permission: Permission) -> bool:
+    """Whether the caller is a proxy admin, or holds the permission through a role on this endpoint."""
+    return caller.user_role == LitellmUserRoles.PROXY_ADMIN or permission in caller.role_permissions
+
+
+def require(caller: UserAPIKeyAuth, needs: Needs) -> None:
+    """403 unless the caller is a proxy admin, or holds through roles everything ``needs`` names."""
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    if isinstance(needs, NeedsPermissions):
+        missing: Final = needs.permissions - held(caller)
+        if not missing:
+            return
+        names: Final = ", ".join(sorted(permission.value for permission in missing))
+        refusal = f"Your roles do not include this. Missing: {names}"  # rebind-ok: one refusal per branch
+    else:
+        refusal = "Only a proxy admin can do this. No role includes it."  # rebind-ok: one refusal per branch
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={"error": refusal})

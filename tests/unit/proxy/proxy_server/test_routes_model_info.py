@@ -24,10 +24,10 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ProxyModelTable, UserAPIKeyAuth
-from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 
 from .conftest import normalize, route_entry_points_to_stubs  # type: ignore[import-not-found]
 
@@ -309,39 +309,57 @@ def test_deleted_model_params_stay_absent_after_reload_and_another_save(
     from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo, updateDeployment, updateLiteLLMParams
 
     configured: Final = {
-        "model": "openai/test-model", "api_key": "synthetic-runtime-secret",
-        "use_litellm_proxy": True, "use_in_pass_through": True, "use_chat_completions_api": False,
-        "litellm_image_enabled": True, "timeout": 30, "input_cost_per_token": 0.003,
-        "team_id": "param-only-team", "temperature": 0, "metadata": {},
+        "model": "openai/test-model",
+        "api_key": "synthetic-runtime-secret",
+        "use_litellm_proxy": True,
+        "use_in_pass_through": True,
+        "use_chat_completions_api": False,
+        "litellm_image_enabled": True,
+        "timeout": 30,
+        "input_cost_per_token": 0.003,
+        "team_id": "param-only-team",
+        "temperature": 0,
+        "metadata": {},
     }
     original: Final = Deployment(
-        model_name="editor-model", litellm_params=LiteLLM_Params.model_validate(configured),
+        model_name="editor-model",
+        litellm_params=LiteLLM_Params.model_validate(configured),
         model_info=ModelInfo(id="editor-model", team_id="owner-team", access_groups=["retained-group"]),
     )
     removals: Final = ("litellm_image_enabled", "use_litellm_proxy", "input_cost_per_token", "team_id")
     deleted: Final = update_db_model(
         db_model=original,
         updated_patch=PatchModelRequest(
-            litellm_params=updateLiteLLMParams(max_retries=0), litellm_params_to_remove=removals,
+            litellm_params=updateLiteLLMParams(max_retries=0),
+            litellm_params_to_remove=removals,
             model_info=ModelInfo(id="editor-model", input_cost_per_token=0.003),
         ),
     )
     saved_params: Final = json.loads(deleted["litellm_params"])
     saved_info: Final = json.loads(deleted["model_info"])
-    assert saved_params == {**{key: value for key, value in configured.items() if key not in removals}, "max_retries": 0}
+    assert saved_params == {
+        **{key: value for key, value in configured.items() if key not in removals},
+        "max_retries": 0,
+    }
     assert "input_cost_per_token" not in saved_info
     assert saved_info["team_id"] == "owner-team"
     assert saved_info["access_groups"] == ["retained-group"]
     reloaded: Final = Deployment.model_validate(
         {"model_name": original.model_name, "litellm_params": saved_params, "model_info": saved_info}
     )
-    router: Final = litellm.Router(model_list=[{
-        "model_name": "editor-model", "litellm_params": saved_params,
-        "model_info": {"id": "editor-model", "db_model": True},
-    }])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "editor-model",
+                "litellm_params": saved_params,
+                "model_info": {"id": "editor-model", "db_model": True},
+            }
+        ]
+    )
     stored_params: Final = {**saved_params, "api_key": "synthetic-stored-secret"}
     mock_prisma.db.litellm_proxymodeltable.find_unique.return_value = LiteLLM_ProxyModelTable(
-        model_id="editor-model", model_name="editor-model",
+        model_id="editor-model",
+        model_name="editor-model",
         litellm_params=json.dumps(stored_params) if encoded else stored_params,
         model_info={"id": "editor-model"},
     )
@@ -635,9 +653,7 @@ def test_model_info_ignores_a_deployment_by_default_key_the_router_reads_only_fr
             }
         )["model_info"]["supports_native_structured_output"]
 
-    assert reported_native({"supports_bedrock_native_structured_output_by_default": by_default}) is reported_native(
-        {}
-    )
+    assert reported_native({"supports_bedrock_native_structured_output_by_default": by_default}) is reported_native({})
 
 
 def test_model_info_id_lookup_reports_the_same_cost_as_the_list(
@@ -728,7 +744,9 @@ async def test_v1_model_info_star_wildcard_filter_keeps_provider_expansion(monke
         allowed_model_names=allowed_model_names,
     )
 
-    assert [(model["model_name"], model["litellm_params"]["model"]) for model in result] == [("gpt-4o", "openai/gpt-4o")]
+    assert [(model["model_name"], model["litellm_params"]["model"]) for model in result] == [
+        ("gpt-4o", "openai/gpt-4o")
+    ]
     assert router.registry().names("gpt-4o", kind="wildcard") == frozenset({"openai/gpt-4o"})
 
 
@@ -1581,9 +1599,7 @@ def test_saving_a_replayed_model_info_wildcard_row_stores_none_of_its_shown_meta
         rows: Final = _expanded_wildcard_rows(client)
 
     assert sorted(rows) == ["gpt-5.6-acme", "my-fw/acme-max", "my-fw/acme-mini", "my-fw/acme-pro"]
-    sources: Final = {
-        deployment["model_info"]["id"]: deployment for deployment in router.get_model_list() or []
-    }
+    sources: Final = {deployment["model_info"]["id"]: deployment for deployment in router.get_model_list() or []}
     stored: Final = {
         name: json.loads(
             update_db_model(
@@ -2696,5 +2712,87 @@ def test_model_info_scopes_bare_model_by_custom_llm_provider(client, auth_as, mo
         )
         assert _cost_map_entry(deployment, {}) == {}
         assert _displayed_entry(deployment, {"key": "shared-bare-model"}, _ListedRow()) == {}
+    finally:
+        litellm.get_model_info.cache_clear()
+
+
+def test_model_info_keeps_full_model_name_when_prefix_differs_from_custom_llm_provider(client, auth_as, monkeypatch):
+    """A custom prefix like team-a/model with custom_llm_provider='openai' must not fall back
+    to the unprefixed catalog entry, while matching provider prefixes like openai/model still resolve."""
+    from litellm.proxy.management_endpoints.model_management_endpoints import _cost_map_entry
+    from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+    catalog: Final = {
+        "gpt-4o": {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 2.5e-06,
+            "output_cost_per_token": 1.0e-05,
+        }
+    }
+    monkeypatch.setattr(litellm, "model_cost", catalog)
+    publish(litellm.model_cost)
+    litellm.get_model_info.cache_clear()
+
+    other_prefix_row: Final = {
+        "model_name": "team-a-model",
+        "litellm_params": {
+            "model": "team-a/gpt-4o",
+            "custom_llm_provider": "openai",
+            "api_base": "https://custom.example/v1",
+        },
+        "model_info": {"id": "dep-other-prefix"},
+    }
+    matching_prefix_row: Final = {
+        "model_name": "matching-prefix-model",
+        "litellm_params": {
+            "model": "openai/gpt-4o",
+            "custom_llm_provider": "openai",
+        },
+        "model_info": {"id": "dep-matching-prefix"},
+    }
+    bare_row: Final = {
+        "model_name": "bare-model",
+        "litellm_params": {
+            "model": "gpt-4o",
+            "custom_llm_provider": "openai",
+        },
+        "model_info": {"id": "dep-bare"},
+    }
+    model_list: Final = [other_prefix_row, matching_prefix_row, bare_row]
+
+    router: Final = route_entry_points_to_stubs(MagicMock())
+    router.model_list = model_list
+    router.get_model_names.return_value = [m["model_name"] for m in model_list]
+    router.get_model_access_groups.return_value = {}
+    router.get_discovered_model_info = MagicMock(return_value={})
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+
+    try:
+        with auth_as():
+            response: Final = client.get("/model/info")
+        assert response.status_code == 200, response.text
+        by_id: Final = {row["model_info"]["id"]: row["model_info"] for row in response.json()["data"]}
+
+        other_info: Final = by_id["dep-other-prefix"]
+        matching_info: Final = by_id["dep-matching-prefix"]
+        bare_info: Final = by_id["dep-bare"]
+
+        assert other_info.get("key") is None
+        assert other_info.get("input_cost_per_token") is None
+        assert matching_info.get("key") == "gpt-4o"
+        assert matching_info.get("input_cost_per_token") == 2.5e-06
+        assert bare_info.get("key") == "gpt-4o"
+        assert bare_info.get("input_cost_per_token") == 2.5e-06
+
+        unmapped_dep: Final = Deployment(
+            model_name="team-a-model",
+            litellm_params=LiteLLM_Params(model="team-a/gpt-4o", custom_llm_provider="openai"),
+            model_info=ModelInfo(id="dep-other-prefix"),
+        )
+        assert _cost_map_entry(unmapped_dep, {}) == {}
     finally:
         litellm.get_model_info.cache_clear()

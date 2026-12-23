@@ -88,12 +88,15 @@ from litellm.proxy.mcp_server.oauth_utils import (
 )
 from litellm.proxy.mcp_server.scope_challenge import (
     FORWARDED_TOKEN_HOLD_SECONDS,
+    FORWARDED_TOKEN_METHODS,
+    HELD_READ_METHODS,
     LISTING_METHODS,
     SCOPE_RESPONSE_KEY,
     OAuthScopeResponse,
     finish_scope_response,
     is_listing_request,
     is_tool_call_request,
+    request_method,
 )
 from litellm.proxy.mcp_server.single_server_names import HiddenPrefix, hidden_prefix, hide_server_prefix
 from litellm.proxy.mcp_server.ui_session_utils import (
@@ -2678,18 +2681,19 @@ if MCP_AVAILABLE:
     def _forwarded_token_call(
         mcp_servers: Sequence[str] | None, scoped_server_endpoint: bool, body: bytes, client_ip: str | None
     ) -> tuple[str | None, float | None]:
-        """The server a tool call addressed alone with the client's own token, and how long to hold its response."""
+        """The server a call or read addressed alone with the client's own token, and how long to hold its response."""
         from litellm.proxy.mcp_server.upstream import checks_forwarded_token
-        from litellm.types.mcp import has_header
+        from litellm.types.mcp import MCPTransport, has_header
 
         no_challenge: Final = (None, None)
         if not scoped_server_endpoint or mcp_servers is None or len(mcp_servers) != 1:
             return no_challenge
-        # A body cut off before its method may still be a tool call, and only a tool call raises the challenge.
+        # A body cut off before its method may still be a call or read that raises the challenge.
         peek_cut: Final = len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES
-        if not is_tool_call_request(body) and not (
-            peek_cut and _jsonrpc_text_method(body.decode("utf-8", errors="replace")) in (None, "tools/call")
-        ):
+        method: Final = (
+            _jsonrpc_text_method(body.decode("utf-8", errors="replace")) if peek_cut else request_method(body)
+        )
+        if method not in FORWARDED_TOKEN_METHODS and not (peek_cut and method is None):
             return no_challenge
         server: Final = operations.global_mcp_server_manager.get_mcp_server_by_identifier(
             mcp_servers[0], client_ip=client_ip
@@ -2697,8 +2701,12 @@ if MCP_AVAILABLE:
         # A configured Authorization header replaces the client's token, so signing in again cannot help.
         if server is None or not server.is_client_forwarded_token or has_header(server.static_headers, "Authorization"):
             return no_challenge
-        # Claim checks already held a response until the upstream answered, except for OpenAPI-backed servers.
-        waits: Final = checks_forwarded_token(server) and not server.spec_path
+        is_read: Final = method in HELD_READ_METHODS
+        # Only an HTTP upstream sends a status to release the read, and an OpenAPI 401 to it says nothing of the token.
+        if is_read and (server.spec_path or server.transport not in (MCPTransport.http, MCPTransport.sse)):
+            return no_challenge
+        # Claim checks already held a tool call until the upstream answered, except for OpenAPI-backed servers.
+        waits: Final = not is_read and checks_forwarded_token(server) and not server.spec_path
         return mcp_servers[0], None if waits else FORWARDED_TOKEN_HOLD_SECONDS
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
@@ -2894,7 +2902,10 @@ if MCP_AVAILABLE:
                     forwarded_token_server=forwarded_token_server,
                     forwarded_token_hold_seconds=forwarded_token_hold,
                 )
-                if is_tool_call_request(body) or len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES or reauthorize_as is not None
+                if forwarded_token_server is not None
+                or is_tool_call_request(body)
+                or len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES
+                or reauthorize_as is not None
                 else None
             )
             if scope_response is not None:

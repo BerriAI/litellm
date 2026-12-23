@@ -550,6 +550,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/mcp/server",
         "/v1/mcp/server/{path:path}",
         "/v1/mcp/sessions",
+        "/v1/mcp/logs",
     ]
 
     # Backwards-compat union — virtual keys may be configured with
@@ -579,9 +580,18 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/identity/providers/okta",
     )
 
+    agent_change_routes = (
+        "/v1/change_requests",
+        "/v1/change_requests/agents",
+        "/v1/change_requests/{change_id}",
+        "/v1/change_requests/{change_id}/withdraw",
+        "/v1/change_requests/{change_id}/decide",
+        "/v1/agents/{agent_id}/rollback",
+    )
+
     # Backwards-compat union — virtual keys may be configured with
     # allowed_routes=["agent_routes"], which should cover both halves.
-    agent_routes = agent_inference_routes + agent_management_routes
+    agent_routes = agent_inference_routes + agent_management_routes + agent_change_routes
 
     google_routes = [
         "/antigravity/code-assist/v1internal:{method}",
@@ -589,16 +599,22 @@ class LiteLLMRoutes(enum.Enum):
         "/v1beta/models/{model_name:path}:countTokens",
         "/v1beta/models/{model_name:path}:generateContent",
         "/v1beta/models/{model_name:path}:streamGenerateContent",
+        "/v1/models/{model_name:path}:countTokens",
+        "/v1/models/{model_name:path}:generateContent",
+        "/v1/models/{model_name:path}:streamGenerateContent",
         "/models/{model_name:path}:countTokens",
         "/models/{model_name:path}:generateContent",
         "/models/{model_name:path}:streamGenerateContent",
         # Google Interactions API
         "/interactions",
         "/v1beta/interactions",
+        "/v1/interactions",
         "/interactions/{interaction_id}",
         "/v1beta/interactions/{interaction_id}",
+        "/v1/interactions/{interaction_id}",
         "/interactions/{interaction_id}/cancel",
         "/v1beta/interactions/{interaction_id}/cancel",
+        "/v1/interactions/{interaction_id}/cancel",
         # Google Managed Agents API
         "/v1beta/agents",
         "/v1beta/agents/{name}",
@@ -779,6 +795,7 @@ class LiteLLMRoutes(enum.Enum):
         + key_management_routes
         + mcp_management_routes
         + list(agent_management_routes)
+        + list(agent_change_routes)
         + list(skill_hub_routes)
     )
 
@@ -909,6 +926,7 @@ class LiteLLMRoutes(enum.Enum):
             # Create/update/delete and test_connection stay admin-only.
             "/search_tools/list",
             "/search_tools/ui/available_providers",
+            "/model/provider_plugins",
         ]
         + spend_tracking_routes
         + key_management_routes
@@ -1044,6 +1062,7 @@ class LiteLLMRoutes(enum.Enum):
         # Agent registry - reads are role-scoped and writes are proxy-admin-gated
         # inside agent_endpoints/endpoints.py
         *agent_management_routes,
+        *agent_change_routes,
         *skill_hub_routes,
     ]  # routes that manage their own allowed/disallowed logic
 
@@ -1398,6 +1417,8 @@ class KeyRequest(LiteLLMPydanticObjectBase):
     @model_validator(mode="before")
     @classmethod
     def validate_at_least_one(cls, values):
+        if isinstance(values, bytes):
+            return values
         if not values.get("keys") and not values.get("key_aliases"):
             raise ValueError("At least one of 'keys' or 'key_aliases' must be provided.")
         return values
@@ -2015,6 +2036,8 @@ class NewCustomerRequest(BudgetNewRequest):
     @model_validator(mode="before")
     @classmethod
     def check_user_info(cls, values):
+        if isinstance(values, bytes):
+            return values
         if values.get("max_budget") is not None and values.get("budget_id") is not None:
             raise ValueError("Set either 'max_budget' or 'budget_id', not both.")
 
@@ -2274,6 +2297,8 @@ class AddTeamCallback(LiteLLMPydanticObjectBase):
     @model_validator(mode="before")
     @classmethod
     def validate_callback_vars(cls, values, info: ValidationInfo):
+        if isinstance(values, bytes):
+            return values
         is_stored_entry: Final = bool(info.context and info.context.get(STORED_CALLBACK_ENTRY))
         callback_vars: Final = values.get("callback_vars", {})
         for key, value in callback_vars.items():
@@ -3371,6 +3396,16 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="When true, a virtual key that grants no MCP servers of its own inherits none from its team, so the team acts as a ceiling rather than a default and the key reaches no MCP servers until it grants some explicitly or through an access group. Keyless subjects admitted through a gateway or the dashboard are unaffected, since team membership is their only access path. Default false: such a key inherits every MCP server its team holds.",
     )
+    safeguards_classifier_model: str | None = Field(
+        None,
+        description="Model from your model list that reviews each tool call for Claude Code's auto mode when the model behind /v1/messages cannot. Takes a chat model, or a decision model such as Jev. A self-hosted decision model behind a provider that also serves chat needs model_info.mode set to decisions. Unset means no review.",
+    )
+    safeguards_classifier_threshold: float | None = Field(
+        None,
+        gt=0,
+        le=1,
+        description="Probability, above 0 and up to 1, from which a decision model set as safeguards_classifier_model flags a tool call. Lower catches more and raises more false alarms. Chat models ignore it. Unset means 0.7.",
+    )
     mcp_client_id_header: str | None = Field(
         None,
         description="Request header whose value names the calling MCP client application (for example 'x-mcp-client') for callers that did not authenticate with a JWT, used only while mcp_allowed_clients is set. The client picks this value itself, so it is a policy control rather than a security boundary; prefer litellm_jwtauth.mcp_client_id_jwt_field where callers use JWTs.",
@@ -3755,6 +3790,8 @@ class NewProjectRequest(LiteLLM_BudgetTable):
     @model_validator(mode="before")
     @classmethod
     def set_model_info(cls, values):
+        if isinstance(values, bytes):
+            return values
         if "tags" in values and values["tags"] is not None:
             if not isinstance(values["tags"], list):
                 raise ValueError(f"tags must be a list of strings, got {type(values['tags']).__name__}")
@@ -3791,6 +3828,8 @@ class UpdateProjectRequest(LiteLLM_BudgetTable):
     @model_validator(mode="before")
     @classmethod
     def set_model_info(cls, values):
+        if isinstance(values, bytes):
+            return values
         if "tags" in values and values["tags"] is not None:
             if not isinstance(values["tags"], list):
                 raise ValueError(f"tags must be a list of strings, got {type(values['tags']).__name__}")
@@ -5295,6 +5334,15 @@ class UnregisteredJWTClientBehavior(str, enum.Enum):
     LINK_ONLY = "link_only"
 
 
+def _refuse_null(value: object) -> object:
+    if value is None:
+        raise ValueError(
+            "must not be null. An os.environ/ reference to an unset variable resolves to null, "
+            "so set that variable or remove the key"
+        )
+    return value
+
+
 class JWTIssuerConfig(LiteLLMBaseModel):
     """
     Issuer-bound JWT validation configuration.
@@ -5349,11 +5397,11 @@ class JWTIssuerConfig(LiteLLMBaseModel):
     customer_team_id_jwt_field: str | None = None
     virtual_key_claim_field: str | None = Field(
         default=None,
-        description="Issuer-specific claim path used for the virtual key mapping lookup. Falls back to the global field.",
+        description="Issuer-specific claim path used for the virtual key mapping lookup. Falls back to the global field, or to sub when spiffe_trust_domain is set.",
     )
     unregistered_jwt_client_behavior: UnregisteredJWTClientBehavior | None = Field(
         default=None,
-        description="Issuer-specific policy when the virtual key claim has no mapping. Falls back to the global policy.",
+        description="Issuer-specific policy when the virtual key claim has no mapping. Falls back to the global policy, or to reject when spiffe_trust_domain is set.",
     )
     agent_identity_provider: Literal["okta"] | None = Field(
         default=None,
@@ -5363,8 +5411,32 @@ class JWTIssuerConfig(LiteLLMBaseModel):
         default=None,
         description="The Okta org this issuer belongs to. Required with agent_identity_provider: okta.",
     )
+    spiffe_trust_domain: str | None = Field(
+        default=None,
+        description=(
+            "The SPIFFE trust domain this issuer signs for, such as example.org. When set, every token from the issuer "
+            "must be a JWT-SVID whose sub is a SPIFFE ID in this trust domain."
+        ),
+    )
 
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("spiffe_trust_domain", mode="before")
+    @classmethod
+    def refuse_a_null_spiffe_trust_domain(cls, value: object) -> object:
+        return _refuse_null(value)
+
+    @model_validator(mode="after")
+    def validate_spiffe_issuer(self) -> "JWTIssuerConfig":
+        if self.spiffe_trust_domain is None:
+            return self
+        if not re.fullmatch(r"[a-z0-9._-]{1,255}", self.spiffe_trust_domain):
+            raise ValueError(
+                f"spiffe_trust_domain must be a lowercase SPIFFE trust domain name, got {self.spiffe_trust_domain!r}"
+            )
+        if self.disable_audience_validation:
+            raise ValueError("spiffe_trust_domain needs audience validation")
+        return self
 
     @model_validator(mode="after")
     def validate_okta_agent_issuer(self) -> "JWTIssuerConfig":
@@ -5395,6 +5467,19 @@ class JWTIssuerConfig(LiteLLMBaseModel):
                 f"JWT issuer {self.issuer} cannot set audience and disable_audience_validation=True together"
             )
         return self
+
+    @property
+    def own_virtual_key_claim_field(self) -> str | None:
+        """A SPIFFE issuer never inherits the global field or policy, whose defaults admit every workload."""
+        if self.virtual_key_claim_field is None and self.spiffe_trust_domain is not None:
+            return "sub"
+        return self.virtual_key_claim_field
+
+    @property
+    def own_unregistered_jwt_client_behavior(self) -> UnregisteredJWTClientBehavior | None:
+        if self.unregistered_jwt_client_behavior is None and self.spiffe_trust_domain is not None:
+            return UnregisteredJWTClientBehavior.REJECT
+        return self.unregistered_jwt_client_behavior
 
 
 DEFAULT_JWKS_STALE_TTL: Final = 3600
@@ -5611,8 +5696,10 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
             "If True, when a configured team_id_jwt_field / team_ids_jwt_field "
             "claim is present but does not resolve to any known team, defer to "
             "the single-team DB fallback (caller's only team membership) "
-            "instead of raising. Default False preserves strict claim-based "
-            "authorization."
+            "instead of raising. With team_id_upsert on, a caller without exactly "
+            "one team membership gets a 401 when the claimed team, or the "
+            "team_id_default team when the token has no claim, cannot be created. "
+            "Default False preserves strict claim-based authorization."
         ),
     )
     fallback_to_db_teams: bool = Field(
@@ -5692,11 +5779,24 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     @field_validator("public_key_url", "audience", mode="before")
     @classmethod
     def refuse_a_null_global_jwks_url_or_audience(cls, value: object) -> object:
-        if value is None:
-            raise ValueError(
-                "must not be null. An os.environ/ reference to an unset variable resolves to null, "
-                "so set that variable or remove the key"
-            )
+        return _refuse_null(value)
+
+    @field_validator("issuers", mode="after")
+    @classmethod
+    def refuse_a_spiffe_issuer_listed_twice(
+        cls, value: Sequence[JWTIssuerConfig] | None
+    ) -> Sequence[JWTIssuerConfig] | None:
+        issuers: Final = tuple(config.issuer for config in value or ())
+        repeated: Final = next(
+            (
+                config.issuer
+                for config in value or ()
+                if config.spiffe_trust_domain is not None and issuers.count(config.issuer) > 1
+            ),
+            None,
+        )
+        if repeated is not None:
+            raise ValueError(f"JWT issuer {repeated} sets spiffe_trust_domain and is listed more than once")
         return value
 
     def get_issuer_config(self, issuer: str | None) -> JWTIssuerConfig | None:
@@ -5707,12 +5807,12 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     def is_virtual_key_mapping_configured(self) -> bool:
         if self.virtual_key_claim_field is not None:
             return True
-        return any(config.virtual_key_claim_field is not None for config in self.issuers or ())
+        return any(config.own_virtual_key_claim_field is not None for config in self.issuers or ())
 
     def get_virtual_key_claim_field(self, issuer: str | None) -> str | None:
         issuer_config: Final = self.get_issuer_config(issuer)
-        if issuer_config is not None and issuer_config.virtual_key_claim_field is not None:
-            return issuer_config.virtual_key_claim_field
+        if issuer_config is not None and issuer_config.own_virtual_key_claim_field is not None:
+            return issuer_config.own_virtual_key_claim_field
         return self.virtual_key_claim_field
 
     def is_user_identity_claim(self, claim_field: str, issuer: str | None) -> bool:
@@ -5726,8 +5826,8 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
 
     def get_unregistered_jwt_client_behavior(self, issuer: str | None) -> UnregisteredJWTClientBehavior:
         issuer_config: Final = self.get_issuer_config(issuer)
-        if issuer_config is not None and issuer_config.unregistered_jwt_client_behavior is not None:
-            return issuer_config.unregistered_jwt_client_behavior
+        if issuer_config is not None and issuer_config.own_unregistered_jwt_client_behavior is not None:
+            return issuer_config.own_unregistered_jwt_client_behavior
         return self.unregistered_jwt_client_behavior
 
 
