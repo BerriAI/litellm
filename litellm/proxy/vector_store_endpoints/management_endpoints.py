@@ -33,6 +33,7 @@ from litellm.proxy._types import (
     ResponseLiteLLM_ManagedVectorStore,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_utils import names_a_stored_credential
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.proxy.vector_store_endpoints.utils import (
@@ -189,7 +190,7 @@ def _reject_non_admin_credential_attach(
     if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
         return
     litellm_params: Final[Mapping[str, object]] = vector_store.get("litellm_params") or {}
-    if not vector_store.get("litellm_credential_name") and not litellm_params.get("litellm_credential_name"):
+    if not names_a_stored_credential(vector_store) and not names_a_stored_credential(litellm_params):
         return
     raise HTTPException(
         status_code=403,

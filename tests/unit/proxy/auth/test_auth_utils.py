@@ -693,6 +693,9 @@ def _credential_router(*groups: tuple[str, Mapping[str, object]]) -> Router:
         {"model": "mixed", "litellm_credential_name": "team-b-key"},
         {"model": "a-unpinned", "litellm_credential_name": "team-b-key", "fallbacks": ["z-pinned"]},
         {"model": "a-pinned-to-c", "litellm_credential_name": "team-b-key", "fallbacks": ["z-pinned"]},
+        {"model": "pinned", "litellm_credential_name": None},
+        {"model": "pinned", "litellm_credential_name": ""},
+        {"model": "pinned", "litellm_credential_name": "   "},
     ],
     ids=[
         "top_level",
@@ -704,6 +707,9 @@ def _credential_router(*groups: tuple[str, Mapping[str, object]]) -> Router:
         "one_deployment_of_the_group_unpinned",
         "unpinned_primary_sorting_before_a_pinned_fallback",
         "differently_pinned_primary_sorting_before_a_pinned_fallback",
+        "null_would_drop_the_pinned_credential",
+        "empty_would_drop_the_pinned_credential",
+        "blank_would_drop_the_pinned_credential",
     ],
 )
 @pytest.mark.parametrize("route", [None, "/v1/chat/completions", "/v1/files", "/model/info", "/vector_store/list"])
@@ -798,6 +804,42 @@ async def test_a_query_string_credential_name_is_checked_even_when_the_body_repe
         await pre_db_read_auth_checks(
             request=request, request_data={**body, "custom_llm_provider": "openai"}, route=route
         )
+
+
+@pytest.mark.parametrize(
+    "settings_fallback, refused",
+    [("other-pinned-to-c", True), ("unpinned", True), ("also-pinned-to-b", False)],
+)
+def test_key_or_team_fallbacks_cannot_carry_a_named_credential_to_their_own_deployments(
+    settings_fallback: str, refused: bool
+) -> None:
+    """Key and team router_settings join the request after auth, so the same-credential pass is checked
+    again against the fallbacks they add."""
+    from litellm.proxy.auth.auth_utils import reject_credential_name_carried_by_settings_fallbacks
+
+    router: Final = _credential_router(
+        ("pinned", {"litellm_credential_name": "team-b-key"}),
+        ("also-pinned-to-b", {"litellm_credential_name": "team-b-key"}),
+        ("other-pinned-to-c", {"litellm_credential_name": "team-c-key"}),
+        ("unpinned", {}),
+    )
+
+    def check() -> None:
+        reject_credential_name_carried_by_settings_fallbacks(
+            request_data={"model": "pinned", "litellm_credential_name": "team-b-key"},
+            router_settings={"fallbacks": [{"pinned": [settings_fallback]}]},
+            general_settings={},
+            llm_router=router,
+            team_id=None,
+        )
+
+    if not refused:
+        check()
+        return
+    with pytest.raises(HTTPException) as rejection:
+        check()
+    assert rejection.value.status_code == 401
+    assert "litellm_credential_name is not allowed in request body" in str(rejection.value.detail)
 
 
 @pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))

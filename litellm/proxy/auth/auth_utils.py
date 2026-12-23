@@ -471,6 +471,12 @@ def _names_no_credential(credential_name: object) -> bool:
     return credential_name is None or (isinstance(credential_name, str) and not credential_name.strip())
 
 
+def names_a_stored_credential(params: Mapping[str, object]) -> bool:
+    return any(
+        not _names_no_credential(place.get(STORED_CREDENTIAL_PARAM)) for place in (params, *_nested_configs(params))
+    )
+
+
 def _pinned_credential(litellm_params: LiteLLMParamsTypedDict) -> str | None:
     match litellm_params:
         case {"litellm_credential_name": str(pinned)}:
@@ -1038,8 +1044,6 @@ def _check_banned_params(
             continue
         if param in route_owned_params:
             continue
-        if param == STORED_CREDENTIAL_PARAM and _names_no_credential(body[param]):
-            continue
         if general_settings.get("allow_client_side_credentials") is True:
             # Proxy-wide opt-in: every banned param is permitted, exit
             # entirely so the rest of the loop doesn't waste work.
@@ -1496,6 +1500,37 @@ def enforce_team_s3_bucket_allowlist(
             llm_router=llm_router,
             model=model if isinstance(model, str) else "",
             team_id=team_id,
+        )
+    except ValueError as rejection:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"Authentication Error, {rejection}")
+
+
+def reject_credential_name_carried_by_settings_fallbacks(
+    request_data: Mapping[str, object],
+    router_settings: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    llm_router: Router | None,
+    team_id: str | None,
+) -> None:
+    """Key and team router_settings join the request only after auth, and their fallbacks would carry a named
+    credential to their own deployments, so the name is checked again against them."""
+    settings_fallbacks: Final = request_fallback_model_names(
+        MappingProxyType({"router_settings_override": router_settings})
+    )
+    if STORED_CREDENTIAL_PARAM not in request_data or not settings_fallbacks:
+        return
+    model: Final = request_data.get("model")
+    also_requested: Final = (*request_fallback_model_names(request_data), *settings_fallbacks)
+    opt_in_groups: Final = cache(
+        lambda: _resolve_opt_in_groups(model if isinstance(model, str) else "", also_requested, llm_router, team_id)
+    )
+    try:
+        _check_banned_params(
+            _stored_credential_name_only(request_data),
+            general_settings,
+            llm_router,
+            banned_params=(STORED_CREDENTIAL_PARAM,),
+            opt_in_groups=opt_in_groups,
         )
     except ValueError as rejection:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"Authentication Error, {rejection}")

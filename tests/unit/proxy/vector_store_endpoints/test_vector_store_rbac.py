@@ -105,11 +105,12 @@ def _vector_store_table() -> MagicMock:
 _CREDENTIAL_PLACEMENTS: Final = (
     {"litellm_credential_name": "team-b-key"},
     {"litellm_params": {"litellm_credential_name": "team-b-key"}},
+    {"litellm_params": {"litellm_embedding_config": {"litellm_credential_name": "team-b-key"}}},
 )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("placement", _CREDENTIAL_PLACEMENTS, ids=["top_level", "litellm_params"])
+@pytest.mark.parametrize("placement", _CREDENTIAL_PLACEMENTS, ids=["top_level", "litellm_params", "embedding_config"])
 @pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY])
 async def test_new_vector_store_refuses_a_stored_credential_from_a_non_admin(placement: dict, role):
     """A vector store's credential runs every search on it, and stored credentials are proxy-wide,
@@ -135,7 +136,7 @@ async def test_new_vector_store_refuses_a_stored_credential_from_a_non_admin(pla
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("placement", _CREDENTIAL_PLACEMENTS, ids=["top_level", "litellm_params"])
+@pytest.mark.parametrize("placement", _CREDENTIAL_PLACEMENTS, ids=["top_level", "litellm_params", "embedding_config"])
 async def test_new_vector_store_lets_a_proxy_admin_attach_a_stored_credential(placement: dict):
     import litellm
     from litellm.proxy.vector_store_endpoints.management_endpoints import new_vector_store

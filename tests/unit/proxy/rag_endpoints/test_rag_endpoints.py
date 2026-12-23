@@ -548,7 +548,8 @@ def test_rag_ingest_json_body_ignores_a_request_field_it_does_not_read(client_te
     assert mock_aingest.await_args.kwargs["ingest_options"]["vector_store"]["api_key"] == _TEAM_PROVIDER_KEY
 
 
-def test_rag_ingest_refuses_a_caller_credential_name_the_admin_did_not_opt_in(client_team_a):
+@pytest.mark.parametrize("credential_name", ["caller-openai", None, "", "   "])
+def test_rag_ingest_refuses_a_caller_credential_name_the_admin_did_not_opt_in(client_team_a, credential_name):
     aingest_patch, registry_patch = _patched_ingest_boundary(
         None,
         {"status": "completed", "vector_store_id": "vs_new", "file_id": "file_123"},
@@ -562,7 +563,7 @@ def test_rag_ingest_refuses_a_caller_credential_name_the_admin_did_not_opt_in(cl
     ):
         response: Final = client_team_a.post(
             "/v1/rag/ingest",
-            **_ingest_form({"custom_llm_provider": "openai", "litellm_credential_name": "caller-openai"}),
+            **_ingest_form({"custom_llm_provider": "openai", "litellm_credential_name": credential_name}),
         )
 
     assert response.status_code == 400, response.json()
@@ -660,6 +661,7 @@ def test_rag_ingest_blank_caller_credential_name_uses_team_provider_credentials(
         aingest_patch as mock_aingest,
         registry_patch,
         patch("litellm.proxy.proxy_server.llm_router", _team_provider_router()),
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True}),
         _patched_prisma_client(None),
     ):
         response: Final = client_team_a.post(

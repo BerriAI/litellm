@@ -1005,21 +1005,17 @@ def test_caller_api_key_or_api_base_on_ingest_is_rejected_before_any_upstream_ca
 
 
 @pytest.mark.parametrize("blank", (None, ""), ids=("null", "empty"))
-def test_blank_caller_credential_name_falls_back_to_the_team_deployment(rag_rig: RagRig, blank: str | None) -> None:
-    tenants: Final = rag_rig.tenants
+def test_blank_caller_credential_name_on_ingest_is_rejected_before_any_upstream_call(
+    rag_rig: RagRig, blank: str | None
+) -> None:
+    before: Final = _saved_store_ids()
 
-    ingested: Final = _ingest(rag_rig.gateway, tenants.team_a_key, {**OPENAI, "litellm_credential_name": blank})
-    store_id: Final = _completed_store(rag_rig, ingested)
-    assert rag_rig.signatures() == _registered_ingest_signatures("team", TEAM_API_KEY, store_id, ingested)
+    response: Final = _ingest(rag_rig.gateway, rag_rig.tenants.team_a_key, {**OPENAI, "litellm_credential_name": blank})
 
-    response: Final = _query(
-        rag_rig.gateway, tenants.team_a_key, tenants.team_a_model, {**OPENAI, "vector_store_id": store_id}
-    )
-    assert response.status_code == 200, response.text
-    assert rag_rig.signatures() == (
-        _search_signature("team", TEAM_API_KEY, store_id),
-        _chat_signature("team", TEAM_API_KEY),
-    )
+    assert response.status_code == 400, response.text
+    assert "litellm_credential_name is not allowed in request body" in response.text, response.text
+    assert rag_rig.calls() == ()
+    assert _saved_store_ids() == before
 
 
 @pytest.mark.parametrize("caller", ("teamless_key", "team_s_key", "restricted_key"))
