@@ -3996,22 +3996,23 @@ _PRICES_SPEECH_IS_NOT_BILLED_BY: Final = (
     {"output_cost_per_second": 0.5},
     {"output_cost_per_character": 0.002},
 )
-_TTS_1_PER_THOUSAND_CHARACTERS: Final = 0.015
-_TTS_1_HD_PER_THOUSAND_CHARACTERS: Final = 0.03
-_AZURE_TTS_1_HD_PER_THOUSAND_CHARACTERS: Final = 0.033
+
+
+def _catalog_cost_of_a_thousand_characters(catalog_model: str) -> float:
+    return 1000 * litellm.model_cost[catalog_model]["input_cost_per_character"]
 
 
 @pytest.mark.parametrize(
-    ("provider", "model", "deployment_id", "base_model", "expected"),
+    ("provider", "model", "deployment_id", "base_model", "catalog_model_billed"),
     (
-        ("azure", "my-tts", "azure/tts-1", "azure/tts-1", _TTS_1_PER_THOUSAND_CHARACTERS),
-        ("azure", "my-tts", "tts-1", "azure/tts-1", _TTS_1_PER_THOUSAND_CHARACTERS),
-        ("azure", "my-tts", "a-uuid-like-id", "azure/tts-1", _TTS_1_PER_THOUSAND_CHARACTERS),
-        ("azure", "my-tts", "my-tts", "azure/tts-1", _TTS_1_PER_THOUSAND_CHARACTERS),
-        ("azure", "my-tts", "azure/tts-1", "azure/tts-1-hd", _AZURE_TTS_1_HD_PER_THOUSAND_CHARACTERS),
-        ("openai", "my-custom-tts", "tts-1-hd", "tts-1", _TTS_1_PER_THOUSAND_CHARACTERS),
-        ("openai", "my-custom-tts", "a-uuid-like-id", "tts-1-hd", _TTS_1_HD_PER_THOUSAND_CHARACTERS),
-        ("openai", "tts-1", "a-uuid-like-id", "tts-1-hd", _TTS_1_HD_PER_THOUSAND_CHARACTERS),
+        ("azure", "my-tts", "azure/tts-1", "azure/tts-1", "azure/tts-1"),
+        ("azure", "my-tts", "tts-1", "azure/tts-1", "azure/tts-1"),
+        ("azure", "my-tts", "a-uuid-like-id", "azure/tts-1", "azure/tts-1"),
+        ("azure", "my-tts", "my-tts", "azure/tts-1", "azure/tts-1"),
+        ("azure", "my-tts", "azure/tts-1", "azure/tts-1-hd", "azure/tts-1-hd"),
+        ("openai", "my-custom-tts", "tts-1-hd", "tts-1", "tts-1"),
+        ("openai", "my-custom-tts", "a-uuid-like-id", "tts-1-hd", "tts-1-hd"),
+        ("openai", "tts-1", "a-uuid-like-id", "tts-1-hd", "tts-1-hd"),
     ),
 )
 @pytest.mark.parametrize("prices", _PRICES_SPEECH_IS_NOT_BILLED_BY)
@@ -4021,10 +4022,11 @@ def test_speech_on_a_deployment_that_sets_no_speech_price_bills_its_declared_bas
     model: str,
     deployment_id: str,
     base_model: str,
-    expected: float,
+    catalog_model_billed: str,
     prices: Mapping[str, float],
 ) -> None:
     monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    expected: Final = _catalog_cost_of_a_thousand_characters(catalog_model_billed)
 
     billed: Final = _thousand_character_speech_cost(
         provider=provider, model=model, deployment_id=deployment_id, base_model=base_model, prices=prices
@@ -4034,12 +4036,12 @@ def test_speech_on_a_deployment_that_sets_no_speech_price_bills_its_declared_bas
 
 
 @pytest.mark.parametrize(
-    ("provider", "model", "id_naming_a_catalog_model", "base_model", "expected"),
+    ("provider", "model", "id_naming_a_catalog_model", "base_model", "catalog_model_billed"),
     (
-        ("azure", "my-tts", "azure/tts-1", None, _TTS_1_PER_THOUSAND_CHARACTERS),
-        ("azure", "my-tts", "azure/tts-1-hd", None, _AZURE_TTS_1_HD_PER_THOUSAND_CHARACTERS),
-        ("azure", "my-tts", "azure/tts-1", "not-in-the-catalog", _TTS_1_PER_THOUSAND_CHARACTERS),
-        ("openai", "my-custom-tts", "tts-1-hd", None, _TTS_1_HD_PER_THOUSAND_CHARACTERS),
+        ("azure", "my-tts", "azure/tts-1", None, "azure/tts-1"),
+        ("azure", "my-tts", "azure/tts-1-hd", None, "azure/tts-1-hd"),
+        ("azure", "my-tts", "azure/tts-1", "not-in-the-catalog", "azure/tts-1"),
+        ("openai", "my-custom-tts", "tts-1-hd", None, "tts-1-hd"),
     ),
 )
 @pytest.mark.parametrize("prices", _PRICES_SPEECH_IS_NOT_BILLED_BY)
@@ -4049,10 +4051,11 @@ def test_speech_on_an_off_catalog_model_with_no_priced_base_model_bills_the_cata
     model: str,
     id_naming_a_catalog_model: str,
     base_model: str | None,
-    expected: float,
+    catalog_model_billed: str,
     prices: Mapping[str, float],
 ) -> None:
     monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    expected: Final = _catalog_cost_of_a_thousand_characters(catalog_model_billed)
 
     billed: Final = _thousand_character_speech_cost(
         provider=provider, model=model, deployment_id=id_naming_a_catalog_model, base_model=base_model, prices=prices
