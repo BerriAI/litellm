@@ -79,7 +79,6 @@ from litellm.integrations.custom_guardrail import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation
-from litellm.integrations.otel.runtime import stamp_server_span_metadata
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -502,7 +501,6 @@ async def chat_completion_pass_through_endpoint(
 
         # Await the llm_response task
         response: Final = await llm_response
-        stamp_server_span_metadata(data)  # pyright: ignore[reportUnknownArgumentType]  # the adapter route's request dict is untyped
 
         hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
         model_id: Final = hidden_params.get("model_id", None) or ""
@@ -860,7 +858,6 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         _parsed_body: dict[str, object] | None = None,
         litellm_call_id: str | None = None,
         customer_usage: ResolvedCustomerUsage | None = None,
-        stamp_server_span: bool = False,
     ) -> dict:
         """
         Filter out litellm params from the request body
@@ -912,7 +909,6 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                     }
                 )
 
-        hooked_spend_logs_metadata: Final = as_str_mapping(_metadata.get("spend_logs_metadata")) or {}
         spend_logs_metadata: Final = LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(
             request.headers
         )
@@ -1015,11 +1011,6 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         }
 
         logging_obj.model_call_details["passthrough_logging_payload"] = passthrough_logging_payload
-        if stamp_server_span:
-            logged_spend_logs_metadata: Final = as_str_mapping(_metadata.get("spend_logs_metadata")) or {}
-            stamp_server_span_metadata(
-                {"metadata": {"spend_logs_metadata": {**logged_spend_logs_metadata, **hooked_spend_logs_metadata}}}
-            )
 
         return kwargs
 
@@ -2156,7 +2147,6 @@ async def pass_through_request(
             request=request,
             logging_obj=logging_obj,
             customer_usage=customer_request.usage,
-            stamp_server_span=True,
         )
 
         # Store custom_llm_provider in kwargs and logging object if provided

@@ -384,12 +384,12 @@ class OpenTelemetryV2Config(BaseSettings):
         validation_alias=AliasChoices(*_SERVER_SPAN_METADATA_KEYS_NAMES),
         description=(
             "Keys of the request's ``spend_logs_metadata``, written ``spend_logs_metadata.<key>``, "
-            "stamped on the request's server span as ``litellm.metadata.spend_logs_metadata.<key>`` "
-            "on every HTTP route that runs the guardrails, with each value a guardrail wrote before the "
-            "response was sent. A WebSocket gets the values it had when it opened, and none a guardrail "
-            "writes for one turn. A dotted key reads a nested value, and an escaped dot (``a\\.b``) reads a key "
-            "that holds the dot. Numbers and booleans are stamped as text. A request refused at auth "
-            "gets none of them. An entry in another form is logged and ignored. Empty by default. "
+            "stamped as ``litellm.spend_logs_metadata.<key>`` on the server span of a request whose route runs "
+            "the proxy's post-call step, such as ``/v1/chat/completions``, with each value a guardrail wrote "
+            "before the response was sent. A dotted key reads a nested value, and an escaped "
+            "dot (``a\\.b``) reads a key that holds the dot. Numbers and booleans are stamped as text. A request "
+            "refused at auth, or one that turned logging off with ``no-log``, gets none of them. An entry in "
+            "another form is logged and ignored. Empty by default. "
             "Configure via the "
             "``LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS`` env var (comma-separated) or "
             "``callback_settings.otel.server_span_metadata_keys`` in config.yaml."

@@ -5,7 +5,6 @@ import sys
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
 from types import MappingProxyType
@@ -33,7 +32,7 @@ from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel.emitter import SpanEmitter, stamp_error
 from litellm.integrations.otel.mappers import resolve_mappers
-from litellm.integrations.otel.model.baggage import promoted_baggage, promoted_metadata
+from litellm.integrations.otel.model.baggage import promoted_baggage
 from litellm.integrations.otel.model.config import (
     DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS,
     ExcludedServicesScope,
@@ -176,6 +175,7 @@ _OTEL_MODULES: Final = (
 # stays flat on a long-running proxy while covering every concurrent in-flight
 # call.
 _OPEN_CALLS_MAX: Final = 10_000
+SERVER_SPAN_METADATA_PREFIX: Final = "litellm."
 
 
 def _request_trace_links(context: Context | None) -> tuple[Link, ...] | None:
@@ -931,34 +931,41 @@ class OpenTelemetryV2(CustomLogger):
             span.add_event(name, attributes)
 
     def stamp_server_span_metadata(self, request_data: object) -> None:
-        """Put the ``server_span_metadata_keys`` values ``request_data`` holds now on the request's server span.
+        """Put the ``server_span_metadata_keys`` values ``request_data`` holds now on the request's server span, as
+        ``litellm.spend_logs_metadata.<key>``.
 
-        An attribute can't be removed once set, so the proxy calls this once the values are final:
-        after the post-call guardrails of a non-streaming response, when a stream starts and again
-        after its last chunk, once the guardrails ran on a route with no post-call step, and
-        when a request that passed auth fails. An MCP tool call stamps the POST that carries it, with
-        the values its logging object holds in place of the request's, read from ``server_span_overlay_from``
-        when the request data no longer carries that object. Each key is read by walking its dotted path
-        through the nested values.
+        The proxy calls this once the values are final: after the post-call guardrails of a non-streaming response,
+        when a stream starts and again after its last chunk, and when a request that passed auth fails. A dotted key
+        reads a nested value. A request that turned this logger off, such as with ``no-log``, gets none. A failure
+        here is logged and never fails the request.
         """
+        try:
+            self._stamp_server_span_metadata(as_str_mapping(request_data) or {})
+        except Exception:  # noqa: BLE001  # telemetry must not turn a served request into an error
+            verbose_logger.exception("server_span_metadata_keys: stamping the server span failed")
+
+    def _stamp_server_span_metadata(self, data: Mapping[str, object]) -> None:
+        from litellm.litellm_core_utils.litellm_logging import Logging
+
         keys: Final = self.config.server_span_metadata_keys
-        span: Final = mcp_message_transport_span() or request_root_span()
+        span: Final = request_root_span()
         if not keys or span is None or not span.is_recording():
             return
-        data: Final = as_str_mapping(request_data) or {}
+        logging_obj: Final = data.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging) and not logging_obj.should_run_callback(
+            self, logging_obj.model_call_details.get("litellm_params") or {}, "async_success"
+        ):
+            return
         logged: Final = as_str_mapping(data.get(get_metadata_variable_name_from_kwargs(data))) or {}
-        overlay: Final = _server_span_overlay(data.get("litellm_logging_obj") or _OVERLAY_SOURCE.get())
-        spend_logs_metadata: Final = logged.get("spend_logs_metadata")
-        scope: Final[Mapping[str, object]] = {
-            "spend_logs_metadata": {**(as_str_mapping(spend_logs_metadata) or {}), **overlay}
-            if overlay
-            else spend_logs_metadata
-        }
+        scope: Final[Mapping[str, object]] = {"spend_logs_metadata": logged.get("spend_logs_metadata")}
         resolved: Final[Mapping[str, object]] = {key: get_nested_value(scope, key) for key in keys}
-        values: Final = {
-            key: str(value) for key, value in resolved.items() if isinstance(value, (str, bool, int, float))
-        }
-        span.set_attributes(promoted_metadata(values, keys))
+        span.set_attributes(
+            {
+                f"{SERVER_SPAN_METADATA_PREFIX}{key}": str(value)
+                for key, value in resolved.items()
+                if isinstance(value, (str, bool, int, float))
+            }
+        )
 
     def set_phase_attributes(self, attributes: Mapping[str, str | int | float | bool]) -> None:
         span: Final = active_phase_span()
@@ -1295,33 +1302,6 @@ def stamp_server_span_metadata(request_data: object) -> None:
     logger: Final = _registered_v2_logger()
     if logger is not None:
         logger.stamp_server_span_metadata(request_data)
-
-
-def server_span_metadata_keys_listed() -> bool:
-    logger: Final = _registered_v2_logger()
-    return logger is not None and bool(logger.config.server_span_metadata_keys)
-
-
-_OVERLAY_SOURCE: Final[ContextVar[object]] = ContextVar("server_span_overlay_source", default=None)
-
-
-@contextmanager
-def server_span_overlay_from(logging_obj: object) -> Generator[None]:
-    """Stamps made inside read ``logging_obj``'s overlay when their request data does not carry a logging object."""
-    token: Final = _OVERLAY_SOURCE.set(logging_obj)
-    try:
-        yield
-    finally:
-        _OVERLAY_SOURCE.reset(token)
-
-
-def _server_span_overlay(logging_obj: object) -> Mapping[str, object]:
-    """What the call's logging object says its server span shows in place of the request's ``spend_logs_metadata``."""
-    from litellm.litellm_core_utils.litellm_logging import Logging
-
-    return MappingProxyType(
-        dict(logging_obj.server_span_spend_logs_metadata) if isinstance(logging_obj, Logging) else {}
-    )
 
 
 def build_otel_v2_logger(

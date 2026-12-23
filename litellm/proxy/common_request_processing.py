@@ -5095,9 +5095,6 @@ class ProxyBaseLLMRequestProcessing:
                     logging_obj=logging_obj,
                 )
                 if _early is not None:
-                    stamp_server_span_metadata(
-                        self.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
-                    )
                     return _early
 
             prepare_response_cost(logging_obj, response, datetime.now(timezone.utc))
@@ -6475,9 +6472,6 @@ class ProxyBaseLLMRequestProcessing:
         before output, as the reply a block on the first attempt gets.
         """
         verbose_proxy_logger.debug("inside generator")
-        stamp_server_span_metadata(
-            request_data  # pyright: ignore[reportUnknownArgumentType]  # request_data is the untyped proxy request dict
-        )
         # Resolve per-stream (not per-chunk) whether the heavy per-chunk path
         # is needed. When no callback overrides ``async_post_call_streaming_hook``,
         # no CustomGuardrail is active, and cost injection is disabled, the

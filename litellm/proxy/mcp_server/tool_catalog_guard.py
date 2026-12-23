@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import copy
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, TypeVar
+from typing import TYPE_CHECKING, Final
 
 from mcp.types import Tool as MCPTool
 from pydantic import TypeAdapter
@@ -21,8 +20,6 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage]  # share the guardrail logging bridge
 )
-from litellm.integrations.otel.runtime import server_span_metadata_keys_listed
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs
 from litellm.proxy.guardrails.guardrail_helpers import (
     reject_unregistered_guardrails_enabled,
     reject_unregistered_request_guardrails,
@@ -368,15 +365,11 @@ async def _guarded_catalog_entry(
     )
     try:
         return _OPTIONAL_GUARDED.validate_python(
-            await carrying_guardrail_spend_logs_metadata(
-                data,
-                litellm_logging_obj,
-                lambda: proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportCallIssue, reportUnknownArgumentType, reportUnknownLambdaType]  # untyped hook; its overloads want an auth the MCP call types tolerate missing
-                    user_api_key_dict=user_api_key_auth,  # pyright: ignore[reportArgumentType]  # the tool-call path passes the same optional auth
-                    data=data,
-                    call_type=CallTypes.list_mcp_tools.value,
-                    guardrails_only=True,
-                ),
+            await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportCallIssue, reportUnknownArgumentType]  # untyped hook; its overloads want an auth the MCP call types tolerate missing
+                user_api_key_dict=user_api_key_auth,  # pyright: ignore[reportArgumentType]  # the tool-call path passes the same optional auth
+                data=data,
+                call_type=CallTypes.list_mcp_tools.value,
+                guardrails_only=True,
             )
         )
     finally:
@@ -431,83 +424,3 @@ def record_mcp_guardrail_evaluations(
         # would let an unexpected type escape that ``finally`` and replace the guardrail's
         # block with a bookkeeping error.
         verbose_logger.warning("Failed to record MCP guardrail evaluation for logging: %s", e)
-
-
-def spend_logs_metadata_of(synthetic_llm_data: Mapping[str, object]) -> Mapping[str, object]:
-    """A deep copy of the ``spend_logs_metadata`` an MCP synthetic request holds now, empty when no server span key is listed."""
-    if not server_span_metadata_keys_listed():
-        return MappingProxyType({})
-    metadata: Final = as_str_mapping(synthetic_llm_data.get("metadata")) or {}
-    values: Final = dict(as_str_mapping(metadata.get("spend_logs_metadata")) or {})
-    try:
-        return MappingProxyType(copy.deepcopy(values))
-    except Exception:  # noqa: BLE001  # a value a guardrail left there may not copy, and the snapshot must not fail the tool call
-        return MappingProxyType(values)
-
-
-def carry_guardrail_spend_logs_metadata(
-    before: Mapping[str, object],
-    synthetic_llm_data: Mapping[str, object],
-    litellm_logging_obj: LiteLLMLoggingObj | None,
-) -> None:
-    """Put the ``spend_logs_metadata`` values a guardrail pass wrote on an MCP synthetic request on the server span.
-
-    No log reads the synthetic request, so without this the span shows only what the request brought.
-    """
-    if litellm_logging_obj is None or not server_span_metadata_keys_listed():
-        return
-    try:
-        after: Final = (
-            as_str_mapping((as_str_mapping(synthetic_llm_data.get("metadata")) or {}).get("spend_logs_metadata")) or {}
-        )
-        written: Final = {key: value for key, value in after.items() if key not in before or before[key] != value}
-        if written:
-            litellm_logging_obj.overlay_server_span_spend_logs_metadata(written)
-    except Exception as e:  # noqa: BLE001  # callers run this from a `finally` on the block path
-        verbose_logger.warning("Failed to keep MCP guardrail spend_logs_metadata for the server span: %s", e)
-
-
-_Guarded = TypeVar("_Guarded")
-
-
-def carrying_guardrail_spend_logs_metadata(
-    synthetic_llm_data: Mapping[str, object],
-    litellm_logging_obj: LiteLLMLoggingObj | None,
-    run_guardrails: Callable[[], Awaitable[_Guarded]],
-) -> Awaitable[_Guarded]:
-    """Run an MCP guardrail pass and keep the ``spend_logs_metadata`` values it wrote for the server span.
-
-    Without a listed key this returns the pass itself, so the call adds no frame to an error the pass raises.
-    """
-    if not server_span_metadata_keys_listed():
-        return run_guardrails()
-    return _carried_guardrail_pass(synthetic_llm_data, litellm_logging_obj, run_guardrails)
-
-
-async def _carried_guardrail_pass(
-    synthetic_llm_data: Mapping[str, object],
-    litellm_logging_obj: LiteLLMLoggingObj | None,
-    run_guardrails: Callable[[], Awaitable[_Guarded]],
-) -> _Guarded:
-    """A pass that returns a request is read from that request, since a guardrail may return a new one, and a
-    pass that raises is read from the synthetic request it was given."""
-    before: Final = spend_logs_metadata_of(synthetic_llm_data)
-    try:
-        guarded: Final = await run_guardrails()
-    except BaseException:
-        carry_guardrail_spend_logs_metadata(before, synthetic_llm_data, litellm_logging_obj)
-        raise
-    carry_guardrail_spend_logs_metadata(before, as_str_mapping(guarded) or synthetic_llm_data, litellm_logging_obj)
-    return guarded
-
-
-def keep_request_spend_logs_metadata(
-    request_data: Mapping[str, object], litellm_logging_obj: LiteLLMLoggingObj
-) -> None:
-    """Put a gateway-native tool call's own ``spend_logs_metadata`` on its server span, since the request data its
-    logging passes on holds none."""
-    if server_span_metadata_keys_listed():
-        metadata: Final = as_str_mapping(request_data.get(get_metadata_variable_name_from_kwargs(request_data))) or {}
-        litellm_logging_obj.overlay_server_span_spend_logs_metadata(
-            as_str_mapping(metadata.get("spend_logs_metadata")) or {}
-        )

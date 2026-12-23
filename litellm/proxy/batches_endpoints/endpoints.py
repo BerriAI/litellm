@@ -20,7 +20,6 @@ from litellm.batches.main import CancelBatchRequest, RetrieveBatchRequest
 from litellm.constants import (
     UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
-from litellm.integrations.otel.runtime import keep_server_span_metadata, server_span_overlay_from
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes, int_of, iter_items
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
@@ -1185,7 +1184,6 @@ async def cancel_batch(
             proxy_config=proxy_config,
             route_type="acancel_batch",
         )
-        keep_server_span_metadata(data, litellm_logging_obj)  # pyright: ignore[reportUnknownArgumentType]  # the route's request dict is untyped
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -1356,13 +1354,12 @@ async def cancel_batch(
 
         return response
     except Exception as e:
-        with server_span_overlay_from(data.get("litellm_logging_obj")):  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # the route's request dict is untyped
-            await proxy_logging_obj.post_call_failure_hook(
-                user_api_key_dict=user_api_key_dict,
-                original_exception=e,
-                request_data=data,
-                dispatched_call_type=CallTypes.acancel_batch.value,
-            )
+        await proxy_logging_obj.post_call_failure_hook(
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.acancel_batch.value,
+        )
         litellm_call_id: Final = request_litellm_call_id(data)
         log_llm_api_exception(e, litellm_call_id)
         raise handle_exception_on_proxy(e, litellm_call_id)

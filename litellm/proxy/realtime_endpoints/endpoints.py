@@ -16,7 +16,6 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
-from litellm.integrations.otel.runtime import stamp_server_span_metadata
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     keyword_arguments,
@@ -598,7 +597,6 @@ async def create_realtime_client_secret(
             user_model=user_model,
         )
         upstream_reply: Final = _UPSTREAM_REPLY.validate_python(await llm_call)
-        stamp_server_span_metadata(data)
 
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
@@ -836,10 +834,8 @@ async def proxy_realtime_calls(
             user_model=user_model,
         )
         upstream_reply: Final = _UPSTREAM_REPLY.validate_python(await llm_call)
-        stamp_server_span_metadata(data)
 
     except Exception as e:
-        stamp_server_span_metadata(data)
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=token_caller_auth,
             original_exception=e,
@@ -988,7 +984,6 @@ async def create_realtime_transcription_session(
             user_model=user_model,
         )
         upstream_reply: Final = _UPSTREAM_REPLY.validate_python(await llm_call)
-        stamp_server_span_metadata(data)
 
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(

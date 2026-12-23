@@ -44,11 +44,6 @@ import litellm
 from litellm import CreateFileRequest, get_secret_str
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import ANTHROPIC_DEFAULT_FILE_LIST_LIMIT
-from litellm.integrations.otel.runtime import (
-    keep_server_span_metadata,
-    server_span_overlay_from,
-    stamp_server_span_metadata,
-)
 from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model, should_replace_model_in_jsonl
 from litellm.litellm_core_utils.cloud_storage_security import (
     is_managed_cloud_storage_uri,
@@ -1175,7 +1170,6 @@ async def get_file_content(
             proxy_config=proxy_config,
             route_type="afile_content",
         )
-        stamp_server_span_metadata(data)  # pyright: ignore[reportUnknownArgumentType]  # the route's request dict is untyped
 
         custom_llm_provider: Final = (
             provider
@@ -1492,7 +1486,6 @@ async def get_file(
             proxy_config=proxy_config,
             route_type="afile_retrieve",
         )
-        stamp_server_span_metadata(data)  # pyright: ignore[reportUnknownArgumentType]  # the route's request dict is untyped
 
         ## Check for model-based credential routing
         from litellm.proxy.proxy_server import llm_router
@@ -1703,8 +1696,6 @@ async def delete_file(
             proxy_config=proxy_config,
             route_type="afile_delete",
         )
-        stamp_server_span_metadata(data)  # pyright: ignore[reportUnknownArgumentType]  # the route's request dict is untyped
-        keep_server_span_metadata(data, litellm_logging_obj)  # pyright: ignore[reportUnknownArgumentType]  # the route's request dict is untyped
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -1823,13 +1814,12 @@ async def delete_file(
         return response
 
     except Exception as e:
-        with server_span_overlay_from(data.get("litellm_logging_obj")):  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # the route's request dict is untyped
-            await proxy_logging_obj.post_call_failure_hook(
-                user_api_key_dict=user_api_key_dict,
-                original_exception=e,
-                request_data=data,
-                dispatched_call_type=CallTypes.afile_delete.value,
-            )
+        await proxy_logging_obj.post_call_failure_hook(
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.afile_delete.value,
+        )
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.delete_file(): Exception occured - %s", e)
         if isinstance(e, HTTPException):
             raise ProxyException(

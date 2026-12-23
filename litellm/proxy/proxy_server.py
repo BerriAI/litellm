@@ -13986,7 +13986,6 @@ async def moderations(
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))
-        stamp_server_span_metadata(data)
 
         ### RESPONSE HEADERS ###
         hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
@@ -14159,7 +14158,6 @@ async def audio_speech(
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))
-        stamp_server_span_metadata(data)
 
         try:
             ### RESPONSE HEADERS ###
@@ -14381,7 +14379,6 @@ async def audio_transcriptions(
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))
-        stamp_server_span_metadata(data)
 
         ### RESPONSE HEADERS ###
         hidden_params: Final = getattr(response, "_hidden_params", {}) or {}
@@ -14751,9 +14748,6 @@ async def _route_realtime_websocket_session(
             route_type="_arealtime",
         )
     except Exception as e:
-        stamp_server_span_metadata(
-            base_llm_response_processor.data  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the processor's data is the untyped request dict
-        )
         if sideband_call_id is None and live_attach is None:
             verbose_proxy_logger.exception("Realtime pre-call error")
         else:
@@ -14771,7 +14765,6 @@ async def _route_realtime_websocket_session(
         await _release_realtime_budget_reservation(user_api_key_dict)
         await _release_realtime_max_parallel_slot(user_api_key_dict)
         raise
-    stamp_server_span_metadata(data)
 
     # Phase 2: route to upstream LLM.
     try:

@@ -61,7 +61,6 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
-from litellm.integrations.otel.runtime import server_span_overlay_from, stamp_server_span_metadata
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import (
     UserAPIKeyAuth,
@@ -164,10 +163,6 @@ from litellm.proxy.mcp_server.result_conversion import (
     url_elicitation_as_error_result,
 )
 from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_blocked
-from litellm.proxy.mcp_server.tool_catalog_guard import (
-    carrying_guardrail_spend_logs_metadata,
-    keep_request_spend_logs_metadata,
-)
 from litellm.proxy.mcp_server.tool_registry import (
     global_mcp_tool_registry,
 )
@@ -2987,14 +2982,10 @@ async def _run_post_mcp_call_guardrails(
             if litellm_logging_obj is not None
             else {**request_data, MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails)}
         )
-        return await carrying_guardrail_spend_logs_metadata(
-            request_data_for_hook,
-            litellm_logging_obj,
-            lambda: proxy_logging_obj.post_mcp_call_hook(
-                response=result,
-                request_data=request_data_for_hook,
-                user_api_key_dict=post_auth,
-            ),
+        return await proxy_logging_obj.post_mcp_call_hook(
+            response=result,
+            request_data=request_data_for_hook,
+            user_api_key_dict=post_auth,
         )
     from litellm.proxy.litellm_pre_call_utils import add_guardrails_from_auth_metadata
 
@@ -3063,14 +3054,10 @@ async def _run_post_mcp_call_guardrails(
         },
         MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails),
     }
-    return await carrying_guardrail_spend_logs_metadata(
-        guardrail_request_data,
-        litellm_logging_obj,
-        lambda: proxy_logging_obj.post_mcp_call_hook(
-            response=result,
-            request_data=guardrail_request_data,
-            user_api_key_dict=post_auth,
-        ),
+    return await proxy_logging_obj.post_mcp_call_hook(
+        response=result,
+        request_data=guardrail_request_data,
+        user_api_key_dict=post_auth,
     )
 
 
@@ -3196,8 +3183,6 @@ async def log_mcp_tool_result(
     error_message: Final = extract_mcp_tool_result_error_message(result)
     if error_message is None:
         await logging_obj.async_success_handler(result=result, start_time=start_time, end_time=end_time)
-        if user_api_key_auth is not None:
-            stamp_server_span_metadata(request_data)
         return result
 
     logging_obj.mark_logging_complete(event_type="sync_success")
@@ -3218,13 +3203,12 @@ async def log_mcp_tool_result(
         sanitized_request_data: Final = {
             key: value for key, value in (request_data or {}).items() if key not in _MCP_CREDENTIAL_REQUEST_FIELDS
         }
-        with server_span_overlay_from(logging_obj):
-            await proxy_logging_obj.post_call_failure_hook(
-                request_data=sanitized_request_data,
-                original_exception=tool_error,
-                user_api_key_dict=user_api_key_auth,
-                route="/mcp/call_tool",
-            )
+        await proxy_logging_obj.post_call_failure_hook(
+            request_data=sanitized_request_data,
+            original_exception=tool_error,
+            user_api_key_dict=user_api_key_auth,
+            route="/mcp/call_tool",
+        )
     return result
 
 
@@ -3265,19 +3249,17 @@ async def call_gateway_native_tool(
 
     start_time: Final = datetime.now()  # noqa: DTZ005  # logging pipeline uses naive datetimes
     called: Final = {"name": name, "arguments": dict(logged_arguments), "litellm_call_id": str(uuid.uuid4())}
-    prepared: Final = await add_litellm_data_to_request(  # pyright: ignore[reportUnknownVariableType]  # untyped legacy request setup
-        data=dict(called),
-        request=build_synthetic_mcp_request(path="/mcp/tools/call", raw_headers=raw_headers, client_ip=client_ip),
-        user_api_key_dict=user_api_key_auth,
-        proxy_config=proxy_config,
-    )
     logging_obj, _ = function_setup(
         original_function=CallTypes.call_mcp_tool.value,
         rules_obj=Rules(),
         start_time=start_time,
-        **prepared,  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request setup
+        **await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request setup
+            data=dict(called),
+            request=build_synthetic_mcp_request(path="/mcp/tools/call", raw_headers=raw_headers, client_ip=client_ip),
+            user_api_key_dict=user_api_key_auth,
+            proxy_config=proxy_config,
+        ),
     )
-    keep_request_spend_logs_metadata(prepared, logging_obj)  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request setup
     request_data: Final = {**called, "litellm_logging_obj": logging_obj}
     logging_obj.model = f"MCP: {name}"
     logging_obj.model_call_details["model"] = f"MCP: {name}"
@@ -3314,14 +3296,10 @@ async def call_gateway_native_tool(
             else MCPServer(server_id=server_name, name=server_name, transport=MCPTransport.http),
         )
         try:
-            modified: Final = await carrying_guardrail_spend_logs_metadata(  # pyright: ignore[reportUnknownVariableType]  # ProxyLogging returns a bare dict
-                pre_call_data,
-                logging_obj,
-                lambda: proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownLambdaType]  # ProxyLogging returns a bare dict
-                    user_api_key_dict=user_api_key_auth,
-                    data=pre_call_data,
-                    call_type=CallTypes.call_mcp_tool.value,
-                ),
+            modified: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # ProxyLogging returns a bare dict
+                user_api_key_dict=user_api_key_auth,
+                data=pre_call_data,
+                call_type=CallTypes.call_mcp_tool.value,
             )
         finally:
             _record_mcp_guardrail_evaluations(pre_call_data, logging_obj)
@@ -3447,14 +3425,13 @@ async def fire_mcp_tool_call_failure_logging(
     sanitized_request_data: Final = {
         key: value for key, value in request_data.items() if key not in _MCP_CREDENTIAL_REQUEST_FIELDS
     }
-    with server_span_overlay_from(logging_obj):
-        await proxy_logging_obj.post_call_failure_hook(
-            request_data=sanitized_request_data,
-            original_exception=exception,
-            user_api_key_dict=user_api_key_auth,
-            route="/mcp/call_tool",
-            traceback_str=traceback_str,
-        )
+    await proxy_logging_obj.post_call_failure_hook(
+        request_data=sanitized_request_data,
+        original_exception=exception,
+        user_api_key_dict=user_api_key_auth,
+        route="/mcp/call_tool",
+        traceback_str=traceback_str,
+    )
 
 
 def _single_scoped_server(

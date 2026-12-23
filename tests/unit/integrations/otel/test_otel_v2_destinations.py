@@ -3724,7 +3724,6 @@ def test_shared_exclusion_scope_routes_the_same_list(
     from litellm.litellm_core_utils import litellm_logging
 
     monkeypatch.setenv("LITELLM_OTEL_V2", "true")
-    is_otel_v2_enabled.cache_clear()
     monkeypatch.setenv("LITELLM_OTEL_TENANT_DESTINATION_MODE", "additive")
     monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis" if source == "env" else "postgres")
     monkeypatch.delenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", raising=False)

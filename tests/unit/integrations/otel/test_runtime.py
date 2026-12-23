@@ -86,38 +86,8 @@ def test_stamp_server_span_metadata_no_ops_when_the_otel_sdk_is_absent(monkeypat
     runtime._otel_runtime.cache_clear()
     try:
         assert runtime.stamp_server_span_metadata({"metadata": {"spend_logs_metadata": {"decision": "allow"}}}) is None
-        assert runtime.server_span_metadata_keys_listed() is False
-        with runtime.server_span_overlay_from(object()):
-            assert runtime._otel_runtime() is None
     finally:
         runtime._otel_runtime.cache_clear()
-
-
-@pytest.mark.parametrize("listed", [True, False])
-def test_keep_server_span_metadata_puts_the_values_on_the_logging_objects_overlay_only_while_keys_are_listed(
-    monkeypatch, listed
-):
-    from datetime import datetime
-
-    from litellm.litellm_core_utils.litellm_logging import Logging
-
-    monkeypatch.setattr(runtime, "server_span_metadata_keys_listed", lambda: listed)
-    logging_obj: Final = Logging(
-        model="unknown",
-        messages=[],
-        stream=False,
-        call_type="acancel_batch",
-        start_time=datetime(2026, 1, 1),
-        litellm_call_id="call-id",
-        function_id="fn-id",
-    )
-
-    runtime.keep_server_span_metadata(
-        {"metadata": {"spend_logs_metadata": {"gr_decision": "allow", "caller_tag": "t1"}}}, logging_obj
-    )
-
-    expected: Final = (("gr_decision", "allow"), ("caller_tag", "t1")) if listed else ()
-    assert logging_obj.server_span_spend_logs_metadata == expected
 
 
 def test_phase_span_does_not_import_the_proxy_in_an_sdk_process(monkeypatch):
