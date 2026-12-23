@@ -1,19 +1,22 @@
 import os
-from contextlib import asynccontextmanager
 import re
-from datetime import datetime
 from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Final, Literal
 
 import psycopg
 import pytest
 from psycopg.rows import dict_row
+from typing_extensions import LiteralString
 
+from litellm.proxy.applied_budgets.entities import TAG, TEAM_MEMBER, EntitySpec, compound_entity_id
 from litellm.proxy.applied_budgets.job import run_migration, run_step
 from litellm.proxy.applied_budgets.limits import apply_user_limits, delete_applied_budgets
 from litellm.proxy.applied_budgets.spend import USER_SPEND_SQL, record_user_total_spend, user_period_spend
 from litellm.proxy.applied_budgets.state import MigrationState, request_mode
+from litellm.proxy.applied_budgets.statements import add_spend, apply_limits, move_spend, return_spend
 from litellm.proxy.applied_budgets.store import follow_state, load_state, reported_state, save_state
 from litellm.repositories.unit_of_work import UserSpendResetWrites
 
@@ -66,7 +69,7 @@ class Database:
     async def user(self, user_id: str, **columns: object) -> None:
         names: Final = "".join(f", {name}" for name in columns)
         _ = await self.connection.execute(
-            f'INSERT INTO "LiteLLM_UserTable" (user_id{names}) VALUES (%s{", %s" * len(columns)})',  # noqa: S608  # pyright: ignore[reportArgumentType]  # column names are test literals
+            f'INSERT INTO "LiteLLM_UserTable" (user_id{names}) VALUES (%s{", %s" * len(columns)})',  # pyright: ignore[reportArgumentType]  # column names are test literals
             (user_id, *columns.values()),
         )
 
@@ -467,4 +470,73 @@ async def test_a_batch_that_fails_midway_leaves_the_spend_and_the_cursor_where_t
     assert (await database.rows(USER_MONEY, "crash-%"), await load_state(database)) == (
         [{"user_id": "crash-a", "legacy": 3.0, "applied": 0.0, "total": 0.0}],
         before,
+    )
+
+
+LINKED_ROWS: Final = """
+SELECT a.id, a.budget_id, a.spend AS applied, a.unrecorded_total_spend AS unrecorded
+FROM "LiteLLM_AppliedBudget" AS a WHERE a.entity_type = %s AND a.entity_id = %s ORDER BY a.id
+"""
+
+
+@pytest.mark.parametrize(
+    ("spec", "insert", "keys", "entity_id", "legacy"),
+    [
+        pytest.param(
+            TAG,
+            """INSERT INTO "LiteLLM_TagTable" (tag_name, budget_id, spend, total_spend, updated_at)
+               VALUES ('linked-tag', 'linked-rule', 4, 9, NOW())""",
+            (["linked-tag"],),
+            "linked-tag",
+            """SELECT spend, total_spend FROM "LiteLLM_TagTable" WHERE tag_name = 'linked-tag'""",
+            id="tag",
+        ),
+        pytest.param(
+            TEAM_MEMBER,
+            """INSERT INTO "LiteLLM_TeamMembership" (user_id, team_id, budget_id, spend, total_spend)
+               VALUES ('linked:user', 'linked-team', 'linked-rule', 4, 9)""",
+            (["linked:user"], ["linked-team"]),
+            compound_entity_id("linked:user", "linked-team"),
+            """SELECT spend, total_spend FROM "LiteLLM_TeamMembership"
+               WHERE user_id = 'linked:user' AND team_id = 'linked-team'""",
+            id="team_member",
+        ),
+    ],
+)
+async def test_an_entity_linked_to_a_shared_budget_moves_its_spend_there_and_back_exactly_once(
+    database: Database,
+    spec: EntitySpec,
+    insert: LiteralString,
+    keys: tuple[list[str], ...],
+    entity_id: str,
+    legacy: LiteralString,
+) -> None:
+    await database.enter("on", "moving_spend")
+    _ = await database.rows(
+        """INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, created_by, updated_by, updated_at)
+           VALUES ('linked-rule', 50, 'test', 'test', NOW()) RETURNING budget_id"""
+    )
+    _ = await database.connection.execute(insert)
+    link: Final = f"legacy-link:{spec.entity_type}:{entity_id}"
+
+    _ = await database.execute_raw(apply_limits(spec), *keys)
+    _ = await database.execute_raw(apply_limits(spec), *keys)
+    _ = await database.execute_raw(move_spend(spec), *keys)
+    _ = await database.execute_raw(add_spend(spec), *keys, [1.5])
+    moved: Final = (await database.rows(LINKED_ROWS, spec.entity_type, entity_id), await database.rows(legacy))
+    await database.enter("rolled_back", "copying_back")
+    _ = await database.execute_raw(return_spend(spec), *keys)
+    _ = await database.execute_raw(add_spend(spec), *keys, [0.25])
+
+    assert (
+        moved,
+        await database.rows(LINKED_ROWS, spec.entity_type, entity_id),
+        await database.rows(legacy),
+    ) == (
+        (
+            [{"id": link, "budget_id": "linked-rule", "applied": 5.5, "unrecorded": 1.5}],
+            [{"spend": 0.0, "total_spend": 9.0}],
+        ),
+        [{"id": link, "budget_id": "linked-rule", "applied": 0.0, "unrecorded": 0.0}],
+        [{"spend": 5.75, "total_spend": 10.75}],
     )
