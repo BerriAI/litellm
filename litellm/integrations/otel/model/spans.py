@@ -358,6 +358,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_ConfigOverrides",
         "LiteLLM_SkillsTable",
         "LiteLLM_PolicyTable",
+        "LiteLLM_AgentPolicyTable",
         "LiteLLM_PolicyAttachmentTable",
         "LiteLLM_ToolTable",
         "LiteLLM_TelemetryReport",

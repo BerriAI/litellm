@@ -232,6 +232,7 @@ class LitellmTableNames(str, enum.Enum):
     SSO_CONFIG_TABLE_NAME = "LiteLLM_SSOConfig"
     UI_SETTINGS_TABLE_NAME = "LiteLLM_UISettings"
     AGENT_TABLE_NAME = "LiteLLM_AgentsTable"
+    AGENT_POLICY_TABLE_NAME = "LiteLLM_AgentPolicyTable"
     GUARDRAILS_TABLE_NAME = "LiteLLM_GuardrailsTable"
     MCP_SERVER_TABLE_NAME = "LiteLLM_MCPServerTable"
     MCP_TOOLSET_TABLE_NAME = "LiteLLM_MCPToolsetTable"

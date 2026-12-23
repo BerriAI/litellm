@@ -43,6 +43,7 @@ from litellm.proxy._types import (
     CLI_SSO_DEFAULT_TEAM_ID,
     LiteLLM_UserTable,
     LitellmUserRoles,
+    UserAPIKeyAuth,
 )
 from litellm.proxy.anthropic_endpoints.endpoints import anthropic_response, count_tokens
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -512,21 +513,103 @@ async def oauth_revoke(request: Request) -> Response:
     )
 
 
-@router.get("/managed/settings", include_in_schema=False, dependencies=_AUTHENTICATED)
-async def managed_settings(request: Request) -> Response:
+@dataclass(frozen=True, slots=True)
+class _ResolvedManagedSettings:
+    settings: Mapping[str, object]
+    layers_applied: tuple[str, ...]
+
+
+def _safe_key_hash(api_key: str | None) -> str | None:
+    if not api_key:
+        return None
+    return "sha256:" + hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+
+
+def _log_managed_settings_fetch(
+    *,
+    user_api_key_dict: UserAPIKeyAuth | None,
+    policy_checksum: str,
+    layers_applied: tuple[str, ...],
+    status_code: int,
+) -> None:
+    caller: Final = user_api_key_dict if isinstance(user_api_key_dict, UserAPIKeyAuth) else None
+    event: Final[Mapping[str, object]] = {
+        "key_hash": _safe_key_hash(caller.api_key if caller is not None else None),
+        "key_alias": caller.key_alias if caller is not None else None,
+        "user_id": caller.user_id if caller is not None else None,
+        "team_id": caller.team_id if caller is not None else None,
+        "org_id": caller.org_id if caller is not None else None,
+        "policy_checksum": policy_checksum,
+        "layers_applied": list(layers_applied),
+        "status_code": status_code,
+    }
+    verbose_proxy_logger.info("claude_code_gateway.managed_settings.fetch %s", json.dumps(event, sort_keys=True))
+
+
+async def _resolve_managed_settings(
+    user_api_key_dict: UserAPIKeyAuth | None,
+) -> _ResolvedManagedSettings | None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_policies import service as agent_policy_service
+    from litellm.proxy.agent_policies.engine import extract_claude_code_settings
+
+    prisma_client: Final = proxy_server.prisma_client
+    if prisma_client is None:
+        legacy: Final = _managed_settings()
+        if legacy is None:
+            return None
+        return _ResolvedManagedSettings(settings=legacy, layers_applied=("legacy_global",))
+    org_id: Final[str | None] = user_api_key_dict.org_id if user_api_key_dict is not None else None
+    team_id: Final[str | None] = user_api_key_dict.team_id if user_api_key_dict is not None else None
+    user_id: Final[str | None] = user_api_key_dict.user_id if user_api_key_dict is not None else None
+    merged: Final = await agent_policy_service.resolve_effective_policy(
+        prisma_client=prisma_client,
+        general_settings=_general_settings(),
+        org_id=org_id,
+        team_id=team_id,
+        user_id=user_id,
+    )
+    if merged is None:
+        return None
+    extracted: Final = extract_claude_code_settings(merged)
+    if extracted is None:
+        return None
+    return _ResolvedManagedSettings(
+        settings=_MANAGED_SETTINGS_ADAPTER.validate_python(extracted),
+        layers_applied=merged.layers_applied,
+    )
+
+
+@router.get("/managed/settings", include_in_schema=False)
+async def managed_settings(
+    request: Request,
+    user_api_key_dict: Annotated[UserAPIKeyAuth | None, Depends(user_api_key_auth)],
+) -> Response:
     ensure_gateway_enabled()
 
-    settings: Final = _managed_settings()
-    if settings is None:
+    resolved: Final = await _resolve_managed_settings(user_api_key_dict)
+    if resolved is None:
         return Response(status_code=404)
 
-    canonical: Final = json.dumps(settings, sort_keys=True, separators=(",", ":"))
+    canonical: Final = json.dumps(resolved.settings, sort_keys=True, separators=(",", ":"))
     checksum: Final = "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     etag: Final = f'"{checksum}"'
     headers: Final = MappingProxyType({"ETag": etag})
     if request.headers.get("If-None-Match") == etag:
+        _log_managed_settings_fetch(
+            user_api_key_dict=user_api_key_dict,
+            policy_checksum=checksum,
+            layers_applied=resolved.layers_applied,
+            status_code=304,
+        )
         return Response(status_code=304, headers=headers)
-    body: Final = _ManagedSettingsBody(uuid=checksum, checksum=checksum, settings=settings)
+    _log_managed_settings_fetch(
+        user_api_key_dict=user_api_key_dict,
+        policy_checksum=checksum,
+        layers_applied=resolved.layers_applied,
+        status_code=200,
+    )
+    body: Final = _ManagedSettingsBody(uuid=checksum, checksum=checksum, settings=dict(resolved.settings))
     return Response(content=body.model_dump_json(), media_type="application/json", headers=headers)
 
 
