@@ -595,7 +595,7 @@ def _client_disconnected_error_information(
     provider_request_ids: Mapping[str, str] | None,
 ) -> StandardLoggingPayloadErrorInformation:
     ids: Final = provider_request_ids or {}
-    provider_request_id: Final = next((ids[name] for name in PROVIDER_REQUEST_ID_HEADERS if name in ids), None)
+    provider_request_id: Final = next((ids[name] for name in PROVIDER_REQUEST_ID_HEADERS if ids.get(name)), None)
     if provider_request_id is None:
         return _CLIENT_DISCONNECTED_ERROR_INFORMATION
     return {**_CLIENT_DISCONNECTED_ERROR_INFORMATION, "error_provider_request_id": provider_request_id}

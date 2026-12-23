@@ -8334,15 +8334,17 @@ class TestStreamingClientDisconnectLogging:
         ("headers", "expected"),
         [
             pytest.param({"x-request-id": "req_left"}, "req_left", id="openai"),
-            pytest.param({"apim-request-id": "azure-left"}, "azure-left", id="azure"),
+            pytest.param({"x-request-id": "", "apim-request-id": "azure-left"}, "azure-left", id="azure"),
             pytest.param({}, None, id="no-id-sent"),
         ],
     )
+    @pytest.mark.parametrize("through_mcp_tools", [False, True])
     @pytest.mark.asyncio
     async def test_a_responses_stream_the_client_left_records_the_provider_request_id(
-        self, headers: dict[str, str], expected: str | None
+        self, headers: dict[str, str], expected: str | None, through_mcp_tools: bool
     ) -> None:
         from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+        from litellm.responses.mcp.mcp_streaming_iterator import MCPEnhancedStreamingIterator
         from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 
         logging_obj: Final = Logging(
@@ -8354,12 +8356,17 @@ class TestStreamingClientDisconnectLogging:
             litellm_call_id="left-responses-stream",
             function_id="left-responses-stream",
         )
-        stream: Final = ResponsesAPIStreamingIterator(
+        provider_stream: Final = ResponsesAPIStreamingIterator(
             response=httpx.Response(200, headers=headers),
             model="gpt-5.6",
             responses_api_provider_config=OpenAIResponsesAPIConfig(),
             logging_obj=logging_obj,
             custom_llm_provider="openai",
+        )
+        stream: Final = (
+            MCPEnhancedStreamingIterator(base_iterator=provider_stream, mcp_events=[], tool_server_map={})
+            if through_mcp_tools
+            else provider_stream
         )
         request_data: Final = {"metadata": {}, "litellm_params": {"metadata": {}}}
 

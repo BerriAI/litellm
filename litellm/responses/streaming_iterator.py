@@ -67,7 +67,6 @@ from litellm.litellm_core_utils.core_helpers import (
     stamp_litellm_bill_on_usage,
 )
 from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception, with_deployment_debug_info
-from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import (
     is_background_response,
     requests_background,
@@ -1255,6 +1254,9 @@ class BaseResponsesAPIStreamingIterator:
             self.logging_obj.response_cost_calculator(result=assembled) or 0.0,
         )
 
+    def provider_request_ids(self) -> httpx.Headers | None:
+        return provider_request_id_headers(getattr(self, "_raw_response_headers", None))
+
     def _handle_failure(self, exception: Exception):
         """
         Trigger failure handlers before bubbling the exception.
@@ -1269,7 +1271,7 @@ class BaseResponsesAPIStreamingIterator:
             getattr(self.logging_obj, "call_type", None) in _RESPONSES_CALL_TYPES
             and getattr(exception, "litellm_response_headers", None) is None
         ):
-            request_ids: Final = provider_request_id_headers(self._raw_response_headers)
+            request_ids: Final = self.provider_request_ids()
             setattr(exception, "litellm_response_headers", request_ids)  # noqa: B010  # not declared on httpx errors
         self._record_partial_usage_for_failure()
 
@@ -2184,12 +2186,7 @@ def partial_responses_incomplete_event_on_disconnect(stream: object) -> Response
 
 
 def provider_request_id_headers_of_responses_stream(stream: object) -> httpx.Headers | None:
-    if not isinstance(stream, BaseResponsesAPIStreamingIterator):
-        return None
-    headers: Final = as_str_mapping((get_hidden_params(stream) or {}).get("additional_headers"))
-    return provider_request_id_headers(
-        {name.removeprefix("llm_provider-"): value for name, value in (headers or {}).items()}
-    )
+    return stream.provider_request_ids() if isinstance(stream, BaseResponsesAPIStreamingIterator) else None
 
 
 @runtime_checkable
