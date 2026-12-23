@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List, Optional, Tuple
 
+import pytest
 from fastapi import Request
 
 from litellm.proxy.auth.network import (
     TrustedProxyConfig,
     resolve_client_ip,
     resolve_network_context,
+    warn_untrusted_loopback_forwarding,
 )
 
 TRUSTED = TrustedProxyConfig(use_forwarded_for=True, trusted_proxy_cidrs=["10.0.0.0/8"])
@@ -117,3 +120,41 @@ def test_network_context_captures_host_and_proxy_flag():
     assert ctx.client_ip == "203.0.113.9"
     assert ctx.host == "proxy.litellm.ai"
     assert ctx.via_trusted_proxy is True
+
+
+UNTRUSTED_LOOPBACK_WARNING = "A request from a loopback address carried X-Forwarded-For"
+
+
+@pytest.mark.parametrize(
+    ("client", "headers", "config", "expected_ip", "warnings_seen"),
+    [
+        (("127.0.0.1", 1), {"x-forwarded-for": "203.0.113.9"}, TrustedProxyConfig(), "127.0.0.1", 1),
+        (("::1", 1), {"x-forwarded-for": "203.0.113.9"}, TRUSTED, "::1", 1),
+        (("::ffff:127.0.0.1", 1), {"x-forwarded-for": "203.0.113.9"}, TrustedProxyConfig(), "::ffff:127.0.0.1", 1),
+        (("127.0.0.1", 1), {}, TrustedProxyConfig(), "127.0.0.1", 0),
+        (("10.0.0.1", 1), {"x-forwarded-for": "203.0.113.9"}, TrustedProxyConfig(), "10.0.0.1", 0),
+        (
+            ("127.0.0.1", 1),
+            {"x-forwarded-for": "203.0.113.9"},
+            TrustedProxyConfig(use_forwarded_for=True, trusted_proxy_cidrs=["127.0.0.0/8"]),
+            "203.0.113.9",
+            0,
+        ),
+    ],
+)
+def test_untrusted_forwarded_header_from_loopback_tells_the_operator_once_how_to_trust_its_proxy(
+    caplog: pytest.LogCaptureFixture,
+    client: Tuple[str, int],
+    headers: Dict[str, str],
+    config: TrustedProxyConfig,
+    expected_ip: str,
+    warnings_seen: int,
+) -> None:
+    warn_untrusted_loopback_forwarding.cache_clear()
+    request = make_request(headers=headers, client=client)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        resolved = [resolve_client_ip(request, config)[0] for _ in range(3)]
+    warnings = [record for record in caplog.records if UNTRUSTED_LOOPBACK_WARNING in record.message]
+    assert resolved == [expected_ip] * 3
+    assert len(warnings) == warnings_seen
+    assert all("FORWARDED_ALLOW_IPS=127.0.0.1,::1" in record.message for record in warnings)
