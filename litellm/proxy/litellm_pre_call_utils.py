@@ -75,6 +75,7 @@ from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.clientside_credential_handler import (
     is_blank_configurable_credential,
     is_blank_credential,
+    is_whitespace_only,
 )
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
@@ -4988,7 +4989,10 @@ def _apply_credential_overrides_from_model_config(
 
     # Respect clientside credentials — highest precedence
     fields: Final = _REQUEST_FIELDS.validate_python(data)
-    if not is_blank_credential(fields.get("api_base")) or not is_blank_credential(fields.get("api_key")):
+    caller_api_key: Final = fields.get("api_key")
+    if not is_blank_credential(fields.get("api_base")):
+        return
+    if not is_blank_credential(caller_api_key) and not is_whitespace_only(caller_api_key):
         return
 
     model_name: Final = data.get("model")
@@ -5037,6 +5041,18 @@ def _apply_credential_overrides_from_model_config(
             _safe_cred,
         )
         return
+
+    if is_whitespace_only(caller_api_key):
+        if "api_key" not in credential_values:
+            return
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_request",
+                "param": "api_key",
+                "message": "api_key is only whitespace. Send a real key, or leave api_key out to use the model's own.",
+            },
+        )
 
     # Apply credential overrides only for keys not already in the request
     for key in ("api_base", "api_key", "api_version"):

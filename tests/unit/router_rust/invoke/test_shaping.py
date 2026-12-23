@@ -133,6 +133,21 @@ async def test_the_request_api_key_goes_through_when_it_overrides_nothing_blank(
     assert call.kwargs["api_key"] == sent
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.parametrize("key", ["api_key", "api_base", "base_url"])
+@pytest.mark.asyncio
+async def test_a_blank_request_credential_on_a_deployment_without_one_runs_as_that_deployment(
+    key: str, blank: str | None
+) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment()], num_retries=0)
+
+    await complete(core, **{key: blank})
+
+    (call,) = host.calls_to("acompletion")
+    assert metadata_of(call.kwargs)["model_info"]["id"] == "a"
+
+
 @pytest.mark.parametrize("whitespace", [" ", "   ", "\t"])
 @pytest.mark.asyncio
 async def test_a_whitespace_api_key_is_refused_where_it_would_replace_a_configured_key(whitespace: str) -> None:

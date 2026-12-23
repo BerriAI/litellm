@@ -29,10 +29,8 @@ from litellm.constants import (
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
     blank_request_credentials_over_configured,
-    clientside_credential_keys,
     configures_credential,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
-    is_blank_credential,
     is_clientside_credential,
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     uses_claude_subscription,
@@ -767,7 +765,7 @@ def serves_caller_credentials(kwargs: Mapping[str, object], deployment: Mapping[
     """Whether the attempt authenticates with what its caller sent: a client-side credential field that carries a
     value (a null or empty ``api_key`` leaves the deployment's own auth in use), or a forwarded ``Authorization``."""
     return (
-        any(not is_blank_credential(kwargs.get(key)) for key in clientside_credential_keys)
+        is_clientside_credential(request_kwargs=kwargs)
         or forwarded_caller_authorization(kwargs, as_dict(deployment.get("litellm_params"))) is not None
     )
 

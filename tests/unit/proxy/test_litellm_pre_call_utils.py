@@ -7141,6 +7141,29 @@ def test_apply_overrides_treats_a_blank_clientside_credential_as_absent(setup_te
     assert data["api_key"] == "key-hotel-eastus"
 
 
+@pytest.mark.parametrize("whitespace", [" ", "   ", "\t"])
+def test_apply_overrides_refuses_a_whitespace_api_key_over_a_team_key(setup_test_credentials, whitespace):
+    data = {"model": "gpt-3.5", "api_key": whitespace}
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test-key",
+        team_metadata={"model_config": {"defaultconfig": {"azure": {"litellm_credentials": "hotel-azure-eastus"}}}},
+    )
+    with pytest.raises(HTTPException) as refused:
+        _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
+    assert refused.value.status_code == 400
+    assert data == {"model": "gpt-3.5", "api_key": whitespace}
+
+
+def test_apply_overrides_leave_a_whitespace_api_key_alone_without_a_team_override(setup_test_credentials):
+    data = {"model": "gpt-3.5", "api_key": "   "}
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test-key",
+        team_metadata={"model_config": {"gpt-4": {"azure": {"litellm_credentials": "hotel-azure-eastus"}}}},
+    )
+    _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
+    assert data == {"model": "gpt-3.5", "api_key": "   "}
+
+
 def test_apply_overrides_missing_credential_name(setup_test_credentials):
     """model_config references a credential that doesn't exist -> no override."""
     data = {"model": "gpt-4"}
