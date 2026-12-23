@@ -3919,19 +3919,16 @@ async def openid_configuration(request: Request):
     try:
         from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
             get_all_mcp_jwt_signing_algorithms,
-            get_mcp_jwt_signer,
         )
 
-        signer: Final = get_mcp_jwt_signer()
-        if signer is not None:
+        algorithms: Final = get_all_mcp_jwt_signing_algorithms()
+        if algorithms and isinstance(response, dict):
             request_base_url: Final = get_request_base_url(request)
-            if isinstance(response, dict):
-                algorithms: Final = list(get_all_mcp_jwt_signing_algorithms()) or [signer.signing_algorithm]
-                response = {
-                    **response,
-                    "jwks_uri": f"{request_base_url}/.well-known/jwks.json",
-                    "id_token_signing_alg_values_supported": algorithms,
-                }
+            response = {
+                **response,
+                "jwks_uri": f"{request_base_url}/.well-known/jwks.json",
+                "id_token_signing_alg_values_supported": list(algorithms),
+            }
     except ImportError:
         pass
 
@@ -3949,18 +3946,15 @@ async def jwks_json(request: Request):
     """
     try:
         from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import (
-            get_active_mcp_jwt_signers,
             get_all_mcp_jwt_jwks,
-            get_mcp_jwt_signer,
+            get_signing_mcp_jwt_signers,
         )
 
-        signer: Final = get_mcp_jwt_signer()
-        if signer is not None:
-            active_signers: Final = get_active_mcp_jwt_signers()
-            max_age: Final = min((s.jwks_max_age for s in active_signers), default=signer.jwks_max_age)
+        signers: Final = get_signing_mcp_jwt_signers()
+        if signers:
             return JSONResponse(
                 content=get_all_mcp_jwt_jwks(),
-                headers={"Cache-Control": f"public, max-age={max_age}"},
+                headers={"Cache-Control": f"public, max-age={min(signer.jwks_max_age for signer in signers)}"},
             )
     except ImportError:
         pass

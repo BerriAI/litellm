@@ -959,7 +959,6 @@ class InMemoryGuardrailHandler:
         source: Literal["db", "config"] = "config",
         *,
         reject_invalid_logging_only_scope: bool = False,
-        replaces_live_guardrail: bool = False,
     ) -> Guardrail | None:
         """
         Initialize a guardrail from a dictionary and add it to the litellm callback manager
@@ -990,7 +989,7 @@ class InMemoryGuardrailHandler:
             litellm_params=litellm_params,
             config_file_path=config_file_path,
             llm_router=llm_router,
-            reject_invalid_options=reject_invalid_logging_only_scope or replaces_live_guardrail,
+            reject_invalid_options=reject_invalid_logging_only_scope,
         )
         try:
             for custom_guardrail_callback in created_callbacks:
@@ -1467,7 +1466,6 @@ class InMemoryGuardrailHandler:
                 config_file_path=config_file_path,
                 source=source,
                 reject_invalid_logging_only_scope=reject_invalid_logging_only_scope,
-                replaces_live_guardrail=previous_guardrail is not None,
             )
         except Exception as init_error:
             if previous_guardrail is not None:

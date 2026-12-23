@@ -102,7 +102,9 @@ def _get_optional_claim_map(
     )
 
 
-def _build_signer(litellm_params: "LitellmParams", guardrail_name: str, reject_invalid_options: bool) -> MCPJWTSigner:
+def _build_signer(
+    litellm_params: "LitellmParams", guardrail_name: str, *, reject_invalid_options: bool
+) -> MCPJWTSigner:
     mode: Final = litellm_params.mode
     event_hooks: Final[list[GuardrailEventHooks]] = [  # mutable-ok: CustomGuardrail expects list[GuardrailEventHooks]
         GuardrailEventHooks(hook) for hook in configured_event_hooks(mode)
@@ -160,11 +162,7 @@ def _build_signer(litellm_params: "LitellmParams", guardrail_name: str, reject_i
         return refusing_signer
 
 
-def initialize_guardrail(
-    litellm_params: "LitellmParams", guardrail: "Guardrail", reject_invalid_options: bool = True
-) -> MCPJWTSigner:
-    import litellm
-
+def _checked_guardrail_name(litellm_params: "LitellmParams", guardrail: "Guardrail") -> str:
     guardrail_name: Final = guardrail.get("guardrail_name")
     if not guardrail_name:
         raise ValueError("MCPJWTSigner guardrail requires a guardrail_name")
@@ -175,8 +173,31 @@ def initialize_guardrail(
         raise ValueError(
             f"MCPJWTSigner guardrail '{guardrail_name}' has mode={mode!r} but must use mode='pre_mcp_call'."
         )
+    return guardrail_name
 
-    signer: Final = _build_signer(litellm_params, guardrail_name, reject_invalid_options)
+
+def invalid_options_reason(litellm_params: "LitellmParams", guardrail: "Guardrail") -> str | None:
+    try:
+        _build_signer(litellm_params, _checked_guardrail_name(litellm_params, guardrail), reject_invalid_options=True)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def initialize_guardrail(
+    litellm_params: "LitellmParams", guardrail: "Guardrail", *, reject_invalid_options: bool = True
+) -> MCPJWTSigner:
+    import litellm
+
+    signer: Final = _build_signer(
+        litellm_params,
+        _checked_guardrail_name(litellm_params, guardrail),
+        reject_invalid_options=reject_invalid_options,
+    )
+    if get_active_mcp_jwt_signers():
+        verbose_proxy_logger.warning(
+            "MCPJWTSigner: multiple mcp_jwt_signer guardrails active; publishing combined JWKS."
+        )
     litellm.logging_callback_manager.add_litellm_callback(signer)
     return signer
 
@@ -197,5 +218,6 @@ __all__ = [
     "get_all_mcp_jwt_signing_algorithms",
     "get_mcp_jwt_signer",
     "initialize_guardrail",
+    "invalid_options_reason",
     "validate_jwt_header_name",
 ]

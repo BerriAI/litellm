@@ -333,14 +333,14 @@ def get_active_mcp_jwt_signers() -> tuple["MCPJWTSigner", ...]:
     )
 
 
-def _signing_mcp_jwt_signers() -> tuple["MCPJWTSigner", ...]:
+def get_signing_mcp_jwt_signers() -> tuple["MCPJWTSigner", ...]:
     return tuple(signer for signer in get_active_mcp_jwt_signers() if signer.config_error is None)
 
 
 def get_all_mcp_jwt_jwks() -> Mapping[str, Sequence[Mapping[str, str]]]:
     """Return deduplicated JWKS entries across all active MCPJWTSigner instances that can sign."""
     keys_by_kid: Final[dict[str, Mapping[str, str]]] = {}  # mutable-ok: deduplicates JWK entries by kid
-    for signer in _signing_mcp_jwt_signers():
+    for signer in get_signing_mcp_jwt_signers():
         for jwk in signer.get_jwks().get("keys", ()):
             kid = jwk.get("kid", "")
             if kid and kid not in keys_by_kid:
@@ -350,7 +350,7 @@ def get_all_mcp_jwt_jwks() -> Mapping[str, Sequence[Mapping[str, str]]]:
 
 def get_all_mcp_jwt_signing_algorithms() -> tuple[str, ...]:
     """Return deduplicated signing algorithms across all active MCPJWTSigner instances that can sign."""
-    return tuple(dict.fromkeys(signer.signing_algorithm for signer in _signing_mcp_jwt_signers()))
+    return tuple(dict.fromkeys(signer.signing_algorithm for signer in get_signing_mcp_jwt_signers()))
 
 
 def _act_subject(user_api_key_dict: UserAPIKeyAuth) -> str:
@@ -596,11 +596,6 @@ class MCPJWTSigner(CustomGuardrail):
             raise ValueError(f"MCPJWTSigner: max_act_chain_depth must be > 0, got {resolved_max_depth}")
         self.max_act_chain_depth: int = resolved_max_depth
         self.config_error: str | None = config_error
-
-        if get_active_mcp_jwt_signers():
-            verbose_proxy_logger.warning(
-                "MCPJWTSigner: multiple mcp_jwt_signer guardrails active; publishing combined JWKS."
-            )
 
         verbose_proxy_logger.info(
             "MCPJWTSigner initialized: issuer=%s audience=%s ttl=%ds kid=%s verify=%s channel_token=%s debug=%s",
@@ -1086,7 +1081,7 @@ class MCPJWTSigner(CustomGuardrail):
     def _find_gateway_signer(self, kid: object) -> Optional["MCPJWTSigner"]:
         if kid == self._kid:
             return self
-        return next((signer for signer in _signing_mcp_jwt_signers() if signer._kid == kid), None)
+        return next((signer for signer in get_signing_mcp_jwt_signers() if signer._kid == kid), None)
 
     def _check_introspected_claims(self, claims: Mapping[str, object]) -> None:
         if _non_empty_strs(claims.get("aud")).isdisjoint(_non_empty_strs(self.verify_audience)):

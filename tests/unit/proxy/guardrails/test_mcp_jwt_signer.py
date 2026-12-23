@@ -2555,42 +2555,118 @@ async def test_signer_loaded_with_an_invalid_option_refuses_to_sign_and_publishe
 
     assert (listing_exc.value.status_code, a2a_exc.value.status_code) == (500, 500)
     assert option in str(listing_exc.value.detail)
-    assert _signer_mod.get_all_mcp_jwt_jwks()["keys"] == []
+    assert await _published_discovery() == ([], None)
 
 
 @pytest.mark.usefixtures("_clean_signer_state")
 @_INVALID_STORED_OPTIONS
-def test_signer_write_with_an_invalid_option_is_rejected_and_registers_nothing(option: str, value: object) -> None:
+def test_config_signer_with_an_invalid_option_stops_startup_when_invalid_guardrails_must_fail(
+    option: str, value: object
+) -> None:
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+    from litellm.proxy.guardrails.init_guardrails import GuardrailInitializationError, init_guardrails_v2
+
+    with (
+        patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler()),
+        pytest.raises(GuardrailInitializationError, match=option),
+    ):
+        init_guardrails_v2([_stored_signer_row(**{option: value})], fail_on_invalid_guardrail=True)
+
+    assert _signer_mod.get_active_mcp_jwt_signers() == ()
+
+
+async def _published_discovery() -> tuple[object, object]:
+    from fastapi import Request
+
+    from litellm.proxy.mcp_server.discoverable_endpoints import jwks_json, openid_configuration
+
+    request: Final = MagicMock(spec=Request)
+    request.base_url = "https://llm.example.com/"
+    request.headers = {}
+    jwks: Final = json.loads(bytes((await jwks_json(request)).body))
+    openid: Final = await openid_configuration(request)
+    return jwks["keys"], openid.get("jwks_uri")
+
+
+async def _admin_write(write: str, invalid: Guardrail, option: str, value: object) -> None:
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_endpoints import (
+        CreateGuardrailRequest,
+        UpdateGuardrailRequest,
+        create_guardrail,
+        patch_guardrail,
+        update_guardrail,
+    )
+    from litellm.types.guardrails import PatchGuardrailRequest
+
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    writes: Final = {
+        "create": lambda: create_guardrail(CreateGuardrailRequest(guardrail=invalid), user_api_key_dict=admin),
+        "put": lambda: update_guardrail(
+            "jwt-signer-id", UpdateGuardrailRequest(guardrail=invalid), user_api_key_dict=admin
+        ),
+        "patch": lambda: patch_guardrail(
+            "jwt-signer-id", PatchGuardrailRequest(litellm_params={option: value}), user_api_key_dict=admin
+        ),
+    }
+    await writes[write]()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@_INVALID_STORED_OPTIONS
+@pytest.mark.parametrize(("write", "status_code"), [("create", 400), ("put", 422), ("patch", 422)])
+async def test_admin_write_with_an_invalid_signer_option_is_rejected_before_it_is_saved(
+    write: str, status_code: int, option: str, value: object
+) -> None:
+    from fastapi import HTTPException
+
     from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 
-    handler: Final = InMemoryGuardrailHandler()
+    registry: Final = MagicMock(
+        get_guardrail_by_id_from_db=AsyncMock(return_value=_stored_signer_row()),
+        add_guardrail_to_db=AsyncMock(),
+        update_guardrail_in_db=AsyncMock(),
+    )
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry),
+        patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler()),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await _admin_write(write, _stored_signer_row(**{option: value}), option, value)
 
-    with pytest.raises(ValueError, match=option):
-        handler.initialize_guardrail(
-            _stored_signer_row(**{option: value}), source="db", reject_invalid_logging_only_scope=True
-        )
+    assert exc.value.status_code == status_code
+    assert option in str(exc.value.detail)
+    assert (registry.add_guardrail_to_db.await_count, registry.update_guardrail_in_db.await_count) == (0, 0)
     assert _signer_mod.get_active_mcp_jwt_signers() == ()
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_clean_signer_state")
 @_INVALID_STORED_OPTIONS
-async def test_signer_update_with_an_invalid_option_is_rejected_and_the_old_signer_keeps_signing(
+async def test_db_poll_of_a_signer_row_turned_invalid_refuses_to_sign_like_a_fresh_instance(
     option: str, value: object
 ) -> None:
+    from fastapi import HTTPException
+
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 
     handler: Final = InMemoryGuardrailHandler()
     handler.sync_guardrail_from_db(_stored_signer_row())
     caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
+    assert "Authorization" in await _signer_mod.inject_mcp_jwt_headers_for_upstream(caller, for_list_tools=True)
 
-    with pytest.raises(ValueError, match=option):
-        handler.sync_guardrail_from_db(_stored_signer_row(**{option: value}))
+    handler.sync_guardrail_from_db(_stored_signer_row(**{option: value}))
+    handler.sync_guardrail_from_db(_stored_signer_row(**{option: value}))
 
-    signed: Final = await _signer_mod.inject_mcp_jwt_headers_for_upstream(caller, for_list_tools=True)
-    assert "Authorization" in signed
-    assert len(_signer_mod.get_all_mcp_jwt_jwks()["keys"]) == 1
+    with pytest.raises(HTTPException) as listing_exc:
+        await _signer_mod.inject_mcp_jwt_headers_for_upstream(caller, for_list_tools=True)
+    assert listing_exc.value.status_code == 500
+    assert option in str(listing_exc.value.detail)
+    assert len(_signer_mod.get_active_mcp_jwt_signers()) == 1
+    assert await _published_discovery() == ([], None)
 
 
 @pytest.mark.parametrize("option", ["a2a_target_header", "end_user_token_header"])
