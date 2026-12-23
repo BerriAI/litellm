@@ -163,9 +163,7 @@ def stream_item_field(item: object, field: str) -> object | None:
     return getattr(item, field, None)
 
 
-MessageTextSlot: TypeAlias = (
-    tuple[int, int | Literal["reasoning_content"] | None] | tuple[int, int, Literal["style"]]
-)
+MessageTextSlot: TypeAlias = tuple[int, int | Literal["reasoning_content"] | None] | tuple[int, int, Literal["style"]]
 
 
 def _content_items(message: object) -> Sequence[object]:
@@ -185,6 +183,11 @@ def speech_style(content_item: object) -> str | None:
 def message_speech_styles(message: object) -> tuple[tuple[int, str], ...]:
     styles: Final = ((content_idx, speech_style(item)) for content_idx, item in enumerate(_content_items(message)))
     return tuple((content_idx, style) for content_idx, style in styles if style is not None)
+
+
+def message_reasoning_text(message: object) -> str | None:
+    reasoning: Final = stream_item_field(message, "reasoning_content")
+    return reasoning if isinstance(reasoning, str) and reasoning else None
 
 
 def _restyled_metadata(content_item: object, style: str) -> Mapping[object, object]:
@@ -571,6 +574,22 @@ def message_slot_texts(message: Mapping[str, object]) -> tuple[str, ...]:
         return ()
     styles: Final = tuple(style for _, style in message_speech_styles(message))
     return (*styles, *(text for part in parts if (text := _content_part_text(part)) is not None))
+
+
+def _chat_message_texts(message: Mapping[str, object]) -> tuple[str, ...]:
+    reasoning: Final = message_reasoning_text(message)
+    return message_slot_texts(message) if reasoning is None else (*message_slot_texts(message), reasoning)
+
+
+def chat_text_sources(messages: Sequence[Mapping[str, object]], texts: Sequence[str]) -> tuple[int, ...] | None:
+    """The index of the message each entry of ``texts`` came from, or None unless ``texts`` is exactly what the
+    chat translation handler lists for ``messages``. Other endpoints leave a message's replayed reasoning out."""
+    listed: Final = tuple(
+        chain.from_iterable(
+            ((index, text) for text in _chat_message_texts(message)) for index, message in enumerate(messages)
+        )
+    )
+    return tuple(index for index, _ in listed) if tuple(text for _, text in listed) == tuple(texts) else None
 
 
 def message_text_slot_count(message: AllMessageValues) -> int:

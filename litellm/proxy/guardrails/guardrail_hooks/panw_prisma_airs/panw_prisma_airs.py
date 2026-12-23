@@ -43,6 +43,7 @@ from litellm.llms.anthropic.common_utils import (
     write_anthropic_server_tool_calls,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    chat_text_sources,
     choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
@@ -1743,6 +1744,9 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         text happens to equal a neighbouring real message's text cannot steal that text's
         attribution. Returns None otherwise.
         """
+        chat_sources: Final = chat_text_sources(messages, texts)
+        if chat_sources is not None:
+            return chat_sources
         runs: Final = tuple(cls._message_texts(message) for message in messages)
 
         def walk(ordered_runs: Sequence[tuple[str, ...]], ordered_texts: Sequence[str]) -> tuple[int, ...]:

@@ -57,6 +57,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     list_field,
     merge_guardrailed_scoped_messages,
     merge_returned_tools_into_request_tools,
+    message_reasoning_text,
     message_speech_styles,
     openai_tool_name,
     role_out_of_guardrail_scope,
@@ -407,9 +408,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                         elif isinstance(image_url, str):
                             images_to_check.append(image_url)
 
-        reasoning_content: Final = message.get("reasoning_content", None) if text_in_scope else None
-        if isinstance(reasoning_content, str):
-            texts_to_check.append(reasoning_content)
+        reasoning: Final = message_reasoning_text(message) if text_in_scope else None
+        if reasoning is not None:
+            texts_to_check.append(reasoning)
             text_task_mappings.append((msg_idx, "reasoning_content"))
 
         # Extract tool calls (typically in assistant messages)

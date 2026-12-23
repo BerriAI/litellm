@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.litellm_logging import (
 )
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    chat_text_sources,
     choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
@@ -819,7 +820,9 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
 
     def _speech_styles_in_texts(self, structured_messages: Sequence[AllMessageValues], texts: Sequence[str]) -> bool:
         """The chat translation layer adds each speech style ahead of its message's texts, other layers do not."""
-        return sum(self._count_message_texts(message, True) for message in structured_messages) == len(texts)
+        return chat_text_sources(structured_messages, texts) is not None or sum(
+            self._count_message_texts(message, True) for message in structured_messages
+        ) == len(texts)
 
     def _locate_message_texts_slice(
         self,
@@ -835,6 +838,9 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         Returns None when the reconstruction does not line up with `texts`
         (the caller must then avoid positional write-back).
         """
+        sources: Final = chat_text_sources(structured_messages, texts)
+        if sources is not None and target_index in sources:
+            return sources.index(target_index), sources.count(target_index)
         offset = 0
         total = 0
         target_count = 0
