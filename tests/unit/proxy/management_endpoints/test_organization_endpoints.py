@@ -2843,12 +2843,13 @@ async def test_an_org_that_kept_its_own_data_under_logging_can_still_save_its_me
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route, status_code", [("legacy", 400), ("v2", 422)])
 @pytest.mark.parametrize("stored", [{}, {"logging": {"level": "debug"}}, {"logging": [_ORG_S3_ENTRY]}])
+@pytest.mark.parametrize("logging", [{"level": "info"}, [_ORG_S3_ENTRY, _ORG_S3_ENTRY]], ids=["object", "two-entries"])
 async def test_a_new_org_logging_value_must_be_one_s3_entry(
-    monkeypatch: pytest.MonkeyPatch, route: str, status_code: int, stored: dict[str, object]
+    monkeypatch: pytest.MonkeyPatch, route: str, status_code: int, stored: dict[str, object], logging: object
 ) -> None:
     from litellm.proxy import proxy_server
 
     with pytest.raises(HTTPException) as refused:
-        await _save_org_metadata(monkeypatch, route, stored=stored, sent={"logging": {"level": "info"}})
+        await _save_org_metadata(monkeypatch, route, stored=stored, sent={"logging": logging})
     assert refused.value.status_code == status_code
     proxy_server.prisma_client.db.litellm_organizationtable.update.assert_not_awaited()
