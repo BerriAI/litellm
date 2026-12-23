@@ -759,28 +759,11 @@ def _config_auth_profiles(name: str, config: MCPServerConfig) -> tuple[MCPAuthPr
     for profile in profiles:
         if not isinstance(profile, ClientCredentialsAuthProfile):
             raise _invalid_profile_config(name, "additional_auth requires client_credentials profiles")
-        if not _valid_profile_token_url(profile.token_url):
-            raise _invalid_profile_config(name, f"Profile '{profile.id}' has an invalid token_url")
     return profiles
 
 
 def _invalid_profile_config(name: str, reason: str) -> ValueError:
     return ValueError(f"Invalid config for MCP server '{name}': {reason}")
-
-
-def _valid_profile_token_url(value: str | None) -> bool:
-    if not value or any(ch.isspace() or ch in "#\\" for ch in value):
-        return False
-    try:
-        url: Final = httpx.URL(value)
-    except (httpx.InvalidURL, ValueError):
-        return False
-    return (
-        url.scheme in ("http", "https")
-        and bool(url.host)
-        and not url.userinfo
-        and (url.port is None or 0 < url.port <= 65535)
-    )
 
 
 def _config_identifier_owners(
