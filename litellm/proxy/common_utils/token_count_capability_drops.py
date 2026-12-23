@@ -37,6 +37,7 @@ class DroppingCompletionTarget:
     model_info: Mapping[str, object] | None
     base_model: str | None
     litellm_params: Mapping[str, object]
+    api_base: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,14 +140,6 @@ def inference_chat_params(
             return {**request_params, **_responses_reasoning_effort(responses_request)}
 
 
-def _api_base(litellm_params: Mapping[str, object]) -> str | None:
-    match litellm_params.get("api_base"):
-        case str() as api_base:
-            return api_base
-        case _:
-            return None
-
-
 def _responses_bridge_tool_params(target: DroppingCompletionTarget) -> tuple[str, ...]:
     agent_api_tool_params: Final = perplexity_agent_api_tool_params(target.model, target.custom_llm_provider)
     if not agent_api_tool_params:
@@ -154,7 +147,7 @@ def _responses_bridge_tool_params(target: DroppingCompletionTarget) -> tuple[str
     bridged_model_info, _ = responses_api_bridge_check(
         model=target.model,
         custom_llm_provider=target.custom_llm_provider,
-        api_base=_api_base(target.litellm_params),
+        api_base=target.api_base,
         deployment_model_info=target.model_info,
         model_is_provider_local=True,
     )
@@ -184,6 +177,6 @@ def dropped_tool_params(
             ),
             tuple(drop_policy(target.litellm_params).additional_drop_params),
             target.model_info,
-            _api_base(target.litellm_params),
+            target.api_base,
         )
     )

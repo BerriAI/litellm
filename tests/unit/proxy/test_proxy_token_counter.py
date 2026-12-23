@@ -10,7 +10,6 @@ import json
 import logging
 import socket
 import threading
-import time
 import traceback
 import uuid
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
@@ -10064,6 +10063,61 @@ async def test_utils_token_counter_drops_the_tools_an_api_base_rejects_like_infe
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("request_api_base", "tools_counted"),
+    (
+        pytest.param({}, False, id="deployment_agent_endpoint_drops_tools"),
+        pytest.param({"api_base": "https://inference.do-ai.run"}, True, id="request_serverless_endpoint_keeps_tools"),
+    ),
+)
+async def test_responses_count_reads_the_api_base_a_request_overrides_like_inference(
+    monkeypatch: pytest.MonkeyPatch, request_api_base: Mapping[str, JsonValue], tools_counted: bool
+) -> None:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _dropping_router(
+            {
+                "model": "gradient_ai/llama3.3-70b-instruct",
+                "api_key": "test-key",
+                "api_base": "https://agent-count.ondigitalocean.app/api/v1",
+            }
+        ),
+    )
+    weather_tool: Final[dict[str, JsonValue]] = {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Get the weather for a city",
+        "parameters": _CITY_SCHEMA,
+    }
+
+    async def input_tokens(tools: Mapping[str, JsonValue]) -> int:
+        counted: Final = await responses_input_tokens(
+            request=_json_request(
+                {"model": "counted", "input": "What is the weather in Paris?", **tools, **request_api_base},
+                "python-httpx/0.28.1",
+            ),
+            fastapi_response=Response(),
+            general_settings=MappingProxyType({}),
+            token_counter=count_request_tokens,
+            llm_router=litellm.proxy.proxy_server.llm_router,
+            user_api_key_dict=UserAPIKeyAuth(),
+            response_id_security=None,
+            managed_files=None,
+        )
+        assert isinstance(counted, dict) and isinstance(counted["input_tokens"], int)
+        return counted["input_tokens"]
+
+    with_tools: Final = await input_tokens({"tools": [weather_tool]})
+    question_alone: Final = await input_tokens({})
+
+    assert (with_tools > question_alone) is tools_counted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("model", "tools_counted"),
     (
         pytest.param("perplexity/perplexity/sonar", True, id="agent_api_id_keeps_tools"),
@@ -10716,15 +10770,15 @@ async def test_anthropic_count_tokens_rejects_a_pdf_only_first_turn_followed_by_
 
 @pytest.mark.asyncio
 async def test_pdf_check_keeps_the_event_loop_serving_while_a_hugging_face_lookup_is_slow() -> None:
-    ticks: Final = itertools.count()
+    loop_served: Final = threading.Event()
+    hub_saw_the_loop_serve: Final = threading.Event()
 
-    async def tick() -> NoReturn:
-        while True:
-            next(ticks)
-            await asyncio.sleep(0.01)
+    async def serve() -> None:
+        loop_served.set()
 
     def slow_hub(request: httpx.Request) -> httpx.Response:
-        time.sleep(0.5)
+        if loop_served.wait(timeout=5):
+            hub_saw_the_loop_serve.set()
         return httpx.Response(404)
 
     pdf_turn: Final = {
@@ -10736,17 +10790,17 @@ async def test_pdf_check_keeps_the_event_loop_serving_while_a_hugging_face_looku
     }
     with respx.mock(assert_all_called=True) as hub:
         hub.get(url__regex=r"^https://huggingface\.co/.+/raw/main/config\.json$").mock(side_effect=slow_hub)
-        ticker: Final = asyncio.create_task(tick())
+        server: Final = asyncio.create_task(serve())
         kept: Final = await pdf_free_messages(
             (pdf_turn,),
             "openai",
             DroppingCompletionTarget("pdf-org/pdf-reader-7b", "huggingface", None, None, {}),
             continues_conversation=False,
         )
-        ticker.cancel()
+        await server
 
     assert kept is None
-    assert next(ticks) > 10
+    assert hub_saw_the_loop_serve.is_set()
 
 
 _AZURE_BASE: Final = "https://unused.openai.azure.com"

@@ -16477,6 +16477,7 @@ def _dropping_completion_target(
         model_info=deployment.get("model_info"),
         base_model=_inference_base_model(deployment, responses_request or {}),
         litellm_params=_DEPLOYMENT_LITELLM_PARAMS.validate_python((count_deployment or {}).get("litellm_params") or {}),
+        api_base=_deployment_api_base(deployment, responses_request),
     )
 
 
