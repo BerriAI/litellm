@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
@@ -32,9 +32,10 @@ from .base_cache import BaseCache
 DEFAULT_MAX_SIZE_IN_MEMORY: Final = 200
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 _SCALAR_BYTES: Final = 8
+_SCALAR_TYPES: Final = frozenset({bool, int, float, type(None)})
 
 
-def _as_collection(value: object) -> Iterable[object] | None:
+def _as_collection(value: object) -> Collection[object] | None:
     if isinstance(value, (list, tuple, set, frozenset, deque)):
         return value  # pyright: ignore[reportUnknownVariableType]  # isinstance cannot name the item type
     return None
@@ -55,9 +56,6 @@ def _held_values(value: object) -> Iterable[object] | None:
     mapping: Final = as_str_mapping(value)
     if mapping is not None:
         return (*mapping.keys(), *mapping.values())
-    collection: Final = _as_collection(value)
-    if collection is not None:
-        return collection
     attributes: Final = _attributes(value)
     return None if attributes is None else (*attributes.keys(), *attributes.values())
 
@@ -84,9 +82,12 @@ def _content_bytes(value: object) -> Iterator[int]:
             yield leaf_bytes
         elif id(item) not in seen:
             seen.add(id(item))
-            held = _held_values(item)
+            collection = _as_collection(item)
+            held = _held_values(item) if collection is None else collection
             if held is None:
                 yield sys.getsizeof(item)
+            elif collection is not None and _SCALAR_TYPES.issuperset(map(type, collection)):
+                yield _SCALAR_BYTES * len(collection)
             else:
                 pending.extend(held)
 
