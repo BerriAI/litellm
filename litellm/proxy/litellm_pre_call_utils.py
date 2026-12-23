@@ -1240,10 +1240,10 @@ def _with_litellm_metadata_under_metadata(params: Mapping[str, object]) -> Mappi
     return {**{key: value for key, value in params.items() if key != "litellm_metadata"}, "metadata": merged}
 
 
-def _litellm_params_without_proxy_owned_metadata(litellm_params: object) -> object:
-    params: Final = as_str_mapping(litellm_params)
+def _default_params_without_proxy_owned_metadata(default_params: object) -> object:
+    params: Final = as_str_mapping(default_params)
     if params is None:
-        return litellm_params
+        return default_params
     return {
         key: _caller_settable_metadata(value) if key in _METADATA_SLOTS else value
         for key, value in _with_litellm_metadata_under_metadata(params).items()
@@ -1252,14 +1252,22 @@ def _litellm_params_without_proxy_owned_metadata(litellm_params: object) -> obje
 
 def _deployment_without_proxy_owned_metadata(deployment: object) -> object:
     fields: Final = as_str_mapping(deployment)
-    if fields is None or "litellm_params" not in fields:
+    params: Final = as_str_mapping(fields.get("litellm_params")) if fields is not None else None
+    if fields is None or params is None:
         return deployment
-    return {**fields, "litellm_params": _litellm_params_without_proxy_owned_metadata(fields["litellm_params"])}
+    return {
+        **fields,
+        "litellm_params": {
+            key: _caller_settable_metadata(value) if key == "metadata" else value
+            for key, value in params.items()
+            if key != "litellm_metadata"
+        },
+    }
 
 
 def _user_config_entry_without_proxy_owned_metadata(key: str, value: object) -> object:
     if key == "default_litellm_params":
-        return _litellm_params_without_proxy_owned_metadata(value)
+        return _default_params_without_proxy_owned_metadata(value)
     deployments: Final = as_object_list(value) if key == "model_list" else None
     if deployments is None:
         return value
@@ -1268,8 +1276,9 @@ def _user_config_entry_without_proxy_owned_metadata(key: str, value: object) -> 
 
 def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[str, object] | None:
     """The router fills request metadata from a client ``user_config``'s defaults and deployments after the
-    request's own metadata strip, so the same proxy- and router-owned names are dropped from those slots too, and a
-    ``litellm_metadata`` slot is folded under ``metadata`` as the request's own is, never left as a second bucket."""
+    request's own metadata strip, so the same proxy- and router-owned names are dropped from those slots too. A
+    default ``litellm_metadata`` folds under the default ``metadata`` as the request's own does, and a deployment's is
+    dropped, since it reaches nothing but a second logging bucket or, on generic routes, the provider."""
     fields: Final = as_str_mapping(user_config)
     if fields is None:
         return None

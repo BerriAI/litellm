@@ -15396,11 +15396,7 @@ async def test_user_config_keeps_everything_but_proxy_owned_metadata() -> None:
             {"model_name": "string-params", "litellm_params": "not-a-mapping"},
             {
                 "model_name": "user-config-chat",
-                "litellm_params": {
-                    "model": "openai/gpt-5.4-mini",
-                    "metadata": {"tags": ["deployment-tag"]},
-                    "litellm_metadata": "not-a-mapping",
-                },
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "metadata": {"tags": ["deployment-tag"]}},
             },
         ],
         "default_litellm_params": {"temperature": 0, "metadata": {"tags": ["default-tag"]}},
@@ -15472,4 +15468,63 @@ async def test_a_shared_user_config_does_not_carry_one_keys_agent_to_another_key
     assert plain_key_call.get("user_api_key_hash") == "hashed-plain-key"
     assert plain_key_call.get("billing_agent_id") is None
     assert "shared-config" in (plain_key_call.get("tags") or [])
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_deployments_litellm_metadata_is_not_sent_to_the_provider_on_responses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    user_config: Final = {
+        "model_list": [
+            {
+                "model_name": "user-config-chat",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "sk-caller",
+                    "api_base": _USER_CONFIG_API_BASE,
+                    "litellm_metadata": {"deployment_note": "internal"},
+                },
+            }
+        ]
+    }
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "user-config-chat", "input": "hi", "user_config": user_config},
+        request=_make_request_mock("/v1/responses", {"content-type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-caller-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    try:
+        with respx.mock(assert_all_called=True) as respx_mock:
+            upstream: Final = respx_mock.post(f"{_USER_CONFIG_API_BASE}/responses").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "id": "resp_1",
+                        "object": "response",
+                        "created_at": 1,
+                        "status": "completed",
+                        "model": "gpt-5.4-mini",
+                        "output": [
+                            {
+                                "type": "message",
+                                "id": "msg_1",
+                                "status": "completed",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                            }
+                        ],
+                        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                    },
+                )
+            )
+            await (await route_request(updated, None, None, "aresponses"))
+    finally:
+        user_config_routers.clear()
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert "deployment_note" not in json.dumps(sent.get("metadata") or {})
 
