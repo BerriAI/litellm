@@ -2169,6 +2169,7 @@ def test_embeddings_with_sync_http_handler(monkeypatch):
                     "extraparam": "testpassingextraparam",
                 }
             ),
+            timeout=None,
         )
 
 
@@ -2212,6 +2213,7 @@ def test_embeddings_with_async_http_handler(monkeypatch):
                     "extraparam": "testpassingextraparam",
                 }
             ),
+            timeout=None,
         )
 
 
@@ -2266,6 +2268,7 @@ async def test_databricks_embeddings(sync_mode, monkeypatch):
                         "instruction": instruction,
                     }
                 ),
+                timeout=None,
             )
     else:
         async_handler = AsyncHTTPHandler()
@@ -2297,6 +2300,7 @@ async def test_databricks_embeddings(sync_mode, monkeypatch):
                         "instruction": instruction,
                     }
                 ),
+                timeout=None,
             )
 
 

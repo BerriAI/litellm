@@ -597,6 +597,7 @@ async def test_litellm_gateway_image_generation_direct(is_async):
         # Mock the AsyncOpenAI client that gets created inside _get_openai_client
         mock_async_client = AsyncMock()
         mock_async_client.images.with_raw_response.generate = AsyncMock(return_value=mock_raw_response)
+        mock_async_client.with_options = MagicMock(return_value=mock_async_client)
 
         with patch(
             "litellm.llms.openai.openai.AsyncOpenAI", return_value=mock_async_client
@@ -624,6 +625,7 @@ async def test_litellm_gateway_image_generation_direct(is_async):
         # Mock the sync OpenAI client that gets created inside _get_openai_client
         mock_sync_client = MagicMock()
         mock_sync_client.images.with_raw_response.generate.return_value = mock_raw_response
+        mock_sync_client.with_options.return_value = mock_sync_client
 
         with patch(
             "litellm.llms.openai.openai.OpenAI", return_value=mock_sync_client
