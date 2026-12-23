@@ -96,7 +96,11 @@ export default function UserConnectionsPanel() {
               <TableCell>{providerLabel(connection.provider)}</TableCell>
               <TableCell>
                 {connection.connected ? (
-                  <Badge>{t("modelAdd.userConnectionsPanel.connectedAs", { login: connection.github_login })}</Badge>
+                  <Badge>
+                    {connection.provider === "anthropic"
+                      ? t("modelAdd.userConnectionsPanel.claudeConnected")
+                      : t("modelAdd.userConnectionsPanel.connectedAs", { login: connection.github_login })}
+                  </Badge>
                 ) : (
                   <Badge variant="outline">{t("modelAdd.userConnectionsPanel.notConnected")}</Badge>
                 )}
@@ -106,6 +110,8 @@ export default function UserConnectionsPanel() {
                   <Button variant="outline" size="sm" onClick={() => disconnect(connection.credential_name)}>
                     {t("modelAdd.userConnectionsPanel.disconnect")}
                   </Button>
+                ) : connection.provider === "anthropic" ? (
+                  <span>{t("modelAdd.userConnectionsPanel.claudeConnect")}</span>
                 ) : (
                   <Button size="sm" onClick={() => setConnectingCredential(connection.credential_name)}>
                     {t("modelAdd.userConnectionsPanel.connect")}

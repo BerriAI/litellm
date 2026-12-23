@@ -1506,6 +1506,14 @@ def _subscription_option(binary: str) -> Callable[[_Decorated], _Decorated]:
     return click.option("--subscription/--no-subscription", default=None, help=_SUBSCRIPTION_HELP[binary])
 
 
+def _user_connection_option(binary: str) -> Callable[[_Decorated], _Decorated]:
+    if binary != "claude":
+        return lambda func: func
+    return click.option(
+        "--user-connection", help="Send one prompt from stdin to your connected local Claude Code login."
+    )
+
+
 def _make_agent_command(binary: str, display_name: str) -> click.Command:
     @click.command(
         name=binary,
@@ -1515,9 +1523,25 @@ def _make_agent_command(binary: str, display_name: str) -> click.Command:
     )
     @click.option("--skip-verify", is_flag=True, default=False, help=_SKIP_VERIFY_HELP)
     @_subscription_option(binary)
+    @_user_connection_option(binary)
     @click.argument("args", nargs=-1, type=click.UNPROCESSED)
     @click.pass_context
-    def _command(ctx: click.Context, skip_verify: bool, args: Sequence[str], subscription: bool | None = None) -> None:
+    def _command(
+        ctx: click.Context,
+        skip_verify: bool,
+        args: Sequence[str],
+        subscription: bool | None = None,
+        user_connection: str | None = None,
+    ) -> None:
+        if user_connection is not None:
+            from ...credentials import CredentialsManagementClient
+            from .claude_connection import run_claude_code
+
+            if not user_connection or args or skip_verify or subscription is not None:
+                raise click.UsageError("Use --user-connection NAME alone and supply one prompt on stdin.")
+            client: Final = CredentialsManagementClient(cli_context_obj(ctx)["base_url"], resolve_api_key(ctx))
+            click.echo(run_claude_code(client, user_connection, click.get_text_stream("stdin").read()))
+            return
         _launch(ctx, binary, list(args), skip_verify=skip_verify, subscription=subscription)
 
     _command.help = (

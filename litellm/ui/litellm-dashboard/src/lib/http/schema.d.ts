@@ -4381,9 +4381,29 @@ export interface paths {
         post?: never;
         /**
          * Delete User Connection
-         * @description Disconnect the calling user's stored GitHub token for a per-user credential. Idempotent.
+         * @description Disconnect the calling user's per-user credential. Idempotent.
          */
         delete: operations["delete_user_connection_credentials__credential_name__user_connection_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/credentials/{credential_name}/user_connection/claude_code": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Claude Code Connection
+         * @description Record or compare the caller's local Claude Code account fingerprint. No inference or login tokens.
+         */
+        post: operations["claude_code_connection_credentials__credential_name__user_connection_claude_code_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -33965,6 +33985,21 @@ export interface components {
              * @default 1
              */
             max_images: number;
+        };
+        /** ClaudeCodeConnectionRequest */
+        ClaudeCodeConnectionRequest: {
+            /** Account Hash */
+            account_hash: string;
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "connect" | "check";
+        };
+        /** ClaudeCodeConnectionResponse */
+        ClaudeCodeConnectionResponse: {
+            /** Connected */
+            connected: boolean;
         };
         /**
          * Click
@@ -67193,6 +67228,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserConnectionDeleteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    claude_code_connection_credentials__credential_name__user_connection_claude_code_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The credential name, percent-decoded */
+                credential_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClaudeCodeConnectionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClaudeCodeConnectionResponse"];
                 };
             };
             /** @description Validation Error */

@@ -30,6 +30,7 @@ from litellm.constants import (
     USER_PROVIDER_CREDENTIAL_CACHE_PREFIX,
     USER_PROVIDER_CREDENTIAL_NOT_CONNECTED,
 )
+from litellm.models.credentials import ClaudeCodeIdentity
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
@@ -69,17 +70,42 @@ def _cache_key(user_id: str, credential_name: str) -> str:
     return f"{USER_PROVIDER_CREDENTIAL_CACHE_PREFIX}:{pair}"
 
 
-def _encode(payload: GithubCopilotUserConnectionPayload) -> str:
+def _encode(payload: GithubCopilotUserConnectionPayload | ClaudeCodeIdentity) -> str:
     return encrypt_value_helper(payload.model_dump_json())
 
 
-def decode_user_provider_credential(stored: str) -> GithubCopilotUserConnectionPayload | None:
-    decrypted: Final = decrypt_value_helper(
+def decode_claude_code_identity(stored: str) -> ClaudeCodeIdentity | None:
+    decrypted: Final = _decrypt(stored)
+    if decrypted is None:
+        return None
+    try:
+        return ClaudeCodeIdentity.model_validate_json(decrypted)
+    except ValidationError:
+        return None
+
+
+async def get_claude_code_identity(
+    prisma_client: "PrismaClient", user_id: str, credential_name: str
+) -> ClaudeCodeIdentity | None:
+    row: Final = await _table(prisma_client).find_unique(
+        where={"user_id_credential_name": {"user_id": user_id, "credential_name": credential_name}}
+    )
+    if row is None or row.provider != "anthropic":
+        return None
+    return decode_claude_code_identity(row.credential_b64)
+
+
+def _decrypt(stored: str) -> str | None:
+    return decrypt_value_helper(
         value=stored,
         key="user_provider_credential",
         exception_type="debug",
         return_original_value=False,
     )
+
+
+def decode_user_provider_credential(stored: str) -> GithubCopilotUserConnectionPayload | None:
+    decrypted: Final = _decrypt(stored)
     if decrypted is None:
         return None
     try:
@@ -93,7 +119,7 @@ async def upsert_user_provider_credential(
     user_id: str,
     credential_name: str,
     provider: str,
-    payload: GithubCopilotUserConnectionPayload,
+    payload: GithubCopilotUserConnectionPayload | ClaudeCodeIdentity,
 ) -> None:
     await _table(prisma_client).upsert(
         where={"user_id_credential_name": {"user_id": user_id, "credential_name": credential_name}},

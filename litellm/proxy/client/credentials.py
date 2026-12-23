@@ -1,12 +1,16 @@
 import re
 from collections.abc import Mapping
-from typing import Any, Final
+from typing import Any, Final, Literal
 from urllib.parse import quote
 
 import requests
 from pydantic import TypeAdapter
 
-from litellm.models.credentials import UserConnectionPollResponse, UserConnectionStartResponse
+from litellm.models.credentials import (
+    ClaudeCodeConnectionResponse,
+    UserConnectionPollResponse,
+    UserConnectionStartResponse,
+)
 
 from .exceptions import UnauthorizedError
 
@@ -241,6 +245,17 @@ class CredentialsManagementClient:
 
     def _user_connection_url(self, credential_name: str, action: str) -> str:
         return f"{self._base_url}/credentials/{quote(credential_name, safe='')}/user_connection/{action}"
+
+    def claude_code_connection(
+        self, credential_name: str, action: Literal["connect", "check"], account_hash: str
+    ) -> bool:
+        request: Final = requests.Request(
+            "POST",
+            self._user_connection_url(credential_name, "claude_code"),
+            headers=self._get_headers(),
+            json={"action": action, "account_hash": account_hash},
+        )
+        return ClaudeCodeConnectionResponse.model_validate(self._send_json(request)).connected
 
     def start_user_connection(self, credential_name: str) -> UserConnectionStartResponse:
         """Start the GitHub device login that connects the calling key's user to a per-user credential."""

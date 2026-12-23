@@ -3922,3 +3922,70 @@ def test_get_credential_by_model_shows_the_reference_its_named_credential_holds(
     )
 
     assert credential.credential_values["api_key"] == _masked({"api_key": _PROVIDER_KEY_REFERENCE})["api_key"]
+
+
+def _personal_claude():
+    return CredentialItem(
+        credential_name="personal",
+        credential_info={"custom_llm_provider": "Anthropic"},
+        credential_values={"anthropic_auth_type": "claude_code_per_user"},
+    )
+
+
+def test_personal_claude_connection_only_compares_the_authenticated_users_encrypted_identity(monkeypatch):
+    from datetime import datetime, timezone
+
+    from litellm.models.credentials import ClaudeCodeIdentity
+
+    path: Final = "/credentials/personal/user_connection/claude_code"
+    body: Final = {"account_hash": "a" * 64, "action": "check"}
+    table: Final = _patch_user_connection_env(monkeypatch, [_personal_claude()])
+    assert _call_as("POST", path, body, auth=_as_user()).json() == {"connected": False}
+    table.upsert.assert_not_called()
+    row: Final = SimpleNamespace(
+        credential_name="personal",
+        updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        provider="anthropic",
+        credential_b64=upc._encode(ClaudeCodeIdentity(account_hash=body["account_hash"])),
+    )
+    table.find_unique.return_value = row
+    table.find_many.return_value = [row]
+    connected: Final = _call_as("POST", path, {**body, "action": "connect"}, auth=_as_user())
+    assert connected.json() == {"connected": True}
+    created: Final = table.upsert.await_args.kwargs["data"]["create"]
+    assert created["user_id"] == "user-a" and created["provider"] == "anthropic"
+    assert body["account_hash"] not in created["credential_b64"]
+    assert upc.decode_user_provider_credential(created["credential_b64"]) is None
+    assert _call_as("POST", path, {**body, "account_hash": "b" * 64}, auth=_as_user()).json() == {"connected": False}
+    listed: Final = _call_as("GET", "/credentials/user_connections", auth=_as_user())
+    assert listed.json()["connections"][0]["connected"] is True
+    assert body["account_hash"] not in listed.text and row.credential_b64 not in listed.text
+    table.find_unique.return_value = None
+    assert _call_as("POST", path, body, auth=_as_user("user-b")).json() == {"connected": False}
+    table.find_unique.assert_awaited_with(
+        where={"user_id_credential_name": {"user_id": "user-b", "credential_name": "personal"}}
+    )
+    assert _call_as("DELETE", "/credentials/personal/user_connection", auth=_as_user("user-b")).status_code == 200
+    table.delete_many.assert_awaited_with(where={"user_id": "user-b", "credential_name": "personal"})
+
+
+def test_claude_connections_reject_other_providers_and_caller_identity_overrides(monkeypatch):
+    table: Final = _patch_user_connection_env(monkeypatch, [_personal_claude(), _per_user_credential()])
+    path: Final = "/credentials/personal/user_connection/claude_code"
+    body: Final = {"account_hash": "b" * 64, "action": "connect"}
+    assert _call_as("POST", path, body, auth=_as_admin).status_code == 401
+    assert _call_as("POST", path, {**body, "user_id": "another"}, auth=_as_user()).status_code == 422
+    assert _call_as("POST", path, {**body, "access_token": "secret"}, auth=_as_user()).status_code == 422
+    assert _call_as("POST", path.replace("personal", "copilot-cred"), body, auth=_as_user()).status_code == 404
+    assert _call_as("POST", "/credentials/personal/user_connection/start", auth=_as_user()).status_code == 404
+    table.upsert.assert_not_called()
+
+
+def test_personal_claude_connection_cannot_be_used_as_a_shared_model_key(monkeypatch):
+    from litellm.utils import with_named_credential
+
+    _patch_user_connection_env(monkeypatch, [_personal_claude()])
+    with pytest.raises(litellm.BadRequestError, match="local Claude Code client"):
+        with_named_credential(
+            {"litellm_credential_name": "personal", "api_key": "fallback", "anthropic_auth_type": "api_key"}
+        )
