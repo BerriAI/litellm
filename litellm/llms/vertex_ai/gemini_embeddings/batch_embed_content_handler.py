@@ -274,15 +274,15 @@ class GoogleBatchEmbeddings(VertexLLM):
         )
 
         if client is None:
-            _params: Final = {}
-            if timeout is not None:
-                if isinstance(timeout, float) or isinstance(timeout, int):
-                    _httpx_timeout: Final = httpx.Timeout(timeout)
-                    _params["timeout"] = _httpx_timeout
-            else:
-                _params["timeout"] = httpx.Timeout(timeout=600.0, connect=5.0)
+            client_timeout: Final = (
+                timeout
+                if isinstance(timeout, httpx.Timeout)
+                else httpx.Timeout(timeout=600.0, connect=5.0)
+                if timeout is None
+                else httpx.Timeout(timeout)
+            )
 
-            sync_handler: HTTPHandler = get_httpx_client(params=_params)
+            sync_handler: HTTPHandler = get_httpx_client(params={"timeout": client_timeout})
         else:
             sync_handler = client
 

@@ -9400,7 +9400,11 @@ def _cut_tool_call_completion_tokens(respx_mock: respx.MockRouter, credentials: 
                             "role": "model",
                             "parts": [
                                 {
-                                    "functionCall": {"id": "call_weather", "name": "get_weather", "args": {"city": "Paris"}},
+                                    "functionCall": {
+                                        "id": "call_weather",
+                                        "name": "get_weather",
+                                        "args": {"city": "Paris"},
+                                    },
                                     "thoughtSignature": thought_signature,
                                 }
                             ],
@@ -15180,7 +15184,35 @@ async def test_gemini_acompletion_shares_one_http_client_across_request_timeouts
         )
 
     handlers: Final = [
-        value for value in litellm.in_memory_llm_clients_cache.cache_dict.values() if isinstance(value, AsyncHTTPHandler)
+        value
+        for value in litellm.in_memory_llm_clients_cache.cache_dict.values()
+        if isinstance(value, AsyncHTTPHandler)
     ]
     assert len(handlers) == 1
     assert [call.request.extensions["timeout"]["read"] for call in route.calls] == [30.0, 31.0]
+
+
+@pytest.mark.asyncio
+async def test_gemini_acompletion_keeps_the_timeout_of_a_caller_supplied_client(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "Answer"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+            },
+        )
+    )
+
+    await litellm.acompletion(
+        model="gemini/gemini-2.5-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key=os.environ.get("GEMINI_API_KEY", "unit-test"),
+        client=AsyncHTTPHandler(timeout=httpx.Timeout(7.0)),
+        timeout=30.0,
+    )
+
+    assert route.calls.last.request.extensions["timeout"]["read"] == 7.0

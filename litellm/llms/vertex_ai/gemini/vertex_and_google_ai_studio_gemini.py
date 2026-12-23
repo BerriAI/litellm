@@ -4562,6 +4562,7 @@ class VertexLLM(VertexBase):
             model=model,
         )
 
+        request_timeout: Final = None if isinstance(client, AsyncHTTPHandler) else timeout or None
         if client is None or not isinstance(client, AsyncHTTPHandler):
             client = get_async_httpx_client(llm_provider=litellm.LlmProviders.VERTEX_AI)
         ## LOGGING
@@ -4578,7 +4579,7 @@ class VertexLLM(VertexBase):
                     headers=dict(await fresh_headers()),
                     json=dict(body),
                     logging_obj=logging_obj,
-                    timeout=timeout or None,
+                    timeout=request_timeout,
                 )
                 response.raise_for_status()
             except httpx.HTTPStatusError as err:
