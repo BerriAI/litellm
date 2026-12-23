@@ -23,7 +23,7 @@ from litellm._uuid import uuid
 from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, REDACTED_BY_LITELLM
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_system_messages,
     find_anthropic_server_tool_result,
@@ -2783,7 +2783,7 @@ def _pair_tool_calls_with_results(messages: Sequence[AllMessageValues]) -> tuple
 
 
 def _replayable_thinking_blocks(
-    thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
     *,
     keeps_unsigned_thinking: bool = False,
 ) -> list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
@@ -2810,19 +2810,31 @@ def _is_unsigned_thinking_with_text(block: object) -> bool:
             return False
 
 
-def _has_replayable_thinking_block(message: AllMessageValues) -> bool:
-    blocks: Final = (
-        _as_thinking_block(item) for item in as_object_list(message_field(message, "thinking_blocks")) or ()
+_OBJECT_LIST: Final = TypeAdapter(list[object])
+
+
+def _sequence_items(value: object) -> tuple[object, ...]:
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return tuple(_OBJECT_LIST.validate_python(value))
+    return ()
+
+
+def has_replayable_thinking_block(message: AllMessageValues, *, keeps_unsigned_thinking: bool = True) -> bool:
+    candidates: Final = (
+        *_sequence_items(message_field(message, "thinking_blocks")),
+        *_sequence_items(message_field(message, "content")),
     )
     return any(
-        _is_replayable_thinking_block(block, keeps_unsigned_thinking=True) for block in blocks if block is not None
+        _is_replayable_thinking_block(block, keeps_unsigned_thinking=keeps_unsigned_thinking)
+        for item in candidates
+        if (block := _as_thinking_block(item)) is not None
     )
 
 
 def with_reasoning_content_as_thinking_block(message: AllMessageValues) -> AllMessageValues:
     match message:
         case {"role": "assistant", "reasoning_content": str() as reasoning} if reasoning.strip() and not (
-            _has_replayable_thinking_block(message)
+            has_replayable_thinking_block(message)
         ):
             thinking_block: Final = ChatCompletionThinkingBlock(type="thinking", thinking=reasoning)
             return cast(  # cast-ok: the pattern matched an assistant message, which carries thinking_blocks

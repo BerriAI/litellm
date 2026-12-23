@@ -328,10 +328,20 @@ def anthropic_thinking_lacks_replayed_blocks(thinking: object, messages: Sequenc
     return _may_drop_thinking_param(thinking) and _replays_tool_use(messages) and not _replays_thinking(messages)
 
 
-def _thinking_param_lacks_replayed_blocks(thinking: object, messages: Sequence[AllMessageValues]) -> bool:
+def _thinking_param_lacks_replayed_blocks(
+    thinking: object, messages: Sequence[AllMessageValues], *, keeps_unsigned_thinking: bool = False
+) -> bool:
     if not _may_drop_thinking_param(thinking):
         return False
+    from litellm.litellm_core_utils.prompt_templates.factory import has_replayable_thinking_block
+
     turns: Final = list(messages)
+    if any(
+        turn["role"] == "assistant"
+        and has_replayable_thinking_block(turn, keeps_unsigned_thinking=keeps_unsigned_thinking)
+        for turn in turns
+    ):
+        return False
     return last_assistant_with_tool_calls_has_no_thinking_blocks(
         turns
     ) and not any_assistant_message_has_thinking_blocks(turns)
@@ -2628,7 +2638,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         # Related issue: https://github.com/BerriAI/litellm/issues/18926
         def drop_thinking_without_replayed_blocks(turns: Sequence[AllMessageValues]) -> None:
             thinking: Final = cast(object, optional_params.get("thinking"))  # cast-ok: optional_params is untyped
-            if _thinking_param_lacks_replayed_blocks(thinking, turns):
+            if _thinking_param_lacks_replayed_blocks(thinking, turns, keeps_unsigned_thinking=keeps_unsigned_thinking):
                 mapped_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared signature
                     MutableMapping[str, object], optional_params
                 )

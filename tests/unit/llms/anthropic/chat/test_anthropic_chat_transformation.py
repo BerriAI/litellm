@@ -45,7 +45,7 @@ from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation im
     VertexAIAnthropicConfig,
 )
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES, ANTHROPIC_TOOL_SEARCH_TOOL_TYPES
-from litellm.types.llms.openai import ChatCompletionToolCallFunctionChunk
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallFunctionChunk
 from litellm.types.utils import ChatCompletionToolCallChunk, Message, ModelResponse, ServerToolUse, Usage
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 
@@ -11299,6 +11299,35 @@ def test_non_claude_host_gets_reasoning_content_only_when_no_thinking_block_repl
     ]
 
 
+def test_non_claude_host_keeps_tuple_thinking_blocks_and_content_thinking_blocks_without_duplicating_reasoning() -> None:
+    tuple_reasoning: Final = {
+        "reasoning_content": _EARLIER_REASONING,
+        "thinking_blocks": (dict(_SIGNED_KIMI_THINKING),),
+    }
+    tuple_content: Final = _replayed_assistant_content(
+        AnthropicConfig(), "kimi-k3", tuple_reasoning, _MOONSHOT_ANTHROPIC_PARAMS
+    )
+    assert tuple_content == [
+        dict(_SIGNED_KIMI_THINKING),
+        {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
+    ]
+
+    inline_content: Final = _replayed_assistant_content(
+        AnthropicConfig(),
+        "kimi-k3",
+        {
+            "reasoning_content": _EARLIER_REASONING,
+            "content": [dict(_SIGNED_KIMI_THINKING), {"type": "text", "text": "Checking weather."}],
+        },
+        _MOONSHOT_ANTHROPIC_PARAMS,
+    )
+    assert inline_content == [
+        dict(_SIGNED_KIMI_THINKING),
+        {"type": "text", "text": "Checking weather."},
+        {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
+    ]
+
+
 def test_replayed_reasoning_content_keeps_thinking_enabled_under_modify_params(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -11541,3 +11570,60 @@ def test_transform_request_drops_clear_thinking_edit_for_disabled_thinking_only_
 
     assert result.get("thinking") == thinking
     assert result["context_management"] == {"edits": _edits_for(keeps_edit)}
+
+
+def test_content_thinking_blocks_keep_thinking_enabled_under_modify_params(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    config: Final = AnthropicConfig()
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Check the weather"},
+        {
+            "role": "assistant",
+            "reasoning_content": "Need weather tool",
+            "content": [{"type": "thinking", "thinking": "Need weather tool"}],
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "SF"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "72F"},
+    ]
+
+    result: Final = config.transform_request(
+        model="kimi-k3",
+        messages=messages,
+        optional_params={"thinking": {"type": "enabled", "budget_tokens": 1024}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+
+
+def test_unusable_signature_thinking_block_not_duplicated_across_content_and_thinking_blocks() -> None:
+    config: Final = AnthropicConfig()
+    block: Final = {"type": "thinking", "thinking": "Step one", "signature": 123}
+    messages: Final = [
+        {"role": "user", "content": "Hi"},
+        {
+            "role": "assistant",
+            "content": [block, {"type": "text", "text": "Done."}],
+            "thinking_blocks": [block],
+        },
+        {"role": "user", "content": "Next"},
+    ]
+
+    result: Final = config.transform_request(
+        model="kimi-k3",
+        messages=messages,  # pyright: ignore[reportArgumentType] -- intentionally testing non-string signature input
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assistant_blocks: Final = result["messages"][1]["content"]
+    thinking_blocks: Final = [b for b in assistant_blocks if isinstance(b, dict) and b.get("type") == "thinking"]
+    assert thinking_blocks == [{"type": "thinking", "thinking": "Step one"}]

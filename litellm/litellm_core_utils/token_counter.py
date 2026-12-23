@@ -12,6 +12,7 @@ import anyio
 import anyio.lowlevel
 import httpx
 import tiktoken
+from pydantic import TypeAdapter
 from typing_extensions import ParamSpec, TypeVar
 
 import litellm
@@ -35,6 +36,7 @@ from litellm.constants import (
     TOKEN_COUNTER_MAX_EXACT_CHARS,
 )
 from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
@@ -563,9 +565,13 @@ def _count_messages(
         return num_tokens
     for message in messages:
         num_tokens += params.tokens_per_message
+        msg_map = as_str_mapping(message)
+        thinking_block_texts = _thinking_block_texts(msg_map.get("thinking_blocks")) if msg_map is not None else ()
         for key, value in message.items():
             if value is None:
                 pass
+            elif key == "reasoning_content" and thinking_block_texts:
+                continue
             elif key in ("tool_calls", "function_call"):
                 num_tokens += _count_function_call_tokens(key, value, message, params.count_function)
             elif key == "tool_call_id" and isinstance(value, str):
@@ -581,6 +587,8 @@ def _count_messages(
                     use_default_image_token_count,
                     default_token_count,
                 )
+            elif key == "thinking_blocks":
+                num_tokens += sum(map(params.count_function, thinking_block_texts))
             elif key == "search_results" and isinstance(value, list):
                 from litellm.litellm_core_utils.prompt_templates.common_utils import (
                     extract_search_results_text,
@@ -593,6 +601,22 @@ def _count_messages(
                 # Skip unsupported keys instead of raising an error
                 continue
     return num_tokens
+
+
+_OBJECT_LIST: Final = TypeAdapter(list[object])
+
+
+def _thinking_block_texts(thinking_blocks: object) -> tuple[str, ...]:
+    if not isinstance(thinking_blocks, Sequence) or isinstance(thinking_blocks, (str, bytes, bytearray)):
+        return ()
+    return tuple(
+        thinking
+        for item in _OBJECT_LIST.validate_python(thinking_blocks)
+        if (block := as_str_mapping(item)) is not None
+        and block.get("type") == "thinking"
+        and isinstance(thinking := block.get("thinking"), str)
+        and thinking
+    )
 
 
 def _count_extra(

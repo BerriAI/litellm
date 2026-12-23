@@ -1904,6 +1904,17 @@ def without_stale_tool_search_results(
 _INVALID_THINKING_SIGNATURE_MARKERS: Final = ("invalid", "valid string", "field required")
 
 
+def is_anthropic_invalid_thinking_signature_error(error_text: str) -> bool:
+    if not error_text:
+        return False
+    lower: Final = error_text.lower()
+    return (
+        "thinking" in lower
+        and "signature" in lower
+        and any(marker in lower for marker in _INVALID_THINKING_SIGNATURE_MARKERS)
+    )
+
+
 def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     """
     Detect Anthropic 400 errors caused by invalid thinking blocks in replayed
@@ -1918,12 +1929,10 @@ def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     """
     if not error_text:
         return False
-    lower: Final = error_text.lower()
-    if "thinking" not in lower:
-        return False
-    if "signature" in lower and any(marker in lower for marker in _INVALID_THINKING_SIGNATURE_MARKERS):
+    if is_anthropic_invalid_thinking_signature_error(error_text):
         return True
-    return "must contain thinking" in lower
+    lower: Final = error_text.lower()
+    return "thinking" in lower and "must contain thinking" in lower
 
 
 _ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: Final = re.compile(
