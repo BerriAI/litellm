@@ -4,6 +4,36 @@ Keep the model on `anthropic/` and set `anthropic_auth_type: claude_subscription
 
 Anthropic controls which subscriptions, clients, and models may use these credentials. Check its [authentication documentation](https://code.claude.com/docs/en/authentication) and [credential-use rules](https://code.claude.com/docs/en/legal-and-compliance). Use only your own credentials in a permitted environment. Do not offer Claude sign-in or proxy subscription access for other users. When all deployments fail, the Router can report that all deployments are in cooldown. This message alone does not establish why a request failed upstream
 
+## Personal connections for Claude Code
+
+A personal route lets each signed-in Claude Code client use its own subscription. LiteLLM stores a separate gateway grant for each user and never saves a Claude OAuth token. The client signs in to Anthropic and handles refresh. See [subscriptions and gateways](https://code.claude.com/docs/en/llm-gateway#subscriptions-and-gateways) and [Anthropic's credential rules](https://code.claude.com/docs/en/legal-and-compliance).
+
+As an administrator, open **Credentials**, add an Anthropic credential, select **Claude Code per user**, and name it `personal`. The corresponding request to `POST /credentials` has this body.
+
+```json
+{
+  "credential_name": "personal",
+  "credential_info": {"custom_llm_provider": "anthropic"},
+  "credential_values": {"anthropic_auth_type": "claude_subscription_per_user"}
+}
+```
+
+The entry identifies a route. Leave out deployment keys, model IDs, upstream addresses, and tokens. The proxy needs a database, an encryption key, and HTTPS.
+
+As an internal user, open **Your connections** and choose **Connect**. The API equivalent is a bodyless `POST /credentials/personal/user_connection` authenticated as yourself. Save the returned `connection_token` in a private secret store. Connecting again rotates the grant. `GET /credentials/user_connections` reports gateway access only. It cannot tell whether the client has signed in to Claude.
+
+Sign in with `claude auth login` and select your personal subscription. Remove provider API key, auth token, company sign-in, and `apiKeyHelper` overrides. In a private shell with your own LiteLLM virtual key and connection token already loaded, run the following.
+
+```bash
+export ANTHROPIC_BASE_URL="https://gateway.example.com/anthropic/claude-code/personal"
+export ANTHROPIC_CUSTOM_HEADERS="$(printf 'x-litellm-api-key: %s\\nx-litellm-claude-connection-token: %s' "$LITELLM_API_KEY" "$LITELLM_CONNECTION_TOKEN")"
+claude -p "Reply with exactly pong"
+```
+
+This route only accepts Messages and token counting from clients with subscription OAuth. The proxy checks the authenticated internal user, the user's grant for this name, and the client headers. It forwards the client's authorization and OAuth beta to Anthropic over HTTPS. An admin key, a different user, or a missing, invalid, or revoked grant cannot select another connection. The route has no deployment fallback. Grant checks read the primary database on every request. Treat the gateway as trusted infrastructure and disable raw header capture at ingress.
+
+Choose **Disconnect** or send `DELETE /credentials/personal/user_connection` as yourself to revoke the gateway grant. Run `claude auth logout` separately to sign out of the client.
+
 ## Python Router with the local Claude Code client
 
 For your own single-turn text prompts, install the official Claude Code CLI. Point the SDK at the trusted executable using an absolute path. This example uses Claude Code 2.1.305 and separate subscription tokens. The SDK starts a new process for each attempt with tools, skills and session persistence disabled. Each process has an empty working directory and a private configuration directory. The prompt goes to standard input

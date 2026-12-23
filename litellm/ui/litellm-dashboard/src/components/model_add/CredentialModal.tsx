@@ -119,6 +119,7 @@ function CredentialModalForm({
     federatedProviderOf(selectedProvider) === "anthropic"
       ? [
           ...defaultAuthMethods,
+          { value: "claude_subscription_per_user", labelKey: "modelAdd.userConnectionsPanel.claudeCode" },
           { value: "claude_subscription", labelKey: "addModel.providerAuthTypes.claudeSubscription.label" },
         ]
       : defaultAuthMethods;
@@ -307,13 +308,17 @@ function CredentialModalForm({
                 </div>
               )}
 
-              <ProviderSpecificFields
-                selectedProvider={selectedProvider}
-                hiddenFieldKeys={selection.authMethod === "federation" ? API_KEY_FIELDS : NO_HIDDEN_FIELDS}
-                initialAuthTypeId={initialAuthTypeId}
-                subscription={selection.authMethod === "claude_subscription"}
-                fieldValidators={providerFieldValidators(selection)}
-              />
+              {selection.authMethod === "claude_subscription_per_user" ? (
+                <p className="text-sm text-muted-foreground">{t("modelAdd.userConnectionsPanel.markerHelp")}</p>
+              ) : (
+                <ProviderSpecificFields
+                  selectedProvider={selectedProvider}
+                  hiddenFieldKeys={selection.authMethod === "federation" ? API_KEY_FIELDS : NO_HIDDEN_FIELDS}
+                  initialAuthTypeId={initialAuthTypeId}
+                  subscription={selection.authMethod === "claude_subscription"}
+                  fieldValidators={providerFieldValidators(selection)}
+                />
+              )}
 
               {selection.authMethod === "federation" && (
                 <FederationFields

@@ -210,6 +210,7 @@ def test_litellm_credential_header_names_covers_every_auth_header() -> None:
         "x-goog-api-key",
         "ocp-apim-subscription-key",
         "x-litellm-api-key",
+        "x-litellm-claude-connection-token",
     }
 
 
@@ -226,6 +227,7 @@ def test_every_litellm_auth_header_is_stripped_before_forwarding() -> None:
         "X-Goog-Api-Key": "sk-litellm",
         "Ocp-Apim-Subscription-Key": "sk-litellm",
         "X-Litellm-Api-Key": "sk-litellm",
+        "X-Litellm-Claude-Connection-Token": "private",
         "Cookie": "litellm_session=abc",
         "Accept": "application/json",
         "X-Trace-Id": "t-1",

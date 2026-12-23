@@ -21040,8 +21040,14 @@
       "addSubmit": "Add Credential"
     },
     "userConnectionsPanel": {
-      "disconnected": "GitHub Copilot disconnected",
-      "disconnectFailed": "Failed to disconnect GitHub Copilot",
+      "claudeCode": "Claude Code per user",
+      "markerHelp": "Use a name with letters, digits, underscores, or hyphens. Each user connects in Your connections and signs in to their own Claude Code client. No shared key is needed.",
+      "granted": "Gateway access enabled",
+      "instructions": "Sign in with claude auth login. Set the base URL and put both headers on separate lines in ANTHROPIC_CUSTOM_HEADERS. Remove API keys, auth tokens, and apiKeyHelper overrides. Copy the connection token now. To replace it, disconnect and reconnect.",
+      "issueFailed": "Could not enable Claude Code access.",
+      "done": "Done",
+      "disconnected": "Connection removed",
+      "disconnectFailed": "Failed to remove connection",
       "title": "Your connections",
       "description": "Credentials that use your own account. Connect once, and your requests to models on that credential use your own access.",
       "credential": "Credential",

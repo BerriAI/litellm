@@ -114,6 +114,7 @@ _SELF_SCOPED_CREDENTIAL_ROUTES: Final = (
     ("GET", "/credentials/user_connections"),
     ("POST", "/credentials/{credential_name:path}/user_connection/start"),
     ("POST", "/credentials/{credential_name:path}/user_connection/poll"),
+    ("POST", "/credentials/{credential_name:path}/user_connection"),
     ("DELETE", "/credentials/{credential_name:path}/user_connection"),
     ("POST", "/v1/mcp/server/oauth/{server_id}/register"),
     ("POST", "/v1/mcp/server/{server_id}/oauth-user-credential"),
