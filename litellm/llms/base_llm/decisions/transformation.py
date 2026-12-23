@@ -738,6 +738,9 @@ class BaseDecisionsConfig(ABC):
     def provider_reported_cost(self, response: DecisionsIRResponse) -> float | None:
         return None
 
+    def provider_billed_usage_cost(self, response: DecisionsIRResponse) -> float | None:
+        return None
+
     def systemone_config(self) -> "BaseDecisionsConfig":
         return self
 

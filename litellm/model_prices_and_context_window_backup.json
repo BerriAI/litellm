@@ -20071,6 +20071,7 @@
         "supports_vision": true
     },
     "bineric/gpt-5.1": {
+        "bineric_supports_verbosity": true,
         "cache_read_input_token_cost": 1.375e-07,
         "input_cost_per_token": 1.375e-06,
         "litellm_provider": "bineric",
@@ -20084,6 +20085,7 @@
         "supports_vision": true
     },
     "bineric/gpt-5.2": {
+        "bineric_supports_verbosity": true,
         "input_cost_per_token": 1.75e-06,
         "litellm_provider": "bineric",
         "max_input_tokens": 272000,
@@ -20096,6 +20098,7 @@
         "supports_vision": true
     },
     "bineric/gpt-5.4": {
+        "bineric_supports_verbosity": true,
         "cache_read_input_token_cost": 2.75e-07,
         "cache_read_input_token_cost_above_272k_tokens": 5.5e-07,
         "input_cost_per_token": 2.75e-06,
@@ -20112,6 +20115,7 @@
         "supports_vision": true
     },
     "bineric/gpt-5.5": {
+        "bineric_supports_verbosity": true,
         "cache_read_input_token_cost": 5.5e-07,
         "cache_read_input_token_cost_above_272k_tokens": 1.1e-06,
         "input_cost_per_token": 5.5e-06,
@@ -20128,6 +20132,7 @@
         "supports_vision": true
     },
     "bineric/gpt-5.6-luna": {
+        "bineric_supports_verbosity": true,
         "cache_creation_input_token_cost": 2.75e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 5.5e-07,
         "cache_read_input_token_cost": 2.2e-08,
@@ -20146,6 +20151,7 @@
         "supports_vision": true
     },
     "bineric/gpt-5.6-sol": {
+        "bineric_supports_verbosity": true,
         "cache_creation_input_token_cost": 5.5e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 1.1e-05,
         "cache_read_input_token_cost": 4.4e-07,
@@ -20164,6 +20170,7 @@
         "supports_vision": true
     },
     "bineric/gpt-5.6-terra": {
+        "bineric_supports_verbosity": true,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5.5e-06,
         "cache_read_input_token_cost": 2.2e-07,
@@ -20182,6 +20189,7 @@
         "supports_vision": true
     },
     "bineric/gpt-5-mini": {
+        "bineric_supports_verbosity": true,
         "cache_read_input_token_cost": 2.75e-08,
         "input_cost_per_token": 2.75e-07,
         "litellm_provider": "bineric",
@@ -20217,6 +20225,7 @@
         "supports_reasoning": false
     },
     "bineric/gpt-5": {
+        "bineric_supports_verbosity": true,
         "cache_read_input_token_cost": 1.375e-07,
         "input_cost_per_token": 1.375e-06,
         "litellm_provider": "bineric",

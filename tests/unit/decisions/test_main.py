@@ -2576,22 +2576,36 @@ def _bineric_zuse_route(respx_mock: respx.MockRouter, usage_extra: Mapping[str, 
     )
 
 
+_BINERIC_ZUSE_CALLS: Final[tuple[tuple[str, Mapping[str, object]], ...]] = (
+    ("asystemone", MappingProxyType({"state": "I was charged twice for order 4411.", "questions": _QUESTIONS})),
+    (
+        "adecisions",
+        MappingProxyType(
+            {
+                "input": "I was charged twice for order 4411.",
+                "questions": ({"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"},),
+            }
+        ),
+    ),
+)
+_BINERIC_ZUSE_CALL_IDS: Final = ("systemone", "decisions")
+
+
 @pytest.mark.asyncio
-async def test_bineric_zuse_bills_the_cost_bineric_reports(respx_mock: respx.MockRouter) -> None:
+@pytest.mark.parametrize(("api", "request_kwargs"), _BINERIC_ZUSE_CALLS, ids=_BINERIC_ZUSE_CALL_IDS)
+async def test_bineric_zuse_bills_the_cost_bineric_reports(
+    respx_mock: respx.MockRouter, api: str, request_kwargs: Mapping[str, object]
+) -> None:
     route: Final = _bineric_zuse_route(respx_mock, {"cost": 2.5e-4})
 
-    response: Final = await litellm.asystemone(
-        model="bineric/zuse-27b",
-        state="I was charged twice for order 4411.",
-        questions=_QUESTIONS,
-        api_key="caller-key",
-    )
+    response: Final = await getattr(litellm, api)(model="bineric/zuse-27b", api_key="caller-key", **request_kwargs)
 
     assert route.called
     assert litellm.completion_cost(completion_response=response, model="bineric/zuse-27b") == pytest.approx(2.5e-4)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "request_kwargs"), _BINERIC_ZUSE_CALLS, ids=_BINERIC_ZUSE_CALL_IDS)
 @pytest.mark.parametrize(
     ("setting", "adjustment", "factor"),
     (
@@ -2603,6 +2617,8 @@ async def test_bineric_zuse_bills_the_cost_bineric_reports(respx_mock: respx.Moc
 async def test_bineric_zuse_reported_cost_takes_the_configured_margin_and_discount(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
+    api: str,
+    request_kwargs: Mapping[str, object],
     setting: str,
     adjustment: Mapping[str, float],
     factor: float,
@@ -2610,12 +2626,7 @@ async def test_bineric_zuse_reported_cost_takes_the_configured_margin_and_discou
     _bineric_zuse_route(respx_mock, {"cost": 2.5e-4})
     monkeypatch.setattr(litellm, setting, dict(adjustment))
 
-    response: Final = await litellm.asystemone(
-        model="bineric/zuse-27b",
-        state="I was charged twice for order 4411.",
-        questions=_QUESTIONS,
-        api_key="caller-key",
-    )
+    response: Final = await getattr(litellm, api)(model="bineric/zuse-27b", api_key="caller-key", **request_kwargs)
 
     assert litellm.completion_cost(completion_response=response, model="bineric/zuse-27b") == pytest.approx(
         2.5e-4 * factor

@@ -61,7 +61,7 @@
       "/v1/embeddings"
     ],
     "special_handling": {
-      "accepts_verbosity_on_gpt_reasoning_series": true
+      "forwards_verbosity_where_supported": true
     },
     "provider_info": {
       "supports_function_calling": true,

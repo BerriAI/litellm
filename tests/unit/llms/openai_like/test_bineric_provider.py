@@ -58,8 +58,8 @@ BINERIC_NON_REASONING_CHAT_MODELS: Final = tuple(
     name for name in BINERIC_CHAT_MODELS if litellm.model_cost[name].get("supports_reasoning") is False
 )
 BINERIC_CLAUDE_MODELS: Final = tuple(name for name in BINERIC_CHAT_MODELS if name.startswith("bineric/claude-"))
-BINERIC_GPT_REASONING_SERIES_MODELS: Final = tuple(
-    name for name in BINERIC_CHAT_MODELS if name.removeprefix("bineric/").startswith(("gpt-5", "gpt-6"))
+BINERIC_VERBOSITY_MODELS: Final = tuple(
+    name for name in BINERIC_CHAT_MODELS if litellm.model_cost[name].get("bineric_supports_verbosity") is True
 )
 
 
@@ -171,9 +171,26 @@ def test_bineric_forwards_reasoning_effort_to_reasoning_models(model: str):
     assert _sent_chat_body(model, reasoning_effort="low")["reasoning_effort"] == "low"
 
 
-@pytest.mark.parametrize("model", (*BINERIC_GPT_REASONING_SERIES_MODELS, "bineric/gpt-6.1-sol"))
-def test_bineric_forwards_verbosity_to_gpt_5_and_later(model: str):
+@pytest.mark.parametrize("model", (*BINERIC_VERBOSITY_MODELS, "bineric/gpt-6.1-sol"))
+def test_bineric_forwards_verbosity_to_flagged_rows_and_unlisted_gpt_5_and_later_names(model: str):
     assert _sent_chat_body(model, verbosity="low")["verbosity"] == "low"
+
+
+@pytest.mark.parametrize(
+    ("model", "flagged", "forwarded"),
+    (("bineric/house-model", True, True), ("bineric/gpt-5.9-house", False, False)),
+    ids=("flag_on_a_non_gpt_name", "gpt_name_without_the_flag"),
+)
+def test_bineric_verbosity_follows_the_cost_map_row_over_the_model_name(
+    monkeypatch: pytest.MonkeyPatch, model: str, flagged: bool, forwarded: bool
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {**litellm.model_cost["bineric/gpt-4o"], "bineric_supports_verbosity": flagged},
+    )
+
+    assert ("verbosity" in _sent_chat_body(model, drop_params=True, verbosity="low")) is forwarded
 
 
 @pytest.mark.parametrize(
