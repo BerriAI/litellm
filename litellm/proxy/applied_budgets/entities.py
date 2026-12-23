@@ -23,12 +23,19 @@ MOVE_KEY_BUDGETS_SQL: Final[LiteralString] = """
 WITH own_rule AS (
     UPDATE "LiteLLM_BudgetTable" SET budget_id = 'applied-own:key:' || $2::text
     WHERE budget_id = 'applied-own:key:' || $1::text
+), window_rules AS (
+    UPDATE "LiteLLM_BudgetTable"
+    SET budget_id = 'applied-window:key:' || $2::text || substr(budget_id, length('applied-window:key:' || $1::text) + 1)
+    WHERE starts_with(budget_id, 'applied-window:key:' || $1::text || ':')
 )
 UPDATE "LiteLLM_AppliedBudget"
 SET entity_id = $2::text,
     id = CASE WHEN id = 'legacy-link:key:' || $1::text THEN 'legacy-link:key:' || $2::text ELSE id END,
     budget_id = CASE
-        WHEN budget_id = 'applied-own:key:' || $1::text THEN 'applied-own:key:' || $2::text ELSE budget_id
+        WHEN budget_id = 'applied-own:key:' || $1::text THEN 'applied-own:key:' || $2::text
+        WHEN starts_with(budget_id, 'applied-window:key:' || $1::text || ':')
+            THEN 'applied-window:key:' || $2::text || substr(budget_id, length('applied-window:key:' || $1::text) + 1)
+        ELSE budget_id
     END
 WHERE entity_type = 'key' AND entity_id = $1::text
 """
@@ -80,6 +87,7 @@ class EntitySpec:
     has_total_spend: bool = True
     total_spend_starts_at_spend: bool = False
     spend_stays_on_row: bool = False
+    has_windows: bool = False
     compound: tuple[LiteralString, LiteralString] | None = None
 
 
@@ -105,6 +113,7 @@ USER: Final = EntitySpec(
             " OR COALESCE({a}.model_max_budget, '{{}}') <> '{{}}'"
         ),
     ),
+    has_windows=True,
 )
 
 TEAM: Final = EntitySpec(
@@ -130,6 +139,7 @@ TEAM: Final = EntitySpec(
             " OR {a}.max_parallel_requests IS NOT NULL OR COALESCE({a}.model_max_budget, '{{}}') <> '{{}}'"
         ),
     ),
+    has_windows=True,
 )
 
 KEY_HAS_OWN_LIMIT: Final[LiteralString] = (
@@ -174,6 +184,7 @@ KEY: Final = EntitySpec(
             "e.budget_fallbacks",
         ),
     ),
+    has_windows=True,
 )
 
 TAG: Final = EntitySpec(

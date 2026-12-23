@@ -1,9 +1,10 @@
+import json
 import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Final, Literal
 
 import psycopg
@@ -51,6 +52,7 @@ from litellm.proxy.applied_budgets.statements import (
     return_due_spend,
     return_spend,
 )
+from litellm.proxy.applied_budgets.windows import ADD_WINDOW_SPEND_SQL, APPLIED_WINDOW_SPEND_SQL
 from litellm.proxy.applied_budgets.store import follow_state, load_state, reported_state, save_state
 from litellm.repositories.unit_of_work import UserSpendResetWrites
 
@@ -1060,4 +1062,100 @@ async def test_an_agent_with_a_rate_limit_gets_an_applied_budget_and_keeps_its_s
             {"agent": "limited", "tpm_limit": None, "rpm_limit": 7, "spend": 0.0},
         ],
         [{"agent_id": "free", "spend": 4.0}, {"agent_id": "limited", "spend": 3.0}],
+    )
+
+
+WINDOW_MONEY: Final[LiteralString] = """
+SELECT 'legacy' AS side, w.window_duration AS duration, w.spend FROM "LiteLLM_BudgetWindowSpend" AS w
+WHERE w.entity_type = 'user' AND w.entity_id = 'windowed'
+UNION ALL
+SELECT 'applied', b.budget_duration, a.spend FROM "LiteLLM_AppliedBudget" AS a
+JOIN "LiteLLM_BudgetTable" AS b ON b.budget_id = a.budget_id
+WHERE a.entity_type = 'user' AND a.entity_id = 'windowed' AND a.budget_id LIKE 'applied-window:%%'
+ORDER BY 1, 2
+"""
+
+
+async def _charge_window(database: Database, start: datetime, cost: float) -> None:
+    _ = await database.execute_raw(
+        ADD_WINDOW_SPEND_SQL,
+        "user",
+        "windowed",
+        "1d",
+        start.isoformat(),
+        cost,
+        cost,
+        datetime.now(timezone.utc).isoformat(),
+        (start + timedelta(days=1)).isoformat(),
+    )
+
+
+async def test_a_budget_window_keeps_every_cost_once_through_the_full_cycle(database: Database) -> None:
+    _ = await database.connection.execute('DELETE FROM "LiteLLM_ProxyWorkerHeartbeat"')
+    start: Final = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    earlier: Final = start - timedelta(days=1)
+    await database.user("windowed", spend=0.0)
+    _ = await database.execute_raw(
+        """UPDATE "LiteLLM_UserTable" SET budget_limits = $1::jsonb WHERE user_id = 'windowed'""",
+        json.dumps(
+            [
+                {
+                    "budget_duration": "1d",
+                    "max_budget": 5,
+                    "window_start": start.isoformat(),
+                    "reset_at": (start + timedelta(days=1)).isoformat(),
+                },
+                {
+                    "budget_duration": "7d",
+                    "max_budget": "not a number",
+                    "window_start": start.isoformat(),
+                    "reset_at": (start + timedelta(days=7)).isoformat(),
+                },
+            ]
+        ),
+    )
+    _ = await database.execute_raw(
+        """INSERT INTO "LiteLLM_BudgetWindowSpend" (entity_type, entity_id, window_duration, window_start, spend,
+               updated_at)
+           VALUES ('user', 'windowed', '1d', $1::text::timestamptz AT TIME ZONE 'UTC', 2, NOW()),
+               ('user', 'windowed', '7d', $2::text::timestamptz AT TIME ZONE 'UTC', 9, NOW())""",
+        start.isoformat(),
+        earlier.isoformat(),
+    )
+
+    await _switch(database, "on")
+    await _run_phase(database)
+    await _charge_window(database, start, 0.5)
+    copied: Final = await database.rows(WINDOW_MONEY)
+    await _run_phase(database)
+    await _charge_window(database, start, 0.5)
+    moved: Final = await database.rows(WINDOW_MONEY)
+    rules: Final = await database.rows(
+        """SELECT budget_id, max_budget FROM "LiteLLM_BudgetTable" WHERE budget_id LIKE 'applied-window:%%'
+           ORDER BY budget_id"""
+    )
+    read: Final = await database.query_raw(APPLIED_WINDOW_SPEND_SQL, "user", "windowed", "1d", start.isoformat())
+    await _switch(database, "rolled_back")
+    await _charge_window(database, start, 0.5)
+    await _run_phase(database)
+    returned: Final = await database.rows(WINDOW_MONEY)
+    await _switch(database, "on")
+    await _run_phase(database)
+    await _run_phase(database)
+    await _charge_window(database, start + timedelta(days=1), 0.25)
+
+    assert (copied, moved, rules, read, returned, await database.rows(WINDOW_MONEY)) == (
+        [
+            {"side": "applied", "duration": "1d", "spend": 0.5},
+            {"side": "legacy", "duration": "1d", "spend": 2.0},
+            {"side": "legacy", "duration": "7d", "spend": 9.0},
+        ],
+        [{"side": "applied", "duration": "1d", "spend": 3.0}, {"side": "applied", "duration": "7d", "spend": 0.0}],
+        [
+            {"budget_id": "applied-window:user:windowed:1d", "max_budget": 5.0},
+            {"budget_id": "applied-window:user:windowed:7d", "max_budget": None},
+        ],
+        [{"spend": 3.0}],
+        [{"side": "legacy", "duration": "1d", "spend": 3.5}, {"side": "legacy", "duration": "7d", "spend": 0.0}],
+        [{"side": "applied", "duration": "1d", "spend": 0.25}, {"side": "applied", "duration": "7d", "spend": 0.0}],
     )

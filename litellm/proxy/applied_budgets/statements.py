@@ -212,14 +212,52 @@ UPDATE "LiteLLM_AppliedBudget" AS a SET spend = 0 FROM returned WHERE a.id = ret
 """
 
 
+def _window_rules(spec: EntitySpec) -> LiteralString:
+    """The steps of ``apply_limits`` that keep one budget rule per window and drop those of windows that are gone,
+    with their applied budgets. A limit that is not a number becomes no limit, so a bad row never fails an edit."""
+    prefix: Final[LiteralString] = f"'applied-window:{spec.entity_type}:' || entities.entity_id || ':'"
+    return f"""windows AS (
+    SELECT DISTINCT ON (budget_id) {prefix} || (w.value ->> 'budget_duration') AS budget_id,
+        w.value ->> 'budget_duration' AS budget_duration,
+        CASE WHEN jsonb_typeof(w.value -> 'max_budget') = 'number' THEN (w.value ->> 'max_budget')::float8 END
+            AS max_budget
+    FROM entities
+    JOIN {spec.table} AS e ON {_is_entity(spec, "e", "entities.entity_id")}
+    CROSS JOIN LATERAL jsonb_array_elements(
+        CASE WHEN jsonb_typeof(e.budget_limits) = 'array' THEN e.budget_limits ELSE '[]'::jsonb END
+    ) AS w(value)
+    WHERE jsonb_typeof(w.value) = 'object' AND w.value ->> 'budget_duration' IS NOT NULL
+    ORDER BY budget_id
+), window_rule AS (
+    INSERT INTO "LiteLLM_BudgetTable" AS stored (
+        budget_id, max_budget, budget_duration, budget_reset_at, created_by, updated_by, updated_at
+    )
+    SELECT budget_id, max_budget, budget_duration, TIMESTAMP '9999-12-31 00:00:00', 'applied_budgets',
+        'applied_budgets', NOW() AT TIME ZONE 'UTC'
+    FROM windows
+    ON CONFLICT (budget_id) DO UPDATE SET max_budget = EXCLUDED.max_budget, updated_at = EXCLUDED.updated_at
+    WHERE stored.max_budget IS DISTINCT FROM EXCLUDED.max_budget
+), window_rule_removed AS (
+    DELETE FROM "LiteLLM_BudgetTable" AS gone USING entities
+    WHERE starts_with(gone.budget_id, {prefix})
+        AND NOT EXISTS (SELECT 1 FROM windows WHERE windows.budget_id = gone.budget_id)
+), window_removed AS (
+    DELETE FROM "LiteLLM_AppliedBudget" AS gone USING entities
+    WHERE gone.entity_type = '{spec.entity_type}' AND gone.entity_id = entities.entity_id
+        AND starts_with(gone.budget_id, {prefix})
+        AND NOT EXISTS (SELECT 1 FROM windows WHERE windows.budget_id = gone.budget_id)
+)"""
+
+
 @cache
 def apply_limits(spec: EntitySpec) -> LiteralString:
     """Runs after an entity's legacy limits were written, on the same connection, and reads the stored state itself.
     Rerunning it changes nothing. An applied budget that goes away hands its spend back to the entity row, so no
     cost is dropped with it."""
     entities, steps, removed = _limit_steps(spec)
+    windows: Final[LiteralString] = f", {_window_rules(spec)}" if spec.has_windows else ""
     return f"""
-WITH {_STATE}, {entities}, {steps}, removed AS (
+WITH {_STATE}, {entities}, {steps}{windows}, removed AS (
     {removed}
 ), returned_spend AS (
     UPDATE {spec.table} AS e
@@ -261,6 +299,7 @@ WITH {_STATE}, costs AS (
     JOIN costs ON costs.entity_id = a.entity_id
     CROSS JOIN state
     WHERE state.at IN {_TAKES_SPEND} AND a.entity_type = '{kind}'
+        AND NOT starts_with(a.budget_id, 'applied-window:')
     ORDER BY a.entity_id, a.id
     FOR UPDATE OF a
 ), first_budget AS (
@@ -326,7 +365,7 @@ WITH gone AS (
     RETURNING a.budget_id
 )
 DELETE FROM "LiteLLM_BudgetTable" AS b USING gone
-WHERE b.budget_id = gone.budget_id AND b.budget_id LIKE 'applied-own:{kind}:%'
+WHERE b.budget_id = gone.budget_id AND (b.budget_id LIKE 'applied-own:{kind}:%' OR b.budget_id LIKE 'applied-window:{kind}:%')
 """
 
 
@@ -416,3 +455,10 @@ FROM batch
 JOIN returned ON returned.entity_id = batch.entity_id
 WHERE a.id = batch.id
 """
+
+
+STATE: Final = _STATE
+TAKES_SPEND: Final = _TAKES_SPEND
+is_entity: Final = _is_entity
+keys_of: Final = _keys
+same_keys: Final = _same

@@ -17,7 +17,7 @@ DELETE_APPLIED_BUDGETS_SQL: Final[LiteralString] = """
 WITH gone AS (
     DELETE FROM "LiteLLM_AppliedBudget" WHERE entity_type = $1 AND entity_id = ANY($2::text[]) RETURNING budget_id
 )
-DELETE FROM "LiteLLM_BudgetTable" WHERE budget_id IN (SELECT budget_id FROM gone) AND budget_id LIKE 'applied-own:%'
+DELETE FROM "LiteLLM_BudgetTable" WHERE budget_id IN (SELECT budget_id FROM gone) AND (budget_id LIKE 'applied-own:%' OR budget_id LIKE 'applied-window:%')
 """
 
 

@@ -18,6 +18,7 @@ from litellm.proxy.applied_budgets.entities import MIGRATED, EntitySpec
 from litellm.proxy.applied_budgets.state import advance
 from litellm.proxy.applied_budgets.statements import apply_limits, batch_after, move_spend, return_spend
 from litellm.proxy.applied_budgets.store import StateDatabase, every_worker_follows, load_state, save_state
+from litellm.proxy.applied_budgets.windows import move_window_spend, return_window_spend
 from litellm.proxy.db.db_span import db_span
 
 JOB_INTERVAL_SECONDS: Final = 10
@@ -83,6 +84,10 @@ async def run_step(database: JobDatabase) -> StepResult:
             for statement in statements:
                 if statement is not move_spend or not spec.spend_stays_on_row:
                     _ = await transaction.execute_raw(statement(spec), *key_arrays)
+            if state.phase == "moving_spend":
+                await move_window_spend(transaction, spec, key_arrays)
+            elif state.phase == "copying_back":
+                await return_window_spend(transaction, spec, key_arrays)
         last: Final = tuple(rows[-1][key] for key in spec.keys)
         _ = await save_state(transaction, expected=state, new=replace(state, cursor=at.after_keys(last)))
         return "moved"

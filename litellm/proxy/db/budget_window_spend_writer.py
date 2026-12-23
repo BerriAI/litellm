@@ -19,7 +19,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import chain, groupby
-from types import TracebackType
+from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
@@ -28,6 +28,12 @@ from typing_extensions import LiteralString, ReadOnly, TypedDict
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import float_of
 from litellm.proxy._types import Litellm_EntityType
+from litellm.proxy.applied_budgets.windows import (
+    ADD_WINDOW_SPEND_SQL,
+    EXISTING_APPLIED_WINDOWS_SQL,
+    ROLL_APPLIED_WINDOWS_SQL,
+    windows_may_be_applied,
+)
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendTransaction,
@@ -133,6 +139,11 @@ _SEED_FROM_SPEND_LOGS_USER_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_SQL.replace("
 _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_UNBOUNDED_SQL.replace(
     "team_id =", '"user" ='
 )
+
+
+def _iso_utc(value: datetime) -> str:
+    return value.replace(tzinfo=value.tzinfo or timezone.utc).isoformat()
+
 
 _UPSERT_TRANSACTION_TIMEOUT: Final = timedelta(seconds=60)
 
@@ -360,7 +371,19 @@ async def _existing_primary_keys(
             tuple(transaction["entity_id"] for transaction in transactions),
             tuple(transaction["window_duration"] for transaction in transactions),
         )
-    return frozenset((row["entity_type"], row["entity_id"], row["window_duration"]) for row in rows or ())
+        applied: Final = (
+            await (query or _existing_keys_query(prisma_client))(
+                EXISTING_APPLIED_WINDOWS_SQL,
+                tuple(transaction["entity_type"] for transaction in transactions),
+                tuple(transaction["entity_id"] for transaction in transactions),
+                tuple(transaction["window_duration"] for transaction in transactions),
+            )
+            if windows_may_be_applied()
+            else ()
+        )
+    return frozenset(
+        (row["entity_type"], row["entity_id"], row["window_duration"]) for row in (*(rows or ()), *(applied or ()))
+    )
 
 
 async def _seed_base_for_missing_row(
@@ -440,6 +463,24 @@ def _upsert_params(
         seed_base + increment,
         increment,
         now,
+    )
+
+
+def _upsert(
+    transaction: WindowSpendTransaction, seed_base: float, now: datetime
+) -> tuple[LiteralString, tuple[object, ...]]:
+    """The statement and its values. A worker that left ``off`` lets the statement pick the table from the stored
+    state, so the choice is made in the flush transaction."""
+    params: Final = _upsert_params(transaction, seed_base, now)
+    if not windows_may_be_applied():
+        return _UPSERT_WINDOW_SPEND_SQL, params
+    reset_at: Final = transaction.get("reset_at")
+    return ADD_WINDOW_SPEND_SQL, (
+        *params[:3],
+        params[3].replace(tzinfo=params[3].tzinfo or timezone.utc).isoformat(),
+        *params[4:6],
+        now.replace(tzinfo=timezone.utc).isoformat(),
+        datetime.fromisoformat(reset_at.replace("Z", "+00:00")).isoformat() if reset_at else None,
     )
 
 
@@ -534,6 +575,10 @@ async def commit_window_spend_updates(
         )
 
 
+def _returning(statement: LiteralString) -> LiteralString:
+    return statement + " RETURNING entity_type, entity_id, window_duration, window_start, spend"
+
+
 async def _write_windows(
     database: _UpsertTransaction,
     items: tuple[tuple[WindowSpendTransaction, float], ...],
@@ -547,20 +592,22 @@ async def _write_windows(
                     _with_charged_reset(
                         _COMMITTED_WINDOWS.validate_python(
                             await database.query_raw(
-                                _UPSERT_WINDOW_SPEND_SQL
-                                + " RETURNING entity_type, entity_id, window_duration, window_start, spend",
-                                *_upsert_params(transaction, seed_base, now),
+                                _returning(upsert[0]),
+                                *upsert[1],
                             )
                         ),
                         transaction,
                     )
-                    for transaction, seed_base in items
+                    for transaction, upsert in [
+                        (transaction, _upsert(transaction, seed_base, now)) for transaction, seed_base in items
+                    ]
                 ]
             )
         )
     async with database.batch_() as batcher:
         for transaction, seed_base in items:
-            batcher.execute_raw(_UPSERT_WINDOW_SPEND_SQL, *_upsert_params(transaction, seed_base, now))
+            statement, params = _upsert(transaction, seed_base, now)
+            batcher.execute_raw(statement, *params)
     return ()
 
 
@@ -570,6 +617,7 @@ async def roll_window_spend_row(
     entity_id: str,
     window_duration: str,
     new_window_start: datetime,
+    next_reset_at: datetime | None = None,
 ) -> None:
     """Move a row onto the window that just started and zero its spend.
 
@@ -586,6 +634,15 @@ async def roll_window_spend_row(
             to_naive_utc(new_window_start),
             to_naive_utc(datetime.now(timezone.utc)),
         )
+        if next_reset_at is not None and windows_may_be_applied():
+            await prisma_client.db.execute_raw(
+                ROLL_APPLIED_WINDOWS_SQL,
+                entity_type,
+                entity_id,
+                [window_duration],
+                [_iso_utc(new_window_start)],
+                [_iso_utc(next_reset_at)],
+            )
 
 
 async def roll_window_spend_rows(
@@ -593,6 +650,7 @@ async def roll_window_spend_rows(
     entity_type: str,
     entity_id: str,
     windows: Sequence[tuple[str, datetime]],
+    next_resets: Mapping[str, datetime] = MappingProxyType({}),
 ) -> None:
     """Roll an entity's distinct windows in one statement, within its JSON write transaction."""
     if not windows:
@@ -611,6 +669,16 @@ async def roll_window_spend_rows(
             tuple(start.replace(tzinfo=timezone.utc).isoformat() for _, start in unique),
             datetime.now(timezone.utc).isoformat(),
         )
+        applied: Final = tuple((duration, start) for duration, start in unique if duration in next_resets)
+        if applied and windows_may_be_applied():
+            await transaction.execute_raw(
+                ROLL_APPLIED_WINDOWS_SQL,
+                entity_type,
+                entity_id,
+                [duration for duration, _ in applied],
+                [_iso_utc(start) for _, start in applied],
+                [_iso_utc(next_resets[duration]) for duration, _ in applied],
+            )
 
 
 async def open_window_spend_row(

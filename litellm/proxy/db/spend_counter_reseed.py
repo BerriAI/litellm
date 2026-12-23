@@ -15,14 +15,17 @@ memory in long-lived deployments.
 import asyncio
 import re
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Optional
 
+from pydantic import TypeAdapter
+
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
+from litellm.litellm_core_utils.core_helpers import float_of
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy._types import Litellm_EntityType
 from litellm.proxy.applied_budgets.entities import (
@@ -37,6 +40,7 @@ from litellm.proxy.applied_budgets.entities import (
     compound_entity_id,
 )
 from litellm.proxy.applied_budgets.spend import entity_period_spend, flush_decides_destination
+from litellm.proxy.applied_budgets.windows import APPLIED_WINDOW_SPEND_SQL, windows_may_be_applied
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.management_helpers.customer_hierarchy import customer_row_reset_at
 from litellm.proxy.spend_tracking.spend_counter_batch import (
@@ -109,6 +113,8 @@ def recorded_window_spend(
         return 0.0 if entity_type.startswith(("customer_", "app")) else None
     return float(row.spend or 0.0)
 
+
+_APPLIED_WINDOW_SPEND: Final[TypeAdapter[Sequence[Mapping[str, object]]]] = TypeAdapter(Sequence[Mapping[str, object]])
 
 _APPLIED_COUNTERS: Final[Mapping[str, EntitySpec]] = MappingProxyType(
     {
@@ -492,7 +498,28 @@ class SpendCounterReseed:
             )
             return None
 
-        return recorded_window_spend(row, entity_type, expected_window_start)
+        recorded: Final = recorded_window_spend(row, entity_type, expected_window_start)
+        if not windows_may_be_applied():
+            return recorded
+        try:
+            applied: Final = _APPLIED_WINDOW_SPEND.validate_python(
+                await prisma_client.db.query_raw(
+                    APPLIED_WINDOW_SPEND_SQL,
+                    row_entity_type,
+                    entity_id,
+                    window_duration,
+                    _as_utc(expected_window_start).isoformat(),
+                )
+            )
+        except Exception:  # noqa: BLE001  # any read failure must degrade to the aggregate path
+            verbose_proxy_logger.exception(
+                "SpendCounterReseed.window_from_table: applied read failed for %s=%s window=%s",
+                entity_type,
+                entity_id,
+                window_duration,
+            )
+            return None
+        return (recorded or 0.0) + float_of(applied[0]["spend"]) if applied else recorded
 
     @staticmethod
     async def window_from_db(

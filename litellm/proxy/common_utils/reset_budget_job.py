@@ -2253,6 +2253,7 @@ class ResetBudgetJob:
                 entity_id=entity_id,
                 window_duration=budget_duration,
                 new_window_start=window_start,
+                next_reset_at=next_reset_at,
             )
         except Exception as e:  # noqa: BLE001  # the row is best effort; counter resets must still land
             verbose_proxy_logger.warning(
@@ -2406,7 +2407,13 @@ class ResetBudgetJob:
             if not accepted:
                 return False
             if source.counters is not None:
-                await roll_window_spend_rows(transaction, source.counters[0].value, row_id, spend_windows)
+                await roll_window_spend_rows(
+                    transaction,
+                    source.counters[0].value,
+                    row_id,
+                    spend_windows,
+                    {reset.budget_duration: reset.next_reset_at for reset in resets if reset is not None},
+                )
         return True
 
     @with_service_target(SPEND_COUNTERS_TARGET)
