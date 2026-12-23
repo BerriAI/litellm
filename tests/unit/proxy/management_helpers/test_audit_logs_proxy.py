@@ -1088,6 +1088,52 @@ class _RetryOverlap:
 
 
 @pytest.mark.asyncio
+async def test_concurrent_audit_writes_take_turns_so_a_stuck_table_holds_one_connection(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    overlap: Final = _RetryOverlap(first_attempts=0)
+    audit_log_store.during_attempt = overlap.during_attempt
+    audit_log_store.next_errors.append(_database_failure(unavailable=True))
+    writes: Final = tuple(
+        _audit_log(datetime.now(timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"}) for n in range(5)
+    )
+
+    await asyncio.gather(
+        *(create_audit_log_for_update(write) for write in writes[:3]), create_audit_logs_for_updates(writes[3:])
+    )
+    await _wait_for_audit_retries()
+
+    assert overlap.most_running == 1
+    assert sorted(row["id"] for row in audit_log_store.rows) == [f"audit-{n}" for n in range(5)]
+    assert audit_failure_metric.callback_names == []
+
+
+@pytest.mark.asyncio
+async def test_a_caller_stops_waiting_on_a_stuck_audit_table_and_its_entry_is_stored_later(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    table_unlocked: Final = asyncio.Event()
+
+    async def wait_for_the_table() -> None:
+        await table_unlocked.wait()
+
+    audit_log_store.during_attempt = wait_for_the_table
+    with patch("litellm.proxy.management_helpers.audit_logs._AUDIT_WRITE_CALLER_WAIT_SECONDS", 0.01):
+        await asyncio.wait_for(
+            create_audit_log_for_update(_audit_log(datetime.now(timezone.utc), {"members": ["u1"]})), timeout=2.0
+        )
+    stored_while_stuck: Final = len(audit_log_store.rows)
+    table_unlocked.set()
+    await drain_audit_tasks()
+
+    assert stored_while_stuck == 0
+    assert [row["id"] for row in audit_log_store.rows] == ["audit-1"]
+    assert audit_failure_metric.callback_names == []
+
+
+@pytest.mark.asyncio
 async def test_retries_of_concurrent_audit_writes_take_turns_and_those_waiting_count_a_failed_turn_as_their_own(
     audit_log_store: FakeAuditLogStore,
     audit_failure_metric: _RecordedFailureMetric,

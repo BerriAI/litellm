@@ -36,6 +36,7 @@ ALLOW_LITELLM_CHANGED_BY_HEADER_METADATA_KEY: Final = "allow_litellm_changed_by_
 _AUDIT_JSON: Final = TypeAdapter(JsonValue)
 _AUDIT_WRITE_RETRY_DELAYS_SECONDS: Final = (0.5, 1.0, 2.0, 4.0, 8.0, 8.0, 5.0)
 _AUDIT_WRITE_RETRY_BUDGET_SECONDS: Final = 30.0
+_AUDIT_WRITE_CALLER_WAIT_SECONDS: Final = 10.0
 _AUDIT_DATABASE_CALLBACK_NAME: Final = "audit_log_database"
 _AUDIT_LOG_PRIMARY_KEY: Final = "LiteLLM_AuditLog_pkey"
 
@@ -186,16 +187,21 @@ _T = TypeVar("_T")
 
 
 class AuditTaskRegistry:
-    __slots__ = ("_database_unavailable_at", "_drain_signals", "_pending_tasks", "_retry_locks")
+    __slots__ = ("_database_unavailable_at", "_drain_signals", "_pending_tasks", "_retry_locks", "_write_locks")
 
     def __init__(self) -> None:
         self._pending_tasks: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: background task tracking
         self._retry_locks: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]] = WeakKeyDictionary()
+        self._write_locks: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]] = WeakKeyDictionary()
         self._drain_signals: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event]] = WeakKeyDictionary()
         self._database_unavailable_at: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, float]] = WeakKeyDictionary()
 
     def retry_lock(self) -> asyncio.Lock:
         return self._retry_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
+    def write_lock(self) -> asyncio.Lock:
+        """Held by every audit insert, so a stuck audit table keeps one Rust pool connection and not those auth needs."""
+        return self._write_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
 
     def database_unavailable_since(self, moment: float) -> bool:
         unavailable_at: Final = self._database_unavailable_at.get(asyncio.get_running_loop())
@@ -361,7 +367,8 @@ def _audit_write_label(write: _AuditWrite) -> str:
 
 async def _attempt_audit_write(write: _AuditWrite) -> Exception | None:
     try:
-        await write.insert()
+        async with _audit_task_registry.write_lock():
+            await write.insert()
     except Exception as e:
         return e
     return None
@@ -528,12 +535,13 @@ async def create_audit_log_for_update(request_data: LiteLLM_AuditLogs):
         verbose_proxy_logger.error("prisma_client is None, cannot write audit log to DB")
         return
 
-    await track_audit_task(
+    write: Final = track_audit_task(
         asyncio.create_task(
             _insert_audit_logs(_AuditWrite(insert=lambda: _insert_audit_log(prisma_client, encoded), rows=(encoded,))),
             name=_audit_task_name(encoded, "the database"),
         )
     )
+    await asyncio.wait((write,), timeout=_AUDIT_WRITE_CALLER_WAIT_SECONDS)
 
 
 async def create_audit_logs_for_updates(rows: Sequence[LiteLLM_AuditLogs]) -> None:
@@ -554,7 +562,7 @@ async def create_audit_logs_for_updates(rows: Sequence[LiteLLM_AuditLogs]) -> No
         verbose_proxy_logger.error("prisma_client is None, cannot write audit log to DB")
         return
 
-    await track_audit_task(
+    write: Final = track_audit_task(
         asyncio.create_task(
             _insert_audit_logs(
                 _AuditWrite(insert=lambda: _insert_audit_log_batch(prisma_client, encoded), rows=encoded)
@@ -562,3 +570,4 @@ async def create_audit_logs_for_updates(rows: Sequence[LiteLLM_AuditLogs]) -> No
             name=f"{len(encoded)} audit logs to the database",
         )
     )
+    await asyncio.wait((write,), timeout=_AUDIT_WRITE_CALLER_WAIT_SECONDS)
