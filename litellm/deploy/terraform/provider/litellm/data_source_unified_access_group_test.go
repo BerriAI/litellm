@@ -46,6 +46,25 @@ func TestUnifiedAccessGroupDataSourceRead(t *testing.T) {
 	}
 }
 
+func TestUnifiedAccessGroupDataSourceReadWithoutDescription(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"access_group_id": "uag-123", "access_group_name": "prod-group", "description": null}`))
+	}))
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, dataSourceLiteLLMUnifiedAccessGroup().Schema, map[string]interface{}{
+		"access_group_id": "uag-123",
+	})
+
+	if err := dataSourceLiteLLMUnifiedAccessGroupRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("data source read failed: %v", err)
+	}
+
+	if description, ok := d.State().Attributes["description"]; ok {
+		t.Fatalf("expected a null description, got %q", description)
+	}
+}
+
 func TestUnifiedAccessGroupDataSourceReadNotFound(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
