@@ -3499,6 +3499,33 @@ class TestResponsesWSFirstFrameModelAuth:
         assert turn_endings == ("response.completed", "response.completed")
         assert sent_models == ["claude-sonnet-5-6", "claude-sonnet-5-6"]
 
+    def test_managed_websocket_later_turn_naming_the_opening_name_http_routes_elsewhere_is_not_answered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(
+                api_key="hashed-fixture-key",
+                aliases={"fast": "managed-group"},
+                router_settings={"model_group_alias": {"fast": "managed-backup"}},
+            ),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses?model=fast") as websocket:
+                turn_endings: Final = (
+                    _turn_ending(websocket, "managed-group", "one"),
+                    _turn_ending(websocket, "fast", "two"),
+                )
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert turn_endings == ("response.completed", "error")
+        assert sent_models == ["claude-sonnet-5-6"]
+
     def test_managed_websocket_alias_turns_hold_no_budget_beyond_the_sockets_own(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3534,6 +3561,40 @@ class TestResponsesWSFirstFrameModelAuth:
         assert turn_endings == ("response.completed", "response.completed", "response.completed")
         assert reserve.await_count == 1
         assert socket_hold == holds[0]
+
+    def test_managed_websocket_alias_turn_after_the_key_runs_out_of_budget_gets_the_budget_refusal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        caller: Final = UserAPIKeyAuth(
+            api_key="ws-alias-turn-over-budget-key", max_budget=1.0, aliases={"fast": "managed-group"}
+        )
+        _serve_managed_fallback(
+            monkeypatch,
+            caller,
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                first_turn: Final = _turn_ending(websocket, "managed-group", "one")
+                asyncio.run(
+                    ps.increment_spend_counters(token=caller.token, team_id=None, user_id=None, response_cost=2.0)
+                )
+                websocket.send_json({"type": "response.create", "model": "fast", "input": "two"})
+                refusal: Final = websocket.receive_json()
+            upstream_calls: Final = len(transport.calls)
+
+        assert first_turn == "response.completed"
+        assert refusal["type"] == "error"
+        assert refusal["status"] == litellm.budget_exceeded_status_code
+        assert "Budget has been exceeded" in refusal["error"]["message"]
+        assert upstream_calls == 1
 
     @pytest.mark.asyncio
     async def test_endpoint_enforces_auth_after_model_from_first_frame(self):

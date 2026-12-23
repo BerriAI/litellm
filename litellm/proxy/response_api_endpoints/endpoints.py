@@ -2633,13 +2633,13 @@ def _served_group(
     return resolve_model_group_alias(router_aliases, served) or served
 
 
-async def _turn_model_is_authorized(
+async def _turn_model_refusal(
     websocket: WebSocket,
     model: str,
     user_api_key_dict: UserAPIKeyAuth,
     caller_group_alias: Mapping[str, object],
     llm_router: Router | None,
-) -> bool:
+) -> ProxyException | None:
     routed: Final = resolve_model_group_alias(caller_group_alias, model) or model
     try:
         await _enforce_responses_ws_first_frame_model_auth(
@@ -2649,9 +2649,9 @@ async def _turn_model_is_authorized(
             llm_router=llm_router,
             sub_call=True,
         )
-    except Exception:  # noqa: BLE001  # the shared auth checks refuse with plain Exception too, and any refusal keeps the name off the socket
-        return False
-    return True
+    except Exception as refusal:  # noqa: BLE001  # the shared auth checks refuse with plain Exception too, and the turn answers with the refusal HTTP gives
+        return proxy_exception_from_route_error(refusal)
+    return None
 
 
 def _socket_model_check(
@@ -2671,15 +2671,16 @@ def _socket_model_check(
         else _served_group(opened_as, user_api_key_dict, caller_group_alias, router_aliases, llm_router)
     )
 
-    async def is_socket_model(name: str) -> bool:
-        if name == opened_as:
-            return True
+    async def is_socket_model(name: str) -> bool | ProxyException:
         if (
             group is None
             or _served_group(name, user_api_key_dict, caller_group_alias, router_aliases, llm_router) != group
         ):
             return False
-        return await _turn_model_is_authorized(websocket, name, user_api_key_dict, caller_group_alias, llm_router)
+        if name == opened_as:
+            return True
+        refusal: Final = await _turn_model_refusal(websocket, name, user_api_key_dict, caller_group_alias, llm_router)
+        return True if refusal is None else refusal
 
     return is_socket_model
 
