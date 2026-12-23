@@ -177,7 +177,7 @@ _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
-_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,7}|10000000")
+_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"0|[1-9][0-9]{0,6}|10000000")
 _CLAUDE_CODE_ENTRYPOINTS: Final = (
     "unknown",
     "local_projects",

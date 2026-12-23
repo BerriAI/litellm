@@ -48,7 +48,10 @@ CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER: Final = (
     f"{CLAUDE_CODE_BILLING_HEADER} cc_prompt_id=3f2b8c1e-9a4d-4e7f-b6c5-1d2e3f4a5b6c; "
     "cc_turn_origin=task_notification; cc_prompt_index=2; cc_turn_index=3;"
 )
-# Claude Code 2.1.299 sends a counter only while it is an integer from its floor up to 1e7 (read 2026-12-21)
+# Claude Code 2.1.299 sends cc_prompt_index from 0 and cc_turn_index from 1, each only as an integer up to 1e7 (read 2026-12-22)
+CLAUDE_CODE_FIRST_TURN_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=human; cc_prompt_index=0; cc_turn_index=1;"
+)
 CLAUDE_CODE_LAST_TURN_BILLING_HEADER: Final = (
     f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=human; cc_prompt_index=9999999; cc_turn_index=10000000;"
 )
@@ -3227,9 +3230,17 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             CLAUDE_CODE_GATEWAY_BILLING_HEADER,
             CLAUDE_CODE_SDK_BILLING_HEADER,
             CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER,
+            CLAUDE_CODE_FIRST_TURN_BILLING_HEADER,
             CLAUDE_CODE_LAST_TURN_BILLING_HEADER,
         ],
-        ids=["subagent", "gateway", "sdk-entrypoint", "first-party-turn-fields", "counters-at-claude-codes-cap"],
+        ids=[
+            "subagent",
+            "gateway",
+            "sdk-entrypoint",
+            "first-party-turn-fields",
+            "counters-at-claude-codes-floor",
+            "counters-at-claude-codes-cap",
+        ],
     )
     async def test_claude_code_billing_header_with_optional_fields_stays_out_of_the_scan(self, billing_header: str):
         handler: Final = AnthropicMessagesHandler()
@@ -3370,19 +3381,23 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
-    @pytest.mark.parametrize("card_number", ["10000001", "4111111111111111"], ids=["past-claude-codes-cap", "card"])
-    async def test_billing_header_counter_holding_a_card_number_is_scanned(self, counter_field: str, card_number: str):
+    @pytest.mark.parametrize(
+        "counter_value",
+        ["10000001", "4111111111111111", "0012345", "\u0661\u0662\u0663\u0664\u0665\u0666\u0667"],
+        ids=["past-claude-codes-cap", "card", "leading-zero", "non-ascii-digits"],
+    )
+    async def test_billing_header_counter_claude_code_never_sends_is_scanned(self, counter_field: str, counter_value: str):
         handler: Final = AnthropicMessagesHandler()
         data: Final = {
             "model": "claude-sonnet-4-5",
             "system": [
-                {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={card_number};"},
+                {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={counter_value};"},
                 {"type": "text", "text": "Be concise."},
             ],
             "messages": [{"role": "user", "content": "hello"}],
         }
 
-        await handler.process_input_messages(data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=card_number))
+        await handler.process_input_messages(data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=counter_value))
 
         assert data["system"] == [
             {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}=[BLOCKED];"},
