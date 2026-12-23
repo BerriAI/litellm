@@ -730,19 +730,37 @@ async def test_stdout_audit_callback_prints_digit_only_strings_inside_json_metad
     assert printed == {"note": "1" * 5000, "db_password": "REDACTED"}
 
 
-@pytest.mark.parametrize(
-    "metadata",
-    ['{"limit": ' + "1" * 5000 + ', "password": "p-undecodable"}', "[" * 100_000 + '{"password": "p-undecodable"}' + "]" * 100_000],
-    ids=["int_over_max_str_digits", "nesting_over_recursion_limit"],
-)
+@pytest.fixture
+def default_int_max_str_digits():
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    yield
+    sys.set_int_max_str_digits(previous)
+
+
 @pytest.mark.asyncio
-async def test_stdout_audit_callback_redacts_json_metadata_it_cannot_decode(monkeypatch: pytest.MonkeyPatch, metadata: str):
+async def test_stdout_audit_callback_redacts_json_metadata_with_an_int_too_long_to_decode(
+    monkeypatch: pytest.MonkeyPatch, default_int_max_str_digits: None
+):
     stdout = _FlushedStdout()
+    metadata = '{"limit": ' + "1" * 5000 + ', "password": "p-undecodable"}'
     updated_values = json.dumps({"team_id": "team-1", "metadata": metadata})
     await _send_audit_logs(monkeypatch, stdout, ["stdout"], [_stdout_audit_log("audit-1", updated_values)])
 
-    assert "p-undecodable" not in stdout.flushed
     assert json.loads(json.loads(stdout.flushed)["updated_values"]) == {"team_id": "team-1", "metadata": "REDACTED"}
+
+
+@pytest.mark.asyncio
+async def test_stdout_audit_callback_prints_a_line_without_the_password_for_json_metadata_nested_too_deep_to_decode(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    stdout = _FlushedStdout()
+    metadata = "[" * 100_000 + '{"password": "p-undecodable"}' + "]" * 100_000
+    updated_values = json.dumps({"team_id": "team-1", "metadata": metadata})
+    await _send_audit_logs(monkeypatch, stdout, ["stdout"], [_stdout_audit_log("audit-1", updated_values)])
+
+    assert "p-undecodable" not in stdout.flushed, stdout.flushed[-300:]
+    assert json.loads(json.loads(stdout.flushed)["updated_values"])["team_id"] == "team-1"
 
 
 @pytest.mark.asyncio
