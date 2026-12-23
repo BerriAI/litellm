@@ -99,8 +99,11 @@ def test_flex_request_on_azure_gpt_6_row_costs_less_than_standard(model: str, pr
 
 @pytest.mark.parametrize("model", AZURE_GPT_6_FLEX_ROWS)
 @pytest.mark.parametrize("prompt_tokens", [10_000, 300_000])
-def test_flex_12_hour_cache_write_on_azure_gpt_6_row_costs_more_than_default_ttl_write(model: str, prompt_tokens: int):
-    def flex_prompt_cost(write_details: CacheCreationTokenDetails) -> float:
+@pytest.mark.parametrize("service_tier", [None, "flex"])
+def test_12_hour_cache_write_on_azure_gpt_6_row_costs_more_than_default_ttl_write(
+    model: str, prompt_tokens: int, service_tier: str | None
+):
+    def prompt_cost(write_details: CacheCreationTokenDetails) -> float:
         usage = Usage(
             prompt_tokens=prompt_tokens,
             completion_tokens=0,
@@ -109,9 +112,11 @@ def test_flex_12_hour_cache_write_on_azure_gpt_6_row_costs_more_than_default_ttl
                 cache_creation_tokens=5_000, cache_creation_token_details=write_details
             ),
         )
-        return litellm.cost_per_token(model=model, usage_object=usage, service_tier="flex")[0]
+        return litellm.cost_per_token(model=model, usage_object=usage, service_tier=service_tier)[0]
 
-    default_ttl = flex_prompt_cost(CacheCreationTokenDetails(ephemeral_30m_input_tokens=5_000))
-    twelve_hour = flex_prompt_cost(CacheCreationTokenDetails(ephemeral_12h_input_tokens=5_000))
+    default_ttl = prompt_cost(CacheCreationTokenDetails(ephemeral_30m_input_tokens=5_000))
+    twelve_hour = prompt_cost(CacheCreationTokenDetails(ephemeral_12h_input_tokens=5_000))
 
-    assert twelve_hour > default_ttl, f"{model} bills a Flex 12 hour cache write at the default TTL write rate"
+    assert twelve_hour > default_ttl, (
+        f"{model} bills a 12 hour cache write at the default TTL write rate on tier {service_tier}"
+    )
