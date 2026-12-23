@@ -173,6 +173,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
 from litellm.proxy.common_utils.sse_keepalive import (
     wrap_passthrough_sse_bytes_with_keepalive_pings,
 )
+from litellm.proxy.common_utils.switched_route import SwitchedRoute
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ResponsesWebSocketClose
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
     ROUTER_RESERVED_METADATA_FIELDS,
@@ -282,10 +283,29 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
     )
 
 
+def _invalid_request_body(reason: object) -> ProxyException:
+    return ProxyException(
+        message=f"Invalid JSON payload: {reason}",
+        type="invalid_request_error",
+        param="request_body",
+        code=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+def _python_literal_or_json(body: str) -> object:
+    try:
+        return _DECODED_JSON.validate_python(ast.literal_eval(body))
+    except Exception:
+        try:
+            return _DECODED_JSON.validate_python(json.loads(body))
+        except json.JSONDecodeError as error:
+            raise _invalid_request_body(error) from error
+
+
 def _request_body_fields(parsed: object) -> Mapping[str, object]:
     fields: Final = as_str_mapping(parsed)
     if fields is None:
-        raise TypeError(f"unsupported operand type(s) for |: '{type(parsed).__name__}' and 'dict'")
+        raise _invalid_request_body("expected an object")
     return fields
 
 
@@ -365,16 +385,7 @@ async def _adapter_request_fields(request: Request, litellm_call_id: str) -> Map
     if parses_request_body_like_route():
         return {**JSON_OBJECT.validate_python(await _read_request_body(request)), "litellm_call_id": litellm_call_id}
     body_str: Final = (await request.body()).decode()
-    try:
-        return {
-            **_request_body_fields(_DECODED_JSON.validate_python(ast.literal_eval(body_str))),
-            "litellm_call_id": litellm_call_id,
-        }
-    except Exception:
-        return {
-            **_request_body_fields(_DECODED_JSON.validate_python(json.loads(body_str))),
-            "litellm_call_id": litellm_call_id,
-        }
+    return {**_request_body_fields(_python_literal_or_json(body_str)), "litellm_call_id": litellm_call_id}
 
 
 async def chat_completion_pass_through_endpoint(
@@ -4639,7 +4650,10 @@ class SafeRouteAdder:
         return tuple(
             route
             for route in app.routes
-            if isinstance(route, Route) and route.path == path and not wanted.isdisjoint(route.methods or ())
+            if isinstance(route, Route)
+            and route.path == path
+            and not wanted.isdisjoint(route.methods or ())
+            and not (isinstance(route, SwitchedRoute) and route.switched_off)
         )
 
     @staticmethod

@@ -2479,7 +2479,38 @@ _ANTHROPIC_SERVER_TOOL_FIELDS: Final = MappingProxyType(
         "text_editor_code_execution_tool_result_error": ("error_code", "error_message"),
     }
 )
+_ANTHROPIC_CLIENT_TOOL_TYPES: Final = ("tool_use", "tool_result", "search_result")
 _ANTHROPIC_DOCUMENT: Final = TypeAdapter(AnthropicMessagesDocumentParam)
+
+
+def _is_anthropic_tool_or_document_block(block: Mapping[str, object]) -> bool:
+    block_type: Final = block.get("type")
+    return (
+        block_type in _ANTHROPIC_CLIENT_TOOL_TYPES
+        or block_type == "document"
+        or (isinstance(block_type, str) and block_type in _ANTHROPIC_SERVER_TOOL_FIELDS)
+    )
+
+
+def _count_single_content_block(
+    block: Mapping[str, object],
+    count_function: TokenCounterFunction,
+    use_default_image_token_count: bool,
+    pdf_pricing: PdfPagePricing,
+    *,
+    media_models: Sequence[str],
+) -> int:
+    try:
+        return _count_content_list(
+            count_function,
+            cast(list[AnthropicMessagesTextParam], [block]),  # cast-ok: _count_content_list checks each block's type
+            use_default_image_token_count,
+            None,
+            pdf_pricing,
+            media_models=media_models,
+        )
+    except UnsupportedContentTypeError as e:
+        raise ValueError(str(e)) from e
 
 
 def _count_anthropic_content(
@@ -2544,14 +2575,24 @@ def _count_anthropic_content(
                     and field_name == "content"
                     and (field_mapping := as_str_mapping(content[field_name])) is not None
                 ):
-                    tokens += _count_anthropic_content(
-                        field_mapping,
-                        count_function,
-                        use_default_image_token_count,
-                        default_token_count,
-                        pdf_pricing,
-                        _content_depth=_content_depth + 1,
-                        media_models=media_models,
+                    tokens += (
+                        _count_anthropic_content(
+                            field_mapping,
+                            count_function,
+                            use_default_image_token_count,
+                            default_token_count,
+                            pdf_pricing,
+                            _content_depth=_content_depth + 1,
+                            media_models=media_models,
+                        )
+                        if _is_anthropic_tool_or_document_block(field_mapping)
+                        else _count_single_content_block(
+                            field_mapping,
+                            count_function,
+                            use_default_image_token_count,
+                            pdf_pricing,
+                            media_models=media_models,
+                        )
                     )
                 else:
                     tokens += count_function(str(field_value))
@@ -2588,6 +2629,16 @@ def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCo
     """Anthropic tool-search pointer to a deferred tool, whose definition the ``tools`` param already counts."""
     tool_name: Final = str(c.get("tool_name") or "")
     return count_function(tool_name) if tool_name else 0
+
+
+def _count_reasoning_item(item: Mapping[str, object], count_function: TokenCounterFunction) -> int:
+    """Counts what the Responses bridge sends for the item, its ``text`` or else the whole item as a string."""
+    return count_function(str(item.get("text", item)))
+
+
+_TEXT_ONLY_BLOCK_COUNTERS: Final[Mapping[str, Callable[[Mapping[str, object], TokenCounterFunction], int]]] = (
+    MappingProxyType({"tool_reference": _count_tool_reference_block, "reasoning": _count_reasoning_item})
+)
 
 
 def messages_contain_input_audio_content_blocks(messages: object) -> bool:
@@ -2682,9 +2733,7 @@ def _count_content_list(
                     use_default_image_token_count,
                     pdf_pricing,
                 )
-            elif (
-                c["type"] in ("tool_use", "tool_result", "search_result") or c["type"] in _ANTHROPIC_SERVER_TOOL_FIELDS
-            ):
+            elif c["type"] in _ANTHROPIC_CLIENT_TOOL_TYPES or c["type"] in _ANTHROPIC_SERVER_TOOL_FIELDS:
                 num_tokens += _count_anthropic_content(
                     c,
                     count_function,
@@ -2693,8 +2742,8 @@ def _count_content_list(
                     pdf_pricing,
                     media_models=media_models,
                 )
-            elif c["type"] == "tool_reference":
-                num_tokens += _count_tool_reference_block(c, count_function)
+            elif (count_block := _TEXT_ONLY_BLOCK_COUNTERS.get(c["type"])) is not None:
+                num_tokens += count_block(c, count_function)
             elif (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
                 num_tokens += _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))
             elif c["type"] == "input_audio":
