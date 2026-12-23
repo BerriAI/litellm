@@ -714,7 +714,8 @@ def test_a_request_body_cannot_name_a_stored_credential_without_an_admin_opt_in(
 ) -> None:
     """Stored credentials are proxy-wide, so naming one in a body would run a plain key's call on another
     team's provider key. Which deployment serves a call is settled only after auth, through aliases,
-    fallbacks and URL models, so even the credential the requested model already uses needs the opt-in."""
+    fallbacks and URL models, so even the credential the requested model already uses needs the proxy-wide
+    opt-in."""
     router: Final = _credential_router(("unpinned", {}), ("pinned", {"litellm_credential_name": "team-b-key"}))
 
     with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
@@ -727,27 +728,32 @@ def test_a_request_body_cannot_name_a_stored_credential_without_an_admin_opt_in(
         )
 
 
-@pytest.mark.parametrize(
-    "general_settings, deployment_params",
-    [
-        ({"allow_client_side_credentials": True}, {}),
-        ({}, {"configurable_clientside_auth_params": ["litellm_credential_name"]}),
-    ],
-    ids=["proxy_wide", "deployment"],
-)
-def test_an_admin_opt_in_lets_a_request_body_name_any_stored_credential(
-    general_settings: Mapping[str, object], deployment_params: Mapping[str, object]
-) -> None:
+def test_the_proxy_wide_opt_in_lets_a_request_body_name_any_stored_credential() -> None:
     assert (
         is_request_body_safe(
-            request_body={"model": "opted-in", "litellm_credential_name": "team-b-key"},
-            general_settings=general_settings,
-            llm_router=_credential_router(("opted-in", deployment_params)),
-            model="opted-in",
+            request_body={"model": "unpinned", "litellm_credential_name": "team-b-key"},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=_credential_router(("unpinned", {})),
+            model="unpinned",
             route="/v1/chat/completions",
         )
         is True
     )
+
+
+def test_a_deployment_opt_in_does_not_let_a_request_body_name_a_stored_credential() -> None:
+    """A key's aliases and fallbacks can move the request off the opted-in deployment after this check, so
+    only the proxy-wide switch lets a request name a stored credential."""
+    with pytest.raises(ValueError, match=r"requires `general_settings\.allow_client_side_credentials = true`"):
+        is_request_body_safe(
+            request_body={"model": "opted-in", "litellm_credential_name": "team-b-key"},
+            general_settings={},
+            llm_router=_credential_router(
+                ("opted-in", {"configurable_clientside_auth_params": ["litellm_credential_name"]})
+            ),
+            model="opted-in",
+            route="/v1/chat/completions",
+        )
 
 
 @pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))

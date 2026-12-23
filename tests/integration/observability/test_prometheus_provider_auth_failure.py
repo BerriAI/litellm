@@ -302,30 +302,10 @@ def config(directory: Path, upstream: Wire) -> Path:
             },
             "model_info": {"id": identity("caller-credential")},
         },
-        {
-            "model_name": name("caller-credential-name"),
-            "litellm_params": {
-                "model": f"openai/{HEALTHY}",
-                "api_base": api_base,
-                "litellm_credential_name": f"deployment-key-{RUN}",
-                "configurable_clientside_auth_params": ["litellm_credential_name"],
-            },
-            "model_info": {"id": identity("caller-credential-name")},
-        },
     ]
     configuration["credential_list"] = [
         *configuration.get("credential_list", []),
         {"credential_name": f"m365-obo-{RUN}", "credential_values": {**TOKEN_EXCHANGE_SETTINGS}, "credential_info": {}},
-        {
-            "credential_name": f"deployment-key-{RUN}",
-            "credential_values": {"api_key": "sk-deployment-credential-caller-credential-name"},
-            "credential_info": {},
-        },
-        {
-            "credential_name": f"revoked-key-{RUN}",
-            "credential_values": {"api_key": REVOKED_STORED_KEY},
-            "credential_info": {},
-        },
     ]
     configuration["guardrails"] = [
         {
@@ -388,6 +368,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
 
 
 def opted_in_config(directory: Path, upstream: Wire) -> Path:
+    api_base: Final = f"{upstream.url}/v1"
     configuration: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     configuration["model_list"] = [
         *configuration["model_list"],
@@ -396,6 +377,28 @@ def opted_in_config(directory: Path, upstream: Wire) -> Path:
             for route, inside_extra_body in CALLER_AZURE_CELLS
         ),
         bedrock_deployment("proxy-wide-caller-bedrock-endpoint", {}),
+        {
+            "model_name": name("caller-credential-name"),
+            "litellm_params": {
+                "model": f"openai/{HEALTHY}",
+                "api_base": api_base,
+                "litellm_credential_name": f"deployment-key-{RUN}",
+            },
+            "model_info": {"id": identity("caller-credential-name")},
+        },
+    ]
+    configuration["credential_list"] = [
+        *configuration.get("credential_list", []),
+        {
+            "credential_name": f"deployment-key-{RUN}",
+            "credential_values": {"api_key": "sk-deployment-credential-caller-credential-name"},
+            "credential_info": {},
+        },
+        {
+            "credential_name": f"revoked-key-{RUN}",
+            "credential_values": {"api_key": REVOKED_STORED_KEY},
+            "credential_info": {},
+        },
     ]
     configuration["general_settings"]["allow_client_side_credentials"] = True
     configuration["litellm_settings"]["callbacks"] = ["prometheus"]
@@ -620,7 +623,10 @@ def test_a_provider_401_on_an_api_key_the_caller_sent_stays_out_of_the_deploymen
     assert deployment_series(samples) - before == frozenset(), recorded(samples, requested_model=name("caller-api-key"))
 
 
-def test_a_provider_401_on_a_stored_credential_the_caller_names_leaves_a_healthy_deployment_healthy(rig: Rig) -> None:
+def test_a_provider_401_on_a_stored_credential_the_caller_names_leaves_a_healthy_deployment_healthy(
+    opted_in: Rig,
+) -> None:
+    rig: Final = opted_in
     cell: Final = "caller-credential-name"
     rig.upstream.drain()
     assert send(rig.gateway, cell).status_code == 200

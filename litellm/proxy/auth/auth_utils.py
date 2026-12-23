@@ -928,6 +928,13 @@ def client_side_s3_bucket_check(general_settings: Mapping[str, object]) -> Calla
 
 
 def _banned_param_error(param: str) -> ValueError:
+    if param == STORED_CREDENTIAL_PARAM:
+        return ValueError(
+            f"Rejected Request: {param} is not allowed in request body. Naming a stored credential in a request "
+            "requires `general_settings.allow_client_side_credentials = true` in your proxy config.yaml, since a "
+            "per-deployment opt-in cannot follow the aliases and fallbacks that pick the serving deployment after "
+            "this check."
+        )
     setting: Final = _PROXY_ALLOWLIST_SETTING_BY_PARAM.get(param)
     team_hint: Final = (
         f" or in the team's `metadata.{TEAM_S3_BUCKET_ALLOWLIST_METADATA_KEY}`"
@@ -1016,6 +1023,8 @@ def _check_banned_params(
             # Proxy-wide opt-in: every banned param is permitted, exit
             # entirely so the rest of the loop doesn't waste work.
             return
+        if param == STORED_CREDENTIAL_PARAM:
+            raise _banned_param_error(param)
         if (
             setting := _PROXY_ALLOWLIST_SETTING_BY_PARAM.get(param)
         ) is not None and _ClientSideStorageAllowlist.model_validate(general_settings).admits(setting, body[param]):
