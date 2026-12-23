@@ -17502,6 +17502,58 @@ def test_openai_compatible_provider_sends_its_own_key_when_the_openai_key_is_als
     assert route.calls.last.request.headers["authorization"] == "Bearer cerebras-value"
 
 
+@pytest.mark.parametrize("openai_base_variable", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+@pytest.mark.parametrize(
+    "call_xinference",
+    [
+        lambda: litellm.completion(model="xinference/some-model", messages=[{"role": "user", "content": "ping"}]),
+        lambda: litellm.text_completion(model="xinference/some-model", prompt="ping"),
+        lambda: litellm.speech(model="xinference/some-model", input="ping", voice="alloy"),
+        lambda: litellm.transcription(
+            model="xinference/some-model", file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav")
+        ),
+    ],
+    ids=["chat", "text-completion", "speech", "transcription"],
+)
+def test_xinference_without_its_own_base_or_key_still_follows_the_openai_base_without_the_openai_key(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    call_xinference: Callable[[], object],
+    openai_base_variable: str,
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv(openai_base_variable, "https://shared-gateway.internal/v1")
+    route: Final = respx_mock.route(host="shared-gateway.internal").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    call_xinference()
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer stub-xinference-key"]]
+
+
+def test_two_spellings_of_the_caller_authorization_header_both_reach_a_provider_without_a_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model="nvidia_nim/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+        extra_headers={"authorization": "Bearer first-caller-value", "Authorization": "Bearer second-caller-value"},
+    )
+
+    assert [sorted(call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ["Bearer first-caller-value", "Bearer second-caller-value"]
+    ]
+
+
 def test_xinference_key_goes_to_the_xinference_base_not_the_openai_one(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):

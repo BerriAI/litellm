@@ -2571,8 +2571,16 @@ def _complete_aiohttp_openai(
     )
 
 
-def _xinference_api_base(api_base: str | None) -> str:
-    return api_base or litellm.api_base or get_secret_str("XINFERENCE_API_BASE") or "http://127.0.0.1:9997/v1"
+def _xinference_api_base(api_base: str | None, follows_openai_base: bool = False) -> str:
+    own_api_base: Final = api_base or litellm.api_base or get_secret_str("XINFERENCE_API_BASE")
+    if own_api_base:
+        return own_api_base
+    openai_api_base: Final = (
+        get_secret_str("OPENAI_BASE_URL") or get_secret_str("OPENAI_API_BASE")
+        if follows_openai_base and not get_secret_str("XINFERENCE_API_KEY")
+        else None
+    )
+    return openai_api_base or "http://127.0.0.1:9997/v1"
 
 
 def _openai_key_fallback(custom_llm_provider: str | None) -> str | None:
@@ -2664,7 +2672,9 @@ def _complete_custom_openai(
 
     # for deepinfra/perplexity/anyscale/groq/friendliai we check in get_llm_provider and pass in the api base from there
     api_base = (
-        _xinference_api_base(api_base) if custom_llm_provider == "xinference" else _resolve_openai_api_base(api_base)
+        _xinference_api_base(api_base, follows_openai_base=True)
+        if custom_llm_provider == "xinference"
+        else _resolve_openai_api_base(api_base)
     )
     if oauth_token is None and (missing_key_error := _missing_provider_key_error(ctx)) is not None:
         raise missing_key_error
@@ -8027,7 +8037,7 @@ def transcription(
         ) is not None:
             raise missing_key_error
         api_base = (
-            _xinference_api_base(api_base)
+            _xinference_api_base(api_base, follows_openai_base=True)
             if custom_llm_provider == "xinference"
             else api_base
             or litellm.api_base
@@ -8353,7 +8363,7 @@ def speech(
                 llm_provider=custom_llm_provider,
             )
         api_base = (
-            _xinference_api_base(api_base)
+            _xinference_api_base(api_base, follows_openai_base=True)
             if custom_llm_provider == "xinference"
             else api_base  # for deepinfra/perplexity/anyscale/groq/friendliai we check in get_llm_provider and pass in the api base from there
             or litellm.api_base
