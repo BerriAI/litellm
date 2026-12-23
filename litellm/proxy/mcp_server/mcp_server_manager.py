@@ -3037,7 +3037,7 @@ class MCPServerManager:
         try:
             finished, _ = await asyncio.wait({listing}, timeout=MCP_HEALTH_CHECK_TIMEOUT)
         except asyncio.CancelledError:
-            listing.cancel()
+            self._abandon_initialize_listing(listing)
             raise
         if not finished:
             self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
