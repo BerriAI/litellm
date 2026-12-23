@@ -8832,7 +8832,12 @@ def _uncached_catalog_model_info_base(
     return _look_up_model_info(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)
 
 
-cached_catalog_model_info_base: Final = VersionCached(_uncached_catalog_model_info_base, maxsize=MODEL_INFO_CACHE_SIZE)
+_cached_catalog_model_info_base: Final = VersionCached(_uncached_catalog_model_info_base, maxsize=MODEL_INFO_CACHE_SIZE)
+
+
+def cached_catalog_model_info_base(model: str, custom_llm_provider: str | None = None) -> ModelInfoBase:
+    looked_up: Final = _cached_catalog_model_info_base(model=model, custom_llm_provider=custom_llm_provider)
+    return cast(ModelInfoBase, looked_up.value if isinstance(looked_up, FailedLookup) else looked_up)
 
 
 def _uncached_get_catalog_model_info(
