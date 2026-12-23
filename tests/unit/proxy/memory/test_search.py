@@ -1,0 +1,210 @@
+import json
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from typing import Final
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+
+import litellm
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy._types import LiteLLM_TeamMembership, LiteLLM_TeamTableCachedObj, LiteLLM_UserTable, UserAPIKeyAuth
+from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata, router_embedder
+from litellm.proxy.memory.search import MemoryVectors, embed, s3, space_tag
+from litellm.router import Router
+from litellm.types.router import AllowedModelRegion
+from tests.unit.llms.anthropic.messages.conftest import ProxyAuthState
+
+
+@pytest.mark.parametrize("region", ("eu", "us", None))
+@pytest.mark.asyncio
+async def test_memory_embeddings_use_the_callers_region_after_hooks(region: AllowedModelRegion | None) -> None:
+    caller: Final = UserAPIKeyAuth(allowed_model_region=region)
+    hooks: Final = MagicMock()
+    hooks.pre_call_hook = AsyncMock(return_value={"model": "embed", "input": ["note"], "metadata": {}})
+    router: Final = MagicMock()
+    router.aembedding = AsyncMock(return_value=MagicMock())
+    router.aembedding.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
+
+    assert await embed("note", router_embedder(router, "embed", caller, hooks)) == (1.0,)
+    sent: Final = router.aembedding.await_args.kwargs
+    if region is None:
+        assert "allowed_model_region" not in sent
+    else:
+        assert sent["allowed_model_region"] == region
+
+
+@pytest.mark.asyncio
+async def test_memory_uses_the_configured_index_and_filters_by_space(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "memory_s3_vector_index", "example-memory:facts")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
+    tag: Final = space_tag("personal", "one")
+    assert tag != space_tag("team", "one")
+    assert tag != space_tag("personal", "two")
+
+    class TestVectors(MemoryVectors):
+        async def _sign_and_execute_request(
+            self, method: str, url: str, data: str | None = None, headers: dict[str, str] | None = None
+        ) -> httpx.Response:
+            body = json.loads(data or "{}")
+            assert body["vectorBucketName"] == "example-memory" and body["indexName"] == "facts"
+            policy = json.loads(self._effective_web_identity_session_policy_document)
+            assert set(policy["Statement"][0]["Action"]) == {
+                "s3vectors:PutVectors",
+                "s3vectors:QueryVectors",
+                "s3vectors:GetVectors",
+                "s3vectors:DeleteVectors",
+            }
+            if "filter" not in body:
+                raise httpx.ReadTimeout("Unavailable")
+            assert body["filter"] == {"space": {"$in": [tag]}}
+            return httpx.Response(
+                200, json={"vectors": [{"key": "match", "distance": 0.1}]}, request=httpx.Request(method, url)
+            )
+
+    result = await s3(
+        "QueryVectors", {"filter": {"space": {"$in": [tag]}}, "queryVector": {"float32": [1.0]}}, client=TestVectors
+    )
+    assert result and result.vectors[0].key == "match"
+    assert await s3("QueryVectors", {"queryVector": {"float32": [1.0]}}, client=TestVectors) is None
+
+
+def test_memory_spend_inherits_tags_once() -> None:
+    auth: Final = UserAPIKeyAuth(metadata={"tags": ["release"]}, team_metadata={"tags": ["mobile", "release"]})
+    assert embedding_spend_metadata(auth)["tags"] == ["release", "mobile"]
+
+
+_EMBED: Final = "memory-embed"
+_MEMBER: Final = (
+    LiteLLM_UserTable(user_id="user-1", teams=["t-1"]),
+    LiteLLM_TeamMembership(user_id="user-1", team_id="t-1"),
+)
+
+
+@pytest.mark.parametrize(
+    ("caller", "rows", "embedded"),
+    (
+        (UserAPIKeyAuth(api_key="key-ok", user_id="user-1", spend=0.5, max_budget=1.0), (), True),
+        (UserAPIKeyAuth(api_key="key-spent", user_id="user-1", spend=2.0, max_budget=1.0), (), False),
+        (
+            UserAPIKeyAuth(api_key="key-team", user_id="user-1", team_id="t-1"),
+            (LiteLLM_TeamTableCachedObj(team_id="t-1", models=[_EMBED], spend=2.0, max_budget=1.0), *_MEMBER),
+            False,
+        ),
+        (
+            UserAPIKeyAuth(api_key="key-team", user_id="user-1", team_id="t-1"),
+            (LiteLLM_TeamTableCachedObj(team_id="t-1", models=[_EMBED], spend=0.5, max_budget=1.0), *_MEMBER),
+            True,
+        ),
+        (
+            UserAPIKeyAuth(api_key="key-traced", user_id="user-1", team_id="t-1"),
+            (
+                LiteLLM_TeamTableCachedObj(team_id="t-1", models=[_EMBED], metadata={"require_trace_id": True}),
+                *_MEMBER,
+            ),
+            True,
+        ),
+        (UserAPIKeyAuth(api_key="key-other", user_id="user-1", models=["chat-only"]), (), False),
+    ),
+    ids=(
+        "within-budget",
+        "key-budget-spent",
+        "team-budget-spent",
+        "team-within-budget",
+        "team-requires-trace-id",
+        "model-not-allowed",
+    ),
+)
+@pytest.mark.asyncio
+async def test_memory_embeds_only_for_callers_the_embeddings_route_would_serve(
+    proxy_auth_state: ProxyAuthState,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: UserAPIKeyAuth,
+    rows: tuple[LiteLLM_TeamTableCachedObj | LiteLLM_UserTable | LiteLLM_TeamMembership, ...],
+    embedded: bool,
+) -> None:
+    from litellm.proxy.memory import scoped
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": _EMBED,
+                "litellm_params": {"model": "openai/embed", "api_key": "placeholder", "input_cost_per_token": 0.001},
+            }
+        ]
+    )
+    provider: Final = AsyncMock(return_value=MagicMock())
+    provider.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
+    monkeypatch.setattr(router, "aembedding", provider)
+    proxy_auth_state.serve(router)
+    proxy_auth_state.seed(*rows)
+    monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
+    monkeypatch.setattr(litellm, "memory_embedding_model", _EMBED)
+
+    store: Final = await scoped.store_for(caller.model_copy(update={"request_route": "/v1/memory"}))
+
+    assert await embed("note", store.encode) == ((1.0,) if embedded else ())
+    assert provider.await_count == (1 if embedded else 0)
+
+
+@pytest.mark.parametrize(
+    ("allowed", "shared", "limits"),
+    (
+        (False, False, {"replacement": 1}),
+        (True, False, {"replacement": 1}),
+        (True, True, {_EMBED: 1}),
+        (True, True, {_EMBED: 100, "replacement": 1}),
+    ),
+    ids=("denied", "separate", "shared", "stricter-alias"),
+)
+@pytest.mark.asyncio
+async def test_memory_checks_the_model_selected_by_a_hook(
+    proxy_auth_state: ProxyAuthState,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed: bool,
+    shared: bool,
+    limits: Mapping[str, int],
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook
+    from litellm.proxy.hooks.parallel_request_limiter_v3_native import native_parallel_request_limiter
+    from litellm.proxy.memory import scoped
+    from litellm.proxy.utils import hash_token
+
+    class ReplaceModel(CustomLogger):
+        async def async_pre_call_hook(self, data: Mapping[str, object], **kwargs: object) -> Mapping[str, object]:
+            return {**data, "model": "replacement"}
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/embed", "api_key": "placeholder"}}
+            for name in (_EMBED, "replacement")
+        ]
+    )
+    provider: Final = AsyncMock(return_value=MagicMock())
+    provider.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
+    monkeypatch.setattr(router, "aembedding", provider)
+    proxy_auth_state.serve(router)
+    logging: Final = proxy_server.proxy_logging_obj
+    limiter: Final = ParallelRequestLimiterHook(
+        internal_usage_cache=logging.internal_usage_cache,
+        time_provider=lambda: datetime(2026, 1, 1, tzinfo=timezone.utc),
+        model_group_resolver=lambda name: _EMBED if shared and name == "replacement" else None,
+    )
+    monkeypatch.setitem(logging.proxy_hook_mapping, "parallel_request_limiter", limiter)
+    monkeypatch.setattr(litellm, "callbacks", [ReplaceModel(), native_parallel_request_limiter(limiter)])
+    monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
+    monkeypatch.setattr(litellm, "memory_embedding_model", _EMBED)
+    caller: Final = UserAPIKeyAuth(
+        user_id="user-1",
+        api_key=hash_token("memory-test"),
+        models=[_EMBED, "replacement"] if allowed else [_EMBED],
+        request_route="/v1/memory",
+        metadata={"model_rpm_limit": limits},
+    )
+    store: Final = await scoped.store_for(caller)
+
+    assert await embed("note", store.encode) == ((1.0,) if allowed else ())
+    assert await embed("another", store.encode) == ()
+    assert [call.kwargs["model"] for call in provider.await_args_list] == (["replacement"] if allowed else [])

@@ -53,6 +53,7 @@ from litellm.llms.base_llm.auth.token_exchange import JwtBearerTokenExchangeEngi
 from litellm.llms.base_llm.auth.types import MintedToken
 from litellm.llms.custom_httpx.accept_encoding import ACCEPT_ENCODING_HEADER
 from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_trace_config
+from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks
 from litellm.llms.custom_httpx.http2_connection_spread import AsyncHTTP2ConnectionSpread
 from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connections_on_graceful_goaway
 from litellm.types.llms.custom_http import *
@@ -1953,6 +1954,7 @@ class HTTPHandler:
             cookies=blocked_cookie_jar(),
             follow_redirects=self.follow_redirects,
             http2=use_http2,
+            event_hooks=first_output_deadline_hooks(),
         )
 
     @property
@@ -2408,9 +2410,17 @@ def get_async_httpx_client(
         shared_session=shared_session,
         expected_keepalive_timeout=effective_keepalive_timeout,
     )
-    _shared_session_key_part: Final = f"shared_session_{id(_session_in_use)}" if _session_in_use is not None else ""
+    _transport_key_part: Final = "" if AsyncHTTPHandler.should_use_aiohttp_transport() else "aiohttp_transport_off"
+    _shared_session_key_part: Final = (
+        f"shared_session_{id(_session_in_use)}" if _session_in_use is not None and not _transport_key_part else ""
+    )
     _cache_key_name: Final = (
-        "async_httpx_client" + _params_key_name + _keepalive_key_part + _shared_session_key_part + llm_provider
+        "async_httpx_client"
+        + _params_key_name
+        + _keepalive_key_part
+        + _transport_key_part
+        + _shared_session_key_part
+        + llm_provider
     )
 
     # Lazily initialize the global in-memory client cache to avoid relying on

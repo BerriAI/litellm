@@ -1801,3 +1801,23 @@ async def test_streaming_responses_are_mirrored_as_non_streaming_requests(
     assert json.loads(primary.calls.last.request.content)["stream"] is True
     assert not json.loads(shadow.calls.last.request.content).get("stream", False)
     assert json.loads(shadow.calls.last.request.content)["temperature"] == 0.2
+
+
+@pytest.mark.asyncio
+async def test_a_mirrored_call_does_not_carry_the_caller_s_otel_span_from_either_metadata_bucket(
+    recording_logger: _RecordingLogger,
+) -> None:
+    span: Final = threading.Lock()
+    router: Final = Router(model_list=_streaming_model_list("shadow-b"))
+    await router.acompletion(
+        model="primary-model",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="pong",
+        metadata={"litellm_parent_otel_span": span},
+        litellm_metadata={"litellm_parent_otel_span": span},
+    )
+    await _wait_for_shadow_successes(recording_logger, expected=1)
+
+    shadow_params: Final = recording_logger.shadow_successes()[0]["litellm_params"]
+    assert shadow_params["metadata"].get("litellm_parent_otel_span") is not span
+    assert shadow_params["litellm_metadata"]["litellm_parent_otel_span"] is not span

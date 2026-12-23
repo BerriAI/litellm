@@ -493,6 +493,7 @@ class PreRoutingStrategies:
         self._register(self.quality, deployment, router, "Quality-router", replace_existing=replace_existing)
 
     def _init_switchyard_router(self, deployment: Deployment, *, replace_existing: bool = False) -> None:
+        from litellm.router_strategy.savings_baseline import resolve_baseline
         from litellm.router_strategy.switchyard_router.config import SwitchyardRouterConfig, build_algorithm
         from litellm.router_strategy.switchyard_router.switchyard_router import SwitchyardRouter
         from litellm.types.decisions import OpenAIDecisionResponse
@@ -515,7 +516,19 @@ class PreRoutingStrategies:
                 raise TypeError("Switchyard decision judge must return an OpenAI-shaped decision response")
             return result
 
-        router: Final = SwitchyardRouter(deployment.model_name, config, build_algorithm(config), complete_judge, decide)
+        def baseline_version() -> object:
+            registry: Final = ctx.registry()  # pyright: ignore[reportAttributeAccessIssue, reportAny]  # see above
+            return registry.version, registry.prices_version  # pyright: ignore[reportAny]  # see above
+
+        router: Final = SwitchyardRouter(
+            deployment.model_name,
+            config,
+            build_algorithm(config),
+            complete_judge,
+            decide,
+            lambda capable: resolve_baseline(ctx, (capable,)),  # pyright: ignore[reportArgumentType]  # the core's RoutingContext
+            baseline_version,
+        )
         self._register(self.switchyard, deployment, router, "Switchyard", replace_existing=replace_existing)
 
     def _init_adaptive_router(self, deployment: Deployment) -> None:
