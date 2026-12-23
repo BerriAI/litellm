@@ -1,5 +1,6 @@
 """Turns a LiteLLM credential into what one scan needs. Only this module knows the credential's key names."""
 
+import asyncio
 import json
 import sys
 from collections.abc import Awaitable, Callable, Mapping
@@ -77,7 +78,12 @@ async def environment(source: DiscoverySource, lookup: Lookup) -> Mapping[str, s
     values: Final = credential.credential_values
     selected: Final = {variable: _value(values, key) for key, variable in _REQUIRED[source.provider]}
     if source.provider == "vertex_ai":
-        return {name: _service_account(value) for name, value in selected.items()}
+        try:
+            # A key saved as a file path is read from disk, which can stall.
+            async with timeout(_LOOKUP_SECONDS):
+                return {name: await asyncio.to_thread(_service_account, value) for name, value in selected.items()}
+        except asyncio.TimeoutError:
+            raise Unavailable from None
     if source.provider == "aws_agentcore" and values.get("aws_session_token") not in (None, ""):
         return {**selected, "AWS_SESSION_TOKEN": _value(values, "aws_session_token")}
     return selected
