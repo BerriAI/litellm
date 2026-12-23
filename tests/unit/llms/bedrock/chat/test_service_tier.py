@@ -6,6 +6,7 @@ import json
 from typing import Final
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 import litellm
@@ -350,6 +351,59 @@ def test_completion_refuses_unmapped_service_tier_before_calling_bedrock(model: 
     assert error.value.status_code == 400
     assert "service_tier='ultrafast'" in error.value.message
     client.post.assert_not_called()
+
+
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+_CONVERSE_ULTRAFAST_RESPONSE: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "{}"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+    "serviceTier": {"type": "ultrafast"},
+}
+
+
+@pytest.mark.parametrize(
+    "converse_only_params",
+    [{"tools": [_WEATHER_TOOL]}, {"response_format": {"type": "json_object"}}],
+    ids=["tools", "json_object"],
+)
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_completion_sends_ultrafast_on_converse_for_a_model_priced_for_it(
+    converse_only_params: dict[str, object], drop_params: bool, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key-id")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-access-key")
+    model: Final = "global.openai.gpt-6.2-astra"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {**litellm.model_cost[model], "input_cost_per_token_ultrafast": 2e-06, "output_cost_per_token_ultrafast": 2e-05},
+    )
+    client: Final = MagicMock(spec=HTTPHandler)
+    client.post.return_value = httpx.Response(
+        200, json=_CONVERSE_ULTRAFAST_RESPONSE, request=httpx.Request("POST", "https://bedrock.test/converse")
+    )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/{model}",
+        messages=[{"role": "user", "content": "What is the weather in Paris? Answer in json."}],
+        service_tier="ultrafast",
+        drop_params=drop_params,
+        aws_region_name="us-east-1",
+        client=client,
+        **converse_only_params,
+    )
+
+    assert response.service_tier == "ultrafast"
+    request: Final = client.post.call_args.kwargs
+    assert request["url"].endswith("/converse"), request["url"]
+    assert json.loads(request["data"])["serviceTier"] == {"type": "ultrafast"}
 
 
 # Tests for service_tier in response

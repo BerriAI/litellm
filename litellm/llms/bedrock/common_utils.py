@@ -1781,7 +1781,7 @@ def bedrock_service_tier_name(requested_tier: str) -> str:
     return _BEDROCK_SERVICE_TIER_ALIASES.get(tier, tier)
 
 
-def bedrock_runtime_chat_completions_service_tiers(model: str) -> tuple[str, ...]:
+def bedrock_service_tiers_for_model(model: str) -> tuple[str, ...]:
     priced_ultrafast: Final = any(
         entry is not None and entry.get("input_cost_per_token_ultrafast") is not None
         for entry in _bedrock_price_map_entries(model)
