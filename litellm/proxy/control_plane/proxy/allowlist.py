@@ -2,10 +2,11 @@
 
 `dataplane_routes.json` lists every HTTP route a dataplane serves with the category its route metadata declares.
 `python -m litellm.proxy.control_plane.proxy.allowlist` regenerates it from the proxy app, and the route parity test
-fails when the committed copy differs or a mounted route declares no category. A route behind a private switch is left
-out, so the control plane answers as if it did not exist until it is released. A request is decided by the routes that
-match it with the most literal segments, read left to right, the way a literal route shadows a path parameter, and is
-allowed only when all of them are management routes.
+fails when the committed copy differs or a mounted route declares no category. A switched route that is not yet
+listed is left out, so the control plane answers as if it did not exist until it is released. A listed one is
+included, and while it is switched off the dataplane answers it with a 404. A request is decided by the routes that
+match it with the most literal segments, read left to right, the way a literal route shadows a path parameter, and
+is allowed only when all of them are management routes.
 """
 
 import json
@@ -177,8 +178,7 @@ def mounted_dataplane_routes() -> tuple["BaseRoute", ...]:
     lazy: Final = FastAPI()
     for feature in LAZY_FEATURES:
         register_feature_routes(lazy, feature, importlib.import_module(feature.module_path))
-    # A route that is switched off must not be listed, or the control plane would answer it differently.
-    return tuple(route for route in (*app.routes, *lazy.routes) if not isinstance(route, SwitchedRoute))
+    return tuple(route for route in (*app.routes, *lazy.routes) if not isinstance(route, SwitchedRoute) or route.listed)
 
 
 def main() -> None:

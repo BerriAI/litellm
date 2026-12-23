@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import type { SyncResult } from "./discoveryRefusal";
@@ -16,6 +17,7 @@ interface DiscoveredSourceProps {
   syncPending: boolean;
   syncResult?: SyncResult;
   onSync: () => void;
+  children?: ReactNode;
 }
 
 export function DiscoveredSource({
@@ -25,6 +27,7 @@ export function DiscoveredSource({
   syncPending,
   syncResult,
   onSync,
+  children,
 }: DiscoveredSourceProps) {
   const { t } = useTranslation();
   const sourceName = useSourceName();
@@ -58,6 +61,7 @@ export function DiscoveredSource({
           {t("agents.discovery.sync")}
         </Button>
       )}
+      {children}
     </div>
   );
 }

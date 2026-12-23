@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, Set
 from dataclasses import dataclass
 from functools import partial
-from itertools import chain
+from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, NoReturn, Protocol, cast, runtime_checkable
 
@@ -228,6 +228,34 @@ NATIVE_OUTPUT_MAX_UNION_PARAMETERS: Final = 16
 NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS: Final = 24
 NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
 STRICT_TOOLS_MAX_PER_REQUEST: Final = 20
+
+
+def _text_length_through(written: int, block: Mapping[str, object]) -> int:
+    text: Final = block.get("text")
+    return written + len(text) if block.get("type") == "text" and isinstance(text, str) else written
+
+
+def _written_after_text(
+    thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    completion_response: Mapping[str, object],
+) -> Iterator[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
+    """
+    A thinking block is signed over the text written before it, so a block
+    that follows text carries the length of that text as ``text_offset``.
+    """
+    content: Final = tuple(filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ())))
+    text_before: Final = tuple(
+        written
+        for block, written in zip(content, accumulate(content, _text_length_through, initial=0))
+        if block.get("type") in ("thinking", "redacted_thinking")
+    )
+    for block, written in zip(thinking_blocks, text_before):
+        if not written:
+            yield block
+        elif block["type"] == "thinking":
+            yield {**block, "text_offset": written}
+        else:
+            yield {**block, "text_offset": written}
 
 
 def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
@@ -2767,7 +2795,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         """
         return False
 
-    def _strips_billing_metadata(self, text: str) -> bool:
+    def _strips_billing_metadata(self, text: object) -> bool:
+        if not isinstance(text, str):
+            return False
         if self.should_strip_billing_metadata():
             return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
         return self.should_strip_malformed_billing_metadata() and is_malformed_billing_header(text)
@@ -2777,7 +2807,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         Translate system message to anthropic format.
 
         Removes system message from the original list and returns a new list of anthropic system message content.
-        When should_strip_billing_metadata() is True, x-anthropic-billing-header system blocks are dropped.
+        When should_strip_billing_metadata() is True, x-anthropic-billing-header blocks that lead the system
+        prompt are dropped. A later block that starts with the prefix is the caller's own text and stays.
         """
         system_prompt_indices: Final[list[int]] = []
         anthropic_system_message_list: Final[list[AnthropicSystemMessageContent]] = []
@@ -2788,7 +2819,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if isinstance(system_message_block["content"], str):
                     if not system_message_block["content"].strip():
                         continue
-                    if self._strips_billing_metadata(system_message_block["content"]):
+                    if not anthropic_system_message_list and self._strips_billing_metadata(
+                        system_message_block["content"]
+                    ):
                         continue
                     anthropic_system_message_content = AnthropicSystemMessageContent(
                         type="text",
@@ -2804,8 +2837,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                         if _content.get("type") == "text" and is_blank_text:
                             continue
                         if (
-                            _content.get("type") == "text"
-                            and isinstance(text_value, str)
+                            not anthropic_system_message_list
+                            and _content.get("type") == "text"
                             and self._strips_billing_metadata(text_value)
                         ):
                             continue
@@ -3508,7 +3541,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return (
             text_content,
             citations,
-            thinking_blocks,
+            thinking_blocks
+            and list(
+                _written_after_text(
+                    thinking_blocks,
+                    cast("Mapping[str, object]", completion_response),  # cast-ok: every block is read as a mapping
+                )
+            ),
             reasoning_content,
             tool_calls,
             web_search_results,
