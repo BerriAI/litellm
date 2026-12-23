@@ -2151,9 +2151,14 @@ def _config_description_as_text(raw_description: object) -> str | None:
     """Return a config file ``description`` as text.
 
     YAML parses unquoted values like ``2024``, ``true`` or a date as
-    non-string types, which ``MCPServer`` rejects.
+    non-string types, which ``MCPServer`` rejects. A ``!!binary`` value
+    arrives as bytes and is decoded, since ``str()`` would give ``b'...'``.
     """
-    return None if raw_description is None else str(raw_description)
+    if raw_description is None:
+        return None
+    if isinstance(raw_description, bytes):
+        return raw_description.decode("utf-8", errors="replace")
+    return str(raw_description)
 
 
 def _normalize_mcp_server_cost_info(mcp_info: MCPInfo) -> None:
