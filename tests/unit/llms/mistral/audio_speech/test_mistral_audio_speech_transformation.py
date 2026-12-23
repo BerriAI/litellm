@@ -392,3 +392,13 @@ def test_speech_leaves_out_the_options_the_cost_map_does_not_mark_supported(mode
 def test_speech_sends_every_voice_option_to_the_models_the_cost_map_marks_as_supporting_them(model: str):
     body: Final = _speech_body_sent_to_mistral(model, **_ALL_VOICE_OPTIONS)
     assert {key: body.get(key) for key in _ALL_VOICE_OPTIONS} == _ALL_VOICE_OPTIONS
+
+
+def test_speech_leaves_out_the_voice_options_named_in_additional_drop_params():
+    body: Final = _speech_body_sent_to_mistral(
+        **_ALL_VOICE_OPTIONS, additional_drop_params=["expressiveness", "watermarking"]
+    )
+    kept: Final = {"phoneme_hints", "prompt_cache_key"}
+    assert {key: body.get(key) for key in _ALL_VOICE_OPTIONS} == {
+        key: value if key in kept else None for key, value in _ALL_VOICE_OPTIONS.items()
+    }

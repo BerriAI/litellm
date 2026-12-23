@@ -107,8 +107,12 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
             if isinstance(value, str)
         }
         caller_kwargs: Final = kwargs or {}
+        additional_drop_params: Final = caller_kwargs.get("additional_drop_params")
         requested_params: Final = {
-            key: value for key in self.FORWARDED_REQUEST_FIELDS if (value := caller_kwargs.get(key)) is not None
+            key: value
+            for key in self.FORWARDED_REQUEST_FIELDS
+            if not (isinstance(additional_drop_params, (list, tuple)) and key in additional_drop_params)
+            and (value := caller_kwargs.get(key)) is not None
         }
         unsupported_fields: Final = sorted(
             self._fields_the_cost_map_does_not_mark_supported(model) & requested_params.keys()
