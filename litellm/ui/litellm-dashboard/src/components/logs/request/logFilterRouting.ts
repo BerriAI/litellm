@@ -45,6 +45,11 @@ export function logsSessionsHref({ userId, startTime, endTime, status }: LogsSes
   return `${uiHref("logs")}?${query.toString()}`;
 }
 
+function toIsoInstant(value: string): string | null {
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString().replace(/\.000Z$/, "Z") : null;
+}
+
 export interface ParsedLogFilterUrlState {
   initialFilters: ColumnFiltersState;
   initialTimeRange: LogsTimeRange | null;
@@ -95,9 +100,15 @@ export function useLogFilterUrlState(): ParsedLogFilterUrlState {
 
   const syncUrlTimeRange = useCallback(
     (range: LogsTimeRange) => {
-      const nextParams = range.isCustomDate
-        ? { start_time: range.startTime, end_time: range.endTime }
-        : { start_time: null, end_time: null };
+      if (!range.isCustomDate) {
+        const clearedRange = { start_time: null, end_time: null };
+        void setParams(clearedRange);
+        return;
+      }
+      const startIso = toIsoInstant(range.startTime);
+      const endIso = toIsoInstant(range.endTime);
+      const nextParams =
+        startIso && endIso ? { start_time: startIso, end_time: endIso } : { start_time: null, end_time: null };
       void setParams(nextParams);
     },
     [setParams],
