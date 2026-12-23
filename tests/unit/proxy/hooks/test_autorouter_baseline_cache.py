@@ -620,12 +620,12 @@ async def test_native_count_finishing_after_quarter_worker_budget_keeps_plan_and
 
     counted: Final = asyncio.Event()
     loop: Final = asyncio.get_running_loop()
-    real_time: Final = loop.time
-    monkeypatch.setattr(loop, "time", lambda: real_time() + (2.05 if counted.is_set() else 0.0))
+    frozen: Final = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: frozen + (2.05 if counted.is_set() else 0.0))
 
     async def count(model: str, api_key: str, body: Mapping[str, JsonValue]) -> int:
         counted.set()
-        await asyncio.sleep(0.001)
+        await asyncio.sleep(0)
         return await _count(model, api_key, body)
 
     worker: Final = LoggingWorker(timeout=8.0)
@@ -1047,6 +1047,9 @@ async def test_native_baseline_models_long_and_non_ascii_history(monkeypatch: py
         else [{"role": "user", "content": "a" * 400_000 + "é"}, {"role": "assistant", "content": "ok"}]
     )
     messages: Final = json.dumps([*prefix, *_MESSAGES.validate_json(_MESSAGES_JSON)])
+    loop: Final = asyncio.get_running_loop()
+    frozen: Final = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: frozen)
     rig: Final = _Rig(monkeypatch)
     with _transport(_upstream):
         await _call(rig.router, rig.logging(), messages=messages)
