@@ -6,6 +6,7 @@ Covers the SSO/Entra scenario where:
 - Non-proxy-admins (team admins) must have all team members pre-added to the org,
   preserving the original security model (no privilege escalation via team move).
 """
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -47,7 +48,7 @@ def _make_org(organization_id="org-1", members=None, models=None):
     )
 
 
-def _make_team(team_id="team-1", member_ids=None, organization_id=None, models=None):
+def _make_team(team_id="team-1", member_ids=None, organization_id=None, models: list[str] | None = None):
     members = [
         Member(user_id=uid, role="user") for uid in (member_ids or [])
     ]
@@ -141,9 +142,9 @@ class TestValidateTeamOrgChange:
         )
         assert result is True
 
-    def test_no_default_models_team_can_move_into_restricted_org(self):
-        router = Router(model_list=[])
-        org = _make_org(models=["allowed-model"])
+    def test_no_default_models_team_can_move_into_restricted_org(self) -> None:
+        router: Final = Router(model_list=[])
+        org: Final = _make_org(models=["allowed-model"])
 
         assert validate_team_org_change(
             team=_make_team(models=["no-default-models"]), organization=org, llm_router=router, is_proxy_admin=True
