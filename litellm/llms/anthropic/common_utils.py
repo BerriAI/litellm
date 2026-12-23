@@ -178,37 +178,7 @@ _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
 _CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,6}")
-_CLAUDE_CODE_ENTRYPOINTS: Final = (
-    "unknown",
-    "local_projects",
-    "cli",
-    "mcp",
-    "sdk-cli",
-    "sdk-ts",
-    "sdk-py",
-    "bench",
-    "claude-vscode",
-    "claude-code-github-action",
-    "local-agent",
-    "local_agent",
-    "claude-desktop",
-    "claude-desktop-3p",
-    "remote",
-    "remote_baku",
-    "remote_cowork",
-    "remote_trigger",
-    "remote_cowork_trigger",
-    "remote_desktop",
-    "remote_mobile",
-    "remote_projects",
-    "claude_in_slack",
-    "claude-in-slack",
-    "claude-in-teams",
-    "claude-security",
-    "ssh-remote",
-    "claude-coworker",
-    "claude-coworker-terminal",
-)
+_CLAUDE_CODE_TAG_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
 _CLAUDE_CODE_TURN_ORIGINS: Final = (
     "human",
     "sdk",
@@ -223,7 +193,6 @@ _CLAUDE_CODE_TURN_ORIGINS: Final = (
 _CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
     {
         "cc_version": re.compile(r"\d+\.\d+\.\d+(?:\.[0-9a-f]{3})?"),
-        "cc_entrypoint": re.compile("|".join(map(re.escape, _CLAUDE_CODE_ENTRYPOINTS))),
         "cch": re.compile(r"[0-9a-f]{5}"),
         "cc_is_subagent": re.compile(r"true"),
         "cc_prompt_id": re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
@@ -238,6 +207,7 @@ OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _SERVER_TOOL_CALLS_ADAPTER: Final = TypeAdapter(tuple[ChatCompletionAssistantToolCall, ...])
 _SERVER_TOOL_CALL_ADAPTER: Final = TypeAdapter(ChatCompletionAssistantToolCall)
 _SERVER_CALL_FIELD_KEYS: Final = ("server_tool_calls", "web_search_calls")
+_SERVER_STATE_FIELD_KEYS: Final = ("server_tool_calls", "tool_results", "container")
 _WEB_SEARCH_CALL_ADAPTER: Final = TypeAdapter(ResponseFunctionWebSearch)
 _TOOL_CALL_FIELDS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _MCP_TOOL_NAMES_ADAPTER: Final = TypeAdapter(tuple[str, ...])
@@ -289,6 +259,17 @@ def verifies_claude_thinking_signatures(custom_llm_provider: str | None, model: 
         AnthropicModelInfo.resolve_anthropic_api_base(api_base) if custom_llm_provider == "anthropic" else api_base
     )
     return upstream is None or not replays_unsigned_thinking(upstream)
+
+
+_ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES: Final = frozenset({"anthropic", "opencode_go"})
+
+
+def chat_target_keeps_unsigned_thinking(
+    custom_llm_provider: str, model: str, base_model: str | None, api_base: str | None
+) -> bool:
+    return custom_llm_provider in _ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES and not any(
+        verifies_claude_thinking_signatures(custom_llm_provider, name, api_base) for name in (model, base_model) if name
+    )
 
 
 def _hoistable_defer_loading(tool_dict: Mapping[object, object], custom: object) -> bool | None:
@@ -651,8 +632,12 @@ def _claude_code_billing_fields(text: str) -> tuple[tuple[str, str], ...] | None
 
 
 def _is_claude_code_billing_field(key: str, value: str) -> bool:
-    value_pattern: Final = _CLAUDE_CODE_BILLING_FIELD_VALUES.get(key)
-    return value_pattern is not None and value_pattern.fullmatch(value) is not None
+    """A known field must hold its own shape. Any other `cc_` field may hold one short tag, never prose."""
+    value_pattern: Final = _CLAUDE_CODE_BILLING_FIELD_VALUES.get(key, _CLAUDE_CODE_TAG_RE)
+    is_known_or_tag_key: Final = key in _CLAUDE_CODE_BILLING_FIELD_VALUES or (
+        key.startswith("cc_") and _CLAUDE_CODE_TAG_RE.fullmatch(key) is not None
+    )
+    return is_known_or_tag_key and value_pattern.fullmatch(value) is not None
 
 
 def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool = False) -> bool:
@@ -1609,15 +1594,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             return None
 
         budget_tokens: Final = _legacy_budget_tokens(thinking.get("budget_tokens", 0), drop_params=drop_params)
-        display: Final = thinking.get("display")
-        keeps_display: Final = display in ("summarized", "omitted") or (
-            display == "updates" and custom_llm_provider in LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS
-        )
-        supported_display: Final = {"display": display} if keeps_display else {}
-        carried_keys: Final = carried_thinking_keys(
-            thinking, rebuilt_keys=frozenset(("type", "budget_tokens", "display")), drop_params=drop_params
-        )
-        optional_params["thinking"] = {**carried_keys, "type": "adaptive", **supported_display}
+        optional_params["thinking"] = adaptive_thinking_from_legacy(thinking, custom_llm_provider, drop_params)
         if isinstance(budget_tokens, DroppedThinkingBudget):
             return budget_tokens
         effort: Final = AnthropicModelInfo._legacy_budget_to_effort(
@@ -1631,16 +1608,21 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return None
 
     @staticmethod
+    def adaptive_only_effort_from_legacy_budget(thinking: Mapping[object, object], drop_params: bool) -> str | None:
+        budget_tokens: Final = _legacy_budget_tokens(thinking.get("budget_tokens", 0), drop_params=drop_params)
+        if isinstance(budget_tokens, DroppedThinkingBudget):
+            return None
+        return _effort_for_budget(budget_tokens, takes_xhigh=True)
+
+    @staticmethod
     def _legacy_budget_to_effort(model: str, budget_tokens: int, custom_llm_provider: str) -> str:
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET and (
-            AnthropicModelInfo._supports_model_capability(model, "supports_xhigh_reasoning_effort", custom_llm_provider)
-        ):
-            return "xhigh"
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET:
-            return "high"
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET:
-            return "medium"
-        return "low"
+        return _effort_for_budget(
+            budget_tokens,
+            takes_xhigh=budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET
+            and AnthropicModelInfo._supports_model_capability(
+                model, "supports_xhigh_reasoning_effort", custom_llm_provider
+            ),
+        )
 
     def is_effort_used(
         self,
@@ -2229,13 +2211,25 @@ def _deployments_for_request(
         return ()
 
 
+def _shared_deployments(registry: "RouterRegistry", advisor_model: str) -> Sequence[Mapping[str, object]]:
+    """The deployments every team may use under ``advisor_model``, which a team's own model of that name hides."""
+    from litellm.router_api import deployment_usable_by_team
+
+    return [
+        deployment
+        for deployment in registry.deployments(advisor_model) or ()
+        if deployment_usable_by_team(deployment, None)
+    ]
+
+
 def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, object] | None = None) -> str:
     """The upstream model a proxy model group or wildcard route names for a native advisor tool.
 
     Anthropic runs the advisor itself, so it needs its own model id where the caller wrote a proxy model name.
     The name is looked up for the caller of ``request`` the way its ``model`` is, so a team's own deployments win
-    and another team's are never used. Names the proxy router doesn't serve from an Anthropic deployment are
-    returned as written.
+    and another team's are never used. A lookup whose matches Anthropic can't run is passed over for the next one,
+    down to the deployments every team shares, and a routing group is read before the wildcard routes its name
+    matches. Names the proxy router doesn't serve from an Anthropic deployment are returned as written.
     """
     llm_router: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "llm_router")
     if llm_router is None:
@@ -2246,12 +2240,14 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
         return advisor_model
     registry: Final = llm_router.registry()
     team_id: Final = get_request_team_id(request)
-    deployments: Final = (
-        _deployments_for_request(registry, advisor_model, request)
-        or registry.deployments(advisor_model, source="wildcard", team_id=team_id)
-        or registry.deployments(advisor_model, team_id=team_id)
-        or ()
+    lookups: Final = (
+        lambda: _deployments_for_request(registry, advisor_model, request),
+        lambda: registry.deployments(advisor_model, source="routing_groups"),
+        lambda: registry.deployments(advisor_model, source="wildcard", team_id=team_id),
+        lambda: registry.deployments(advisor_model, team_id=team_id) or (),
+        lambda: _shared_deployments(registry, advisor_model) if team_id is not None else (),
     )
+    deployments: Final = chain.from_iterable(lookup() for lookup in lookups)
     params: Final = (as_str_mapping(deployment.get("litellm_params")) or {} for deployment in deployments)
     native: Final = (_native_advisor_upstream(entry.get("model"), entry.get("custom_llm_provider")) for entry in params)
     return next((model for model in native if model is not None), advisor_model)
@@ -2514,6 +2510,20 @@ def without_stale_tool_search_results(
     )
 
 
+_INVALID_THINKING_SIGNATURE_MARKERS: Final = ("invalid", "valid string", "field required")
+
+
+def is_anthropic_invalid_thinking_signature_error(error_text: str) -> bool:
+    if not error_text:
+        return False
+    lower: Final = error_text.lower()
+    return (
+        "thinking" in lower
+        and "signature" in lower
+        and any(marker in lower for marker in _INVALID_THINKING_SIGNATURE_MARKERS)
+    )
+
+
 def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     """
     Detect Anthropic 400 errors caused by invalid thinking blocks in replayed
@@ -2524,15 +2534,14 @@ def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     messages.N.content.M.thinking.signature.str: Input should be a valid string
     messages.N.content.M: Invalid `signature` in `thinking` block
     messages.N.content.M.thinking: each thinking block must contain thinking
+    messages.N.content.M.thinking.signature: Field required
     """
     if not error_text:
         return False
-    lower: Final = error_text.lower()
-    if "thinking" not in lower:
-        return False
-    if "signature" in lower and ("invalid" in lower or "valid string" in lower):
+    if is_anthropic_invalid_thinking_signature_error(error_text):
         return True
-    return "must contain thinking" in lower
+    lower: Final = error_text.lower()
+    return "thinking" in lower and "must contain thinking" in lower
 
 
 def is_anthropic_missing_leading_thinking_error(error_text: str) -> bool:
@@ -2606,6 +2615,19 @@ def messages_with_renamed_tool_use_ids(messages: object) -> Sequence[object] | N
     return None if renamed == listed else renamed
 
 
+def _object_without_unsignable_thinking(message: object) -> object | None:
+    fields: Final = as_str_mapping(message)
+    return message if fields is None else _without_unsignable_thinking(dict(fields))
+
+
+def messages_without_unsignable_thinking(messages: object) -> Sequence[object] | None:
+    listed: Final = as_object_list(messages)
+    if listed is None:
+        return None
+    kept: Final = tuple(message for message in map(_object_without_unsignable_thinking, listed) if message is not None)
+    return None if kept == tuple(listed) else kept
+
+
 _ADAPTIVE_THINKING_KEYS: Final = (
     AnthropicThinkingParam.__required_keys__ | AnthropicThinkingParam.__optional_keys__
 ) - {"budget_tokens"}
@@ -2620,6 +2642,32 @@ def carried_thinking_keys(
         for key, value in thinking.items()
         if key not in rebuilt_keys and (key in _ADAPTIVE_THINKING_KEYS or not drops_unknown_keys)
     }
+
+
+def adaptive_thinking_from_legacy(
+    thinking: Mapping[object, object], custom_llm_provider: str, drop_params: bool
+) -> Mapping[object, object]:
+    display: Final = thinking.get("display")
+    keeps_display: Final = display in ("summarized", "omitted") or (
+        display == "updates" and custom_llm_provider in LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS
+    )
+    return {
+        **carried_thinking_keys(
+            thinking, rebuilt_keys=frozenset(("type", "budget_tokens", "display")), drop_params=drop_params
+        ),
+        "type": "adaptive",
+        **({"display": display} if keeps_display else {}),
+    }
+
+
+def _effort_for_budget(budget_tokens: int, *, takes_xhigh: bool) -> str:
+    if takes_xhigh and budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET:
+        return "xhigh"
+    if budget_tokens >= DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET:
+        return "high"
+    if budget_tokens >= DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET:
+        return "medium"
+    return "low"
 
 
 def is_anthropic_thinking_binding_mismatch_error(error_text: str) -> bool:
@@ -3224,6 +3272,11 @@ def tool_calls_with_server_tool_calls(
         if (call := _client_message_tool_call(tool_call)) is not None
     )
     return (*anthropic_server_tool_calls(message), *client_tool_calls)
+
+
+def carries_anthropic_server_state(holder: object) -> bool:
+    fields: Final = validated_object_mapping(message_field(holder, "provider_specific_fields")) or {}
+    return any(fields.get(key) for key in _SERVER_STATE_FIELD_KEYS)
 
 
 def anthropic_server_call_fields(holder: object) -> Mapping[str, object]:

@@ -183,6 +183,10 @@ class StreamAttempt:
     routed: str | None = None
     refused_ids: tuple[str, ...] = ()
     provider_refused_window: bool = False
+    # The fallback targets tried on the way to this stream. A dict target can carry an api key.
+    attempted_targets: tuple[object, ...] = dataclasses.field(default=(), repr=False)
+    # The params the dict targets on the way to this stream merged into the request.
+    params: Mapping[str, object] | None = dataclasses.field(default=None, repr=False)
     slot: contextlib.ExitStack | None = None
     explain_failure: "Callable[[BaseException], tuple[str, str] | None] | None" = None
     # Set by the wrapper that reports the stream's outcome when it ends; the attempt's answer is then
@@ -242,6 +246,8 @@ class StreamAttempt:
             "routed": self.routed,
             "refused_ids": list(self.refused_ids),
             "provider_refused_window": self.provider_refused_window,
+            "attempted_targets": list(self.attempted_targets),
+            "params": self.params,
         }
 
     def policy(self, trigger: BaseException | None = None) -> Mapping[str, object]:
@@ -1826,6 +1832,7 @@ class FallbackAwareAnthropicMessagesStream:
             getattr(source_iterator, "_hidden_params", None) or {}
         )
         self._followed_source_params: object = None
+        self._opens_fallback = False
         self.client_message_id: str | None = None
 
     def note_client_message_start(self, chunk: object) -> None:
@@ -1872,10 +1879,25 @@ class FallbackAwareAnthropicMessagesStream:
 
         return partial_responses_incomplete_event_on_disconnect(self._source_iterator)
 
+    @contextlib.contextmanager
+    def opening_fallback(self) -> Generator[None]:
+        self._opens_fallback = True
+        try:
+            yield
+        finally:
+            self._opens_fallback = False
+
+    @property
+    def awaits_fallback(self) -> bool:
+        """Whether this stream failed and no fallback has answered yet, so its headers name the failed attempt."""
+        return self._opens_fallback or getattr(self._source_iterator, "awaits_fallback", False) is True
+
     def follow_source_attribution(self) -> None:
         """Mirror the source's current attribution onto this wrapper whenever the source has adopted a
         new one: a retry's or a fallback's stream carries a wrapper of its own."""
         source: Final = self._source_iterator
+        if isinstance(source, FallbackAwareAnthropicMessagesStream):
+            source.follow_source_attribution()
         if not getattr(source, "fallback_headers_adopted", False):
             return
         source_params: Final = getattr(source, "_hidden_params", None)
@@ -2481,7 +2503,8 @@ async def _anthropic_fallback_attempt(
     trigger_message: Final = trigger.message if isinstance(trigger, MidStreamFallbackError) else None
     content_seen = False  # rebind-ok: set at the fallback's first chunk past message_start and pings
     try:
-        fallback_response: Final = await attempt.fallback(trigger)
+        with wrapper.opening_fallback():
+            fallback_response: Final = await attempt.fallback(trigger)
         held: tuple[bytes, ...] = ()  # rebind-ok: the fallback's frames before content, dropped when it fails
         holding = holds_preamble  # rebind-ok: cleared once a frame of the fallback reaches the client
         async for fallback_item in _anthropic_yield_recovered(fallback_response, wrapper, message_start_sent):

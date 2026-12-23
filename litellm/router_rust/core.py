@@ -60,6 +60,7 @@ from litellm.litellm_core_utils.attempt_settlement import (
 from litellm.litellm_core_utils.batch_utils import VECTOR_STORE_AND_CONTAINER_CALLS, is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
+    as_object_list,
     as_str_mapping,
     canonical_drop_params,
     get_parent_otel_span_from_kwargs,
@@ -132,6 +133,7 @@ from litellm.router_rust.invoke.endpoints import (
     plan_for,
     realtime_session_refusal,
     reports_own_success,
+    response_not_found,
     scoped_fallback_fields,
     selection_endpoint,
     stamp_error,
@@ -5138,9 +5140,10 @@ class _Driver:
     def _picked_error(self, event: Mapping[str, object]) -> BaseException:
         """The error a pick an event names raised, as a failed step with that error raises it."""
         model: Final = str(event.get("failed_model") or event.get("model"))
-        return self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        refusal: Final = self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             event, model, None, request=self._request, has_input=self._has_input(), tags=not self._sync
         )
+        return response_not_found(self._plan, self._request, refusal)
 
     def _pick_raised(self, error: Exception, *, logged: bool) -> Mapping[str, object]:
         """A pick raised on the host (a strategy, a tag filter, a pre-routing hook): the try fails with
@@ -5655,6 +5658,8 @@ class _Driver:
             routed=routed if isinstance(routed, str) else None,
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
+            attempted_targets=tuple(as_object_list(step.get("attempted_targets")) or ()),
+            params=as_str_mapping(step.get("params")),
             slot=slot,
             pod_lease=pod_lease,
             explain_failure=self._hop_failure_explainer(step),
@@ -6544,9 +6549,10 @@ class _Driver:
         model: Final = str(self._request.get("model"))
         primary: Final = self._error_the_client_gets()
         if primary is None:
-            return self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # see above
+            refusal: Final = self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # see above
                 step, model, self._last_error, request=self._request, has_input=self._has_input(), tags=not self._sync
             )
+            return response_not_found(self._plan, self._request, refusal)
         if self._order_failure is not None:
             own, last, label = self._order_failure
             message: Final[object] = getattr(primary, "message", None)

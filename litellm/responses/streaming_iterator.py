@@ -1863,9 +1863,26 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         usage: Final = response_obj.usage
         if hidden is None or UPSTREAM_USAGE_COST not in hidden or hidden[UPSTREAM_USAGE_COST] is not None:
             return response_obj
-        if not isinstance(usage, ResponseAPIUsage):
+        if not isinstance(usage, ResponseAPIUsage) or self._deployment_price_bills(response_obj, usage):
             return response_obj
         return response_obj.model_copy(update={"usage": usage.model_copy(update={"cost": None})})
+
+    def _deployment_price_bills(self, response_obj: ResponsesAPIResponse, usage: ResponseAPIUsage) -> bool:
+        """A bill from the deployment's own price stays in the cache, so a replay keeps showing what the first
+        request cost after the price changes or on another deployment of the group."""
+        unserved: Final = response_obj.model_copy(
+            update={
+                "usage": ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+                    usage.model_copy(update={"cost": None})
+                )
+            }
+        )
+        unserved.hidden_params = {}
+        try:
+            cost: Final = self.logging_obj.uncached_price(unserved).cost
+        except Exception:  # noqa: BLE001  # a pricing failure means the deployment has no price to keep
+            return False
+        return cost is not None and cost > 0
 
     def __aiter__(self):
         return self
