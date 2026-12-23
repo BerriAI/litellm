@@ -974,12 +974,23 @@ def _deployment_serves_health_check_model(deployment_model: str | None, probe_pa
     return any(re.match(pattern, route) is not None for route in _health_check_model_routes(model, probe_params))
 
 
+def _health_check_provider(model: object, custom_llm_provider: object) -> str | None:
+    provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
+    if not isinstance(model, str):
+        return provider
+    try:
+        return resolve_model_and_provider_for_metadata(model=model, custom_llm_provider=provider)[1]
+    except litellm.exceptions.BadRequestError:
+        return provider
+
+
 def _deployment_voice_fits_probe(
     deployment_model: str | None, deployment_provider: object, probe_params: Mapping[str, object]
 ) -> bool:
-    return probe_params.get("custom_llm_provider") == deployment_provider and _deployment_serves_health_check_model(
-        deployment_model, probe_params
+    same_provider: Final = _health_check_provider(deployment_model, deployment_provider) == _health_check_provider(
+        probe_params.get("model"), probe_params.get("custom_llm_provider")
     )
+    return same_provider and _deployment_serves_health_check_model(deployment_model, probe_params)
 
 
 def update_litellm_params_for_health_check(
@@ -999,7 +1010,7 @@ def update_litellm_params_for_health_check(
       reject unknown fields with 400 "Unknown parameter: 'max_tokens'".
     - updates the `model` param with the `health_check_model` if it exists Doc: https://docs.litellm.ai/docs/proxy/health#wildcard-routes
     - sets the `voice` param for `audio_speech` mode to `health_check_voice`, else the `health_check_params` voice,
-      else the deployment's own `litellm_params` voice while the probe keeps the deployment's `custom_llm_provider`
+      else the deployment's own `litellm_params` voice while the probe resolves to the deployment's provider
       and `deployment_model` serves the probe's model, else "alloy"
       Doc: https://docs.litellm.ai/docs/proxy/health#text-to-speech-models
     - for Bedrock models with region routing (bedrock/region/model), strips the litellm routing prefix but preserves the model ID, and pins `custom_llm_provider` to `bedrock` (only when the deployment hasn't already set one, so an explicit `bedrock_converse` survives) so the bare model id still resolves to the provider (e.g. cross-region ids like `us.cohere.embed-v4:0`)

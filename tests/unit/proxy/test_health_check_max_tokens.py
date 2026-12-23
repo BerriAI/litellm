@@ -900,6 +900,12 @@ def test_health_check_params_lose_to_the_audio_speech_voice_knob():
             id="same-params-provider-keeps-deployment-voice",
         ),
         pytest.param(
+            {"health_check_params": {"custom_llm_provider": "dashscope"}},
+            {"voice": "Puck"},
+            "Puck",
+            id="params-provider-matching-the-model-keeps-deployment-voice",
+        ),
+        pytest.param(
             {"health_check_model": "openai/gpt-4o-mini-tts"},
             {"model": "dashscope/*", "voice": "Puck"},
             "alloy",
