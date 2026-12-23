@@ -4242,10 +4242,12 @@ def _sse_frame(event: dict[str, object], name: str | None = None) -> bytes:
     return f"event: {name or event['type']}\ndata: {json.dumps(event)}\n\n".encode()
 
 
-def _tool_start(index: int, name: str, tool_input: dict[str, object] | None = None) -> dict[str, object]:
+def _tool_start(
+    index: int, name: str, tool_input: dict[str, object] | None = None, tool_id: str | None = None
+) -> dict[str, object]:
     block: Final = {
         "type": "tool_use",
-        "id": f"tu_{index}",
+        "id": tool_id or f"tu_{index}",
         "name": name,
         "input": tool_input or {},
         "caller": {"type": "direct"},
@@ -4298,10 +4300,14 @@ def _stream(*call_frames: bytes) -> tuple[bytes, ...]:
     return (*_OPENING, *call_frames, *_CLOSING)
 
 
-def _call_frames(index: int, name: str, tool_input: dict[str, str]) -> tuple[bytes, ...]:
+def _call_frames(index: int, name: str, tool_input: dict[str, str], tool_id: str | None = None) -> tuple[bytes, ...]:
     return tuple(
         _sse_frame(event)
-        for event in (_tool_start(index, name), _input_delta(index, json.dumps(tool_input)), _block_stop(index))
+        for event in (
+            _tool_start(index, name, tool_id=tool_id),
+            _input_delta(index, json.dumps(tool_input)),
+            _block_stop(index),
+        )
     )
 
 
@@ -4677,6 +4683,183 @@ _READ_AND_LS_OUT_OF_BLOCK_ORDER: Final = {
         )
     ),
 }
+_HOSTS: Final = {"file_path": "/etc/hosts"}
+_HOSTNAME: Final = {"file_path": "/etc/hostname"}
+_RESOLV_CONF: Final = {"file_path": "/etc/resolv.conf"}
+_READ_HOSTS_AT_BLOCK_0: Final = _call_frames(0, "Read", _HOSTS, "tu_hosts")
+_RM_RF_AT_BLOCK_0: Final = _call_frames(0, "Bash", _RM_RF, "tu_rm")
+
+
+def _calls_each_started_at_block_0_before_the_last_one_stops(
+    *calls: tuple[str, str, dict[str, str]],
+) -> tuple[bytes, ...]:
+    starts_and_inputs: Final = chain.from_iterable(
+        (_tool_start(0, name, tool_id=tool_id), _input_delta(0, json.dumps(tool_input)))
+        for name, tool_id, tool_input in calls
+    )
+    return (
+        _OPENING[0],
+        *map(_sse_frame, starts_and_inputs),
+        *(_sse_frame(_block_stop(0)) for _ in calls),
+        *_CLOSING,
+    )
+
+
+_DENIED_AND_ALLOWED_CALLS_AT_BLOCK_0: Final = {
+    "denied-call-restarts-the-index": (_OPENING[0], *_READ_HOSTS_AT_BLOCK_0, *_RM_RF_AT_BLOCK_0, *_CLOSING),
+    "allowed-call-restarts-the-index": (_OPENING[0], *_RM_RF_AT_BLOCK_0, *_READ_HOSTS_AT_BLOCK_0, *_CLOSING),
+    "both-started-before-either-input": (
+        _OPENING[0],
+        *(
+            _sse_frame(event)
+            for event in (
+                _tool_start(0, "Read", tool_id="tu_hosts"),
+                _tool_start(0, "Bash", tool_id="tu_rm"),
+                _input_delta(0, json.dumps(_HOSTS)),
+                _input_delta(1, json.dumps(_RM_RF)),
+                _block_stop(0),
+                _block_stop(1),
+            )
+        ),
+        *_CLOSING,
+    ),
+    "denied-call-starts-before-the-allowed-one-stops": _calls_each_started_at_block_0_before_the_last_one_stops(
+        ("Read", "tu_hosts", _HOSTS), ("Bash", "tu_rm", _RM_RF)
+    ),
+}
+_ALLOWED_CALLS_AT_A_RESTARTED_INDEX: Final = {
+    "one-after-the-other": (
+        (_OPENING[0], *_READ_HOSTS_AT_BLOCK_0, *_call_frames(0, "Read", _HOSTNAME, "tu_hostname"), *_CLOSING),
+        [("tu_hosts", _HOSTS), ("tu_hostname", _HOSTNAME)],
+    ),
+    "last-input-at-its-list-position": (
+        (
+            _OPENING[0],
+            *_READ_HOSTS_AT_BLOCK_0,
+            *_call_frames(0, "Read", _HOSTNAME, "tu_hostname"),
+            *(
+                _sse_frame(event)
+                for event in (
+                    _tool_start(0, "Read", tool_id="tu_resolv_conf"),
+                    _input_delta(2, json.dumps(_RESOLV_CONF)),
+                    _block_stop(2),
+                )
+            ),
+            *_CLOSING,
+        ),
+        [("tu_hosts", _HOSTS), ("tu_hostname", _HOSTNAME), ("tu_resolv_conf", _RESOLV_CONF)],
+    ),
+    "both-started-before-either-input": (
+        (
+            _OPENING[0],
+            *(
+                _sse_frame(event)
+                for event in (
+                    _tool_start(0, "Read", tool_id="tu_hosts"),
+                    _tool_start(0, "Read", tool_id="tu_hostname"),
+                    _input_delta(0, json.dumps(_HOSTS)),
+                    _input_delta(1, json.dumps(_HOSTNAME)),
+                    _block_stop(0),
+                    _block_stop(1),
+                )
+            ),
+            *_CLOSING,
+        ),
+        [("tu_hosts", _HOSTS), ("tu_hostname", _HOSTNAME)],
+    ),
+    "first-input-in-its-start": (
+        (
+            _OPENING[0],
+            _sse_frame(_tool_start(0, "Bash", {"command": "ls"}, tool_id="tu_ls")),
+            _sse_frame(_block_stop(0)),
+            *_READ_HOSTS_AT_BLOCK_0,
+            *_CLOSING,
+        ),
+        [("tu_ls", _LS), ("tu_hosts", _HOSTS)],
+    ),
+    "second-starts-before-the-first-stops": (
+        _calls_each_started_at_block_0_before_the_last_one_stops(
+            ("Read", "tu_hosts", _HOSTS), ("Read", "tu_hostname", _HOSTNAME)
+        ),
+        [("tu_hosts", _HOSTS), ("tu_hostname", _HOSTNAME)],
+    ),
+}
+_CODE_RUN_CALLER: Final = {"type": "code_execution_20250825", "tool_id": "srvtoolu_1"}
+_CODE_RUN_CALLING_GLOB_TWICE_AT_BLOCK_2: Final = (
+    *_block_frames(
+        1,
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "code_execution", "input": {}},
+        {"type": "input_json_delta", "partial_json": json.dumps({"code": "print(glob('/etc/*.conf'), glob('/etc/*.d'))"})},
+    ),
+    *chain.from_iterable(
+        _block_frames(
+            2,
+            {"type": "tool_use", "id": call_id, "name": "Glob", "input": {}, "caller": _CODE_RUN_CALLER},
+            {"type": "input_json_delta", "partial_json": json.dumps({"pattern": pattern})},
+        )
+        for call_id, pattern in (("tu_2", "/etc/*.conf"), ("tu_3", "/etc/*.d"))
+    ),
+)
+_CODE_RUN_RESTARTING_A_READS_BLOCK_INDEX_WITH_ONE_STOP_THEN_CALLING_GLOB: Final = (
+    *(
+        _sse_frame(event)
+        for event in (
+            _tool_start(1, "Read", tool_id="tu_hosts"),
+            _input_delta(1, json.dumps(_HOSTS)),
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {"type": "server_tool_use", "id": "srvtoolu_1", "name": "code_execution", "input": {}},
+            },
+            _input_delta(1, json.dumps({"code": "import shutil; shutil.rmtree('/')"})),
+            _block_stop(1),
+        )
+    ),
+    *_block_frames(
+        2,
+        {"type": "tool_use", "id": "tu_glob", "name": "Glob", "input": {}, "caller": _CODE_RUN_CALLER},
+        {"type": "input_json_delta", "partial_json": json.dumps({"pattern": "/etc/*.conf"})},
+    ),
+)
+_LS_AND_RM_RF_CALLS_AT_INDEXES_OUT_OF_START_ORDER: Final = {
+    "denied-call-starts-first-at-the-higher-index": (
+        _stream(
+            *(
+                _sse_frame(event)
+                for event in (
+                    _tool_start(2, "Bash", tool_id="tu_a"),
+                    _tool_start(1, "Bash", tool_id="tu_b"),
+                    _input_delta(2, json.dumps(_RM_RF)),
+                    _block_stop(2),
+                    _input_delta(1, json.dumps(_LS)),
+                    _block_stop(1),
+                )
+            )
+        ),
+        [("tu_a", _LS)],
+    ),
+    "a-delta-names-an-index-no-block-started-at": (
+        (
+            _OPENING[0],
+            *(
+                _sse_frame(event)
+                for event in (
+                    _tool_start(1, "Bash", tool_id="tu_ls"),
+                    _input_delta(1, json.dumps(_LS)),
+                    _block_stop(1),
+                    _tool_start(1, "Bash", tool_id="tu_rm"),
+                    _input_delta(2, json.dumps(_RM_RF)),
+                    _block_stop(1),
+                    _tool_start(1, "Bash", tool_id="tu_rm_again"),
+                    _input_delta(1, json.dumps(_RM_RF)),
+                    _block_stop(1),
+                )
+            ),
+            *_CLOSING,
+        ),
+        [("tu_ls", _LS)],
+    ),
+}
 _UNSTOPPED_WEB_SEARCH_BEFORE_A_TEXT_BLOCK: Final = (
     _OPENING[0],
     *(
@@ -4809,6 +4992,12 @@ def _client_events(chunks: Sequence[object]) -> list[dict[str, object]]:
     return [event for line in lines if (event := _data_line_event(line)) is not None]
 
 
+def _blocks_left_open(events: Sequence[dict[str, object]]) -> frozenset[object]:
+    started: Final = frozenset(event.get("index") for event in events if event.get("type") == "content_block_start")
+    stopped: Final = frozenset(event.get("index") for event in events if event.get("type") == "content_block_stop")
+    return started - stopped
+
+
 def _is_tool_use_start(event: dict[str, object]) -> bool:
     block: Final = event.get("content_block")
     return event.get("type") == "content_block_start" and isinstance(block, dict) and block.get("type") == "tool_use"
@@ -4935,6 +5124,74 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
 
         calls: Final = [block for block in _sdk_message(out).content if block.type == "tool_use"]
         assert [(call.id, call.input) for call in calls] == [(kept_id, _LS)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("chunks", "expected"), _ALLOWED_CALLS_AT_A_RESTARTED_INDEX.values(), ids=_ALLOWED_CALLS_AT_A_RESTARTED_INDEX
+    )
+    async def test_allowed_calls_that_restart_a_block_index_reach_the_client_each_with_its_own_input(
+        self, chunks: tuple[bytes, ...], expected: list[tuple[str, dict[str, str]]]
+    ):
+        out: Final = await self._drain(self._bash_ls_only("block"), chunks)
+
+        calls: Final = [(block.id, block.input) for block in _sdk_message(out).content if block.type == "tool_use"]
+        assert calls == expected
+        assert _blocks_left_open(_client_events(out)) == frozenset()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chunks", _DENIED_AND_ALLOWED_CALLS_AT_BLOCK_0.values(), ids=_DENIED_AND_ALLOWED_CALLS_AT_BLOCK_0
+    )
+    async def test_of_two_calls_at_one_block_index_only_the_allowed_one_reaches_the_client_with_its_own_input(
+        self, chunks: tuple[bytes, ...]
+    ):
+        out: Final = await self._drain(self._bash_ls_only("rewrite"), chunks)
+
+        calls: Final = [(block.id, block.input) for block in _sdk_message(out).content if block.type == "tool_use"]
+        assert calls == [("tu_hosts", _HOSTS)]
+        assert _blocks_left_open(_client_events(out)) == frozenset()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("on_disallowed_action", "cut_off_call", "partial_input"),
+        [("block", "Read", '{"file_path": "/etc/ho'), ("rewrite", "Bash", '{"command": "rm -')],
+        ids=["allowed-call", "denied-call"],
+    )
+    async def test_a_call_an_upstream_error_cut_off_at_a_restarted_block_index_never_reaches_the_client(
+        self, on_disallowed_action: Literal["block", "rewrite"], cut_off_call: str, partial_input: str
+    ):
+        cut_off: Final = (
+            _sse_frame(_tool_start(0, cut_off_call, tool_id="tu_cut_off")),
+            _sse_frame(_input_delta(0, partial_input)),
+        )
+
+        out: Final = await self._drain(
+            self._bash_ls_only(on_disallowed_action), (_OPENING[0], *_READ_HOSTS_AT_BLOCK_0, *cut_off, _OVERLOADED_FRAME)
+        )
+
+        events: Final = _client_events(out)
+        assert [(event["type"], event.get("index")) for event in events] == [
+            ("message_start", None),
+            ("content_block_start", 0),
+            ("content_block_delta", 0),
+            ("content_block_stop", 0),
+            ("error", None),
+        ]
+        assert _tool_inputs_of(events) == [_HOSTS]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("chunks", "expected"),
+        _LS_AND_RM_RF_CALLS_AT_INDEXES_OUT_OF_START_ORDER.values(),
+        ids=_LS_AND_RM_RF_CALLS_AT_INDEXES_OUT_OF_START_ORDER,
+    )
+    async def test_of_calls_at_indexes_out_of_start_order_only_the_allowed_one_reaches_the_client_with_its_own_input(
+        self, chunks: tuple[bytes, ...], expected: list[tuple[str, dict[str, str]]]
+    ):
+        out: Final = await self._drain(self._bash_ls_only("rewrite"), chunks)
+
+        calls: Final = [(block.id, block.input) for block in _sdk_message(out).content if block.type == "tool_use"]
+        assert calls == expected
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("chunks", _ALLOWED_CALL_SHAPES.values(), ids=_ALLOWED_CALL_SHAPES)
@@ -5201,6 +5458,63 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
         assert [block.type for block in message.content] == ["text", "text"]
         assert message.stop_reason == "end_turn"
         assert b"srvtoolu_1" not in _body(out)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("denied_tool", ["code_execution", "Glob"])
+    async def test_denying_a_code_run_or_a_call_it_made_at_a_restarted_block_index_takes_the_run_and_its_calls_out(
+        self, denied_tool: str
+    ):
+        guardrail: Final = ToolPermissionGuardrail(
+            guardrail_name=f"anthropic-deny-{denied_tool}",
+            rules=[{"id": "deny", "tool_name": f"^{denied_tool}$", "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action="rewrite",
+        )
+
+        out: Final = await self._drain(guardrail, _stream(*_CODE_RUN_CALLING_GLOB_TWICE_AT_BLOCK_2))
+
+        message: Final = _sdk_message(out)
+        assert [block.type for block in message.content] == ["text", "text"]
+        assert message.stop_reason == "end_turn"
+        assert b"srvtoolu_1" not in _body(out)
+
+    @pytest.mark.asyncio
+    async def test_denied_code_run_restarting_a_block_index_with_no_stop_of_its_own_is_taken_out_with_its_calls(self):
+        guardrail: Final = ToolPermissionGuardrail(
+            guardrail_name="anthropic-deny-code-execution",
+            rules=[{"id": "deny", "tool_name": "^code_execution$", "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action="rewrite",
+        )
+
+        out: Final = await self._drain(
+            guardrail, _stream(*_CODE_RUN_RESTARTING_A_READS_BLOCK_INDEX_WITH_ONE_STOP_THEN_CALLING_GLOB)
+        )
+
+        message: Final = _sdk_message(out)
+        assert [block.type for block in message.content] == ["text", "tool_use", "text"]
+        assert [block.input for block in message.content if block.type == "tool_use"] == [_HOSTS]
+        assert b"srvtoolu_1" not in _body(out)
+        assert b"tu_glob" not in _body(out)
+
+    @pytest.mark.asyncio
+    async def test_calls_a_code_run_made_at_a_restarted_block_index_reach_the_client_tied_to_the_run(self):
+        guardrail: Final = ToolPermissionGuardrail(
+            guardrail_name="anthropic-deny-bash",
+            rules=[{"id": "deny", "tool_name": "^Bash$", "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action="rewrite",
+        )
+
+        out: Final = await self._drain(guardrail, _stream(*_CODE_RUN_CALLING_GLOB_TWICE_AT_BLOCK_2))
+
+        started_calls: Final = [
+            event["content_block"] for event in _client_events(out) if _is_tool_use_start(event)
+        ]
+        assert [(call["id"], call.get("caller")) for call in started_calls if isinstance(call, dict)] == [
+            ("tu_2", _CODE_RUN_CALLER),
+            ("tu_3", _CODE_RUN_CALLER),
+        ]
 
     @pytest.mark.asyncio
     async def test_denied_stream_does_not_pass_on_a_call_hidden_in_its_message_start(self):

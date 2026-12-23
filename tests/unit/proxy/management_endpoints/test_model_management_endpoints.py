@@ -5950,6 +5950,39 @@ class TestModelInfoCostMapEchoFilter:
         assert not frozenset(info).intersection(frozenset(entry) - frozenset(("mode",)))
         assert info["base_model"] == "azure/gpt-5.6"
 
+    @pytest.mark.parametrize(
+        "litellm_params",
+        [
+            pytest.param({"model": "github_copilot/claude-opus-5"}, id="provider in the model prefix"),
+            pytest.param(
+                {"model": "claude-opus-5", "custom_llm_provider": "github_copilot"},
+                id="provider in custom_llm_provider",
+            ),
+        ],
+    )
+    def test_patch_does_not_store_the_provider_row_model_info_shows_for_an_unprefixed_base_model(
+        self, litellm_params: dict[str, str]
+    ):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+        from litellm.proxy.proxy_server import get_litellm_model_info
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        db_model: Final = Deployment(
+            model_name="copilot-opus",
+            litellm_params=LiteLLM_Params(**litellm_params),
+            model_info=ModelInfo(id="dep-echo-copilot", base_model="claude-opus-5"),
+        )
+        shown: Final = get_litellm_model_info(
+            {"litellm_params": litellm_params, "model_info": {"id": "dep-echo-copilot", "base_model": "claude-opus-5"}}
+        )
+        assert shown["key"] == "github_copilot/claude-opus-5"
+        echo: Final = {**shown, "id": "dep-echo-copilot", "base_model": "claude-opus-5", "db_model": True}
+
+        result: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=ModelInfo(**echo)))
+
+        info: Final = json.loads(result["model_info"])
+        assert not frozenset(info).intersection(frozenset(shown) - frozenset(("mode",))), info
+
     def test_encrypted_stored_model_is_decrypted_for_the_lookup(self, monkeypatch):
         import litellm
         from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model

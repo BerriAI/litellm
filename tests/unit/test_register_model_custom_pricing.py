@@ -667,7 +667,11 @@ def test_register_model_keeps_a_catalog_rows_own_prices_when_the_lookup_fails(mo
     publish(litellm.model_cost)
 
     def lookup_tripped_by_a_concurrent_registration(
-        model: str, custom_llm_provider: str | None = None, *, catalog_only: bool = False
+        model: str,
+        custom_llm_provider: str | None = None,
+        *,
+        catalog_only: bool = False,
+        own_names_only: bool = False,
     ) -> NoReturn:
         raise RuntimeError("dictionary changed size during iteration")
 
@@ -710,11 +714,20 @@ def test_register_model_leaves_no_shadow_key_when_the_lookup_trips_once(
     lookups: Final = itertools.count()
 
     def lookup_tripped_once_by_a_concurrent_registration(
-        model: str, custom_llm_provider: str | None = None, *, catalog_only: bool = False
+        model: str,
+        custom_llm_provider: str | None = None,
+        *,
+        catalog_only: bool = False,
+        own_names_only: bool = False,
     ) -> object:
         if next(lookups) == 0:
             raise RuntimeError("dictionary changed size during iteration")
-        return real_lookup(model=model, custom_llm_provider=custom_llm_provider, catalog_only=catalog_only)
+        return real_lookup(
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            catalog_only=catalog_only,
+            own_names_only=own_names_only,
+        )
 
     with pytest.MonkeyPatch.context() as lookup_patch:
         lookup_patch.setattr(litellm.utils, "get_model_info_helper", lookup_tripped_once_by_a_concurrent_registration)
@@ -748,7 +761,11 @@ def test_register_model_bills_a_catalog_rows_tier_rates_the_same_when_the_lookup
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
     def lookup_tripped_by_a_concurrent_registration(
-        model: str, custom_llm_provider: str | None = None, *, catalog_only: bool = False
+        model: str,
+        custom_llm_provider: str | None = None,
+        *,
+        catalog_only: bool = False,
+        own_names_only: bool = False,
     ) -> NoReturn:
         raise RuntimeError("dictionary changed size during iteration")
 
@@ -805,7 +822,11 @@ def test_register_model_prices_a_provider_less_azure_ai_key_without_repricing_th
     publish(litellm.model_cost)
 
     def lookup_tripped_by_a_concurrent_registration(
-        model: str, custom_llm_provider: str | None = None, *, catalog_only: bool = False
+        model: str,
+        custom_llm_provider: str | None = None,
+        *,
+        catalog_only: bool = False,
+        own_names_only: bool = False,
     ) -> NoReturn:
         raise RuntimeError("dictionary changed size during iteration")
 
@@ -851,9 +872,18 @@ def test_register_model_keeps_the_prices_a_reload_adopts_while_it_registers(monk
     real_lookup: Final = litellm.utils.get_model_info_helper
 
     def lookup_racing_a_price_data_reload(
-        model: str, custom_llm_provider: str | None = None, *, catalog_only: bool = False
+        model: str,
+        custom_llm_provider: str | None = None,
+        *,
+        catalog_only: bool = False,
+        own_names_only: bool = False,
     ) -> object:
-        info: Final = real_lookup(model=model, custom_llm_provider=custom_llm_provider, catalog_only=catalog_only)
+        info: Final = real_lookup(
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            catalog_only=catalog_only,
+            own_names_only=own_names_only,
+        )
         if litellm.model_cost is not reloaded_cost_map:
             _publish(reloaded_cost_map)
         return info
@@ -2028,6 +2058,55 @@ def test_router_bills_explicit_rates_over_provider_cost_even_when_they_match_the
         **prices,
     )
     assert response._hidden_params["response_cost"] == pytest.approx(expected_cost)
+
+
+def test_router_bills_the_provider_total_when_the_deployment_itself_stores_the_request_price_mark() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "stored-mark",
+                "litellm_params": {
+                    "model": "openrouter/openai/gpt-4o-mini",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+                "model_info": {"_request_set_prices": True},
+            }
+        ]
+    )
+    response: Final = router.completion(
+        model="stored-mark",
+        messages=[{"role": "user", "content": "hello"}],
+        mock_response=ModelResponse(
+            model="openrouter/openai/gpt-4o-mini",
+            usage=Usage(prompt_tokens=14, completion_tokens=1, total_tokens=15, cost=0.25),
+        ),
+    )
+    assert response._hidden_params["response_cost"] == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize(
+    ("model_info", "metadata"),
+    [
+        ({"_request_set_prices": True}, None),
+        ({"id": "abc123", "_request_set_prices": True}, None),
+        ({"_request_set_prices": True}, {"tags": ["team-a"]}),
+    ],
+)
+def test_call_no_router_served_bills_the_provider_total_whatever_model_info_it_passes(
+    model_info: dict[str, object], metadata: dict[str, list[str]] | None
+) -> None:
+    response: Final = litellm.completion(
+        model="openrouter/openai/gpt-4o-mini",
+        messages=[{"role": "user", "content": "hello"}],
+        mock_response=ModelResponse(
+            model="openrouter/openai/gpt-4o-mini",
+            usage=Usage(prompt_tokens=14, completion_tokens=1, total_tokens=15, cost=0.25),
+        ),
+        model_info=model_info,
+        metadata=metadata,
+    )
+    assert response._hidden_params["response_cost"] == pytest.approx(0.25)
 
 
 class _LoggedCallRecorder(CustomLogger):
