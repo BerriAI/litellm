@@ -849,3 +849,34 @@ async def test_bedrock_reported_api_base_names_the_host_called(
     )
 
     assert response._hidden_params["api_base"] == expected_api_base
+
+
+def test_update_response_metadata_does_not_price_a_stream_that_has_no_chunks_yet(monkeypatch):
+    start_time: Final = datetime.datetime(2026, 9, 21, 12, 0, 0)
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hello"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=start_time,
+        litellm_call_id="unstarted-stream-response-metadata",
+        function_id="f",
+    )
+    priced: Final[list[object]] = []
+    monkeypatch.setattr(logging_obj, "response_cost_calculator", lambda **kwargs: priced.append(kwargs["result"]))
+    stream: Final = litellm.CustomStreamWrapper(
+        completion_stream=None, model="gpt-4o-mini", logging_obj=logging_obj, custom_llm_provider="openai"
+    )
+
+    update_response_metadata(
+        result=stream,
+        logging_obj=logging_obj,
+        model="gpt-4o-mini",
+        kwargs={},
+        start_time=start_time,
+        end_time=start_time + datetime.timedelta(seconds=1),
+    )
+
+    assert priced == [], "an unstarted stream was priced before its first chunk"
+    assert stream._hidden_params["response_cost"] == 0.0
+    assert stream._response_cost_pending is True, "the real cost must still be computed at stream end"

@@ -185,13 +185,15 @@ def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject
     return _origin(called)
 
 
-def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> None:
+def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> bool:
     if (
         isinstance(result, CustomStreamWrapper)
         and cache_hit is not True
         and result.hidden_params.get("response_cost") is None
     ):
         result.defer_response_cost_to_stream_end()
+        return not result.chunks
+    return False
 
 
 class ResponseMetadata:
@@ -222,7 +224,7 @@ class ResponseMetadata:
         otherwise price the cached response as a fresh call.
         """
 
-        _defer_fresh_stream_cost(self.result, cache_hit)
+        is_unstarted_stream: Final = _defer_fresh_stream_cost(self.result, cache_hit)
         ## ADD OTHER HIDDEN PARAMS
         model_info: Final = kwargs.get("model_info", {}) or {}
         model_id: Final = model_info.get("id", None)
@@ -236,6 +238,8 @@ class ResponseMetadata:
             **(
                 {}
                 if isinstance(self.result, PricedAtStreamEnd)
+                else {"response_cost": 0.0}
+                if is_unstarted_stream
                 else {
                     "response_cost": logging_obj.response_cost_calculator(
                         result=self.result,
