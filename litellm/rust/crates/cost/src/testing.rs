@@ -506,6 +506,9 @@ fn fixture_price(key: &str) -> Option<(Meter, ServiceTier, Band)> {
         "output_cost_per_token" => Meter::TEXT_OUTPUT,
         "output_cost_per_reasoning_token" => Meter::REASONING,
         "cache_read_input_token_cost" => Meter::CACHE_READ,
+        "output_cost_per_audio_token" => {
+            Meter::Output(OutputUnit::Token(crate::price::TokenKind::Audio))
+        }
         "input_cost_per_audio_token" => {
             Meter::Input(InputUnit::Token(crate::price::TokenKind::Audio))
         }

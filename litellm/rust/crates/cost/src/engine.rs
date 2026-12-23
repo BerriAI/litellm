@@ -133,7 +133,23 @@ mod parity {
             })),
             "speech" => PriceQuery::Speech(Box::new(SpeechQuery {
                 header,
-                prompt_characters: case["prompt_characters"].as_u64().unwrap(),
+                prompt_characters: case["prompt_characters"].as_u64().unwrap_or(0),
+                usage: case.get("usage").map_or_else(Default::default, |usage| {
+                    let tokens = |key: &str| usage[key].as_u64().unwrap_or(0);
+                    crate::query::TokenUsage {
+                        prompt_tokens: tokens("text"),
+                        input: crate::query::Modalities {
+                            text: tokens("text"),
+                            ..Default::default()
+                        },
+                        output: crate::query::Modalities {
+                            text: tokens("output_text"),
+                            audio: tokens("output_audio"),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                }),
             })),
             "transcription" => PriceQuery::Transcription(Box::new(TranscriptionQuery {
                 header,
@@ -417,6 +433,9 @@ mod parity {
     #[case::rerank_empty_billed_units("rerank", "empty_billed_units")]
     #[case::speech_characters("speech", "characters")]
     #[case::speech_no_characters("speech", "no_characters")]
+    #[case::speech_text_tokens("speech", "text_tokens")]
+    #[case::speech_audio_output_tokens("speech", "audio_output_tokens")]
+    #[case::speech_vertex_ai_lyria_generation("speech", "vertex_ai_lyria_generation")]
     #[case::transcription_input_seconds("transcription", "input_seconds")]
     #[case::transcription_output_seconds("transcription", "output_seconds")]
     #[case::transcription_no_duration("transcription", "no_duration")]
