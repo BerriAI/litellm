@@ -16,6 +16,7 @@ from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     REALTIME_SESSION_SLOT_RELEASED_KEY,
+    SEMANTIC_CACHE_EMBEDDING_MARKER,
     SEMANTIC_CACHE_EMBEDDING_METADATA_KEY,
     USAGE_ONLY_SETTLEMENT_KEY,
 )
@@ -925,14 +926,14 @@ async def test_a_rejected_realtime_attempt_does_not_free_a_slot_it_never_took():
     assert after_socket_close["current_requests"] == 0, after_socket_close
 
 
-def _semantic_cache_embedding_row(api_key: str) -> dict[str, object]:
+def _semantic_cache_embedding_row(api_key: str, flag: object = SEMANTIC_CACHE_EMBEDDING_MARKER) -> dict[str, object]:
     return {
         "call_type": CallTypes.aembedding.value,
         "litellm_params": {
             "metadata": {
                 "user_api_key": api_key,
                 "global_max_parallel_requests": 10,
-                SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: True,
+                SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: flag,
             }
         },
     }
@@ -952,17 +953,22 @@ def _admit_with_one_parallel_slot(
     return admit
 
 
-async def _log_semantic_cache_embedding(handler: PROXY_MaxParallelRequestsHandler, api_key: str, outcome: str) -> None:
+async def _log_semantic_cache_embedding(
+    handler: PROXY_MaxParallelRequestsHandler,
+    api_key: str,
+    outcome: str,
+    flag: object = SEMANTIC_CACHE_EMBEDDING_MARKER,
+) -> None:
     if outcome == "success":
         await handler.async_log_success_event(
-            kwargs=_semantic_cache_embedding_row(api_key),
+            kwargs=_semantic_cache_embedding_row(api_key, flag),
             response_obj=EmbeddingResponse(usage=Usage(prompt_tokens=9, completion_tokens=0, total_tokens=9)),
             start_time=FROZEN_INSTANT,
             end_time=FROZEN_INSTANT,
         )
         return
     await handler.async_log_failure_event(
-        kwargs={**_semantic_cache_embedding_row(api_key), "exception": TimeoutError("embedding timed out")},
+        kwargs={**_semantic_cache_embedding_row(api_key, flag), "exception": TimeoutError("embedding timed out")},
         response_obj=None,
         start_time=FROZEN_INSTANT,
         end_time=FROZEN_INSTANT,
@@ -992,6 +998,27 @@ async def test_a_semantic_cache_embedding_inside_a_request_keeps_that_requests_p
     )
     with pytest.raises(ProxyRateLimitError):
         await admit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+@pytest.mark.parametrize("flag", [True, SEMANTIC_CACHE_EMBEDDING_MARKER.value], ids=["json-true", "marker-string"])
+async def test_a_request_whose_metadata_names_the_cache_embedding_flag_still_counts_and_releases(
+    outcome: str, flag: object
+):
+    api_key: Final = hash_token("request-sending-the-cache-embedding-flag")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    admit: Final = _admit_with_one_parallel_slot(handler, api_key)
+
+    await admit()
+    await _log_semantic_cache_embedding(handler, api_key, outcome, flag)
+
+    assert await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(api_key), litellm_parent_otel_span=None
+    ) == {"current_requests": 0, "current_tpm": 9 if outcome == "success" else 0, "current_rpm": 1}
+    await admit()
 
 
 @pytest.mark.asyncio

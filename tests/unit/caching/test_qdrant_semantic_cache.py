@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from litellm.constants import SEMANTIC_CACHE_EMBEDDING_MARKER
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
 
@@ -893,7 +894,7 @@ async def test_qdrant_async_embedding_forwards_full_metadata(monkeypatch):
     md = router.aembedding.call_args.kwargs["metadata"]
     assert md["user_api_key"] == "sk-x"
     assert md["user_api_key_team_id"] == "team-1"
-    assert md["semantic-cache-embedding"] is True
+    assert md["semantic-cache-embedding"] is SEMANTIC_CACHE_EMBEDDING_MARKER
 
 
 @pytest.mark.asyncio
@@ -980,7 +981,7 @@ async def test_qdrant_set_cache_charges_a_direct_embedding_to_the_proxy_stamped_
     assert md["user_api_key"] == "hashed-key-a"
     assert md["user_api_key_team_id"] == "team-a"
     assert "hashed-key-b" not in md.values()
-    assert md["semantic-cache-embedding"] is True
+    assert md["semantic-cache-embedding"] is SEMANTIC_CACHE_EMBEDDING_MARKER
 
 
 LONG_PROMPT = " ".join(f"token{i}" for i in range(300))

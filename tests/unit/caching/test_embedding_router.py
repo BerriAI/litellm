@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import datetime
 import json
@@ -15,6 +16,8 @@ from litellm.caching._embedding_router import (
     resolve_embedding_router,
     truncate_embedding_input,
 )
+from litellm.constants import SEMANTIC_CACHE_EMBEDDING_MARKER
+from litellm.integrations.langsmith import LangsmithLogger
 from litellm.litellm_core_utils.core_helpers import budget_reservation_from_metadata
 from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_RESERVATION_KEYS,
@@ -75,7 +78,7 @@ def _assert_charged_to_authenticated_key(embedding_metadata: Mapping[str, object
     assert embedding_metadata["user_api_key_hash"] == AUTHENTICATED_KEY
     assert embedding_metadata["user_api_key_team_id"] == "team-a"
     assert FORGED_KEY not in embedding_metadata.values()
-    assert embedding_metadata["semantic-cache-embedding"] is True
+    assert embedding_metadata["semantic-cache-embedding"] is SEMANTIC_CACHE_EMBEDDING_MARKER
 
 
 def test_resolve_returns_router_when_model_is_a_deployment():
@@ -122,10 +125,10 @@ def test_build_metadata_forwards_sdk_metadata_without_a_proxy_stamp():
         "user_api_key": "sk-x",
         "user_api_key_team_id": "team-1",
         "trace_id": "t-1",
-        "semantic-cache-embedding": True,
+        "semantic-cache-embedding": SEMANTIC_CACHE_EMBEDDING_MARKER,
     }
     assert metadata == {"user_api_key": "sk-x", "user_api_key_team_id": "team-1", "trace_id": "t-1"}
-    assert build_router_embedding_metadata({"model": "m"}) == {"semantic-cache-embedding": True}
+    assert build_router_embedding_metadata({"model": "m"}) == {"semantic-cache-embedding": SEMANTIC_CACHE_EMBEDDING_MARKER}
 
 
 @pytest.mark.asyncio
@@ -247,7 +250,8 @@ async def test_build_metadata_gives_the_embedding_its_own_logging_records_in_the
         "generation_id": "parent-generation",
         "id": "parent-run",
         "run_id": "parent-run",
-        "dotted_order": "20261222T000000000000Zparent-run",
+        "parent_run_id": "root-run",
+        "dotted_order": "20261222T000000000000Zroot-run.20261222T000001000000Zparent-run",
         "span_id": "parent-span",
         "step_id": "parent-step",
         "gcs_log_id": "parent-log",
@@ -261,6 +265,59 @@ async def test_build_metadata_gives_the_embedding_its_own_logging_records_in_the
     assert not md.keys() & parent_record_ids.keys()
     assert {key: md[key] for key in trace_ids} == trace_ids
     assert request_kwargs[stamped_bucket]["generation_id"] == "parent-generation"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
+async def test_build_metadata_gives_langsmith_an_embedding_run_its_batch_ingest_accepts(
+    path: str, body: Mapping[str, object]
+):
+    stamped_bucket = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
+    distributed_trace = {
+        "run_id": "child-run",
+        "parent_run_id": "root-run",
+        "trace_id": "root-run",
+        "dotted_order": "20261222T000000000000Zroot-run.20261222T000001000000Zchild-run",
+    }
+    request_kwargs = await _proxied_request_kwargs(path, {**body, stamped_bucket: distributed_trace})
+    logger = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
+    try:
+        run = logger._prepare_log_data(
+            kwargs={
+                "litellm_params": {"metadata": dict(build_router_embedding_metadata(request_kwargs))},
+                "standard_logging_object": {
+                    "id": "cache-embedding-call",
+                    "response": {"data": []},
+                    "metadata": {},
+                    "startTime": 1.0,
+                    "endTime": 2.0,
+                    "request_tags": [],
+                    "error_str": None,
+                    "status": "success",
+                    "response_cost": 0.0,
+                    "prompt_tokens": 1,
+                    "completion_tokens": 0,
+                    "total_tokens": 1,
+                },
+            },
+            response_obj=None,
+            start_time=1.0,
+            end_time=2.0,
+            credentials=logger.default_credentials,
+        )
+    finally:
+        if logger._flush_task is not None:
+            logger._flush_task.cancel()
+            await asyncio.gather(logger._flush_task, return_exceptions=True)
+
+    segments = run["dotted_order"].split(".")
+    assert segments[-1].endswith(run["id"])
+    assert run["id"] != "child-run"
+    if run.get("parent_run_id") is None:
+        assert run["trace_id"] == run["id"]
+        assert len(segments) == 1
+    else:
+        assert len(segments) >= 2
 
 
 @pytest.mark.asyncio

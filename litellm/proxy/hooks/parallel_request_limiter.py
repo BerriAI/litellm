@@ -16,6 +16,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     REALTIME_SESSION_SLOT_RELEASED_KEY,
+    SEMANTIC_CACHE_EMBEDDING_MARKER,
     SEMANTIC_CACHE_EMBEDDING_METADATA_KEY,
     USAGE_ONLY_SETTLEMENT_KEY,
 )
@@ -115,7 +116,7 @@ def _slots_released(kwargs: Mapping[str, object]) -> int:
 def _is_semantic_cache_embedding(kwargs: Mapping[str, object]) -> bool:
     litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
     metadata: Final = as_str_mapping(litellm_params.get("metadata")) or {}
-    return metadata.get(SEMANTIC_CACHE_EMBEDDING_METADATA_KEY) is True
+    return metadata.get(SEMANTIC_CACHE_EMBEDDING_METADATA_KEY) is SEMANTIC_CACHE_EMBEDDING_MARKER
 
 
 def _released_by_its_request(kwargs: Mapping[str, object]) -> bool:

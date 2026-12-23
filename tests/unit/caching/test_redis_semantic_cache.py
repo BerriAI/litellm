@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from litellm.constants import SEMANTIC_CACHE_POLICY_KEY
+from litellm.constants import SEMANTIC_CACHE_EMBEDDING_MARKER, SEMANTIC_CACHE_POLICY_KEY
 from litellm.types.semantic_cache import SemanticCacheParams, SemanticCachePolicy
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -1092,7 +1092,7 @@ def test_redis_get_embedding_routes_through_router(monkeypatch):
     }
     assert router.embedding.call_args.kwargs["metadata"] == {
         "user_api_key": "sk-x",
-        "semantic-cache-embedding": True,
+        "semantic-cache-embedding": SEMANTIC_CACHE_EMBEDDING_MARKER,
     }
     direct_embed.assert_not_called()
 
@@ -1330,7 +1330,7 @@ async def test_redis_async_embedding_forwards_full_metadata(monkeypatch):
     md = router.aembedding.call_args.kwargs["metadata"]
     assert md["user_api_key"] == "sk-x"
     assert md["user_api_key_team_id"] == "team-1"
-    assert md["semantic-cache-embedding"] is True
+    assert md["semantic-cache-embedding"] is SEMANTIC_CACHE_EMBEDDING_MARKER
 
 
 def _proxy_stamp(budget_reservation: dict[str, object] | None = None) -> dict[str, object]:
@@ -1450,7 +1450,7 @@ async def test_redis_get_cache_charges_a_direct_embedding_to_the_proxy_stamped_k
     assert md["user_api_key"] == "hashed-key-a"
     assert md["user_api_key_team_id"] == "team-a"
     assert "hashed-key-b" not in md.values()
-    assert md["semantic-cache-embedding"] is True
+    assert md["semantic-cache-embedding"] is SEMANTIC_CACHE_EMBEDDING_MARKER
 
 
 def _token_count(model: str, text: str) -> int:
