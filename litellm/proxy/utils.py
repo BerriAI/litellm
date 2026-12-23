@@ -72,6 +72,7 @@ from litellm.constants import (
     PROXY_REJECTED_BEFORE_ROUTING_KEY,
     REDACTED_BY_LITELLM,
     REDIS_SPEND_LOGS_BUFFER_DEQUEUE_COUNT,
+    SESSION_STATE_MAX_SIZE_IN_MEMORY,
     SPEND_LOG_QUEUE_MAX_BYTES,
     SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS,
     SPEND_LOG_WRITE_BATCH_MAX_BYTES,
@@ -2870,7 +2871,10 @@ class ProxyLogging:
             hook_cache if hook_cache is not None else HookCache(auth_cache=lambda: user_api_key_cache)
         )
         self.internal_usage_cache: InternalUsageCache = InternalUsageCache(
-            dual_cache=DualCache(default_in_memory_ttl=1)  # ping redis cache every 1s
+            dual_cache=DualCache(
+                in_memory_cache=InMemoryCache(max_size_in_memory=SESSION_STATE_MAX_SIZE_IN_MEMORY),
+                default_in_memory_ttl=1,  # ping redis cache every 1s
+            )
         )
         self.file_usage_cache: Final = InternalUsageCache(
             dual_cache=DualCache(in_memory_cache=InMemoryCache(max_size_in_memory=FILE_USAGE_MAX_TRACKED_COUNTERS))

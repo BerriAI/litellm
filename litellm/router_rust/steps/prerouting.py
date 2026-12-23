@@ -33,6 +33,7 @@ from litellm.constants import (
     OUTPUT_TOKEN_CEILING_PARAMS,
     SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
+    SESSION_STATE_MAX_SIZE_IN_MEMORY,
 )
 from litellm.integrations.otel.routing import routing_decision_attributes
 from litellm.integrations.otel.runtime import phase_attributes
@@ -978,7 +979,10 @@ class PreRouter:
         self._hosted: Final = hosted
         self._host: Final = host
         self._ctx: Final = ctx
-        self._session_cache: Final = DualCache(redis_cache=routing_cache.redis_cache, in_memory_cache=InMemoryCache())
+        self._session_cache: Final = DualCache(
+            redis_cache=routing_cache.redis_cache,
+            in_memory_cache=InMemoryCache(max_size_in_memory=SESSION_STATE_MAX_SIZE_IN_MEMORY),
+        )
 
     def attach_redis_cache(self, redis_cache: "RedisCache") -> None:
         """``update_redis_cache``: the Claude Code session bindings are shared through it from now on."""

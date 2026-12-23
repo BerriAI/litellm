@@ -17,8 +17,8 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.caching.caching import DualCache
-from litellm.constants import DEFAULT_MAX_RETRIES
+from litellm.caching.caching import DualCache, InMemoryCache
+from litellm.constants import CREDENTIAL_CACHE_MAX_SIZE_IN_MEMORY, DEFAULT_MAX_RETRIES
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_str_mapping, str_param
 from litellm.litellm_core_utils.single_flight import SingleFlight, single_flight_lru_cache
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -33,7 +33,7 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.secret_managers.get_azure_ad_token_provider import AzureCredentialType
 from litellm.utils import add_path_to_api_base
 
-azure_ad_cache: Final = DualCache()
+azure_ad_cache: Final = DualCache(in_memory_cache=InMemoryCache(max_size_in_memory=CREDENTIAL_CACHE_MAX_SIZE_IN_MEMORY))
 _LAST_OPENAI_PATH_SEGMENT: Final = re.compile(r"^(.*/openai)(?=/|$)")
 _FOUNDRY_PROJECT_V1_BASE_PATH: Final = re.compile(r"/api/projects/[^/]+/openai/v1/?$")
 

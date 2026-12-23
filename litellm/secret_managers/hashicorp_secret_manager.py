@@ -9,7 +9,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching import InMemoryCache
-from litellm.constants import SECRET_MANAGER_REFRESH_INTERVAL
+from litellm.constants import CREDENTIAL_CACHE_MAX_SIZE_IN_MEMORY, SECRET_MANAGER_REFRESH_INTERVAL
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
@@ -130,7 +130,9 @@ class HashicorpSecretManager(BaseSecretManager):
         litellm._key_management_system = KeyManagementSystem.HASHICORP_VAULT
         _refresh_interval = os.environ.get("HCP_VAULT_REFRESH_INTERVAL", SECRET_MANAGER_REFRESH_INTERVAL)
         _refresh_interval = int(_refresh_interval) if _refresh_interval else SECRET_MANAGER_REFRESH_INTERVAL
-        self.cache = InMemoryCache(default_ttl=_refresh_interval)  # store in memory for 1 day
+        self.cache = InMemoryCache(
+            max_size_in_memory=CREDENTIAL_CACHE_MAX_SIZE_IN_MEMORY, default_ttl=_refresh_interval
+        )  # store in memory for 1 day
         self._cache_guard: Final = CacheWriteGuard()
 
     def _verify_required_credentials_exist(self) -> None:

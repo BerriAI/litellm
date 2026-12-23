@@ -7,6 +7,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm import verbose_logger
 from litellm.caching import InMemoryCache
+from litellm.constants import CREDENTIAL_CACHE_MAX_SIZE_IN_MEMORY
 from litellm.litellm_core_utils.core_helpers import subscript
 from litellm.litellm_core_utils.prompt_templates import factory as ptf
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -25,7 +26,7 @@ class WatsonXAIError(BaseLLMException):
         super().__init__(status_code=status_code, message=message, headers=headers)
 
 
-iam_token_cache: Final = InMemoryCache()
+iam_token_cache: Final = InMemoryCache(max_size_in_memory=CREDENTIAL_CACHE_MAX_SIZE_IN_MEMORY)
 _IAM_TOKEN_RESPONSE: Final = TypeAdapter(object)
 
 

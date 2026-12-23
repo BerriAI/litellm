@@ -10578,6 +10578,23 @@ class TestClaudeCodeSubagentSessionRouterBinding:
         assert response.model == "cheap-model"
 
     @pytest.mark.asyncio
+    async def test_session_router_binding_outlives_hundreds_of_later_sessions_without_redis(self):
+        router = self._router()
+        await router.async_pre_routing_hook(model="smart-router", request_kwargs=self._request_kwargs())
+        for later_session in range(300):
+            await router.async_pre_routing_hook(
+                model="smart-router", request_kwargs=self._request_kwargs(key_hash=f"later-key-hash-{later_session}")
+            )
+
+        response = await router.async_pre_routing_hook(
+            model="expensive-model",
+            request_kwargs=self._request_kwargs(agent_id="agent-1234"),
+        )
+
+        assert response is not None, "the first session lost its router binding to later sessions"
+        assert response.model == "cheap-model"
+
+    @pytest.mark.asyncio
     async def test_redis_cleanup_failure_does_not_reject_a_subagent_request(self):
 
         router = self._router()

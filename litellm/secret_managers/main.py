@@ -12,7 +12,8 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.caching.caching import DualCache
+from litellm.caching.caching import DualCache, InMemoryCache
+from litellm.constants import CREDENTIAL_CACHE_MAX_SIZE_IN_MEMORY
 from litellm.litellm_core_utils.env_utils import get_env_float
 from litellm.litellm_core_utils.single_flight import single_flight_lru_cache
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
@@ -27,7 +28,7 @@ from litellm.secret_managers.secret_manager_handler import (
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
-oidc_cache: Final = DualCache()
+oidc_cache: Final = DualCache(in_memory_cache=InMemoryCache(max_size_in_memory=CREDENTIAL_CACHE_MAX_SIZE_IN_MEMORY))
 
 _PARSED_LITERAL: Final = TypeAdapter(object)
 _SECRET_MANAGER_CLIENT: Final = TypeAdapter(object)

@@ -14,7 +14,7 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching import InMemoryCache
-from litellm.constants import SECRET_MANAGER_REFRESH_INTERVAL
+from litellm.constants import CREDENTIAL_CACHE_MAX_SIZE_IN_MEMORY, SECRET_MANAGER_REFRESH_INTERVAL
 from litellm.integrations.gcs_bucket.gcs_bucket_base import GCSBucketBase
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
@@ -76,7 +76,9 @@ class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
         litellm._key_management_system = KeyManagementSystem.GOOGLE_SECRET_MANAGER
         _refresh_interval = os.environ.get("GOOGLE_SECRET_MANAGER_REFRESH_INTERVAL", refresh_interval)
         _refresh_interval = int(_refresh_interval) if _refresh_interval else refresh_interval
-        self.cache = InMemoryCache(default_ttl=_refresh_interval)  # store in memory for 1 day
+        self.cache = InMemoryCache(
+            max_size_in_memory=CREDENTIAL_CACHE_MAX_SIZE_IN_MEMORY, default_ttl=_refresh_interval
+        )  # store in memory for 1 day
         self._read_epochs = WeakValueDictionary[str, _SecretReadEpoch]()
         self._cache_lock = Lock()
 
