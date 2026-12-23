@@ -1,6 +1,7 @@
 import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
+from functools import lru_cache
 from itertools import accumulate, chain
 from typing import Final, cast
 
@@ -164,6 +165,33 @@ def is_proxy_credential_pass_through_route(route: str) -> bool:
 
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
     return (metadata or {}).get("allowed_passthrough_routes")
+
+
+_ROUTE_PLACEHOLDER: Final = re.compile(r"\{[^}]+\}")
+
+
+@lru_cache(maxsize=4096)
+def _compiled_route_pattern(pattern: str) -> re.Pattern[str]:
+    def _placeholder_to_regex(match: re.Match[str]) -> str:
+        placeholder: Final = match.group(0).strip("{}")
+        if not placeholder.endswith(":path"):
+            return r"[^/]+"
+        # A ":path" placeholder takes whatever the router's own path
+        # converter takes, slashes and colons alike, so an id spelled with
+        # either (or both) still matches the template it was mounted under.
+        #
+        # Before a ":" literal of the template's own (the Google routes end
+        # in ":generateContent" and friends) the value may also be empty,
+        # since those routes then take the model from the body. The "$"
+        # anchor below keeps that suffix from matching a different verb.
+        #
+        # "[\s\S]" rather than ".", because "." stops at a newline and the
+        # path converter does not: a %0A anywhere in the value would leave
+        # the route unmatched here while still reaching the handler, which
+        # turns this gate into a bypass for the lists built on it.
+        return r"[\s\S]*" if ":" in match.string[match.end() :] else r"[\s\S]+"
+
+    return re.compile(f"^{_ROUTE_PLACEHOLDER.sub(_placeholder_to_regex, pattern)}$")
 
 
 class RouteChecks:
@@ -732,31 +760,7 @@ class RouteChecks:
         if not isinstance(route, str):
             return False
 
-        def _placeholder_to_regex(match: re.Match[str]) -> str:
-            placeholder: Final = match.group(0).strip("{}")
-            if not placeholder.endswith(":path"):
-                return r"[^/]+"
-            # A ":path" placeholder takes whatever the router's own path
-            # converter takes, slashes and colons alike, so an id spelled with
-            # either (or both) still matches the template it was mounted under.
-            #
-            # Before a ":" literal of the template's own (the Google routes end
-            # in ":generateContent" and friends) the value may also be empty,
-            # since those routes then take the model from the body. The "$"
-            # anchor below keeps that suffix from matching a different verb.
-            #
-            # "[\s\S]" rather than ".", because "." stops at a newline and the
-            # path converter does not: a %0A anywhere in the value would leave
-            # the route unmatched here while still reaching the handler, which
-            # turns this gate into a bypass for the lists built on it.
-            return r"[\s\S]*" if ":" in match.string[match.end() :] else r"[\s\S]+"
-
-        pattern = re.sub(r"\{[^}]+\}", _placeholder_to_regex, pattern)
-        # Anchor the pattern to match the entire string
-        pattern = f"^{pattern}$"
-        if re.match(pattern, route):
-            return True
-        return False
+        return _compiled_route_pattern(pattern).match(route) is not None
 
     @staticmethod
     def is_wildcard_pattern(pattern: str) -> bool:

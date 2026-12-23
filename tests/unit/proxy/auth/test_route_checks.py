@@ -5476,6 +5476,14 @@ def test_route_matches_pattern():
     assert RouteChecks._route_matches_pattern("/v1/{thread_id}/messages", "/v1/messages/thread_2345") is False
 
 
+def test_route_matches_pattern_answers_each_route_for_a_reused_template():
+    template = "/v1/models/{model_name}"
+    routes = ("/v1/models/gpt-4", "/v1/models", "/v1/models/gpt-4/extra", "/v1/models/claude", "/v1/models/gpt-4")
+    assert [RouteChecks._route_matches_pattern(route, template) for route in routes] == [True, False, False, True, True]
+    assert RouteChecks._route_matches_pattern("/v1/models/gpt-4", "/v1/models/{model_name:path}/extra") is False
+    assert RouteChecks._route_matches_pattern("/v1/models/gpt-4/extra", "/v1/models/{model_name:path}/extra") is True
+
+
 def _scope_request(method: str, path: str) -> Request:
     return Request({"type": "http", "method": method, "path": path, "query_string": b""})
 
