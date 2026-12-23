@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Loader2, Plug } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useRolesEnabled } from "@/app/(dashboard)/hooks/uiSettings/useRolesEnabled";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -24,11 +25,13 @@ const MCPConnectPicker: React.FC<Props> = ({ accessToken, discoverTools, selecte
   const [attempt, setAttempt] = useState(0);
   const [toolStates, setToolStates] = useState<Record<string, ToolState | undefined>>({});
   const pendingDiscovery = useRef(new Set<string>());
+  // A role adds servers to the plain list that the person cannot call. The connected app view leaves them out.
+  const callableOnly = useRolesEnabled();
 
   useEffect(() => {
     let cancelled = false;
 
-    fetchMCPServers(accessToken).then(
+    fetchMCPServers(accessToken, undefined, callableOnly).then(
       (data) => {
         if (cancelled) return;
         setCatalog(Array.isArray(data) ? data : data?.data ?? []);
@@ -41,7 +44,7 @@ const MCPConnectPicker: React.FC<Props> = ({ accessToken, discoverTools, selecte
     return () => {
       cancelled = true;
     };
-  }, [accessToken, attempt]);
+  }, [accessToken, attempt, callableOnly]);
 
   const toggle = async (server: MCPServer) => {
     const name = server.server_name ?? server.alias ?? server.server_id;

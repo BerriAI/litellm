@@ -276,6 +276,9 @@ pub struct PreCallInputs {
     pub phase: Phase,
     pub call_id: Option<String>,
     pub nested: bool,
+    /// Set by the proxy for a call that continues the request holding the slot, never from the request itself.
+    pub takes_over_request_slot: bool,
+    pub borrows_request_slot: bool,
     pub identity: Option<String>,
     pub policy: PolicyFacts,
     pub metadata: AuthMetadata,
@@ -624,6 +627,9 @@ impl ParallelRequestLimiter {
 
     async fn release_stashed(&self, state: &LimiterState, in_logging_callback: bool, ctx: Ctx<'_>) {
         let _guard = state.release.lock().await;
+        if state.defers_release_to_borrowers() {
+            return;
+        }
         let Some(acquisition) = state.stash().parallel_slot.clone() else {
             return;
         };
@@ -1393,7 +1399,22 @@ impl ParallelRequestLimiter {
 
     pub async fn take_parallel_slot(&self, state: &LimiterState) -> Option<SlotAcquisition> {
         let _guard = state.release.lock().await;
+        if state.defers_release_to_borrowers() {
+            return None;
+        }
         state.stash().parallel_slot.take()
+    }
+
+    /// Ends one borrower's use of the request's slot, freeing the slot when its owner already let go of it.
+    pub async fn return_borrowed_slot(&self, state: &LimiterState) {
+        let _guard = state.release.lock().await;
+        if !state.last_borrower_returns_released_slot() {
+            return;
+        }
+        let Some(acquisition) = state.stash().parallel_slot.take() else {
+            return;
+        };
+        self.engine.release_slots(&acquisition).await;
     }
 
     pub async fn release_for_settlement(
@@ -1997,7 +2018,10 @@ impl ParallelRequestLimiter {
         let requested_model = non_empty(&call.target.model);
         let cap = cap_decision(input, &call)?;
         let nested_tool_call = call.kind.call_type == MCP_TOOL_CALL_TYPE && inputs.nested;
-        let reuses_request_slot = nested_tool_call && state.stash().parallel_slot.is_some();
+        let continues_request =
+            nested_tool_call || (inputs.takes_over_request_slot && inputs.nested);
+        let reuses_request_slot = inputs.borrows_request_slot
+            || (continues_request && state.stash().parallel_slot.is_some());
         let base = PreCallFacts {
             identity: inputs.identity.clone(),
             call_id,

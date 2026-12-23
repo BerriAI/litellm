@@ -12,8 +12,11 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-from collections.abc import Callable, Mapping
+import threading
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,9 +27,9 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LiteLLM_ProxyModelTable, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_ProxyModelTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 
 from .conftest import normalize, route_entry_points_to_stubs  # type: ignore[import-not-found]
@@ -404,6 +407,24 @@ def configured_router(monkeypatch):
     monkeypatch.setattr(proxy_server, "user_model", None)
     monkeypatch.setattr(proxy_server, "_get_proxy_model_info", lambda model, caller_aliases: model)
     yield router
+
+
+@pytest.mark.parametrize("path", ["/v1/model/info", "/model/info"])
+def test_a_proxy_started_on_one_model_lists_the_cost_map_prices_its_calls_bill(client, auth_as, monkeypatch, path):
+    monkeypatch.setattr(proxy_server, "user_model", "gpt-4o-mini")
+
+    with auth_as():
+        response = client.get(path)
+
+    assert response.status_code == 200, response.text
+    row = response.json()["data"]
+    pricing = row["runtime_pricing"]
+    assert pricing["billed_from"] == "cost_map"
+    assert pricing["cost_map_key"] == "gpt-4o-mini"
+    assert {price["source"] for price in pricing["prices"]} == {"cost_map"}
+    assert {price["field"]: price["value"] for price in pricing["prices"]}["input_cost_per_token"] == (
+        row["model_info"]["input_cost_per_token"]
+    )
 
 
 @pytest.mark.parametrize("path", ["/v1/model/info", "/model/info"])
@@ -1854,6 +1875,124 @@ async def test_v1_model_info_caps_an_agent_key_with_no_model_list_to_its_access_
     )
 
     assert allowed == expected
+
+
+@dataclass
+class ModelServers:
+    answer: Callable[[httpx.Request], httpx.Response] = field(default=lambda _: httpx.Response(404))
+    requests: list[httpx.Request] = field(default_factory=list)
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return self.answer(request)
+
+
+@pytest.fixture
+def model_servers(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModelServers]:
+    """Every local model server, answering the lookups LiteLLM sends it with ``answer``."""
+    servers: Final = ModelServers()
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    with httpx.Client(transport=httpx.MockTransport(servers.respond), timeout=600) as client:
+        monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
+        yield servers
+    publish(litellm.model_cost)
+
+
+def _serve(monkeypatch: pytest.MonkeyPatch, model_list: list[dict[str, object]]) -> None:
+    router: Final = litellm.Router(model_list=copy.deepcopy(model_list))
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+
+
+async def _listed_limits() -> list[object]:
+    response: Final = await proxy_server.model_info_v1(
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    return [row["model_info"].get("max_input_tokens") for row in json.loads(response.body)["data"]]
+
+
+def _lemonade_deployment(server: str, name: str = "unlisted-lemonade-model") -> dict[str, object]:
+    return {
+        "model_name": name,
+        "litellm_params": {"model": f"lemonade/{name}", "api_base": f"http://{server}", "api_key": "none"},
+    }
+
+
+async def test_model_info_leaves_the_event_loop_free_and_asks_every_server_at_once(
+    monkeypatch: pytest.MonkeyPatch, model_servers: ModelServers
+) -> None:
+    """No server answers until all of them have been asked and the event loop has run something else."""
+    hosts: Final = ("one.test", "two.test", "three.test")
+    everyone: Final = threading.Barrier(len(hosts) + 1)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        everyone.wait(timeout=5)
+        return httpx.Response(200, json={"max_input_tokens": 1000 + hosts.index(request.url.host)})
+
+    model_servers.answer = answer
+    _serve(monkeypatch, [_lemonade_deployment(host) for host in hosts])
+
+    listed, _ = await asyncio.gather(
+        _listed_limits(),
+        asyncio.to_thread(everyone.wait, timeout=5),
+        return_exceptions=True,
+    )
+
+    assert listed == [1000, 1001, 1002]
+
+
+async def test_model_info_asks_each_of_a_hundred_servers_once_and_remembers_the_answers(
+    monkeypatch: pytest.MonkeyPatch, model_servers: ModelServers
+) -> None:
+    hosts: Final = tuple(f"server-{number}.test" for number in range(100))
+    model_servers.answer = lambda request: httpx.Response(
+        200, json={"max_input_tokens": 1000 + hosts.index(request.url.host)}
+    )
+    _serve(monkeypatch, [_lemonade_deployment(host) for host in (*hosts, *hosts)])
+
+    loads: Final = [await _listed_limits() for _ in range(2)]
+
+    assert loads == [[1000 + number for number in (*range(100), *range(100))]] * 2
+    assert Counter(request.url.host for request in model_servers.requests) == dict.fromkeys(hosts, 1)
+
+
+@pytest.mark.parametrize(
+    ("own_params", "base_model"),
+    [
+        ({"model": "openai/unlisted-tune"}, "ollama/unlisted-tune"),
+        ({"model": "ollama/unlisted-tune"}, None),
+        ({"model": "ollama_chat/unlisted-tune"}, None),
+    ],
+)
+async def test_model_info_asks_ollama_once_when_the_deployment_uses_ollamas_openai_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    model_servers: ModelServers,
+    own_params: dict[str, str],
+    base_model: str | None,
+) -> None:
+    model_servers.answer = lambda request: (
+        httpx.Response(200, json={"model_info": {"llama.context_length": 8192}})
+        if request.url.path == "/api/show"
+        else httpx.Response(404)
+    )
+
+    _serve(
+        monkeypatch,
+        [
+            {
+                "model_name": "tune",
+                "litellm_params": {**own_params, "api_base": "http://ollama.test:11434/v1", "api_key": "none"},
+                "model_info": {"base_model": base_model},
+            }
+        ],
+    )
+
+    assert await _listed_limits() == [8192]
+    assert [str(request.url) for request in model_servers.requests if request.url.host == "ollama.test"] == [
+        "http://ollama.test:11434/api/show"
+    ]
 
 
 # ---------------------------------------------------------------------------

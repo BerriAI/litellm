@@ -1626,6 +1626,40 @@ describe("KeyEditView", () => {
     });
   });
 
+  it.each([
+    ["Internal User", false, [], true],
+    ["Internal User", false, ["management_routes"], false],
+    ["Internal User", false, ["management_routes", "/key/info"], true],
+    ["Admin", true, [], true],
+    ["Admin", true, ["management_routes"], true],
+    ["Admin", false, [], false],
+  ])(
+    "as %s, view only %s, key routes %j, disabling Management is %s",
+    async (userRole, isViewOnly, routes, disabled) => {
+      renderWithProviders(
+        <KeyEditView
+          keyData={{ ...MOCK_KEY_DATA, allowed_routes: routes }}
+          onCancel={() => {}}
+          onSubmit={async () => {}}
+          accessToken={"test-token"}
+          userID={"test-user"}
+          userRole={userRole}
+          isViewOnly={isViewOnly}
+          premiumUser={false}
+        />,
+      );
+
+      await userEvent.click(await screen.findByLabelText("Key Type"));
+
+      const management = await waitFor(() => {
+        const option = visibleOptions().find((el) => el.textContent?.startsWith("Management"));
+        expect(option).toBeDefined();
+        return option as HTMLElement;
+      });
+      expect(isOptionDisabled(management)).toBe(disabled);
+    },
+  );
+
   it("should display 'AI APIs' label for the llm_api key type option", async () => {
     const keyDataWithLlmApiRoutes = {
       ...MOCK_KEY_DATA,

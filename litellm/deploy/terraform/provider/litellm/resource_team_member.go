@@ -20,6 +20,8 @@ func resourceLiteLLMTeamMember() *schema.Resource {
 		Update: resourceLiteLLMTeamMemberUpdate,
 		Delete: resourceLiteLLMTeamMemberDelete,
 
+		CustomizeDiff: trackMemberBudgetConfigured,
+
 		Schema: map[string]*schema.Schema{
 			"team_id": {
 				Type:     schema.TypeString,
@@ -48,6 +50,11 @@ func resourceLiteLLMTeamMember() *schema.Resource {
 				Type:     schema.TypeFloat,
 				Optional: true,
 			},
+			memberBudgetConfiguredAttr: {
+				Type:        schema.TypeBool,
+				Computed:    true,
+				Description: "Whether max_budget_in_team is set in the configuration. Terraform stores an unset budget and an explicit 0 as the same value, so this is what lets the provider tell them apart.",
+			},
 		},
 	}
 }
@@ -63,9 +70,9 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 				"user_email": d.Get("user_email").(string),
 			},
 		},
-		"team_id":            d.Get("team_id").(string),
-		"max_budget_in_team": d.Get("max_budget_in_team").(float64),
+		"team_id": d.Get("team_id").(string),
 	}
+	applyMemberBudget(d, memberData)
 
 	log.Printf("[DEBUG] Create team member request payload: %+v", memberData)
 
@@ -210,12 +217,12 @@ func resourceLiteLLMTeamMemberUpdate(d *schema.ResourceData, m interface{}) erro
 	client := m.(*Client)
 
 	updateData := map[string]interface{}{
-		"user_id":            d.Get("user_id").(string),
-		"user_email":         d.Get("user_email").(string),
-		"team_id":            d.Get("team_id").(string),
-		"role":               d.Get("role").(string),
-		"max_budget_in_team": d.Get("max_budget_in_team").(float64),
+		"user_id":    d.Get("user_id").(string),
+		"user_email": d.Get("user_email").(string),
+		"team_id":    d.Get("team_id").(string),
+		"role":       d.Get("role").(string),
 	}
+	applyMemberBudgetUpdate(d, updateData)
 
 	log.Printf("[DEBUG] Update team member request payload: %+v", updateData)
 
