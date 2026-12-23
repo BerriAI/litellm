@@ -20,6 +20,14 @@ describe("ReasoningContent", () => {
     expect(screen.getByText("Show reasoning")).toBeInTheDocument();
   });
 
+  it("lets mixed-language reasoning paragraphs and list items determine their own reading direction", () => {
+    render(<ReasoningContent reasoningContent={"An English paragraph.\n\n- نتیجهٔ فارسی\n- An English item."} />);
+
+    expect(screen.getByText("An English paragraph.")).toHaveAttribute("dir", "auto");
+    expect(screen.getByText("نتیجهٔ فارسی")).toHaveAttribute("dir", "auto");
+    expect(screen.getByText("An English item.")).toHaveAttribute("dir", "auto");
+  });
+
   it("should constrain width and break long words so it cannot expand the layout (regression #32481)", () => {
     const longToken = "a".repeat(500);
     render(<ReasoningContent reasoningContent={longToken} />);

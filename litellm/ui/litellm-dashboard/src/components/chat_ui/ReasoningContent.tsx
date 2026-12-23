@@ -35,7 +35,7 @@ const ReasoningContent: React.FC<ReasoningContentProps> = ({ reasoningContent })
         >
           <Lightbulb className="size-3.5" />
           {isExpanded ? t("chatUi.reasoning.hide") : t("chatUi.reasoning.show")}
-          {isExpanded ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
+          {isExpanded ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3 rtl:-scale-x-100" />}
         </CollapsibleTrigger>
 
         <CollapsibleContent>
@@ -45,6 +45,8 @@ const ReasoningContent: React.FC<ReasoningContentProps> = ({ reasoningContent })
           >
             <ReactMarkdown
               components={{
+                p: ({ node: _node, ...props }) => <p dir="auto" className="text-start" {...props} />,
+                li: ({ node: _node, ...props }) => <li dir="auto" className="text-start" {...props} />,
                 code({
                   node,
                   inline,
@@ -60,6 +62,7 @@ const ReasoningContent: React.FC<ReasoningContentProps> = ({ reasoningContent })
                     <SyntaxHighlighter
                       language={match[1]}
                       PreTag="div"
+                      dir="ltr"
                       className="my-2 rounded-md"
                       wrapLines={true}
                       wrapLongLines={true}
@@ -78,7 +81,9 @@ const ReasoningContent: React.FC<ReasoningContentProps> = ({ reasoningContent })
                     </code>
                   );
                 },
-                pre: ({ node, ...props }) => <pre style={{ overflowX: "auto", maxWidth: "100%" }} {...props} />,
+                pre: ({ node, ...props }) => (
+                  <pre dir="ltr" style={{ overflowX: "auto", maxWidth: "100%" }} {...props} />
+                ),
               }}
             >
               {reasoningContent}

@@ -56,7 +56,7 @@ export function LongValue({
     <HoverCard>
       <HoverCardTrigger
         delay={300}
-        render={<span tabIndex={0} className={cn("min-w-0 cursor-default truncate font-mono", className)} />}
+        render={<bdi dir="ltr" tabIndex={0} className={cn("min-w-0 cursor-default truncate font-mono", className)} />}
       >
         {value}
       </HoverCardTrigger>
@@ -64,7 +64,9 @@ export function LongValue({
         <div className="flex items-start gap-2">
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <span className="text-xs text-muted-foreground">{detail}</span>
-            <span className="font-mono text-sm wrap-anywhere">{value}</span>
+            <bdi dir="ltr" className="font-mono text-sm wrap-anywhere">
+              {value}
+            </bdi>
           </div>
           <CopyIconButton value={value} label={copyLabel} />
         </div>

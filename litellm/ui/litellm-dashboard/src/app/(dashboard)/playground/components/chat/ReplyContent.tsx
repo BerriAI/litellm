@@ -20,6 +20,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
       style={theme}
       language={language}
       PreTag="div"
+      dir="ltr"
       customStyle={{ margin: 0, fontSize: "0.75rem" }}
       className="my-2 overflow-x-auto rounded-lg border border-border"
     >
@@ -33,9 +34,10 @@ export function Markdown({ children }: { children: string }) {
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
       components={{
-        p: ({ node: _node, ...props }) => <p className="my-2 first:mt-0 last:mb-0" {...props} />,
-        ul: ({ node: _node, ...props }) => <ul className="my-2 list-disc space-y-1 pl-5" {...props} />,
-        ol: ({ node: _node, ...props }) => <ol className="my-2 list-decimal space-y-1 pl-5" {...props} />,
+        p: ({ node: _node, ...props }) => <p dir="auto" className="my-2 text-start first:mt-0 last:mb-0" {...props} />,
+        ul: ({ node: _node, ...props }) => <ul className="my-2 list-disc space-y-1 ps-5" {...props} />,
+        ol: ({ node: _node, ...props }) => <ol className="my-2 list-decimal space-y-1 ps-5" {...props} />,
+        li: ({ node: _node, ...props }) => <li dir="auto" className="text-start" {...props} />,
         a: ({ node: _node, ...props }) => (
           <a className="underline underline-offset-3" target="_blank" rel="noreferrer" {...props} />
         ),
@@ -45,7 +47,7 @@ export function Markdown({ children }: { children: string }) {
           const code = String(children).replace(/\n$/, "");
           if (language || code.includes("\n")) return <CodeBlock language={language ?? "text"} code={code} />;
           return (
-            <code className="rounded-sm bg-muted px-1 py-0.5 font-mono text-xs" {...props}>
+            <code dir="auto" className="rounded-sm bg-muted px-1 py-0.5 font-mono text-xs" {...props}>
               {children}
             </code>
           );

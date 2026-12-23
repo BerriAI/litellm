@@ -374,7 +374,7 @@ export function McpDialog({
           </div>
         ) : (
           <div className="grid h-96 grid-cols-[18rem_1fr]">
-            <div className="flex min-h-0 flex-col border-r border-border">
+            <div className="flex min-h-0 flex-col border-e border-border">
               <div className="p-2">
                 <SearchField
                   value={query}

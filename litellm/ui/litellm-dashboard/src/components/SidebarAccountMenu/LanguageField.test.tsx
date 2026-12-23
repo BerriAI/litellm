@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
-import { englishName, Locales, nativeName } from "@/i18n/languages";
+import { englishName, LOCALES, Locales, nativeName } from "@/i18n/languages";
 
 import LanguageField from "./LanguageField";
 
@@ -46,13 +46,13 @@ describe("LanguageField", () => {
     );
   });
 
-  it("saves the chosen language and reloads the page", async () => {
-    const { store, reload } = renderField(locales);
+  it("saves Persian and reloads the page when Persian is selected", async () => {
+    const { store, reload } = renderField(LOCALES);
 
     await userEvent.click(screen.getByRole("combobox", { name: /Language/ }));
-    await userEvent.click(await screen.findByRole("option", { name: new RegExp(nativeName("ja")) }));
+    await userEvent.click(await screen.findByRole("option", { name: /فارسی/ }));
 
-    expect(store.write).toHaveBeenCalledWith("ja");
+    expect(store.write).toHaveBeenCalledWith("fa");
     expect(reload).toHaveBeenCalledTimes(1);
   });
 

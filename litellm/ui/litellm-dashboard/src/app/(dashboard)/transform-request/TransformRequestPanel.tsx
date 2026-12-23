@@ -1,5 +1,4 @@
 import React, { useState } from "react";
-import { productNames } from "@/i18n/untranslated/productNames";
 import { Trans, useTranslation } from "react-i18next";
 import { ArrowRight, Copy } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -103,7 +102,7 @@ const TransformRequestPanel: React.FC<TransformRequestPanelProps> = ({ accessTok
 
   return (
     <div className="p-2">
-      <h1 className="text-lg font-medium text-foreground">{productNames.playground}</h1>
+      <h1 className="text-lg font-medium text-foreground">{t("shell.nav.items.apiPlayground")}</h1>
       <p className="text-sm text-muted-foreground">{t("transformRequest.transformRequestPanel.description")}</p>
       <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
         {/* Original Request Panel */}
@@ -128,7 +127,7 @@ const TransformRequestPanel: React.FC<TransformRequestPanelProps> = ({ accessTok
           <CardFooter className="justify-end">
             <Button onClick={handleTransform} disabled={isLoading}>
               <span>{t("transformRequest.transformRequestPanel.original.transform")}</span>
-              {isLoading ? <UiLoadingSpinner className="size-4" /> : <ArrowRight />}
+              {isLoading ? <UiLoadingSpinner className="size-4" /> : <ArrowRight className="rtl:-scale-x-100" />}
             </Button>
           </CardFooter>
         </Card>
@@ -169,7 +168,7 @@ const TransformRequestPanel: React.FC<TransformRequestPanelProps> = ({ accessTok
                 variant="ghost"
                 size="icon-sm"
                 aria-label={t("transformRequest.transformRequestPanel.transformed.copy")}
-                className="absolute top-2 right-2"
+                className="absolute top-2 end-2"
                 onClick={() => {
                   navigator.clipboard.writeText(transformedResponse || "");
                   toast.success(t("transformRequest.transformRequestPanel.toasts.copied"));

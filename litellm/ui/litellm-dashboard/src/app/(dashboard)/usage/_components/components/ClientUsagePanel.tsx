@@ -156,7 +156,7 @@ export default function ClientUsagePanel({
         if (!open) onClose();
       }}
     >
-      <SheetContent className="gap-0 data-[side=right]:w-[calc(100%-16px)] data-[side=right]:sm:max-w-[600px]">
+      <SheetContent className="gap-0 data-[axis=inline]:w-[calc(100%-16px)] data-[axis=inline]:sm:max-w-[600px]">
         <SheetHeader className="shrink-0 border-b px-6 pt-5 pb-4">
           <Button variant="ghost" size="sm" className="mb-3 w-fit -ml-2 text-muted-foreground" onClick={onClose}>
             <ArrowLeft className="size-4" /> {t("usage.clientPanel.back")}

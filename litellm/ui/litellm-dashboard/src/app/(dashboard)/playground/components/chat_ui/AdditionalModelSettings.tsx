@@ -158,7 +158,7 @@ const AdditionalModelSettings: React.FC<AdditionalModelSettingsProps> = ({
             <PopoverTrigger aria-label={t("playground.chatUi.additionalModelSettings.simulateFailureHelp")}>
               <Info className="size-3 shrink-0 cursor-pointer text-muted-foreground hover:text-foreground" />
             </PopoverTrigger>
-            <PopoverContent side="right" className="max-w-[340px] gap-2 p-3 text-sm">
+            <PopoverContent side="inline-end" className="max-w-[340px] gap-2 p-3 text-sm">
               <p>{t("playground.chatUi.additionalModelSettings.simulateFailureDescription")}</p>
               <p>
                 <Trans

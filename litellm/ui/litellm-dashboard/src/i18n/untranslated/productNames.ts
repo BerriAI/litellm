@@ -6,8 +6,6 @@ export const productNames = {
   liteLLMMcpOAuth: "LiteLLM MCP OAuth",
   moyai: "Moyai",
   lens: "Lens",
-  playground: "Playground",
-  apiPlayground: "API Playground",
   moyaiRepository: "github.com/BerriAI/moyai",
   switchyard: "Switchyard",
   fuseV2: "Fuse v2",

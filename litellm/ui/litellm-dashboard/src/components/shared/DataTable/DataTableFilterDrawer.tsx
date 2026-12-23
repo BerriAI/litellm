@@ -85,7 +85,7 @@ export function DataTableFilterDrawer<TData>({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right">
+      <SheetContent side="inline-end">
         <SheetHeader>
           <SheetTitle>{title}</SheetTitle>
           {description !== undefined && <SheetDescription>{description}</SheetDescription>}

@@ -63,9 +63,9 @@ export function DataTableViewOptions<TData>({
                 onCheckedChange={(checked) => column.toggleVisibility(checked)}
                 closeOnClick={false}
                 data-testid={`view-option-${column.id}`}
-                className="relative flex cursor-default items-center gap-2 rounded-sm py-1.5 pr-2 pl-7 capitalize outline-hidden select-none data-highlighted:bg-accent data-highlighted:text-accent-foreground"
+                className="relative flex cursor-default items-center gap-2 rounded-sm py-1.5 pe-2 ps-7 capitalize outline-hidden select-none data-highlighted:bg-accent data-highlighted:text-accent-foreground"
               >
-                <Menu.CheckboxItemIndicator className="absolute left-2 flex size-4 items-center justify-center">
+                <Menu.CheckboxItemIndicator className="absolute start-2 flex size-4 items-center justify-center">
                   <Check className="size-3.5" />
                 </Menu.CheckboxItemIndicator>
                 {column.columnDef.meta?.title ??

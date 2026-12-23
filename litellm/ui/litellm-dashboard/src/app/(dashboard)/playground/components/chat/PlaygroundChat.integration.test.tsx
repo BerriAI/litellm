@@ -8,6 +8,7 @@ import { makeOpenAIChatCompletionRequest } from "@/components/llm_calls/chat_com
 import { fetchAvailableModels } from "@/components/llm_calls/fetch_models";
 import { makeOpenAIResponsesRequest } from "@/components/llm_calls/responses_api";
 import en from "@/i18n/locales/en.json";
+import fa from "@/i18n/locales/fa.json";
 import zh from "@/i18n/locales/zh-CN.json";
 import { callMCPTool, fetchMCPServers, fetchMCPToolsets, listMCPTools, tagListCall } from "@/components/networking";
 import { setSecureItem } from "@/utils/secureStorage";
@@ -130,9 +131,12 @@ describe("PlaygroundChat", () => {
     expect(guardrails).toEqual(["pii-mask"]);
   });
 
-  it("sends the original starter prompt from a Chinese dashboard", async () => {
+  it.each([
+    ["zh-CN", zh, "给我写一首诗"],
+    ["fa", fa, "یک شعر بنویس"],
+  ] as const)("shows a localized starter in %s and sends the original prompt", async (language, messages, label) => {
     const i18n = i18next.createInstance();
-    await i18n.init({ lng: "zh-CN", resources: { en: { translation: en }, "zh-CN": { translation: zh } } });
+    await i18n.init({ lng: language, resources: { en: { translation: en }, [language]: { translation: messages } } });
     const user = userEvent.setup();
     chatRequest.mockImplementation(replyWith("Hi there"));
     preload({ selectedModel: "gpt-fast" });
@@ -142,8 +146,8 @@ describe("PlaygroundChat", () => {
       </I18nextProvider>,
     );
 
-    await user.click(screen.getByRole("button", { name: /^(Write me a poem|给我写一首诗)$/ }));
-    await user.click(screen.getByRole("button", { name: "发送消息" }));
+    await user.click(screen.getByRole("button", { name: label }));
+    await user.click(screen.getByRole("button", { name: i18n.t("playground.chat.composer.send") }));
 
     expect(await screen.findByText("Hi there")).toBeInTheDocument();
     expect(sentMessages(0)).toEqual([{ role: "user", content: "Write me a poem" }]);

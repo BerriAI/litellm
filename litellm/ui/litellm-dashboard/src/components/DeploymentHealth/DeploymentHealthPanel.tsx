@@ -338,7 +338,7 @@ export const DeploymentHealthPanel = ({ handle }: { handle: DeploymentHealthHand
   const { t } = useTranslation();
   return (
     <Sheet handle={handle}>
-      <SheetContent side="right" className="gap-0 data-[side=right]:sm:max-w-md">
+      <SheetContent side="inline-end" className="gap-0 data-[axis=inline]:sm:max-w-md">
         <SheetHeader className="gap-0.5 pr-12">
           <SheetTitle className="text-[15px] leading-[22px] font-semibold">
             {t("shell.deploymentHealthPanel.sheet.title")}

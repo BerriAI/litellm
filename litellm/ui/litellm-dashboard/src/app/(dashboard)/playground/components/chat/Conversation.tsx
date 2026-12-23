@@ -1,5 +1,7 @@
 "use client";
 
+import { suggestionLabel } from "../../suggestionLabel";
+
 import type { ReactNode } from "react";
 import {
   ArrowDownToLine,
@@ -202,7 +204,11 @@ function UserTurn({ message }: { message: MessageType }) {
         )}
         {text && (
           <Bubble variant="muted" align="end">
-            <BubbleContent className="whitespace-pre-wrap">{text}</BubbleContent>
+            <BubbleContent>
+              <p dir="auto" className="text-start whitespace-pre-wrap">
+                {text}
+              </p>
+            </BubbleContent>
           </Bubble>
         )}
       </MessageContent>
@@ -353,7 +359,7 @@ function EmptyConversation({
         <EmptyContent className="max-w-xl flex-row flex-wrap justify-center gap-2">
           {suggestions.map((suggestion) => (
             <Button key={suggestion} variant="outline" size="sm" onClick={() => onPick(suggestion)}>
-              {suggestion}
+              {suggestionLabel(suggestion, t)}
             </Button>
           ))}
         </EmptyContent>

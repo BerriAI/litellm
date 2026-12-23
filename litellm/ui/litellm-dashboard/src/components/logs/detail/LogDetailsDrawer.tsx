@@ -305,9 +305,9 @@ export function LogDetailsDrawer({
       }}
     >
       <SheetContent
-        side="right"
+        side="inline-end"
         showCloseButton={false}
-        className="gap-0 overflow-hidden p-0 data-[side=right]:w-[60%] data-[side=right]:sm:max-w-none"
+        className="gap-0 overflow-hidden p-0 data-[axis=inline]:w-[60%] data-[axis=inline]:sm:max-w-none"
       >
         <SheetTitle className="sr-only">
           {logEntry?.request_id

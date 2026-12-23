@@ -20,7 +20,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { toast } from "@/lib/toast";
 import i18n from "@/i18n/i18n";
 import { useChatHistory } from "../../hooks/useChatHistory";
@@ -420,10 +420,10 @@ export function PlaygroundChat({
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-4">
           <span className="text-xs text-muted-foreground tabular-nums">{conversationSummary(messages, t)}</span>
-          <span className="ml-auto flex items-center gap-2">
+          <span className="ms-auto flex items-center gap-2">
             {!isWide && (
               <Button variant="outline" size="sm" onClick={() => setSheetOpen(true)}>
-                <PanelRight />
+                <PanelRight className="rtl:-scale-x-100" />
                 {t("playground.chat.page.inspector")}
               </Button>
             )}
@@ -485,14 +485,16 @@ export function PlaygroundChat({
       {isWide ? (
         <aside
           aria-label={t("playground.chat.page.inspector")}
-          className="flex w-96 shrink-0 flex-col border-l border-border"
+          className="flex w-96 shrink-0 flex-col border-s border-border"
         >
           {inspector}
         </aside>
       ) : (
         <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
-          <SheetContent side="right" className="w-96 gap-0 p-0" showCloseButton={false}>
-            <SheetTitle className="sr-only">{t("playground.chat.page.inspector")}</SheetTitle>
+          <SheetContent side="inline-end" className="w-full max-w-96 gap-0 p-0 sm:max-w-96">
+            <SheetHeader className="border-b border-border pe-14">
+              <SheetTitle>{t("playground.chat.page.inspector")}</SheetTitle>
+            </SheetHeader>
             {inspector}
           </SheetContent>
         </Sheet>
