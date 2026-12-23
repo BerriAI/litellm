@@ -794,3 +794,33 @@ PLAIN_ERROR = RuntimeError("plain failure")
 )
 def test_client_error_details_reads_every_error_shape(error, expected_status, expected_message):
     assert client_error_details(error) == (expected_status, expected_message)
+
+
+_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_PAYLOAD_HASH: Final = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+
+def test_a_sagemaker_signature_rejection_keeps_the_signing_credential_out_of_the_error():
+    canonical_request: Final = (
+        "POST\n/endpoints/e/invocations\n\nhost:runtime.sagemaker.us-west-2.amazonaws.com\n"
+        f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\n{_PAYLOAD_HASH}"
+    )
+    rejected: Final = ClientError(
+        {
+            "Error": {
+                "Code": "InvalidSignatureException",
+                "Message": "The request signature we calculated does not match the signature you provided.\n\n"
+                f"The Canonical String for this request should have been\n'{canonical_request}'\n",
+            },
+            "ResponseMetadata": {"HTTPStatusCode": 403},
+        },
+        "InvokeEndpoint",
+    )
+    status_code, message = client_error_details(rejected)
+
+    error: Final = SagemakerError(status_code=status_code, message=message)
+
+    assert error.status_code == 403
+    assert error.message.startswith("The request signature we calculated does not match")
+    assert "should have been\nREDACTED" in error.message
+    assert not [detail for detail in (_AWS_SESSION_TOKEN, canonical_request) if detail in error.message]

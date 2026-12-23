@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from typing_extensions import ReadOnly
 
 import litellm
-from litellm._logging import verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes, verbose_logger
 from litellm._uuid import uuid4
 from litellm.constants import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE
 from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
@@ -405,6 +405,6 @@ class BaseRAGIngestion(ABC):
                 status="failed",
                 vector_store_id="",
                 file_id=None,
-                error=str(e),
+                error=redact_aws_sigv4_echoes(str(e)),
                 error_status_code=error_status_code if isinstance(error_status_code, int) else None,
             )

@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import functools
+import hashlib
 import io
 import json
 import traceback
@@ -13,6 +14,7 @@ import httpx
 import openai
 import pytest
 import respx
+from botocore.exceptions import ClientError
 from fastapi import HTTPException
 from openai import AsyncOpenAI, OpenAI
 
@@ -3892,6 +3894,44 @@ def test_bedrock_server_error_keeps_the_aws_body_without_the_signed_request() ->
     assert raised.value.response.headers["x-amzn-requestid"] == "req-aws"
     assert "AKIDSIGNED" not in str(raised.value.request.headers)
     assert raised.value.request.content == b""
+
+
+_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_AWS_CANONICAL_REQUEST: Final = (
+    "GET\n/model-invocation-job/job-1\n\nhost:bedrock.us-west-2.amazonaws.com\n"
+    f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\n{hashlib.sha256(b'').hexdigest()}"
+)
+_AWS_SIGNATURE_MISMATCH: Final = (
+    "The request signature we calculated does not match the signature you provided."
+    f"\n\nThe Canonical String for this request should have been\n'{_AWS_CANONICAL_REQUEST}'\n"
+)
+
+
+@pytest.mark.parametrize(
+    "aws_error",
+    (
+        pytest.param(
+            ClientError(
+                {"Error": {"Code": "InvalidSignatureException", "Message": _AWS_SIGNATURE_MISMATCH}},
+                "GetModelInvocationJob",
+            ),
+            id="unmapped-boto3-error",
+        ),
+        pytest.param(
+            HTTPException(status_code=500, detail=_AWS_SIGNATURE_MISMATCH), id="error-the-mapping-cannot-read"
+        ),
+    ),
+)
+def test_an_unmapped_aws_error_keeps_the_signing_details_out_of_the_raised_message(aws_error: Exception) -> None:
+    with pytest.raises(litellm.APIConnectionError) as raised:
+        exception_type(
+            model="bedrock/anthropic.claude-opus-5-5", original_exception=aws_error, custom_llm_provider="bedrock"
+        )
+
+    assert "The request signature we calculated does not match" in raised.value.message
+    assert "should have been\nREDACTED" in raised.value.message
+    assert _AWS_SESSION_TOKEN not in str(raised.value)
+    assert _AWS_CANONICAL_REQUEST not in str(raised.value)
 
 
 @pytest.mark.parametrize("provider", ("gemini", "vertex_ai"))

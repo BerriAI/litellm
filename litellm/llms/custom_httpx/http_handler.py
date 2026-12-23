@@ -29,7 +29,7 @@ from httpx._utils import get_environment_proxies
 from pydantic import TypeAdapter
 
 import litellm
-from litellm._logging import redact_aws_sigv4_echoes, verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes, redact_aws_sigv4_echoes_in_body, verbose_logger
 from litellm.constants import (
     _DEFAULT_TTL_FOR_HTTPX_CLIENTS,
     AIOHTTP_CONNECTOR_LIMIT,
@@ -937,7 +937,7 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         # encoding headers before rebuilding the Response (otherwise httpx will
         # try to decode the bytes a second time and raise DecodingError).
         try:
-            response_content = original_error.response.content
+            response_content = redact_aws_sigv4_echoes_in_body(original_error.response.content)
         except Exception:
             response_content = b""
 

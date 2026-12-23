@@ -1315,6 +1315,44 @@ def test_bedrock_error_keeps_duplicate_httpx_header_values():
     assert error.response.headers.get_list("set-cookie") == ["a=1", "b=2"]
 
 
+_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_PAYLOAD_HASH: Final = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+_CANONICAL_REQUEST: Final = (
+    f"POST\n/model/m/converse\n\nhost:bedrock-runtime.us-west-2.amazonaws.com\n"
+    f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\n{_PAYLOAD_HASH}"
+)
+_SIGNATURE_MISMATCH: Final = json.dumps(
+    {
+        "message": "The request signature we calculated does not match the signature you provided.\n\n"
+        f"The Canonical String for this request should have been\n'{_CANONICAL_REQUEST}'\n"
+    }
+)
+
+
+def test_bedrock_error_keeps_the_signing_credential_out_of_its_message_and_response():
+    import httpx
+
+    from litellm.llms.bedrock.common_utils import BedrockError
+
+    request: Final = httpx.Request("POST", "https://bedrock-runtime.us-west-2.amazonaws.com/model/m/converse")
+    error: Final = BedrockError(
+        status_code=403,
+        message=_SIGNATURE_MISMATCH,
+        response=httpx.Response(
+            403,
+            content=_SIGNATURE_MISMATCH.encode(),
+            headers={"x-amzn-errortype": "InvalidSignatureException"},
+            request=request,
+        ),
+    )
+
+    for shown in (error.message, error.response.text):
+        assert json.loads(shown)["message"].startswith("The request signature we calculated does not match")
+        assert not [detail for detail in (_AWS_SESSION_TOKEN, "/model/m/converse\n", _PAYLOAD_HASH) if detail in shown]
+    assert error.response.status_code == 403
+    assert error.response.headers["x-amzn-errortype"] == "InvalidSignatureException"
+
+
 def _bedrock_httpx_status_error_sites():
     """Every `except httpx.HTTPStatusError as err` that raises a BedrockError, across bedrock."""
     import ast

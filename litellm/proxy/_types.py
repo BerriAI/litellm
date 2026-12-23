@@ -37,6 +37,7 @@ from typing_extensions import (
     TypedDict,
 )
 
+from litellm._logging import redact_aws_sigv4_echoes
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_STAGGER_WINDOW_SECONDS, KEY_EXPIRY_ALERT_MAX_DAYS, MCP_STDIO_ALLOWED_COMMANDS
 from litellm.exceptions import CONTEXT_LENGTH_EXCEEDED_CODE
@@ -4351,7 +4352,7 @@ class ProxyException(Exception):
         provider_specific_fields: dict[str, object] | None = None,
         keep_status: bool = False,
     ):
-        self.message = str(message)
+        self.message = redact_aws_sigv4_echoes(str(message))
         super().__init__(self.message)
         self.type = type
         self.param = param

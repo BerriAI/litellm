@@ -55,6 +55,7 @@ from litellm.llms.base_llm.search.transformation import BaseSearchConfig, Search
 from litellm.llms.base_llm.text_to_speech.transformation import BaseTextToSpeechConfig
 from litellm.llms.bedrock.base_aws_llm import SignsRequestsWithAWS
 from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
+from litellm.llms.s3_vectors.vector_stores.transformation import S3VectorsVectorStoreConfig
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
@@ -8880,6 +8881,71 @@ def test_handle_error_keeps_the_signing_credential_out_of_a_bedrock_rejection(
 
     assert caught.value.status_code == status_code
     _assert_keeps_only_the_aws_error(caught.value.message, kept)
+
+
+_PAYLOAD_HASH: Final = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+_JSON_SERVICE_CANONICAL_REQUEST: Final = (
+    "POST\n/QueryVectors\n\nhost:s3vectors.us-west-2.api.aws\n"
+    f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\n{_PAYLOAD_HASH}"
+)
+_JSON_SERVICE_REJECTION: Final = json.dumps(
+    {
+        "message": "The request signature we calculated does not match the signature you provided.\n\n"
+        f"The Canonical String for this request should have been\n'{_JSON_SERVICE_CANONICAL_REQUEST}'\n"
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read",
+    (
+        pytest.param(
+            lambda: litellm.afile_retrieve(file_id=_BATCH_FILE_ID, custom_llm_provider="bedrock"), id="retrieve_file"
+        ),
+        pytest.param(
+            lambda: litellm.afile_content(file_id=_BATCH_FILE_ID, custom_llm_provider="bedrock"), id="file_content"
+        ),
+    ),
+)
+@pytest.mark.parametrize("status_code, s3_rejection, kept", _S3_REJECTIONS)
+async def test_a_rejected_bedrock_file_read_keeps_the_signing_credential_out_of_the_error(
+    read: Callable[[], Awaitable[object]],
+    status_code: int,
+    s3_rejection: str,
+    kept: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", _S3_ACCESS_KEY_ID)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMIEXAMPLEKEY")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", _AWS_SESSION_TOKEN)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-west-2")
+    monkeypatch.setenv("AWS_S3_BUCKET_NAME", "batch-inputs")
+    _ = respx_mock.route().mock(return_value=httpx.Response(status_code, content=s3_rejection.encode()))
+
+    with pytest.raises(BaseLLMException) as caught:
+        _ = await read()
+
+    assert caught.value.status_code == status_code
+    _assert_keeps_only_the_aws_error(caught.value.message, kept)
+    _assert_keeps_only_the_aws_error(caught.value.response.text, kept)
+
+
+def test_an_aws_rejection_the_provider_config_raises_keeps_the_signing_credential_out_of_the_error() -> None:
+    request: Final = httpx.Request("POST", "https://s3vectors.us-west-2.api.aws/QueryVectors")
+    rejected: Final = httpx.Response(403, content=_JSON_SERVICE_REJECTION.encode(), request=request)
+
+    with pytest.raises(BaseLLMException) as caught:
+        BaseLLMHTTPHandler()._raise_for_provider_error_status(
+            response=rejected, provider_config=S3VectorsVectorStoreConfig()
+        )
+
+    for shown in (caught.value.message, caught.value.response.text):
+        assert json.loads(shown)["message"].startswith("The request signature we calculated does not match")
+        assert _AWS_SESSION_TOKEN not in shown
+        assert _JSON_SERVICE_CANONICAL_REQUEST not in shown
 
 
 _CALL_ID_LIMIT: Final = 64

@@ -3715,6 +3715,120 @@ def _blocking_bedrock_httpx_response(marker: str) -> MagicMock:
     return response
 
 
+_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_GUARDRAIL_CANONICAL_REQUEST: Final = (
+    "POST\n/guardrail/test-guardrail/version/DRAFT/apply\n\nhost:bedrock.example\n"
+    f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\n"
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+)
+
+
+_GUARDRAIL_SIGNATURE_MISMATCH: Final = (
+    "The request signature we calculated does not match the signature you provided.\n\n"
+    f"The Canonical String for this request should have been\n'{_GUARDRAIL_CANONICAL_REQUEST}'\n"
+)
+
+
+def _rejecting_the_signature(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(403, json={"message": _GUARDRAIL_SIGNATURE_MISMATCH}, request=request)
+
+
+def _raising_handler() -> AsyncHTTPHandler:
+    return AsyncHTTPHandler(transport=httpx.MockTransport(_rejecting_the_signature))
+
+
+def _handler_answering(reply: Callable[[httpx.Request], httpx.Response]) -> AsyncHTTPHandler:
+    handler: Final = AsyncMock(spec=AsyncHTTPHandler)
+    handler.post = AsyncMock(side_effect=lambda url, **_: reply(httpx.Request("POST", url)))
+    return handler
+
+
+def _answering_handler() -> AsyncHTTPHandler:
+    return _handler_answering(_rejecting_the_signature)
+
+
+async def _guardrail_rejection(monkeypatch: pytest.MonkeyPatch, async_handler: AsyncHTTPHandler) -> HTTPException:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ASIAEXAMPLEKEYID1234")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", _AWS_SESSION_TOKEN)
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="signed-guard",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_region_name="us-east-1",
+        aws_bedrock_runtime_endpoint="https://bedrock.example",
+        async_handler=async_handler,
+    )
+    with pytest.raises(HTTPException) as caught:
+        await guardrail.make_bedrock_api_request(
+            source="INPUT", messages=[{"role": "user", "content": "hi"}], request_data={}
+        )
+    return caught.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "async_handler", (_raising_handler, _answering_handler), ids=("handler_raises", "handler_answers")
+)
+async def test_a_rejected_guardrail_call_keeps_the_signing_credential_out_of_the_error(
+    monkeypatch: pytest.MonkeyPatch, async_handler: Callable[[], AsyncHTTPHandler]
+) -> None:
+    rejection: Final = await _guardrail_rejection(monkeypatch, async_handler())
+
+    assert rejection.status_code == 403
+    assert rejection.detail.startswith("The request signature we calculated does not match")
+    assert "should have been\nREDACTED" in rejection.detail
+    assert _AWS_SESSION_TOKEN not in rejection.detail
+    assert "/guardrail/test-guardrail" not in rejection.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    (
+        pytest.param(
+            lambda request: httpx.Response(
+                403, json={"error": {"message": _GUARDRAIL_SIGNATURE_MISMATCH}}, request=request
+            ),
+            id="nested_error_message",
+        ),
+        pytest.param(
+            lambda request: httpx.Response(403, json={"error": _GUARDRAIL_SIGNATURE_MISMATCH}, request=request),
+            id="error_string",
+        ),
+        pytest.param(
+            lambda request: httpx.Response(403, text=f"  {_GUARDRAIL_SIGNATURE_MISMATCH}  ", request=request),
+            id="plain_text",
+        ),
+    ),
+)
+async def test_each_guardrail_error_shape_reports_the_aws_message_without_the_signing_credential(
+    monkeypatch: pytest.MonkeyPatch, reply: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    rejection: Final = await _guardrail_rejection(monkeypatch, _handler_answering(reply))
+
+    assert rejection.status_code == 403
+    assert rejection.detail.startswith("The request signature we calculated does not match")
+    assert "should have been\nREDACTED" in rejection.detail
+    assert _AWS_SESSION_TOKEN not in rejection.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    (
+        pytest.param(lambda request: httpx.Response(502, text="   ", request=request), id="blank_text"),
+        pytest.param(lambda request: httpx.Response(502, json={"code": "Bad"}, request=request), id="no_message"),
+    ),
+)
+async def test_a_guardrail_error_without_a_message_reports_a_generic_failure(
+    monkeypatch: pytest.MonkeyPatch, reply: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    rejection: Final = await _guardrail_rejection(monkeypatch, _handler_answering(reply))
+
+    assert (rejection.status_code, rejection.detail) == (502, "Bedrock guardrail request failed")
+
+
 def _bedrock_guardrail_for_chunk_tests() -> "BedrockGuardrail":
     return BedrockGuardrail(
         guardrail_name="test-bedrock-guard",

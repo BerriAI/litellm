@@ -29,7 +29,7 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import redact_aws_sigv4_echoes, verbose_proxy_logger
 from litellm.caching import DualCache
 from litellm.constants import BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS
 from litellm.cost.shared.guardrail_cost import (
@@ -387,6 +387,26 @@ class _JsonResponse(Protocol):
 
 def _json_body(response: _JsonResponse) -> object:
     return response.json()
+
+
+def _bedrock_guardrail_error_message(response: httpx.Response) -> str:
+    message: Final = "Bedrock guardrail request failed"
+    try:
+        body: Final = _json_body(response)
+    except Exception:
+        text: Final = getattr(response, "text", None) or ""
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        return message
+    if isinstance(body, dict):
+        if isinstance(body.get("message"), str):
+            return body["message"]
+        err: Final = body.get("error")
+        if isinstance(err, dict) and isinstance(err.get("message"), str):
+            return err["message"]
+        if isinstance(err, str):
+            return err
+    return message
 
 
 class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
@@ -2416,24 +2436,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         AWS may return shapes like {"message": "..."} or {"error": {"message": "..."}}.
         Returns (status_code, message) for use in HTTPException.
         """
-        status_code: Final = response.status_code
-        message: Final = "Bedrock guardrail request failed"
-        try:
-            body: Final = _json_body(response)
-        except Exception:
-            text: Final = getattr(response, "text", None) or ""
-            if isinstance(text, str) and text.strip():
-                return (status_code, text.strip())
-            return (status_code, message)
-        if isinstance(body, dict):
-            if isinstance(body.get("message"), str):
-                return (status_code, body["message"])
-            err: Final = body.get("error")
-            if isinstance(err, dict) and isinstance(err.get("message"), str):
-                return (status_code, err["message"])
-            if isinstance(err, str):
-                return (status_code, err)
-        return (status_code, message)
+        return (response.status_code, redact_aws_sigv4_echoes(_bedrock_guardrail_error_message(response)))
 
     def _build_tracing_detail(
         self, response: BedrockGuardrailResponse, aws_region_name: str | None

@@ -2186,9 +2186,12 @@ class TestBedrockPassthroughAwsErrors:
         session_token: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
         canonical_string: Final = (
             "POST\n/model/m/converse\n\nhost:bedrock-runtime.us-east-1.amazonaws.com\n"
-            f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token"
+            f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token\n{hashlib.sha256(b'{}').hexdigest()}"
         )
-        string_to_sign: Final = "AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-east-1/bedrock/aws4_request\n7a69"
+        string_to_sign: Final = (
+            "AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-east-1/bedrock/aws4_request\n"
+            f"{hashlib.sha256(canonical_string.encode()).hexdigest()}"
+        )
         error: Final = _bedrock_status_error(
             403,
             json.dumps(
@@ -7283,7 +7286,95 @@ class TestTranscribeProxyRoute:
         assert "/transcribe" in LiteLLMRoutes.mapped_pass_through_routes.value
 
 
-LIVE_RESOURCE_PATH = "projects/proj-db/locations/global/publishers/google/models/gemini-live-2.5-flash"
+_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_BEDROCK_AGENT_RUNTIME_UPSTREAM: Final = "https://bedrock-agent-runtime.us-west-2.amazonaws.com/"
+
+
+def _canonical_request_of(request: httpx.Request) -> str:
+    return (
+        f"{request.method}\n{request.url.path}\n\nhost:{request.url.host}\n"
+        f"x-amz-security-token:{request.headers['x-amz-security-token']}\n\nhost;x-amz-security-token\n"
+        f"{hashlib.sha256(request.content).hexdigest()}"
+    )
+
+
+def _rejecting_the_signature(request: httpx.Request) -> httpx.Response:
+    canonical_request: Final = _canonical_request_of(request)
+    string_to_sign: Final = (
+        "AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-west-2/service/aws4_request\n"
+        f"{hashlib.sha256(canonical_request.encode()).hexdigest()}"
+    )
+    return httpx.Response(
+        403,
+        json={
+            "__type": "InvalidSignatureException",
+            "message": "The request signature we calculated does not match the signature you provided."
+            f"\n\nThe Canonical String for this request should have been\n'{canonical_request}'"
+            f"\n\nThe String-to-Sign should have been\n'{string_to_sign}'\n",
+        },
+        headers={
+            "x-amzn-errortype": "InvalidSignatureException:http://internal.amazon.com/coral/com.amazon.coral.service/"
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "upstream_url"),
+    (
+        pytest.param(
+            "/transcribe/StartTranscriptionJob",
+            dict(TestTranscribeProxyRoute.START_JOB_BODY),
+            TRANSCRIBE_UPSTREAM,
+            id="transcribe",
+        ),
+        pytest.param(
+            "/comprehendmedical/DetectEntitiesV2",
+            {"Text": "Patient was prescribed 40mg atorvastatin daily."},
+            "https://comprehendmedical.us-west-2.amazonaws.com/",
+            id="comprehend-medical",
+        ),
+        pytest.param(
+            "/bedrock/knowledgebases/KB1234567/retrieve",
+            {"retrievalQuery": {"text": "hi"}},
+            f"{_BEDROCK_AGENT_RUNTIME_UPSTREAM}knowledgebases/KB1234567/retrieve",
+            id="bedrock-agent-runtime",
+        ),
+        pytest.param(
+            "/bedrock/agents/AGENT1/agentAliases/ALIAS1/sessions/stream-chat-42/text",
+            {"inputText": "hi"},
+            f"{_BEDROCK_AGENT_RUNTIME_UPSTREAM}agents/AGENT1/agentAliases/ALIAS1/sessions/stream-chat-42/text",
+            id="bedrock-agent-runtime-streamed",
+        ),
+    ),
+)
+def test_an_aws_signature_rejection_on_an_aws_pass_through_route_keeps_the_signing_details_out_of_the_reply(
+    transcribe_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    body: dict[str, object],
+    upstream_url: str,
+) -> None:
+    monkeypatch.setenv("AWS_SESSION_TOKEN", _AWS_SESSION_TOKEN)
+    with respx.mock(assert_all_called=True) as upstream:
+        aws_route: Final = upstream.post(upstream_url).mock(side_effect=_rejecting_the_signature)
+        response: Final = transcribe_client.post(route, json=body)
+
+    sent: Final = aws_route.calls[0].request
+    assert sent.headers["x-amz-security-token"] == _AWS_SESSION_TOKEN
+    assert response.status_code == 403
+    assert response.headers["x-amzn-errortype"].startswith("InvalidSignatureException")
+    reply: Final = response.json()
+    assert reply["__type"] == "InvalidSignatureException"
+    assert reply["message"].startswith("The request signature we calculated does not match")
+    assert "should have been\nREDACTED" in reply["message"]
+    assert not [
+        detail
+        for detail in (_AWS_SESSION_TOKEN, hashlib.sha256(sent.content).hexdigest(), "host;x-amz-security-token")
+        if detail in response.text
+    ]
+
+
+LIVE_RESOURCE_PATH ="projects/proj-db/locations/global/publishers/google/models/gemini-live-2.5-flash"
 
 
 @pytest.mark.asyncio

@@ -50,6 +50,9 @@ from litellm.litellm_core_utils.secret_redaction import (
     redact_aws_sigv4_echoes as _redact_aws_sigv4_echoes,
 )
 from litellm.litellm_core_utils.secret_redaction import (
+    redact_aws_sigv4_echoes_in_body as _redact_aws_sigv4_echoes_in_body,
+)
+from litellm.litellm_core_utils.secret_redaction import (
     redact_string as redact_secret_string,
 )
 from litellm.rust_bridge import diagnostics
@@ -105,6 +108,12 @@ def redact_aws_sigv4_echoes(value: str) -> str:
     if not _ENABLE_SECRET_REDACTION:
         return value
     return _redact_aws_sigv4_echoes(value)
+
+
+def redact_aws_sigv4_echoes_in_body(body: bytes) -> bytes:
+    if not _ENABLE_SECRET_REDACTION:
+        return body
+    return _redact_aws_sigv4_echoes_in_body(body)
 
 
 _redact_string = redact_string

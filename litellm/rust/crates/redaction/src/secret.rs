@@ -57,8 +57,14 @@ fn secret_patterns(minimum_custom_key_length: usize) -> Vec<(Cow<'static, str>, 
             )),
             Shape::Around(&["x-amz-security-token"]),
         ),
-        plain(r"'(?:GET|HEAD|POST|PUT|PATCH|DELETE)(?:\n|\\{1,2}n)/[^']*'"),
-        plain(r"'AWS4-HMAC-SHA256(?:\n|\\{1,2}n)[^']*'"),
+        plain(concat!(
+            r"'(?:GET|HEAD|POST|PUT|PATCH|DELETE)(?:\n|\\{1,2}n)/[^']*(?:\n|\\{1,2}n)[a-z0-9-]+(?:;[a-z0-9-]+)*",
+            r"(?:\n|\\{1,2}n)(?:[0-9a-f]{64}|UNSIGNED-PAYLOAD|STREAMING-[A-Z0-9-]+)\\{0,2}'",
+        )),
+        plain(concat!(
+            r"'AWS4-HMAC-SHA256(?:\n|\\{1,2}n)[0-9]{8}T[0-9]{6}Z(?:\n|\\{1,2}n)",
+            r"[0-9]{8}/[a-z0-9-]+/[a-z0-9-]+/aws4_request(?:\n|\\{1,2}n)[0-9a-f]{64}\\{0,2}'",
+        )),
         plain(r"<Token-\d+>[^<]*</Token-\d+>"),
         plain(r"<CanonicalRequest(?:Bytes)?>[^<]*</CanonicalRequest(?:Bytes)?>"),
         plain(r"<StringToSign(?:Bytes)?>[^<]*</StringToSign(?:Bytes)?>"),
@@ -551,12 +557,32 @@ mod tests {
         "REDACTED<RequestId>"
     )]
     #[case::sigv4_quoted_canonical_string(
-        r"should have been\n'POST\n/model/m/converse\n\nhost:h\n\nhost\ne3b0'\n\nThe String-to-Sign",
+        r"should have been\n'POST\n/model/m/converse\n\nhost:h\n\nhost\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'\n\nThe String-to-Sign",
         r"should have been\nREDACTED\n\nThe String-to-Sign"
     )]
+    #[case::s3_quoted_unsigned_canonical_request(
+        "should have been\n'PUT\n/b/k\n\nhost:h\nx-amz-security-token:FwoG\n\nhost;x-amz-security-token\nUNSIGNED-PAYLOAD'.",
+        "should have been\nREDACTED."
+    )]
     #[case::sigv4_quoted_string_to_sign(
-        "should have been\n'AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-west-2/bedrock/aws4_request\n7a69'\n",
+        "should have been\n'AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-west-2/bedrock/aws4_request\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'\n",
         "should have been\nREDACTED\n"
+    )]
+    #[case::canonical_string_in_a_bytes_repr(
+        r#"b'{"message":"should have been\\n\'POST\\n/m\\n\\nhost:h\\n\\nhost\\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\'\\n"}'"#,
+        r#"b'{"message":"should have been\\n\REDACTED\\n"}'"#
+    )]
+    #[case::quoted_route_is_kept(
+        "Invalid value for 'input': 'POST\n/v1/users is the route'.",
+        "Invalid value for 'input': 'POST\n/v1/users is the route'."
+    )]
+    #[case::quoted_route_with_escaped_newlines_is_kept(
+        r"Invalid value for 'input': 'GET\n/health\nhost;x-amz-date\nnot-a-payload-hash'.",
+        r"Invalid value for 'input': 'GET\n/health\nhost;x-amz-date\nnot-a-payload-hash'."
+    )]
+    #[case::quoted_scheme_name_is_kept(
+        "Invalid value for 'scheme': 'AWS4-HMAC-SHA256\nis not accepted here'.",
+        "Invalid value for 'scheme': 'AWS4-HMAC-SHA256\nis not accepted here'."
     )]
     #[case::s3_signature_elements(
         "<StringToSign>AWS4-HMAC-SHA256\n2026</StringToSign><SignatureProvided>9f2c</SignatureProvided><RequestId>",
@@ -750,6 +776,12 @@ mod tests {
         "'GET\\n/",
         "'AWS4-HMAC-SHA256\n",
         "'AWS4-HMAC-SHA256\\n",
+        "\nhost;x-amz-date\n",
+        "\\nhost\\n",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'",
+        "UNSIGNED-PAYLOAD'",
+        "\\'",
+        "20261222T072030Z\n20261222/us-west-2/s3/aws4_request\n",
         "<CanonicalRequest>",
         "</CanonicalRequest>",
         "<StringToSign>",

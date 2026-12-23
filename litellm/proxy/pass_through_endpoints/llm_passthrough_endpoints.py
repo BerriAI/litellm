@@ -37,6 +37,7 @@ from litellm import get_llm_provider
 from litellm._logging import (
     CALLER_ERROR_LOG_EXTRA,
     redact_aws_sigv4_echoes,
+    redact_aws_sigv4_echoes_in_body,
     redact_internal_details_from_client_message,
     verbose_proxy_logger,
 )
@@ -1771,6 +1772,24 @@ def _aws_error_type(error: Exception, handled: ProxyException) -> str | None:
     return next((value for name, value in handled.headers.items() if name.lower() == AWS_ERROR_TYPE_HEADER), None)
 
 
+async def _relayed_body(relayed: Response) -> bytes:
+    if not isinstance(relayed, StreamingResponse):
+        return bytes(relayed.body)
+    chunks: Final = tuple([chunk async for chunk in relayed.body_iterator])
+    return b"".join(chunk.encode(relayed.charset) if isinstance(chunk, str) else bytes(chunk) for chunk in chunks)
+
+
+async def _without_aws_sigv4_echoes(relayed: object) -> object:
+    if not isinstance(relayed, Response) or relayed.status_code < 400:
+        return relayed
+    return Response(
+        content=redact_aws_sigv4_echoes_in_body(await _relayed_body(relayed)),
+        status_code=relayed.status_code,
+        headers={name: value for name, value in relayed.headers.items() if name != "content-length"},
+        background=relayed.background,
+    )
+
+
 def _bedrock_error_response(error: Exception, handled: HTTPException) -> Response | None:
     """Bedrock's own error response, for an error Bedrock answered the passthrough request with an AWS error
     type."""
@@ -2280,7 +2299,7 @@ async def bedrock_proxy_route(
         user_api_key_dict,
     )
 
-    return received_value
+    return await _without_aws_sigv4_echoes(received_value)
 
 
 COMPREHEND_MEDICAL_TARGET_PREFIX: Final = "ComprehendMedical_20181030"
@@ -2377,7 +2396,7 @@ async def comprehend_medical_proxy_route(
     )
     setattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, data)
     setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, prepped.body)
-    return await endpoint_func(request, fastapi_response, user_api_key_dict)
+    return await _without_aws_sigv4_echoes(await endpoint_func(request, fastapi_response, user_api_key_dict))
 
 
 @router.post(
@@ -2673,7 +2692,7 @@ async def transcribe_proxy_route(
     )
     setattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, request_body)
     setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, prepped.body)
-    return await endpoint_func(request, fastapi_response, user_api_key_dict)
+    return await _without_aws_sigv4_echoes(await endpoint_func(request, fastapi_response, user_api_key_dict))
 
 
 @router.post(

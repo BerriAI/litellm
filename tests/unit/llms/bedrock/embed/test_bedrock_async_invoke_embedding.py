@@ -1,5 +1,7 @@
 import json
 import asyncio
+import hashlib
+from typing import Final
 from unittest.mock import Mock, patch
 
 import httpx
@@ -469,3 +471,45 @@ async def test_async_invoke_status_is_polled_and_signed_where_the_job_was_submit
 
     assert status["invocationArn"] == job_arn
     assert "/eu-west-1/bedrock/aws4_request" in route.calls.last.request.headers["Authorization"]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_async_invoke_status_poll_keeps_the_signing_credential_out_of_the_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    session_token: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+
+    def rejecting_the_signature(request: httpx.Request) -> httpx.Response:
+        canonical_request: Final = (
+            f"GET\n{request.url.raw_path.decode()}\n\nhost:{request.url.host}\n"
+            f"x-amz-security-token:{request.headers['x-amz-security-token']}\n\nhost;x-amz-security-token\n"
+            f"{hashlib.sha256(b'').hexdigest()}"
+        )
+        return httpx.Response(
+            403,
+            json={
+                "message": "The request signature we calculated does not match the signature you provided."
+                f"\n\nThe Canonical String for this request should have been\n'{canonical_request}'\n"
+            },
+        )
+
+    with respx.mock:
+        route: Final = respx.get(url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/async-invoke/.*").mock(
+            side_effect=rejecting_the_signature
+        )
+        with pytest.raises(Exception, match=r"^Failed to get async invoke status: 403 - ") as raised:
+            await BedrockEmbedding().get_async_invoke_status(
+                invocation_arn=async_invoke_status_response["invocationArn"],
+                aws_region_name="us-east-1",
+                aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+                aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+                aws_session_token=session_token,
+            )
+
+    assert route.calls.last.request.headers["x-amz-security-token"] == session_token
+    assert "should have been\\nREDACTED" in str(raised.value)
+    assert session_token not in str(raised.value)

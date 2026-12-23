@@ -7347,7 +7347,7 @@ class BaseLLMHTTPHandler:
             return
         try:
             provider_error: Final = provider_config.get_error_class(
-                error_message=response.text,
+                error_message=redact_aws_sigv4_echoes(response.text),
                 status_code=response.status_code,
                 headers=response.headers,
             )

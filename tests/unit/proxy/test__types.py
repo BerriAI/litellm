@@ -1,7 +1,9 @@
+import hashlib
 import json
 from typing import Final
 
 import pytest
+from botocore.exceptions import ClientError
 from pydantic import BaseModel, ValidationError
 
 from litellm.proxy._types import (
@@ -28,6 +30,7 @@ from litellm.proxy._types import (
     NewUserResponse,
     OrganizationMemberUpdateRequest,
     OrganizationUpdateRequestV2,
+    ProxyException,
     RegenerateKeyRequest,
     ResetSpendRequest,
     UpdateCustomerRequest,
@@ -820,3 +823,28 @@ def test_config_update_keeps_the_request_parser_setting() -> None:
 
     settings: Final = ConfigGeneralSettings.model_validate({"parse_request_body_like_route": False})
     assert settings.model_dump(exclude_unset=True)["parse_request_body_like_route"] is False
+
+
+def test_a_proxy_exception_keeps_the_aws_signing_details_out_of_what_it_reports() -> None:
+    session_token: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+    canonical_request: Final = (
+        "GET\n/model-invocation-job/job-1\n\nhost:bedrock.us-west-2.amazonaws.com\n"
+        f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token\n{hashlib.sha256(b'').hexdigest()}"
+    )
+    aws_error: Final = ClientError(
+        {
+            "Error": {
+                "Code": "InvalidSignatureException",
+                "Message": "The request signature we calculated does not match the signature you provided."
+                f"\n\nThe Canonical String for this request should have been\n'{canonical_request}'\n",
+            }
+        },
+        "GetModelInvocationJob",
+    )
+
+    error: Final = ProxyException(message=str(aws_error), type="None", param="None", code=403)
+
+    reported: Final = (error.message, str(error), error.to_dict()["message"])
+    assert all(message.startswith("An error occurred (InvalidSignatureException)") for message in reported)
+    assert all("should have been\nREDACTED" in message for message in reported)
+    assert not [message for message in reported if session_token in message or canonical_request in message]

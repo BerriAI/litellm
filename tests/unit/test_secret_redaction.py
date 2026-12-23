@@ -13,6 +13,7 @@ import pytest
 from litellm._logging import (
     JsonFormatter,
     redact_aws_sigv4_echoes,
+    redact_aws_sigv4_echoes_in_body,
     redact_string,
     _secret_filter,
     redact_internal_details_from_client_message,
@@ -291,6 +292,8 @@ def test_a_value_with_an_auth_scheme_is_redacted_whole_under_a_secret_key_name(
 
 
 _AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_PAYLOAD_HASH: Final = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+_REQUEST_HASH: Final = "7a69286f0a2c6c1a92b5b4ae4b1b5e6e8d3bd1b2f45c5f0e7c1e3e1d3f0b2a99"
 
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
@@ -334,21 +337,21 @@ _AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
         ),
         (
             "should have been\\n'POST\\n/model/m/converse\\n\\nhost:bedrock-runtime.us-west-2.amazonaws.com\\n"
-            f"x-amz-security-token:{_AWS_SESSION_TOKEN}\\n\\nhost;x-amz-security-token\\ne3b0c442'\\n\\n"
+            f"x-amz-security-token:{_AWS_SESSION_TOKEN}\\n\\nhost;x-amz-security-token\\n{_PAYLOAD_HASH}'\\n\\n"
             "The String-to-Sign should have been\\n'AWS4-HMAC-SHA256\\n20261222T072030Z\\n"
-            "20261222/us-west-2/bedrock/aws4_request\\n7a69286f'\\n",
+            f"20261222/us-west-2/bedrock/aws4_request\\n{_REQUEST_HASH}'\\n",
             "should have been\\nREDACTED\\n\\nThe String-to-Sign should have been\\nREDACTED\\n",
         ),
         (
             "should have been\n'POST\n/model/m/converse\n\nhost:bedrock-runtime.us-west-2.amazonaws.com\n"
-            f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\ne3b0c442'\n\n"
+            f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\n{_PAYLOAD_HASH}'\n\n"
             "The String-to-Sign should have been\n'AWS4-HMAC-SHA256\n20261222T072030Z\n"
-            "20261222/us-west-2/bedrock/aws4_request\n7a69286f'\n",
+            f"20261222/us-west-2/bedrock/aws4_request\n{_REQUEST_HASH}'\n",
             "should have been\nREDACTED\n\nThe String-to-Sign should have been\nREDACTED\n",
         ),
         (
-            "BedrockException - {\\\"message\\\":\\\"should have been\\\\n'GET\\\\n/model/m\\\\n"
-            f"x-amz-security-token:{_AWS_SESSION_TOKEN}'\\\\n\\\"}}",
+            "BedrockException - {\\\"message\\\":\\\"should have been\\\\n'GET\\\\n/model/m\\\\n\\\\n"
+            f"x-amz-security-token:{_AWS_SESSION_TOKEN}\\\\n\\\\nx-amz-security-token\\\\n{_PAYLOAD_HASH}'\\\\n\\\"}}",
             "BedrockException - {\\\"message\\\":\\\"should have been\\\\nREDACTED\\\\n\\\"}",
         ),
         (
@@ -356,6 +359,14 @@ _AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
             "</StringToSign><SignatureProvided>9f2c41d0</SignatureProvided><StringToSignBytes>41 57 53 34"
             "</StringToSignBytes><RequestId>R1</RequestId>",
             "<AWSAccessKeyId>REDACTED</AWSAccessKeyId>REDACTEDREDACTEDREDACTED<RequestId>R1</RequestId>",
+        ),
+        (
+            str(
+                b"{\"message\":\"should have been\\n'POST\\n/m\\n\\nhost:h\\n"
+                + f"x-amz-security-token:{_AWS_SESSION_TOKEN}\\n\\nhost;x-amz-security-token\\n".encode()
+                + f"{_PAYLOAD_HASH}'\\n\"}}".encode()
+            ),
+            "b'{\"message\":\"should have been\\\\n\\REDACTED\\\\n\"}'",
         ),
     ),
     ids=(
@@ -371,6 +382,7 @@ _AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
         "json_service_decoded_blocks",
         "json_service_message_inside_a_json_error",
         "s3_signature_elements",
+        "json_service_body_as_a_bytes_repr",
     ),
 )
 def test_what_a_sigv4_error_echoes_about_the_signing_credential_is_redacted(
@@ -381,12 +393,65 @@ def test_what_a_sigv4_error_echoes_about_the_signing_credential_is_redacted(
     assert redact_string(echoed) == expected
 
 
+@pytest.mark.parametrize(
+    "redact, native",
+    (
+        pytest.param(redact_string, False, id="redact_string-python"),
+        pytest.param(redact_string, True, id="redact_string-rust"),
+        pytest.param(redact_internal_details_from_client_message, False, id="client_message-python"),
+        pytest.param(redact_internal_details_from_client_message, True, id="client_message-rust"),
+        pytest.param(redact_aws_sigv4_echoes, False, id="aws_error_paths"),
+    ),
+)
+@pytest.mark.parametrize(
+    "message",
+    (
+        "Invalid value for 'input': 'POST\n/v1/users is the route'.",
+        "Invalid value for 'input': 'GET\\n/health\\nhost;x-amz-date\\nnot-a-payload-hash'.",
+        f"Invalid value for 'input': 'PUT\n/b/k\nhost\n{_PAYLOAD_HASH} trailing words'.",
+        "Invalid value for 'scheme': 'AWS4-HMAC-SHA256\nis not accepted here'.",
+        f"Invalid value for 'scope': 'AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/aws4_request\n{_REQUEST_HASH}'.",
+    ),
+    ids=(
+        "quoted_route",
+        "escaped_route_without_a_payload_hash",
+        "payload_hash_not_closing_the_quote",
+        "quoted_scheme_name",
+        "string_to_sign_without_region_and_service",
+    ),
+)
+def test_quoted_text_that_only_looks_like_a_sigv4_echo_is_kept(
+    monkeypatch: pytest.MonkeyPatch, redact: Callable[[str], str], native: bool, message: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact(message) == message
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "unclosed",
+    (
+        "'POST\n/" + "\na" * 200_000,
+        "'GET\\n/" + "\\nhost;x-amz-date" * 50_000,
+        "'PUT\n/" + f"\nhost\n{_PAYLOAD_HASH[:-1]}" * 5_000,
+        "'AWS4-HMAC-SHA256\n20261222T072030Z\n" * 20_000,
+    ),
+    ids=("newlines", "signed_header_lines", "short_payload_hashes", "string_to_sign_starts"),
+)
+def test_a_long_unclosed_sigv4_lookalike_is_scanned_in_linear_time(unclosed: str) -> None:
+    assert redact_aws_sigv4_echoes(unclosed) == unclosed
+    assert redact_string(unclosed) == unclosed
+
+
 def test_disabling_redaction_leaves_an_aws_error_as_aws_sent_it() -> None:
     echoed: Final = f"<Code>InvalidToken</Code><Token-0>{_AWS_SESSION_TOKEN}</Token-0>"
 
     with patch("litellm._logging._ENABLE_SECRET_REDACTION", False):  # test-quality-ok: the opt-out flag is the SUT
         assert redact_aws_sigv4_echoes(echoed) == echoed
+        assert redact_aws_sigv4_echoes_in_body(echoed.encode()) == echoed.encode()
     assert redact_aws_sigv4_echoes(echoed) == "<Code>InvalidToken</Code>REDACTED"
+    assert redact_aws_sigv4_echoes_in_body(echoed.encode()) == b"<Code>InvalidToken</Code>REDACTED"
 
 
 @pytest.mark.parametrize(

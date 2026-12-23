@@ -14,6 +14,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
+from litellm._logging import redact_aws_sigv4_echoes
 from litellm.constants import BEDROCK_EMBEDDING_PROVIDERS_LITERAL
 from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
@@ -936,7 +937,9 @@ class BedrockEmbedding(BaseAWSLLM):
         if response.status_code == 200:
             return _JSON_OBJECT.validate_python(response.json())
         else:
-            raise Exception(f"Failed to get async invoke status: {response.status_code} - {response.text}")
+            raise Exception(
+                f"Failed to get async invoke status: {response.status_code} - {redact_aws_sigv4_echoes(response.text)}"
+            )
 
     async def get_async_invoke_status(
         self,

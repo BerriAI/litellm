@@ -19,6 +19,7 @@ import openai
 from typing_extensions import Buffer
 
 import litellm
+from litellm._logging import redact_aws_sigv4_echoes_in_body
 from litellm.types.utils import LiteLLMCommonStrings
 from litellm.types.vector_stores import VectorStoreSearchFailure
 
@@ -152,7 +153,7 @@ def _upstream_elapsed(upstream: object) -> datetime.timedelta | None:
 def error_response_without_credentials(status_code: int, upstream: object, fallback_url: str) -> httpx.Response:
     response: Final = httpx.Response(
         status_code=status_code,
-        stream=httpx.ByteStream(_upstream_body(upstream)),
+        stream=httpx.ByteStream(redact_aws_sigv4_echoes_in_body(_upstream_body(upstream))),
         request=_request_without_credentials(upstream, fallback_url),
     )
     _ = response.read()
@@ -166,6 +167,15 @@ def error_response_without_credentials(status_code: int, upstream: object, fallb
 
 
 _PROVIDER_REPLY_FALLBACK_URL: Final = "https://docs.litellm.ai/docs"
+
+
+def without_aws_sigv4_echoes(response: httpx.Response) -> httpx.Response:
+    body: Final = _upstream_body(response)
+    if redact_aws_sigv4_echoes_in_body(body) == body:
+        return response
+    return error_response_without_credentials(response.status_code, response, _PROVIDER_REPLY_FALLBACK_URL)
+
+
 _RESPONSE_ATTRIBUTE: Final = "response"
 _HTTP_ERROR_STATUSES: Final = frozenset(range(400, 600))
 

@@ -36,7 +36,9 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes
 from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
+from litellm.exceptions import without_aws_sigv4_echoes
 from litellm.litellm_core_utils.aws_partition import (
     get_aws_dns_suffix,
     get_bedrock_arn_region,
@@ -162,10 +164,10 @@ class BedrockError(BaseLLMException):
         )
         super().__init__(
             status_code=status_code,
-            message=message,
+            message=redact_aws_sigv4_echoes(message),
             headers=headers,
             request=error_request,
-            response=error_response,
+            response=error_response if error_response is None else without_aws_sigv4_echoes(error_response),
             body=body,
             status_code_is_synthesized=status_code_is_synthesized,
         )

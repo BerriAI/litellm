@@ -13,6 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm._logging import (
     _ENABLE_SECRET_REDACTION,
+    redact_aws_sigv4_echoes,
     redact_internal_details_from_client_fields,
     redact_internal_details_from_client_message,
     redact_internal_details_from_client_value,
@@ -3315,7 +3316,7 @@ def exception_type(
             else:
                 raise APIConnectionError(
                     message=(
-                        f"{original_exception}\n{redact_string(traceback.format_exc())}"
+                        f"{redact_aws_sigv4_echoes(f'{original_exception}')}\n{redact_string(traceback.format_exc())}"
                         + (
                             "\n"
                             + bug_report_notice(
@@ -3363,7 +3364,7 @@ def exception_type(
                     _attach_provider_origin_status(e, mappable_exception)
                     raise e  # it's already mapped
             raised_exc: Final = APIConnectionError(
-                message=f"{original_exception}\n{redact_string(traceback.format_exc())}",
+                message=f"{redact_aws_sigv4_echoes(f'{original_exception}')}\n{redact_string(traceback.format_exc())}",
                 llm_provider="",
                 model="",
             )

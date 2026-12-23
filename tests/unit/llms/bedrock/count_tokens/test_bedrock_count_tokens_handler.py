@@ -87,6 +87,50 @@ async def test_handle_count_tokens_request_looks_up_its_region_off_the_event_loo
     assert result == {"input_tokens": 7}
 
 
+_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_PAYLOAD_HASH: Final = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+_CANONICAL_REQUEST: Final = (
+    "POST\n/model/us.anthropic.claude-sonnet-5-5/count-tokens\n\nhost:bedrock-runtime.us-west-2.amazonaws.com\n"
+    f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\n{_PAYLOAD_HASH}"
+)
+
+
+def _rejecting_the_signature(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        403,
+        json={
+            "message": "The request signature we calculated does not match the signature you provided.\n\n"
+            f"The Canonical String for this request should have been\n'{_CANONICAL_REQUEST}'\n"
+        },
+        request=request,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_count_tokens_call_keeps_the_signing_credential_out_of_the_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ASIAEXAMPLEKEYID1234")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", _AWS_SESSION_TOKEN)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-west-2")
+
+    with pytest.raises(BedrockError) as caught:
+        await BedrockCountTokensHandler().handle_count_tokens_request(
+            request_data={"model": "us.anthropic.claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}]},
+            litellm_params={},
+            resolved_model="us.anthropic.claude-sonnet-5-5",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(_rejecting_the_signature)),
+        )
+
+    assert caught.value.status_code == 403
+    for shown in (caught.value.message, caught.value.response.text):
+        assert shown.startswith('{"message":"The request signature we calculated does not match')
+        assert _AWS_SESSION_TOKEN not in shown
+        assert "/count-tokens" not in shown
+
+
 _COUNTED_MODEL: Final = "us.anthropic.claude-opus-4-8"
 
 

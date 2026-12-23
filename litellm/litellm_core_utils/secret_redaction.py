@@ -21,26 +21,37 @@ _PEM_PRIVATE_KEY_BLOCK: Final = r"-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?---
 
 _AWS_ACCESS_KEY_ID: Final = r"(?:AKIA|ASIA)[0-9A-Z]{16}"
 _SIGV4_LINE_BREAK: Final = r"(?:\n|\\{1,2}n)"
+_SIGV4_SIGNED_HEADERS: Final = r"[a-z0-9-]+(?:;[a-z0-9-]+)*"
+_SIGV4_HASHED_PAYLOAD: Final = r"(?:[0-9a-f]{64}|UNSIGNED-PAYLOAD|STREAMING-[A-Z0-9-]+)"
+_SIGV4_CREDENTIAL_SCOPE: Final = r"[0-9]{8}/[a-z0-9-]+/[a-z0-9-]+/aws4_request"
 
 # What a SigV4 error echoes back about the credential that signed the call: the session token as the value of the
 # signed header or presigned query param (its name stays, as a canonical header line, a query param, a header line,
-# or a quoted dict or JSON key), the quoted canonical request and string to sign in a JSON service's message, and
-# S3's token, canonical request, string to sign and signature elements, hex dumps included
+# or a quoted dict or JSON key), the quoted canonical request (ending in its signed headers and payload hash) and
+# string to sign in a JSON service's message, and S3's token, canonical request, string to sign and signature
+# elements, hex dumps included
 _AWS_SIGV4_ECHOES: Final = (
     r"(?:(?<=x-amz-security-token[:=])|(?<=x-amz-security-token: )|(?<=x-amz-security-token['\"][:=]['\"])"
     r"|(?<=x-amz-security-token['\"][:=] ['\"]))[A-Za-z0-9+/=%]+",
-    rf"'(?:GET|HEAD|POST|PUT|PATCH|DELETE){_SIGV4_LINE_BREAK}/[^']*'",
-    rf"'AWS4-HMAC-SHA256{_SIGV4_LINE_BREAK}[^']*'",
+    rf"'(?:GET|HEAD|POST|PUT|PATCH|DELETE){_SIGV4_LINE_BREAK}/[^']*{_SIGV4_LINE_BREAK}{_SIGV4_SIGNED_HEADERS}"
+    rf"{_SIGV4_LINE_BREAK}{_SIGV4_HASHED_PAYLOAD}\\{{0,2}}'",
+    rf"'AWS4-HMAC-SHA256{_SIGV4_LINE_BREAK}[0-9]{{8}}T[0-9]{{6}}Z{_SIGV4_LINE_BREAK}{_SIGV4_CREDENTIAL_SCOPE}"
+    rf"{_SIGV4_LINE_BREAK}[0-9a-f]{{64}}\\{{0,2}}'",
     r"<Token-\d+>[^<]*</Token-\d+>",
     r"<CanonicalRequest(?:Bytes)?>[^<]*</CanonicalRequest(?:Bytes)?>",
     r"<StringToSign(?:Bytes)?>[^<]*</StringToSign(?:Bytes)?>",
     r"<SignatureProvided>[^<]*</SignatureProvided>",
 )
 _AWS_SIGV4_ECHO_RE: Final = re.compile("|".join((_AWS_ACCESS_KEY_ID, *_AWS_SIGV4_ECHOES)), re.IGNORECASE)
+_AWS_SIGV4_ECHO_BYTES_RE: Final = re.compile(_AWS_SIGV4_ECHO_RE.pattern.encode(), re.IGNORECASE)
 
 
 def redact_aws_sigv4_echoes(value: str) -> str:
     return _AWS_SIGV4_ECHO_RE.sub(REDACTED, value)
+
+
+def redact_aws_sigv4_echoes_in_body(body: bytes) -> bytes:
+    return _AWS_SIGV4_ECHO_BYTES_RE.sub(REDACTED.encode(), body)
 
 
 def _build_secret_patterns() -> "re.Pattern[str]":
