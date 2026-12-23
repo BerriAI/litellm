@@ -26,6 +26,8 @@ import dataclasses
 import math
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
+from itertools import groupby
+from operator import itemgetter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Union, cast  # noqa: TID251  # the core's own signatures, ported unchanged
 
@@ -35,7 +37,7 @@ from typing_extensions import overload
 import litellm
 from litellm._logging import verbose_router_logger
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost.shared.model_resolution import provider_base_model_key, unpriced_bedrock_arn
+from litellm.cost.shared.model_resolution import provider_base_model_key, raw_cost_map_entry, unpriced_bedrock_arn
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     apply_quality_router_decision_headers,
     apply_remaining_usage_headers,
@@ -46,6 +48,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 )
 from litellm.litellm_core_utils.batch_utils import deployment_supported_endpoints
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit, without
+from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
 from litellm.litellm_core_utils.reasoning_effort_capability import (
@@ -71,7 +74,11 @@ from litellm.types.router import (
 )
 from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_fields
 from litellm.types.utils import ModelInfo as ModelMapInfo
-from litellm.utils import catalog_with_runtime_registrations, get_utc_datetime, is_generalized_model_info
+from litellm.utils import (
+    catalog_with_runtime_registrations,
+    get_utc_datetime,
+    is_generalized_model_info,
+)
 
 if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import GroupCounters
@@ -165,8 +172,64 @@ def _provider_base_model_row(deployment: Mapping[str, object]) -> Mapping[str, s
     return {base_model: key} if isinstance(base_model, str) and key is not None else {}
 
 
-def _priced_under_its_provider(deployment: Mapping[str, object]) -> Mapping[str, object]:
-    provider_row: Final = _provider_base_model_row(deployment)
+def _declared_provider(deployment: Mapping[str, object]) -> str | None:
+    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    model: Final = params.get("model")
+    provider: Final = params.get("custom_llm_provider")
+    return declared_provider(model if isinstance(model, str) else None, provider if isinstance(provider, str) else None)
+
+
+def _bare_model(deployment: Mapping[str, object], *, reads_params_base_model: bool) -> str | None:
+    """The unprefixed cost map row a deployment reads: its `base_model`, else its model without the provider
+    when the deployment declares no provider or that bare row is its provider's own"""
+    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    base_model: Final = _configured_model_info(deployment).get("base_model") or (
+        params.get("base_model") if reads_params_base_model else None
+    )
+    if isinstance(base_model, str):
+        return base_model
+    model: Final = params.get("model")
+    if not isinstance(model, str):
+        return None
+    bare: Final = model.partition("/")[2] or model
+    provider: Final = _declared_provider(deployment)
+    return bare if provider is None or (raw_cost_map_entry(bare) or {}).get("litellm_provider") == provider else None
+
+
+def _provider_base_model_rows(
+    deployments: Sequence[Mapping[str, object]], *, reads_params_base_model: bool
+) -> tuple[Mapping[str, str], ...]:
+    """Each deployment's provider row, dropped where another provider's deployment in the group names the
+    same bare model: the group reports one answer for both, and only the bare row describes them both.
+    Only the model listing reads a `base_model` set in `litellm_params`, so only it matches on one"""
+    rows: Final = tuple(_provider_base_model_row(deployment) for deployment in deployments)
+    if not any(rows):
+        return rows
+    providers: Final = [_declared_provider(deployment) for deployment in deployments]
+    named: Final = sorted(
+        (
+            (model, provider)
+            for model, provider in zip(
+                (_bare_model(d, reads_params_base_model=reads_params_base_model) for d in deployments),
+                providers,
+                strict=True,
+            )
+            if model is not None
+        ),
+        key=itemgetter(0),
+    )
+    naming: Final = {
+        model: frozenset(provider for _, provider in group) for model, group in groupby(named, key=itemgetter(0))
+    }
+    return tuple(
+        {} if any(naming.get(model, frozenset()) - {provider} for model in row) else row
+        for row, provider in zip(rows, providers, strict=True)
+    )
+
+
+def _priced_under_its_provider(
+    deployment: Mapping[str, object], provider_row: Mapping[str, str]
+) -> Mapping[str, object]:
     if not provider_row:
         return deployment
     model_info: Final = _configured_model_info(deployment)
@@ -176,6 +239,11 @@ def _priced_under_its_provider(deployment: Mapping[str, object]) -> Mapping[str,
 def _without_unreadable_mode(entry: object) -> object:
     mapping: Final = as_str_mapping(entry)
     return entry if mapping is None or not _has_unreadable_mode(mapping) else without(mapping, "mode")
+
+
+def _with_unreadable_mode_unset(row: object) -> object:
+    mapping: Final = as_str_mapping(row)
+    return row if mapping is None or not _has_unreadable_mode(mapping) else {**mapping, "mode": None}
 
 
 def _has_unreadable_mode(model_info: Mapping[str, object]) -> bool:
@@ -246,6 +314,7 @@ class _GroupBuild:
 
     model_list: "Sequence[dict[str, Any]]"  # mutable-ok: the stored entries, read only
     team_id: str | None
+    provider_base_model_rows: Sequence[Mapping[str, str]]
     # Filled as the lookups arrive.
     params: dict[int, LiteLLM_Params] = dataclasses.field(default_factory=dict)  # mutable-ok: see above
     info: ModelGroupInfo | None = None
@@ -409,7 +478,11 @@ class HostModelInfo:
             and self._core_pattern_router.route(model_group) is not None
         )
         wire: Final = _Wire()
-        group: Final = _GroupBuild(model_list=model_list, team_id=team_id)
+        group: Final = _GroupBuild(
+            model_list=model_list,
+            team_id=team_id,
+            provider_base_model_rows=_provider_base_model_rows(model_list, reads_params_base_model=False),
+        )
         call: Final = self._core_handle().model_group_info(
             {
                 "model_group": model_group,
@@ -457,7 +530,7 @@ class HostModelInfo:
                     llm_provider,
                     _configured_deployment_id(deployment),
                     group.params[int(str(step["index"]))].model,
-                    model_info,
+                    self._priced_model_info(group, int(str(step["index"])), model_info),
                     resolve_vertex_location_for_cost(
                         llm_provider, deployment.get("litellm_params"), None, litellm_model
                     ),
@@ -491,6 +564,27 @@ class HostModelInfo:
             case _:
                 return self._answer_model_info_lookup(step, wire)
 
+    def _priced_model_info(
+        self, group: "_GroupBuild", index: int, model_info: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        """The model info a deployment's own prices are read from: in a group that mixes providers the limits
+        come from the bare row, while each deployment is still billed under its provider's row"""
+        deployment: Final = group.model_list[index]
+        provider_row: Final = _provider_base_model_row(deployment)
+        model_id: Final = _configured_deployment_id(deployment)
+        if not provider_row or group.provider_base_model_rows[index] or model_id is None:
+            return model_info
+        try:
+            priced: Final = self._core_get_deployment_model_info(
+                model_id=model_id,
+                model_name=group.params[index].model,
+                provider_base_model_row=provider_row,
+                ignore_unreadable_mode=True,
+            )
+        except Exception:  # noqa: BLE001  # the group still answers with the row it resolved
+            return model_info
+        return model_info if priced is None else priced
+
     def _group_deployment(self, group: "_GroupBuild", index: int, wire: "_Wire") -> Mapping[str, object]:
         """A group deployment's model info (None when it fails), whether the catalog maps it, and its
         provider; with no model info, the provider's supported params."""
@@ -504,7 +598,7 @@ class HostModelInfo:
                 self._core_get_deployment_model_info(
                     model_id=model_id,
                     model_name=litellm_params.model,
-                    provider_base_model_row=_provider_base_model_row(model),
+                    provider_base_model_row=group.provider_base_model_rows[index],
                     ignore_unreadable_mode=True,
                 )
                 if model_id is not None
@@ -715,6 +809,7 @@ class HostModelInfo:
                     provider_base_model_row.get(looked_up, looked_up) if isinstance(looked_up, str) else looked_up,
                     wire,
                     step,
+                    ignore_unreadable_mode=ignore_unreadable_mode,
                 )
             case "cost_entry":
                 key: Final = str(step["key"])
@@ -731,19 +826,22 @@ class HostModelInfo:
             case other:
                 raise ValueError(f"router-core asked an unknown model-info lookup {other!r}")
 
-    def _model_info_row(self, model: object, wire: "_Wire", step: Mapping[str, object]) -> object:
+    def _model_info_row(
+        self, model: object, wire: "_Wire", step: Mapping[str, object], *, ignore_unreadable_mode: bool = False
+    ) -> object:
         """``get_model_info(model=...)`` as a lookup answers it: the row, ``{"failed": True}`` when a
         tolerated lookup raises, and for an exact lookup whether a generalization rule made it."""
         # The base model's own window is read through the process host, as the Python router reads it.
         host: Final = python_host if step["exact"] else self._host
         try:
-            row: Final = host.invoke("get_model_info")(model=model)
+            looked_up: Final = host.invoke("get_model_info")(model=model)
         except Exception:  # noqa: BLE001  # get_model_info raises ModelNotMappedError or a bare Exception for an unmapped model
             if step["tolerate"]:
                 return {"failed": True}
             raise
+        row: Final = _with_unreadable_mode_unset(looked_up) if ignore_unreadable_mode else looked_up
         if step["exact"]:
-            return {"row": wire.to_wire(row), "generalized": is_generalized_model_info(row)}
+            return {"row": wire.to_wire(row), "generalized": is_generalized_model_info(looked_up)}
         return wire.to_wire(row)
 
     def _pattern_models(self, name: str, wire: "_Wire") -> object:
@@ -811,7 +909,12 @@ class HostModelInfo:
             return self._core_get_wildcard_listing_info(model_name, team_id)
         wire: Final = _Wire()
         call: Final = self._core_handle().model_listing_info(
-            [wire.to_wire(_priced_under_its_provider(deployment)) for deployment in deployments]
+            [
+                wire.to_wire(_priced_under_its_provider(deployment, provider_row))
+                for deployment, provider_row in zip(
+                    deployments, _provider_base_model_rows(deployments, reads_params_base_model=True), strict=True
+                )
+            ]
         )
         done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire))
         listing: Final = as_str_mapping(done["value"]) or {}
