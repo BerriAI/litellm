@@ -986,6 +986,7 @@ def shipped_routing_rules() -> Iterator[None]:
     [
         (["typesafe/*"], "jev-latest", True),
         (["typesafe/*"], "jev-1.14.0", True),
+        (["typesafe/*"], "jev-1.16.0", True),
         (["jev-latest"], "jev-latest", True),
         (["openai/*"], "jev-latest", False),
         (["typesafe/*"], "foo/jev-latest", False),

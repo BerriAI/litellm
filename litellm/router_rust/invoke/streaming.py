@@ -4,7 +4,7 @@ The stream wrappers of the Rust router core: host-side objects around a streamed
 Every attempt the Rust core runs that returns a stream is wrapped here before the core sees the
 outcome, the way the Python router wraps each attempt's stream:
 
-- a chat or image stream has its first chunk read inside the attempt, so a stream that fails before
+- a chat, image or generateContent stream has its first chunk read inside the attempt, so a stream that fails before
   any token fails the attempt and the core retries or falls back as for any error
 - a chat, ``/v1/messages`` or Responses stream that fails later, before the caller received content,
   hands the failure back to the core: the core decides whether a same-group retry or a fallback takes
@@ -26,11 +26,16 @@ which is why they live in the host. Ported from the Python router's ``_acompleti
 """
 
 import asyncio
+import concurrent.futures
 import contextlib
+import contextvars
 import dataclasses
+import functools
 import itertools
 import json
 import math
+import queue
+import threading
 import time
 import traceback
 import weakref
@@ -64,18 +69,23 @@ from typing import (
 import anyio
 import httpx
 from anyio.to_thread import run_sync
+from openai import Stream as OpenAIStream
 
 import litellm
 import litellm.exceptions as litellm_exceptions
+from litellm._internal_context import resent_on
 from litellm._logging import verbose_router_logger
-from litellm.exceptions import MidStreamFallbackError
+from litellm.exceptions import MidStreamFallbackError, is_stream_ttft_expiry
 from litellm.files.types import FileContentStreamingResult
+from litellm.google_genai.streaming_iterator import AsyncGoogleGenAIGenerateContentStreamingIterator
 from litellm.images.streaming import AsyncImageStream, ImageStream
+from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
     get_hidden_params_dict,
     replace_complexity_router_headers,
 )
+from litellm.litellm_core_utils.asyncify import can_block_current_thread, handing_human_steps_to
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
     as_object_list,
@@ -90,14 +100,22 @@ from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, Str
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import chunk_has_reported_usage
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.total_deadline import TotalDeadline, under_total_deadline
+from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamIterator
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_signed_or_visible_thinking_block
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
+from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
+from litellm.llms.custom_httpx.first_output_deadline import (
+    FirstOutputDeadlinePassed,
+    FirstOutputDue,
+    call_due_by,
+)
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamCleanup,
     AsyncStreamCloser,
     SupportsAclose,
     SupportsClose,
     SyncStreamCleanup,
+    SyncStreamThatClosesItsResponse,
     aclose_if_supported,
     close_async_stream,
     close_if_supported,
@@ -408,6 +426,7 @@ def _record_now(recording: Callable[[], object]) -> None:
 
 
 _ItemT = TypeVar("_ItemT")
+_StepT = TypeVar("_StepT")
 
 
 async def _anext_before(
@@ -632,7 +651,7 @@ async def _aread_until(
 
 
 async def _aread_first_chunk(
-    stream: CustomStreamWrapper,
+    stream: AsyncIterable[object],
     deadline: float | None = None,
     expired: Callable[[], MidStreamFallbackError] | None = None,
 ) -> _FirstChunk[AsyncIterator[object]]:
@@ -663,7 +682,208 @@ def _read_first_chunk(stream: CustomStreamWrapper) -> _FirstChunk[Iterator[objec
         raise _mid_stream_retry_trigger(e) from e
 
 
+def _read_until(rest: Iterator[object], is_first: Callable[[object], bool]) -> _FirstChunk[Iterator[object]]:
+    held: tuple[object, ...] = ()  # rebind-ok: the chunks before the first one, in order
+    while True:
+        try:
+            chunk: object = next(rest)
+        except StopIteration:
+            return _FirstChunk(chunk=None, rest=rest, held=held)
+        if is_first(chunk) or len(held) + 1 >= MAX_HELD_PRE_OUTPUT_CHAT_CHUNKS:
+            return _FirstChunk(chunk=chunk, rest=rest, held=held)
+        held = (*held, chunk)
+
+
+class _FirstOutputReadAbandoned(BaseException):
+    pass
+
+
+def _settle(done: concurrent.futures.Future[_ItemT], step: Callable[[], _ItemT]) -> None:
+    try:
+        value: Final = step()
+    except BaseException as error:  # noqa: BLE001  # handed to the thread waiting on the step, which raises it
+        done.set_exception(error)
+        return
+    done.set_result(value)
+
+
+def _restarting_the_deadline_after(step: Callable[[], _StepT], due: FirstOutputDue) -> _StepT:
+    try:
+        return step()
+    finally:
+        due.restart()
+
+
+def _next_wake_before(
+    wakes: "queue.SimpleQueue[Callable[[], None] | None]", due: FirstOutputDue
+) -> Callable[[], None] | None:
+    try:
+        return wakes.get(timeout=max(0.0, due.at - time.monotonic()))
+    except queue.Empty:
+        return None
+
+
+def _call_before(
+    call: Callable[[], _ItemT], due: FirstOutputDue, close_late: Callable[[_ItemT | None], None]
+) -> _ItemT:
+    if due.at - time.monotonic() <= 0:
+        due.cut()
+        close_late(None)
+        raise _FirstOutputReadAbandoned
+    answer: Final[concurrent.futures.Future[_ItemT]] = concurrent.futures.Future()
+    wakes: Final = queue.SimpleQueue[Callable[[], None] | None]()
+    abandoned: Final[concurrent.futures.Future[None]] = concurrent.futures.Future()
+    caller_can_wait_for_a_human: Final = can_block_current_thread()
+
+    def on_the_callers_thread(step: Callable[[], _StepT]) -> _StepT:
+        done: Final[concurrent.futures.Future[_StepT]] = concurrent.futures.Future()
+        abandoned.add_done_callback(lambda _abandoned: done.cancel())
+        wakes.put(functools.partial(_settle, done, functools.partial(_restarting_the_deadline_after, step, due)))
+        try:
+            _ = done.exception()
+        except concurrent.futures.CancelledError:
+            raise FirstOutputDeadlinePassed("The first output deadline passed before a human could be asked") from None
+        return done.result()
+
+    def answer_the_caller() -> None:
+        try:
+            value: Final = (
+                handing_human_steps_to(on_the_callers_thread, call) if caller_can_wait_for_a_human else call()
+            )
+        except BaseException as error:  # noqa: BLE001  # handed to the waiting thread, which raises it
+            if answer.set_running_or_notify_cancel():
+                answer.set_exception(error)
+            else:
+                close_late(None)
+            return
+        if answer.set_running_or_notify_cancel():
+            answer.set_result(value)
+        else:
+            close_late(value)
+
+    def read() -> None:
+        try:
+            answer_the_caller()
+        finally:
+            wakes.put(None)
+
+    threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
+    try:
+        for wake in iter(functools.partial(_next_wake_before, wakes, due), None):
+            wake()
+    except BaseException:
+        abandoned.set_result(None)
+        due.cut()
+        raise
+    if answer.cancel() or (answer.exception() is not None and time.monotonic() >= due.at):
+        abandoned.set_result(None)
+        due.cut()
+        raise _FirstOutputReadAbandoned
+    return answer.result()
+
+
+def _source_response(source: object) -> httpx.Response | None:
+    match source:
+        case OpenAIStream():
+            return source.response
+        case AnthropicStreamIterator():
+            return source.response
+        case BaseModelResponseIterator():
+            return source.http_response
+        case SyncStreamThatClosesItsResponse():
+            return source.response
+        case _:
+            return None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _FirstOutputGate:
+    source: Iterator[object]
+    due: FirstOutputDue
+    stream: CustomStreamWrapper
+
+    def __next__(self) -> object:
+        return _call_before(lambda: next(self.source), self.due, lambda _late: self.stream.close())
+
+    def close(self) -> None:
+        close_if_supported(self.source)
+
+
+def _read_through_gate(stream: CustomStreamWrapper, due: FirstOutputDue) -> _FirstChunk[Iterator[object]]:
+    def fetch() -> None:
+        call_due_by(due, stream.fetch_sync_stream)
+
+    if stream.completion_stream is None and stream.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
+        _call_before(fetch, due, lambda _late: stream.close())
+    source: Final = cast("object", stream.completion_stream)  # cast-ok: an untyped attribute
+    if not isinstance(source, Iterator):
+        return _read_until(iter(stream), _chat_chunk_is_output)
+    chunks: Final = cast("Iterator[object]", source)  # cast-ok: a provider's chunks
+    response: Final = _source_response(chunks)
+    if response is not None:
+        due.record(response)
+    gate: Final = _FirstOutputGate(chunks, due, stream)
+    stream.completion_stream = gate  # rebind-ok: the stream reads its provider through the deadline
+    taken: Final = _read_until(iter(stream), _chat_chunk_is_output)
+    if stream.completion_stream is gate:
+        stream.completion_stream = source  # rebind-ok: output arrived, so the provider is read directly again
+    return taken
+
+
+def _read_first_output_sync(
+    attempt: StreamAttempt, stream: CustomStreamWrapper, first_output: "SyncFirstOutputDeadline"
+) -> _FirstChunk[Iterator[object]]:
+    try:
+        return _read_through_gate(stream, first_output.due)
+    except _FirstOutputReadAbandoned:
+        raise _mid_stream_retry_trigger(
+            _first_output_expiry_logged(
+                attempt,
+                first_output.seconds,
+                lambda timeout: _log_first_output_miss_sync(
+                    attempt, stream.logging_obj, stream.partial_response(), timeout
+                ),
+            )
+        ) from None
+    except MidStreamFallbackError as e:
+        raise _mid_stream_retry_trigger(e) from e
+
+
+def _generator_read_from_first_output_sync(
+    attempt: StreamAttempt, chunks: Generator[object, None, None], first_output: "SyncFirstOutputDeadline"
+) -> Iterator[object]:
+    due: Final = first_output.due
+    try:
+        taken: Final = _call_before(
+            lambda: _call_logging_its_miss_once(attempt, due, lambda: _read_until(chunks, _chat_chunk_is_output)),
+            due,
+            lambda _late: chunks.close(),
+        )
+    except _FirstOutputReadAbandoned:
+        raise first_output_expiry_sync(attempt, FirstOutputMissed(first_output)) from None
+    return _ChunksAfterFirstOutput(chunks=chunks, replayed=_chunks_with_first(chunks, taken))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ChunksAfterFirstOutput:
+    chunks: Generator[object, None, None]
+    replayed: Iterator[object]
+
+    def __iter__(self) -> Iterator[object]:
+        return self
+
+    def __next__(self) -> object:
+        return next(self.replayed)
+
+    def close(self) -> None:
+        try:
+            close_if_supported(self.replayed)
+        finally:
+            self.chunks.close()
+
+
 def _chunks_with_first(model_response: Iterable[object], taken: _FirstChunk[Iterator[object]]) -> Iterator[object]:
+    yield from taken.held
     if taken.chunk is None:
         return
     yield taken.chunk
@@ -727,8 +947,17 @@ def _first_choice_delta(chunk: object) -> object:
     return getattr(choices[0], "delta", None)  # pyright: ignore[reportUnknownArgumentType]  # a chunk choice
 
 
+def _chunk_choices(chunk: object) -> Sequence[object]:
+    choices: Final[object] = getattr(chunk, "choices", None)
+    return choices if isinstance(choices, Sequence) else ()  # pyright: ignore[reportUnknownVariableType]  # a chunk's choices
+
+
+def _choice_shows_output(choice: object) -> bool:
+    return _delta_has_content(getattr(choice, "delta", None)) or bool(getattr(choice, "finish_reason", None))
+
+
 def _stream_chunks_have_generated_content(chunks: Sequence[object]) -> bool:
-    return any(_delta_has_content(_first_choice_delta(chunk)) for chunk in chunks)
+    return any(_choice_shows_output(choice) for choice in itertools.chain.from_iterable(map(_chunk_choices, chunks)))
 
 
 def _raise_original_mid_stream_error(e: MidStreamFallbackError) -> NoReturn:
@@ -736,6 +965,12 @@ def _raise_original_mid_stream_error(e: MidStreamFallbackError) -> NoReturn:
     if e.original_exception is not None:
         raise e.original_exception from e
     raise e
+
+
+def _raise_a_guardrail_block(retried: BaseException, trigger: Exception) -> None:
+    """A guardrail's block of a retry is its answer to the caller, so no fallback gets to replace it."""
+    if retried is not trigger and isinstance(retried, Exception) and is_guardrail_intervention(retried):
+        raise retried
 
 
 def _raise_fallback_failure(error: Exception) -> NoReturn:
@@ -1139,10 +1374,52 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
 
     fallback_headers_adopted: bool = False
     _source_stream: CustomStreamWrapper
+    _served_stream: CustomStreamWrapper | None = None
+    _own_chunks: list[ModelResponseStream]  # mutable-ok: the parent's chunks type, appended to
+    _own_model: object
+    _own_custom_llm_provider: str | None
+    _own_messages: object
 
     @property
     def finish_evidence(self) -> FinishEvidence:
-        return self._source_stream.finish_evidence
+        served: Final = self._served_stream
+        return served.finish_evidence if served is not None else self._source_stream.finish_evidence
+
+    @property
+    def chunks(self) -> list[ModelResponseStream]:  # pyright: ignore[reportIncompatibleVariableOverride]  # delegates to adopted fallback stream  # mutable-ok: same list type as the parent's chunks
+        served: Final = self._served_stream
+        return served.chunks if served is not None else self._own_chunks
+
+    @chunks.setter
+    def chunks(self, value: list[ModelResponseStream]) -> None:  # pyright: ignore[reportIncompatibleVariableOverride]  # the parent's plain attribute  # mutable-ok: same list type as the parent's chunks
+        self._own_chunks = value
+
+    @property
+    def model(self) -> object:  # pyright: ignore[reportIncompatibleVariableOverride]  # delegates to adopted fallback stream
+        served: Final = self._served_stream
+        return served.model if served is not None else self._own_model  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the parent leaves model untyped
+
+    @model.setter
+    def model(self, value: object) -> None:
+        self._own_model = value
+
+    @property
+    def custom_llm_provider(self) -> str | None:  # pyright: ignore[reportIncompatibleVariableOverride]  # delegates to adopted fallback stream
+        served: Final = self._served_stream
+        return served.custom_llm_provider if served is not None else self._own_custom_llm_provider
+
+    @custom_llm_provider.setter
+    def custom_llm_provider(self, value: str | None) -> None:
+        self._own_custom_llm_provider = value
+
+    @property
+    def messages(self) -> object:  # pyright: ignore[reportIncompatibleVariableOverride]  # delegates to adopted fallback stream
+        served: Final = self._served_stream
+        return served.messages if served is not None else self._own_messages
+
+    @messages.setter
+    def messages(self, value: object) -> None:
+        self._own_messages = value
 
     def adopt_fallback_response_headers(
         self,
@@ -1156,6 +1433,8 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
         if fallback_hidden_params:
             self._hidden_params = {**fallback_hidden_params, "additional_headers": dict(fallback_headers)}
             self._base_hidden_params = {**self._hidden_params, "response_cost": None}
+        if isinstance(fallback_response, CustomStreamWrapper) and fallback_response is not self:
+            self._served_stream = fallback_response
         self.fallback_headers_adopted = True
 
     def adopt_final_response_cost(self, served_stream: object) -> None:
@@ -1641,6 +1920,10 @@ class FallbackAwareAnthropicMessagesStream:
         }
 
 
+def _anthropic_stream_can_be_taken_over(policy: Mapping[str, object]) -> bool:
+    return any(policy.get(flag) is True for flag in ("can_retry", "can_fall_back", "context_window_takeover"))
+
+
 def _anthropic_stream_sends_message_start_live(policy: Mapping[str, object], request: Mapping[str, object]) -> bool:
     return (
         policy.get("can_retry") is True
@@ -1649,6 +1932,14 @@ def _anthropic_stream_sends_message_start_live(policy: Mapping[str, object], req
         and policy.get("context_window_fallback") is not True
         and request.get("thread") is None
     )
+
+
+def _anthropic_stream_error_has_no_takeover(policy: Mapping[str, object], stream_error: Exception) -> bool:
+    """A stream held only for its context window chain is released on any other failure."""
+    if policy.get("can_retry") is True or policy.get("can_fall_back") is True:
+        return False
+    cause: Final = stream_error.original_exception if isinstance(stream_error, MidStreamFallbackError) else stream_error
+    return not isinstance(cause, litellm_exceptions.ContextWindowExceededError)
 
 
 def _is_sse_comment_frame(chunk: object) -> bool:
@@ -1823,6 +2114,7 @@ def _anthropic_recoverable_frame_error(
     chunk: object,
     has_generated_content: bool,
     model_group: str,
+    bridged_failure: Exception | None = None,
 ) -> Exception | None:
     """The exception a provider ``event: error`` frame before content recovers through when a retry of
     its class or a fallback can still take over; None forwards the frame as the provider sent it."""
@@ -1830,6 +2122,8 @@ def _anthropic_recoverable_frame_error(
 
     if has_generated_content or error_event is None:
         return None
+    if isinstance(bridged_failure, litellm_exceptions.ContextWindowExceededError):
+        return bridged_failure if attempt.policy().get("context_window_takeover") is True else None
     error_type, message, status_code = error_event
     if not _is_retriable_anthropic_status(status_code) or _anthropic_stream_error_is_gateway_verdict(chunk):
         return None
@@ -1918,9 +2212,7 @@ def wrap_anthropic_stream(
 
     async def stream_with_fallbacks() -> AsyncGenerator[bytes, None]:
         policy: Final = attempt.policy()
-        has_generated_content = not (  # rebind-ok: set once content is seen, the buffer cap is hit, or nothing can take over
-            policy.get("can_retry") is True or policy.get("can_fall_back") is True
-        )
+        has_generated_content = not _anthropic_stream_can_be_taken_over(policy)  # rebind-ok: set at the commit
         sends_message_start_live: Final = _anthropic_stream_sends_message_start_live(policy, attempt.request)
         reads: Final = _anthropic_stream_reads(source_iterator, sends_message_start_live, attempt.level > 0)
         message_start_sent = False  # rebind-ok: set once message_start went out ahead of the held frames
@@ -1956,7 +2248,7 @@ def wrap_anthropic_stream(
                 if bridged_failure is not None:
                     attempt.report_failure(bridged_failure)
                 recoverable_frame_error = _anthropic_recoverable_frame_error(
-                    attempt, error_event, chunk, has_generated_content, model
+                    attempt, error_event, chunk, has_generated_content, model, bridged_failure
                 )
                 refusal_stop_details = (
                     parse_anthropic_refusal_stop_details(parse_window)
@@ -2033,8 +2325,11 @@ async def _anthropic_recover_stream_error(
     close_superseded: Callable[[], Awaitable[None]],
 ) -> AsyncGenerator[bytes, None]:
     """Turns a source-iterator failure into a retry, a fallback, or the error reaching the caller."""
-    if isinstance(stream_error, MidStreamFallbackError) and _anthropic_stream_should_decline_fallback(
+    declines: Final = isinstance(stream_error, MidStreamFallbackError) and _anthropic_stream_should_decline_fallback(
         progress.has_generated_content, stream_error
+    )
+    if declines or (
+        not progress.has_generated_content and _anthropic_stream_error_has_no_takeover(attempt.policy(), stream_error)
     ):
         for buffered_chunk in progress.buffered:
             yield buffered_chunk
@@ -2053,6 +2348,7 @@ async def _anthropic_recover_stream_error(
     await attempt.failure_recorded()
     retried: Final = await attempt.retry(_mid_stream_retry_trigger(fallback_error))
     if isinstance(retried, BaseException):
+        _raise_a_guardrail_block(retried, _mid_stream_retry_trigger(fallback_error))
         last_error: Final = (
             fallback_error
             if retried is _mid_stream_retry_trigger(fallback_error)
@@ -2412,6 +2708,11 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
     def record_relayed_reasoning(self, reasoning: str) -> None:
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
             self._billing_source.record_relayed_reasoning(reasoning)
+
+    def usage_with_missing_counts_filled(self, usage: object) -> "ResponseAPIUsage | None":
+        if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
+            return self._billing_source.usage_with_missing_counts_filled(usage)
+        return None
 
     def hold_primary_partial(self) -> None:
         self._primary_partial = _held_partial(self._source_iterator)
@@ -2775,6 +3076,7 @@ async def _responses_recover_stream_error(
             async for retried_item in _responses_yield_retried(retried, wrapper_ref, attempt.explain_failure):
                 yield retried_item
             return
+        _raise_a_guardrail_block(retried, trigger)
         if retried is not trigger:
             last_error = _stream_pre_content_error(  # rebind-ok: the retry failed again, so its failure is the newest
                 retried if isinstance(retried, Exception) else e, e.model or "", e.llm_provider
@@ -2942,8 +3244,14 @@ class FirstOutputDeadline:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class SyncFirstOutputDeadline:
+    seconds: float
+    due: FirstOutputDue
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class FirstOutputMissed:
-    deadline: FirstOutputDeadline
+    deadline: FirstOutputDeadline | SyncFirstOutputDeadline
 
 
 def _streams_model_output(op: str, request: Mapping[str, object], kwargs: Mapping[str, object]) -> bool:
@@ -2951,19 +3259,70 @@ def _streams_model_output(op: str, request: Mapping[str, object], kwargs: Mappin
         return False
     if op == "aresponses":
         return bool(request.get("stream")) and request.get("background") is not True
-    return op in ("acompletion", "aanthropic_messages", "anthropic_messages")
+    return op in ("acompletion", "completion", "atext_completion", "aanthropic_messages", "anthropic_messages")
+
+
+def _first_output_seconds(op: str, request: Mapping[str, object], kwargs: Mapping[str, object]) -> float | None:
+    from litellm.router_rust.invoke.shaping import stream_ttft_timeout
+
+    seconds: Final = stream_ttft_timeout(kwargs, {})
+    return seconds if seconds is not None and _streams_model_output(op, request, kwargs) else None
 
 
 def first_output_deadline(
     op: str, request: Mapping[str, object], kwargs: Mapping[str, object]
 ) -> FirstOutputDeadline | None:
     """``stream_ttft_timeout`` counted from now, when a streamed attempt's provider call starts."""
-    from litellm.router_rust.invoke.shaping import stream_ttft_timeout
+    seconds: Final = _first_output_seconds(op, request, kwargs)
+    return None if seconds is None else FirstOutputDeadline(seconds=seconds, at=anyio.current_time() + seconds)
 
-    seconds: Final = stream_ttft_timeout(kwargs, {})
-    if seconds is None or not _streams_model_output(op, request, kwargs):
-        return None
-    return FirstOutputDeadline(seconds=seconds, at=anyio.current_time() + seconds)
+
+def _sync_first_output_deadline_in(attempt: StreamAttempt, seconds: float) -> SyncFirstOutputDeadline:
+    return SyncFirstOutputDeadline(
+        seconds=seconds,
+        due=FirstOutputDue(seconds=seconds, missed=lambda: _first_output_timeout(attempt, seconds)),
+    )
+
+
+def first_output_deadline_sync(
+    op: str, request: Mapping[str, object], attempt: StreamAttempt
+) -> SyncFirstOutputDeadline | None:
+    seconds: Final = _first_output_seconds(op, request, attempt.kwargs)
+    return None if seconds is None else _sync_first_output_deadline_in(attempt, seconds)
+
+
+def _shared_logging(attempt: StreamAttempt) -> "LiteLLMLogging | None":
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+    shared: Final = attempt.kwargs.get("litellm_logging_obj")
+    return shared if isinstance(shared, LiteLLMLogging) else None
+
+
+def _call_logging_its_miss_once(attempt: StreamAttempt, due: FirstOutputDue, call: Callable[[], _ItemT]) -> _ItemT:
+    with resent_on(is_stream_ttft_expiry) if _shared_logging(attempt) is not None else contextlib.nullcontext():
+        return call_due_by(due, call)
+
+
+def answered_before_sync(
+    call: Callable[[], _ItemT], deadline: SyncFirstOutputDeadline | None, attempt: StreamAttempt
+) -> "_ItemT | FirstOutputMissed":
+    if deadline is None:
+        return call()
+    due: Final = deadline.due
+    try:
+        return _call_before(
+            lambda: _call_logging_its_miss_once(attempt, due, call),
+            due,
+            lambda late: _log_late_answer_miss_then_close(attempt, due, late),
+        )
+    except _FirstOutputReadAbandoned:
+        return FirstOutputMissed(deadline)
+
+
+def _log_late_answer_miss_then_close(attempt: StreamAttempt, due: FirstOutputDue, late: object) -> None:
+    if _shared_logging(attempt) is None:
+        _log_first_output_miss_sync(attempt, _stream_logging(late), None, due.missed())
+    close_if_supported(late)
 
 
 async def answered_before(
@@ -2979,6 +3338,12 @@ async def answered_before(
 
 
 def _first_output_expired(attempt: StreamAttempt, seconds: float | None, cut_stream: object) -> MidStreamFallbackError:
+    return _first_output_expiry_logged(
+        attempt, seconds, lambda timeout: _log_first_output_miss(attempt, timeout, cut_stream)
+    )
+
+
+def _first_output_timeout(attempt: StreamAttempt, seconds: float | None) -> litellm_exceptions.Timeout:
     from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 
     model: Final = str(attempt.kwargs.get("model", attempt.group))
@@ -2988,8 +3353,15 @@ def _first_output_expired(attempt: StreamAttempt, seconds: float | None, cut_str
     )
     timeout.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # router-owned expiry marker
     timeout.stream_ttft_client_side = attempt.kwargs.get("client_side_stream_ttft_timeout") is True  # pyright: ignore[reportAttributeAccessIssue]  # who chose the deadline that fired
-    _log_first_output_miss(attempt, timeout, cut_stream)
-    return _stream_pre_content_error(timeout, model, provider)
+    return timeout
+
+
+def _first_output_expiry_logged(
+    attempt: StreamAttempt, seconds: float | None, log_miss: Callable[[Exception], None]
+) -> MidStreamFallbackError:
+    timeout: Final = _first_output_timeout(attempt, seconds)
+    log_miss(timeout)
+    return _stream_pre_content_error(timeout, timeout.model or "", timeout.llm_provider or "")
 
 
 def _cut_chat_stream(cut_stream: object) -> CustomStreamWrapper | None:
@@ -3024,8 +3396,34 @@ def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception, cut_strea
     )
 
 
+def _log_first_output_miss_sync(
+    attempt: StreamAttempt, stream_logging: object, partial: object, timeout: Exception
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+    shared: Final = _shared_logging(attempt)
+    logging_obj: Final = shared or stream_logging
+    if not isinstance(logging_obj, LiteLLMLogging):
+        return
+    if isinstance(partial, ModelResponse):
+        logging_obj.record_assembled_response_for_failure(partial)
+    logging_obj.clear_completion_start_time()
+    logged_by: Final = logging_obj if shared is None else shared.attempt_scoped_copy()
+    logged_by.failure_handler(timeout, "".join(traceback.format_exception_only(timeout)))
+
+
 def first_output_expiry(attempt: StreamAttempt, missed: FirstOutputMissed) -> Exception:
     return _mid_stream_retry_trigger(_first_output_expired(attempt, missed.deadline.seconds, None))
+
+
+def first_output_expiry_sync(attempt: StreamAttempt, missed: FirstOutputMissed) -> Exception:
+    return _mid_stream_retry_trigger(
+        _first_output_expiry_logged(
+            attempt,
+            missed.deadline.seconds,
+            lambda timeout: _log_first_output_miss_sync(attempt, None, None, timeout),
+        )
+    )
 
 
 async def open_attempt_stream(
@@ -3086,7 +3484,7 @@ def close_unclaimed_attempt_stream_sync(response: object, attempt: StreamAttempt
 async def _open_attempt_stream(
     attempt: StreamAttempt, response: object, first_output: FirstOutputDeadline | None
 ) -> object:
-    """What an attempt returns once its stream is wrapped: a chat or image stream's first chunk is read
+    """What an attempt returns once its stream is wrapped: a chat, image or generateContent stream's first chunk is read
     here, so a stream that fails before any token raises inside the attempt."""
     from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 
@@ -3124,7 +3522,7 @@ async def _open_attempt_stream(
         )
         held_slot: Final = attempt.slot.pop_all() if attempt.slot is not None else contextlib.ExitStack()
         return wrap_chat_stream(attempt, response, first_chunk, held_slot)
-    if isinstance(response, AsyncImageStream):
+    if isinstance(response, (AsyncImageStream, AsyncGoogleGenAIGenerateContentStreamingIterator)):
         await response.read_first_event()
         return response
     if attempt.op == "aspeech":
@@ -3134,7 +3532,7 @@ async def _open_attempt_stream(
     if attempt.op == "atranscription":
         return _reported_transcription_stream(attempt, response)
     if attempt.op == "atext_completion":
-        return _reported_text_completion_stream(attempt, response)
+        return await _open_text_completion_stream(attempt, response, first_output)
     if attempt.op == "aresponses" and isinstance(response, BaseResponsesAPIStreamingIterator):
         return _open_responses_stream(attempt, response, deadline, expired)
     if attempt.op in ("aanthropic_messages", "anthropic_messages") and hasattr(response, "__aiter__"):
@@ -3147,7 +3545,37 @@ async def _open_attempt_stream(
     return response
 
 
-def _reported_text_completion_stream(attempt: StreamAttempt, response: object) -> object:
+@runtime_checkable
+class _ReadsSourceStream(Protocol):
+    @property
+    def source_stream(self) -> object: ...
+
+
+async def _open_text_completion_stream(
+    attempt: StreamAttempt, response: object, first_output: FirstOutputDeadline | None
+) -> object:
+    from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
+
+    if first_output is None or not isinstance(response, TextCompletionStreamWrapper):
+        return _reported_text_completion_stream(attempt, response)
+    chunks: Final = cast("AsyncIterable[object]", response.completion_stream)  # cast-ok: an untyped attribute
+    source: Final = chunks.source_stream if isinstance(chunks, _ReadsSourceStream) else None
+
+    def expired() -> MidStreamFallbackError:
+        return _first_output_expired(attempt, first_output.seconds, source)
+
+    try:
+        first_chunk: Final = await _aread_first_chunk(chunks, first_output.at, expired)
+    except BaseException:
+        with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
+            await aclose_if_supported(chunks)
+        raise
+    return _reported_text_completion_stream(attempt, response, first_chunk)
+
+
+def _reported_text_completion_stream(
+    attempt: StreamAttempt, response: object, first_chunk: _FirstChunk[AsyncIterator[object]] | None = None
+) -> object:
     """A text-completion stream reports its attempt's outcome when it ends, as litellm's logging
     does for it: a success with the stream's tokens, or a failure after the first chunk. One that
     fails before its first chunk counts nothing, as its logging carries no deployment then."""
@@ -3166,7 +3594,11 @@ def _reported_text_completion_stream(attempt: StreamAttempt, response: object) -
 
     cached: Final = is_cached_stream_response(response)
     response.completion_stream = _areported(  # rebind-ok: the stream's own iterator, wrapped
-        attempt, chunks, _chat_total_tokens, fails_before_first_item=False, cache_read_tokens=_chat_cache_read_tokens
+        attempt,
+        chunks if first_chunk is None else _achunks_with_first(chunks, first_chunk),
+        _chat_total_tokens,
+        fails_before_first_item=False,
+        cache_read_tokens=_chat_cache_read_tokens,
     )
     if not cached and (attempt.slot is not None or attempt.pod_lease is not None):
         attempt.hold_stream_slot(response)
@@ -3284,11 +3716,28 @@ class _LeasedSyncStream:
                 await run_sync(self.sync_stream_cleanup.close)
 
 
-def open_attempt_stream_sync(attempt: StreamAttempt, response: object) -> object:
+def open_attempt_stream_sync(
+    attempt: StreamAttempt, response: object, first_output: SyncFirstOutputDeadline | None
+) -> object:
+    try:
+        return _open_attempt_stream_sync(attempt, response, first_output)
+    finally:
+        if first_output is not None:
+            first_output.due.settle()
+
+
+def _open_attempt_stream_sync(
+    attempt: StreamAttempt, response: object, first_output: SyncFirstOutputDeadline | None
+) -> object:
     if attempt.op == "completion" and isinstance(response, CustomStreamWrapper):
+        if first_output is not None:
+            return wrap_chat_stream_sync(attempt, response, _read_first_output_sync(attempt, response, first_output))
         if response.completion_stream is None and response.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
             response.fetch_sync_stream()
         return wrap_chat_stream_sync(attempt, response, _read_first_chunk(response))
+    if attempt.op == "completion" and first_output is not None and isinstance(response, Generator):
+        chunks: Final = cast("Generator[object, None, None]", response)  # cast-ok: a provider's chunks
+        return _hold_sync_stream_lease(attempt, _generator_read_from_first_output_sync(attempt, chunks, first_output))
     if isinstance(response, ImageStream):
         response.read_first_event()
     if isinstance(response, FileContentStreamingResult):
@@ -3353,10 +3802,12 @@ __all__ = [
     "FirstOutputDeadline",
     "FirstOutputMissed",
     "StreamAttempt",
+    "SyncFirstOutputDeadline",
     "answered_before",
     "close_unclaimed_attempt_stream",
     "close_unclaimed_attempt_stream_sync",
     "first_output_deadline",
+    "first_output_deadline_sync",
     "first_output_expiry",
     "hold_sync_text_stream_lease",
     "open_attempt_stream",

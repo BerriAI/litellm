@@ -77,6 +77,10 @@ vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
 vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
   useAllProxyModels: vi.fn(),
   useModelAccessGroupNames: vi.fn(() => new Set<string>()),
+  useModelAccessGroupMembers: vi.fn(() => ({
+    data: { membersByGroup: new Map<string, ReadonlySet<string>>(), deployedModelNames: new Set<string>() },
+    isLoading: false,
+  })),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/teams/useTeams", async (importOriginal) => ({

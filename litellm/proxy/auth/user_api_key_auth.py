@@ -137,6 +137,8 @@ from litellm.proxy.auth.auth_utils import (
     log_model_access_denial,
     mark_authentication_failure,
     normalize_request_route,
+    pass_through_request_is_open,
+    pass_through_serving_entries,
     pre_db_read_auth_checks,
     refusals_fail_authentication,
     request_dispatched_to_pass_through_endpoint,
@@ -212,6 +214,8 @@ from litellm.proxy.litellm_pre_call_utils import (
     pre_call_served_model,
     request_served_model,
 )
+from litellm.proxy.management.roles.authorize import widened_by_roles, with_role_permissions
+from litellm.proxy.management.roles.feature_flag import roles_enabled
 from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
@@ -1910,14 +1914,13 @@ def get_api_key(
         passed_in_key = google_auth_key
         api_key = google_auth_key
     elif pass_through_endpoints is not None:
-        for endpoint in pass_through_endpoints:
-            if endpoint.get("path", "") == route:
-                headers: Mapping[str, object] | None = endpoint.get("headers", None)
-                if headers is not None:
-                    header_key: str = headers.get("litellm_user_api_key", "")
-                    if request.headers.get(header_key) is not None:
-                        api_key = request.headers.get(header_key) or ""
-                        passed_in_key = api_key
+        for endpoint in pass_through_serving_entries(pass_through_endpoints, route, request):
+            headers = endpoint.get("headers")
+            if isinstance(headers, dict):
+                header_key = _REQUEST_HEADERS_ADAPTER.validate_python(headers).get("litellm_user_api_key")
+                if isinstance(header_key, str) and header_key in request.headers:
+                    api_key = request.headers[header_key]
+                    passed_in_key = api_key
     return api_key, passed_in_key
 
 
@@ -1964,7 +1967,7 @@ def pass_through_key(
     )
     return reduce(
         _endpoint_key,
-        _route_pass_through_endpoints(route, pass_through_endpoints),
+        pass_through_serving_entries(pass_through_endpoints or (), route, request),
         api_key if mapped_header is None else mapped_header,
     )
 
@@ -2583,7 +2586,9 @@ async def user_api_key_auth_builder(
             route,
             request,
             request_data,
-            pass_through_open=pass_through_auth_off(route, pass_through_endpoints),
+            pass_through_open=pass_through_request_is_open(
+                pass_through_endpoints or (), route, request, default_auth=True
+            ),
             from_custom_auth=handed_key,
         )
         plan: Final = RustAuth.plan(auth_request, settings)
@@ -2758,8 +2763,9 @@ async def _impersonate_or_raise(
     result: Final = await impersonate(actor, impersonation, lookup, actor_is_master_key=actor_is_master_key)
     match result:
         case UserAPIKeyAuth():
+            subject: Final = await with_role_permissions(request, result) if roles_enabled() else result
             if result.user_role != LitellmUserRoles.PROXY_ADMIN:
-                RouteChecks.non_proxy_admin_allowed_routes_check(
+                widened_by_roles(RouteChecks.non_proxy_admin_allowed_routes_check, request, subject)(
                     user_obj=await lookup(impersonation.user_id),
                     _user_role=result.user_role,
                     route=route,
@@ -3079,10 +3085,12 @@ async def run_centralized_common_checks(
     # admin-only. The "auth" flag on the endpoint config is the
     # contract; honor it.
     pass_through_endpoints: Final = general_settings.get("pass_through_endpoints", None)
-    if not force_virtual_key_checks and pass_through_endpoints is not None:
-        for endpoint in pass_through_endpoints:
-            if isinstance(endpoint, dict) and endpoint.get("path", "") == route and endpoint.get("auth") is not True:
-                return
+    if (
+        not force_virtual_key_checks
+        and pass_through_endpoints is not None
+        and pass_through_request_is_open(pass_through_endpoints, route, request, default_auth=False)
+    ):
+        return
 
     # No-auth dev mode: master_key unset AND no JWT/OAuth2 auth
     # configured. The builder returns an INTERNAL_USER token for any
@@ -4122,7 +4130,8 @@ async def user_api_key_auth(
         )
 
         settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(general_settings)
-        request_auth: Final = authenticated.model_copy() if settings.get("access_group_rules") else authenticated
+        identity: Final = await with_role_permissions(request, authenticated) if roles_enabled() else authenticated
+        request_auth: Final = identity.model_copy() if settings.get("access_group_rules") else identity
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
@@ -4214,6 +4223,7 @@ async def return_user_api_key_auth_obj(
         user_api_key_kwargs.update(
             user_tpm_limit=user_obj.tpm_limit,
             user_rpm_limit=user_obj.rpm_limit,
+            user_max_parallel_requests=user_obj.max_parallel_requests,
             user_email=user_obj.user_email,
             user_spend=getattr(user_obj, "spend", None),
             user_max_budget=user_obj.effective_max_budget(),

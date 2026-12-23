@@ -4,7 +4,7 @@ import datetime
 import json
 import os
 import unittest
-from collections.abc import Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -231,3 +231,32 @@ async def test_v1_success_event_publishes_the_spend_log_fixture(
     assert _without_volatile_gcs_payload_fields(_with_decoded_metadata(decoded_payload)) == (
         _without_volatile_gcs_payload_fields(_with_decoded_metadata(expected_payload))
     )
+
+
+@pytest.mark.asyncio
+async def test_v1_publishes_unknown_spend_as_null(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, tmp_path: Path
+) -> None:
+    from litellm.integrations.gcs_pubsub.pub_sub import GcsPubSubLogger
+
+    monkeypatch.setattr(litellm, "gcs_pub_sub_use_v1", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    route: Final = respx_mock.post(
+        "https://pubsub.googleapis.com/v1/projects/test-project/topics/test-topic:publish"
+    ).mock(return_value=httpx.Response(202, json={"messageIds": ["test-message"]}))
+    logger: Final = GcsPubSubLogger(
+        project_id="test-project",
+        topic_id="test-topic",
+        credentials_path=_authorized_user_credentials(monkeypatch, tmp_path, "test-project"),
+    )
+    now: Final = datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc)
+    log_success: Final = cast(  # cast-ok: the callback accepts the event's kwargs, response and two timestamps
+        Callable[[Mapping[str, object], Mapping[str, object], datetime.datetime, datetime.datetime], Awaitable[None]],
+        logger.async_log_success_event,
+    )
+    await log_success({"model": "gpt-4o-mini", "response_cost": None}, {"id": "test-request"}, now, now)
+    await logger.async_send_batch()
+
+    request: Final = TypeAdapter(dict[str, list[dict[str, str]]]).validate_json(route.calls.last.request.content)
+    payload: Final = TypeAdapter(dict[str, object]).validate_json(base64.b64decode(request["messages"][0]["data"]))
+    assert payload["spend"] is None

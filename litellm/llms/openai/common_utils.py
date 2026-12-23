@@ -13,7 +13,8 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import suppress
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeVar
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, TypeVar
 from urllib.parse import urlsplit
 
 import httpx
@@ -31,13 +32,14 @@ if TYPE_CHECKING:
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.exceptions import error_response_without_credentials
+from litellm.exceptions import Timeout, error_response_without_credentials
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, iter_items
 from litellm.litellm_core_utils.reasoning_effort_utils import REASONING_PARAMS, warn_dropped_reasoning_params
 from litellm.litellm_core_utils.token_counter import token_counter, usage_tokenizer_model
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnlyBodyLLMException
 from litellm.llms.custom_httpx.accept_encoding import ACCEPT_ENCODING_HEADER
+from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks
 from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connections_on_graceful_goaway
 from litellm.llms.custom_httpx.http_handler import (
     _DEFAULT_TTL_FOR_HTTPX_CLIENTS,
@@ -116,11 +118,20 @@ _CAUSES_THAT_CANNOT_HAVE_CREATED_ANYTHING: Final = (
     httpx.UnsupportedProtocol,
 )
 _METHODS_THAT_CREATE_NOTHING: Final = frozenset({"GET", "HEAD", "OPTIONS"})
+_LOOKUPS_SENT_AS_POST: Final = (":fetchPredictOperation",)
 _STATUSES_THE_SDK_RETRIES: Final = frozenset({408, 409, 429})
 _REQUEST_TIMEOUT: Final = 408
 _GATEWAY_TIMEOUT: Final = 504
 _LONGEST_CAUSE_CHAIN: Final = 10
+
+
+class CreatedButUnreadable(BaseLLMException):
+    pass
+
+
 _WIRE_FAILURES: Final = (httpx.TransportError, httpx.HTTPStatusError, openai.APIStatusError)
+_LITELLM_WRAPPERS: Final = (openai.APIError, BaseLLMException)
+_ERRORS_LITELLM_WRAPS_IMPLICITLY: Final = (BaseLLMException, Timeout, httpx.TransportError, httpx.HTTPStatusError)
 
 
 def _cannot_have_created(error: openai.APIError) -> bool:
@@ -168,9 +179,9 @@ def _answer_says_it_may_exist(response: httpx.Response) -> bool:
 def _error_it_wraps(error: BaseException) -> BaseException | None:
     if error.__cause__ is not None:
         return error.__cause__
-    if isinstance(error, litellm.Timeout) and isinstance(error.__context__, httpx.TimeoutException):
-        return error.__context__
-    return None
+    if error.__suppress_context__ or not isinstance(error, _LITELLM_WRAPPERS):
+        return None
+    return error.__context__ if isinstance(error.__context__, _ERRORS_LITELLM_WRAPS_IMPLICITLY) else None
 
 
 def _cause_chain(error: BaseException | None, links_left: int = _LONGEST_CAUSE_CHAIN) -> tuple[BaseException, ...]:
@@ -200,12 +211,41 @@ def _failed_on_a_read(failure: BaseException) -> bool:
     if not isinstance(failure, _WIRE_FAILURES):
         return False
     request: Final = _request_it_sent(failure)
-    return request is not None and request.method in _METHODS_THAT_CREATE_NOTHING
+    return request is not None and (
+        request.method in _METHODS_THAT_CREATE_NOTHING or request.url.path.endswith(_LOOKUPS_SENT_AS_POST)
+    )
+
+
+CreatedResource: TypeAlias = Literal["file", "batch", "video", "character", "container"]
+
+NON_IDEMPOTENT_CREATES: Final[Mapping[str, CreatedResource]] = MappingProxyType(
+    {
+        "acreate_file": "file",
+        "acreate_batch": "batch",
+        "avideo_generation": "video",
+        "avideo_remix": "video",
+        "avideo_edit": "video",
+        "avideo_extension": "video",
+        "avideo_create_character": "character",
+        "acreate_container": "container",
+    }
+)
+
+
+def read_create_answer(read: Callable[[], _CreatedT]) -> _CreatedT:
+    try:
+        return read()
+    except (BaseLLMException, openai.APIError):
+        raise
+    except Exception as failure:
+        raise CreatedButUnreadable(
+            status_code=502, message=f"The provider accepted the create, but its answer could not be read: {failure}"
+        ) from failure
 
 
 def create_may_already_exist(error: BaseException) -> bool:
     chain: Final = _cause_chain(error)
-    if any(isinstance(link, CreatedOnSomeDeployments) for link in chain):
+    if any(isinstance(link, (CreatedOnSomeDeployments, CreatedButUnreadable)) for link in chain):
         return True
     wire_failures: Final = tuple(link for link in chain if isinstance(link, _WIRE_FAILURES))
     if wire_failures and _failed_on_a_read(wire_failures[-1]):
@@ -307,6 +347,7 @@ class OpenAIHTTPClient(httpx.Client):
             limits=_OPENAI_HTTPX_CONNECTION_LIMITS,
             follow_redirects=True,
             headers=ACCEPT_ENCODING_HEADER,
+            event_hooks=first_output_deadline_hooks(),
         )
 
     def __del__(self) -> None:
@@ -713,6 +754,7 @@ class BaseOpenAILLM:
             follow_redirects=True,
             http2=use_http2,
             headers=ACCEPT_ENCODING_HEADER,
+            event_hooks=first_output_deadline_hooks(),
         )
 
     @classmethod

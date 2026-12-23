@@ -2,6 +2,7 @@ import pytest
 
 import litellm
 from litellm.cost.entry import completion_cost
+from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
 from litellm.types.interactions import InteractionsAPIResponse
 from litellm.cost.chat.providers.gemini import (
     cost_per_google_maps_grounding_request,
@@ -23,6 +24,7 @@ from litellm.types.utils import (
     Message,
     ModelResponse,
     PromptTokensDetailsWrapper,
+    TextCompletionResponse,
     Usage,
 )
 
@@ -366,6 +368,23 @@ def test_a_song_request_that_returns_no_audio_costs_nothing(monkeypatch, model):
     monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
 
     assert _chat_cost(_song_response(model, completion_tokens=0, with_audio=False)) == 0.0, model
+
+
+@pytest.mark.parametrize("model", _rows_priced_per_song())
+@pytest.mark.parametrize("with_audio", [True, False])
+def test_a_text_completion_costs_the_rows_flat_price_for_the_song_its_chat_response_carried(
+    monkeypatch, model, with_audio
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    text_completion = LiteLLMResponseObjectHandler.convert_chat_to_text_completion(
+        response=_song_response(model, completion_tokens=0, with_audio=with_audio),
+        text_completion_response=TextCompletionResponse(),
+    )
+
+    cost = completion_cost(completion_response=text_completion, model=model, custom_llm_provider="gemini")
+
+    assert cost == pytest.approx(with_audio * litellm.model_cost[model]["output_cost_per_image"]), model
 
 
 @pytest.mark.parametrize(
