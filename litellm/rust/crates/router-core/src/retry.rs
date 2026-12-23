@@ -74,6 +74,16 @@ pub struct RetryContext {
     pub has_regular_fallbacks: bool,
 }
 
+/// The status rule of `should_retry_this_error`: no other deployment of the group gets a failure
+/// whose status `litellm.should_retry` refuses, unless it is a 401 or a 403, which another
+/// deployment's credentials can clear, or a refusal the router retries whatever its status.
+pub(crate) fn status_refuses_retry(failure: &AttemptError) -> bool {
+    failure
+        .status
+        .is_some_and(|status| !should_retry_status(status) && !matches!(status, 401 | 403))
+        && !failure.is_retried_refusal()
+}
+
 /// `should_retry_this_error`, as a predicate: `false` where Python raises the error.
 pub fn should_retry(failure: &AttemptError, ctx: RetryContext) -> bool {
     if failure.is_a("ContextWindowExceededError") {
@@ -82,11 +92,7 @@ pub fn should_retry(failure: &AttemptError, ctx: RetryContext) -> bool {
     if failure.is_a("ContentPolicyViolationError") && ctx.has_content_policy_fallbacks {
         return false;
     }
-    if let Some(status) = failure.status
-        && !should_retry_status(status)
-        && !matches!(status, 401 | 403)
-        && !failure.is_retried_refusal()
-    {
+    if status_refuses_retry(failure) {
         return false;
     }
     if failure.is_a("NotFoundError") {

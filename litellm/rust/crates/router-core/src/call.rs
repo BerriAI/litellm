@@ -29,7 +29,9 @@ use crate::{
     precall::{PreCallFacts, named_model},
     prerouting::{PreRoute, PreRouted},
     registry::{Deployment, ResolveKind, ResolveScope},
-    retry::{RetryContext, RetryState, RetryStep, resolve_retry_policy, retry_step},
+    retry::{
+        RetryContext, RetryState, RetryStep, resolve_retry_policy, retry_step, status_refuses_retry,
+    },
     select::{Candidates, SelectInputs, skips_batch_only},
 };
 
@@ -844,9 +846,9 @@ impl<H: RouterHost> Call<'_, H> {
         })
     }
 
-    /// `_maybe_run_weighted_failover`'s hop for a failed deployment, when it applies: the
-    /// simple-shuffle group re-picked without every deployment already excluded, while one
-    /// that is not cooling down remains.
+    /// `_maybe_run_weighted_failover`'s hop for a deployment's failure whose status the retry rule
+    /// accepts: the simple-shuffle group re-picked without every deployment already excluded, while
+    /// one that is not cooling down remains.
     async fn weighted_failover(
         &self,
         level: &Level<'_>,
@@ -871,7 +873,7 @@ impl<H: RouterHost> Call<'_, H> {
         // `_get_routing_context` runs first, whatever failed: a stale routing-group member map
         // raises its `KeyError` here.
         snapshot.missing_routing_group(request, &target.group)?;
-        if request.skip_weighted_failover || error.attempt().is_none() {
+        if request.skip_weighted_failover || error.attempt().is_none_or(status_refuses_retry) {
             return Ok(None);
         }
         let kind = snapshot

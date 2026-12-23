@@ -2098,7 +2098,7 @@ async fn an_order_chain_ending_on_an_empty_tier_raises_by_whether_a_deployment_w
 #[case::context_window_skips_it(context_window(), "backup")]
 #[case::a_rate_limit_takes_it(failure(FailureKind::RateLimit, 429), "primary")]
 #[tokio::test]
-async fn weighted_failover_serves_every_failure_but_a_context_window_error(
+async fn weighted_failover_serves_only_a_failure_the_retry_rule_accepts(
     #[case] first: AttemptError,
     #[case] served_by: &str,
 ) {
@@ -5466,6 +5466,56 @@ async fn weighted_failover_swallows_only_api_and_rate_limit_errors(
         matches!(raised, Err(Error::Attempt { failure: failed, .. }) if failed.is_a(raised_class))
     );
     assert_eq!(host.selected().len(), 2);
+}
+
+fn refused(status: u16) -> AttemptError {
+    AttemptError::from_provider(status, "refused", None)
+}
+
+fn a_document_it_could_not_fetch() -> AttemptError {
+    let mut failed = failure(FailureKind::Declined, 400);
+    failed.classes = ["DocumentFetchError".into(), "BadRequestError".into()].into();
+    failed
+}
+
+#[rstest]
+#[case::bad_request(400)]
+#[case::not_found(404)]
+#[case::unprocessable_entity(422)]
+#[tokio::test]
+async fn a_status_the_retry_rule_refuses_is_not_failed_over(#[case] status: u16) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![refused(status)]));
+    let raised = router(weighted_failover(), json!({"num_retries": 0}), host.clone())
+        .call(Op::from("acompletion"), request())
+        .await;
+    assert!(
+        matches!(&raised, Err(Error::Attempt { failure, .. }) if failure.status == Some(status)),
+        "{raised:?}"
+    );
+    assert_eq!(host.selected().len(), 1);
+}
+
+#[rstest]
+#[case::rate_limit(refused(429))]
+#[case::internal_server_error(refused(500))]
+#[case::service_unavailable(refused(503))]
+#[case::authentication(refused(401))]
+#[case::permission_denied(refused(403))]
+#[case::timeout(refused(408))]
+#[case::a_document_it_could_not_fetch(a_document_it_could_not_fetch())]
+#[tokio::test]
+async fn a_failure_the_retry_rule_accepts_fails_over_to_the_other_deployment(
+    #[case] first: AttemptError,
+) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![first]));
+    let response = router(weighted_failover(), json!({"num_retries": 0}), host.clone())
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    let selected = host.selected();
+    assert_eq!(selected.len(), 2);
+    assert_ne!(selected[0], selected[1]);
+    assert_eq!(response.deployment_id, selected[1]);
 }
 
 fn wildcard_tiers() -> RouterConfig {

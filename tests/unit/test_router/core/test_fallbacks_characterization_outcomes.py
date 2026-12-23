@@ -22,8 +22,16 @@ from tests.unit.test_router.core.fallbacks_helpers import (
     metadata_of,
     show_router_debug,
 )
+from tests.unit.test_router.core.retries_health_helpers import (
+    not_found,
+    permission_denied,
+    service_unavailable,
+    unprocessable,
+)
 from tests.unit.test_router.core.scripted_host import (
     ScriptedHost,
+    auth_error,
+    bad_request,
     completion_response,
     context_window,
     deployment,
@@ -601,6 +609,26 @@ async def test_a_weighted_failover_that_answers_counts_as_a_fallback_inside_the_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [rate_limit, server_error, service_unavailable, auth_error, permission_denied, timeout],
+    ids=["429", "500", "503", "401", "403", "timeout"],
+)
+async def test_weighted_failover_moves_a_failure_the_router_retries_inside_the_group(
+    make_core: MakeCore, host: ScriptedHost, error: object
+) -> None:
+    core = build(make_core, model_list=GROUP_A_OF_THREE, enable_weighted_failover=True, fallbacks=[{"a": ["b"]}])
+    host.answer("*", fails_once_then_answers(error()))  # pyright: ignore[reportCallIssue]  # an error factory
+
+    response = await complete(core)
+
+    calls = host.calls_to("acompletion")
+    assert len(calls) == 2
+    assert calls[0].deployment_id != calls[1].deployment_id
+    assert headers(response)["x-litellm-model-group"] == "a"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("max_fallbacks", "group_attempts"), [(0, 1), (1, 2), (2, 3)])
 async def test_weighted_failover_is_bounded_by_max_fallbacks(
     make_core: MakeCore, host: ScriptedHost, max_fallbacks: int, group_attempts: int
@@ -631,8 +659,11 @@ async def test_weighted_failover_is_bounded_by_max_fallbacks(
     [
         ({"routing_strategy": "latency-based-routing"}, rate_limit),
         ({}, context_window),
+        ({}, bad_request),
+        ({}, not_found),
+        ({}, unprocessable),
     ],
-    ids=["not-simple-shuffle", "context-window-error"],
+    ids=["not-simple-shuffle", "context-window-error", "400", "404", "422"],
 )
 async def test_weighted_failover_does_not_apply(
     make_core: MakeCore, host: ScriptedHost, arguments: dict[str, object], error: object
