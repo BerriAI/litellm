@@ -453,7 +453,12 @@ def _completion_caller_tool_errors(route_params: Mapping[str, object]) -> ToolEr
     provider: Final = named_provider if isinstance(named_provider, str) else _inferred_provider(model)
     return (
         "flag"
-        if _reads_tool_error_flag(model, provider, None, api_base if isinstance(api_base, str) else None)
+        if _reads_tool_error_flag(
+            model,
+            provider,
+            as_str_mapping(route_params.get("model_info")),
+            api_base if isinstance(api_base, str) else None,
+        )
         else "text"
     )
 

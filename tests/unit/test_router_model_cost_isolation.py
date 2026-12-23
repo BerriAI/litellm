@@ -1365,11 +1365,19 @@ def _bedrock_tool_result(model: str, model_info: Mapping[str, object]) -> Mappin
     return turns[-1]["content"][0]["toolResult"]
 
 
-def test_a_bedrock_tool_result_status_override_stays_on_its_own_deployment() -> None:
-    backend_model: Final = "us.anthropic.claude-haiku-5-5"
+@pytest.mark.parametrize(
+    ("backend_model", "override", "overridden_status", "sibling_status"),
+    [
+        pytest.param("us.anthropic.claude-haiku-5-5", False, None, "error", id="turned_off"),
+        pytest.param("us.meta.llama4-maverick-17b-instruct-v1:0", True, "error", None, id="turned_on"),
+    ],
+)
+def test_a_bedrock_tool_result_status_override_stays_on_its_own_deployment(
+    backend_model: str, override: bool, overridden_status: str | None, sibling_status: str | None
+) -> None:
     model_keys: Final = {
         **{key: copy.deepcopy(value) for key, value in litellm.model_cost.items() if backend_model in key},
-        "status-off-id": None,
+        "status-override-id": None,
         "status-sibling-id": None,
     }
     router: Final = Router(
@@ -1377,7 +1385,7 @@ def test_a_bedrock_tool_result_status_override_stays_on_its_own_deployment() -> 
             {
                 "model_name": "status-isolation",
                 "litellm_params": {"model": f"bedrock/converse/{backend_model}"},
-                "model_info": {"id": "status-off-id", "bedrock_converse_supports_tool_result_status": False},
+                "model_info": {"id": "status-override-id", "bedrock_converse_supports_tool_result_status": override},
             },
             {
                 "model_name": "status-isolation",
@@ -1387,9 +1395,12 @@ def test_a_bedrock_tool_result_status_override_stays_on_its_own_deployment() -> 
         ],
     )
     try:
-        assert _bedrock_tool_result(backend_model, {"id": "status-sibling-id"}).get("status") == "error"
-        assert "status" not in _bedrock_tool_result(
-            backend_model, {"id": "status-off-id", "bedrock_converse_supports_tool_result_status": False}
+        assert _bedrock_tool_result(backend_model, {"id": "status-sibling-id"}).get("status") == sibling_status
+        assert (
+            _bedrock_tool_result(
+                backend_model, {"id": "status-override-id", "bedrock_converse_supports_tool_result_status": override}
+            ).get("status")
+            == overridden_status
         )
     finally:
         router.retire()

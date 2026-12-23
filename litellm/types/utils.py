@@ -4479,6 +4479,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "reasoning_modes",
         "reasoning_contexts",
         "supports_persistent_reasoning",
+        "bedrock_converse_supports_tool_result_status",
     }
 )
 
@@ -4504,9 +4505,7 @@ SHARED_BACKEND_MODEL_INFO_FIELDS: Final[frozenset[str]] = (
     - DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS
 )
 
-SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
-    {"supports_box_questions", "bedrock_converse_supports_tool_result_status"}
-)
+SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset({"supports_box_questions"})
 
 
 def _belongs_on_shared_backend_key(field: str, value: object) -> bool:

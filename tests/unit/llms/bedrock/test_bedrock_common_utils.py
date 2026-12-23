@@ -538,7 +538,6 @@ def test_bedrock_converse_reads_tool_result_status_from_the_name_for_an_unlisted
     assert bedrock_converse_reads_tool_result_status(model, None) is expected
 
 
-
 @pytest.mark.parametrize(
     ("model", "cost_map_flag", "deployment_flag"),
     [
@@ -558,6 +557,26 @@ def test_a_deployment_tool_result_status_flag_wins_over_the_cost_map(
         is deployment_flag
     )
     assert bedrock_converse_reads_tool_result_status(model, None, {"id": "no-override"}) is cost_map_flag
+
+
+def _region_profile_rows() -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (key, base)
+        for key, base in ((key, key.partition(".")[2]) for key in litellm.model_cost)
+        if "/" not in key and base.startswith(("anthropic.claude", "amazon.nova")) and base in litellm.model_cost
+    )
+
+
+def test_every_region_profile_reads_tool_result_status_like_its_base_model() -> None:
+    rows: Final = _region_profile_rows()
+
+    assert {key.partition(".")[0] for key, _ in rows} >= {"us", "eu", "in"}
+    assert [
+        key
+        for key, base in rows
+        if bedrock_converse_reads_tool_result_status(key, None) != bedrock_converse_reads_tool_result_status(base, None)
+    ] == []
+
 
 def test_deprecated_is_claude_4_5_on_bedrock_warns_and_matches_new_name(monkeypatch):
     import litellm
