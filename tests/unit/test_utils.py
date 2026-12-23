@@ -14122,3 +14122,35 @@ def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_key
         name_map: {"strict": {"type": "object"}, "query": {"type": "string"}},
         "required": ["strict", "query"],
     }
+
+
+class TestValidateEnvironmentAimlKey:
+    def test_aiml_reports_key_present(self):
+        import os
+        from unittest.mock import patch
+        import litellm
+
+        with patch.dict(os.environ, {"AIML_API_KEY": "test-key"}, clear=True):
+            result = litellm.validate_environment(model="aiml/test-model")
+        assert result["keys_in_environment"] is True
+        assert "AIML_API_KEY" not in result["missing_keys"]
+
+    def test_aiml_reports_key_present_with_alt_env(self):
+        import os
+        from unittest.mock import patch
+        import litellm
+
+        with patch.dict(os.environ, {"AIMLAPI_KEY": "test-key"}, clear=True):
+            result = litellm.validate_environment(model="aiml/test-model")
+        assert result["keys_in_environment"] is True
+        assert "AIML_API_KEY" not in result["missing_keys"]
+
+    def test_aiml_reports_key_missing_when_neither_set(self):
+        import os
+        from unittest.mock import patch
+        import litellm
+
+        with patch.dict(os.environ, {}, clear=True):
+            result = litellm.validate_environment(model="aiml/test-model")
+        assert result["keys_in_environment"] is False
+        assert "AIML_API_KEY" in result["missing_keys"]
