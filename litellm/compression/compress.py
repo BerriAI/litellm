@@ -282,14 +282,11 @@ def _cache_marker_after(messages: Sequence[Mapping[str, object]], index: int) ->
     return any(_message_has_cache_control(message) for message in messages[index:])
 
 
-def _without_replayed_thinking(
-    messages: Sequence[Mapping[str, object]], call_type: str
-) -> Sequence[Mapping[str, object]]:
-    if not _is_anthropic_call_type(call_type):
-        return [{key: value for key, value in message.items() if key != "thinking_blocks"} for message in messages]
+def _without_replayed_thinking(messages: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
     from litellm.llms.anthropic.common_utils import strip_thinking_blocks_from_anthropic_messages
 
-    return _MAPPING_LIST.validate_python(strip_thinking_blocks_from_anthropic_messages(messages))
+    without_blocks: Final = _MAPPING_LIST.validate_python(strip_thinking_blocks_from_anthropic_messages(messages))
+    return [{key: value for key, value in message.items() if key != "thinking_blocks"} for message in without_blocks]
 
 
 def _keep_replayed_thinking_turns(
@@ -526,26 +523,30 @@ def compress(
 
         # A model that binds each thinking signature to the tools and messages it was generated after rejects any
         # rewrite of them, so the history before the first replayed thinking block is compressed exactly as on the
-        # request that produced it, and the turns from it on stay verbatim. When that still exceeds the trigger and
-        # dropping the replayed thinking lets the whole history compress under it, the thinking is dropped instead.
+        # request that produced it, and the turns from it on stay verbatim. When that compressed history fit under
+        # the trigger but the session has since grown past it, which stays so on every later turn, every replayed
+        # thinking block is dropped so the whole history can compress, since each later turn's thinking was signed
+        # after a history with none.
+        prefix: Final = (
+            None
+            if _cache_marker_after(original_messages, replayed_thinking_index)
+            else compress_history(original_messages[:replayed_thinking_index])
+        )
         kept: Final = _keep_replayed_thinking_turns(
-            prefix=(
-                None
-                if _cache_marker_after(original_messages, replayed_thinking_index)
-                else compress_history(original_messages[:replayed_thinking_index])
-            ),
+            prefix=prefix,
             original_messages=original_messages,
             replayed_thinking_index=replayed_thinking_index,
             original_tokens=original_tokens,
             model=model,
         )
-        if kept["compressed_tokens"] <= compression_trigger:
+        if (
+            prefix is None
+            or prefix["compressed_tokens"] > compression_trigger
+            or kept["compressed_tokens"] <= compression_trigger
+        ):
             return kept
-        without_thinking: Final = compress_history(_without_replayed_thinking(original_messages, call_type_str))
-        fits_without_thinking: Final = (
-            bool(without_thinking["cache"]) and without_thinking["compressed_tokens"] <= compression_trigger
-        )
-        return without_thinking if fits_without_thinking else kept
+        without_thinking: Final = compress_history(_without_replayed_thinking(original_messages))
+        return without_thinking if without_thinking["cache"] else kept
 
     # Extract query for relevance scoring
     query: Final = _extract_last_user_message(normalized_messages)

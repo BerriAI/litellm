@@ -7,6 +7,7 @@ the two agree on what "never compress this" means.
 """
 
 import json
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
@@ -351,6 +352,20 @@ def test_follow_up_on_a_model_that_does_not_bind_thinking_still_compresses_its_l
     assert unbound["compressed_tokens"] < bound["compressed_tokens"]
 
 
+def _replays_any_thinking(messages: Sequence[Mapping[str, object]]) -> bool:
+    return any(
+        message.get("thinking_blocks")
+        or (
+            isinstance(message.get("content"), list)
+            and any(
+                isinstance(block, Mapping) and block.get("type") in ("thinking", "redacted_thinking")
+                for block in message["content"]
+            )
+        )
+        for message in messages
+    )
+
+
 @pytest.mark.parametrize(
     "thinking_block",
     [
@@ -358,7 +373,7 @@ def test_follow_up_on_a_model_that_does_not_bind_thinking_still_compresses_its_l
         {"type": "redacted_thinking", "data": "opaque"},
     ],
 )
-def test_bound_thinking_stays_when_only_its_own_tool_result_is_over_the_trigger(
+def test_bound_thinking_is_dropped_once_the_history_kept_with_it_is_over_the_trigger(
     monkeypatch: pytest.MonkeyPatch, thinking_block: dict[str, str]
 ) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
@@ -384,10 +399,9 @@ def test_bound_thinking_stays_when_only_its_own_tool_result_is_over_the_trigger(
         compression_target=500,
     )
 
-    assert result["messages"] == messages
-    assert result["cache"] == {}
-    assert result["compressed_tokens"] == result["original_tokens"] == token_counter(model="gpt-4o", messages=messages)
-    assert result["compression_skipped_reason"] == "replayed_thinking"
+    assert result["cache"]
+    assert not _replays_any_thinking(result["messages"])
+    assert result["messages"][-1] == messages[-1]
 
 
 def _tool_round(call_id: str, output: str) -> tuple[dict[str, object], dict[str, object]]:
@@ -426,11 +440,56 @@ def test_bound_thinking_is_dropped_when_that_lets_a_long_session_compress_under_
 
     assert result["cache"]
     assert result["compressed_tokens"] <= 2000 < token_counter(model="gpt-4o", messages=messages)
-    assert not any(
-        isinstance(message["content"], list)
-        and any(block.get("type") in ("thinking", "redacted_thinking") for block in message["content"])
-        for message in result["messages"]
+    assert not _replays_any_thinking(result["messages"])
+
+    next_turn: Final = compress(
+        [*messages, *_tool_round("toolu_4", "class Tree: pass  # the parser's output. " * 400)],
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=2000,
+        compression_target=700,
     )
+
+    assert not _replays_any_thinking(next_turn["messages"])
+
+
+@pytest.mark.parametrize(
+    "model_turn",
+    [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
+                {"type": "text", "text": "Rainy."},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "Rainy.",
+            "thinking_blocks": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}],
+        },
+    ],
+)
+def test_chat_completions_replayed_thinking_is_dropped_in_either_shape(
+    monkeypatch: pytest.MonkeyPatch, model_turn: dict[str, object]
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+
+    result: Final = compress(
+        [
+            {"role": "user", "content": "Gardening notes: tomatoes need sun. " * 30},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": "Is it raining in Paris?"},
+            model_turn,
+            {"role": "user", "content": "And tomorrow? " + "Rainy all week in Paris. " * 400},
+        ],
+        model="gpt-4o",
+        compression_trigger=2000,
+        compression_target=1000,
+    )
+
+    assert result["cache"]
+    assert not _replays_any_thinking(result["messages"])
 
 
 def test_history_a_moved_cache_marker_still_covers_is_sent_as_the_marked_turn_sent_it(
@@ -474,3 +533,30 @@ def test_history_a_moved_cache_marker_still_covers_is_sent_as_the_marked_turn_se
 
     assert first["messages"] == [*history, marked_question]
     assert second["messages"] == [*history, unmarked_question, model_turn, marked_tool_result]
+    assert second["compressed_tokens"] == second["original_tokens"]
+    assert second["compression_skipped_reason"] == "replayed_thinking"
+
+
+def test_bound_thinking_stays_when_nothing_in_the_history_can_be_compressed(monkeypatch: pytest.MonkeyPatch) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 3000}]},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+    )
+
+    assert result["messages"] == messages
+    assert result["compression_skipped_reason"] == "replayed_thinking"
