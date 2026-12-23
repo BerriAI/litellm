@@ -3,7 +3,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
-import { userConnectionsListCall } from "@/components/networking";
+import { claudeCodeConnectCall, userConnectionsListCall } from "@/components/networking";
 
 import UserConnectionsPanel from "./UserConnectionsPanel";
 
@@ -15,6 +15,7 @@ vi.mock("@/components/networking", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/components/networking")>();
   return {
     ...actual,
+    claudeCodeConnectCall: vi.fn(),
     userConnectionsListCall: vi.fn(),
     userConnectionDeleteCall: vi.fn(),
   };
@@ -47,4 +48,30 @@ describe("UserConnectionsPanel", () => {
     expect(await screen.findByText("No credentials need a personal connection.")).toBeInTheDocument();
     expect(vi.mocked(userConnectionsListCall).mock.calls.length).toBeGreaterThanOrEqual(2);
   });
+});
+
+it("issues a gateway token once and keeps Claude sign-in in the client", async () => {
+  const user = userEvent.setup();
+  const route = {
+    credential_name: "personal",
+    provider: "anthropic",
+    connected: false,
+    github_login: null,
+    connected_at: null,
+  };
+  vi.mocked(userConnectionsListCall)
+    .mockResolvedValueOnce({ connections: [route] })
+    .mockResolvedValue({ connections: [{ ...route, connected: true }] });
+  const token = crypto.randomUUID();
+  vi.mocked(claudeCodeConnectCall).mockResolvedValue({
+    connection_token: token,
+    base_path: "/anthropic/claude-code/personal",
+  });
+  renderPanel();
+  await user.click(await screen.findByRole("button", { name: "Connect" }));
+  expect(await screen.findByText("Gateway access enabled")).toBeInTheDocument();
+  expect(screen.getByLabelText("x-litellm-claude-connection-token")).toHaveValue(token);
+  expect(screen.getByText(/claude auth login/)).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Done" }));
+  expect(screen.queryByLabelText("x-litellm-claude-connection-token")).not.toBeInTheDocument();
 });

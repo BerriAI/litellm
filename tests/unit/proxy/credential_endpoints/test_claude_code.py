@@ -1,0 +1,114 @@
+import secrets
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from fastapi import Response
+from fastapi.testclient import TestClient
+
+import litellm
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+from litellm.proxy.proxy_server import app
+from litellm.proxy.utils import hash_token
+from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_BETA_HEADER, ANTHROPIC_OAUTH_TOKEN_PREFIX
+from litellm.types.utils import CredentialItem
+
+_AREA = "/anthropic/claude-code/personal/v1/messages"
+_GRANT = "x-litellm-claude-connection-token"
+
+
+@pytest.fixture
+def connected(monkeypatch):
+    monkeypatch.setenv("LITELLM_SALT_KEY", secrets.token_urlsafe(32))
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="personal",
+                credential_info={"custom_llm_provider": "anthropic"},
+                credential_values={"anthropic_auth_type": "claude_subscription_per_user"},
+            )
+        ],
+    )
+    db = MagicMock()
+    table = db.writer_db.litellm_userprovidercredentials
+    table.upsert = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", db)
+    upstream = AsyncMock(return_value=Response(status_code=204))
+    monkeypatch.setattr("litellm.proxy.pass_through_endpoints.pass_through_endpoints.pass_through_request", upstream)
+    key = secrets.token_urlsafe(32)
+    auth = UserAPIKeyAuth(api_key=hash_token(key), user_role="internal_user", user_id="owner")
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: auth)
+    client = TestClient(app)
+    response = client.post("/credentials/personal/user_connection")
+    assert response.status_code == 200
+    row = SimpleNamespace(**table.upsert.await_args.kwargs["data"]["create"])
+    table.find_unique = AsyncMock(return_value=row)
+    headers = {
+        "authorization": "Bearer " + ANTHROPIC_OAUTH_TOKEN_PREFIX + secrets.token_urlsafe(16),
+        "anthropic-beta": "tools," + ANTHROPIC_OAUTH_BETA_HEADER,
+        "x-litellm-api-key": key,
+        _GRANT: response.json()["connection_token"],
+    }
+    return client, headers, auth, table, upstream
+
+
+@pytest.mark.parametrize("suffix", ["", "/count_tokens"])
+def test_personal_route_only_forwards_client_auth_to_anthropic(connected, suffix):
+    client, headers, _, table, upstream = connected
+    headers.update({"x-pass-x-api-key": "override", "x-pass-authorization": "override"})
+    response = client.post(_AREA + suffix, headers=headers, json={"model": "claude-sonnet-4-6"})
+    assert response.status_code == 204
+    table.find_unique.assert_awaited_once_with(
+        where={"user_id_credential_name": {"user_id": "owner", "credential_name": "personal"}}
+    )
+    kwargs = upstream.await_args.kwargs
+    assert kwargs["target"] == "https://api.anthropic.com/v1/messages" + suffix
+    assert kwargs["follow_redirects"] is False
+    sent = kwargs["upstream_headers_filter"]({"x-api-key": "untrusted"})
+    assert sent["authorization"] == headers["authorization"]
+    assert sent["anthropic-beta"] == headers["anthropic-beta"]
+    assert {_GRANT, "x-litellm-api-key", "x-api-key", "x-pass-authorization"}.isdisjoint(sent)
+    logged = redact_credential_headers(headers)
+    for name in (_GRANT, "x-litellm-api-key", "authorization"):
+        assert headers[name] not in logged.values()
+
+
+@pytest.mark.parametrize(
+    "role,owner",
+    [
+        ("internal_user", "second"),
+        ("proxy_admin", "owner"),
+        ("proxy_admin_viewer", "owner"),
+        ("org_admin", "owner"),
+    ],
+)
+def test_other_principals_cannot_replay_the_owners_grant_even_with_a_misplaced_row(connected, role, owner):
+    client, headers, auth, _, upstream = connected
+    auth.user_id = owner
+    auth.user_role = role
+    response = client.post(_AREA, headers=headers, json={"user": "owner", "metadata": {"user_id": "owner"}})
+    assert response.status_code == 403
+    upstream.assert_not_awaited()
+
+
+@pytest.mark.parametrize("missing", [_GRANT, "x-litellm-api-key", "anthropic-beta", "authorization"])
+def test_no_gateway_api_key_fallback_when_a_personal_header_is_missing(connected, missing):
+    client, headers, _, _, upstream = connected
+    del headers[missing]
+    assert client.post(_AREA, headers=headers, json={}).status_code in (401, 403)
+    upstream.assert_not_awaited()
+
+
+def test_no_fallback_with_override_revocation_or_unsupported_route(connected):
+    client, headers, _, table, upstream = connected
+    assert client.post(_AREA + "/extra", headers=headers, json={}).status_code == 404
+    assert client.post(_AREA, headers={**headers, "x-api-key": "override"}, json={}).status_code == 401
+    assert client.post(_AREA, headers={**headers, _GRANT: secrets.token_urlsafe(32)}, json={}).status_code == 403
+    assert client.post(_AREA + "?key=override", headers=headers, json={}).status_code == 400
+    table.find_unique.return_value = None
+    assert client.post(_AREA, headers=headers, json={}).status_code == 403
+    upstream.assert_not_awaited()

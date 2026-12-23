@@ -6,7 +6,12 @@ import { useTranslation } from "react-i18next";
 
 import { userConnectionsKeys, useUserConnections } from "@/app/(dashboard)/hooks/credentials/useUserConnections";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
-import { userConnectionDeleteCall, UserProviderConnection } from "@/components/networking";
+import {
+  claudeCodeConnectCall,
+  type ClaudeCodeGrant,
+  userConnectionDeleteCall,
+  UserProviderConnection,
+} from "@/components/networking";
 import { Providers } from "@/components/provider_info_helpers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -26,6 +31,22 @@ export default function UserConnectionsPanel() {
   const queryClient = useQueryClient();
   const { data, isLoading, isError, refetch } = useUserConnections();
   const [connectingCredential, setConnectingCredential] = useState<string | null>(null);
+  const [grant, setGrant] = useState<(ClaudeCodeGrant & { owner: string }) | null>(null);
+  const [issuing, setIssuing] = useState(false);
+  const connectClaude = async (name: string) => {
+    if (!accessToken || issuing) return;
+    setIssuing(true);
+    setGrant(null);
+    try {
+      const result = await claudeCodeConnectCall(accessToken, name);
+      setGrant({ ...result, owner: accessToken });
+      await refreshConnections();
+    } catch {
+      toast.error(t("modelAdd.userConnectionsPanel.issueFailed"));
+    } finally {
+      setIssuing(false);
+    }
+  };
   const connections: readonly UserProviderConnection[] = data?.connections ?? [];
   const showEmpty = !isLoading && !isError && connections.length === 0;
 
@@ -41,6 +62,7 @@ export default function UserConnectionsPanel() {
     try {
       await userConnectionDeleteCall(accessToken, credentialName);
       toast.success(t("modelAdd.userConnectionsPanel.disconnected"));
+      setGrant(null);
       setConnectingCredential(null);
       await refreshConnections();
     } catch (error) {
@@ -54,6 +76,27 @@ export default function UserConnectionsPanel() {
         <h3 className="text-base font-semibold">{t("modelAdd.userConnectionsPanel.title")}</h3>
         <p className="text-sm text-muted-foreground">{t("modelAdd.userConnectionsPanel.description")}</p>
       </div>
+      {grant && grant.owner === accessToken && (
+        <div className="space-y-2 rounded-md border p-3">
+          <p>{t("modelAdd.userConnectionsPanel.instructions")}</p>
+          <code className="block break-all">ANTHROPIC_BASE_URL=&lt;gateway&gt;{grant.base_path}</code>
+          <code className="block">x-litellm-api-key: &lt;your LiteLLM key&gt;</code>
+          <label className="block">
+            x-litellm-claude-connection-token
+            <input
+              type="password"
+              autoComplete="off"
+              readOnly
+              className="block w-full"
+              value={grant.connection_token}
+              onFocus={(event) => event.target.select()}
+            />
+          </label>
+          <Button variant="outline" onClick={() => setGrant(null)}>
+            {t("modelAdd.userConnectionsPanel.done")}
+          </Button>
+        </div>
+      )}
       <Table>
         <TableHeader>
           <TableRow>
@@ -96,7 +139,11 @@ export default function UserConnectionsPanel() {
               <TableCell>{providerLabel(connection.provider)}</TableCell>
               <TableCell>
                 {connection.connected ? (
-                  <Badge>{t("modelAdd.userConnectionsPanel.connectedAs", { login: connection.github_login })}</Badge>
+                  <Badge>
+                    {connection.provider === "anthropic"
+                      ? t("modelAdd.userConnectionsPanel.granted")
+                      : t("modelAdd.userConnectionsPanel.connectedAs", { login: connection.github_login })}
+                  </Badge>
                 ) : (
                   <Badge variant="outline">{t("modelAdd.userConnectionsPanel.notConnected")}</Badge>
                 )}
@@ -107,7 +154,15 @@ export default function UserConnectionsPanel() {
                     {t("modelAdd.userConnectionsPanel.disconnect")}
                   </Button>
                 ) : (
-                  <Button size="sm" onClick={() => setConnectingCredential(connection.credential_name)}>
+                  <Button
+                    size="sm"
+                    disabled={issuing}
+                    onClick={() =>
+                      connection.provider === "anthropic"
+                        ? connectClaude(connection.credential_name)
+                        : setConnectingCredential(connection.credential_name)
+                    }
+                  >
                     {t("modelAdd.userConnectionsPanel.connect")}
                   </Button>
                 )}

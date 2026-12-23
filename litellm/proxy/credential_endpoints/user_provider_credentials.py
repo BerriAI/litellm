@@ -69,7 +69,41 @@ def _cache_key(user_id: str, credential_name: str) -> str:
     return f"{USER_PROVIDER_CREDENTIAL_CACHE_PREFIX}:{pair}"
 
 
-def _encode(payload: GithubCopilotUserConnectionPayload) -> str:
+class ClaudeCodeConnection(BaseModel):
+    """The gateway grants access to a route. Claude Code retains the subscription itself."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    user_id: str
+    credential_name: str
+    grant_hash: str = Field(repr=False, min_length=64, max_length=64)
+
+
+def decode_claude_connection(stored: str, user_id: str, credential_name: str) -> ClaudeCodeConnection | None:
+    decrypted: Final = decrypt_value_helper(
+        value=stored, key="user_provider_credential", exception_type="debug", return_original_value=False
+    )
+    if decrypted is None:
+        return None
+    try:
+        grant: Final = ClaudeCodeConnection.model_validate_json(decrypted)
+    except ValidationError:
+        return None
+    return grant if grant.user_id == user_id and grant.credential_name == credential_name else None
+
+
+async def get_claude_connection(
+    prisma_client: "PrismaClient", user_id: str, credential_name: str
+) -> ClaudeCodeConnection | None:
+    # Always read the writer. Disconnect and rotation must take effect across workers immediately.
+    row: Final = await _table(prisma_client).find_unique(
+        where={"user_id_credential_name": {"user_id": user_id, "credential_name": credential_name}}
+    )
+    if row is None or row.provider != "anthropic":
+        return None
+    return decode_claude_connection(row.credential_b64, user_id, credential_name)
+
+
+def _encode(payload: GithubCopilotUserConnectionPayload | ClaudeCodeConnection) -> str:
     return encrypt_value_helper(payload.model_dump_json())
 
 
@@ -93,7 +127,7 @@ async def upsert_user_provider_credential(
     user_id: str,
     credential_name: str,
     provider: str,
-    payload: GithubCopilotUserConnectionPayload,
+    payload: GithubCopilotUserConnectionPayload | ClaudeCodeConnection,
 ) -> None:
     await _table(prisma_client).upsert(
         where={"user_id_credential_name": {"user_id": user_id, "credential_name": credential_name}},

@@ -1,0 +1,123 @@
+"""Personal Claude Code grants. Only the official client owns and refreshes the provider login."""
+
+import hmac
+import re
+from collections.abc import Mapping
+from typing import Final
+
+from fastapi import HTTPException, Request, Response
+from pydantic import TypeAdapter
+
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.llms.claude_subscription import MESSAGES_URL
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.common_utils.credential_hydration import stored_credential_provider
+from litellm.proxy.utils import hash_token
+from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_BETA_HEADER, ANTHROPIC_OAUTH_TOKEN_PREFIX
+
+from .user_provider_credentials import get_claude_connection
+
+_MARKER: Final = "claude_subscription_per_user"
+_INFO: Final = TypeAdapter(dict[str, object])
+_NAME: Final = re.compile(r"[a-zA-Z0-9_-]{1,128}")
+_GRANT: Final = "x-litellm-claude-connection-token"
+_ALLOWED: Final = frozenset(
+    {
+        "authorization",
+        "anthropic-version",
+        "anthropic-beta",
+        "content-type",
+        "user-agent",
+        "accept",
+        "x-app",
+        "x-client-request-id",
+        "x-claude-code-session-id",
+    }
+)
+
+
+def is_claude_marker(values: Mapping[str, object]) -> bool:
+    return values.get("anthropic_auth_type") == _MARKER
+
+
+def validate_claude_marker(name: str, values: Mapping[str, object], info: Mapping[str, object]) -> None:
+    if not is_claude_marker(values):
+        return
+    if not _NAME.fullmatch(name) or stored_credential_provider(info.get("custom_llm_provider")) != "anthropic":
+        raise HTTPException(
+            400, "Choose Anthropic and a name containing only letters, digits, underscores, or hyphens."
+        )
+    if set(values) != {"anthropic_auth_type"}:
+        raise HTTPException(400, "A personal Claude Code route cannot have deployment credentials or overrides.")
+
+
+def require_claude_marker(name: str) -> None:
+    item: Final = CredentialAccessor.find_credential(name)
+    if item is None or not is_claude_marker(item.written_values):
+        raise HTTPException(404, "Credential not found")
+    validate_claude_marker(name, item.written_values, _INFO.validate_python(item.model_dump()["credential_info"]))
+
+
+def claude_owner(auth: UserAPIKeyAuth) -> str:
+    if not auth.user_id or auth.user_role != LitellmUserRoles.INTERNAL_USER or not auth.api_key:
+        raise HTTPException(403, "A personal LiteLLM user account is required.")
+    return auth.user_id
+
+
+async def _verify_owner(request: Request, auth: UserAPIKeyAuth, name: str) -> None:
+    from litellm.proxy.proxy_server import prisma_client
+
+    user_id: Final = claude_owner(auth)
+    require_claude_marker(name)
+    keys: Final = request.headers.getlist("x-litellm-api-key")
+    grants: Final = request.headers.getlist(_GRANT)
+    if len(keys) != 1 or not hmac.compare_digest(hash_token(keys[0].removeprefix("Bearer ")), auth.api_key or ""):
+        raise HTTPException(401, "Supply your own LiteLLM virtual key separately from Claude Code authentication.")
+    if prisma_client is None:
+        raise HTTPException(503, "Connection storage is unavailable.")
+    grant: Final = await get_claude_connection(prisma_client, user_id, name)
+    if grant is None or len(grants) != 1 or not hmac.compare_digest(grant.grant_hash, hash_token(grants[0])):
+        raise HTTPException(403, "Connect your own Claude Code client in User connections.")
+
+
+async def relay_claude_code(endpoint: str, request: Request, auth: UserAPIKeyAuth) -> Response:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        caller_headers_without_litellm_secrets,
+        is_streaming_request_fn,
+    )
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        ANTHROPIC_CLIENT_OAUTH_STATE_KEY,
+        pass_through_request,  # pyright: ignore[reportUnknownVariableType]  # legacy optional query parameters
+    )
+
+    _, name, path = endpoint.split("/", 2) if endpoint.count("/") >= 2 else ("", "", "")
+    if request.method != "POST" or path not in ("v1/messages", "v1/messages/count_tokens"):
+        raise HTTPException(404, "Only Claude Code Messages and token counting are supported.")
+    if any(key != "beta" or value not in ("true", "false") for key, value in request.query_params.multi_items()):
+        raise HTTPException(400, "Only the Anthropic beta query parameter is supported.")
+    await _verify_owner(request, auth, name)
+    headers: Final = await caller_headers_without_litellm_secrets(request, auth, frozenset())
+    authorization: Final = headers.get("authorization", "")
+    prefix: Final = f"Bearer {ANTHROPIC_OAUTH_TOKEN_PREFIX}"
+    invalid_bearer: Final = (
+        len(request.headers.getlist("authorization")) != 1
+        or not authorization.startswith(prefix)
+        or not re.fullmatch(r"[A-Za-z0-9._~-]+", authorization[len(prefix) :])
+    )
+    invalid_beta: Final = len(request.headers.getlist("anthropic-beta")) != 1 or ANTHROPIC_OAUTH_BETA_HEADER not in (
+        part.strip() for part in headers.get("anthropic-beta", "").split(",")
+    )
+    if invalid_bearer or invalid_beta or "x-api-key" in request.headers:
+        raise HTTPException(401, "Sign in with your subscription in Claude Code and remove API key overrides.")
+    upstream: Final = {key: value for key, value in headers.items() if key in _ALLOWED}
+    setattr(request.state, ANTHROPIC_CLIENT_OAUTH_STATE_KEY, True)
+    return await pass_through_request(
+        request=request,
+        target=MESSAGES_URL if path == "v1/messages" else MESSAGES_URL + "/count_tokens",
+        custom_headers={},
+        upstream_headers_filter=lambda _: upstream,
+        user_api_key_dict=auth,
+        stream=await is_streaming_request_fn(request),
+        custom_llm_provider="anthropic",
+        follow_redirects=False,
+    )

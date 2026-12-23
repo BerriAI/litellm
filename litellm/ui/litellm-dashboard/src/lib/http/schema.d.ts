@@ -4378,10 +4378,14 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        post?: never;
+        /**
+         * Connect Claude Code
+         * @description Issue a new personal gateway grant. Sign in separately in the official Claude Code client.
+         */
+        post: operations["connect_claude_code_credentials__credential_name__user_connection_post"];
         /**
          * Delete User Connection
-         * @description Disconnect the calling user's stored GitHub token for a per-user credential. Idempotent.
+         * @description Disconnect the calling user's connection for a per-user credential. Idempotent.
          */
         delete: operations["delete_user_connection_credentials__credential_name__user_connection_delete"];
         options?: never;
@@ -33965,6 +33969,13 @@ export interface components {
              * @default 1
              */
             max_images: number;
+        };
+        /** ClaudeCodeGrant */
+        ClaudeCodeGrant: {
+            /** Base Path */
+            base_path: string;
+            /** Connection Token */
+            connection_token: string;
         };
         /**
          * Click
@@ -67161,6 +67172,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    connect_claude_code_credentials__credential_name__user_connection_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                credential_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClaudeCodeGrant"];
                 };
             };
             /** @description Validation Error */

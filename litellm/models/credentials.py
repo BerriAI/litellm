@@ -97,6 +97,13 @@ class UserProviderConnectionsResponse(LiteLLMBaseModel):
     connections: list[UserProviderConnection]  # mutable-ok: pydantic response model field
 
 
+class ClaudeCodeGrant(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    connection_token: str = Field(repr=False)
+    base_path: str
+
+
 class UserConnectionStartResponse(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 

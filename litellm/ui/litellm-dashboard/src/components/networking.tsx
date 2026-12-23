@@ -2545,6 +2545,14 @@ const userConnectionPath = (credentialName: string): string =>
 export const userConnectionsListCall = (accessToken: string): Promise<UserProviderConnectionsResponse> =>
   apiClient.get<UserProviderConnectionsResponse>("/credentials/user_connections", { accessToken });
 
+export interface ClaudeCodeGrant {
+  connection_token: string;
+  base_path: string;
+}
+
+export const claudeCodeConnectCall = (accessToken: string, credentialName: string): Promise<ClaudeCodeGrant> =>
+  apiClient.post<ClaudeCodeGrant>(userConnectionPath(credentialName), { accessToken });
+
 export const userConnectionStartCall = (
   accessToken: string,
   credentialName: string,
