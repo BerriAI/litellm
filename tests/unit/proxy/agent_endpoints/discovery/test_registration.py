@@ -1,0 +1,365 @@
+from collections.abc import Mapping
+from typing import Final
+from urllib.parse import quote
+
+import pytest
+
+from litellm.proxy.agent_discovery.contracts import DiscoverySource
+from litellm.proxy.agent_discovery.registration import RegisteredAgent, Registration, Target, registration
+
+AWS: Final = DiscoverySource(
+    provider="aws_agentcore", account="123456789012", region="us-east-1", credential_name="qa", name="prod"
+)
+FOUNDRY: Final = DiscoverySource(
+    provider="azure_foundry", account="finance", project="Azure.Project", credential_name="qa", name="azure"
+)
+VERTEX: Final = DiscoverySource(
+    provider="vertex_ai",
+    region="us-east1",
+    project="finance",
+    project_number="123",
+    credential_name="qa",
+    name="vertex",
+)
+ARN: Final = AWS.runtime_prefix + "Billing-abcdefghij"
+FOUNDRY_URL: Final = "https://finance.services.ai.azure.com/api/projects/Azure.Project"
+ENGINE: Final = "projects/123/locations/us-east1/reasoningEngines/1"
+NOT_REGISTERED: Final = Registration(status="not_registered", agents=(), reason=None)
+STALE: Final = Registration(status="unknown", agents=(), reason="stale_source")
+
+
+def registered(*names: str, version: str | None = None) -> Registration:
+    agents: Final = tuple(RegisteredAgent(name=name, version=version) for name in names)
+    return Registration(status="registered", agents=agents, reason=None)
+
+
+def unresolved(*names: str) -> Registration:
+    agents: Final = tuple(RegisteredAgent(name=name, version=None) for name in names)
+    return Registration(status="unknown", agents=agents, reason="unresolved_registration")
+
+
+def match(
+    source: DiscoverySource, external_id: str, agents: Mapping[str, Mapping[str, object]] | None, fresh: bool = True
+) -> Registration:
+    targets: Final = None if agents is None else {alias: Target(params) for alias, params in agents.items()}
+    return registration(source, external_id, targets, fresh)
+
+
+def test_all_exact_aliases_survive_failed_scan():
+    target: Final = {"model": "bedrock/agentcore/" + ARN, "custom_llm_provider": "bedrock"}
+    short: Final = {"model": "agentcore/" + ARN, "custom_llm_provider": "bedrock"}
+    assert match(AWS, ARN, {"Second": target, "First": short}, False) == registered("First", "Second")
+
+
+@pytest.mark.parametrize(
+    "targets,fresh,expected",
+    [
+        (None, True, Registration(status="unknown", agents=(), reason="lookup_unavailable")),
+        ({}, False, STALE),
+        ({}, True, NOT_REGISTERED),
+        ({"Local": {}}, True, NOT_REGISTERED),
+        ({"Azure": {"model": "azure_ai/agents/Billing"}}, True, NOT_REGISTERED),
+        (
+            {"Staging": {"model": "bedrock/agentcore/" + ARN.replace("us-east-1", "us-east-2")}},
+            True,
+            NOT_REGISTERED,
+        ),
+        (
+            {"Billing": {"model": "bedrock/agentcore/" + ARN, "custom_llm_provider": "bedrock"}},
+            True,
+            registered("Billing"),
+        ),
+        (
+            {
+                "Second": {"model": "bedrock/agentcore/" + ARN},
+                "First": {"model": "bedrock/agentcore/" + ARN},
+                "Elsewhere": {},
+            },
+            False,
+            unresolved("First", "Second"),
+        ),
+    ],
+)
+def test_registration_states(
+    targets: Mapping[str, Mapping[str, object]] | None, fresh: bool, expected: Registration
+) -> None:
+    assert match(AWS, ARN, targets, fresh) == expected
+
+
+@pytest.mark.parametrize(
+    ("model", "version"),
+    [
+        ("azure_ai/agents/Billing:2", "2"),
+        ("agents/Billing:2", "2"),
+        ("azure_ai/agents/Billing:", None),
+        ("agents/Billing", None),
+    ],
+)
+@pytest.mark.parametrize("suffix", ["", "/openai/v1", "?api-version=preview"])
+def test_named_foundry_reference_preserves_version_pin(model: str, version: str | None, suffix: str):
+    targets: Final = {
+        "Support": {
+            "model": model,
+            "custom_llm_provider": "azure_ai",
+            "api_base": "https://finance.services.ai.azure.com/api/projects/Azure.Project" + suffix,
+        },
+        "Classic": {"model": "azure_ai/agents/asst_Billing"},
+    }
+    assert match(FOUNDRY, FOUNDRY.scope + "/Billing", targets) == registered("Support", version=version)
+    other: Final = {
+        **targets["Support"],
+        "api_base": "https://finance.services.ai.azure.com/api/projects/azure.project",
+    }
+    assert match(FOUNDRY, FOUNDRY.scope + "/Billing", {"Support": other}) == unresolved("Support")
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://finance.services.ai.azure.com/api/projects/Azure.Project/openai/extra",
+        "https://finance.services.ai.azure.com/api/projects/Azure.Project%2Fopenai",
+        "https://finance.services.ai.azure.com/api/projects//Azure.Project",
+        "https://finance.services.ai.azure.com/api/projects/Azure.Project#ambiguous",
+        "https://finance.services.ai.azure.com/api/projects/Azure.Project#",
+        "https://finance.services.ai.azure.com:443/api/projects/Azure.Project",
+        "https://finance.services.ai.azure.com:/api/projects/Azure.Project",
+        "https://@finance.services.ai.azure.com/api/projects/Azure.Project",
+        "http://finance.services.ai.azure.com/api/projects/Azure.Project",
+        "https://finance.services.ai.azure.com/api/projects/Azure.Project/openai/api/projects/Other",
+        "https://finance.services.ai.azure.com/api/projects/Other/../Azure.Project",
+        "https://finance.services.ai.azure.com/api/projects/Azure.Project/./openai",
+        "https://finance.services.ai.azure.com/api/projects/..",
+        "https://finance.services.ai.azure.com/api/projects/Other:version",
+        "https://fin_ance.services.ai.azure.com/api/projects/Azure.Project",
+    ],
+)
+def test_ambiguous_foundry_endpoint_cannot_prove_a_match_or_a_miss(endpoint: str) -> None:
+    target: Final = {"model": "azure_ai/agents/Billing", "custom_llm_provider": "azure_ai", "api_base": endpoint}
+    assert match(FOUNDRY, FOUNDRY.scope + "/Billing", {"Support": target}) == unresolved("Support")
+
+
+@pytest.mark.parametrize(
+    "project,location,expected",
+    [
+        ("finance", "us-east1", registered("Billing")),
+        ("123", "us-east1", registered("Billing")),
+        (123, "us-east1", registered("Billing")),
+        ("123", None, unresolved("Billing")),
+        ("123", "us-west1", NOT_REGISTERED),
+        ("222", "us-east1", NOT_REGISTERED),
+    ],
+)
+@pytest.mark.parametrize("model", ["vertex_ai/agent_engine/1", "agent_engine/1"])
+def test_vertex_short_id_requires_project_and_region(
+    project: int | str, location: str | None, expected: Registration, model: str
+):
+    params: Final = {
+        "custom_llm_provider": "vertex_ai",
+        "model": model,
+        "vertex_project": project,
+        "vertex_location": location,
+    }
+    assert match(VERTEX, ENGINE, {"Billing": params}) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "external_id", "url", "expected"),
+    [
+        (
+            AWS,
+            ARN,
+            f"https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/{quote(ARN, safe='')}/invocations",
+            None,
+        ),
+        (AWS, ARN, f"https://agents.example.com/{ARN.replace('Billing', 'Sales')}", NOT_REGISTERED),
+        (FOUNDRY, FOUNDRY.scope + "/Billing", FOUNDRY_URL.replace(".com/", ".com:443/"), None),
+        (FOUNDRY, FOUNDRY.scope + "/Billing", "https://Finance.cognitiveservices.azure.com/agents/Billing", None),
+        (FOUNDRY, FOUNDRY.scope + "/Billing", FOUNDRY_URL + "/agents/Billing", None),
+        (
+            FOUNDRY,
+            FOUNDRY.scope + "/Billing",
+            f"https://gateway.example.com/fetch?u={quote(FOUNDRY_URL, safe='')}",
+            None,
+        ),
+        (
+            FOUNDRY,
+            FOUNDRY.scope + "/Billing",
+            FOUNDRY_URL.replace("finance", "legal-finance"),
+            NOT_REGISTERED,
+        ),
+        (FOUNDRY, FOUNDRY.scope + "/Billing", FOUNDRY_URL.replace("finance", "legal"), NOT_REGISTERED),
+        (VERTEX, ENGINE, f"https://us-east1-aiplatform.googleapis.com/v1/{ENGINE}:query", None),
+        (VERTEX, ENGINE, "https://agents.example.com/1", NOT_REGISTERED),
+    ],
+)
+@pytest.mark.parametrize(
+    "params",
+    [{}, {"model": "gpt-4o"}, {"model": "azure_ai/agents/Sales"}, {"model": "m", "custom_llm_provider": "langgraph"}],
+    ids=["url_only", "ignored_model", "ignored_cloud_model", "another_provider"],
+)
+def test_agent_called_by_url_on_the_same_cloud_withholds_a_negative(
+    source: DiscoverySource, external_id: str, url: str, expected: Registration | None, params: Mapping[str, object]
+) -> None:
+    other: Final = "https://agents.example.com"
+    for target in (
+        Target({**params, "api_base": url}),
+        Target(params, url),
+        Target({**params, "api_base": None}, url),
+        Target({**params, "api_base": other}, url),
+        Target({"model": "gpt-4o", **params, "api_base": other}, url, readable=False),
+    ):
+        assert registration(source, external_id, {"Support": target}, True) == (expected or unresolved("Support")), (
+            target
+        )
+
+
+def test_model_without_a_provider_proves_nothing_because_litellm_calls_the_card_url() -> None:
+    target: Final = {"model": "bedrock/agentcore/" + ARN}
+    assert match(AWS, ARN, {"Support": target}) == unresolved("Support")
+    assert match(AWS, ARN.replace("Billing", "Sales"), {"Support": target}) == NOT_REGISTERED
+
+
+def test_registered_foundry_agent_does_not_hide_its_neighbors() -> None:
+    target: Final = {"model": "agents/Billing", "custom_llm_provider": "azure_ai", "api_base": FOUNDRY_URL}
+    assert match(FOUNDRY, FOUNDRY.scope + "/Refunds", {"Billing": target}) == NOT_REGISTERED
+
+
+def test_endpoint_of_a_runtime_withholds_a_negative_for_that_runtime_only() -> None:
+    endpoint: Final = f"bedrock/agentcore/{ARN}/runtime-endpoint/DEFAULT"
+    targets: Final = {"Billing": {"model": endpoint, "custom_llm_provider": "bedrock"}}
+    assert match(AWS, ARN, targets) == unresolved("Billing")
+    sales: Final = ARN.replace("Billing", "Sales")
+    assert match(AWS, sales, targets) == NOT_REGISTERED
+
+
+CUSTOM_ENGINE: Final = "projects/123/locations/us-east1/reasoningEngines/billing-agent"
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        (CUSTOM_ENGINE, registered("Billing")),
+        ("billing-agent", registered("Billing")),
+        (CUSTOM_ENGINE.replace("billing", "sales"), NOT_REGISTERED),
+        (CUSTOM_ENGINE.replace("us-east1", "us-west1"), NOT_REGISTERED),
+    ],
+)
+def test_vertex_custom_engine_id_matches_as_registered(model: str, expected: Registration):
+    params: Final = {
+        "custom_llm_provider": "vertex_ai",
+        "model": "vertex_ai/agent_engine/" + model,
+        "vertex_project": "123",
+        "vertex_location": "us-east1",
+    }
+    assert match(VERTEX, CUSTOM_ENGINE, {"Billing": params}) == expected
+
+
+def test_vertex_uses_first_explicit_string_location():
+    params: Final = {
+        "custom_llm_provider": "vertex_ai",
+        "model": "vertex_ai/agent_engine/1",
+        "vertex_project": "123",
+        "vertex_location": 1,
+        "vertex_ai_location": "us-east1",
+    }
+    assert match(VERTEX, ENGINE, {"Billing": params}) == registered("Billing")
+
+
+PROJECT_B: Final = FOUNDRY.model_copy(update={"project": "Other"})
+PROJECT_B_URL: Final = "https://finance.services.ai.azure.com/api/projects/Other"
+FOUNDRY_PARAMS: Final = {"model": "agents/Billing", "custom_llm_provider": "azure_ai"}
+AGENTCORE_PARAMS: Final = {"model": "bedrock/agentcore/" + ARN, "custom_llm_provider": "bedrock"}
+ELSEWHERE: Final = "https://gateway.example.com/v1"
+
+
+@pytest.mark.parametrize(
+    ("source", "external_id", "params", "card_url", "expected"),
+    [
+        (
+            FOUNDRY,
+            FOUNDRY.scope + "/Billing",
+            {**FOUNDRY_PARAMS, "api_base": FOUNDRY_URL, "base_url": PROJECT_B_URL},
+            None,
+            NOT_REGISTERED,
+        ),
+        (
+            PROJECT_B,
+            PROJECT_B.scope + "/Billing",
+            {**FOUNDRY_PARAMS, "api_base": FOUNDRY_URL, "base_url": PROJECT_B_URL},
+            None,
+            registered("Support"),
+        ),
+        (
+            FOUNDRY,
+            FOUNDRY.scope + "/Billing",
+            {**FOUNDRY_PARAMS, "base_url": PROJECT_B_URL},
+            FOUNDRY_URL,
+            NOT_REGISTERED,
+        ),
+        (
+            PROJECT_B,
+            PROJECT_B.scope + "/Billing",
+            {**FOUNDRY_PARAMS, "base_url": PROJECT_B_URL},
+            FOUNDRY_URL,
+            registered("Support"),
+        ),
+        (AWS, ARN, {"model": "openai/gpt-4o", "base_url": ELSEWHERE}, None, NOT_REGISTERED),
+        (FOUNDRY, FOUNDRY.scope + "/Billing", {"model": "openai/gpt-4o", "base_url": ELSEWHERE}, None, NOT_REGISTERED),
+        (VERTEX, ENGINE, {"model": "openai/gpt-4o", "base_url": ELSEWHERE}, None, NOT_REGISTERED),
+        (
+            FOUNDRY,
+            FOUNDRY.scope + "/Billing",
+            {**FOUNDRY_PARAMS, "api_base": FOUNDRY_URL, "base_url": None},
+            None,
+            registered("Support"),
+        ),
+        (FOUNDRY, FOUNDRY.scope + "/Billing", {**FOUNDRY_PARAMS, "base_url": None}, FOUNDRY_URL, registered("Support")),
+        (AWS, ARN, {**AGENTCORE_PARAMS, "base_url": None}, None, registered("Support")),
+        (AWS, ARN, {**AGENTCORE_PARAMS, "base_url": ELSEWHERE}, None, registered("Support")),
+        (
+            FOUNDRY,
+            FOUNDRY.scope + "/Billing",
+            {"model": "gpt-4o", "base_url": FOUNDRY_URL},
+            None,
+            unresolved("Support"),
+        ),
+        (
+            AWS,
+            ARN,
+            {"base_url": f"https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/{quote(ARN, safe='')}"},
+            None,
+            unresolved("Support"),
+        ),
+        (
+            VERTEX,
+            ENGINE,
+            {"base_url": "https://us-east1-aiplatform.googleapis.com/v1/" + ENGINE},
+            None,
+            unresolved("Support"),
+        ),
+    ],
+    ids=[
+        "api_base_names_a_base_url_b_in_a",
+        "api_base_names_a_base_url_b_in_b",
+        "card_names_a_base_url_b_in_a",
+        "card_names_a_base_url_b_in_b",
+        "unrelated_agentcore",
+        "unrelated_foundry",
+        "unrelated_vertex",
+        "null_with_api_base",
+        "null_with_card",
+        "null_agentcore",
+        "agentcore_is_matched_by_its_arn",
+        "no_provider_foundry_host",
+        "no_provider_agentcore_host",
+        "no_provider_vertex_host",
+    ],
+)
+def test_base_url_replaces_the_address_as_it_does_in_completion(
+    source: DiscoverySource,
+    external_id: str,
+    params: Mapping[str, object],
+    card_url: str | None,
+    expected: Registration,
+) -> None:
+    assert registration(source, external_id, {"Support": Target(params, card_url)}, True) == expected
