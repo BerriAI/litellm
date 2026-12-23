@@ -1524,20 +1524,7 @@ def _python_messages_url(api_base: str | None) -> str:
     return ensure_api_route(AnthropicModelInfo.get_api_base(api_base) or "https://api.anthropic.com", "v1/messages")
 
 
-def _flagged_on_failure(
-    check: Callable[[Mapping[str, object]], None], request: Mapping[str, object], asynchronous: bool
-) -> None:
-    try:
-        check(request)
-    except Exception:
-        _flag_messages_call(request.get("litellm_logging_obj"), asynchronous)
-        raise
-
-
 def _raise_as_python_does(request: Mapping[str, object], asynchronous: bool) -> None:
-    from litellm.messages.dispatch import refuse_unusable_subscription
-
-    _flagged_on_failure(refuse_unusable_subscription, request, asynchronous)
     iter(cast(Iterable[object], request.get("messages")))  # cast-ok: iterated unchecked, as Python's handler does
     tools: Final = request.get("tools")
     if tools is not None and not isinstance(tools, list | tuple) and has_interceptors():
@@ -1546,8 +1533,12 @@ def _raise_as_python_does(request: Mapping[str, object], asynchronous: bool) -> 
     # Python's handler scopes the caller's provider_specific_header before it builds any header, so
     # a value of the wrong shape raises its own error (a str: "'str' object has no attribute 'get'"),
     # and then builds the URL, unmapped.
-    _flagged_on_failure(_scope_provider_specific_header, request, asynchronous)
     logger: Final = request.get("litellm_logging_obj")
+    try:
+        _scope_provider_specific_header(request)
+    except Exception:
+        _flag_messages_call(logger, asynchronous)
+        raise
     api_base: Final = request.get("api_base")
     if not isinstance(api_base, str) or _resolved_provider(request) != "anthropic":
         return

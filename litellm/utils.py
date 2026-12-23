@@ -872,6 +872,27 @@ def _named_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, objec
     return MappingProxyType({key: copy.deepcopy(value) for key, value in stored.items()})
 
 
+def unavailable_credential_error(kwargs: Mapping[str, object]) -> BadRequestError | None:
+    credential_name: Final = kwargs.get("litellm_credential_name")
+    if not isinstance(credential_name, str) or not credential_name:
+        return None
+    if litellm_utils.CredentialAccessor.find_credential(credential_name) is not None:
+        return None
+    return _missing_credential_error(kwargs)
+
+
+def _missing_credential_error(kwargs: Mapping[str, object]) -> BadRequestError | None:
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+    model: Final = kwargs.get("model")
+    model_name: Final = model if isinstance(model, str) else None
+    if (kwargs.get("custom_llm_provider") or inferred_provider(model_name)) != "anthropic":
+        return None
+    return BadRequestError(
+        message="The named Anthropic credential is unavailable.", model=model_name, llm_provider="anthropic"
+    )
+
+
 def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
     # Access CredentialAccessor via module to trigger lazy loading if needed
     credential_accessor: Final[type[CredentialAccessor]] = litellm_utils.CredentialAccessor
@@ -881,18 +902,9 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
         return MappingProxyType({})
     credential: Final = credential_accessor.find_credential(credential_name)
     if credential is None:
-        from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
-
-        model: Final = kwargs.get("model")
-        provider: Final = kwargs.get("custom_llm_provider") or inferred_provider(
-            model if isinstance(model, str) else None
-        )
-        if provider == "anthropic":
-            raise BadRequestError(
-                message="The named Anthropic credential is unavailable.",
-                model=model if isinstance(model, str) else None,
-                llm_provider="anthropic",
-            )
+        missing: Final = _missing_credential_error(kwargs)
+        if missing is not None:
+            raise missing
         return None
     mode: Final = credential.credential_values.get("anthropic_auth_type")
     if (
@@ -2229,10 +2241,11 @@ async def async_pre_call_deployment_hook(
     except ValueError:
         typed_call_type = None  # unknown call type
 
-    if typed_call_type in (CallTypes.anthropic_messages, CallTypes.aanthropic_messages):
+    messages_call: Final = typed_call_type in (CallTypes.anthropic_messages, CallTypes.aanthropic_messages)
+    if messages_call:
         from litellm.messages.dispatch import refuse_unusable_subscription
 
-        refuse_unusable_subscription(kwargs)
+        refuse_unusable_subscription(kwargs, unavailable_credential_refused_later=True)
     route: Final[object] = getattr(kwargs.get("litellm_logging_obj"), "call_type", None)
     resolved: Final = resolve_deployment_tool_fields(kwargs, route)
     if isinstance(resolved, MalformedField):
@@ -2264,6 +2277,11 @@ async def async_pre_call_deployment_hook(
                 if result is not None:
                     modified_kwargs = result
 
+    hooked_kwargs: Final = as_str_mapping(modified_kwargs)
+    if messages_call and hooked_kwargs is not None:
+        from litellm.messages.dispatch import refuse_unavailable_credential
+
+        refuse_unavailable_credential(hooked_kwargs)
     return _unstreamed_when_post_call_guardrails_apply(modified_kwargs, typed_call_type)  # pyright: ignore[reportArgumentType]  # whatever the last hook returned, as before
 
 

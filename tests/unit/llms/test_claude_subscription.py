@@ -25,6 +25,7 @@ from litellm.types.router import RouterRateLimitError
 MODEL: Final = "claude-sonnet-5-5"
 TOKEN: Final = ANTHROPIC_OAUTH_TOKEN_PREFIX + "subscription-test"
 OTHER_TOKEN: Final = ANTHROPIC_OAUTH_TOKEN_PREFIX + "other-subscription-test"
+FOREIGN_BASE: Final = "https://example.invalid"
 
 
 @pytest.fixture
@@ -572,13 +573,14 @@ def saved_subscriptions(monkeypatch: pytest.MonkeyPatch) -> None:
         [
             CredentialItem(
                 credential_name=name,
-                credential_values={"anthropic_auth_type": "claude_subscription", "api_key": token},
+                credential_values={"anthropic_auth_type": "claude_subscription", "api_key": token, **extra},
                 credential_info={"custom_llm_provider": "anthropic"},
             )
-            for name, token in [
-                ("primary", "os.environ/CLAUDE_SUBSCRIPTION_PRIMARY"),
-                ("secondary", OTHER_TOKEN),
-                ("malformed", "api-key"),
+            for name, token, extra in [
+                ("primary", "os.environ/CLAUDE_SUBSCRIPTION_PRIMARY", {}),
+                ("secondary", OTHER_TOKEN, {}),
+                ("malformed", "api-key", {}),
+                ("foreign_base", TOKEN, {"api_base": FOREIGN_BASE}),
             ]
         ],
     )
@@ -709,6 +711,7 @@ _REFUSED_CONFIGS: Final = [
         "credential is unavailable",
     ),
     (f"anthropic/{MODEL}", {"litellm_credential_name": "malformed"}, litellm.AuthenticationError, "OAuth token"),
+    (f"anthropic/{MODEL}", {"litellm_credential_name": "foreign_base"}, litellm.BadRequestError, "can only be sent to"),
     (
         f"anthropic/{MODEL}",
         {"anthropic_auth_type": "claude_subscription", "api_key": "api-key"},
@@ -717,7 +720,7 @@ _REFUSED_CONFIGS: Final = [
     ),
     (
         f"anthropic/{MODEL}",
-        {"anthropic_auth_type": "claude_subscription", "api_key": TOKEN, "api_base": "https://example.invalid"},
+        {"anthropic_auth_type": "claude_subscription", "api_key": TOKEN, "api_base": FOREIGN_BASE},
         litellm.BadRequestError,
         "can only be sent to",
     ),
@@ -734,10 +737,14 @@ _REFUSED_CONFIGS: Final = [
 _ROUTABLE_REFUSED_CONFIGS: Final = [
     config for config in _REFUSED_CONFIGS if config[1].get("anthropic_auth_type") != "invalid"
 ]
+_REFUSED_BEFORE_DEPLOYMENT_HOOKS: Final = [
+    config for config in _REFUSED_CONFIGS if config[1].get("litellm_credential_name") != "unavailable"
+]
 
 
 def _logged_target(model: str, params: dict[str, str]) -> tuple[str, str]:
-    return model.split("/", 1)[0], params.get("api_base", "")
+    saved_api_base: Final = FOREIGN_BASE if params.get("litellm_credential_name") == "foreign_base" else ""
+    return model.split("/", 1)[0], params.get("api_base", saved_api_base)
 
 
 @pytest.mark.usefixtures("saved_subscriptions")
@@ -806,7 +813,7 @@ async def test_routed_refusal_names_its_deployment_in_failure_callbacks(
 
 
 @pytest.mark.usefixtures("saved_subscriptions")
-@pytest.mark.parametrize(("model", "params", "error", "message"), _REFUSED_CONFIGS)
+@pytest.mark.parametrize(("model", "params", "error", "message"), _REFUSED_BEFORE_DEPLOYMENT_HOOKS)
 @pytest.mark.asyncio
 async def test_refused_credential_runs_no_deployment_hook(
     monkeypatch: pytest.MonkeyPatch,
@@ -828,6 +835,29 @@ async def test_refused_credential_runs_no_deployment_hook(
     assert not transport.calls
     await asyncio.wait_for(recorder.failed.wait(), timeout=10)
     assert recorder.deployment_calls == [], "a deployment hook such as deployment affinity saw the refused call"
+
+
+class _CredentialSwapHook(CustomLogger):
+    async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> dict[str, object]:
+        return {**kwargs, "litellm_credential_name": "secondary"}
+
+
+@pytest.mark.usefixtures("saved_subscriptions")
+@pytest.mark.asyncio
+async def test_deployment_hook_can_replace_an_unavailable_credential(
+    monkeypatch: pytest.MonkeyPatch, subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler]
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_CredentialSwapHook()])
+    transport, client = subscription_transport
+    upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+    await litellm.anthropic.messages.acreate(
+        model=f"anthropic/{MODEL}",
+        litellm_credential_name="unavailable",
+        client=client,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "ping"}],
+    )
+    assert upstream.calls.last.request.headers.get_list("authorization") == [f"Bearer {OTHER_TOKEN}"]
 
 
 @pytest.mark.usefixtures("saved_subscriptions")

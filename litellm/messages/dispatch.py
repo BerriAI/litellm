@@ -31,7 +31,12 @@ from litellm.rust_bridge.public_call import (
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 from litellm.types.router import GenericLiteLLMParams
 
-__all__ = ("anthropic_messages", "anthropic_messages_handler", "refuse_unusable_subscription")
+__all__ = (
+    "anthropic_messages",
+    "anthropic_messages_handler",
+    "refuse_unavailable_credential",
+    "refuse_unusable_subscription",
+)
 
 MessagesResult: TypeAlias = AnthropicMessagesResponse | Iterator[bytes] | AsyncIterator[object]
 PythonMessages: TypeAlias = Callable[..., MessagesResult | Coroutine[object, object, MessagesResult]]
@@ -263,17 +268,32 @@ def _subscription_credentials(request: Mapping[str, object], *, refused_by_logge
     except (BadRequestError, AuthenticationError):
         if not refused_by_logged_call:
             raise
-        # The logged call refuses it with refuse_unusable_subscription before its deployment hooks and cache
-        # lookup run, so the failure is recorded
+        # The logged call refuses it in its deployment-hook step, before the cache lookup, so the failure is recorded
         return request
 
 
-def refuse_unusable_subscription(request: Mapping[str, object]) -> None:
+def refuse_unusable_subscription(
+    request: Mapping[str, object], *, unavailable_credential_refused_later: bool = False
+) -> None:
+    from litellm.utils import unavailable_credential_error
+
     try:
         _ = _subscription_request(request)
     except (BadRequestError, AuthenticationError):
+        if unavailable_credential_refused_later and unavailable_credential_error(request) is not None:
+            return
         _record_refused_target(request)
         raise
+
+
+def refuse_unavailable_credential(request: Mapping[str, object]) -> None:
+    from litellm.utils import unavailable_credential_error
+
+    error: Final = unavailable_credential_error(request)
+    if error is None:
+        return
+    _record_refused_target(request)
+    raise error
 
 
 def _record_refused_target(request: Mapping[str, object]) -> None:
@@ -283,7 +303,18 @@ def _record_refused_target(request: Mapping[str, object]) -> None:
     if not isinstance(logger, Logging):
         return
     _, provider = _resolved_model(str(request.get("model")), optional_str(request.get("custom_llm_provider")))
-    logger.record_refused_target(provider, optional_str(request.get("api_base")))
+    logger.record_refused_target(provider, optional_str(_configured_params(request).get("api_base")))
+
+
+def _configured_params(request: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.utils import with_named_credential
+
+    if not request.get("litellm_credential_name"):
+        return request
+    try:
+        return with_named_credential(request)
+    except BadRequestError:
+        return request
 
 
 def _subscription_request(request: Mapping[str, object]) -> Mapping[str, object]:
