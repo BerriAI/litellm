@@ -25,6 +25,8 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
+from litellm.proxy.applied_budgets.entities import AGENT
+from litellm.proxy.applied_budgets.limits import apply_entity_limits, delete_applied_budgets
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
@@ -801,6 +803,7 @@ class AgentRegistry:
             raise
         else:
             written: Final = AgentResponse.model_validate(created_agent.model_dump())
+            await apply_entity_limits(prisma_client.db, AGENT, [(written.agent_id,)])
             await _evict_cached_bindings(written.identity)
             return written
 
@@ -829,6 +832,7 @@ class AgentRegistry:
                 keys_where: Final[LiteLLM_VerificationTokenWhereInput] = {"agent_id": agent_id}
                 await tx.litellm_verificationtoken.delete_many(where=keys_where)
             deleted_agent: Final = await tx.litellm_agentstable.delete(where=where)
+            await delete_applied_budgets(tx, "agent", [agent_id])
             if deleted_agent is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
             touched_access_group_ids: Final = await drop_agent_from_access_groups(
@@ -927,6 +931,7 @@ class AgentRegistry:
             raise
         else:
             written: Final = AgentResponse.model_validate(patched_agent.model_dump())
+            await apply_entity_limits(prisma_client.db, AGENT, [(agent_id,)])
             await _evict_cached_bindings(previous.identity, written.identity)
             return written
 
@@ -1037,6 +1042,7 @@ class AgentRegistry:
             raise
         else:
             written: Final = AgentResponse.model_validate(updated_agent.model_dump())
+            await apply_entity_limits(prisma_client.db, AGENT, [(agent_id,)])
             await _evict_cached_bindings(previous.identity if previous else None, written.identity)
             return written
 

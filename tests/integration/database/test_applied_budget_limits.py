@@ -12,6 +12,7 @@ from psycopg.rows import dict_row
 from typing_extensions import LiteralString
 
 from litellm.proxy.applied_budgets.entities import (
+    AGENT,
     END_USER,
     KEY,
     MODEL_ACCESS_GROUP,
@@ -28,6 +29,7 @@ from litellm.proxy.applied_budgets.entities import (
 from litellm.proxy.applied_budgets.job import run_migration, run_step
 from litellm.proxy.applied_budgets.limits import (
     OverlappingKey,
+    apply_entity_limits,
     apply_user_limits,
     delete_applied_budgets,
     overlapping_keys,
@@ -1019,4 +1021,43 @@ async def test_only_keys_with_a_limit_of_their_own_and_a_shared_rule_are_listed_
             OverlappingKey(token="overlap-b", key_alias=None, budget_id="shared"),
         ),
         (OverlappingKey(token="overlap-c", key_alias=None, budget_id="shared"),),
+    )
+
+
+AGENT_BUDGETS: Final[LiteralString] = """
+SELECT a.entity_id AS agent, b.tpm_limit, b.rpm_limit, a.spend
+FROM "LiteLLM_AppliedBudget" AS a JOIN "LiteLLM_BudgetTable" AS b ON b.budget_id = a.budget_id
+WHERE a.entity_type = 'agent' ORDER BY a.entity_id
+"""
+
+
+async def test_an_agent_with_a_rate_limit_gets_an_applied_budget_and_keeps_its_spend_on_its_own_row(
+    database: Database,
+) -> None:
+    await database.enter("on", "moving_spend")
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_AgentsTable" (agent_id, agent_name, agent_card_params, tpm_limit, rpm_limit, spend,
+               created_by, updated_by)
+           VALUES ('limited', 'limited', '{}', 100, NULL, 3, 't', 't'), ('free', 'free', '{}', NULL, NULL, 4, 't', 't')"""
+    )
+
+    await _run_phase(database)
+    copied: Final = await database.rows(AGENT_BUDGETS)
+    _ = await database.connection.execute(
+        """UPDATE "LiteLLM_AgentsTable" SET tpm_limit = NULL, rpm_limit = 7 WHERE agent_id = 'limited'"""
+    )
+    _ = await database.connection.execute("""UPDATE "LiteLLM_AgentsTable" SET rpm_limit = 9 WHERE agent_id = 'free'""")
+    await apply_entity_limits(database, AGENT, [("limited",), ("free",)])
+
+    assert (
+        copied,
+        await database.rows(AGENT_BUDGETS),
+        await database.rows("""SELECT agent_id, spend FROM "LiteLLM_AgentsTable" ORDER BY agent_id"""),
+    ) == (
+        [{"agent": "limited", "tpm_limit": 100, "rpm_limit": None, "spend": 0.0}],
+        [
+            {"agent": "free", "tpm_limit": None, "rpm_limit": 9, "spend": 0.0},
+            {"agent": "limited", "tpm_limit": None, "rpm_limit": 7, "spend": 0.0},
+        ],
+        [{"agent_id": "free", "spend": 4.0}, {"agent_id": "limited", "spend": 3.0}],
     )

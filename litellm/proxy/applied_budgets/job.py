@@ -81,7 +81,8 @@ async def run_step(database: JobDatabase) -> StepResult:
         key_arrays: Final = [[row[key] for row in rows] for key in spec.keys]
         async with db_span("applied_budget_migration_batch", "LiteLLM_AppliedBudget"):
             for statement in statements:
-                _ = await transaction.execute_raw(statement(spec), *key_arrays)
+                if statement is not move_spend or not spec.spend_stays_on_row:
+                    _ = await transaction.execute_raw(statement(spec), *key_arrays)
         last: Final = tuple(rows[-1][key] for key in spec.keys)
         _ = await save_state(transaction, expected=state, new=replace(state, cursor=at.after_keys(last)))
         return "moved"

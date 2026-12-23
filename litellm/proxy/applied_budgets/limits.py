@@ -6,7 +6,7 @@ from typing import Final, Protocol
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import LiteralString
 
-from litellm.proxy.applied_budgets.entities import KEY_HAS_OWN_LIMIT, USER, EntityType
+from litellm.proxy.applied_budgets.entities import KEY_HAS_OWN_LIMIT, USER, EntitySpec, EntityType
 from litellm.proxy.applied_budgets.state import routing
 from litellm.proxy.applied_budgets.statements import apply_limits
 from litellm.proxy.applied_budgets.store import followed_state
@@ -46,6 +46,16 @@ async def apply_user_limits(database: LimitsDatabase, user_ids: Sequence[str]) -
         return ()
     rows: Final = _USER_IDS.validate_python(await database.query_raw(APPLY_USER_LIMITS_SQL, sorted(set(user_ids))))
     return tuple(row.user_id for row in rows)
+
+
+async def apply_entity_limits(database: LimitsDatabase, spec: EntitySpec, keys: Sequence[tuple[str, ...]]) -> None:
+    """``apply_user_limits`` for any entity type, whose callers evict nothing because the entity rows they cache
+    still hold the limits."""
+    if keys and "applied" in routing(followed_state()).write_limits:
+        ordered: Final = sorted(set(keys))
+        _ = await database.query_raw(
+            apply_limits(spec), *[[key[at] for key in ordered] for at in range(len(spec.keys))]
+        )
 
 
 async def delete_applied_budgets(database: LimitsDatabase, entity_type: EntityType, entity_ids: Sequence[str]) -> None:

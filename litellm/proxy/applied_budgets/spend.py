@@ -72,7 +72,9 @@ async def record_total_spends(database: SpendDatabase) -> int:
         return 0
     recorded = 0  # rebind-ok: counts across batches
     for spec in MIGRATED:
-        while moved := await database.execute_raw(record_total_spend(spec), TOTAL_SPEND_BATCH_SIZE):
+        while spec.has_total_spend and (
+            moved := await database.execute_raw(record_total_spend(spec), TOTAL_SPEND_BATCH_SIZE)
+        ):
             recorded += moved
         _ = await database.execute_raw(delete_orphans(spec), TOTAL_SPEND_BATCH_SIZE)
     return recorded

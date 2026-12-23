@@ -79,6 +79,7 @@ class EntitySpec:
     limits: OwnLimits | LinkedBudget | OwnOrLinked
     has_total_spend: bool = True
     total_spend_starts_at_spend: bool = False
+    spend_stays_on_row: bool = False
     compound: tuple[LiteralString, LiteralString] | None = None
 
 
@@ -234,6 +235,20 @@ END_USER: Final = EntitySpec(
     limits=LinkedBudget("budget_id"),
 )
 
+AGENT: Final = EntitySpec(
+    entity_type="agent",
+    table='"LiteLLM_AgentsTable"',
+    keys=("agent_id",),
+    entity_id="{a}.agent_id",
+    limits=OwnLimits(
+        rule_columns=("tpm_limit", "rpm_limit"),
+        progress_columns=(),
+        limited="{a}.tpm_limit IS NOT NULL OR {a}.rpm_limit IS NOT NULL",
+    ),
+    has_total_spend=False,
+    spend_stays_on_row=True,
+)
+
 # The entity types the job carries, in the order it carries them. A type joins once its load, edit, spend, and
 # reset paths all follow the stored state.
 MIGRATED: Final[tuple[EntitySpec, ...]] = (
@@ -247,6 +262,7 @@ MIGRATED: Final[tuple[EntitySpec, ...]] = (
     TAG,
     MODEL_ACCESS_GROUP,
     END_USER,
+    AGENT,
 )
 LINKED: Final[tuple[EntitySpec, ...]] = tuple(
     spec for spec in MIGRATED if isinstance(spec.limits, (LinkedBudget, OwnOrLinked))

@@ -64,11 +64,15 @@ def _entities(spec: EntitySpec, selected: LiteralString, joined: LiteralString =
 )"""
 
 
+def _listed(names: tuple[LiteralString, ...], prefix: LiteralString = "") -> LiteralString:
+    return "".join(tuple(f" {prefix}{name}," for name in names))
+
+
 def _own_selected(spec: EntitySpec, own: OwnLimits, values: tuple[LiteralString, ...]) -> LiteralString:
     rule: Final = ", ".join(tuple(f"{value} AS {name}" for name, value in zip(own.rule_columns, values, strict=True)))
     return (
         f"'applied-own:{spec.entity_type}:' || {_entity_id(spec, 'e')} AS own_budget_id, {rule},"
-        f" {_columns(own.progress_columns, 'e.')}, ({own.limited.format(a='e')}) AS limited"
+        f"{_listed(own.progress_columns, 'e.')} ({own.limited.format(a='e')}) AS limited"
     )
 
 
@@ -79,6 +83,13 @@ def _own_steps(spec: EntitySpec, own: OwnLimits) -> LiteralString:
     progress: Final = own.progress_columns
     rule_updates: Final = ", ".join(tuple(f"{name} = EXCLUDED.{name}" for name in rule))
     progress_updates: Final = ", ".join(tuple(f"{name} = EXCLUDED.{name}" for name in progress))
+    keep_progress: Final[LiteralString] = (
+        f"""DO UPDATE SET
+        {progress_updates}, updated_at = EXCLUDED.updated_at
+    WHERE ({_columns(progress, "stored.")}) IS DISTINCT FROM ({_columns(progress, "EXCLUDED.")})"""
+        if progress
+        else "DO NOTHING"
+    )
     return f"""own_budget AS (
     INSERT INTO "LiteLLM_BudgetTable" AS stored (
         budget_id, {_columns(rule)}, budget_reset_at, created_by, updated_by, updated_at
@@ -89,12 +100,10 @@ def _own_steps(spec: EntitySpec, own: OwnLimits) -> LiteralString:
     ON CONFLICT (budget_id) DO UPDATE SET {rule_updates}, updated_at = EXCLUDED.updated_at
     WHERE ({_columns(rule, "stored.")}) IS DISTINCT FROM ({_columns(rule, "EXCLUDED.")})
 ), own_applied AS (
-    INSERT INTO "LiteLLM_AppliedBudget" AS stored (id, entity_type, entity_id, budget_id, {_columns(progress)}, updated_at)
-    SELECT gen_random_uuid()::text, '{kind}', entity_id, own_budget_id, {_columns(progress)}, {_NOW}
+    INSERT INTO "LiteLLM_AppliedBudget" AS stored (id, entity_type, entity_id, budget_id,{_listed(progress)} updated_at)
+    SELECT gen_random_uuid()::text, '{kind}', entity_id, own_budget_id,{_listed(progress)} {_NOW}
     FROM entities WHERE limited
-    ON CONFLICT (entity_type, entity_id, budget_id) DO UPDATE SET
-        {progress_updates}, updated_at = EXCLUDED.updated_at
-    WHERE ({_columns(progress, "stored.")}) IS DISTINCT FROM ({_columns(progress, "EXCLUDED.")})
+    ON CONFLICT (entity_type, entity_id, budget_id) {keep_progress}
 ), own_removed AS (
     DELETE FROM "LiteLLM_AppliedBudget" AS gone USING entities
     WHERE NOT entities.limited AND gone.entity_type = '{kind}' AND gone.entity_id = entities.entity_id
