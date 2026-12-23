@@ -3353,7 +3353,8 @@
         "skills": "技能",
         "skillsNote": "此处仅显示此密钥直接获得的技能，不包括通过访问组获得的技能。",
         "serverTools_one": "{{name}}，{{count}} 个工具",
-        "serverTools_other": "{{name}}，{{count}} 个工具"
+        "serverTools_other": "{{name}}，{{count}} 个工具",
+        "serverNoTools": "{{name}}，未允许任何工具"
       },
       "guardrails": {
         "title": "护栏",
@@ -3961,6 +3962,7 @@
       "group": "组",
       "tools_one": "个工具",
       "tools_other": "个工具",
+      "noToolsAllowed": "0 个工具（全部拒绝）",
       "toolset": "工具集",
       "empty": "未配置 MCP 服务器、访问组或工具集"
     },

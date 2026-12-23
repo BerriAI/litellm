@@ -3648,7 +3648,8 @@
         "skills": "Skills",
         "skillsNote": "Granted on this key. Grants from access groups are not listed here.",
         "serverTools_one": "{{name}}, {{count}} tool",
-        "serverTools_other": "{{name}}, {{count}} tools"
+        "serverTools_other": "{{name}}, {{count}} tools",
+        "serverNoTools": "{{name}}, no tools allowed"
       },
       "guardrails": {
         "title": "Guardrails",
@@ -4257,6 +4258,7 @@
       "group": "Group",
       "tools_one": "tool",
       "tools_other": "tools",
+      "noToolsAllowed": "0 tools (all denied)",
       "toolset": "Toolset",
       "empty": "No MCP servers, access groups, or toolsets configured"
     },
