@@ -9,7 +9,7 @@ from httpx._models import Headers, Response
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.exceptions import UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import as_object_list, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig, with_base64_embeddings
@@ -22,6 +22,7 @@ SUPPORTED_OPENAI_PARAMS: Final = ("encoding_format",)
 SERVED_ENCODING_FORMATS: Final = ("float", "base64")
 EMBEDDING_MODE: Final = "embedding"
 _TEXTS: Final = TypeAdapter(list[str])
+_DROP_PARAM_NAMES: Final = TypeAdapter(tuple[object, ...])
 
 
 class JumpStartEmbeddingsPayload(BaseModel):
@@ -53,7 +54,10 @@ def _prompt_tokens(request_data: Mapping[str, object] | None) -> int:
 
 
 def dropped_body_fields(additional_drop_params: object) -> frozenset[str]:
-    return frozenset(name for name in as_object_list(additional_drop_params) or () if isinstance(name, str))
+    if not isinstance(additional_drop_params, (list, tuple)):
+        return frozenset()
+    names: Final = _DROP_PARAM_NAMES.validate_python(additional_drop_params)
+    return frozenset(name for name in names if isinstance(name, str))
 
 
 def jumpstart_extra_body_params(config: BaseEmbeddingConfig, extra_body: Mapping[str, object]) -> Mapping[str, object]:

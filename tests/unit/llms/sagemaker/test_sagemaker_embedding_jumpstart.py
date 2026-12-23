@@ -147,6 +147,7 @@ def test_a_caller_mode_other_than_embedding_answers_400_without_calling_the_endp
     ("caller_fields", "expected_body"),
     [
         ({"additional_drop_params": ["mode"]}, {"text_inputs": ["hello"]}),
+        ({"additional_drop_params": ("mode",)}, {"text_inputs": ["hello"]}),
         ({"additional_drop_params": ["mode"], "mode": "nn_corpus"}, {"text_inputs": ["hello"]}),
         ({"additional_drop_params": ["mode"], "extra_body": {"mode": "nn_corpus"}}, {"text_inputs": ["hello"]}),
         (
