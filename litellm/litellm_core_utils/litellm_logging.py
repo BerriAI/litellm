@@ -1553,6 +1553,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._pending_retried_request_body: Mapping[str, object] | None = None
         self.passthrough_stream: bool | None = None
         self.applied_timeout: float | Timeout | None = None
+        self.service_tier_dropped_before_sending: bool = False
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
         self.recorded_batch_cost: RecordedBatchCost | None = None
@@ -2168,10 +2169,7 @@ class Logging(LiteLLMLoggingBaseClass):
             params.pop("serviceTier", None)
 
     def record_service_tier_dropped_before_sending(self) -> None:
-        params: Final[object] = getattr(self, "optional_params", None)
-        tier: Final[object] = params.get("service_tier") if is_str_keyed_dict(params) else None
-        if isinstance(tier, str) and tier.lower() != "auto":
-            self.record_dropped_service_tier()
+        self.service_tier_dropped_before_sending = True
 
     def record_client_disconnect(self) -> None:
         litellm_params: Final[object] = self.model_call_details.get("litellm_params")

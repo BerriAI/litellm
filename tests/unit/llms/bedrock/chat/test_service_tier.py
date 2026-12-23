@@ -3,6 +3,7 @@ Tests for Bedrock Converse API serviceTier support.
 """
 
 import json
+import threading
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -10,6 +11,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.types.llms.bedrock import ServiceTierBlock
@@ -364,6 +366,17 @@ _CONVERSE_RESPONSE_WITHOUT_TIER: Final = {
 }
 
 
+class _RequestedTierLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = threading.Semaphore(0)
+        self.requested_tiers: Final[list[object]] = []
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.requested_tiers.append(kwargs["standard_logging_object"]["model_parameters"].get("service_tier"))
+        self.logged.release()
+
+
 def _converse_cost(monkeypatch: pytest.MonkeyPatch, *, stream: bool, **request_params: object) -> float:
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     sent_bodies: Final[list[dict[str, object]]] = []
@@ -398,6 +411,8 @@ def _converse_cost(monkeypatch: pytest.MonkeyPatch, *, stream: bool, **request_p
 def test_completion_bills_a_dropped_service_tier_at_the_price_of_the_request_bedrock_served(
     stream: bool, monkeypatch: pytest.MonkeyPatch
 ):
+    logger: Final = _RequestedTierLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
     cost_without_tier: Final = _converse_cost(monkeypatch, stream=stream)
     cost_with_dropped_tier: Final = _converse_cost(
         monkeypatch, stream=stream, service_tier="ultrafast", drop_params=True
@@ -406,6 +421,10 @@ def test_completion_bills_a_dropped_service_tier_at_the_price_of_the_request_bed
     assert cost_without_tier > 0
     assert cost_with_dropped_tier == pytest.approx(cost_without_tier), (
         "service_tier='ultrafast' never reached Bedrock, so it must not change the price"
+    )
+    assert logger.logged.acquire(timeout=10) and logger.logged.acquire(timeout=10), "both calls must be logged"
+    assert sorted(logger.requested_tiers, key=str) == [None, "ultrafast"], (
+        "logs must still show the tier the caller asked for"
     )
 
 
