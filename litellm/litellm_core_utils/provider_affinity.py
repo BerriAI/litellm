@@ -123,7 +123,10 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
         return direct_session
 
     proxy_request: Final = _get_value(litellm_params, "proxy_server_request")
-    headers: Final = as_str_mapping(_get_value(proxy_request, "headers"))
+    header_sources: Final = (proxy_request, *metadata_values)
+    headers: Final = next(
+        (found for source in header_sources if (found := as_str_mapping(_get_value(source, "headers")))), None
+    )
     trace_header: Final = next(
         (value for key, value in (headers or {}).items() if key.lower() == "x-litellm-trace-id"), None
     )

@@ -34,6 +34,19 @@ def test_get_stable_session_id_does_not_use_trace_id():
     )
 
 
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(("session", "expected"), [("trace", None), ("conversation", "conversation")])
+def test_a_sub_call_does_not_take_its_parents_trace_header_for_a_session(
+    metadata_key: str, session: str, expected: str | None
+) -> None:
+    sub_call = {
+        "litellm_session_id": session,
+        metadata_key: {"session_id": session, "headers": {"x-litellm-trace-id": "trace"}},
+        "proxy_server_request": {"body": {"model": "classifier"}},
+    }
+    assert get_caller_session_id(sub_call) == expected
+
+
 @pytest.mark.parametrize("resolve", [get_stable_session_id, get_caller_session_id])
 @pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
 def test_generated_sessions_are_ignored(metadata_key: str, resolve: Callable[[object], str | None]) -> None:

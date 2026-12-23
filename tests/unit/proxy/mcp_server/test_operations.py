@@ -1682,6 +1682,37 @@ async def test_tool_operation_preserves_failure_messages_and_request_trace(failu
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"x-litellm-trace-id": "trace-only-0001"}, None),
+        ({"x-claude-code-session-id": "conversation-0001"}, "conversation-0001"),
+        (
+            {"x-litellm-trace-id": "trace-only-0001", "x-claude-code-session-id": "conversation-0001"},
+            "conversation-0001",
+        ),
+    ],
+)
+async def test_an_authenticated_tool_call_is_logged_with_the_callers_session_and_never_a_trace_id(
+    headers: dict[str, str], expected: str | None
+) -> None:
+    from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
+
+    from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
+    from litellm.proxy.mcp_server import operations
+
+    async def answer_with_the_logged_session(**logged: object) -> CallToolResult:
+        return CallToolResult(content=[TextContent(type="text", text=str(get_caller_session_id(logged)))])
+
+    with patch.object(operations, "call_mcp_tool", answer_with_the_logged_session):
+        result = await GatewayOperations().execute(
+            CallToolRequest(params=CallToolRequestParams(name="catalog-tool", arguments={})),
+            prepare_context(user_api_key_auth=UserAPIKeyAuth(api_key="hashed-key"), raw_headers=headers),
+        )
+    assert result.content[0].text == str(expected)
+
+
+@pytest.mark.asyncio
 async def test_tool_operation_raises_upstream_url_elicitation_required_with_data() -> None:
     from mcp import MCPError
     from mcp.types import URL_ELICITATION_REQUIRED, CallToolRequest, CallToolRequestParams
