@@ -1,5 +1,5 @@
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
 from importlib import import_module
 from typing import Final
 from unittest.mock import AsyncMock, patch
@@ -26,6 +26,7 @@ from tests.unit.llms.anthropic.messages.conftest import (
     ClaudeReply,
     ClaudeTurn,
     ClaudeUpstream,
+    returning_a_bad_request,
 )
 
 MCP_REFERENCE = {
@@ -493,8 +494,6 @@ async def test_anthropic_messages_with_mcp_never_loads_the_beta_map_for_first_pa
     assert await _mcp_safeguards_turn_recording_beta_map_loads("anthropic", "claude-sonnet-4-6") == ()
 
 
-
-
 _THINKING_HISTORY: Final = (
     {"role": "user", "content": "What does the wiki cover?"},
     {
@@ -514,13 +513,6 @@ def _wiki_turn(request: Mapping[str, object]) -> ClaudeTurn:
     return "tool_use", ({"type": "tool_use", "id": "toolu_1", "name": "read_wiki_structure", "input": {}},)
 
 
-async def _returning_a_bad_request(call: Awaitable[object]) -> object:
-    try:
-        return await call
-    except litellm.BadRequestError as error:
-        return error
-
-
 async def _ask_the_wiki_through_mcp(
     claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream], thinking: dict[str, object] | None
 ) -> tuple[ClaudeUpstream, object]:
@@ -537,7 +529,7 @@ async def _ask_the_wiki_through_mcp(
             AsyncMock(return_value=[{"tool_call_id": "toolu_1", "result": "ok", "name": "read_wiki_structure"}]),
         ),
     ):
-        result: Final = await _returning_a_bad_request(
+        result: Final = await returning_a_bad_request(
             litellm.anthropic.messages.acreate(
                 max_tokens=2048,
                 messages=list(_THINKING_HISTORY),

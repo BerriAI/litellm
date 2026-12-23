@@ -12,7 +12,7 @@ import datetime
 import json
 import logging
 import sys
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Dict, Final
 from unittest.mock import AsyncMock, patch
 
@@ -28,6 +28,7 @@ from tests.unit.llms.anthropic.messages.conftest import (
     ClaudeReply,
     ClaudeTurn,
     ClaudeUpstream,
+    returning_a_bad_request,
     signed_by,
 )
 
@@ -1449,13 +1450,6 @@ def _advised_turn(request: Mapping[str, object]) -> ClaudeTurn:
     )
 
 
-async def _returning_a_bad_request(call: Awaitable[object]) -> object:
-    try:
-        return await call
-    except litellm.BadRequestError as error:
-        return error
-
-
 async def _advise_on_executor_thinking(
     claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
     thinking: Mapping[str, object],
@@ -1464,7 +1458,7 @@ async def _advise_on_executor_thinking(
     from litellm.llms.anthropic.messages.native.interceptors.advisor import AdvisorOrchestrationHandler
 
     upstream: Final = claude_binding_thinking(_advised_turn)
-    result: Final = await _returning_a_bad_request(
+    result: Final = await returning_a_bad_request(
         AdvisorOrchestrationHandler().handle(
             model=f"anthropic/{_EXECUTOR}",
             messages=list(_EXECUTOR_THINKING_HISTORY),

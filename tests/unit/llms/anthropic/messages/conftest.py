@@ -1,7 +1,7 @@
 import json
 import re
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -161,6 +161,13 @@ class ClaudeRequest:
 @dataclass(frozen=True, slots=True)
 class ClaudeUpstream:
     requests: Sequence[ClaudeRequest]
+
+
+async def returning_a_bad_request(call: Awaitable[object]) -> object:
+    try:
+        return await call
+    except litellm.BadRequestError as error:
+        return error
 
 
 def signed_by(model: str) -> str:
