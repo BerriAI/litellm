@@ -334,7 +334,7 @@ async def _admit(side: Side, index: int, request: Request) -> object:
             stash = get_request_stash()
             owner = (stash.native_state if stash is not None else None) if request.nested else state.handle
             assert owner is not None or request.nested
-            assert owner is None or side.native.bridge.is_owned(owner)  # pyright: ignore[reportArgumentType]  # the handle is the bridge state
+            assert owner is None or outcome is None or side.native.bridge.is_owned(owner)  # pyright: ignore[reportArgumentType]  # the handle is the bridge state
             if isinstance(outcome, Abort):
                 assert outcome.exception is not None
                 raise outcome.exception
@@ -552,6 +552,43 @@ _CHAT: Final = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hel
 
 def _auth(**limits: object) -> UserAPIKeyAuth:
     return UserAPIKeyAuth(api_key=_KEY, **limits)  # pyright: ignore[reportArgumentType]  # pydantic fields by keyword
+
+
+@pytest.mark.parametrize(
+    ("auth", "claims_state"),
+    [
+        pytest.param(_auth(), False, id="a_key_with_no_limit"),
+        pytest.param(_auth(rpm_limit=5), True, id="a_key_rpm_limit"),
+        pytest.param(_auth(max_parallel_requests=5), True, id="a_key_parallel_limit"),
+        pytest.param(_auth(metadata={"model_rpm_limit": {"gpt-4o": 5}}), True, id="a_key_model_limit"),
+        pytest.param(
+            _auth(team_id="team", team_metadata={"model_tpm_limit": {"gpt-4o": 500}}), True, id="a_team_model_limit"
+        ),
+        pytest.param(_auth(user_id="user", user_tpm_limit=500), True, id="a_user_limit"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_pre_call_claims_limiter_state_only_for_a_request_something_limits(
+    auth: UserAPIKeyAuth, claims_state: bool
+) -> None:
+    side: Final = _side(Clock())
+    assert side.native is not None
+    request: Final = Request(auth, _CHAT)
+    data: Final = _data(0, request)
+    side.datas[0] = data
+    _request_stash.set(None)
+    side.states[0] = side.native.request_state()
+    with PreCallAuthScope(auth):
+        outcome: Final = await side.native.run_rust(
+            Hook.pre_call,
+            declared_reads(side.native, Hook.pre_call),
+            _proxy_view(request, data, PRE_CALL_SOURCES),
+            _proxy_ctx(side, 0, Hook.pre_call, request, data),
+        )
+    state: Final = side.states[0]
+    assert isinstance(state, RustState)
+    assert outcome is None
+    assert side.native.bridge.is_owned(state.handle) is claims_state  # pyright: ignore[reportArgumentType]  # the handle is the bridge state
 
 
 @pytest.mark.asyncio
@@ -2006,9 +2043,7 @@ _AUTH_VARIANTS: Final[tuple[Mapping[str, object], ...]] = (
 )
 
 
-async def _native_first_pass(
-    side: Side, request: Request, data: dict[str, object]
-) -> "ParallelRequestLimiterState":
+async def _native_first_pass(side: Side, request: Request, data: dict[str, object]) -> "ParallelRequestLimiterState":
     native: Final = side.native
     assert native is not None
     request_state: Final = native.request_state
@@ -2091,7 +2126,7 @@ async def test_the_implicit_output_cap_is_decided_in_rust_like_python(
     side: Final = _side(Clock())
     assert side.native is not None
     native: Final = dict(body)
-    request: Final = Request(_auth(), body, call_type=call_type, endpoint_type=endpoint_type)
+    request: Final = Request(_auth(tpm_limit=10**9), body, call_type=call_type, endpoint_type=endpoint_type)
     handle: Final = await _native_first_pass(side, request, _data(0, request))
     _write_output_cap(
         native, call_type, side.native.bridge.implicit_output_cap(handle, min_limit, configured_output_tokens)

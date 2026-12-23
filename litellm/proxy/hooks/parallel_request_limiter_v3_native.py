@@ -339,6 +339,10 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             return stashed
         return limiter_state(ctx.state.handle) if isinstance(ctx.state, RustState) else None
 
+    def _holds_nothing(self, ctx: CallContext[object]) -> bool:
+        state: Final = self._state(ctx)
+        return state is not None and not self.bridge.is_owned(state)
+
     async def run_rust(
         self, hook: Hook, reads: frozenset[Field], view: object, ctx: CallContext[object]
     ) -> Patch | Abort | None:
@@ -348,11 +352,12 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
                 return await self._pre_call(data, reads, view, ctx)
             case Hook.post_call_success:
                 response: Final = _member(view, Field.deprecated_response_obj.value)
-                return await self._call(
-                    hook, reads, view, ctx, {"call_id": _call_id(data), "batch": _batch_response(response)}
-                )
+                batch: Final = _batch_response(response)
+                if batch is None and self._holds_nothing(ctx):
+                    return None
+                return await self._call(hook, reads, view, ctx, {"call_id": _call_id(data), "batch": batch})
             case Hook.post_call_failure:
-                if reporting_nested_tool_call_failure():
+                if reporting_nested_tool_call_failure() or self._holds_nothing(ctx):
                     return None
                 return await self._call(
                     hook,
@@ -366,6 +371,8 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
                     },
                 )
             case Hook.log_prepare:
+                if self._holds_nothing(ctx):
+                    return None
                 return await self._call(hook, reads, view, ctx, {"call_id": _call_id(data)})
             case _:
                 return None
@@ -469,6 +476,10 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         lookups, ceiling = await _lookups(limiter, view, data, ctx)
         stash.call_type = call_type
         stash.native_state = state
+        metadata: Final = _auth_metadata(auth)
+        holds_earlier_state: Final = shared is not None or lender is not None or stash.ptu_ceiling is not None
+        if not holds_earlier_state and not takes_over_request_slot and _limits_nothing(view, metadata, lookups):
+            return None
         try:
             return await self._hosted(
                 reads,
@@ -476,7 +487,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
                 ctx,
                 {
                     **common,
-                    "metadata": _auth_metadata(auth),
+                    "metadata": metadata,
                     "lookups": lookups,
                     "held_ptu_ceiling": None if stash.ptu_ceiling is None else dataclasses.asdict(stash.ptu_ceiling),
                 },
@@ -527,6 +538,31 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         )
         if ceiling is not None and any(descriptor["key"] == PTU_TEAM_DESCRIPTOR_KEY for descriptor in descriptors):
             stash.ptu_ceiling = ceiling  # rebind-ok: the next pre_call line and settlement read the held ceiling
+
+
+def _sets_a_limit(value: object) -> bool:
+    entries: Final = mapping_entries(value)
+    return value is not None if entries is None else any(map(_sets_a_limit, entries.values()))
+
+
+def _limits_nothing(view: object, metadata: Mapping[str, object], lookups: Mapping[str, object]) -> bool:
+    """Whether a request carries no limit, prior status or agent error, so Rust would build no descriptor for it."""
+    limits: Final = _plain(_member(view, Field.key_limits.value))
+    request: Final = _member(view, Field.limiter_request.value)
+    registry_agents: Final = lookups["registry_agents"]
+    return (
+        isinstance(limits, Mapping)
+        and not any(value is not None for name, value in limits.items() if name != "estimated_output_tokens")  # pyright: ignore[reportUnknownVariableType]  # a dumped record's members, of which the estimate only sizes a reservation
+        and not any(metadata.values())
+        and _member(view, Field.rate_limit_statuses.value) is None
+        and _member(request, "resolved_agent_id_error_type") is None
+        and lookups["ptu_ceiling"] is None
+        and not lookups["tag_limits"]
+        and not lookups["dynamic_covered"]
+        and not _sets_a_limit(lookups["deployment_limits"])
+        and isinstance(registry_agents, list)
+        and not any(policy is not None for _, policy in registry_agents)  # pyright: ignore[reportUnknownVariableType]  # the id and policy pairs built by _lookups
+    )
 
 
 def _fields(view: object, ctx: CallContext[object], reads: frozenset[Field]) -> Mapping[str, object]:
