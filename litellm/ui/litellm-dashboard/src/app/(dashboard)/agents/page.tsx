@@ -8,7 +8,7 @@ import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings"
 export default function Agents() {
   const { accessToken, userRole, userId, isViewOnly } = useAuthorized();
   const { data: teams } = useTeams();
-  const { data: uiSettings } = useUISettings();
+  const { data: uiSettings } = useUISettings({ staleTime: 0 });
   return (
     <AgentsPanel
       accessToken={accessToken}
