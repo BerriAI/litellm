@@ -803,6 +803,10 @@ async def test_a_rejected_block_that_opened_the_tool_turn_falls_back_to_thinking
     [
         pytest.param(_weather_round(), id="tool-turn-that-never-had-thinking"),
         pytest.param(
+            _weather_round({"type": "thinking", "thinking": "", "signature": "litellm_encrypted_reasoning:abc"}),
+            id="tool-turn-that-opened-with-another-providers-reasoning",
+        ),
+        pytest.param(
             [
                 {"role": "user", "content": "What color is the sky?"},
                 {"role": "assistant", "content": "The color is"},
@@ -969,6 +973,74 @@ async def test_a_rejected_thinking_block_goes_with_every_earlier_one_and_thinkin
     sent: Final = [json.loads(call.request.content) for call in route.calls]
     assert [(body["messages"], body.get("thinking")) for body in sent] == [
         (_signed_history(*signatures), _THINKING_ON) for signatures in sent_histories
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_binding_mismatch_after_litellm_removed_a_rejected_block_removes_every_thinking_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+            side_effect=[
+                _anthropic_rejection("messages.1.content.0: Invalid `signature` in `thinking` block"),
+                _anthropic_rejection(
+                    "messages.3.content.0: Invalid `signature` in `thinking` block. "
+                    "The block is bound to a different conversation."
+                ),
+                httpx.Response(200, json=_ANTHROPIC_MESSAGE),
+            ]
+        )
+        await python_messages.anthropic_messages(
+            max_tokens=4096,
+            messages=_signed_history("bad", "good", "good", "good"),
+            model="anthropic/sonnet-prod",
+            api_base="http://gateway.test",
+            api_key="<API_KEY>",
+            thinking=_THINKING_ON,
+        )
+
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    assert [(body["messages"], body.get("thinking")) for body in sent] == [
+        (_signed_history("bad", "good", "good", "good"), _THINKING_ON),
+        (_signed_history(None, "good", "good", "good"), _THINKING_ON),
+        (_signed_history(None, None, None, None), _THINKING_ON),
+    ]
+
+
+def _tool_turn_after_signed_turns(*signatures: str | None, opener: dict[str, object] | None) -> list[dict[str, object]]:
+    return [
+        *chain.from_iterable(_answered_turn(turn, signature) for turn, signature in enumerate(signatures)),
+        *(_weather_round() if opener is None else _weather_round(opener)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_last_retry_turns_thinking_off_when_it_strips_the_thinking_that_opens_the_tool_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    opener: Final = {"type": "thinking", "thinking": "Look up Paris.", "signature": "good"}
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+            side_effect=_anthropic_rejecting_the_first_bad_signature
+        )
+        await python_messages.anthropic_messages(
+            max_tokens=4096,
+            messages=_tool_turn_after_signed_turns("bad", "bad", "bad", opener=opener),
+            model="anthropic/claude-opus-4-1",
+            api_base="http://gateway.test",
+            api_key="<API_KEY>",
+            thinking=_THINKING_ON,
+        )
+
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    assert [(body["messages"], body.get("thinking")) for body in sent] == [
+        (_tool_turn_after_signed_turns("bad", "bad", "bad", opener=opener), _THINKING_ON),
+        (_tool_turn_after_signed_turns(None, "bad", "bad", opener=opener), _THINKING_ON),
+        (_tool_turn_after_signed_turns(None, None, "bad", opener=opener), _THINKING_ON),
+        (_tool_turn_after_signed_turns(None, None, None, opener=None), None),
     ]
 
 

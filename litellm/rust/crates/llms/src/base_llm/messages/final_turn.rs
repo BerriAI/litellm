@@ -1,12 +1,17 @@
 //! The final turn of a Messages conversation is every message after the last user message that
 //! holds no `tool_result` block. These helpers tell whether its first assistant message opens with
-//! a thinking block, read from typed messages or from a raw request body.
+//! a thinking block other than another provider's encrypted reasoning, read from typed messages or
+//! from a raw request body.
 
 use litellm_llms_types::{
     formats::messages::{ContentBlock, ContentBlockType, Message},
     recognized::Recognized,
 };
 use serde_json::Value;
+
+use crate::anthropic::common_utils::{
+    is_encrypted_reasoning_block, is_raw_encrypted_reasoning_block,
+};
 
 const CONTENT: &str = "content";
 
@@ -64,14 +69,15 @@ fn raw_is_assistant(message: &Value) -> bool {
 }
 
 fn is_thinking_block(block: &ContentBlock) -> bool {
-    block.is_type(ContentBlockType::Thinking) || block.is_type(ContentBlockType::RedactedThinking)
+    (block.is_type(ContentBlockType::Thinking) || block.is_type(ContentBlockType::RedactedThinking))
+        && !is_encrypted_reasoning_block(block)
 }
 
 fn is_raw_thinking_block(block: &Value) -> bool {
     matches!(
         raw_block_type(block),
         Some("thinking" | "redacted_thinking")
-    )
+    ) && !is_raw_encrypted_reasoning_block(block)
 }
 
 fn opens_with_thinking(message: &Recognized<Message>) -> bool {

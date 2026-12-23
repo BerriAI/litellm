@@ -38,10 +38,11 @@ use crate::{
         ANTHROPIC_BASE_URL_ENV, OauthHandling, OauthToken, complete_anthropic_url,
         drop_unpaired_advisor_blocks, existing_betas, get_api_key, get_auth_header,
         has_advisor_tool, has_anthropic_credential, is_anthropic_missing_leading_thinking_error,
-        is_anthropic_thinking_strip_error, is_anthropic_tool_use_id_pattern_error,
-        is_claude_strict_tools_rejection, is_tool_search_used, map_messages, merge_beta_headers,
-        messages_with_renamed_tool_use_ids, minted_oauth_environment,
-        optionally_handle_anthropic_oauth, requires_native_compaction_beta, strip_advisor_blocks,
+        is_anthropic_thinking_binding_mismatch_error, is_anthropic_thinking_strip_error,
+        is_anthropic_tool_use_id_pattern_error, is_claude_strict_tools_rejection,
+        is_tool_search_used, map_messages, merge_beta_headers, messages_with_renamed_tool_use_ids,
+        minted_oauth_environment, optionally_handle_anthropic_oauth,
+        requires_native_compaction_beta, strip_advisor_blocks,
         strip_encrypted_reasoning_blocks_restoring_redacted_data,
         strip_invalid_thinking_blocks_from_anthropic_messages_request, strip_raw_advisor_blocks,
         strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
@@ -317,7 +318,9 @@ pub fn should_retry_anthropic_messages_on_http_error(
             error_text,
             false,
         ) != *request_body;
-    strips_an_invalid_thinking_block || lost_leading_thinking_to_the_strip
+    let unbound_by_the_strip = context.thinking_stripped_by_an_earlier_retry
+        && is_anthropic_thinking_binding_mismatch_error(error_text);
+    strips_an_invalid_thinking_block || lost_leading_thinking_to_the_strip || unbound_by_the_strip
 }
 
 pub fn transform_anthropic_messages_request_on_http_error(
@@ -325,19 +328,30 @@ pub fn transform_anthropic_messages_request_on_http_error(
     error_text: &str,
     request_body: Value,
     final_retry: bool,
+    thinking_stripped_by_an_earlier_retry: bool,
 ) -> RetriedRequest {
     let mut reasons = Vec::new();
-    let mut body = if status == 400 && is_anthropic_missing_leading_thinking_error(error_text) {
+    let unbound_by_the_strip = status == 400
+        && thinking_stripped_by_an_earlier_retry
+        && is_anthropic_thinking_binding_mismatch_error(error_text);
+    let rejected_thinking =
+        unbound_by_the_strip || (status == 400 && is_anthropic_thinking_strip_error(error_text));
+    let turns_thinking_off = (status == 400
+        && is_anthropic_missing_leading_thinking_error(error_text))
+        || (final_retry
+            && rejected_thinking
+            && raw_final_turn_opens_with_thinking(request_body.get("messages")));
+    let mut body = if turns_thinking_off {
         reasons.push(RetryReason::ThinkingSignature);
         strip_thinking_blocks_from_anthropic_messages_request(without_clear_thinking_edits(
             request_body,
         ))
-    } else if status == 400 && is_anthropic_thinking_strip_error(error_text) {
+    } else if rejected_thinking {
         reasons.push(RetryReason::ThinkingSignature);
         strip_invalid_thinking_blocks_from_anthropic_messages_request(
             request_body,
             error_text,
-            final_retry,
+            final_retry || unbound_by_the_strip,
         )
     } else {
         request_body
@@ -380,6 +394,7 @@ pub fn retry_anthropic_messages_after_http_error(
                 error_text,
                 request_body.clone(),
                 context.final_http_error_retry,
+                context.thinking_stripped_by_an_earlier_retry,
             )
         },
     )
@@ -1910,6 +1925,7 @@ mod tests {
                     keeps_unsigned_thinking: false,
                     caller_final_turn_opens_with_thinking: false,
                     final_http_error_retry: false,
+                    thinking_stripped_by_an_earlier_retry: false,
                 }
             );
             return;
@@ -2612,6 +2628,7 @@ mod tests {
                     error_text,
                     body.clone(),
                     final_retry,
+                    false,
                 );
                 let expected = if stripped {
                     let body = if error_text.contains("must start with a thinking block") {
@@ -2739,7 +2756,7 @@ mod tests {
                     status, error_text, &body, &context,
                 );
                 let transformed = transform_anthropic_messages_request_on_http_error(
-                    status, error_text, body, false,
+                    status, error_text, body, false, false,
                 );
                 retried != case["retried"].as_bool().unwrap()
                     || transformed

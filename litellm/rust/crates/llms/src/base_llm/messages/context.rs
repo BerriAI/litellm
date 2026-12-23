@@ -207,6 +207,7 @@ pub struct MessagesTransformContext {
     pub keeps_unsigned_thinking: bool,
     pub caller_final_turn_opens_with_thinking: bool,
     pub final_http_error_retry: bool,
+    pub thinking_stripped_by_an_earlier_retry: bool,
 }
 impl MessagesTransformContext {
     pub fn new(capabilities: MessagesModelCapabilities, drop_params: bool) -> Self {
@@ -234,6 +235,7 @@ impl MessagesTransformContext {
             keeps_unsigned_thinking: false,
             caller_final_turn_opens_with_thinking: false,
             final_http_error_retry: false,
+            thinking_stripped_by_an_earlier_retry: false,
         }
     }
 

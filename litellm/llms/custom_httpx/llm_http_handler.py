@@ -3110,7 +3110,11 @@ class BaseLLMHTTPHandler:
                 )
                 hit_max_attempt = len(recovered_errors) + 1 == max_attempts
                 should_retry = provider_config.should_retry_anthropic_messages_on_http_error(
-                    e=e, litellm_params=litellm_params_dict, request_body=request_body, caller_messages=caller_messages
+                    e=e,
+                    litellm_params=litellm_params_dict,
+                    request_body=request_body,
+                    caller_messages=caller_messages,
+                    earlier_errors=recovered_errors,
                 )
                 if rebuild_body is None and (hit_max_attempt or not should_retry):
                     raise self._handle_error(e=e, provider_config=provider_config)
@@ -3136,10 +3140,14 @@ class BaseLLMHTTPHandler:
                             e=recovered_error,
                             request_data=request_body,
                             final_retry=recovered_index + 2 == max_attempts,
+                            earlier_errors=recovered_errors[:recovered_index],
                         )
                 else:
                     provider_config.transform_anthropic_messages_request_on_http_error(
-                        e=e, request_data=request_body, final_retry=len(recovered_errors) + 2 == max_attempts
+                        e=e,
+                        request_data=request_body,
+                        final_retry=len(recovered_errors) + 2 == max_attempts,
+                        earlier_errors=recovered_errors,
                     )
                     recovered_errors = (*recovered_errors, e)
                 headers, signed_json_body = await run_off_loop_if_aws(

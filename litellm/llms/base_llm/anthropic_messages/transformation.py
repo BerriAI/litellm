@@ -208,6 +208,7 @@ class BaseAnthropicMessagesConfig(ABC):
         litellm_params: Mapping[str, object],
         request_body: object = None,
         caller_messages: Sequence[object] = (),
+        earlier_errors: Sequence[httpx.HTTPStatusError] = (),
     ) -> bool:
         """
         When True, async_anthropic_messages_handler will transform the request body
@@ -215,12 +216,14 @@ class BaseAnthropicMessagesConfig(ABC):
         A binding-mismatch 400 is never retried, so the caller sees it and drops its own stale thinking.
         A final turn that must open with thinking is retried only when LiteLLM removed the
         thinking that opened that turn of ``caller_messages``, since otherwise the caller
-        sent it that way.
+        sent it that way, and a binding mismatch is retried only when it follows LiteLLM's
+        own removal of a rejected block in ``earlier_errors``.
         """
         from litellm.llms.anthropic.common_utils import (
             is_anthropic_missing_leading_thinking_error,
             is_anthropic_thinking_strip_error,
             is_anthropic_tool_use_id_pattern_error,
+            is_binding_mismatch_after_a_thinking_strip,
             is_claude_strict_tools_rejection,
             lost_the_thinking_that_opened_the_final_turn,
             messages_with_renamed_tool_use_ids,
@@ -258,20 +261,33 @@ class BaseAnthropicMessagesConfig(ABC):
             and body is not None
             and strips_invalid_thinking_block_from_anthropic_messages_request(body, error_text)
         )
-        return strips_an_invalid_thinking_block or lost_leading_thinking_to_the_strip
+        unbound_by_the_strip: Final = body is not None and is_binding_mismatch_after_a_thinking_strip(
+            error_text, (earlier.response.text for earlier in earlier_errors)
+        )
+        return strips_an_invalid_thinking_block or lost_leading_thinking_to_the_strip or unbound_by_the_strip
 
     def transform_anthropic_messages_request_on_http_error(
-        self, e: httpx.HTTPStatusError, request_data: dict[str, object], *, final_retry: bool = False
+        self,
+        e: httpx.HTTPStatusError,
+        request_data: dict[str, object],
+        *,
+        final_retry: bool = False,
+        earlier_errors: Sequence[httpx.HTTPStatusError] = (),
     ) -> dict[str, object]:
         """
         Mutates request_data in place when retrying after a recoverable HTTP error. The final retry removes
-        every thinking block, since a history with more invalid blocks than retries would otherwise end in a 400.
+        every thinking block, since a history with more invalid blocks than retries would otherwise end in a 400,
+        and also turns thinking off when that removes the thinking the final turn opens with, since no retry is
+        left for a provider that requires it. A binding mismatch after an earlier retry removed a rejected block also
+        removes every thinking block.
         """
         from litellm.llms.anthropic.common_utils import (
             drop_clear_thinking_edits,
+            final_turn_opens_with_thinking,
             is_anthropic_missing_leading_thinking_error,
             is_anthropic_thinking_strip_error,
             is_anthropic_tool_use_id_pattern_error,
+            is_binding_mismatch_after_a_thinking_strip,
             is_claude_strict_tools_rejection,
             messages_with_renamed_tool_use_ids,
             messages_without_invalid_thinking_blocks,
@@ -280,19 +296,23 @@ class BaseAnthropicMessagesConfig(ABC):
             warn_claude_strict_tools_dropped,
         )
 
-        lost_leading_thinking: Final = e.response.status_code == 400 and is_anthropic_missing_leading_thinking_error(
-            e.response.text
+        unbound_by_the_strip: Final = e.response.status_code == 400 and is_binding_mismatch_after_a_thinking_strip(
+            e.response.text, (earlier.response.text for earlier in earlier_errors)
         )
-        if lost_leading_thinking:
+        rejected_thinking: Final = unbound_by_the_strip or (
+            e.response.status_code == 400 and is_anthropic_thinking_strip_error(e.response.text)
+        )
+        turns_thinking_off: Final = (
+            e.response.status_code == 400 and is_anthropic_missing_leading_thinking_error(e.response.text)
+        ) or (final_retry and rejected_thinking and final_turn_opens_with_thinking(request_data.get("messages")))
+        if turns_thinking_off:
             drop_clear_thinking_edits(request_data)
             strip_thinking_blocks_from_anthropic_messages_request_dict(request_data)
         without_bad_thinking: Final = (
             messages_without_invalid_thinking_blocks(
-                request_data.get("messages"), e.response.text, every_block=final_retry
+                request_data.get("messages"), e.response.text, every_block=final_retry or unbound_by_the_strip
             )
-            if not lost_leading_thinking
-            and e.response.status_code == 400
-            and is_anthropic_thinking_strip_error(e.response.text)
+            if rejected_thinking and not turns_thinking_off
             else None
         )
         if without_bad_thinking is not None:

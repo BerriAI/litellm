@@ -485,6 +485,7 @@ async fn send_recovering<'a>(
     let mut attempt = 1;
     let mut send_attempt: usize = 0;
     let mut recovered: Vec<(u16, String)> = Vec::new();
+    let mut earlier_reasons: Vec<litellm_host::interceptors::RetryReason> = Vec::new();
     loop {
         send_attempt += 1;
         log_request_body(request.provider.as_str(), request.stream, &body);
@@ -620,7 +621,7 @@ async fn send_recovering<'a>(
                 failure.status,
                 &failure.text,
                 &body,
-                &retry_context(request.transform_context, attempt + 1),
+                &retry_context(request.transform_context, attempt + 1, &earlier_reasons),
             )
         };
         let Some(mut retried) = retried else {
@@ -629,6 +630,7 @@ async fn send_recovering<'a>(
         let failed_attempt = send_attempt;
         attempt += 1;
         recovered.push((failure.status, failure.text.clone()));
+        earlier_reasons.extend(retried.reasons.iter().cloned());
         let trigger = recovery_trigger(&retried.reasons);
         retried.recovered_error = Some(build_recovered_provider_error(
             failed_attempt,
@@ -718,9 +720,12 @@ fn build_recovered_provider_error(
 fn retry_context(
     context: MessagesTransformContext,
     retried_attempt: usize,
+    earlier_reasons: &[litellm_host::interceptors::RetryReason],
 ) -> MessagesTransformContext {
     MessagesTransformContext {
         final_http_error_retry: retried_attempt == MESSAGES_HTTP_ERROR_ATTEMPTS,
+        thinking_stripped_by_an_earlier_retry: earlier_reasons
+            .contains(&litellm_host::interceptors::RetryReason::ThinkingSignature),
         ..context
     }
 }
@@ -741,7 +746,11 @@ fn replayed_recoveries(
             *status,
             text,
             &replayed.body,
-            &retry_context(request.transform_context, retried_attempt),
+            &retry_context(
+                request.transform_context,
+                retried_attempt,
+                &replayed.reasons,
+            ),
         ) {
             Some(retried) => litellm_host::interceptors::RetriedRequest {
                 reasons: replayed

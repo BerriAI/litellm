@@ -6,7 +6,7 @@ import copy
 import json
 import os
 import re
-from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, filterfalse, takewhile
@@ -2409,7 +2409,8 @@ def _is_assistant(message: object) -> bool:
 def _opens_with_thinking(message: object) -> bool:
     fields: Final = as_str_mapping(message)
     content: Final = as_object_list(fields.get("content")) if fields is not None else None
-    return _is_thinking_block(next(iter(content or ()), None))
+    opener: Final = next(iter(content or ()), None)
+    return _is_thinking_block(opener) and not is_encrypted_reasoning_block(opener)
 
 
 def _final_turn_opens_with_thinking(messages: Sequence[object]) -> bool:
@@ -2417,10 +2418,12 @@ def _final_turn_opens_with_thinking(messages: Sequence[object]) -> bool:
     return _opens_with_thinking(next(filter(_is_assistant, reversed(final_turn)), None))
 
 
+def final_turn_opens_with_thinking(messages: object) -> bool:
+    return _final_turn_opens_with_thinking(as_object_list(messages) or ())
+
+
 def lost_the_thinking_that_opened_the_final_turn(caller_messages: Sequence[object], sent_messages: object) -> bool:
-    return _final_turn_opens_with_thinking(caller_messages) and not _final_turn_opens_with_thinking(
-        as_object_list(sent_messages) or ()
-    )
+    return _final_turn_opens_with_thinking(caller_messages) and not final_turn_opens_with_thinking(sent_messages)
 
 
 _ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: Final = re.compile(
@@ -2466,6 +2469,16 @@ def is_anthropic_thinking_strip_error(error_text: str) -> bool:
     """A binding mismatch goes back to the caller, since a strip mints thinking against a history it never sends."""
     return is_anthropic_invalid_thinking_block_error(error_text) and not is_anthropic_thinking_binding_mismatch_error(
         error_text
+    )
+
+
+def is_binding_mismatch_after_a_thinking_strip(error_text: str, earlier_error_texts: Iterable[str]) -> bool:
+    """
+    A binding mismatch that follows LiteLLM's own removal of a rejected block, such as a history whose system prompt
+    changed, so the later blocks LiteLLM kept were never valid for this request.
+    """
+    return is_anthropic_thinking_binding_mismatch_error(error_text) and any(
+        is_anthropic_thinking_strip_error(earlier) for earlier in earlier_error_texts
     )
 
 
