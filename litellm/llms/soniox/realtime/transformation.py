@@ -80,8 +80,8 @@ _SONIOX_CONTEXT: Final = TypeAdapter(SonioxContext)
 _MAX_CONTEXT_TOKENS: Final = 8_000
 _CONTEXT_REQUEST_TOKENS: Final = 32
 _CONTEXT_DROPPED: Final = (
-    f"Soniox realtime left out the session's prompt and context, since with any deployment context they pass "
-    f"Soniox's limit of {_MAX_CONTEXT_TOKENS} tokens"
+    f"Soniox realtime left out the session's prompt and context, since they would pass Soniox's limit of "
+    f"{_MAX_CONTEXT_TOKENS} context tokens"
 )
 _SETTINGS_RULE: Final = (
     "Soniox transcription settings need a string prompt, a context that is a string or an object with only general, "
@@ -782,6 +782,8 @@ class SonioxRealtimeConfig(BaseRealtimeConfig):
         parsed: Final = _parsed_session(update)
         if parsed.invalid and not self._drop_params:
             raise SonioxProtocolError(parsed.settings_notice())
+        if parsed.invalid:
+            verbose_logger.warning("Soniox realtime: %s", parsed.settings_notice())
         session: Final = _updated_session(self._started_session, parsed.options)
         if not _changes_session(self._started_session, session, started):
             return ()

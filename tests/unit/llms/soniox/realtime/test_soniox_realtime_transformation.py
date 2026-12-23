@@ -229,6 +229,19 @@ def test_drop_params_drops_only_the_malformed_session_transcription_setting_with
     assert _types(tuple(_started_events(config))) == ["session.created"]
 
 
+def test_drop_params_logs_a_malformed_setting_it_drops_from_a_later_session_update(caplog: pytest.LogCaptureFixture):
+    config: Final = SonioxRealtimeConfig(drop_params=True)
+    config.transform_realtime_request(_session_update({"transcription": {"enable_speaker_diarization": True}}), MODEL)
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        frames: Final = config.transform_realtime_request(
+            _session_update({"transcription": {"enable_speaker_diarization": "no"}}), MODEL
+        )
+
+    assert frames == ()
+    assert "left out enable_speaker_diarization" in caplog.text
+
+
 def test_a_malformed_setting_in_a_later_session_update_answers_an_error():
     config: Final = SonioxRealtimeConfig()
     config.transform_realtime_request(_session_update({"transcription": {"enable_speaker_diarization": True}}), MODEL)
