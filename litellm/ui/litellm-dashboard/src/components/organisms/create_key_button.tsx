@@ -10,6 +10,7 @@ import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { useTags } from "@/app/(dashboard)/hooks/tags/useTags";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useRefreshCurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrentUser";
 import useCan from "@/app/(dashboard)/hooks/useCan";
 import { parseTeamAdminEditableFields } from "@/components/team/teamAdminEditAccess";
 import { useQueryClient } from "@tanstack/react-query";
@@ -134,6 +135,7 @@ const GENERATE_KEY_EXCLUDED_FIELDS = [
   "tpm_limit",
   "rpm_limit",
   "tpd_limit",
+  "send_invite_email",
 ];
 const GENERATE_KEY_EXCLUDED_FIELDS_WITH_KEY = [...GENERATE_KEY_EXCLUDED_FIELDS, "key"];
 
@@ -337,6 +339,10 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   });
   const mountedForm = useMemo(() => ({ control: form.control, registry }), [form.control, registry]);
   const [isModalVisible, setIsModalVisible] = useState(false);
+  const refreshCurrentUser = useRefreshCurrentUser();
+  useEffect(() => {
+    if (isModalVisible) void refreshCurrentUser();
+  }, [isModalVisible, refreshCurrentUser]);
   const [apiKey, setApiKey] = useState(null);
   const [userModels, setUserModels] = useState<string[]>([]);
   const [modelsToPick, setModelsToPick] = useState<string[]>([]);
@@ -873,6 +879,29 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       }
     </MountedFormField>
   );
+  const ownerEmailField = (keyOwner === "you" || keyOwner === "another_user") && (
+    <MountedFormField
+      label={
+        <span>
+          {t("createKey.sendInviteEmail.label")}{" "}
+          <SimpleTooltip content={t("createKey.sendInviteEmail.tooltip")}>
+            <Info className="ml-1 inline size-3.5 align-text-bottom" />
+          </SimpleTooltip>
+        </span>
+      }
+      name="send_invite_email"
+      className="mt-4"
+    >
+      {(control) => (
+        <Switch
+          id={control.id}
+          checked={control.value === true}
+          onCheckedChange={control.onChange}
+          aria-describedby={control["aria-describedby"]}
+        />
+      )}
+    </MountedFormField>
+  );
 
   return (
     <div>
@@ -936,6 +965,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                 </Field>
 
                 {!ownerLimitedToTeamMembers && ownerField}
+                {!ownerLimitedToTeamMembers && ownerEmailField}
                 {keyOwner === "agent" && (
                   <div className="mt-4 p-4 bg-purple-50 border border-purple-200 rounded-md dark:bg-purple-950 dark:border-purple-800">
                     <div className="mb-3">
@@ -1007,6 +1037,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                   )}
                 </MountedFormField>
                 {ownerLimitedToTeamMembers && ownerField}
+                {ownerLimitedToTeamMembers && ownerEmailField}
                 <MountedFormField
                   label={
                     <span>
@@ -1133,7 +1164,11 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                         </SelectTrigger>
                         <SelectContent>
                           {keyTypeOptions.map((option) => (
-                            <SelectItem key={option.value} value={option.value}>
+                            <SelectItem
+                              key={option.value}
+                              value={option.value}
+                              disabled={option.value === "management" && !isProxyAdminRole(userRole ?? "")}
+                            >
                               <div className="py-1">
                                 <div className="font-medium">{option.label}</div>
                                 <div className="mt-0.5 text-[11px] text-muted-foreground">{option.hint}</div>
@@ -2099,6 +2134,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
               possibleUIRoles={possibleUIRoles}
               onUserCreated={handleUserCreated}
               isEmbedded={true}
+              premiumUser={premiumUser === true}
             />
           </DialogContent>
         </Dialog>

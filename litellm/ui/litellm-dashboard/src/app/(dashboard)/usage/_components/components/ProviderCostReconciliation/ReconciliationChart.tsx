@@ -15,8 +15,7 @@ import { CAPTURE_RATE_PROVIDER_NAMES, formatUsd, type CaptureRateProvider, type 
 const PROVIDER_COLORS: Record<CaptureRateProvider, string> = {
   openai: "#bfdbfe",
   bedrock: "#2563eb",
-  azure: "#60a5fa",
-  vertex_ai: "#1e3a8a",
+  anthropic: "#93c5fd",
 };
 const BILLED_COLOR = "#f59e0b";
 const TRACKED_MORE_COLOR = "#16a34a";

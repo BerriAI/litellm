@@ -5,6 +5,7 @@ import { lensEntityHref } from "@/components/lens/entityLinks";
 import { useUrlTab } from "@/hooks/useUrlTab";
 import ResourceActivity from "@/components/UsagePage/ResourceActivity";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useRefreshCurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrentUser";
 import { useModelAccessGroupNames } from "@/app/(dashboard)/hooks/models/useModels";
 import { useProjects } from "@/app/(dashboard)/hooks/projects/useProjects";
 import { useApplyUserBudgetToTeamKeys } from "@/app/(dashboard)/hooks/uiSettings/useApplyUserBudgetToTeamKeys";
@@ -74,6 +75,7 @@ import { inheritedBudgetGates, keyOwnerBudgetSource, teamMemberBudgetGate } from
 import { KeyEditView } from "./key_edit_view";
 import { keyOrganizationId } from "./keyEditFieldNormalizers";
 import { isTeamAdminEditingMemberKey, teamAdminMemberKeyPayload } from "./teamAdminMemberKeyPayload";
+import { storedKeyAliases } from "./keyAliasesPayload";
 
 export function keyStatusOf(state: { blocked: boolean; overBudget: boolean; expired: boolean }): KeyStatus {
   if (state.blocked) return "blocked";
@@ -139,6 +141,10 @@ export default function KeyInfoView({
   const { data: allMcpServers } = useMCPServers();
   const { data: allMcpToolsets } = useMCPToolsets();
   const [isEditing, setIsEditing] = useState(false);
+  const refreshCurrentUser = useRefreshCurrentUser();
+  useEffect(() => {
+    if (isEditing) void refreshCurrentUser();
+  }, [isEditing, refreshCurrentUser]);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [isRegenerateModalOpen, setIsRegenerateModalOpen] = useState(false);
@@ -651,6 +657,7 @@ export default function KeyInfoView({
     currentKeyData.created_by_user?.user_email ||
     currentKeyData.created_by ||
     "";
+  const modelAliasEntries = Object.entries(storedKeyAliases(currentKeyData.aliases));
 
   return (
     <div className="h-full w-full overflow-y-auto p-4 sm:p-6">
@@ -900,6 +907,7 @@ export default function KeyInfoView({
                     userRole={userRole}
                     premiumUser={premiumUser}
                     editingMemberKeyAsTeamAdmin={editingMemberKeyAsTeamAdmin}
+                    isViewOnly={isViewOnly}
                   />
                 ) : (
                   <div className="space-y-4">
@@ -1048,6 +1056,25 @@ export default function KeyInfoView({
                         </div>
                       </div>
                     )}
+
+                    <div data-testid="key-model-aliases">
+                      <p className="text-sm font-medium">{t("keyDetail.keyInfoView.settings.modelAliases")}</p>
+                      {modelAliasEntries.length > 0 ? (
+                        <div className="mt-1 space-y-1">
+                          {modelAliasEntries.map(([alias, target]) => (
+                            <div key={alias} className="text-sm">
+                              <span className="font-mono">{alias}</span>
+                              <span className="text-muted-foreground">{" -> "}</span>
+                              <span className="font-mono">{target}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-muted-foreground">
+                          {t("keyDetail.keyInfoView.settings.noModelAliases")}
+                        </div>
+                      )}
+                    </div>
 
                     <div>
                       <p className="text-sm font-medium">{t("keyDetail.keyInfoView.settings.tags")}</p>

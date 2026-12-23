@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     without_server_streaming_classification,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.proxy._types import CallTypes, UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks, LoggingOnlyScope, Mode
 from litellm.types.utils import (
@@ -4731,3 +4732,86 @@ def test_responses_guardrail_messages_name_namespaced_calls_by_their_full_name()
     assert [call["function"]["name"] for call in tool_calls] == [
         "mcp__codex_apps__github_enterprise_connector_prod__search_issues_in_repository"
     ]
+
+
+def test_responses_guardrail_messages_leave_out_a_resent_gemini_web_search() -> None:
+    data: Final = {
+        "input": [
+            {"type": "message", "role": "user", "content": "find a fruit tree"},
+            *(search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon tree"])),
+            {"type": "message", "role": "user", "content": "thanks"},
+        ]
+    }
+
+    messages: Final = CustomGuardrail(guardrail_name="g").get_guardrails_messages_for_call_type(
+        call_type=CallTypes.aresponses, data=data
+    )
+
+    assert [message.get("content") for message in messages] == ["find a fruit tree", "thanks"]
+
+
+@pytest.mark.parametrize("call_type", [CallTypes.embedding, CallTypes.aembedding])
+@pytest.mark.parametrize(
+    ("embedding_input", "expected_texts"),
+    [
+        ("hello", ["hello"]),
+        (["first", "second"], ["first", "second"]),
+        ([{"type": "text", "text": "block"}, ["grouped", [1, 2]]], ["block", "grouped"]),
+    ],
+    ids=["string", "batch", "text-block-and-group"],
+)
+def test_embedding_guardrail_messages_carry_every_input_text(
+    call_type: CallTypes, embedding_input: object, expected_texts: list[str]
+) -> None:
+    messages: Final = CustomGuardrail(guardrail_name="g").get_guardrails_messages_for_call_type(
+        call_type=call_type, data={"input": embedding_input}
+    )
+
+    assert messages is not None
+    assert [message["role"] for message in messages] == ["user"]
+    assert [part["text"] for part in messages[0]["content"]] == expected_texts
+
+
+@pytest.mark.parametrize("call_type", [CallTypes.embedding, CallTypes.aembedding])
+@pytest.mark.parametrize("embedding_input", [None, [1, 2], [[1, 2], [3]]], ids=["missing", "tokens", "token-batch"])
+def test_embedding_guardrail_messages_are_absent_without_input_text(
+    call_type: CallTypes, embedding_input: object
+) -> None:
+    messages: Final = CustomGuardrail(guardrail_name="g").get_guardrails_messages_for_call_type(
+        call_type=call_type, data={"input": embedding_input}
+    )
+
+    assert messages is None
+
+
+@pytest.mark.parametrize(
+    ("earlier_recorded", "later_recorded", "billed_on_failure"),
+    ((True, True, 0.03), (True, False, 0.0), (False, True, 0.0), (False, False, 0.0)),
+)
+def test_folded_scans_stay_billable_on_a_failed_request_only_when_the_proxy_recorded_both(
+    earlier_recorded: bool, later_recorded: bool, billed_on_failure: float
+):
+    from litellm.cost.shared.guardrail_cost import guardrail_information_cost, proxy_recorded, proxy_recorded_entries
+    from litellm.integrations.custom_guardrail import fold_guardrail_log_entries
+    from litellm.types.utils import StandardLoggingGuardrailInformation
+
+    def scan(recorded: bool, cost: float) -> StandardLoggingGuardrailInformation:
+        entry: Final = StandardLoggingGuardrailInformation(
+            guardrail_name="scan",
+            guardrail_status="success",
+            guardrail_usage={"units": 1},
+            guardrail_cost=cost,
+            guardrail_cost_by_unit={"units": cost},
+        )
+        return proxy_recorded(entry) if recorded else entry
+
+    earlier: Final = scan(earlier_recorded, 0.01)
+    later: Final = scan(later_recorded, 0.02)
+    request_data: Final = {"metadata": {"standard_logging_guardrail_information": [earlier, later]}}
+
+    folded: Final = fold_guardrail_log_entries(request_data, earlier, later)
+
+    logged: Final = request_data["metadata"]["standard_logging_guardrail_information"]
+    assert logged == [folded] and logged[0] is folded, logged
+    assert folded["guardrail_cost"] == pytest.approx(0.03), folded
+    assert guardrail_information_cost(proxy_recorded_entries(logged)) == pytest.approx(billed_on_failure), logged

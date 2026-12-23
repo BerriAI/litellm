@@ -9,8 +9,6 @@ from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Final
 
-from redis.exceptions import RedisError
-
 from litellm._logging import verbose_router_logger
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.constants import KUBERNETES_POD_ATTEMPT_TTL_SECONDS, KUBERNETES_POD_SESSION_TTL_SECONDS
@@ -88,6 +86,8 @@ def _script_result(value: object) -> int | PodReservationFailure:
 def _sync_eval(
     redis: RedisCache, script: str, keys: Sequence[str], args: Sequence[str | int]
 ) -> int | PodReservationFailure:
+    from redis.exceptions import RedisError
+
     try:
         result: Final = redis.run_sync_script(script, keys, args)
     except NotImplementedError as error:
@@ -213,6 +213,8 @@ class RouterPodSessionStore:
         keys: Final = self._keys(pool, session, ips)
         if redis is None:
             return self._reserve_local(keys, ips, session, retry, attempt)
+        from redis.exceptions import RedisError
+
         try:
             index: Final = await redis.async_register_script(_RESERVE)(keys, self._args(session, retry, attempt))
         except (RedisError, RedisCircuitBreakerOpenError) as error:

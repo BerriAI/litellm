@@ -68,6 +68,49 @@ async def test_router_video_uses_configured_deployment_price(
     assert upstream.call_count == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_params", "billed_seconds"),
+    [
+        ({"duration": 3, "num_samples": 1}, 3),
+        ({"duration": 3, "num_samples": 2}, 6),
+        ({"seconds": "4", "num_samples": 4}, 16),
+        (
+            {"duration": 3},
+            3 * fal_video_module._MIRELO_DEFAULT_NUM_SAMPLES,
+        ),
+    ],
+)
+async def test_mirelo_spend_covers_every_sample(
+    monkeypatch: pytest.MonkeyPatch, request_params: dict[str, object], billed_seconds: float
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    router: Final = litellm.Router(
+        num_retries=0,
+        model_list=[
+            {
+                "model_name": "sound-effects",
+                "litellm_params": {
+                    "model": "fal_ai/mirelo-ai/sfx2.0/video-to-video",
+                    "api_key": "synthetic-fal-key",
+                    "output_cost_per_second": 0.5,
+                },
+            }
+        ],
+    )
+    with respx.mock:
+        upstream: Final = respx.post("https://queue.fal.run/mirelo-ai/sfx2.0/video-to-video").mock(
+            return_value=httpx.Response(200, json={"request_id": "sampled-clip"})
+        )
+        video: Final = await router.avideo_generation(model="sound-effects", prompt="clip", **request_params)
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert {"duration", "num_samples"} & sent.keys() == {
+        "duration" if key == "seconds" else key for key in request_params
+    }, sent
+    assert video._hidden_params["response_cost"] == pytest.approx(0.5 * billed_seconds)
+
+
 @pytest.mark.parametrize("drop_params", [False, True])
 @pytest.mark.parametrize(
     "model",
@@ -1077,3 +1120,106 @@ def test_first_class_video_fields_are_rejected_or_dropped(field: str) -> None:
     assert config.map_openai_params({field: 1}, "video-model", True) == config.map_openai_params(
         {}, "video-model", True
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "request_params", "expected_body", "expected_usage", "expected_cost"),
+    [
+        (
+            "tbc/mischief/mischief-1/image-to-video",
+            {"seconds": "5", "size": "480p"},
+            {"duration": 5, "resolution": "480p"},
+            {"duration_seconds": 5.0, "video_resolution": "480p"},
+            5 * 0.25,
+        ),
+        (
+            "tbc/mischief/mischief-1/image-to-video",
+            {"seconds": "3", "size": "1280x720"},
+            {"duration": 3, "resolution": "720p"},
+            {"duration_seconds": 3.0, "video_resolution": "720p"},
+            3 * 0.5,
+        ),
+        (
+            "tbc/mischief-1/image-to-video",
+            {},
+            {"duration": 5},
+            {"duration_seconds": 5.0, "video_resolution": "720p"},
+            5 * 0.5,
+        ),
+        (
+            "tbc/mischief/mischief-2/image-to-video",
+            {"seconds": "10", "size": "1280x720"},
+            {"duration": 10, "aspect_ratio": "16:9"},
+            {"duration_seconds": 10.0, "video_resolution": "768p"},
+            10 * 0.75,
+        ),
+        (
+            "tbc/mischief/mischief-2/image-to-video",
+            {"size": "768x1344"},
+            {"duration": 5, "aspect_ratio": "9:16"},
+            {"duration_seconds": 5.0, "video_resolution": "768p"},
+            5 * 0.75,
+        ),
+        (
+            "tbc/mischief/mischief-2/image-to-video",
+            {"size": "720p"},
+            {"duration": 5},
+            {"duration_seconds": 5.0, "video_resolution": "768p"},
+            5 * 0.75,
+        ),
+        (
+            "tbc/mischief/mischief-1/image-to-video",
+            {"seconds": "auto", "size": "480p"},
+            {"duration": 5, "resolution": "480p"},
+            {"duration_seconds": 5.0, "video_resolution": "480p"},
+            5 * 0.25,
+        ),
+        (
+            "tbc/mischief/mischief-2/image-to-video",
+            {"seconds": "auto"},
+            {"duration": 5},
+            {"duration_seconds": 5.0, "video_resolution": "768p"},
+            5 * 0.75,
+        ),
+    ],
+)
+# Fal facts these cases rely on, read 2026-12-23
+# https://fal.ai/models/tbc/mischief/mischief-1/image-to-video/llms.txt
+#   duration is the integer 3 or 5 and defaults to 5, resolution is 480p or 720p and defaults to 720p
+# https://fal.ai/models/tbc/mischief/mischief-2/image-to-video/llms.txt
+#   duration is the integer 5, 10 or 15 and defaults to 5, there is no resolution field, output is 768p
+async def test_mischief_sends_only_fields_fal_accepts_and_bills_the_clip_fal_renders(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    request_params: dict[str, str],
+    expected_body: dict[str, object],
+    expected_usage: dict[str, object],
+    expected_cost: float,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    image_url: Final = "https://example.com/first-frame.png"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "mischief-clip",
+                "litellm_params": {"model": f"fal_ai/{model}", "api_key": "synthetic-fal-key"},
+                "model_info": {
+                    "output_cost_per_second": 1.0,
+                    "output_cost_per_second_480p": 0.25,
+                    "output_cost_per_second_720p": 0.5,
+                    "output_cost_per_second_768p": 0.75,
+                },
+            }
+        ]
+    )
+    with respx.mock:
+        upstream: Final = respx.post(f"https://queue.fal.run/{model}").respond(200, json={"request_id": "mischief"})
+        video: Final = await router.avideo_generation(
+            model="mischief-clip", prompt="clip", input_reference=image_url, **request_params
+        )
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert sent == {"prompt": "clip", "image_url": image_url, **expected_body}, sent
+    assert video.usage == expected_usage
+    assert video._hidden_params["response_cost"] == pytest.approx(expected_cost)

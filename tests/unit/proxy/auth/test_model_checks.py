@@ -1,4 +1,5 @@
 import itertools
+import json
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from typing import Final
@@ -10,6 +11,9 @@ import respx
 
 import litellm
 from litellm import Router
+from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
+from litellm.proxy.auth.model_checks import _under_wildcard_prefix, get_known_models_from_wildcard
+from litellm.types.utils import is_decisions_model_mode
 from litellm.utils import AZURE_MODEL_PLACEHOLDER
 
 
@@ -3080,6 +3084,360 @@ def test_partial_alias_over_a_pinned_catch_all_asks_the_provider_for_its_models_
     assert models_route.call_count == 1
 
 
+_SERVER_API_BASE: Final = "https://openai-compatible-listing.example/v1"
+_SERVED_ORG_ID: Final = "openai/gpt-oss-20b"
+_SERVED_HUB_ID: Final = "Qwen/Qwen3-8B"
+
+
+def _chat_completion_echoing_the_model(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-listing",
+            "object": "chat.completion",
+            "created": 1,
+            "model": json.loads(request.content)["model"],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+
+@pytest.fixture
+def openai_compatible_server() -> Generator[respx.MockRouter, None, None]:
+    from litellm.utils import _model_cache
+
+    _model_cache.flush_cache()
+    with respx.mock(base_url=_SERVER_API_BASE, assert_all_called=False) as server:
+        server.get("/models").mock(
+            return_value=httpx.Response(200, json={"data": [{"id": _SERVED_ORG_ID}, {"id": _SERVED_HUB_ID}]})
+        )
+        server.post("/chat/completions", name="chat").mock(side_effect=_chat_completion_echoing_the_model)
+        yield server
+    _model_cache.flush_cache()
+
+
+def _wildcard_router(
+    model_name: str,
+    deployment_model: str,
+    custom_llm_provider: str | None = None,
+    check_provider_endpoint: bool | None = None,
+) -> "Router":
+    from litellm import Router
+
+    optional_params: Final = {
+        "custom_llm_provider": custom_llm_provider,
+        "check_provider_endpoint": check_provider_endpoint,
+    }
+    litellm_params: Final = {"model": deployment_model, "api_base": _SERVER_API_BASE, "api_key": "<API_KEY>"} | {
+        key: value for key, value in optional_params.items() if value is not None
+    }
+    return Router(model_list=[{"model_name": model_name, "litellm_params": litellm_params}])
+
+
+def _v1_models(router: "Router", model_name: str) -> list[str]:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    return get_complete_model_list(
+        key_models=[],
+        team_models=[],
+        proxy_model_list=[model_name],
+        user_model=None,
+        infer_model_from_keys=False,
+        llm_router=router,
+    )
+
+
+def _model_the_server_received(router: "Router", server: respx.MockRouter, listed_id: str) -> str:
+    router.completion(model=listed_id, messages=[{"role": "user", "content": "hi"}])
+    return json.loads(server["chat"].calls.last.request.content)["model"]
+
+
+@pytest.mark.parametrize(
+    ("model_name", "deployment_model", "served_id_by_listed_id"),
+    [
+        pytest.param(
+            "openai/*",
+            "openai/*",
+            {"openai/openai/gpt-oss-20b": _SERVED_ORG_ID, "openai/Qwen/Qwen3-8B": _SERVED_HUB_ID},
+            id="provider-wildcard",
+        ),
+        pytest.param(
+            "vllm-box/*",
+            "openai/*",
+            {"vllm-box/openai/gpt-oss-20b": _SERVED_ORG_ID, "vllm-box/Qwen/Qwen3-8B": _SERVED_HUB_ID},
+            id="custom-prefix-wildcard",
+        ),
+        pytest.param(
+            "openai/openai/gpt-oss-*",
+            "openai/openai/gpt-oss-*",
+            {"openai/openai/gpt-oss-20b": _SERVED_ORG_ID},
+            id="partial-wildcard-over-an-org-id",
+        ),
+        pytest.param(
+            "baseten/*",
+            "baseten/*",
+            {"baseten/openai/gpt-oss-20b": _SERVED_ORG_ID, "baseten/Qwen/Qwen3-8B": _SERVED_HUB_ID},
+            id="provider-whose-listing-adds-its-own-prefix",
+        ),
+        pytest.param(
+            "hosted_vllm/*",
+            "hosted_vllm/*",
+            {"hosted_vllm/openai/gpt-oss-20b": _SERVED_ORG_ID, "hosted_vllm/Qwen/Qwen3-8B": _SERVED_HUB_ID},
+            id="hosted-vllm-wildcard",
+        ),
+        pytest.param(
+            "openai/*",
+            "hosted_vllm/*",
+            {"openai/openai/gpt-oss-20b": _SERVED_ORG_ID, "openai/Qwen/Qwen3-8B": _SERVED_HUB_ID},
+            id="alias-over-hosted-vllm-named-like-a-served-org",
+        ),
+        pytest.param(
+            "Qwen/*",
+            "hosted_vllm/*",
+            {"Qwen/openai/gpt-oss-20b": _SERVED_ORG_ID, "Qwen/Qwen/Qwen3-8B": _SERVED_HUB_ID},
+            id="alias-over-hosted-vllm-named-like-a-served-hub-org",
+        ),
+    ],
+)
+def test_every_id_a_live_listing_lists_reaches_the_id_the_server_serves(
+    openai_compatible_server: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    deployment_model: str,
+    served_id_by_listed_id: dict[str, str],
+) -> None:
+    import litellm
+    from litellm.proxy.auth.model_checks import expand_wildcard_deployments_for_model_info
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    router: Final = _wildcard_router(model_name, deployment_model)
+    v1_models: Final = _v1_models(router, model_name)
+    model_info_names: Final = [
+        str(row["model_name"])
+        for row in expand_wildcard_deployments_for_model_info(
+            [dict(deployment) for deployment in router.registry().deployments() or []], router
+        )
+    ]
+
+    assert {
+        listed_id: _model_the_server_received(router, openai_compatible_server, listed_id) for listed_id in v1_models
+    } == served_id_by_listed_id
+    assert sorted(model_info_names) == sorted(v1_models)
+
+
+@pytest.mark.parametrize(
+    ("model_name", "served_id_by_listed_id"),
+    [
+        pytest.param(
+            "openai/*",
+            {"openai/openai/openai/gpt-oss-20b": _SERVED_ORG_ID, "openai/Qwen/Qwen3-8B": _SERVED_HUB_ID},
+            id="provider-name",
+        ),
+        pytest.param(
+            "vllm-box/*",
+            {"vllm-box/openai/openai/gpt-oss-20b": _SERVED_ORG_ID, "vllm-box/Qwen/Qwen3-8B": _SERVED_HUB_ID},
+            id="custom-prefix-name",
+        ),
+        pytest.param(
+            "my-*",
+            {"my-openai/openai/gpt-oss-20b": _SERVED_ORG_ID, "my-Qwen/Qwen3-8B": _SERVED_HUB_ID},
+            id="slashless-name",
+        ),
+        pytest.param(
+            "team/gpt-*",
+            {"team/gpt-openai/openai/gpt-oss-20b": _SERVED_ORG_ID, "team/gpt-Qwen/Qwen3-8B": _SERVED_HUB_ID},
+            id="partial-name",
+        ),
+    ],
+)
+def test_every_id_a_catch_all_pinned_to_a_live_listing_lists_reaches_the_id_the_server_serves(
+    openai_compatible_server: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    served_id_by_listed_id: dict[str, str],
+) -> None:
+    import litellm
+    from litellm.proxy.auth.model_checks import expand_wildcard_deployments_for_model_info
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "<API_KEY>")
+    router: Final = _wildcard_router(model_name, "*", custom_llm_provider="openai")
+    v1_models: Final = _v1_models(router, model_name)
+    model_info_names: Final = [
+        str(row["model_name"])
+        for row in expand_wildcard_deployments_for_model_info(
+            [dict(deployment) for deployment in router.registry().deployments() or []], router
+        )
+    ]
+
+    assert {
+        listed_id: _model_the_server_received(router, openai_compatible_server, listed_id) for listed_id in v1_models
+    } == served_id_by_listed_id
+    assert sorted(model_info_names) == sorted(v1_models)
+
+
+@pytest.mark.parametrize(
+    ("model_name", "pinned_provider", "catalog_id", "listed_id"),
+    [
+        pytest.param(
+            "my-*",
+            "gemini",
+            "gemini/gemini-pinned-static-9",
+            "my-gemini-pinned-static-9",
+            id="slashless-name",
+        ),
+        pytest.param(
+            "gemini/*",
+            "gemini",
+            "gemini/gemini-pinned-static-9",
+            "gemini/gemini-pinned-static-9",
+            id="provider-name",
+        ),
+        pytest.param(
+            "my-*",
+            "groq",
+            "groq/openai/pinned-static-oss-9",
+            "my-openai/pinned-static-oss-9",
+            id="catalog-id-with-an-org",
+        ),
+    ],
+)
+def test_a_catch_all_pinned_to_a_static_catalog_keeps_listing_catalog_ids_without_the_provider_prefix(
+    monkeypatch: pytest.MonkeyPatch, model_name: str, pinned_provider: str, catalog_id: str, listed_id: str
+) -> None:
+    import litellm
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import expand_wildcard_deployments_for_model_info
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-pinned-static-catalog")
+    router: Final = Router(
+        model_list=[
+            {"model_name": model_name, "litellm_params": {"model": "*", "custom_llm_provider": pinned_provider}}
+        ]
+    )
+    catalog_model: Final = catalog_id.rsplit("/", 1)[-1]
+    with _registered_chat_models({catalog_id: pinned_provider}):
+        v1_models: Final = _v1_models(router, model_name)
+        model_info_names: Final = [
+            str(row["model_name"])
+            for row in expand_wildcard_deployments_for_model_info(
+                [dict(deployment) for deployment in router.registry().deployments() or []], router
+            )
+        ]
+
+    assert [listed for listed in v1_models if listed.endswith(catalog_model)] == [listed_id]
+    assert [listed for listed in model_info_names if listed.endswith(catalog_model)] == [listed_id]
+
+
+@pytest.mark.parametrize(("model_name", "listed_org_id"), [("vllm/*", "vllm/gpt-oss-20b"), ("*", "gpt-oss-20b")])
+def test_a_custom_llm_provider_that_keeps_the_deployment_prefix_lists_only_ids_that_reach_a_served_model(
+    openai_compatible_server: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, model_name: str, listed_org_id: str
+) -> None:
+    import litellm
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    router: Final = _wildcard_router(model_name, "openai/*", custom_llm_provider="hosted_vllm")
+
+    assert {
+        listed_id: _model_the_server_received(router, openai_compatible_server, listed_id)
+        for listed_id in _v1_models(router, model_name)
+    } == {listed_org_id: _SERVED_ORG_ID}
+
+
+def test_a_static_catalog_id_stored_with_the_provider_prefix_still_lists_and_reaches_its_model(
+    openai_compatible_server: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    catalog_id: Final = "openai/static-catalog-listing-model"
+    router: Final = _wildcard_router("openai/*", "openai/*")
+    with _registered_chat_models({catalog_id: "openai"}):
+        v1_models: Final = _v1_models(router, "openai/*")
+
+    assert catalog_id in v1_models
+    assert _model_the_server_received(router, openai_compatible_server, catalog_id) == catalog_id.removeprefix(
+        "openai/"
+    )
+
+
+def test_a_catch_all_over_a_live_listing_keeps_listing_an_org_id_that_reaches_the_served_model(
+    openai_compatible_server: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm
+    from litellm.proxy.auth.model_checks import expand_wildcard_deployments_for_model_info
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    router: Final = _wildcard_router("*", "openai/*")
+    v1_models: Final = _v1_models(router, "*")
+    model_info_names: Final = [
+        str(row["model_name"])
+        for row in expand_wildcard_deployments_for_model_info(
+            [dict(deployment) for deployment in router.get_model_list() or []], router
+        )
+    ]
+
+    assert _SERVED_ORG_ID in v1_models
+    assert _SERVED_ORG_ID in model_info_names
+    assert _model_the_server_received(router, openai_compatible_server, _SERVED_ORG_ID) == _SERVED_ORG_ID
+
+
+def test_a_deployment_that_turns_on_its_own_live_listing_lists_ids_that_reach_the_served_models(
+    openai_compatible_server: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    router: Final = _wildcard_router("openai/*", "openai/*", check_provider_endpoint=True)
+
+    assert {
+        listed_id: _model_the_server_received(router, openai_compatible_server, listed_id)
+        for listed_id in _v1_models(router, "openai/*")
+    } == {"openai/openai/gpt-oss-20b": _SERVED_ORG_ID, "openai/Qwen/Qwen3-8B": _SERVED_HUB_ID}
+
+
+def test_a_deployment_that_turns_off_the_global_live_listing_keeps_its_static_catalog_ids(
+    openai_compatible_server: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    catalog_id: Final = "openai/static-catalog-listing-model"
+    router: Final = _wildcard_router("openai/*", "openai/*", check_provider_endpoint=False)
+    with _registered_chat_models({catalog_id: "openai"}):
+        v1_models: Final = _v1_models(router, "openai/*")
+
+    assert catalog_id in v1_models
+    assert _model_the_server_received(router, openai_compatible_server, catalog_id) == catalog_id.removeprefix(
+        "openai/"
+    )
+
+
+@pytest.mark.usefixtures("openai_compatible_server")
+@pytest.mark.parametrize("key_model", ["openai/gpt-*", "openai/zz-*"])
+def test_a_keys_wildcard_no_deployment_serves_lists_no_name_the_live_listing_lacks(
+    monkeypatch: pytest.MonkeyPatch, key_model: str
+) -> None:
+    import litellm
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    monkeypatch.setenv("OPENAI_API_BASE", _SERVER_API_BASE)
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    key_listing: Final = get_complete_model_list(
+        key_models=[key_model],
+        team_models=[],
+        proxy_model_list=["bt/*"],
+        user_model=None,
+        infer_model_from_keys=False,
+        llm_router=_wildcard_router("bt/*", "openai/*"),
+    )
+
+    assert key_listing == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "requested_model, token_aliases",
@@ -3219,3 +3577,26 @@ def test_deployment_check_provider_endpoint_false_overrides_global_flag(
 
     assert listed == []
     assert not models_route.called
+
+
+def test_provider_wildcard_lists_every_decision_model_the_cost_map_prices(local_model_cost_map: None) -> None:
+    decision_models: Final = {
+        (str(row["litellm_provider"]), model)
+        for model, row in litellm.model_cost.items()
+        if (is_decisions_model_mode(row.get("mode")) or "/v1/decisions" in row.get("supported_endpoints", ()))
+        and not is_hidden_as_retired(row)
+        and str(row["litellm_provider"]) != "azure"
+    }
+    assert decision_models, "the bundled cost map prices no decision model"
+    listed_by_wildcard: Final = {
+        provider: frozenset(get_known_models_from_wildcard(f"{provider}/*"))
+        for provider in {provider for provider, _model in decision_models}
+    }
+
+    unlisted: Final = sorted(
+        (provider, model)
+        for provider, model in decision_models
+        if _under_wildcard_prefix(model, provider, provider) not in listed_by_wildcard[provider]
+    )
+
+    assert unlisted == [], f"`<provider>/*` does not list these decision models: {unlisted}"
