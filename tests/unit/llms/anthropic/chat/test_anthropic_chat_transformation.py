@@ -2720,6 +2720,23 @@ def test_anthropic_chat_request_keeps_an_effort_level_the_name_supports_over_a_n
     assert result.get("output_config") == {"effort": "xhigh"}
 
 
+def test_anthropic_chat_request_drop_params_drops_an_effort_the_name_disables_despite_a_capable_base_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.register_model({"claude-house-noeffort": {**_PRICES_ONLY_ROW, "supports_output_config": False}})
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-house-noeffort",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "low"}},
+        litellm_params={"drop_params": True, "base_model": "claude-sonnet-4-6"},
+        headers={},
+    )
+
+    assert result.get("output_config") is None
+
+
 def test_anthropic_drop_params_strips_output_config_for_pre_4_5_models():
     """``drop_params=True`` strips unsupported ``output_config`` for pre-4.5 models."""
     config = AnthropicConfig()
