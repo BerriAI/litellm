@@ -32,6 +32,8 @@ interface OAuthFlowStatus {
   status: string;
   error: string | null;
   tokenResponse: { access_token?: string; expires_in?: number } | null;
+  /** Shown beside Authorize: what signing in would cost. */
+  notice?: string;
 }
 
 interface OAuthFormFieldsProps {
@@ -423,6 +425,7 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
                       : t("mcpServers.oauthFormFields.interactive.authorize.start")}
                 </Button>
               </ControlPlaneActionTooltip>
+              {oauthFlow.notice && <p className="text-sm text-warning">{oauthFlow.notice}</p>}
               {oauthFlow.error && <p className="text-sm text-destructive">{oauthFlow.error}</p>}
               {oauthFlow.status === "success" && oauthFlow.tokenResponse?.access_token && (
                 <p className="text-sm text-success">

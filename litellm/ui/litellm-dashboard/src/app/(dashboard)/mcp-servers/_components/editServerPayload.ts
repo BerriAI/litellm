@@ -16,6 +16,7 @@ import {
 } from "@/components/mcp_tools/types";
 import { AUTH_TYPES_REQUIRING_CREDENTIALS, reduceStaticHeaders } from "./createServerPayload";
 import { TOOL_DISPLAY_NAME_PATTERN, normalizeEnvVars } from "./utils";
+import type { AuthProfileInput } from "./AuthProfileEditor";
 
 export type MCPAccessGroupValue = string | { readonly name?: string };
 
@@ -75,6 +76,7 @@ export interface EditServerPayload {
 }
 
 export interface EditServerUiState {
+  readonly additionalAuth?: readonly AuthProfileInput[];
   readonly dcrClient?: McpDcrCredentials | null;
   readonly mcpServer: MCPServer;
   readonly logoUrl: string | undefined;
@@ -429,6 +431,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
       ? { token_validation: tokenValidation.value }
       : {}),
     ...credentialsEntry,
+    ...(ui.additionalAuth && { additional_auth: ui.additionalAuth }),
   };
 
   return { kind: "ok", payload };

@@ -114,6 +114,11 @@ describe("MCPServerEdit that shows the whole server", () => {
     expect(await saveAndReadBody()).toEqual({ ...FULL_BODY, ...changes });
   });
 
+  it("offers the account editor", () => {
+    render(editor(SERVER));
+    expect(screen.getByRole("button", { name: "Add account" })).toBeInTheDocument();
+  });
+
   it("lets the second save win when someone else changed the same field", async () => {
     const { rerender } = render(editor(SERVER));
     fill("Description", "mine");
@@ -129,6 +134,11 @@ describe("MCPServerEdit that shows part of the server", () => {
     fill("Description", "new");
     const expected = { server_id: "srv_1", description: "new", mcp_info: { description: "new" } };
     expect(await saveAndReadBody()).toEqual(expected);
+  });
+
+  it("offers no account editor, as only a proxy admin can change accounts", () => {
+    render(editor(SERVER, true));
+    expect(screen.queryByRole("button", { name: "Add account" })).not.toBeInTheDocument();
   });
 
   it("saves although a required value is missing from the view", async () => {

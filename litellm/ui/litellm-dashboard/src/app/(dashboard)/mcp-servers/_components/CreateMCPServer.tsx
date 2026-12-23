@@ -39,8 +39,11 @@ import {
   BuildCreatePayloadResult,
   buildCreateServerPayload,
   reduceStaticHeaders,
+  takesAccounts,
 } from "./createServerPayload";
 import { ApiError } from "@/lib/http/client";
+import { ServerAccounts, type AccountsEdit } from "./AuthProfileEditor";
+import { accountsToSend } from "./accountsToSend";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
 import { readCreateUiSnapshot, writeCreateUiSnapshot } from "./createOAuthUiState";
 import AwsSigV4Fields from "./AwsSigV4Fields";
@@ -59,7 +62,7 @@ import MCPPermissionManagement from "./MCPPermissionManagement";
 import OpenAPIFormSection, { OpenAPIKeyTool } from "./OpenAPIFormSection";
 import MCPLogoSelector from "./MCPLogoSelector";
 import EnvVarsSection from "./EnvVarsSection";
-import { isAdminRole } from "@/utils/roles";
+import { isAdminRole, isProxyAdminRole } from "@/utils/roles";
 import { EditableGroupsProvider, LockableSection } from "./LockableSection";
 import { canChooseAuthType, EVERY_GROUP, type EditGroup } from "./mcpAccess";
 import { validateMCPServerUrl, validateMCPServerName } from "./utils";
@@ -157,6 +160,7 @@ const CreateMCPServerForm: React.FC<CreateMCPServerProps> = ({
   const registry = useMountRegistry();
   const [isLoading, setIsLoading] = useState(false);
   const [costConfig, setCostConfig] = useState<MCPServerCostInfo>({});
+  const [accounts, setAccounts] = useState<AccountsEdit>(null);
   const [formValues, setFormValues] = useState<Record<string, any>>({});
   const [pendingRestoredValues, setPendingRestoredValues] = useState<{
     values: Record<string, any>;
@@ -477,7 +481,13 @@ const CreateMCPServerForm: React.FC<CreateMCPServerProps> = ({
       toast.fromError(t(DUPLICATE_IDENTIFIER_MESSAGE_KEY));
       return;
     }
+    const sentAccounts = accountsToSend(accounts, showAccounts);
+    if (sentAccounts === "invalid") {
+      toast.fromError(t("mcpServers.serverAccounts.invalid"));
+      return;
+    }
     const built = buildCreateServerPayload(values, {
+      additionalAuth: sentAccounts,
       transportType,
       costConfig,
       allowedTools,
@@ -625,6 +635,7 @@ const CreateMCPServerForm: React.FC<CreateMCPServerProps> = ({
       form.reset(CREATE_DEFAULTS);
       setLogoUrl(undefined);
       setFormValues({});
+      setAccounts(null);
       setOauthAccessToken(null);
       clearTools();
       resetOAuthFlow();
@@ -637,6 +648,9 @@ const CreateMCPServerForm: React.FC<CreateMCPServerProps> = ({
   const isAdmin = addsDirectly ?? isAdminRole(userRole);
   const offersSignIn = editable.has("proxy_admin");
   const signInAfterSave = !offersSignIn && requiresOAuthToken;
+  const showAccounts = offersSignIn && isProxyAdminRole(userRole) && takesAccounts(transportType, authType);
+  // The sign-in draft holds no accounts, so no secret is kept in the browser.
+  const signInNotice = showAccounts && accounts?.list.length ? t("mcpServers.serverAccounts.lostOnSignIn") : undefined;
 
   const handleFormValuesChange = (changedValues: Record<string, unknown>, allValues: Record<string, unknown>) => {
     // Any change to a mint-relevant field (url, auth_type, oauth_flow_type, client creds/scopes, or the
@@ -969,6 +983,7 @@ const CreateMCPServerForm: React.FC<CreateMCPServerProps> = ({
                                   status: oauthStatus,
                                   error: oauthError,
                                   tokenResponse: oauthTokenResponse,
+                                  notice: signInNotice,
                                 }
                               : undefined
                           }
@@ -1014,6 +1029,7 @@ const CreateMCPServerForm: React.FC<CreateMCPServerProps> = ({
                                     status: oauthStatus,
                                     error: oauthError,
                                     tokenResponse: oauthTokenResponse,
+                                    notice: signInNotice,
                                   }
                                 : undefined
                             }
@@ -1032,6 +1048,13 @@ const CreateMCPServerForm: React.FC<CreateMCPServerProps> = ({
                   {/* Stdio Configuration - only show for stdio transport */}
                   {transportType === "stdio" && !stdioEnabled && <StdioDisabledBanner />}
                   <StdioConfiguration isVisible={transportType === "stdio"} />
+
+                  {/* Hidden, not unmounted: an edit survives a detour through a server kind without accounts. */}
+                  {(showAccounts || accounts !== null) && (
+                    <div hidden={!showAccounts}>
+                      <ServerAccounts onChange={(list, isValid) => setAccounts({ list, isValid })} />
+                    </div>
+                  )}
                 </div>
 
                 {/* Environment Variables Section */}
