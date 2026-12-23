@@ -2211,15 +2211,19 @@ def _deployments_for_request(
         return ()
 
 
-def _shared_deployments(registry: "RouterRegistry", advisor_model: str) -> Sequence[Mapping[str, object]]:
-    """The deployments every team may use under ``advisor_model``, which a team's own model of that name hides."""
+def _shared_deployments(
+    registry: "RouterRegistry", advisor_model: str, *, exact_name: bool = False
+) -> Sequence[Mapping[str, object]]:
+    """The deployments every team may use under ``advisor_model``, which a team's own model of that name hides.
+
+    ``exact_name`` leaves out the ones an alias or a wildcard route of that name leads to.
+    """
     from litellm.router_api import deployment_usable_by_team
 
-    return [
-        deployment
-        for deployment in registry.deployments(advisor_model) or ()
-        if deployment_usable_by_team(deployment, None)
-    ]
+    found: Final = (
+        registry.deployments(advisor_model, source="all") if exact_name else registry.deployments(advisor_model)
+    )
+    return [deployment for deployment in found or () if deployment_usable_by_team(deployment, None)]
 
 
 def _named_group_deployments(
@@ -2255,7 +2259,7 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
     lookups: Final = (
         (
             lambda: _named_group_deployments(registry, advisor_model, request),
-            lambda: _shared_deployments(registry, advisor_model) if team_id is not None else (),
+            lambda: _shared_deployments(registry, advisor_model, exact_name=True) if team_id is not None else (),
         )
         if _native_advisor_upstream(advisor_model, None) == advisor_model
         else (
