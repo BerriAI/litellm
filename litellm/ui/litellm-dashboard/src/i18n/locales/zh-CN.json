@@ -14591,7 +14591,8 @@
         "cloud": "云服务",
         "system": "系统",
         "finance": "金融",
-        "eCommerce": "电子商务"
+        "eCommerce": "电子商务",
+        "googleWorkspace": "Google 工作区"
       },
       "searchPlaceholder": "搜索服务器…",
       "errors": {
@@ -15323,7 +15324,10 @@
         "groups": "MCP 访问组",
         "groupsPlaceholder": "选择或输入 MCP 访问组"
       },
-      "proxyUrlWarning": "此代理未设置 PROXY_BASE_URL，用户可能需要反复登录，部分供应商会拒绝登录。请将其设置为用户访问的 HTTPS URL。"
+      "proxyUrlWarning": "此代理未设置 PROXY_BASE_URL，用户可能需要反复登录，部分供应商会拒绝登录。请将其设置为用户访问的 HTTPS URL。",
+      "changing": "正在更改...",
+      "changed": "已更改 {{server}} 的使用权限",
+      "changeUnconfirmed": "无法确认对 {{server}} 的更改。此列表显示当前的使用权限。"
     },
     "catalog": {
       "ready": "一键安装",
@@ -15343,7 +15347,11 @@
       "addedForEveryone": "已为所有人安装",
       "addedForAdmins": "已为管理员安装",
       "addedForGroups_one": "已为 {{count}} 个组安装",
-      "addedForGroups_other": "已为 {{count}} 个组安装"
+      "addedForGroups_other": "已为 {{count}} 个组安装",
+      "changeToAdmins": "改为管理员",
+      "changeToEveryone": "改为所有人",
+      "changeToGroups_one": "改为 {{count}} 个组",
+      "changeToGroups_other": "改为 {{count}} 个组"
     }
   },
   "mcpTools": {

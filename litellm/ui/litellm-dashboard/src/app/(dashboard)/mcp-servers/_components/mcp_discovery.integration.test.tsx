@@ -3,7 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { MCPConnectorImportResponse } from "./ImportMCPServers/mapper";
 import MCPDiscovery from "./mcp_discovery";
-import { fetchDiscoverableMCPServers, installMCPServers } from "@/components/networking";
+import { fetchDiscoverableMCPServers, installMCPServers, updateMCPServer } from "@/components/networking";
+import { ApiError } from "@/lib/http/client";
 import type { DiscoverableMCPServer, MCPServer } from "@/components/mcp_tools/types";
 import { renderWithProviders } from "../../../../../tests/test-utils";
 import { setServerRootPath } from "@/lib/serverRootPath";
@@ -18,6 +19,7 @@ import zh from "@/i18n/locales/zh-CN.json";
 vi.mock("@/components/networking", () => ({
   fetchDiscoverableMCPServers: vi.fn(),
   installMCPServers: vi.fn(),
+  updateMCPServer: vi.fn(),
 }));
 
 const githubServer = {
@@ -270,7 +272,13 @@ describe("MCPDiscovery", () => {
       }) as DiscoverableMCPServer;
     const gmail = withClient("gmail", "Gmail", "google", "Google");
     const onGateway = (name: string, fields: Partial<MCPServer> = {}) =>
-      ({ server_id: `id-${name}`, server_name: name, alias: name, ...fields }) as MCPServer;
+      ({
+        server_id: `id-${name}`,
+        server_name: name,
+        alias: name,
+        url: `https://${name}.example/mcp`,
+        ...fields,
+      }) as MCPServer;
     const added = (name: string) => ({ imported: [{ name, alias: name, server_id: "1" }], skipped: [], errors: [] });
     const refused = (name: string, error: string) => ({ imported: [], skipped: [], errors: [{ name, error }] });
 
@@ -376,7 +384,7 @@ describe("MCPDiscovery", () => {
 
       expect(await screen.findByText(/^Installed/)).toBeInTheDocument();
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-      expect(toast.success).toHaveBeenCalledOnce();
+      expect(toast.success).not.toHaveBeenCalled();
     });
 
     const holders = [
@@ -410,6 +418,44 @@ describe("MCPDiscovery", () => {
       rerender(<MCPDiscovery {...defaultProps} existing={[onGateway("postgresql"), onGateway("gmail")]} />);
       expect(screen.getAllByText(/^Installed/)).toHaveLength(2);
       expect(screen.queryByText(/^Needs (keys|a client ID)/)).not.toBeInTheDocument();
+    });
+
+    it("offers the change on installed servers that needed setup", async () => {
+      serves([notion, { ...postgres, env_vars }, gmail]);
+      render(<MCPDiscovery {...defaultProps} existing={[onGateway("postgresql"), onGateway("gmail")]} />);
+      await userEvent.click(await screen.findByRole("radio", { name: "Everyone" }));
+
+      // The catalog has no address for it, so nothing says the server there is the catalog's
+      expect(screen.queryByRole("button", { name: "PostgreSQL: Change to everyone" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Gmail: Change to everyone" })).toBeInTheDocument();
+    });
+
+    it("offers the access choice when only installed setup rows are shown", async () => {
+      serves([gmail]);
+      render(<MCPDiscovery {...defaultProps} existing={[onGateway("gmail")]} />);
+      await userEvent.click(await screen.findByRole("radio", { name: "Everyone" }));
+
+      expect(screen.getByRole("button", { name: "Gmail: Change to everyone" })).toBeInTheDocument();
+    });
+
+    it("offers no change on a server that only shares the name", async () => {
+      const elsewhere = onGateway("notion", { url: "https://elsewhere.example/mcp" });
+      const sameAddress = onGateway("linear", { url: "https://LINEAR.example:443/mcp/" });
+      render(<MCPDiscovery {...defaultProps} existing={[elsewhere, sameAddress]} />);
+      await userEvent.click(await screen.findByRole("radio", { name: "Everyone" }));
+
+      expect(screen.getByRole("button", { name: "Linear: Change to everyone" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Notion: Change to everyone" })).not.toBeInTheDocument();
+      expect(screen.getAllByText(/^Installed/)).toHaveLength(2);
+    });
+
+    it("leaves focus on the row once its Install button is gone", async () => {
+      vi.mocked(installMCPServers).mockResolvedValue(added("notion"));
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await install("Notion"));
+
+      await screen.findByText(/^Installed/);
+      expect(screen.getByRole("button", { name: "Notion" })).toHaveFocus();
     });
 
     it("reads the list again after a lost answer and says it could not be confirmed", async () => {
@@ -596,6 +642,140 @@ describe("MCPDiscovery", () => {
           : [];
       expect(headings("One-click install")).toEqual(ready);
       expect(headings("Needs setup first")).toEqual(rest);
+    });
+
+    describe("changing who gets an installed server", () => {
+      const choose = async (name: string) => userEvent.click(await screen.findByRole("radio", { name }));
+      const changes = () => screen.queryAllByRole("button", { name: /: Change to / });
+      const chooseGroups = async (...groups: string[]) => {
+        await choose("MCP access groups");
+        for (const group of groups) {
+          await userEvent.type(screen.getByRole("combobox"), group);
+          await userEvent.click(screen.getByRole("option", { name: new RegExp(group) }));
+        }
+        await userEvent.keyboard("{Escape}");
+      };
+      const forAdmins = onGateway("notion", { allow_all_keys: false, mcp_access_groups: [] });
+      const forEveryone = onGateway("notion", { allow_all_keys: true, mcp_access_groups: [] });
+
+      beforeEach(() => {
+        vi.mocked(updateMCPServer).mockReset().mockResolvedValue({});
+      });
+
+      it("offers no change before something is picked", async () => {
+        render(<MCPDiscovery {...defaultProps} existing={[forEveryone]} />);
+        await screen.findByText("Installed for everyone");
+
+        expect(changes()).toHaveLength(0);
+      });
+
+      it.each([
+        {
+          name: "everyone",
+          saved: forAdmins,
+          pick: async () => choose("Everyone"),
+          label: "Change to everyone",
+          access: { allow_all_keys: true, mcp_access_groups: [] },
+        },
+        {
+          name: "admins",
+          saved: forEveryone,
+          pick: async () => choose("Admins only"),
+          label: "Change to admins",
+          access: { allow_all_keys: false, mcp_access_groups: [] },
+        },
+        {
+          name: "one group",
+          saved: forAdmins,
+          pick: async () => chooseGroups("alpha"),
+          label: "Change to 1 group",
+          access: { allow_all_keys: false, mcp_access_groups: ["alpha"] },
+        },
+        {
+          name: "two groups",
+          saved: forEveryone,
+          pick: async () => chooseGroups("alpha", "beta"),
+          label: "Change to 2 groups",
+          access: { allow_all_keys: false, mcp_access_groups: ["alpha", "beta"] },
+        },
+      ])("sends only the access fields to change to $name", async ({ saved, pick, label, access }) => {
+        render(<MCPDiscovery {...defaultProps} existing={[saved]} />);
+        await pick();
+        await userEvent.click(screen.getByRole("button", { name: `Notion: ${label}` }));
+
+        expect(updateMCPServer).toHaveBeenCalledExactlyOnceWith("tok", { server_id: "id-notion", ...access });
+        expect(defaultProps.onInstalled).toHaveBeenCalledOnce();
+        expect(toast.success).toHaveBeenCalledExactlyOnceWith("Changed who can use Notion");
+      });
+
+      it("shows the new label and no button once the list has the change", async () => {
+        const { rerender } = render(<MCPDiscovery {...defaultProps} existing={[forAdmins]} />);
+        await choose("Everyone");
+        await userEvent.click(screen.getByRole("button", { name: "Notion: Change to everyone" }));
+        rerender(<MCPDiscovery {...defaultProps} existing={[forEveryone]} />);
+
+        expect(screen.getByText("Installed for everyone")).toBeInTheDocument();
+        expect(changes()).toHaveLength(0);
+      });
+
+      it("shows why a change was refused on the row", async () => {
+        vi.mocked(updateMCPServer).mockRejectedValue(new ApiError("Only a proxy admin can do this", 403, null));
+        render(<MCPDiscovery {...defaultProps} existing={[forAdmins]} />);
+        await choose("Everyone");
+        await userEvent.click(screen.getByRole("button", { name: "Notion: Change to everyone" }));
+
+        expect(await screen.findByRole("alert")).toHaveTextContent("Only a proxy admin can do this");
+        expect(screen.getByRole("button", { name: "Notion: Change to everyone" })).toBeEnabled();
+        expect(toast.success).not.toHaveBeenCalled();
+      });
+
+      it("reads the list again after a lost answer and says it could not be confirmed", async () => {
+        vi.mocked(updateMCPServer).mockRejectedValue(new Error("network"));
+        const { rerender } = render(<MCPDiscovery {...defaultProps} existing={[forAdmins]} />);
+        await choose("Everyone");
+        await userEvent.click(screen.getByRole("button", { name: "Notion: Change to everyone" }));
+
+        expect(await screen.findByRole("alert")).toHaveTextContent("Could not confirm the change for Notion.");
+        expect(defaultProps.onInstalled).toHaveBeenCalledOnce();
+        rerender(<MCPDiscovery {...defaultProps} existing={[forEveryone]} />);
+        expect(screen.getByText("Installed for everyone")).toBeInTheDocument();
+        expect(screen.getByRole("alert")).toBeInTheDocument();
+      });
+
+      it.each([
+        ["a refusal", new ApiError("database unavailable", 400, null), "Notion: database unavailable"],
+        ["a lost answer", new Error("network"), expect.stringContaining("Could not confirm the change for Notion.")],
+      ])("still reports %s when the catalog was closed meanwhile", async (_case, error, message) => {
+        let fail = (_: Error) => {};
+        vi.mocked(updateMCPServer).mockReturnValue(new Promise((_, reject) => (fail = reject)));
+        const { rerender } = render(<MCPDiscovery {...defaultProps} existing={[forAdmins]} />);
+        await choose("Everyone");
+        await userEvent.click(screen.getByRole("button", { name: "Notion: Change to everyone" }));
+        rerender(<MCPDiscovery {...defaultProps} existing={[forAdmins]} isVisible={false} />);
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+        fail(error);
+
+        await waitFor(() => expect(toast.error).toHaveBeenCalledExactlyOnceWith(message));
+      });
+
+      it("offers nothing for the same groups in another order", async () => {
+        const saved = onGateway("notion", { mcp_access_groups: ["beta", "alpha"] });
+        render(<MCPDiscovery {...defaultProps} existing={[saved]} />);
+        await chooseGroups("alpha", "beta");
+
+        expect(changes()).toHaveLength(0);
+      });
+
+      it.each([
+        ["a server from the config file", [onGateway("notion", { is_config: true })]],
+        ["two servers with one name", [forAdmins, { ...forAdmins, server_id: "id-notion-2" }]],
+      ])("offers no change for %s", async (_case, existing) => {
+        render(<MCPDiscovery {...defaultProps} existing={existing} />);
+        await choose("Everyone");
+
+        expect(screen.getByText(/^Installed/)).toBeInTheDocument();
+        expect(changes()).toHaveLength(0);
+      });
     });
   });
 });

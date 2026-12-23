@@ -1,11 +1,21 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { MultiSelect } from "@/components/shared/MultiSelect";
-import type { DiscoverableMCPServer, MCPServer } from "@/components/mcp_tools/types";
-import { installMCPServers } from "@/components/networking";
+import { type DiscoverableMCPServer, isRefusal, type MCPServer } from "@/components/mcp_tools/types";
+import { installMCPServers, updateMCPServer } from "@/components/networking";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { toast } from "@/lib/toast";
+
+// The gateway's comparison of two spellings of one address: no default port or trailing slash, host in any case
+const addressKey = (url: string | null | undefined) => {
+  if (!url || !URL.canParse(url)) return undefined;
+  const { protocol, host, pathname, search } = new URL(url);
+  return `${protocol}//${host}${pathname.replace(/\/+$/, "")}${search}`;
+};
+
+export const isAtCatalogAddress = ({ url }: DiscoverableMCPServer, saved: MCPServer) =>
+  addressKey(url) !== undefined && addressKey(saved.url) === addressKey(url);
 
 // The gateway skips a catalog server whose name any server holds as alias or server name, in any case
 export const namesakesOf = ({ name }: DiscoverableMCPServer, listed: MCPServer[]) =>
@@ -25,10 +35,25 @@ interface CatalogInstallOptions {
   onInstalled: () => Promise<{ data?: MCPServer[] } | undefined>;
 }
 
+const opensTo = (server: MCPServer, access: Access, groups: string[]) => {
+  const saved = server.mcp_access_groups ?? [];
+  if (server.allow_all_keys) return access === "everyone";
+  const chosen = access === "groups" ? groups : [];
+  return access !== "everyone" && saved.length === chosen.length && saved.every((group) => chosen.includes(group));
+};
+
+// Someone else may have added the name meanwhile, and one that still needs a client is not usable yet
+const isFreshInstall = (
+  { name, oauth_client }: DiscoverableMCPServer,
+  response: Awaited<ReturnType<typeof installMCPServers>>,
+) => !oauth_client && response?.imported.some((one) => one.name === name);
+
 export const useCatalogInstall = ({ accessToken, accessGroups, onInstalled }: CatalogInstallOptions) => {
   const { t } = useTranslation();
   const [access, setAccess] = useState<Access>("admins");
   const [groups, setGroups] = useState<string[]>([]);
+  // Until the admin picks something, the choice says nothing about servers that are already there
+  const [hasChosen, setHasChosen] = useState(false);
   const [adding, setAdding] = useState<string | null>(null);
   const [added, setAdded] = useState<ReadonlySet<string>>(new Set());
   const [problems, setProblems] = useState<Readonly<Record<string, string>>>({});
@@ -39,6 +64,10 @@ export const useCatalogInstall = ({ accessToken, accessGroups, onInstalled }: Ca
       isShown.current = false;
     };
   }, []);
+  const [changeProblems, setChangeProblems] = useState<Readonly<Record<string, string>>>({});
+
+  const report = (name: string, problem: string | undefined) =>
+    setProblems(({ [name]: _solved, ...others }) => (problem ? { ...others, [name]: problem } : others));
 
   /** True when the gateway has the server and the catalog is still open. A server already there counts. */
   const add = async (server: DiscoverableMCPServer): Promise<boolean> => {
@@ -58,19 +87,48 @@ export const useCatalogInstall = ({ accessToken, accessGroups, onInstalled }: Ca
     const isListed = namesakesOf(server, list?.data ?? []).length > 0;
     const reason = refusal ?? (isListed ? undefined : response?.skipped[0]?.reason);
     const problem = response ? reason : t("mcpServers.catalogInstall.requestFailed", { servers: title });
-    setProblems(({ [server.name]: _solved, ...others }) => (problem ? { ...others, [server.name]: problem } : others));
+    report(server.name, problem);
     if (problem !== undefined) {
       // The catalog was closed while this ran, so no row is left to say it
       if (!isShown.current) toast.error(response ? `${title}: ${problem}` : problem);
       return false;
     }
     setAdded((current) => new Set([...current, server.name]));
-    // One that still needs a client is not usable yet, so nothing says it is installed
-    if (!server.oauth_client) toast.success(t("mcpServers.catalogInstall.addedServer", { server: title }));
+    if (isFreshInstall(server, response)) toast.success(t("mcpServers.catalogInstall.addedServer", { server: title }));
     return isShown.current;
   };
 
+  const changeAccess = async (server: DiscoverableMCPServer, saved: MCPServer) => {
+    if (!accessToken) return;
+    const title = server.title || server.name;
+    setAdding(server.name);
+    const request = {
+      server_id: saved.server_id,
+      allow_all_keys: access === "everyone",
+      mcp_access_groups: access === "groups" ? groups : [],
+    };
+    const failed = await updateMCPServer(accessToken, request).then(
+      () => undefined,
+      (error: unknown) => ({ refusal: isRefusal(error) ? error.message : undefined }),
+    );
+    // A lost reply does not say what happened, so the list does
+    await onInstalled();
+    setAdding(null);
+    const problem = failed && (failed.refusal ?? t("mcpServers.catalogInstall.changeUnconfirmed", { server: title }));
+    setChangeProblems(({ [server.name]: _solved, ...others }) =>
+      problem ? { ...others, [server.name]: problem } : others,
+    );
+    if (!failed) toast.success(t("mcpServers.catalogInstall.changed", { server: title }));
+    // The catalog was closed while this ran, so no row is left to say it
+    else if (!isShown.current) toast.error(failed.refusal === undefined ? problem : `${title}: ${failed.refusal}`);
+  };
+
   const hasAudience = access !== "groups" || groups.length > 0;
+  const audience = {
+    admins: t("mcpServers.catalog.changeToAdmins"),
+    everyone: t("mcpServers.catalog.changeToEveryone"),
+    groups: t("mcpServers.catalog.changeToGroups", { count: groups.length }),
+  }[access];
 
   /** Escape on a closed multi-select empties it, so it must not get the key while groups are chosen. */
   const keepChosenGroups = (event: React.KeyboardEvent) => {
@@ -86,7 +144,11 @@ export const useCatalogInstall = ({ accessToken, accessGroups, onInstalled }: Ca
         className="flex w-auto flex-wrap gap-4"
         value={access}
         disabled={adding !== null}
-        onValueChange={(value) => setAccess(value as Access)}
+        onClick={() => setHasChosen(true)}
+        onValueChange={(value) => {
+          setAccess(value as Access);
+          setHasChosen(true);
+        }}
       >
         {ACCESS_CHOICES.map(({ value, labelKey }) => (
           <Label key={value} className="font-normal">
@@ -114,8 +176,14 @@ export const useCatalogInstall = ({ accessToken, accessGroups, onInstalled }: Ca
     add,
     adding,
     canAdd: accessToken !== null && adding === null && hasAudience,
+    changeAccess,
+    changeLabel: (saved: MCPServer) => {
+      const offered = hasChosen && hasAudience;
+      return offered && !saved.is_config && !opensTo(saved, access, groups) ? audience : undefined;
+    },
     isAdded: (name: string) => added.has(name),
     problemOf: (name: string) => problems[name],
+    changeProblemOf: (name: string) => changeProblems[name],
     accessPicker,
   };
 };

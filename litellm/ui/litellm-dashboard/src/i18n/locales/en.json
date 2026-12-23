@@ -14897,7 +14897,8 @@
         "cloud": "Cloud",
         "system": "System",
         "finance": "Finance",
-        "eCommerce": "E-Commerce"
+        "eCommerce": "E-Commerce",
+        "googleWorkspace": "Google Workspace"
       },
       "searchPlaceholder": "Search servers...",
       "errors": {
@@ -15629,7 +15630,10 @@
         "groups": "MCP access groups",
         "groupsPlaceholder": "Choose or type MCP access groups"
       },
-      "proxyUrlWarning": "PROXY_BASE_URL is not set on this proxy, so users may have to sign in again and again, and some vendors refuse sign-in. Set it to the HTTPS URL your users open."
+      "proxyUrlWarning": "PROXY_BASE_URL is not set on this proxy, so users may have to sign in again and again, and some vendors refuse sign-in. Set it to the HTTPS URL your users open.",
+      "changing": "Changing...",
+      "changed": "Changed who can use {{server}}",
+      "changeUnconfirmed": "Could not confirm the change for {{server}}. This list shows who has it now."
     },
     "catalog": {
       "ready": "One-click install",
@@ -15649,7 +15653,11 @@
       "addedForEveryone": "Installed for everyone",
       "addedForAdmins": "Installed for admins",
       "addedForGroups_one": "Installed for {{count}} group",
-      "addedForGroups_other": "Installed for {{count}} groups"
+      "addedForGroups_other": "Installed for {{count}} groups",
+      "changeToAdmins": "Change to admins",
+      "changeToEveryone": "Change to everyone",
+      "changeToGroups_one": "Change to {{count}} group",
+      "changeToGroups_other": "Change to {{count}} groups"
     }
   },
   "mcpTools": {
