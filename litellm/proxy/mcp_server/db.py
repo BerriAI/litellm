@@ -3,7 +3,7 @@ import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from types import TracebackType
+from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
 from fastapi import HTTPException
@@ -1550,6 +1550,40 @@ async def _update_mcp_server_row(
     )
 
 
+_STORED_AS_JSON: Final = frozenset(
+    {"credentials", "mcp_info", "env_vars", "tool_name_to_display_name", "tool_name_to_description"}
+)
+
+
+def _as_server(
+    row: "prisma_db_models.LiteLLM_MCPServerTable", written: Mapping[str, object] = MappingProxyType({})
+) -> LiteLLM_MCPServerTable:
+    """``row`` with ``written`` over it, as a reader of the saved row would get it."""
+    return LiteLLM_MCPServerTable.model_validate(
+        {
+            name: _DECODED_JSON.validate_json(value) if name in _STORED_AS_JSON and isinstance(value, str) else value
+            for name, value in {**row.model_dump(), **written}.items()
+        }
+    )
+
+
+def changed_meanwhile() -> HTTPException:
+    detail: Final = {"error": "This server changed while you were editing it. Reload it and try again."}
+    return HTTPException(status_code=409, detail=detail)
+
+
+def _judge_write(
+    check: Callable[[LiteLLM_MCPServerTable, LiteLLM_MCPServerTable], None] | None,
+    existing: "prisma_db_models.LiteLLM_MCPServerTable | None",
+    written: Mapping[str, object],
+) -> None:
+    if check is None:
+        return
+    if existing is None:
+        raise changed_meanwhile()
+    check(_as_server(existing), _as_server(existing, written))
+
+
 async def update_mcp_server(
     prisma_client: PrismaClient,
     data: UpdateMCPServerRequest,
@@ -1559,12 +1593,16 @@ async def update_mcp_server(
     *,
     stamp_oauth_urls: bool = False,
     audit: ServerChange | None = None,
+    check: Callable[[LiteLLM_MCPServerTable, LiteLLM_MCPServerTable], None] | None = None,
 ) -> LiteLLM_MCPServerTable | McpServerWriteFailure | None:
     """
     Update a new mcp server record in the db
 
     Returns McpIdentifierConflict instead of writing when the update would put
     ``server_name``/``alias`` onto identifiers another live row already owns.
+
+    ``check(stored, saved)`` runs once the write is final and raises to stop it. ``saved`` is the row as
+    this write would leave it.
     """
     from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
@@ -1582,7 +1620,7 @@ async def update_mcp_server(
     explicit_te_write: Final = bool(_TOKEN_EXCHANGE_COLUMN_FIELDS & prepared_data.keys())
     url_provided: Final = "url" in prepared_data and prepared_data["url"] is not None
     issuer_provided: Final = "issuer" in prepared_data
-    if data.auth_type or has_credentials or explicit_te_write or url_provided or issuer_provided:
+    if data.auth_type or has_credentials or explicit_te_write or url_provided or issuer_provided or check is not None:
         existing = await _db_find_mcp_server_row(
             prisma_client, data.server_id, use_writer=expected_updated_at is not None
         )
@@ -1702,6 +1740,8 @@ async def update_mcp_server(
 
     # Add audit fields
     data_dict["updated_by"] = touched_by
+
+    _judge_write(check, existing, data_dict)
 
     # prisma-python rejects a raw ``None`` for a ``Json?`` field ("value is required but not set"); the
     # clear paths above use ``None`` as the merge-skip sentinel, so translate it here to ``Json(None)``,

@@ -1774,6 +1774,7 @@ async def test_get_tools_for_single_server():
             proxy_logging_obj=ANY,
             record_listing=False,
             use_tool_list_cache=True,
+            register_tool_names=True,
         )
 
         # Verify the result
@@ -2956,6 +2957,49 @@ def _docs_server(auth_type: str, legacy_client_credentials: bool = False) -> MCP
             _docs_server("oauth_delegate").model_copy(update={"required_scopes": ["read"], "spec_path": "/api.json"}),
             "releases",
         ),
+        ("/mcp/docs", "prompts/get", "plain", ["docs"], _docs_server("oauth_delegate"), "releases"),
+        ("/mcp/docs", "resources/read", "plain", ["docs"], _docs_server("true_passthrough"), "releases"),
+        (
+            "/mcp/docs",
+            "resources/read",
+            "plain",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"required_scopes": ["read"]}),
+            "releases",
+        ),
+        (
+            "/mcp/docs",
+            "prompts/get",
+            "cursor-after-method",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"required_scopes": ["read"]}),
+            "releases",
+        ),
+        (
+            "/mcp/docs",
+            "prompts/get",
+            "cursor-before-method",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"required_scopes": ["read"]}),
+            "waits",
+        ),
+        (
+            "/mcp/docs",
+            "prompts/get",
+            "plain",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"transport": MCPTransport.stdio}),
+            "none",
+        ),
+        (
+            "/mcp/docs",
+            "resources/read",
+            "plain",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"spec_path": "/api.json"}),
+            "none",
+        ),
+        ("/mcp/docs", "resources/subscribe", "plain", ["docs"], _docs_server("oauth_delegate"), "none"),
     ],
 )
 async def test_mcp_routing_holds_a_single_servers_listing_response_for_a_reauth_challenge(

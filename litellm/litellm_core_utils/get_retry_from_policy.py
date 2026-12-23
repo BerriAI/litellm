@@ -16,6 +16,7 @@ from litellm.exceptions import (
     Timeout,
     UnsupportedEndpointError,
 )
+from litellm.litellm_core_utils.error_normalization import is_proxy_model_access_denial
 from litellm.types.router import RetryPolicy
 
 _RETRIES_BY_EXCEPTION_TYPE: Final[Mapping[type, Callable[[RetryPolicy], int | None]]] = MappingProxyType(
@@ -33,7 +34,9 @@ _RETRIES_BY_EXCEPTION_TYPE: Final[Mapping[type, Callable[[RetryPolicy], int | No
 
 def _retries_for_a_404_answer(exception: Exception, policy: RetryPolicy) -> int | None:
     status_code: Final = getattr(exception, "status_code", None)
-    return policy.NotFoundErrorRetries if status_code == 404 else None
+    if status_code != 404 or is_proxy_model_access_denial(str(exception)):
+        return None
+    return policy.NotFoundErrorRetries
 
 
 def resolve_retry_policy(
@@ -57,7 +60,7 @@ def get_num_retries_from_retry_policy(
     model_group: str | None = None,
     model_group_retry_policy: Mapping[str, RetryPolicy | Mapping[str, int | None]] | None = None,
 ) -> int | None:
-    """Prefer NotFoundErrorRetries for any 404 answer, then walk the exception's MRO most specific class first."""
+    """Prefer NotFoundErrorRetries for any 404 answer but a LiteLLM proxy's model denial, then walk the exception's MRO most specific class first."""
     policy: Final = resolve_retry_policy(retry_policy, model_group, model_group_retry_policy)
     if policy is None:
         return None

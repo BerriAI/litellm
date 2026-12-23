@@ -3,12 +3,15 @@ Calling + translation logic for anthropic's `/v1/messages` endpoint
 """
 
 import copy
+import hashlib
 import io
 import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Union, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, Union, cast
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import TypeAdapter
@@ -22,6 +25,7 @@ from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import (
     update_request_with_filtered_beta,
 )
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_mapping
 from litellm.exceptions import with_provider_reply
@@ -79,9 +83,13 @@ from litellm.types.utils import (
 from ...base import BaseLLM
 from ..common_utils import (
     AnthropicError,
+    drop_clear_thinking_edits_for_model,
+    is_anthropic_invalid_thinking_block_error,
+    is_anthropic_invalid_thinking_signature_error,
     is_anthropic_tool_use_id_pattern_error,
     is_claude_strict_tools_rejection,
     messages_with_renamed_tool_use_ids,
+    messages_without_unsignable_thinking,
     process_anthropic_headers,
     refusal_params,
     stop_reason_provider_specific_fields,
@@ -93,6 +101,7 @@ from .transformation import (
     STRICT_FORWARDED_TOOL_NAMES_PARAM,
     AnthropicConfig,
     JsonModeRequest,
+    anthropic_thinking_lacks_replayed_blocks,
     with_extra_body_fields,
 )
 
@@ -268,10 +277,11 @@ async def make_call(
         error_response: Final[object] = getattr(e, "response", None)
         if error_headers is None and error_response:
             error_headers = getattr(error_response, "headers", None)
+        await e.response.aread()
         raise with_provider_reply(
             AnthropicError(
                 status_code=e.response.status_code,
-                message=await e.response.aread(),
+                message=e.response.text,
                 headers=error_headers,
             ),
             e.response,
@@ -334,10 +344,11 @@ def make_sync_call(
         error_response: Final[object] = getattr(e, "response", None)
         if error_headers is None and error_response:
             error_headers = getattr(error_response, "headers", None)
+        e.response.read()
         raise with_provider_reply(
             AnthropicError(
                 status_code=e.response.status_code,
-                message=e.response.read(),
+                message=e.response.text,
                 headers=error_headers,
             ),
             e.response,
@@ -350,10 +361,11 @@ def make_sync_call(
 
     if response.status_code != 200:
         response_headers: Final = getattr(response, "headers", None)
+        response.read()
         raise with_provider_reply(
             AnthropicError(
                 status_code=response.status_code,
-                message=response.read(),
+                message=response.text,
                 headers=response_headers,
             ),
             response,
@@ -380,15 +392,120 @@ def make_sync_call(
     return completion_stream, response.headers
 
 
-def _request_with_renamed_tool_use_ids(
-    request: Mapping[str, object], error: AnthropicError
-) -> Mapping[str, object] | None:
-    renamed: Final = (
-        messages_with_renamed_tool_use_ids(request.get("messages"))
-        if error.status_code == 400 and is_anthropic_tool_use_id_pattern_error(str(error))
-        else None
+_CREDENTIAL_SCOPE_HEADERS: Final = frozenset({"x-api-key", "authorization", "api-key"})
+
+
+def _target_scope_fingerprint(
+    custom_llm_provider: str,
+    api_key: str | None,
+    headers: Mapping[str, object],
+    litellm_params: Mapping[str, object],
+) -> str:
+    auth_headers: Final = tuple(
+        sorted(
+            (key.lower(), str(value))
+            for key, value in headers.items()
+            if key.lower() in _CREDENTIAL_SCOPE_HEADERS and value is not None
+        )
     )
-    return None if renamed is None else {**request, "messages": list(renamed)}
+    metadata: Final = object_mapping(litellm_params.get("metadata")) or {}
+    model_info: Final = (
+        object_mapping(metadata.get("model_info")) or object_mapping(litellm_params.get("model_info")) or {}
+    )
+    deployment_id: Final = str(litellm_params.get("model_id") or model_info.get("id") or "")
+    payload: Final = json.dumps(
+        {
+            "provider": custom_llm_provider,
+            "deployment_id": deployment_id,
+            "api_key": api_key or "",
+            "auth_headers": auth_headers,
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestTarget:
+    api_base: str
+    model: str
+    custom_llm_provider: str
+    scope_fingerprint: str = ""
+
+    @property
+    def key(self) -> str:
+        if self.scope_fingerprint:
+            return f"{self.model} {self.api_base} {self.scope_fingerprint}"
+        return f"{self.model} {self.api_base}"
+
+
+class _UnsignedThinkingMemory(Protocol):
+    def get_cache(self, key: str) -> object: ...
+
+    def set_cache(self, key: str, value: str) -> None: ...
+
+
+_UNSIGNED_THINKING_MEMORY_SECONDS: Final = 3600
+_ACCEPTS_UNSIGNED_THINKING: Final = "accepts"
+_REJECTS_UNSIGNED_THINKING: Final = "rejects"
+_TARGETS_UNSIGNED_THINKING_SUPPORT: Final[_UnsignedThinkingMemory] = InMemoryCache(
+    max_size_in_memory=1000, default_ttl=_UNSIGNED_THINKING_MEMORY_SECONDS
+)
+
+
+def _with_messages(request: Mapping[str, object], messages: Sequence[object] | None) -> Mapping[str, object] | None:
+    return None if messages is None else {**request, "messages": list(messages)}
+
+
+def _without_unsigned_thinking(request: Mapping[str, object], target: _RequestTarget) -> Mapping[str, object] | None:
+    messages: Final = messages_without_unsignable_thinking(request.get("messages"))
+    if messages is None:
+        return None
+    if not anthropic_thinking_lacks_replayed_blocks(request.get("thinking"), messages):
+        return {**request, "messages": list(messages)}
+    verbose_logger.warning(
+        "Dropping 'thinking' param because leaving out unsigned thinking blocks left no thinking block for the "
+        "tool_use turns. The model won't use extended thinking for this turn."
+    )
+    without_thinking: Final = {key: value for key, value in request.items() if key != "thinking"}
+    drop_clear_thinking_edits_for_model(without_thinking, target.model, target.custom_llm_provider)
+    return {**without_thinking, "messages": list(messages)}
+
+
+def _remember_unsigned_thinking_rejection(
+    target: _RequestTarget, memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT
+) -> None:
+    verbose_logger.warning(
+        "%s at %s rejected unsigned thinking blocks, so LiteLLM resent the request without them "
+        "and leaves them out of requests to it for the next %s seconds",
+        target.model,
+        urlparse(target.api_base).hostname,
+        _UNSIGNED_THINKING_MEMORY_SECONDS,
+    )
+    memory.set_cache(target.key, _REJECTS_UNSIGNED_THINKING)
+
+
+def _remember_unsigned_thinking_acceptance(
+    request: Mapping[str, object],
+    target: _RequestTarget,
+    memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT,
+) -> None:
+    if memory.get_cache(target.key) is not None:
+        return
+    if messages_without_unsignable_thinking(request.get("messages")) is None:
+        return
+    memory.set_cache(target.key, _ACCEPTS_UNSIGNED_THINKING)
+
+
+def _request_the_target_accepts(
+    request: Mapping[str, object],
+    target: _RequestTarget,
+    memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT,
+) -> Mapping[str, object]:
+    if memory.get_cache(target.key) != _REJECTS_UNSIGNED_THINKING:
+        return request
+    without_unsigned_thinking: Final = _without_unsigned_thinking(request, target)
+    return request if without_unsigned_thinking is None else without_unsigned_thinking
 
 
 def _request_without_rejected_strict_tools(
@@ -432,52 +549,102 @@ def _request_without_rejected_strict_tools(
     }
 
 
-def _recovered_request(
-    request: Mapping[str, object], error: AnthropicError, strict_forwarded_tool_names: frozenset[str]
-) -> Mapping[str, object] | None:
-    return _request_with_renamed_tool_use_ids(request, error) or _request_without_rejected_strict_tools(
-        request, error, strict_forwarded_tool_names
+_REQUEST_REJECTION_STATUSES: Final = frozenset({400, 422})
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestRepair:
+    request: Mapping[str, object]
+    remember_unsigned_thinking_rejection: bool = False
+
+
+def _repaired_request(
+    request: Mapping[str, object],
+    error: AnthropicError,
+    target: _RequestTarget,
+    strict_forwarded_tool_names: frozenset[str],
+    memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT,
+) -> _RequestRepair | None:
+    if error.status_code not in _REQUEST_REJECTION_STATUSES:
+        return None
+    error_text: Final = str(error)
+    if is_anthropic_tool_use_id_pattern_error(error_text):
+        renamed: Final = _with_messages(request, messages_with_renamed_tool_use_ids(request.get("messages")))
+        return None if renamed is None else _RequestRepair(request=renamed)
+    without_strict: Final = _request_without_rejected_strict_tools(request, error, strict_forwarded_tool_names)
+    if without_strict is not None:
+        return _RequestRepair(request=without_strict)
+    without_unsigned_thinking: Final = _without_unsigned_thinking(request, target)
+    if without_unsigned_thinking is None:
+        return None
+    if is_anthropic_invalid_thinking_block_error(error_text):
+        return _RequestRepair(
+            request=without_unsigned_thinking,
+            remember_unsigned_thinking_rejection=is_anthropic_invalid_thinking_signature_error(error_text),
+        )
+    if memory.get_cache(target.key) == _ACCEPTS_UNSIGNED_THINKING:
+        return None
+    verbose_logger.warning(
+        "%s at %s answered %s to a request carrying unsigned thinking blocks, so LiteLLM resent it once without "
+        "them. If this model is Claude, set model_info.base_model to its Claude name to leave them out up front",
+        target.model,
+        urlparse(target.api_base).hostname,
+        error.status_code,
     )
+    return _RequestRepair(request=without_unsigned_thinking)
 
 
-def _send_renaming_rejected_tool_use_ids(
+_MAX_REQUEST_REPAIRS: Final = 3
+
+
+def _send_repairing_rejected_requests(
     send: Callable[[Mapping[str, object]], "ModelResponse | CustomStreamWrapper"],
     request: Mapping[str, object],
+    target: _RequestTarget,
     strict_forwarded_tool_names: frozenset[str],
+    repairs_left: int = _MAX_REQUEST_REPAIRS,
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
-        return send(request)
+        response: Final = send(request)
     except AnthropicError as error:
-        once_recovered: Final = _recovered_request(request, error, strict_forwarded_tool_names)
-        if once_recovered is None:
+        repair: Final = (
+            _repaired_request(request, error, target, strict_forwarded_tool_names) if repairs_left > 0 else None
+        )
+        if repair is None:
             raise
-    try:
-        return send(once_recovered)
-    except AnthropicError as error:
-        twice_recovered: Final = _recovered_request(once_recovered, error, strict_forwarded_tool_names)
-        if twice_recovered is None:
-            raise
-    return send(twice_recovered)
+        repaired_response: Final = _send_repairing_rejected_requests(
+            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1
+        )
+        if repair.remember_unsigned_thinking_rejection:
+            _remember_unsigned_thinking_rejection(target)
+        return repaired_response
+    _remember_unsigned_thinking_acceptance(request, target)
+    return response
 
 
-async def _asend_renaming_rejected_tool_use_ids(
+async def _asend_repairing_rejected_requests(
     send: Callable[[Mapping[str, object]], Awaitable["ModelResponse | CustomStreamWrapper"]],
     request: Mapping[str, object],
+    target: _RequestTarget,
     strict_forwarded_tool_names: frozenset[str],
+    repairs_left: int = _MAX_REQUEST_REPAIRS,
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
-        return await send(request)
+        response: Final = await send(request)
     except AnthropicError as error:
-        once_recovered: Final = _recovered_request(request, error, strict_forwarded_tool_names)
-        if once_recovered is None:
+        repair: Final = (
+            _repaired_request(request, error, target, strict_forwarded_tool_names) if repairs_left > 0 else None
+        )
+        if repair is None:
             raise
-    try:
-        return await send(once_recovered)
-    except AnthropicError as error:
-        twice_recovered: Final = _recovered_request(once_recovered, error, strict_forwarded_tool_names)
-        if twice_recovered is None:
-            raise
-    return await send(twice_recovered)
+        repaired_response: Final = await _asend_repairing_rejected_requests(
+            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1
+        )
+        if repair.remember_unsigned_thinking_rejection:
+            _remember_unsigned_thinking_rejection(target)
+        return repaired_response
+    _remember_unsigned_thinking_acceptance(request, target)
+    return response
 
 
 class AnthropicChatCompletion(BaseLLM):
@@ -672,6 +839,17 @@ class AnthropicChatCompletion(BaseLLM):
             raise ValueError(f"Provider config not found for model: {model} and provider: {custom_llm_provider}")
 
         transform_params: Final = {**optional_params, "is_vertex_request": is_vertex_request}
+        target: Final = _RequestTarget(
+            api_base=api_base,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            scope_fingerprint=_target_scope_fingerprint(
+                custom_llm_provider=custom_llm_provider,
+                api_key=api_key,
+                headers=_STR_KEYED_MAPPING.validate_python(headers),
+                litellm_params=_STR_KEYED_MAPPING.validate_python(litellm_params),
+            ),
+        )
 
         def strict_tool_names_drop_params_may_drop() -> frozenset[str]:
             """``transform_request`` rewrites tool names Anthropic does not accept, after strict was forwarded."""
@@ -734,7 +912,12 @@ class AnthropicChatCompletion(BaseLLM):
                     headers=headers,
                 )
             )
-            return await _asend_renaming_rejected_tool_use_ids(asend, request, strict_tool_names_drop_params_may_drop())
+            return await _asend_repairing_rejected_requests(
+                asend,
+                _request_the_target_accepts(request, target),
+                target,
+                strict_tool_names_drop_params_may_drop(),
+            )
 
         async def asend(request: Mapping[str, object]) -> "ModelResponse | CustomStreamWrapper":
             request_headers, data = finish_request(dict(request))
@@ -874,7 +1057,12 @@ class AnthropicChatCompletion(BaseLLM):
                 headers=headers,
             )
         )
-        return _send_renaming_rejected_tool_use_ids(send, request, strict_tool_names_drop_params_may_drop())
+        return _send_repairing_rejected_requests(
+            send,
+            _request_the_target_accepts(request, target),
+            target,
+            strict_tool_names_drop_params_may_drop(),
+        )
 
     def embedding(self):
         # logic for parsing in - calling - parsing out model embedding calls
@@ -1050,9 +1238,11 @@ class ModelResponseIterator:
             provider_specific_fields["citation"] = content_block["delta"]["citation"]
         elif "thinking" in content_block["delta"] or "signature" in content_block["delta"]:
             thinking_content: Final = content_block["delta"].get("thinking")
+            if isinstance(thinking_content, str):
+                # Anthropic sends empty thinking deltas as heartbeats until the summary is ready
+                reasoning_content = thinking_content
             if isinstance(thinking_content, str) and thinking_content:
                 self.reasoning_content_chunks.append(thinking_content)
-                reasoning_content = thinking_content
                 thinking_blocks = [
                     ChatCompletionThinkingBlock(
                         type="thinking",

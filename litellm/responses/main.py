@@ -1,6 +1,7 @@
 import asyncio
 import contextvars
 import json
+import time
 from collections.abc import Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -142,6 +143,7 @@ else:
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.get_llm_provider_logic import is_openai_compatible_endpoint
 from litellm.llms.openai.data_residency import infer_openai_data_residency
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.types.litellm_params import (
     PROMPT_TEMPLATE_APPLIED,
     params_the_prompt_hook_changed,
@@ -184,6 +186,7 @@ from .retrieve_stream_query import (
 )
 from .streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
+    MockResponsesAPIStreamingIterator,
     ResponsesAPIStreamingIterator,
     SyncResponsesAPIStreamingIterator,
 )
@@ -287,6 +290,50 @@ def mock_responses_api_response(
             "metadata": {},
         }
     )
+
+
+def _mocked_result(
+    *,
+    mock_response: str,
+    stream: bool | None,
+    is_async: bool,
+    model: str,
+    custom_llm_provider: str | None,
+    logging_obj: LiteLLMLoggingObj,
+    request_kwargs: Mapping[str, object],
+) -> (
+    ResponsesAPIResponse
+    | MockResponsesAPIStreamingIterator
+    | Coroutine[object, object, ResponsesAPIResponse | MockResponsesAPIStreamingIterator]
+):
+    response: Final = mock_responses_api_response(mock_response=mock_response)
+    result: Final = (
+        MockResponsesAPIStreamingIterator(
+            response=httpx.Response(200, content=response.model_copy(update={"model": model}).model_dump_json()),
+            model=model,
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=logging_obj,
+            litellm_metadata=_metadata_dict_of(request_kwargs.get("litellm_metadata")),
+            custom_llm_provider=custom_llm_provider,
+            call_type=CallTypes.responses.value,
+        )
+        if stream
+        else response
+    )
+    mock_delay: Final = request_kwargs.get("mock_delay")
+    if not isinstance(mock_delay, (int, float)):
+        return result
+    if is_async:
+        return _return_after(mock_delay, result)
+    time.sleep(mock_delay)
+    return result
+
+
+async def _return_after(
+    delay_seconds: float, result: ResponsesAPIResponse | MockResponsesAPIStreamingIterator
+) -> ResponsesAPIResponse | MockResponsesAPIStreamingIterator:
+    await asyncio.sleep(delay_seconds)
+    return result
 
 
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
@@ -789,6 +836,21 @@ def _bridge_kwargs(
     return MappingProxyType({key: value for key, value in kwargs.items() if key not in dropped_keys})
 
 
+def _without_top_logprobs_the_bridged_reply_loses(
+    bridge_kwargs: Mapping[str, object], custom_llm_provider: str | None, allowed_openai_params: Sequence[str] | None
+) -> Mapping[str, object] | _UntranslatableResponsesFields:
+    if custom_llm_provider != "databricks" or bridge_kwargs.get("top_logprobs") is None:
+        return bridge_kwargs
+    if "top_logprobs" in (
+        *_explicitly_dropped_fields(bridge_kwargs),
+        *allowed_openai_param_names(allowed_openai_params),
+    ):
+        return bridge_kwargs
+    if not drops_unsupported_params(bridge_kwargs.get("drop_params")):
+        return _UntranslatableResponsesFields(("top_logprobs",))
+    return MappingProxyType({key: value for key, value in bridge_kwargs.items() if key != "top_logprobs"})
+
+
 def _raise_untranslatable_responses_fields(
     failure: _UntranslatableResponsesFields, model: str, custom_llm_provider: str | None
 ) -> NoReturn:
@@ -814,7 +876,14 @@ def _chat_completions_bridge_kwargs(
     custom_llm_provider: str | None,
     prompt_kwargs: Mapping[str, object],
 ) -> Mapping[str, object]:
-    bridge_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
+    translatable_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
+    bridge_kwargs: Final = (
+        translatable_kwargs
+        if isinstance(translatable_kwargs, _UntranslatableResponsesFields)
+        else _without_top_logprobs_the_bridged_reply_loses(
+            translatable_kwargs, custom_llm_provider, allowed_openai_params
+        )
+    )
     if isinstance(bridge_kwargs, _UntranslatableResponsesFields):
         _raise_untranslatable_responses_fields(bridge_kwargs, model, custom_llm_provider)
     chat_kwargs: Final = bridged_audio_output_request({**bridge_kwargs, **prompt_kwargs}, model, custom_llm_provider)
@@ -2050,7 +2119,15 @@ def responses(
         # MOCK RESPONSE LOGIC
         #########################################################
         if litellm_params.mock_response and isinstance(litellm_params.mock_response, str):
-            return mock_responses_api_response(mock_response=litellm_params.mock_response)
+            return _mocked_result(
+                mock_response=litellm_params.mock_response,
+                stream=stream,
+                is_async=_is_async,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                logging_obj=litellm_logging_obj,
+                request_kwargs=request_kwargs,
+            )
 
         model, custom_llm_provider = _resolve_model_provider_for_responses(
             model=model,

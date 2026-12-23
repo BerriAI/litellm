@@ -60,7 +60,7 @@ from litellm.integrations.opentelemetry import (
     RAW_REQUEST_SPAN_NAME,
     _normalize_team_metadata_keys,
 )
-from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation
+from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation, MetricBuckets
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ManagementEndpointLoggingPayload, ProxyException, SpanAttributes
@@ -2228,6 +2228,16 @@ class TestOpenTelemetry(unittest.TestCase):
             )
         self.assertTrue(
             found_dp, "expected gen_ai.request.model attribute on a data point"
+        )
+        self.assertEqual(
+            {tuple(dp.explicit_bounds) for dp in duration_metric.data.data_points},
+            {MetricBuckets.OPERATION_DURATION},
+            "a one second call must not share the SDK default (0, 5] bucket with every faster call",
+        )
+        token_metric = self.wait_for_metric(metric_reader, "gen_ai.client.token.usage")
+        self.assertEqual(
+            {tuple(dp.explicit_bounds) for dp in token_metric.data.data_points},
+            {MetricBuckets.TOKEN_USAGE},
         )
 
         # ─── no events when only metrics enabled ─────────────────────────────────
@@ -7687,6 +7697,35 @@ def _histogram_points(reader: InMemoryMetricReader, name: str) -> tuple[Histogra
     metrics: Final = chain.from_iterable(scope.metrics for scope in scopes)
     points: Final = chain.from_iterable(metric.data.data_points for metric in metrics if metric.name == name)
     return tuple(point for point in points if isinstance(point, HistogramDataPoint))
+
+
+@patch.dict(os.environ, {"LITELLM_OTEL_INTEGRATION_ENABLE_METRICS": "true"})
+def test_every_histogram_gets_the_bucket_boundaries_for_its_own_unit() -> None:
+    metric_reader: Final = InMemoryMetricReader()
+    otel: Final = OpenTelemetry(meter_provider=MeterProvider(metric_readers=[metric_reader]))
+    expected: Final = {
+        "gen_ai.client.operation.duration": MetricBuckets.OPERATION_DURATION,
+        "gen_ai.client.token.usage": MetricBuckets.TOKEN_USAGE,
+        "gen_ai.usage.cost": MetricBuckets.TOKEN_COST,
+        "gen_ai.server.time_to_first_token": MetricBuckets.TIME_TO_FIRST_TOKEN,
+        "gen_ai.server.time_per_output_token": MetricBuckets.TIME_PER_OUTPUT_TOKEN,
+        "gen_ai.client.response.duration": MetricBuckets.RESPONSE_DURATION,
+    }
+
+    for histogram in (
+        otel._operation_duration_histogram,
+        otel._token_usage_histogram,
+        otel._cost_histogram,
+        otel._time_to_first_token_histogram,
+        otel._time_per_output_token_histogram,
+        otel._response_duration_histogram,
+    ):
+        assert histogram is not None
+        histogram.record(1)
+
+    assert {
+        name: {tuple(point.explicit_bounds) for point in _histogram_points(metric_reader, name)} for name in expected
+    } == {name: {boundaries} for name, boundaries in expected.items()}
 
 
 @patch.dict(os.environ, {"LITELLM_OTEL_INTEGRATION_ENABLE_METRICS": "true"})
