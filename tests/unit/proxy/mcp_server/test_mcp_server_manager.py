@@ -1259,6 +1259,114 @@ class TestMCPServerManager:
         base.update(overrides)
         return {"m2mserver": base}
 
+    @pytest.mark.asyncio
+    async def test_machine_profile_keeps_the_interactive_server_and_redacts_the_registry(self) -> None:
+        from litellm.proxy.mcp_server.auth_profile_selection import (
+            MissingProfile,
+            select_auth_profile,
+            with_auth_profile,
+        )
+        from litellm.types.mcp_server.auth_profile import ClientCredentialsAuthProfile
+
+        manager: Final = MCPServerManager()
+        profile: Final = {
+            "id": "Reader",
+            "auth_type": "oauth2",
+            "oauth2_flow": "client_credentials",
+            "client_id": "reader",
+            "client_secret": "<READER_SECRET>",
+            "token_url": "https://idp.example.com/machine",
+        }
+        interactive: Final[MCPServerConfig] = {
+            "server_id": "tickets",
+            "url": "https://example.com/mcp",
+            "auth_type": MCPAuth.oauth2,
+            "oauth2_flow": "authorization_code",
+            "authorization_url": "https://idp.example.com/authorize",
+            "token_url": "https://idp.example.com/token",
+            "client_id": "interactive",
+            "client_secret": "<INTERACTIVE_SECRET>",
+        }
+        await manager.load_servers_from_config({"tickets": {**interactive, "additional_auth": [profile]}})
+        server: Final = manager.config_mcp_servers["tickets"]
+        grant: Final = ({"tickets": "reader"},)
+        selected: Final = select_auth_profile(server, grant)
+        assert isinstance(selected, ClientCredentialsAuthProfile)
+        machine: Final = with_auth_profile(server, selected)
+        assert machine.auth_profile_id == "Reader" and machine.has_client_credentials
+        assert (machine.client_id, machine.client_secret, machine.token_url) == (
+            "reader",
+            "<READER_SECRET>",
+            "https://idp.example.com/machine",
+        )
+        assert server.needs_user_oauth_token and select_auth_profile(server, ()) is None
+        assert _redacted_registry_dump({"tickets": server})["tickets"]["additional_auth"] == "**REDACTED**"
+
+        await manager.load_servers_from_config({"tickets": interactive})
+        plain: Final = manager.config_mcp_servers["tickets"]
+        assert select_auth_profile(plain, grant) == MissingProfile("tickets", "reader")
+        assert plain.needs_user_oauth_token
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("host", "overrides", "reason"),
+        [
+            ({"server_id": None}, {}, "pinned server_id"),
+            ({"server_id": " "}, {}, "non-empty string"),
+            ({"auth_type": "oauth_delegate"}, {}, "proxy-managed"),
+            ({"auth_type": "true_passthrough"}, {}, "proxy-managed"),
+            ({"delegate_auth_to_upstream": True}, {}, "proxy-managed"),
+            ({"transport": "stdio"}, {}, "proxy-managed"),
+            ({"transport": "unknown"}, {}, "proxy-managed"),
+            ({"spec_path": "example.yaml"}, {}, "proxy-managed"),
+            ({"is_byok": True}, {}, "proxy-managed"),
+            ({}, {"client_secret": None}, "client_secret"),
+            ({}, {"client_secret": ""}, "client_secret"),
+            ({}, {"client_id": ""}, "client_id"),
+            ({}, {"token_url": " "}, "token_url"),
+            ({}, {"token_url": "not-a-url"}, "invalid token_url"),
+            ({}, {"token_url": "https://idp.example.com:70000/token"}, "invalid token_url"),
+            ({}, {"token_url": "https://idp.example.com/a b"}, "invalid token_url"),
+            ({}, {"token_url": "https://idp.example.com\\token"}, "invalid token_url"),
+            ({}, {"token_url": "https://<USER>@idp.example.com"}, "invalid token_url"),
+            ({}, {"token_url": "https://idp.example.com/#fragment"}, "invalid token_url"),
+            ({}, {"id": "default"}, "default credential has no profile id"),
+            ({}, {"id": "rEaDeR"}, "repeats profile id"),
+        ],
+    )
+    async def test_reject_invalid_profiles_before_publishing_any_server(
+        self,
+        host: Mapping[str, object],
+        overrides: Mapping[str, object],
+        reason: str,
+    ) -> None:
+        manager: Final = MCPServerManager()
+        profile: Final = {
+            "id": "Reader",
+            "auth_type": "oauth2",
+            "oauth2_flow": "client_credentials",
+            "client_id": "reader",
+            "client_secret": "<READER_SECRET>",
+            "token_url": "https://idp.example.com/token",
+        }
+        config: Final = cast(  # cast-ok: the loader must reject invalid YAML before publishing the first server
+            MCPServerConfig,
+            {
+                "server_id": "tickets",
+                "url": "https://example.com/mcp",
+                "auth_type": MCPAuth.oauth2,
+                "oauth2_flow": "authorization_code",
+                "authorization_url": "https://idp.example.com/authorize",
+                "token_url": "https://idp.example.com/token",
+                "additional_auth": [profile, {**profile, "id": "Writer", **overrides}],
+                **host,
+            },
+        )
+        with pytest.raises(ValueError, match=reason) as rejected:
+            await manager.load_servers_from_config({"first": {"url": "https://example.com"}, "tickets": config})
+        assert "<READER_SECRET>" not in str(rejected.value)
+        assert not manager.config_mcp_servers
+
     def _id_jag_config(self):
         return {
             "idjag_server": {
@@ -2966,6 +3074,39 @@ class TestMCPServerManager:
 
         built = await manager.build_mcp_server_from_table(row, credentials_are_encrypted=False)
         assert built.upstream_resource == "https://up.example.com/mcp"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("upstream_resource", "expected"),
+        [
+            ("https://api.example.com", "https://api.example.com"),
+            ("auto", "https://up.example.com/mcp"),
+            ("   ", None),
+        ],
+    )
+    async def test_token_exchange_resource_from_config(
+        self, upstream_resource: str, expected: str | None
+    ) -> None:
+        from litellm.proxy.mcp_server.outbound_credentials.adapter import to_server_spec
+        from litellm.proxy.mcp_server.outbound_credentials.types import TokenExchangeConfig
+
+        manager = MCPServerManager()
+        await manager.load_servers_from_config(
+            {
+                "records": {
+                    "url": "https://up.example.com/mcp",
+                    "transport": MCPTransport.http,
+                    "auth_type": MCPAuth.oauth2_token_exchange,
+                    "token_exchange_endpoint": "https://idp.example.com/token",
+                    "client_id": "cid",
+                    "client_secret": "csec",
+                    "upstream_resource": upstream_resource,
+                }
+            }
+        )
+        spec = to_server_spec(next(iter(manager.config_mcp_servers.values())))
+        assert spec is not None and isinstance(spec.config, TokenExchangeConfig)
+        assert spec.config.resource == expected
 
     @pytest.mark.asyncio
     async def test_upstream_resource_loads_from_config(self):

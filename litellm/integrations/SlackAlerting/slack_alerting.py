@@ -62,10 +62,11 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import *
 from litellm.types.integrations.slack_alerting import (
+    AgentChangeAlertType,
+    AgentChangeEvent,
     AlertType,
     CallInfo,
     InvitationModel,
-    InvitationNew,
     Litellm_EntityType,
     VirtualKeyEvent,
     WebhookEvent,
@@ -82,6 +83,7 @@ from .batching_handler import send_to_webhook, squash_payloads
 from .budget_delivery import BudgetDelivery, DeliveryOutcome, DestinationSender, RateLimited, RedisDeliveryLease
 from .budget_digest import BudgetDigestQueue
 from .budget_email import send_budget_reminder
+from .change_alerts import ChangeAlerts
 from .ms_teams import (
     MS_TEAMS_ALERT_HEADERS,
     MS_TEAMS_ALERTING_DESTINATION,
@@ -217,6 +219,7 @@ class SlackAlerting(CustomBatchLogger):
         super().__init__(**kwargs, flush_lock=self.flush_lock)
         self.log_queue: list[AlertQueueItem]  # mutable-ok: CustomBatchLogger owns and trims this queue
         self._budget_digests: Final = BudgetDigestQueue(self.internal_usage_cache, self._budget_chat_delivery["slack"])
+        self.change_alerts: Final = ChangeAlerts(self)
 
     def _ensure_periodic_flush_task(self) -> None:
         if self.periodic_started and (self._periodic_flush_task is None or not self._periodic_flush_task.done()):
@@ -289,6 +292,14 @@ class SlackAlerting(CustomBatchLogger):
 
     async def deployment_removed_from_cooldown(self):
         pass
+
+    def selected_alert_types(self) -> Sequence[AlertType | AgentChangeAlertType]:
+        """The alerts that are on. An admin who never stored a list gets the agent change alerts with the feature."""
+        from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+
+        if self.alert_types is DEFAULT_ALERT_TYPES and change_requests_enabled():
+            return (*self.alert_types, *AgentChangeAlertType)
+        return self.alert_types
 
     def _all_possible_alert_types(self):
         # used by the UI to show all supported alert types
@@ -1324,11 +1335,9 @@ Model Info:
         )
         return response.status_code == 200
 
-    async def send_webhook_alert(self, webhook_event: WebhookEvent) -> bool:
+    async def send_webhook_alert(self, webhook_event: WebhookEvent | AgentChangeEvent) -> bool:
         """
         Sends structured alert to webhook, if set.
-
-        Currently only implemented for budget alerts
 
         Returns -> True if sent, False if not.
 
@@ -1367,9 +1376,11 @@ Model Info:
             if email_logo_url is not None or email_support_contact is not None:
                 raise ValueError(f"Trying to Customize Email Alerting\n {CommonProxyErrors.not_premium_user.value}")
 
-    async def _construct_user_invitation_link(self, recipient_user_id: str | None, base_url: str) -> str:
+    async def _construct_user_invitation_link(
+        self, recipient_user_id: str | None, base_url: str, invited_by_proxy_admin: str | None = None
+    ) -> str:
         from litellm.proxy.management_helpers.user_invitation import (
-            create_invitation_for_user,
+            welcome_mail_invitation,
         )
         from litellm.proxy.proxy_server import prisma_client
 
@@ -1384,16 +1395,13 @@ Model Info:
                 ),
                 from_attributes=True,
             )
-            invitation: Final = (
-                existing_invitations[0]
-                if existing_invitations
-                else TypeAdapter(InvitationModel).validate_python(
-                    await create_invitation_for_user(
-                        data=InvitationNew(user_id=recipient_user_id),
-                        user_api_key_dict=UserAPIKeyAuth(user_id=recipient_user_id),
-                    ),
-                    from_attributes=True,
-                )
+            invitation: Final = TypeAdapter(InvitationModel).validate_python(
+                await welcome_mail_invitation(
+                    invitee=recipient_user_id,
+                    invited_by_proxy_admin=invited_by_proxy_admin,
+                    latest=existing_invitations[0] if existing_invitations else None,
+                ),
+                from_attributes=True,
             )
         except Exception as e:  # noqa: BLE001  # best-effort link build; any DB/creation failure falls back to base_url
             verbose_proxy_logger.error(
@@ -1466,7 +1474,9 @@ Model Info:
                     if team_row is not None:
                         team_name = team_row.team_alias or "-"
                 invitation_link: Final = await self._construct_user_invitation_link(
-                    recipient_user_id=recipient_user_id, base_url=base_url
+                    recipient_user_id=recipient_user_id,
+                    base_url=base_url,
+                    invited_by_proxy_admin=webhook_event.invited_by_proxy_admin,
                 )
                 email_html_content = USER_INVITED_EMAIL_TEMPLATE.format(
                     email_logo_url=email_logo_url,
@@ -1677,7 +1687,7 @@ Model Info:
         self,
         message: str,
         level: Literal["Low", "Medium", "High"],
-        alert_type: AlertType,
+        alert_type: AlertType | AgentChangeAlertType,
         alerting_metadata: Mapping[str, object],
         user_info: WebhookEvent | None = None,
         request_model: str | None = None,
@@ -1687,7 +1697,7 @@ Model Info:
     ) -> None:
         if self.alerting is None:
             return
-        if alert_type not in self.alert_types:
+        if alert_type not in self.selected_alert_types():
             return
         if self.alerting:
             self._ensure_periodic_flush_task()
@@ -1717,7 +1727,7 @@ Model Info:
         self,
         message: str,
         level: Literal["Low", "Medium", "High"],
-        alert_type: AlertType,
+        alert_type: AlertType | AgentChangeAlertType,
         alerting_metadata: Mapping[str, object],
         extra: Mapping[str, object],
     ) -> str:
@@ -1749,7 +1759,7 @@ Model Info:
         formatted_message: str,
         message: str,
         level: Literal["Low", "Medium", "High"],
-        alert_type: AlertType,
+        alert_type: AlertType | AgentChangeAlertType,
         request_model: str | None,
         api_base: str | None,
     ) -> None:
@@ -1797,14 +1807,16 @@ Model Info:
                 )
             )
 
-    def _slack_webhook_url(self, alert_type: AlertType) -> str | list[str] | None:
+    def _slack_webhook_url(self, alert_type: AlertType | AgentChangeAlertType) -> str | list[str] | None:
         if self.alert_to_webhook_url is not None and alert_type in self.alert_to_webhook_url:
-            return self.alert_to_webhook_url[alert_type]
+            own_url: Final = self.alert_to_webhook_url[alert_type]  # pyright: ignore[reportArgumentType]  # str keys
+            if own_url or alert_type not in tuple(AgentChangeAlertType):  # a cleared one uses the default URL
+                return own_url
         if self.default_webhook_url is not None:
             return self.default_webhook_url
         return os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL")
 
-    def _enqueue_ms_teams_alert(self, formatted_message: str, alert_type: AlertType) -> None:
+    def _enqueue_ms_teams_alert(self, formatted_message: str, alert_type: AlertType | AgentChangeAlertType) -> None:
         ms_teams_webhook_url: Final = get_ms_teams_webhook_url()
         if ms_teams_webhook_url is None:
             verbose_proxy_logger.error(

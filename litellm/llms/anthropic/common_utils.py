@@ -6,12 +6,13 @@ import copy
 import json
 import os
 import re
+import sys
 from collections.abc import Callable, Container, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, filterfalse, takewhile
 from types import MappingProxyType
-from typing import Annotated, Any, ClassVar, Final, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, TypeVar
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -22,6 +23,7 @@ import litellm
 from litellm._internal_context import in_unsent_transform
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers, resolve_beta_provider
 from litellm.constants import (
+    ADVISOR_NATIVE_PROVIDERS,
     ANTHROPIC_BILLING_METADATA_PREFIX,
     ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
     ANTHROPIC_MAX_USER_ID_LENGTH,
@@ -35,9 +37,11 @@ from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
+    attribute_or_none,
     drops_unsupported_params,
     lax_bool,
 )
+from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider, inferred_provider
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
@@ -56,6 +60,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     native_redacted_thinking_data,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import DroppedThinkingBudget, non_numeric_thinking_budget_error
+from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.wif import (
     aget_anthropic_wif_token,
@@ -67,6 +72,7 @@ from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_head
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.anthropic import (
+    ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA_HEADER,
@@ -108,6 +114,9 @@ from litellm.types.utils import (
     Message,
     chat_completion_tool_call_from_dict,
 )
+
+if TYPE_CHECKING:
+    from litellm.router_api import RouterRegistry
 
 _MessageT = TypeVar("_MessageT")
 
@@ -533,11 +542,19 @@ def supports_anthropic_cache_control(
         provider: Final = custom_llm_provider if custom_llm_provider is not None else get_llm_provider(model=model)[1]
     except Exception:  # noqa: BLE001  # Optional caching must not block an unroutable request
         return False
+    identified_model: Final = model if "claude" in model.lower() else _bedrock_base_model(provider, model_info) or model
     return (
         provider in ("anthropic", "anthropic_google_cloud", "bedrock", "vertex_ai", "azure_ai")
-        and "claude" in model.lower()
-        and _deployment_supports_prompt_caching(model, provider, model_info)
+        and "claude" in identified_model.lower()
+        and _deployment_supports_prompt_caching(identified_model, provider, model_info)
     )
+
+
+def _bedrock_base_model(provider: str, model_info: Mapping[str, object] | None) -> str | None:
+    if provider != "bedrock" or model_info is None:
+        return None
+    base_model: Final = model_info.get("base_model")
+    return base_model if isinstance(base_model, str) else None
 
 
 def _deployment_supports_prompt_caching(model: str, provider: str, model_info: Mapping[str, object] | None) -> bool:
@@ -1476,6 +1493,12 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         ) or AnthropicModelInfo._supports_model_capability(model, "thinking_on_by_default", custom_llm_provider)
 
     @staticmethod
+    def thinks_unless_disabled(model: str, custom_llm_provider: str) -> bool:
+        return not AnthropicModelInfo._is_always_on_thinking_model(
+            model, custom_llm_provider
+        ) and AnthropicModelInfo._supports_model_capability(model, "thinking_on_by_default", custom_llm_provider)
+
+    @staticmethod
     def will_think(model: str, custom_llm_provider: str, request_params: Mapping[str, object]) -> bool:
         if AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
             return True
@@ -1586,15 +1609,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             return None
 
         budget_tokens: Final = _legacy_budget_tokens(thinking.get("budget_tokens", 0), drop_params=drop_params)
-        display: Final = thinking.get("display")
-        keeps_display: Final = display in ("summarized", "omitted") or (
-            display == "updates" and custom_llm_provider in LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS
-        )
-        supported_display: Final = {"display": display} if keeps_display else {}
-        carried_keys: Final = carried_thinking_keys(
-            thinking, rebuilt_keys=frozenset(("type", "budget_tokens", "display")), drop_params=drop_params
-        )
-        optional_params["thinking"] = {**carried_keys, "type": "adaptive", **supported_display}
+        optional_params["thinking"] = adaptive_thinking_from_legacy(thinking, custom_llm_provider, drop_params)
         if isinstance(budget_tokens, DroppedThinkingBudget):
             return budget_tokens
         effort: Final = AnthropicModelInfo._legacy_budget_to_effort(
@@ -1608,16 +1623,21 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return None
 
     @staticmethod
+    def adaptive_only_effort_from_legacy_budget(thinking: Mapping[object, object], drop_params: bool) -> str | None:
+        budget_tokens: Final = _legacy_budget_tokens(thinking.get("budget_tokens", 0), drop_params=drop_params)
+        if isinstance(budget_tokens, DroppedThinkingBudget):
+            return None
+        return _effort_for_budget(budget_tokens, takes_xhigh=True)
+
+    @staticmethod
     def _legacy_budget_to_effort(model: str, budget_tokens: int, custom_llm_provider: str) -> str:
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET and (
-            AnthropicModelInfo._supports_model_capability(model, "supports_xhigh_reasoning_effort", custom_llm_provider)
-        ):
-            return "xhigh"
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET:
-            return "high"
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET:
-            return "medium"
-        return "low"
+        return _effort_for_budget(
+            budget_tokens,
+            takes_xhigh=budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET
+            and AnthropicModelInfo._supports_model_capability(
+                model, "supports_xhigh_reasoning_effort", custom_llm_provider
+            ),
+        )
 
     def is_effort_used(
         self,
@@ -2187,6 +2207,68 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return AnthropicTokenCounter()
 
 
+def _native_advisor_upstream(model: object, provider: object) -> str | None:
+    if not isinstance(model, str):
+        return None
+    declared: Final = declared_provider(model, provider if isinstance(provider, str) else None)
+    if declared is None:
+        return model if inferred_provider(model) in ADVISOR_NATIVE_PROVIDERS else None
+    return model.removeprefix(f"{declared}/") if declared in ADVISOR_NATIVE_PROVIDERS else None
+
+
+def _deployments_for_request(
+    registry: "RouterRegistry", advisor_model: str, request: Mapping[str, object] | None
+) -> Sequence[Mapping[str, object]]:
+    """A name several teams own is ambiguous for an admin with no team, so it is left for the other lookups."""
+    try:
+        return registry.deployments(advisor_model, source="for_request", request=request or {})
+    except litellm.exceptions.BadRequestError:
+        return ()
+
+
+def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, object] | None = None) -> str:
+    """The upstream model a proxy model group or wildcard route names for a native advisor tool.
+
+    Anthropic runs the advisor itself, so it needs its own model id where the caller wrote a proxy model name.
+    The name is looked up for the caller of ``request`` the way its ``model`` is, so a team's own deployments win
+    and another team's are never used. Names the proxy router doesn't serve from an Anthropic deployment are
+    returned as written.
+    """
+    llm_router: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "llm_router")
+    if llm_router is None:
+        return advisor_model
+    from litellm.router import Router
+
+    if not isinstance(llm_router, Router):
+        return advisor_model
+    registry: Final = llm_router.registry()
+    team_id: Final = get_request_team_id(request)
+    deployments: Final = (
+        _deployments_for_request(registry, advisor_model, request)
+        or registry.deployments(advisor_model, source="wildcard", team_id=team_id)
+        or registry.deployments(advisor_model, team_id=team_id)
+        or ()
+    )
+    params: Final = (as_str_mapping(deployment.get("litellm_params")) or {} for deployment in deployments)
+    native: Final = (_native_advisor_upstream(entry.get("model"), entry.get("custom_llm_provider")) for entry in params)
+    return next((model for model in native if model is not None), advisor_model)
+
+
+def _with_resolved_native_advisor_model(tool: object, request: Mapping[str, object] | None) -> object:
+    fields: Final = as_str_mapping(tool)
+    if fields is None or fields.get("type") != ANTHROPIC_ADVISOR_TOOL_TYPE:
+        return tool
+    model: Final = fields.get("model")
+    return {**fields, "model": resolve_native_advisor_model(model, request)} if isinstance(model, str) else tool
+
+
+def with_resolved_native_advisor_models(tools: object, request: Mapping[str, object] | None = None) -> object:
+    """``tools`` with each native advisor tool's proxy model name resolved for the caller of ``request``, whose
+    ``metadata`` or ``litellm_metadata`` carries the team."""
+    listed: Final = as_object_list(tools)
+    return tools if listed is None else [_with_resolved_native_advisor_model(tool, request) for tool in listed]
+
+
 def strip_advisor_blocks_from_messages(
     messages: list[_MessageT], replace_with_text: bool = False, drop_params: object = None, *, model: str
 ) -> list[_MessageT]:
@@ -2535,6 +2617,32 @@ def carried_thinking_keys(
         for key, value in thinking.items()
         if key not in rebuilt_keys and (key in _ADAPTIVE_THINKING_KEYS or not drops_unknown_keys)
     }
+
+
+def adaptive_thinking_from_legacy(
+    thinking: Mapping[object, object], custom_llm_provider: str, drop_params: bool
+) -> Mapping[object, object]:
+    display: Final = thinking.get("display")
+    keeps_display: Final = display in ("summarized", "omitted") or (
+        display == "updates" and custom_llm_provider in LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS
+    )
+    return {
+        **carried_thinking_keys(
+            thinking, rebuilt_keys=frozenset(("type", "budget_tokens", "display")), drop_params=drop_params
+        ),
+        "type": "adaptive",
+        **({"display": display} if keeps_display else {}),
+    }
+
+
+def _effort_for_budget(budget_tokens: int, *, takes_xhigh: bool) -> str:
+    if takes_xhigh and budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET:
+        return "xhigh"
+    if budget_tokens >= DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET:
+        return "high"
+    if budget_tokens >= DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET:
+        return "medium"
+    return "low"
 
 
 def is_anthropic_thinking_binding_mismatch_error(error_text: str) -> bool:
@@ -3689,7 +3797,7 @@ STOP_REASON_FIELDS: Final[TypeAdapter[StopReasonFields]] = TypeAdapter(
     Annotated[StopReasonFields, BeforeValidator(_dict_or_empty)]
 )
 
-_STOP_REASONS_KEPT_RAW: Final = frozenset({"refusal", "pause_turn"})
+_STOP_REASONS_KEPT_RAW: Final = frozenset({"refusal", "pause_turn", "schema_enforcement_failed"})
 
 
 def stop_reason_provider_specific_fields(message: Mapping[str, object]) -> Mapping[str, object]:

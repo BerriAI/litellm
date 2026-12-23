@@ -14,6 +14,7 @@ from litellm.types.decisions import (
     DecisionsIRRequest,
     DecisionsIRState,
     DecisionsJSON,
+    OpenAIDecisionInputFile,
     OpenAIDecisionInputImage,
     OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
@@ -90,7 +91,7 @@ def _message_parts(message: OpenAIDecisionInputMessage) -> tuple[str | OpenAIDec
     return tuple(
         part.text if isinstance(part, OpenAIDecisionInputText) else part
         for part in message.content
-        if not isinstance(part, OpenAIDecisionInputJSON)
+        if not isinstance(part, (OpenAIDecisionInputJSON, OpenAIDecisionInputFile))
     )
 
 

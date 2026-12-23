@@ -11,9 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+import pytest
+
 from litellm._internal_context import (
     current_request_parent_otel_span,
     current_service_target,
+    nested_failure_spares_request_span,
+    nested_tool_call_failure,
     request_parent_otel_span,
     service_target,
     set_request_parent_otel_span,
@@ -57,6 +61,7 @@ _IN_MEMORY_ONLY_CALLERS: Final = frozenset(
         "litellm/litellm_core_utils/specialty_caches/service_trace_id_cache.py",
         "litellm/llms/azure/common_utils.py",
         "litellm/llms/base_llm/auth/provider_oauth.py",
+        "litellm/llms/bedrock/application_inference_profile.py",
         "litellm/llms/bedrock/base_aws_llm.py",
         "litellm/llms/bedrock/model_listing.py",
         "litellm/llms/custom_httpx/http_handler.py",
@@ -177,6 +182,34 @@ def test_with_service_target_keeps_the_wrapped_signature_and_coroutine_ness() ->
 class _Suspend:
     def __await__(self) -> Generator[None]:
         yield
+
+
+def test_the_request_span_is_spared_only_inside_the_block_and_its_own_task() -> None:
+    async def report(reporting: asyncio.Event) -> bool:
+        try:
+            with nested_tool_call_failure(spares_request_span=True):
+                reporting.set()
+                await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return nested_failure_spares_request_span()
+        raise AssertionError("the report was not cancelled")
+
+    def fail_while_reporting() -> None:
+        with nested_tool_call_failure(spares_request_span=True):
+            raise RuntimeError
+
+    async def two_requests() -> tuple[bool, bool]:
+        reporting: Final = asyncio.Event()
+        report_task: Final = asyncio.create_task(report(reporting))
+        await reporting.wait()
+        in_the_other_request: Final = nested_failure_spares_request_span()
+        report_task.cancel()
+        return in_the_other_request, await report_task
+
+    assert asyncio.run(two_requests()) == (False, False)
+    with pytest.raises(RuntimeError):
+        fail_while_reporting()
+    assert not nested_failure_spares_request_span()
 
 
 def test_an_sdk_callers_span_anchors_the_block_and_the_tasks_it_starts_and_nothing_after() -> None:
