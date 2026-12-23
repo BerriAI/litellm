@@ -17,7 +17,7 @@ from starlette.testclient import TestClient
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
 
-from litellm._logging import JsonFormatter
+from litellm._logging import AccessRecordFilter, JsonFormatter
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.middleware.access_log_middleware import AccessLogMiddleware
 from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
@@ -176,6 +176,40 @@ async def test_the_raw_key_and_query_string_never_reach_the_log():
 
     assert [line["path"] for line in lines.lines] == ["/v1/chat/completions", "/key/info"]
     assert all(_RAW_KEY not in text for text in lines.texts), lines.texts
+
+
+@pytest.mark.asyncio
+async def test_a_credential_in_any_caller_supplied_value_never_reaches_the_log():
+    logger, lines = _access_logger()
+    logger.addFilter(AccessRecordFilter())
+    leaky = _virtual_key_auth().model_copy(
+        update={"key_alias": f"alias {_RAW_KEY}", "end_user_id": f"customer {_RAW_KEY}", "team_alias": _RAW_KEY}
+    )
+    async with _client(_app(logger, authenticate=lambda: leaky)) as client:
+        await client.post("/v1/chat/completions", json={}, headers={"user-agent": f"agent/1.0 {_RAW_KEY}"})
+        await client.get(f"/v1/{_RAW_KEY}")
+
+    first, second = lines.lines
+    assert (first["key_alias"], first["end_user_id"], first["team_alias"], first["user_agent"]) == (
+        "alias REDACTED",
+        "customer REDACTED",
+        "REDACTED",
+        "agent/1.0 REDACTED",
+    )
+    assert first["user_id"] == "user-1" and first["key_hash"] == hashlib.sha256(_RAW_KEY.encode()).hexdigest()
+    assert second["path"] == "/v1/REDACTED"
+    assert all(_RAW_KEY not in text for text in lines.texts), lines.texts
+
+
+@pytest.mark.asyncio
+async def test_a_long_user_agent_is_cut_short_before_it_is_logged():
+    logger, lines = _access_logger()
+    logger.addFilter(AccessRecordFilter())
+    async with _client(_app(logger)) as client:
+        await client.post("/v1/chat/completions", json={}, headers={"user-agent": "a" * 100_000})
+
+    user_agent = lines.lines[0]["user_agent"]
+    assert isinstance(user_agent, str) and user_agent.startswith("a" * 500) and len(user_agent) < 600, user_agent
 
 
 @pytest.mark.asyncio

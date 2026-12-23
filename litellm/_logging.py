@@ -111,6 +111,8 @@ _redact_string = redact_string
 _REDACTED_RECORDS: Final[weakref.WeakValueDictionary[int, logging.LogRecord]] = weakref.WeakValueDictionary()
 _CALLER_ERROR_RECORD_ATTR: Final = "litellm_caller_error"
 CALLER_ERROR_LOG_EXTRA: Final = MappingProxyType({_CALLER_ERROR_RECORD_ATTR: True})
+_SCRUBBED_ACCESS_RECORD_ATTR: Final = "litellm_scrubbed_access_record"
+SCRUBBED_ACCESS_RECORD_LOG_EXTRA: Final = MappingProxyType({_SCRUBBED_ACCESS_RECORD_ATTR: True})
 _DECODED_LOG_PAYLOAD: Final = TypeAdapter(object)
 _UNREDACTED_SCALAR_TYPES: Final = (bool, int, float, type(None))
 
@@ -308,12 +310,26 @@ def _scrub_access_arg(value: str) -> str:
     before it is scanned; a half-parameter would be too short to match its
     pattern and would then be logged raw.
     """
+    return _bounded_scrub(value, lambda kept: _drop_encoded_credential(python_redact_string(kept)))
+
+
+def scrub_access_values(values: tuple[str, ...]) -> tuple[str, ...]:
+    """Redact the caller-supplied values of one structured access record through one redaction backend call,
+    bounding each scanned value the same way."""
+    if not _ENABLE_SECRET_REDACTION:
+        return values
+    return diagnostics.run(
+        lambda native: tuple(_bounded_scrub(value, native.redact_text) for value in values),
+        lambda: tuple(_bounded_scrub(value, python_redact_string) for value in values),
+    )
+
+
+def _bounded_scrub(value: str, scrub: Callable[[str], str]) -> str:
     if len(value) <= _MAX_SCRUBBED_ACCESS_ARG:
-        return _drop_encoded_credential(python_redact_string(value))
+        return scrub(value)
     head: Final = value[:_MAX_SCRUBBED_ACCESS_ARG]
     kept: Final = head[: max(head.rfind("?"), head.rfind("&"))] if "?" in head else head
-    scrubbed: Final = _drop_encoded_credential(python_redact_string(kept))
-    return f"{scrubbed}... ({len(value) - len(kept)} more chars truncated) ..."
+    return f"{scrub(kept)}... ({len(value) - len(kept)} more chars truncated) ..."
 
 
 class AccessLogRedactionFilter(logging.Filter):
@@ -673,6 +689,18 @@ class DiagnosticProcessingFilter(StdoutLogTruncationFilter):
 _diagnostic_filter: Final = DiagnosticProcessingFilter()
 
 
+class AccessRecordFilter(StdoutLogTruncationFilter):
+    """Bounds and passes an access record whose caller-supplied values the access log middleware already ran through
+    ``scrub_access_values``, since the generic pass would scan its message and every field again on every request."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.__dict__.get(_SCRUBBED_ACCESS_RECORD_ATTR) is not True:
+            return _diagnostic_filter.filter(record)
+        super().filter(record)
+        _REDACTED_RECORDS[id(record)] = record
+        return True
+
+
 class CorrelationContextFilter(logging.Filter):
     """Stamps each log record with the current request's trace_id and session_id from contextvars.
 
@@ -856,7 +884,7 @@ def _get_standard_record_attrs() -> frozenset[str]:
 
 
 _STANDARD_RECORD_ATTRS: Final = _get_standard_record_attrs()
-_NON_EXTRA_RECORD_ATTRS: Final = _STANDARD_RECORD_ATTRS | {_CALLER_ERROR_RECORD_ATTR}
+_NON_EXTRA_RECORD_ATTRS: Final = _STANDARD_RECORD_ATTRS | {_CALLER_ERROR_RECORD_ATTR, _SCRUBBED_ACCESS_RECORD_ATTR}
 
 # CorrelationContextFilter is the only legitimate source for these two JSON fields;
 # see JsonFormatter.format() for why they're excluded from the generic message-content
@@ -1147,7 +1175,7 @@ verbose_proxy_logger.addFilter(_diagnostic_filter)
 verbose_proxy_stdout_logger.addFilter(_diagnostic_filter)
 verbose_db_logger.addFilter(_diagnostic_filter)
 hold_to_proxy_filters(verbose_db_logger, shown_as_proxy=True)
-verbose_access_logger.addFilter(_diagnostic_filter)
+verbose_access_logger.addFilter(AccessRecordFilter())
 verbose_logger.addFilter(_diagnostic_filter)
 
 

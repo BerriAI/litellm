@@ -14,7 +14,13 @@ from opentelemetry import trace
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from litellm._logging import disabled_access_log_paths, verbose_access_logger, verbose_proxy_logger
+from litellm._logging import (
+    SCRUBBED_ACCESS_RECORD_LOG_EXTRA,
+    disabled_access_log_paths,
+    scrub_access_values,
+    verbose_access_logger,
+    verbose_proxy_logger,
+)
 from litellm.proxy.auth.network import TrustedProxyConfig, resolve_client_ip
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
@@ -23,6 +29,7 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 _CALL_ID_HEADER: Final = b"x-litellm-call-id"
 _USER_AGENT_HEADER: Final = b"user-agent"
 _STORED_KEY_HASH: Final = re.compile(r"[0-9a-f]{64}")
+_KEY_HASH_FIELD: Final = "key_hash"
 _LOGGED_SCOPE_TYPES: Final = frozenset({"http", "websocket"})
 _WEBSOCKET_HANDSHAKE_METHOD: Final = "GET"
 _RESPONSE_START_TYPES: Final = frozenset({"http.response.start", "websocket.http.response.start"})
@@ -83,7 +90,7 @@ def _caller_fields(auth: UserAPIKeyAuth | None) -> Iterator[tuple[str, str]]:
         return
     candidates: Final = (
         ("key_alias", auth.key_alias),
-        ("key_hash", stored_key_hash(auth)),
+        (_KEY_HASH_FIELD, stored_key_hash(auth)),
         ("user_id", auth.user_id),
         ("end_user_id", auth.end_user_id),
         ("team_id", auth.team_id),
@@ -92,6 +99,11 @@ def _caller_fields(auth: UserAPIKeyAuth | None) -> Iterator[tuple[str, str]]:
         ("impersonated_by", auth.impersonated_by),
     )
     yield from ((name, value) for name, value in candidates if value)
+
+
+def _scrubbed(values: Mapping[str, str | None]) -> Mapping[str, str]:
+    present: Final = {name: value for name, value in values.items() if value is not None}
+    return dict(zip(present, scrub_access_values(tuple(present.values())), strict=True))
 
 
 def _otel_trace_id() -> str | None:
@@ -286,11 +298,22 @@ class AccessLogMiddleware:
         duration_ms: float,
     ) -> None:
         fields: Final = _scope_fields(scope)
-        method: Final = fields.get("method", _WEBSOCKET_HANDSHAKE_METHOD)
-        path: Final = fields.get("path", "")
         status: Final = _status_of(response, failure)
-        client_ip: Final = self._client_ip(scope)
-        caller: Final = tuple(_caller_fields(auth))
+        raw_caller: Final = tuple(_caller_fields(auth))
+        supplied: Final = _scrubbed(
+            {
+                "client_ip": self._client_ip(scope),
+                "method": fields.get("method", _WEBSOCKET_HANDSHAKE_METHOD),
+                "path": fields.get("path", ""),
+                "user_agent": _header(fields.get("headers", ()), _USER_AGENT_HEADER),
+                "call_id": response.call_id,
+                **{name: value for name, value in raw_caller if name != _KEY_HASH_FIELD},
+            }
+        )
+        client_ip: Final = supplied.get("client_ip")
+        method: Final = supplied["method"]
+        path: Final = supplied["path"]
+        caller: Final = tuple((name, supplied.get(name, value)) for name, value in raw_caller)
         record_fields: Final[Mapping[str, object]] = {
             "duration_ms": duration_ms,
             "client_ip": client_ip,
@@ -298,11 +321,11 @@ class AccessLogMiddleware:
             "path": path,
             "route": _route_template(fields.get("route", None)),
             "status": status,
-            "user_agent": _header(fields.get("headers", ()), _USER_AGENT_HEADER),
+            "user_agent": supplied.get("user_agent"),
             **dict(caller),
             "error_type": _error_type(status, failure),
             "otel_trace_id": _otel_trace_id(),
-            "call_id": response.call_id,
+            "call_id": supplied.get("call_id"),
         }
         self.logger.info(
             '%s "%s %s" %s %sms%s',
@@ -312,5 +335,8 @@ class AccessLogMiddleware:
             status,
             duration_ms,
             "".join(f" {name}={quote(value, safe='')}" for name, value in caller),
-            extra={name: value for name, value in record_fields.items() if value is not None},
+            extra={
+                **{name: value for name, value in record_fields.items() if value is not None},
+                **SCRUBBED_ACCESS_RECORD_LOG_EXTRA,
+            },
         )

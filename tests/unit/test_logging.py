@@ -9,7 +9,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from types import TracebackType
@@ -2668,3 +2668,42 @@ def test_each_litellm_logger_lands_in_its_own_facility():
     loggers = (verbose_logger, verbose_router_logger, verbose_proxy_logger, verbose_db_logger, verbose_access_logger)
     assert [facility_of(logger.name) for logger in loggers] == ["sdk", "router", "proxy", "database", "access"]
     assert verbose_db_logger.parent is verbose_proxy_logger and verbose_access_logger.parent is verbose_proxy_logger
+
+
+
+class _AccessMessages(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: Final[list[str]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@contextlib.contextmanager
+def _access_messages() -> Iterator[list[str]]:
+    from litellm._logging import verbose_access_logger
+
+    handler: Final = _AccessMessages()
+    verbose_access_logger.addHandler(handler)
+    try:
+        yield handler.messages
+    finally:
+        verbose_access_logger.removeHandler(handler)
+
+
+def test_access_logger_still_redacts_a_record_the_access_log_middleware_did_not_scrub():
+    from litellm._logging import verbose_access_logger
+
+    with _access_messages() as messages:
+        verbose_access_logger.error("caller sent %s", "-".join(("sk", "unscrubbed", "access", "record")))
+    assert messages == ["caller sent REDACTED"]
+
+
+def test_access_logger_bounds_a_scrubbed_access_record_like_any_other_line(monkeypatch):
+    from litellm._logging import SCRUBBED_ACCESS_RECORD_LOG_EXTRA, verbose_access_logger
+
+    monkeypatch.setenv("MAX_STRING_LENGTH_STDOUT_LOG", "100")
+    with _access_messages() as messages:
+        verbose_access_logger.error("%s", "x" * 1_000, extra=SCRUBBED_ACCESS_RECORD_LOG_EXTRA)
+    assert len(messages) == 1 and messages[0].startswith("x" * 50) and len(messages[0]) < 300, messages
