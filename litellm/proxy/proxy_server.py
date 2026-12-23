@@ -17869,9 +17869,15 @@ def _sort_models(
             input_cost: Final = model_info.get("input_cost_per_token", 0) or 0
             output_cost: Final = model_info.get("output_cost_per_token", 0) or 0
             token_cost: Final = sum_of(input_cost, output_cost)
-            per_second_cost: Final = sum_of(
-                model_info.get("input_cost_per_second", 0) or 0,
-                model_info.get("output_cost_per_second", 0) or 0,
+            output_per_second: Final = model_info.get("output_cost_per_second", 0) or 0
+            shows_only_output_rate: Final = output_per_second and model_info.get("mode") in (
+                None,
+                "audio_transcription",
+            )
+            per_second_cost: Final = (
+                output_per_second
+                if shows_only_output_rate
+                else sum_of(model_info.get("input_cost_per_second", 0) or 0, output_per_second)
             )
             # Token-priced models sort ahead of per-second-priced ones, and unpriced models stay last in both orders
             if token_cost:

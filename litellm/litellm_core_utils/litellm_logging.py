@@ -1434,6 +1434,7 @@ class Logging(LiteLLMLoggingBaseClass):
     custom_cost_per_second: float | None = None
     custom_model_info: ModelInfo | None = None
     prices_set_by_request: bool = False
+    per_call_pricing_beats_provider_total: bool = True
     price_region: str | None = None
     _invoked_model_id: str | None = None
     _looked_up_base_model: str | None = None
@@ -3492,7 +3493,9 @@ class Logging(LiteLLMLoggingBaseClass):
                     custom_pricing=custom_pricing,
                     custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
                     custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
-                    requested_model_info_override=self.custom_model_info if custom_pricing else None,
+                    requested_model_info_override=self.custom_model_info
+                    if custom_pricing and self.per_call_pricing_beats_provider_total
+                    else None,
                     request_set_prices=self.prices_set_by_request,
                     router_model_id=router_model_id if isinstance(router_model_id, str) else None,
                     call_type=str(self.call_type),
@@ -3737,13 +3740,21 @@ class Logging(LiteLLMLoggingBaseClass):
             additional_headers=additional_headers_of(result),
         )
 
-    def set_per_call_pricing(self, custom_model_info: ModelInfo | None, prices_set_by_request: bool) -> None:
+    def set_per_call_pricing(
+        self,
+        custom_model_info: ModelInfo | None,
+        prices_set_by_request: bool,
+        *,
+        beats_provider_total: bool = True,
+    ) -> None:
         """Price this call from its own full price entry instead of ``litellm.model_cost``. A route that applies request
-        prices also says whether the request sent any, since that price beats the provider's total. A retry or fallback
+        prices also says whether the request sent any, since that price beats the provider's total. An entry that only
+        carries a request's uplift or vector size is passed with ``beats_provider_total`` off. A retry or fallback
         reuses the proxy's logger, so this also drops the model an earlier attempt's profile lookup or ``model_id``
         priced it as."""
         self.custom_model_info = custom_model_info
         self.prices_set_by_request = prices_set_by_request
+        self.per_call_pricing_beats_provider_total = beats_provider_total
         self._forget_attempt_priced_models()
 
     def _forget_attempt_priced_models(self) -> None:

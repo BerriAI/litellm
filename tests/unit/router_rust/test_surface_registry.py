@@ -645,3 +645,42 @@ def test_a_deployment_whose_mode_is_not_a_string_reports_the_group_one_without_a
         assert odd_mode.model_dump(exclude={"model_group"}) == no_mode.model_dump(exclude={"model_group"})
     finally:
         router.retire()
+
+
+@pytest.mark.parametrize("mode", [["chat"], {"a": 1}, 5, []], ids=["list", "dict", "int", "empty-list"])
+@pytest.mark.parametrize("reached_by", ["model", "base_model"])
+def test_a_cost_map_row_whose_mode_is_not_a_string_reports_the_group_one_without_a_mode_reports(
+    reached_by: str, mode: object
+) -> None:
+    row: Final = {"litellm_provider": "openai", "input_cost_per_token": 0.000001, "max_tokens": 1000}
+    rows: Final = {"openai/a-row-without-a-mode": row, "openai/a-row-with-an-odd-mode": {**row, "mode": mode}}
+    litellm.register_model(rows)
+
+    def deployment(model_name: str, key: str) -> dict[str, object]:
+        return {
+            "model_name": model_name,
+            "litellm_params": {
+                "model": key if reached_by == "model" else "openai/a-deployment-name",
+                "api_key": "unused",
+                "api_base": "https://example.com",
+            },
+            "model_info": {} if reached_by == "model" else {reached_by: key},
+        }
+
+    router: Final = Router(
+        model_list=[
+            deployment("no-mode", "openai/a-row-without-a-mode"),
+            deployment("odd-mode", "openai/a-row-with-an-odd-mode"),
+        ]
+    )
+    try:
+        registry: Final = router.registry()
+        no_mode: Final = registry.group("no-mode")
+        odd_mode: Final = registry.group("odd-mode")
+        assert no_mode is not None
+        assert odd_mode is not None
+        assert odd_mode.model_dump(exclude={"model_group"}) == no_mode.model_dump(exclude={"model_group"})
+    finally:
+        router.retire()
+        for key in rows:
+            litellm.model_cost.pop(key, None)

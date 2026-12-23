@@ -57,7 +57,9 @@ function proxy(rows: ReturnType<typeof change>[], restore?: () => Response) {
 }
 
 const show = (admin = true, onDeployed = vi.fn(), searchParams?: Record<string, string>) =>
-  renderWithProviders(<AgentChanges admin={admin} agents={agents} onDeployed={onDeployed} />, { searchParams });
+  renderWithProviders(<AgentChanges admin={admin} userId="sam" agents={agents} onDeployed={onDeployed} />, {
+    searchParams,
+  });
 
 beforeEach(() => {
   network.mockReset();
