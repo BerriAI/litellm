@@ -59,7 +59,8 @@ from litellm.proxy._types import (
     SpendUpdateQueueItem,
     ToolDiscoveryQueueItem,
 )
-from litellm.proxy.applied_budgets.spend import add_user_spend, flush_decides_destination
+from litellm.proxy.applied_budgets.entities import ORGANIZATION, ORGANIZATION_MEMBER, PROJECT, TAG, EntitySpec
+from litellm.proxy.applied_budgets.spend import add_linked_spend, add_user_spend, flush_decides_destination
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
@@ -655,6 +656,11 @@ _ENTITY_SPEND_MODELS: Final[Mapping[_EntitySpendTable, str]] = MappingProxyType(
         "litellm_modelaccessgroupbudgettable": "LiteLLM_ModelAccessGroupBudgetTable",
         "litellm_projecttable": "LiteLLM_ProjectTable",
     }
+)
+
+
+_LINKED_SPEND_SPECS: Final[Mapping[_EntitySpendTable, EntitySpec]] = MappingProxyType(
+    {"litellm_tagtable": TAG, "litellm_projecttable": PROJECT}
 )
 
 
@@ -2754,11 +2760,18 @@ class DBSpendUpdateWriter:
                     ) as transaction:
                         async with transaction.batch_() as batcher:
                             # Sort by org_id for consistent lock ordering across pods to prevent deadlocks.
-                            for org_id, response_cost in sorted(org_list_transactions.items()):
-                                batcher.litellm_organizationtable.update_many(  # 'update_many' prevents error from being raised if no row exists
-                                    where={"organization_id": org_id},
-                                    data=_spend_and_total_increment(response_cost),
+                            if flush_decides_destination():
+                                add_linked_spend(
+                                    batcher,
+                                    ORGANIZATION,
+                                    [((org_id,), cost) for org_id, cost in org_list_transactions.items()],
                                 )
+                            else:
+                                for org_id, response_cost in sorted(org_list_transactions.items()):
+                                    batcher.litellm_organizationtable.update_many(  # 'update_many' prevents error from being raised if no row exists
+                                        where={"organization_id": org_id},
+                                        data=_spend_and_total_increment(response_cost),
+                                    )
                         await record_organization_budget_alerts(transaction, org_list_transactions, proxy_logging_obj)
                     break
                 except Exception as e:
@@ -2786,13 +2799,18 @@ class DBSpendUpdateWriter:
                         ) as transaction,
                         transaction.batch_() as batcher,
                     ):
-                        for (org_id, member_id), response_cost in _org_members_in_key_order(
-                            org_member_list_transactions
-                        ):
-                            batcher.litellm_organizationmembership.update_many(
-                                where={"organization_id": org_id, "user_id": member_id},
-                                data=_spend_and_total_increment(response_cost),
+                        if flush_decides_destination():
+                            add_linked_spend(
+                                batcher, ORGANIZATION_MEMBER, _org_members_in_key_order(org_member_list_transactions)
                             )
+                        else:
+                            for (org_id, member_id), response_cost in _org_members_in_key_order(
+                                org_member_list_transactions
+                            ):
+                                batcher.litellm_organizationmembership.update_many(
+                                    where={"organization_id": org_id, "user_id": member_id},
+                                    data=_spend_and_total_increment(response_cost),
+                                )
                     break
                 except Exception as e:
                     if outer_transaction is not None:
@@ -3181,6 +3199,7 @@ class DBSpendUpdateWriter:
             outer_transaction: Existing ledger transaction owning the complete delivery update
         """
         verbose_proxy_logger.debug("%s Spend transactions: %s", entity_name, transactions)
+        linked: Final = _LINKED_SPEND_SPECS.get(table_accessor)
         if transactions is not None and len(transactions.keys()) > 0:
             for i in range(n_retry_times + 1):
                 start_time = time.time()
@@ -3189,23 +3208,28 @@ class DBSpendUpdateWriter:
                         prisma_client, _ENTITY_SPEND_MODELS[table_accessor], outer_transaction=outer_transaction
                     ) as transaction:
                         async with transaction.batch_() as batcher:
-                            # Sort by entity_id for consistent lock ordering across pods to prevent deadlocks.
-                            for entity_id, response_cost in sorted(transactions.items()):
-                                verbose_proxy_logger.debug(
-                                    "Updating spend for %s %s=%s by %s",
-                                    entity_name,
-                                    where_field,
-                                    entity_id,
-                                    response_cost,
+                            if linked is not None and flush_decides_destination():
+                                add_linked_spend(
+                                    batcher, linked, [((entity_id,), cost) for entity_id, cost in transactions.items()]
                                 )
-                                _entity_spend_table(batcher, table_accessor).update_many(
-                                    where={where_field: entity_id},
-                                    data=(
-                                        _spend_and_total_increment(response_cost)
-                                        if table_accessor in _TOTAL_SPEND_TABLES
-                                        else {"spend": {"increment": response_cost}}
-                                    ),
-                                )
+                            else:
+                                # Sort by entity_id for consistent lock ordering across pods to prevent deadlocks.
+                                for entity_id, response_cost in sorted(transactions.items()):
+                                    verbose_proxy_logger.debug(
+                                        "Updating spend for %s %s=%s by %s",
+                                        entity_name,
+                                        where_field,
+                                        entity_id,
+                                        response_cost,
+                                    )
+                                    _entity_spend_table(batcher, table_accessor).update_many(
+                                        where={where_field: entity_id},
+                                        data=(
+                                            _spend_and_total_increment(response_cost)
+                                            if table_accessor in _TOTAL_SPEND_TABLES
+                                            else {"spend": {"increment": response_cost}}
+                                        ),
+                                    )
                     break
                 except Exception as e:
                     if outer_transaction is not None:

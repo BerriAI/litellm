@@ -1,6 +1,6 @@
 import os
 import re
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -11,10 +11,23 @@ import pytest
 from psycopg.rows import dict_row
 from typing_extensions import LiteralString
 
-from litellm.proxy.applied_budgets.entities import TAG, TEAM_MEMBER, EntitySpec, compound_entity_id
+from litellm.proxy.applied_budgets.entities import (
+    ORGANIZATION,
+    ORGANIZATION_MEMBER,
+    PROJECT,
+    TAG,
+    TEAM_MEMBER,
+    EntitySpec,
+    compound_entity_id,
+)
 from litellm.proxy.applied_budgets.job import run_migration, run_step
 from litellm.proxy.applied_budgets.limits import apply_user_limits, delete_applied_budgets
-from litellm.proxy.applied_budgets.spend import USER_SPEND_SQL, record_user_total_spend, user_period_spend
+from litellm.proxy.applied_budgets.spend import (
+    USER_SPEND_SQL,
+    add_linked_spend,
+    record_user_total_spend,
+    user_period_spend,
+)
 from litellm.proxy.applied_budgets.state import MigrationState, request_mode
 from litellm.proxy.applied_budgets.statements import add_spend, apply_limits, move_spend, return_spend
 from litellm.proxy.applied_budgets.store import follow_state, load_state, reported_state, save_state
@@ -495,7 +508,7 @@ FROM "LiteLLM_AppliedBudget" AS a WHERE a.entity_type = %s AND a.entity_id = %s 
             TEAM_MEMBER,
             """INSERT INTO "LiteLLM_TeamMembership" (user_id, team_id, budget_id, spend, total_spend)
                VALUES ('linked:user', 'linked-team', 'linked-rule', 4, 9)""",
-            (["linked:user"], ["linked-team"]),
+            (["linked-team"], ["linked:user"]),
             compound_entity_id("linked:user", "linked-team"),
             """SELECT spend, total_spend FROM "LiteLLM_TeamMembership"
                WHERE user_id = 'linked:user' AND team_id = 'linked-team'""",
@@ -540,3 +553,124 @@ async def test_an_entity_linked_to_a_shared_budget_moves_its_spend_there_and_bac
         [{"id": link, "budget_id": "linked-rule", "applied": 0.0, "unrecorded": 0.0}],
         [{"spend": 5.75, "total_spend": 10.75}],
     )
+
+
+@dataclass(frozen=True, slots=True)
+class Flush:
+    database: Database
+    waiting: list[Awaitable[int]]
+
+    def execute_raw(self, query: LiteralString, *args: object) -> None:
+        self.waiting.append(self.database.execute_raw(query, *args))
+
+
+@pytest.mark.parametrize(
+    ("spec", "insert", "keys", "entity_id", "legacy"),
+    [
+        pytest.param(
+            ORGANIZATION,
+            """INSERT INTO "LiteLLM_OrganizationTable"
+                   (organization_id, organization_alias, budget_id, created_by, updated_by, updated_at)
+               VALUES ('flush-org', 'flush-org', 'flush-rule', 'test', 'test', NOW())""",
+            ("flush-org",),
+            "flush-org",
+            """SELECT spend, total_spend FROM "LiteLLM_OrganizationTable" WHERE organization_id = 'flush-org'""",
+            id="organization",
+        ),
+        pytest.param(
+            ORGANIZATION_MEMBER,
+            """WITH member AS (INSERT INTO "LiteLLM_UserTable" (user_id) VALUES ('flush-user')),
+               organization AS (
+                   INSERT INTO "LiteLLM_OrganizationTable"
+                       (organization_id, organization_alias, budget_id, created_by, updated_by, updated_at)
+                   VALUES ('flush-org', 'flush-org', 'flush-rule', 'test', 'test', NOW())
+               )
+               INSERT INTO "LiteLLM_OrganizationMembership" (user_id, organization_id, budget_id, updated_at)
+               VALUES ('flush-user', 'flush-org', 'flush-rule', NOW())""",
+            ("flush-org", "flush-user"),
+            compound_entity_id("flush-user", "flush-org"),
+            """SELECT spend, total_spend FROM "LiteLLM_OrganizationMembership"
+               WHERE user_id = 'flush-user' AND organization_id = 'flush-org'""",
+            id="organization_member",
+        ),
+        pytest.param(
+            PROJECT,
+            """INSERT INTO "LiteLLM_ProjectTable" (project_id, budget_id, created_by, updated_by, updated_at)
+               VALUES ('flush-project', 'flush-rule', 'test', 'test', NOW())""",
+            ("flush-project",),
+            "flush-project",
+            """SELECT spend, total_spend FROM "LiteLLM_ProjectTable" WHERE project_id = 'flush-project'""",
+            id="project",
+        ),
+        pytest.param(
+            TAG,
+            """INSERT INTO "LiteLLM_TagTable" (tag_name, budget_id, updated_at)
+               VALUES ('flush-tag', 'flush-rule', NOW())""",
+            ("flush-tag",),
+            "flush-tag",
+            """SELECT spend, total_spend FROM "LiteLLM_TagTable" WHERE tag_name = 'flush-tag'""",
+            id="tag",
+        ),
+    ],
+)
+async def test_a_flush_charges_a_linked_entity_the_job_never_saw_on_its_shared_budget(
+    database: Database,
+    spec: EntitySpec,
+    insert: LiteralString,
+    keys: tuple[str, ...],
+    entity_id: str,
+    legacy: LiteralString,
+) -> None:
+    await database.enter("on", "done")
+    _ = await database.rows(
+        """INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, created_by, updated_by, updated_at)
+           VALUES ('flush-rule', 50, 'test', 'test', NOW()) RETURNING budget_id"""
+    )
+    _ = await database.connection.execute(insert)
+    flush: Final = Flush(database, [])
+
+    add_linked_spend(flush, spec, [(keys, 0.5)])
+    add_linked_spend(flush, spec, [(keys, 0.25)])
+    for statement in flush.waiting:
+        _ = await statement
+
+    assert (await database.rows(LINKED_ROWS, spec.entity_type, entity_id), await database.rows(legacy)) == (
+        [
+            {
+                "id": f"legacy-link:{spec.entity_type}:{entity_id}",
+                "budget_id": "flush-rule",
+                "applied": 0.75,
+                "unrecorded": 0.75,
+            }
+        ],
+        [{"spend": 0.0, "total_spend": 0.0}],
+    )
+
+
+async def test_a_flush_after_the_link_is_removed_returns_the_spend_to_the_row_and_charges_it_there(
+    database: Database,
+) -> None:
+    await database.enter("on", "done")
+    _ = await database.rows(
+        """INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, created_by, updated_by, updated_at)
+           VALUES ('unlink-rule', 50, 'test', 'test', NOW()) RETURNING budget_id"""
+    )
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_TagTable" (tag_name, budget_id, updated_at) VALUES ('unlink-tag', 'unlink-rule', NOW())"""
+    )
+    flush: Final = Flush(database, [])
+    add_linked_spend(flush, TAG, [(("unlink-tag",), 0.75)])
+    for statement in flush.waiting:
+        _ = await statement
+    _ = await database.connection.execute(
+        """UPDATE "LiteLLM_TagTable" SET budget_id = NULL WHERE tag_name = 'unlink-tag'"""
+    )
+    unlinked: Final = Flush(database, [])
+    add_linked_spend(unlinked, TAG, [(("unlink-tag",), 1.0)])
+    for statement in unlinked.waiting:
+        _ = await statement
+
+    assert (
+        await database.rows(LINKED_ROWS, "tag", "unlink-tag"),
+        await database.rows("""SELECT spend, total_spend FROM "LiteLLM_TagTable" WHERE tag_name = 'unlink-tag'"""),
+    ) == ([], [{"spend": 1.75, "total_spend": 1.75}])

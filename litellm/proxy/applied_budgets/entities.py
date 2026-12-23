@@ -93,8 +93,32 @@ TAG: Final = EntitySpec(
 TEAM_MEMBER: Final = EntitySpec(
     entity_type="team_member",
     table='"LiteLLM_TeamMembership"',
-    keys=("user_id", "team_id"),
+    keys=("team_id", "user_id"),
     entity_id="length({a}.user_id) || ':' || {a}.user_id || ':' || {a}.team_id",
+    limits=LinkedBudget("budget_id"),
+)
+
+ORGANIZATION: Final = EntitySpec(
+    entity_type="organization",
+    table='"LiteLLM_OrganizationTable"',
+    keys=("organization_id",),
+    entity_id="{a}.organization_id",
+    limits=LinkedBudget("budget_id"),
+)
+
+ORGANIZATION_MEMBER: Final = EntitySpec(
+    entity_type="organization_member",
+    table='"LiteLLM_OrganizationMembership"',
+    keys=("organization_id", "user_id"),
+    entity_id="length({a}.user_id) || ':' || {a}.user_id || ':' || {a}.organization_id",
+    limits=LinkedBudget("budget_id"),
+)
+
+PROJECT: Final = EntitySpec(
+    entity_type="project",
+    table='"LiteLLM_ProjectTable"',
+    keys=("project_id",),
+    entity_id="{a}.project_id",
     limits=LinkedBudget("budget_id"),
 )
 

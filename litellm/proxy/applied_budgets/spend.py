@@ -6,8 +6,8 @@ from typing import Final, Protocol
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import LiteralString
 
-from litellm.proxy.applied_budgets.entities import USER
-from litellm.proxy.applied_budgets.statements import add_spend, period_spend, record_total_spend
+from litellm.proxy.applied_budgets.entities import USER, EntitySpec
+from litellm.proxy.applied_budgets.statements import add_spend, apply_limits, period_spend, record_total_spend
 from litellm.proxy.applied_budgets.store import followed_state
 
 TOTAL_SPEND_INTERVAL_SECONDS: Final = 600
@@ -48,6 +48,16 @@ def flush_decides_destination() -> bool:
 def add_user_spend(batch: SpendBatch, costs: Mapping[str, float]) -> None:
     user_ids: Final = sorted(costs)
     batch.execute_raw(USER_SPEND_SQL, user_ids, [costs[user_id] for user_id in user_ids])
+
+
+def add_linked_spend(batch: SpendBatch, spec: EntitySpec, costs: Sequence[tuple[tuple[str, ...], float]]) -> None:
+    """Adds each cost to the entity named by its key values, given in the order of ``spec.keys``. The link to the
+    shared budget is brought up to date first, in the same transaction, so a new or relinked entity is charged on
+    the side the stored state names without waiting for the job."""
+    ordered: Final = sorted(costs)
+    key_arrays: Final = [[keys[at] for keys, _cost in ordered] for at in range(len(spec.keys))]
+    batch.execute_raw(apply_limits(spec), *key_arrays)
+    batch.execute_raw(add_spend(spec), *key_arrays, [cost for _keys, cost in ordered])
 
 
 async def record_user_total_spend(database: SpendDatabase) -> int:

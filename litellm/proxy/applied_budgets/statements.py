@@ -1,5 +1,6 @@
 """The SQL every entity type shares, built once per type from its ``EntitySpec``."""
 
+from functools import cache
 from typing import Final
 
 from typing_extensions import LiteralString
@@ -136,6 +137,7 @@ SELECT {_columns(spec.keys)} FROM entities
 """
 
 
+@cache
 def apply_limits(spec: EntitySpec) -> LiteralString:
     """Runs after an entity's legacy limits were written, on the same connection, and reads the stored state itself.
     Rerunning it changes nothing."""
@@ -144,6 +146,7 @@ def apply_limits(spec: EntitySpec) -> LiteralString:
     return _apply_own_limits(spec, spec.limits.rule_columns, spec.limits.progress_columns, spec.limits.limited)
 
 
+@cache
 def add_spend(spec: EntitySpec, legacy_extra: LiteralString = "") -> LiteralString:
     """An entity with applied budgets has the cost added to each of them and to nothing on its own row. Its lifetime
     spend waits on the first applied budget until ``record_total_spend`` moves it. Any other entity gets the legacy
@@ -195,6 +198,7 @@ WHERE {_same(spec, "e", "costs")}
 """
 
 
+@cache
 def record_total_spend(spec: EntitySpec) -> LiteralString:
     kind: Final = spec.entity_type
     return f"""
@@ -215,6 +219,7 @@ WHERE {_entity_id(spec, "e")} = moved.entity_id
 """
 
 
+@cache
 def period_spend(spec: EntitySpec) -> LiteralString:
     """One statement, so a spend move between the two tables is never seen half done."""
     kind: Final = spec.entity_type
@@ -228,6 +233,7 @@ LEFT JOIN "LiteLLM_AppliedBudget" AS a
 """
 
 
+@cache
 def batch_after(spec: EntitySpec) -> LiteralString:
     """The next entities in primary key order. The cursor's key values follow the batch size."""
     after: Final = ", ".join(tuple(_PARAMETERS[at + 1] + "::text" for at in range(len(spec.keys))))
@@ -240,6 +246,7 @@ LIMIT $1::int
 """
 
 
+@cache
 def move_spend(spec: EntitySpec) -> LiteralString:
     """The amounts come from the locked rows, never from a second read, so a cost that lands meanwhile is not lost."""
     kind: Final = spec.entity_type
@@ -265,6 +272,7 @@ WHERE {_same(spec, "e", "k")}
 """
 
 
+@cache
 def return_spend(spec: EntitySpec) -> LiteralString:
     kind: Final = spec.entity_type
     return f"""
