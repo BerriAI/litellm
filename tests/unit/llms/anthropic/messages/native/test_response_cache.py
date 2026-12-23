@@ -8,7 +8,7 @@ import pytest_asyncio
 
 import datetime
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 import httpx
 import respx
@@ -829,7 +829,7 @@ _EMBEDDING_BODY: Final = {
 
 
 def _qdrant_semantic_cache(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, search_results: List[Dict[str, Any]]
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, search_results: Sequence[Mapping[str, object]]
 ) -> respx.Route:
     monkeypatch.setenv("OPENAI_API_KEY", "fake-key")
     respx_mock.get(f"{_QDRANT_COLLECTION}/exists").mock(
@@ -1249,7 +1249,7 @@ async def test_a_chat_entry_under_messages_calls_keeps_serving_chat_calls_after_
     assert chat_upstream.call_count == 1
 
 
-def _sse(event: Mapping[str, Any]) -> bytes:
+def _sse(event: Mapping[str, object]) -> bytes:
     return f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
 
 
@@ -1510,7 +1510,11 @@ async def test_a_streamed_reply_replayed_to_a_json_call_keeps_its_mcp_tool_input
     assert upstream.call_count == 1
 
 
-_COMPACTION_BLOCK: Final = {"type": "compaction", "content": "The user asked for the weather in Paris."}
+_COMPACTION_BLOCK: Final = {
+    "type": "compaction",
+    "content": "The user asked for the weather in Paris.",
+    "encrypted_content": "opaque-compaction-state",
+}
 _PROGRAMMATIC_TOOL_USE: Final = {
     "type": "tool_use",
     "id": "toolu_1",
@@ -1524,7 +1528,11 @@ _COMPACTION_TOOL_STREAM_EVENTS: Final = (
         {
             "type": "content_block_delta",
             "index": 0,
-            "delta": {"type": "compaction_delta", "content": _COMPACTION_BLOCK["content"]},
+            "delta": {
+                "type": "compaction_delta",
+                "content": _COMPACTION_BLOCK["content"],
+                "encrypted_content": _COMPACTION_BLOCK["encrypted_content"],
+            },
         }
     ),
     _sse({"type": "content_block_stop", "index": 0}),

@@ -216,7 +216,7 @@ def _handle_content_block_delta(data: dict, content_blocks: dict[int, dict]) -> 
     elif delta_type == "citations_delta":
         block["citations"] = [*block.get("citations", []), delta.get("citation")]
     elif delta_type == "compaction_delta":
-        block["content"] = delta.get("content")
+        block.update({key: delta[key] for key in ("content", "encrypted_content") if key in delta})
 
 
 def _handle_content_block_stop(data: dict, content_blocks: dict[int, dict]) -> None:
