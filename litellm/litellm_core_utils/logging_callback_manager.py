@@ -498,6 +498,9 @@ class LoggingCallbackManager:
 
     _get_all_callbacks = get_all_callbacks
 
+    def get_success_callbacks(self) -> tuple[CustomLogger | Callable[..., object] | str, ...]:
+        return (*litellm.success_callback, *litellm._async_success_callback)
+
     def get_failure_callbacks(self) -> tuple[CustomLogger | Callable[..., object] | str, ...]:
         return (*litellm.failure_callback, *litellm._async_failure_callback)
 

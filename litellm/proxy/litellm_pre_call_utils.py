@@ -1911,10 +1911,11 @@ def _org_s3_logging_entry(user_api_key_dict: UserAPIKeyAuth) -> OrgS3LoggingEntr
         return None
 
 
-def _with_org_s3_logging(
-    settings: TeamCallbackMetadata | None, entry: OrgS3LoggingEntry | None
+def with_org_s3_logging(
+    settings: TeamCallbackMetadata | None, user_api_key_dict: UserAPIKeyAuth
 ) -> TeamCallbackMetadata | None:
     """An organization's S3 entry applies whatever its keys and teams log to, and none of them can redirect it."""
+    entry: Final = _org_s3_logging_entry(user_api_key_dict)
     if entry is None:
         return settings
     current: Final = settings or TeamCallbackMetadata()
@@ -1932,13 +1933,15 @@ def _with_org_s3_logging(
 def get_dynamic_logging_metadata(
     user_api_key_dict: UserAPIKeyAuth, proxy_config: ProxyConfig
 ) -> TeamCallbackMetadata | None:
-    return _with_org_s3_logging(
+    return with_org_s3_logging(
         _kept_team_callback_settings(resolve_dynamic_logging_metadata(user_api_key_dict, proxy_config)),
-        _org_s3_logging_entry(user_api_key_dict),
+        user_api_key_dict,
     )
 
 
-def stamped_callback_vars(callback_vars: Mapping[str, str]) -> Mapping[str, object]:
+def stamped_callback_vars(
+    callback_vars: dict[str, str],  # mutable-ok: TeamCallbackMetadata.callback_vars, handed on unchanged
+) -> Mapping[str, str | dict[str, str]]:  # mutable-ok: Logging.__init__ reads the vars as a dict
     """The request fields that carry ``callback_vars`` to the loggers.
 
     An S3 destination travels only in the proxy-owned field, because Bedrock files and batches read
@@ -1972,9 +1975,10 @@ def refused_request_logging_fields(
             _sanitize_for_log(str(user_api_key_dict.team_id)),
             type(e).__name__,
         )
+        redacted: Final = TeamCallbackMetadata(callback_vars={"turn_off_message_logging": "True"})
         return MappingProxyType(
             {
-                **_callback_settings_fields(TeamCallbackMetadata(callback_vars={"turn_off_message_logging": "True"})),
+                **_callback_settings_fields(with_org_s3_logging(redacted, user_api_key_dict) or redacted),
                 **_key_disabled_callbacks_fields(user_api_key_dict),
             }
         )

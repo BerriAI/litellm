@@ -1785,12 +1785,22 @@ class Logging(LiteLLMLoggingBaseClass):
             litellm.logging_callback_manager.get_custom_logger_key(callback)
         }
 
-    def _replace_global_s3_loggers(self) -> None:
+    def _replace_global_s3_loggers(self, org_logger: CustomLogger) -> None:
+        """Send ``org_logger`` every event the proxy-wide ``s3_v2`` logger would have written for this request."""
         from litellm.integrations.s3_v2 import S3Logger
 
+        manager: Final = litellm.logging_callback_manager
+        if any(isinstance(callback, S3Logger) for callback in manager.get_success_callbacks()):
+            self.dynamic_async_success_callbacks = self._with_dynamic_callback(
+                self.dynamic_async_success_callbacks, org_logger
+            )
+        if any(isinstance(callback, S3Logger) for callback in manager.get_failure_callbacks()):
+            self.dynamic_async_failure_callbacks = self._with_dynamic_callback(
+                self.dynamic_async_failure_callbacks, org_logger
+            )
         self.replaced_global_callback_keys = self.replaced_global_callback_keys | {
-            litellm.logging_callback_manager.get_custom_logger_key(callback)
-            for callback in litellm.logging_callback_manager.get_all_callbacks()
+            manager.get_custom_logger_key(callback)
+            for callback in manager.get_all_callbacks()
             if isinstance(callback, S3Logger)
         }
 
@@ -1903,9 +1913,6 @@ class Logging(LiteLLMLoggingBaseClass):
             for k, v in self._trusted_callback_vars
             if k in _trusted_var_names or (_trusted_var_prefix is not None and k.startswith(_trusted_var_prefix))
         }
-        if callback == "s3_v2" and _custom_logger_init_args:
-            self._replace_global_s3_loggers()
-
         callback_class: Final = _init_custom_logger_compatible_class(
             callback,
             internal_usage_cache=None,
@@ -1914,6 +1921,8 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         if callback_class is None:
             return ()
+        if callback == "s3_v2" and _custom_logger_init_args:
+            self._replace_global_s3_loggers(callback_class)
 
         # With team creds, "newrelic" resolves to the per-team METRICS logger;
         # resolve the name again without creds so the trace logger (OTel v2 /
