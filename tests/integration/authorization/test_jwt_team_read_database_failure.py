@@ -9,13 +9,17 @@ import uuid
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Final
+from types import MappingProxyType
+from typing import Final, LiteralString
 
 import httpx
 import jwt
+import psycopg
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+from prometheus_client.parser import text_string_to_metric_families
+from psycopg import sql
 
 from tests.integration._support.client import Gateway, eventually
 from tests.integration._support.database import scratch_database, write_rows
@@ -83,6 +87,8 @@ def _jwt_team_config(directory: Path, model: str, upstream_url: str, jwks_url: s
                     },
                 },
                 "litellm_settings": {
+                    "callbacks": ["prometheus"],
+                    "service_callback": ["prometheus_system"],
                     "enable_redis_auth_cache": True,
                     "cache": True,
                     "cache_params": {"type": "redis", "host": "os.environ/REDIS_HOST", "port": "os.environ/REDIS_PORT"},
@@ -136,14 +142,27 @@ def _jwks(private_key: RSAPrivateKey) -> Generator[str]:
 
 
 @contextmanager
-def _jwt_proxy(gateway: Gateway, directory: Path, relayed_url: str, jwks_url: str, model: str) -> Generator[OwnedProxy]:
+def _jwt_proxy(
+    gateway: Gateway,
+    directory: Path,
+    relayed_url: str,
+    jwks_url: str,
+    model: str,
+    *,
+    environment: Mapping[str, str] = MappingProxyType({}),
+    workers: int = WORKERS,
+) -> Generator[OwnedProxy]:
     with owned_proxy_process(
         gateway,
         directory,
-        {"DATABASE_URL": plaintext_database_url(relayed_url), "PRISMA_HEALTH_WATCHDOG_ENABLED": "false"},
+        {
+            "DATABASE_URL": plaintext_database_url(relayed_url),
+            "PRISMA_HEALTH_WATCHDOG_ENABLED": "false",
+            **environment,
+        },
         config=_jwt_team_config(directory, model, gateway.upstream_url, jwks_url),
         remove_environment=("DATABASE_URL_READ_REPLICA",),
-        workers=WORKERS,
+        workers=workers,
     ) as owned:
         yield owned
 
@@ -206,3 +225,63 @@ def test_a_team_read_that_loses_its_connection_once_is_retried_and_served(gatewa
         response: Final = _chat(proxy, private_key, model, dropped_team)
         assert relay.dropped.is_set(), f"the team read never reached the database relay: {response.text}"
         _assert_served(response)
+
+
+def _timed_out_reads(proxy: OwnedProxy, function_name: str) -> float:
+    scrape: Final = proxy.gateway.request("GET", "/metrics/")
+    assert scrape.status_code == 200, scrape.text
+    return sum(
+        sample.value
+        for family in text_string_to_metric_families(scrape.text)
+        for sample in family.samples
+        if sample.name == "litellm_postgres_failed_requests_total"
+        and sample.labels.get("function_name") == function_name
+        and sample.labels.get("error_class") == "DBLookupDeadlineExceeded"
+    )
+
+
+@contextmanager
+def _locked(database_url: str, table: LiteralString) -> Generator[None]:
+    with psycopg.connect(database_url) as blocker:
+        blocker.execute(sql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(sql.Identifier(table)))
+        yield
+        blocker.rollback()
+
+
+@pytest.mark.timeout(300)
+def test_team_and_key_reads_that_pass_the_lookup_deadline_are_counted_as_failed_postgres_requests(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    slow_team: Final = _google_subject()
+    model: Final = f"jwt-team-read-{uuid.uuid4().hex[:8]}"
+    with (
+        _jwks(private_key) as jwks_url,
+        scratch_database() as database_url,
+        _jwt_proxy(
+            gateway,
+            tmp_path,
+            database_url,
+            jwks_url,
+            model,
+            environment=MappingProxyType({"PROXY_DB_LOOKUP_DEADLINE_SECONDS": "1"}),
+            workers=1,
+        ) as proxy,
+    ):
+        _seed_teams(database_url, (slow_team,))
+        assert _timed_out_reads(proxy, "_get_team_db_check") == 0
+
+        with _locked(database_url, "LiteLLM_TeamTable"):
+            slow_team_read: Final = _chat(proxy, private_key, model, slow_team)
+        assert (slow_team_read.status_code, _error(slow_team_read).get("type")) == (503, "no_db_connection"), (
+            slow_team_read.text
+        )
+        assert _timed_out_reads(proxy, "_get_team_db_check") == 1
+
+        with _locked(database_url, "LiteLLM_VerificationToken"):
+            slow_key_read: Final = proxy.gateway.request("GET", "/v1/models", key=f"sk-{uuid.uuid4().hex}")
+        assert slow_key_read.status_code == 503, slow_key_read.text
+        assert _timed_out_reads(proxy, "get_data") == 1
+        assert _timed_out_reads(proxy, "_get_team_db_check") == 1
+
+        _assert_served(_chat(proxy, private_key, model, slow_team))

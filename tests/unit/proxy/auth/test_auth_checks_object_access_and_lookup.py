@@ -62,6 +62,7 @@ from litellm.proxy.auth import auth_checks
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import (
     RustDatabaseFailure,
+    RustJwtKeyMappingRepository,
     RustObjectPermissionRepository,
     RustTagRepository,
     RustTeamMembershipRepository,
@@ -1189,6 +1190,74 @@ async def test_a_stalled_rust_repository_read_fails_at_the_db_lookup_deadline(
         with pytest.raises(DBLookupDeadlineExceeded):
             await read()
         assert time.monotonic() - started < 2
+
+
+class _StalledTeamStore:
+    async def find_with_model_aliases(self, team_id: str, *, use_writer: bool = False) -> str | None:
+        await asyncio.Event().wait()
+        return None
+
+
+class _StalledJWTKeyMappingStore:
+    async def mapped_token(self, claim_name: str, claim_value: str, jwt_issuer: str | None = None) -> str | None:
+        await asyncio.Event().wait()
+        return None
+
+
+async def _stalled_key_read() -> object:
+    return await load_key_object("stalled", MagicMock(), None, None, user_api_key_cache=UserApiKeyCache())
+
+
+async def _stalled_key_read_behind_get_key_object() -> object:
+    return await get_key_object("stalled", MagicMock(), UserApiKeyCache())
+
+
+async def _stalled_team_read() -> object:
+    return await _get_team_db_check(team_id="stalled", prisma_client=MagicMock())
+
+
+async def _stalled_jwt_key_mapping_read() -> object:
+    return await auth_checks.get_jwt_key_mapping_object("sub", "stalled", MagicMock())
+
+
+@pytest.mark.parametrize(
+    ("read", "function_name"),
+    [
+        pytest.param(_stalled_key_read, "get_data", id="key"),
+        pytest.param(_stalled_key_read_behind_get_key_object, "get_key_object", id="key-behind-get_key_object"),
+        pytest.param(_stalled_team_read, "_get_team_db_check", id="team"),
+        pytest.param(_stalled_user_read, "get_user_object", id="user"),
+        pytest.param(_stalled_jwt_key_mapping_read, "get_jwt_key_mapping_object", id="jwt-key-mapping"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_auth_read_that_passes_the_db_lookup_deadline_is_reported_as_one_db_failure(
+    read: Callable[[], Awaitable[object]],
+    function_name: str,
+    _clear_db_lookup_stall: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+
+    install_rust_auth_stores(monkeypatch, RustAuthStores(key=_StalledKeyStore(), user=_StalledUserStore()))
+    answer: Final = rust_database.repository
+    stalled: Final = MappingProxyType(
+        {RustTeamRepository: _StalledTeamStore(), RustJwtKeyMappingRepository: _StalledJWTKeyMappingStore()}
+    )
+    monkeypatch.setattr(rust_database, "repository", lambda kind: stalled[kind] if kind in stalled else answer(kind))
+    failure_hook: Final = AsyncMock()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.service_logging_obj, "async_service_failure_hook", failure_hook)
+    with (
+        patch(  # test-quality-ok: lowers the module-level lookup deadline so the stalled-read test finishes fast
+            "litellm.proxy.db.db_lookup_gate.PROXY_DB_LOOKUP_DEADLINE_SECONDS", 0.05
+        ),
+        pytest.raises(DBLookupDeadlineExceeded),
+    ):
+        await read()
+
+    assert [(event.kwargs["call_type"], type(event.kwargs["error"])) for event in failure_hook.await_args_list] == [
+        (function_name, DBLookupDeadlineExceeded)
+    ]
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ from typing_extensions import ReadOnly, TypedDict, Unpack
 
 from litellm._logging import verbose_proxy_logger
 from litellm._service_logger import ServiceTypes, Span
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 
 _PRISMA_CLIENT_CRUD: Final = frozenset({"get_data", "update_data", "delete_data"})
 _DEFAULT_TABLE_BY_KWARG: Final[Mapping[str, str]] = MappingProxyType(
@@ -122,7 +123,7 @@ def log_db_metrics(func: Callable[..., Awaitable[_T]]):
 
     Handles logging DB success/failure to ServiceLogger(), which logs to Prometheus, OTEL, Datadog
 
-    When logging Failure it checks if the Exception is a PrismaError or an httpx.TransportError and then logs that as a DB Service Failure
+    When logging Failure it checks if the Exception is a PrismaError, an httpx.TransportError or a DBLookupDeadlineExceeded and then logs that as a DB Service Failure
 
     Args:
         func: The function to be decorated
@@ -190,7 +191,7 @@ def is_exception_related_to_db(e: Exception) -> bool:
     import httpx
     from prisma.errors import PrismaError
 
-    return isinstance(e, (PrismaError, httpx.TransportError))
+    return isinstance(e, (PrismaError, httpx.TransportError, DBLookupDeadlineExceeded))
 
 
 _is_exception_related_to_db: Final = is_exception_related_to_db
