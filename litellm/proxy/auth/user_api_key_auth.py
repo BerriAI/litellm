@@ -199,7 +199,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
     safe_set_request_parsed_body,
 )
-from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
+from litellm.proxy.common_utils.latest_alias_model_group import alias_target_model, latest_alias_versioned_models
 from litellm.proxy.common_utils.model_listing_utils import claude_code_looks_listed, claude_code_requested_group
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy module exports
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -761,8 +761,15 @@ def budget_check_model_names(
     names: Final = tuple(get_model_names_for_budget_checks(model=model))
     if llm_router is None:
         return names
-    return tuple(
-        _caller_served_model(name, valid_token, llm_router) if is_model_latest_alias(name) else name for name in names
+    return tuple(_latest_alias_budget_name(name, valid_token, llm_router) for name in names)
+
+
+def _latest_alias_budget_name(name: str, valid_token: UserAPIKeyAuth | None, llm_router: litellm.Router) -> str:
+    if not is_model_latest_alias(name):
+        return name
+    served: Final = _caller_served_model(name, valid_token, llm_router)
+    return (
+        name if served == name else alias_target_model(served, llm_router, valid_token.team_id if valid_token else None)
     )
 
 

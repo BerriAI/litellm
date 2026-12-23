@@ -1033,15 +1033,16 @@ class _BudgetSpentWithFallback(_BudgetSpentOnCountedModel):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mapping", ["key aliases", "global model_alias_map"])
+@pytest.mark.parametrize(("target", "spent"), [("ours", "ours"), (OTHER_ALIAS, ELSEWHERE)], ids=["model", "latest name"])
+@pytest.mark.parametrize("mapping", ["key aliases", "global model_alias_map", "team model_aliases"])
 async def test_a_latest_name_an_alias_sends_to_a_spent_model_falls_back_like_that_model(
-    monkeypatch: pytest.MonkeyPatch, mapping: str
+    monkeypatch: pytest.MonkeyPatch, mapping: str, target: str, spent: str
 ) -> None:
     budget: Final = {"budget_limit": 0.5, "time_period": "1d"}
-    key: Final = _caller_aliasing(monkeypatch, mapping, ALIAS, "ours")
+    key: Final = _caller_aliasing(monkeypatch, mapping, ALIAS, target)
 
     async def custom_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
-        return key.model_copy(update={"api_key": api_key, "model_max_budget": {"ours": budget}})
+        return key.model_copy(update={"api_key": api_key, "model_max_budget": {spent: budget}})
 
     server = litellm.proxy.proxy_server
     monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", True, raising=False)
@@ -1049,8 +1050,8 @@ async def test_a_latest_name_an_alias_sends_to_a_spent_model_falls_back_like_tha
     monkeypatch.setattr(server, "general_settings", {})
     monkeypatch.setattr(server, "prisma_client", None)
     monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
-    monkeypatch.setattr(server, "model_max_budget_limiter", _BudgetSpentWithFallback("ours", "pinned"))
-    monkeypatch.setattr(server, "llm_router", _router(("ours", ELSEWHERE), ("pinned", VERSIONED)))
+    monkeypatch.setattr(server, "model_max_budget_limiter", _BudgetSpentWithFallback(spent, "pinned"))
+    monkeypatch.setattr(server, "llm_router", _router(("ours", ELSEWHERE), ("pinned", VERSIONED), (ELSEWHERE, ELSEWHERE)))
     request, _ = _chat_request(ALIAS)
     await user_api_key_auth(request=request, api_key="Bearer external-token")
     assert get_model_from_request(await request.json(), "/v1/chat/completions", request=request) == "pinned"
