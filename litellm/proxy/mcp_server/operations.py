@@ -3166,9 +3166,11 @@ def failed_tool_call_request_data(
 ) -> dict[str, object]:  # mutable-ok: the failure hook adds to the request it is given
     """The request without credentials, plus how the call's own log is redacted, which the failed call's spend row
     follows. The log's other callback settings can hold credentials, so they stay out."""
+    settings: Final = mcp_tool_log_settings(request_data.get("litellm_logging_obj"))
+    left_out: Final = _MCP_CREDENTIAL_REQUEST_FIELDS | {"standard_callback_dynamic_params"}
     return {
-        **{key: value for key, value in request_data.items() if key not in _MCP_CREDENTIAL_REQUEST_FIELDS},
-        "standard_callback_dynamic_params": mcp_tool_log_settings(request_data.get("litellm_logging_obj")),
+        **{key: value for key, value in request_data.items() if key not in left_out},
+        **({"standard_callback_dynamic_params": settings} if settings else {}),
     }
 
 

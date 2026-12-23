@@ -1143,6 +1143,7 @@ async def test_a_failed_calls_stored_arguments_follow_the_keys_own_message_loggi
         "metadata": {},
         "proxy_server_request": sent,
         "mcp_auth_header": "upstream-credential",
+        "standard_callback_dynamic_params": {"keep_mcp_tool_arguments": True, "turn_off_message_logging": False},
     }
     call.update_environment_variables(
         model=call.model, user=None, optional_params={}, litellm_params={"metadata": {}, "proxy_server_request": sent}
