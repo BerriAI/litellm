@@ -7736,9 +7736,7 @@ def _sync_moderation_key_provider(
 def _moderation_api_key(key_provider: str | None, api_key: str | None, dynamic_api_key: str | None) -> str | None:
     if accepts_openai_key(key_provider):
         return api_key or litellm.api_key or _openai_key_fallback(key_provider)
-    if key_provider == "hosted_vllm":
-        return api_key or litellm.api_key or dynamic_api_key
-    return api_key or dynamic_api_key or litellm.api_key or _openai_key_fallback(key_provider)
+    return api_key or litellm.api_key or dynamic_api_key or _openai_key_fallback(key_provider)
 
 
 @client

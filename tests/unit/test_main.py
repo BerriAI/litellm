@@ -18089,16 +18089,31 @@ def test_xinference_moderation_without_a_key_sends_its_stub_key_and_never_the_op
 
 
 @pytest.mark.parametrize("moderate", (_moderate_sync, _moderate_async), ids=("sync", "async"))
-def test_hosted_vllm_moderation_prefers_the_global_key_over_its_stub_key(
-    monkeypatch: pytest.MonkeyPatch, only_the_openai_key_is_set: str, moderate: Callable[[str], object]
+@pytest.mark.parametrize(
+    ("model", "provider_key_env"),
+    (
+        ("hosted_vllm/some-model", None),
+        ("lm_studio/some-model", None),
+        ("cerebras/some-model", "CEREBRAS_API_KEY"),
+    ),
+    ids=("hosted_vllm-stub-key", "lm_studio-stub-key", "cerebras-env-key"),
+)
+def test_moderation_keeps_sending_the_global_key_ahead_of_a_provider_env_or_stub_key(
+    monkeypatch: pytest.MonkeyPatch,
+    only_the_openai_key_is_set: str,
+    moderate: Callable[[str], object],
+    model: str,
+    provider_key_env: str | None,
 ):
     monkeypatch.setattr(litellm, "api_key", "global-own-key")
+    if provider_key_env is not None:
+        monkeypatch.setenv(provider_key_env, "provider-own-key")
 
     with respx.mock() as upstream:
         route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
             200, json=dict(_MODERATION_RESPONSE)
         )
-        moderate("hosted_vllm/some-model")
+        moderate(model)
 
     assert route.calls.last.request.headers["authorization"] == "Bearer global-own-key"
 
