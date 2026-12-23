@@ -375,6 +375,7 @@ def test_token_limit_is_sent_as_max_tokens_and_max_completion_tokens_wins(
 
     sent: Final = json.loads(route.calls.last.request.content)
     assert sent["max_tokens"] == sent_max_tokens
+    # https://docs.mistral.ai/api/endpoint/chat lists only max_tokens, and sending both got a 422 on 2026-12-22
     assert "max_completion_tokens" not in sent
 
 
