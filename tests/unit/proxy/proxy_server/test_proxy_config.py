@@ -3089,6 +3089,65 @@ async def test_bucket_config_reload_still_applies_an_edit_to_a_model_that_booted
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrails_at_boot", "first_upload", "served_after", "refusals"),
+    [
+        (
+            (["luna-dlp-never-defined"], []),
+            (["luna-dlp-never-defined"], 101),
+            [(101, ["luna-dlp-never-defined"]), (200, [])],
+            0,
+        ),
+        (
+            (["luna-dlp-old"], ["luna-dlp-never-defined"]),
+            (["luna-dlp-never-defined"], 100),
+            [(100, ["luna-dlp-old"]), (200, ["luna-dlp-never-defined"])],
+            1,
+        ),
+    ],
+    ids=["edit-the-deployment-that-already-named-it", "move-a-guarded-deployment-onto-it"],
+)
+async def test_bucket_config_reload_judges_a_model_group_edit_by_the_deployment_it_replaces(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    guardrails_at_boot: tuple[list[str], list[str]],
+    first_upload: tuple[list[str], int],
+    served_after: list[tuple[int, list[str]]],
+    refusals: int,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    first_at_boot, second = guardrails_at_boot
+    first_uploaded, first_uploaded_rpm = first_upload
+    bucket: Final = _FakeBucket(
+        {
+            "model_list": [
+                _luna_entry("luna-fast", {"guardrails": first_at_boot, "rpm": 100}),
+                _luna_entry("luna-fast", {"guardrails": second, "rpm": 200}),
+            ],
+            "guardrails": [_luna_content_filter("luna-dlp-old")],
+        }
+    )
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {
+        "model_list": [
+            _luna_entry("luna-fast", {"guardrails": first_uploaded, "rpm": first_uploaded_rpm}),
+            _luna_entry("luna-fast", {"guardrails": second, "rpm": 200}),
+        ],
+        "guardrails": [_luna_content_filter("luna-dlp-old")],
+    }
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    served: Final = sorted(
+        (deployment.litellm_params.rpm, deployment.litellm_params.model_dump()["guardrails"])
+        for deployment in _deployments_named(router, "luna-fast")
+    )
+    assert served == served_after
+    assert len(_reload_warnings(caplog, "has not loaded")) == refusals
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_reload_with_a_db_adds_a_callback_without_a_restart_warning(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
