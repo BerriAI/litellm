@@ -8809,6 +8809,7 @@ def test_successful_span_reports_provider_usage_without_failure_usage_flags(
 
 
 _CHART_QUESTION: Final = {"type": "text", "text": "What does this chart show?"}
+_CHART_QUESTION_PART: Final = {"type": "text", "content": "What does this chart show?"}
 _CHART_IMAGE: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
 _CHART_TOOL_NOTE: Final = {"type": "text", "text": "Rendered the chart."}
 _CHART_TOOL_IMAGE: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
@@ -8876,6 +8877,32 @@ def test_v1_gen_ai_input_messages_drop_attachments_only_when_strip_base64_files_
     (finished,) = exporter.get_finished_spans()
     assert json.loads(finished.attributes[SpanAttributes.GEN_AI_INPUT_MESSAGES.value]) == [
         {"role": "user", "parts": exported_messages[0]["content"]}
+    ]
+
+
+@pytest.mark.parametrize(("strip", "exported_parts"), [(True, [_CHART_QUESTION_PART]), (False, [_CHART_QUESTION_PART, _CHART_IMAGE])])
+def test_system_instructions_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_parts: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "claude-opus-5-5",
+                "system": [_CHART_QUESTION, _CHART_IMAGE],
+                "standard_logging_object": {"id": "chart-call", "call_type": "acompletion", "metadata": {}},
+            },
+            {"model": "claude-opus-5-5", "choices": [], "usage": {}},
+        )
+
+    (finished,) = exporter.get_finished_spans()
+    assert json.loads(finished.attributes[SpanAttributes.GEN_AI_SYSTEM_INSTRUCTIONS.value]) == [
+        {"role": "system", "parts": exported_parts}
     ]
 
 

@@ -2995,7 +2995,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     )
                 else:
                     transformed_system_instructions: Final = self._transform_messages_to_otel_semantic_conventions(
-                        _system_content_blocks_as_message(system_instructions)
+                        logged_request_messages(_system_content_blocks_as_message(system_instructions))
                     )
                     self.safe_set_attribute(
                         span=span,
