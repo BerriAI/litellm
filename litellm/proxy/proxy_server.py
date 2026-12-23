@@ -5676,6 +5676,7 @@ _GENERAL_SETTINGS_READ_AT_STARTUP: Final = frozenset(
         "disable_prisma_schema_update",
         "disable_reset_budget",
         "enable_health_check_routing",
+        "enable_jwt_auth",
         "fail_startup_on_invalid_guardrail",
         "health_check_concurrency",
         "health_check_details",
@@ -5758,8 +5759,19 @@ def _db_sync_registers_callback_change(previous: object, current: object) -> boo
     )
 
 
+def _upload_turns_jwt_auth_off(key: str, uploaded: object) -> bool:
+    """
+    Turning JWT auth on waits for the restart that loads litellm_jwtauth, turning it off must not wait.
+
+    Without a master key the flag is all that keeps the proxy out of no-auth mode, so it stays as started.
+    """
+    return key == "enable_jwt_auth" and not uploaded and master_key is not None
+
+
 def _change_applies_live(section: str, key: str, previous: object, current: object, *, callbacks_synced: bool) -> bool:
     if _setting_reloads(section, key):
+        return True
+    if section == "general_settings" and _upload_turns_jwt_auth_off(key, current):
         return True
     return (
         callbacks_synced
@@ -6484,6 +6496,7 @@ class ProxyConfig:
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
         self._bucket_config_at_start: Mapping[str, object] | None = None
+        self._jwt_auth_off_until_restart: bool = False
         self._bucket_config_unresolved: frozenset[str] = frozenset()
         self._litellm_setting_defaults: Final = MappingProxyType(
             {key: _litellm_attribute(key) for key in _LIVE_LITELLM_DB_OVERRIDES}
@@ -9600,9 +9613,25 @@ class ProxyConfig:
         running: Final = _str_keyed(at_start.get("general_settings")) or {}
         in_use: Final = {
             **{key: value for key, value in uploaded.items() if _setting_reloads("general_settings", key)},
-            **{key: value for key, value in running.items() if not _setting_reloads("general_settings", key)},
+            **{
+                key: value
+                for key, value in running.items()
+                if not _setting_reloads("general_settings", key)
+                and not self._jwt_auth_stays_off(key, uploaded.get(key))
+            },
         }
         return {**content, "general_settings": in_use} if in_use or "general_settings" in content else content
+
+    def _jwt_auth_stays_off(self, key: str, uploaded: object) -> bool:
+        """
+        An upload that turned JWT auth off keeps it off until a restart.
+
+        Turning it back on has to wait like any other upload that turns it on, or it would
+        return with the litellm_jwtauth restrictions the proxy started with.
+        """
+        return key == "enable_jwt_auth" and (
+            self._jwt_auth_off_until_restart or _upload_turns_jwt_auth_off(key, uploaded)
+        )
 
     def _warn_once_about_unreadable_bucket_config(self, location: str, reason: str) -> None:
         if reason == self._bucket_config_unreadable_reason:
@@ -9793,9 +9822,20 @@ class ProxyConfig:
         changed_since_accepted: Final = frozenset(
             bucket_config_keys_needing_restart(self._bucket_config_accepted, content, callbacks_synced=callbacks_synced)
         )
+        uploaded_jwt_auth: Final = (_str_keyed(content.get("general_settings")) or {}).get("enable_jwt_auth")
+        turned_off_earlier: Final = self._jwt_auth_off_until_restart
+        self._jwt_auth_off_until_restart = turned_off_earlier or (
+            bool(
+                (_str_keyed((self._bucket_config_at_start or {}).get("general_settings")) or {}).get("enable_jwt_auth")
+            )
+            and _upload_turns_jwt_auth_off("enable_jwt_auth", uploaded_jwt_auth)
+        )
         needing_restart: Final = changed_since_accepted.intersection(
-            bucket_config_keys_needing_restart(
-                self._bucket_config_at_start or MappingProxyType({}), content, callbacks_synced=callbacks_synced
+            (
+                *bucket_config_keys_needing_restart(
+                    self._bucket_config_at_start or MappingProxyType({}), content, callbacks_synced=callbacks_synced
+                ),
+                *(("general_settings.enable_jwt_auth",) if turned_off_earlier and uploaded_jwt_auth else ()),
             )
         )
         if needing_restart:
