@@ -37,7 +37,12 @@ from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, DEFAULT_MAX_RECURSE_DEPTH, SEMANTIC_CACHE_POLICY_KEY
-from litellm.exceptions import MissingResponsesMessageRoleError, Timeout, UnknownPreviousResponseError
+from litellm.exceptions import (
+    MissingResponsesMessageRoleError,
+    SensitiveDataRouteException,
+    Timeout,
+    UnknownPreviousResponseError,
+)
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
@@ -5709,6 +5714,12 @@ class _Driver:
         retry: Final = step.get("retry")
         if isinstance(retry, int) and retry > 0:
             self._chain_to_hop_first(error, level)
+            if (
+                isinstance(error, Exception)
+                and is_guardrail_intervention(error)
+                and not isinstance(error, SensitiveDataRouteException)
+            ):
+                self._ending_error = error
         self._level_errors[level] = error
         attempted_on: Final = step.get("deployment_id")
         if isinstance(attempted_on, str):

@@ -104,6 +104,8 @@ struct FallbackChain {
     scopes: u32,
     provider_refused_window: bool,
     reached_a_deployment: bool,
+    /// A guardrail blocked a retry: the block is the caller's answer, whichever hop it came on.
+    guardrail_blocked_a_retry: bool,
 }
 
 impl FallbackChain {
@@ -591,7 +593,11 @@ impl<H: RouterHost> Call<'_, H> {
             level.target.failover_excluded = excluded;
             match self.run_fallbacks(&mut level, vec![failover]).await {
                 Ok(response) => return Ok(response),
-                Err(Some(raised)) if ends_call(&raised) => return Err(raised),
+                Err(Some(raised))
+                    if ends_call(&raised) || level.chain.guardrail_blocked_a_retry =>
+                {
+                    return Err(raised);
+                }
                 Err(raised)
                     if !raised.as_ref().is_some_and(may_have_created)
                         && defers_to_regular_fallbacks(raised.as_ref().unwrap_or(&error)) => {}
@@ -615,7 +621,9 @@ impl<H: RouterHost> Call<'_, H> {
         };
         let last_hop_error = match self.run_fallbacks(&mut level, targets).await {
             Ok(response) => return Ok(response),
-            Err(Some(raised)) if ends_call(&raised) => return Err(raised),
+            Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry => {
+                return Err(raised);
+            }
             Err(raised) => raised,
         };
         if !order_path {
@@ -847,7 +855,11 @@ impl<H: RouterHost> Call<'_, H> {
                         response.attempted_fallbacks = hop;
                         return Ok(response);
                     }
-                    Err(raised) if ends_call(&raised) || may_have_created(&raised) => {
+                    Err(raised)
+                        if ends_call(&raised)
+                            || may_have_created(&raised)
+                            || chain.guardrail_blocked_a_retry =>
+                    {
                         return Err(Some(raised));
                     }
                     Err(raised) => last_hop_error = Some(raised),
@@ -1293,7 +1305,12 @@ impl<H: RouterHost> Call<'_, H> {
                 Err(next) if next.error.attempt().is_some_and(|f| f.create_may_exist) => {
                     return Err(next);
                 }
-                Err(next) if next.error.attempt().is_some_and(AttemptError::ends_retries) => {
+                Err(next)
+                    if next.error.attempt().is_some_and(|failure| {
+                        failure.ends_retries() && !failure.is_a("SensitiveDataRouteException")
+                    }) =>
+                {
+                    level.chain.guardrail_blocked_a_retry |= blocked_by_guardrail(&next.error);
                     return Err(refused_or(refusal, next));
                 }
                 Err(next)

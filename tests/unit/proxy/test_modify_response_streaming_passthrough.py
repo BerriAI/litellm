@@ -102,6 +102,42 @@ async def test_streaming_modify_response_uses_request_data_logging_obj():
 
 
 @pytest.mark.asyncio
+async def test_streaming_modify_response_without_request_data_uses_the_requests_logging_obj():
+    sentinel_logging_obj = MagicMock(name="litellm_logging_obj")
+    exception = ModifyResponseException(
+        message="blocked by guardrail", model="gpt-4o", request_data={}, guardrail_name="test-guardrail"
+    )
+
+    async def block_after_setup(processor, **_: object) -> None:
+        processor.data = {**processor.data, "litellm_logging_obj": sentinel_logging_obj}
+        raise exception
+
+    with (
+        patch(
+            "litellm.proxy.proxy_server.read_request_body",
+            new_callable=AsyncMock,
+            return_value={"model": "gpt-4o", "messages": [], "stream": True},
+        ),
+        patch(
+            "litellm.proxy.proxy_server.ProxyBaseLLMRequestProcessing.base_process_llm_request",
+            new=block_after_setup,
+        ),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
+        patch("litellm.proxy.proxy_server.select_data_generator", return_value=iter([])),
+        patch("litellm.CustomStreamWrapper") as mock_csw,
+    ):
+        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        response = await chat_completion(
+            request=MagicMock(spec=Request),
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+
+    assert isinstance(response, StreamingResponse) and response.status_code == 200
+    assert mock_csw.call_args.kwargs["logging_obj"] is sentinel_logging_obj
+
+
+@pytest.mark.asyncio
 async def test_streaming_rejected_request_uses_request_data_logging_obj():
     # RejectedRequestError gets the identical fix in its own streaming
     # passthrough handler, so it needs the same regression guard.
