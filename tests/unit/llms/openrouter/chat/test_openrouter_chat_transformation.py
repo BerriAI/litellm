@@ -17,6 +17,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openrouter.chat.transformation import (
@@ -756,17 +757,29 @@ async def test_openrouter_matches_max_to_the_reasoning_object_that_is_sent(in_ex
     assert await _efforts_sent_to_openrouter("max", **request) == [sent]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("class_extra_body", [{"reasoning": {"effort": "xhigh"}}, {"models": ["openai/gpt-5-nano"]}])
-@pytest.mark.parametrize("request_has_extra_body", [False, True])
-async def test_openrouter_lowers_max_for_class_level_extra_body(
-    class_extra_body: dict[str, object], request_has_extra_body: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("request_extra_body", [{}, {"extra_body": {"transforms": ["middle-out"]}}])
+def test_openrouter_lowers_max_for_class_level_extra_body(
+    class_extra_body: dict[str, object], request_extra_body: dict[str, dict[str, object]]
 ):
-    monkeypatch.setattr(OpenrouterConfig, "extra_body", class_extra_body, raising=False)
+    class ConfigWithExtraBody(OpenrouterConfig):
+        extra_body = class_extra_body
 
-    request: Final = {"extra_body": {"transforms": ["middle-out"]}} if request_has_extra_body else {}
+    target: Final = ChatCallTarget(
+        model="z-ai/glm-5.4",
+        api_key="<API_KEY>",
+        api_base=None,
+        headers=None,
+        optional_params={"reasoning_effort": "max", **copy.deepcopy(request_extra_body)},
+        litellm_params={},
+        stream=False,
+        extra_headers=None,
+    )
 
-    assert await _efforts_sent_to_openrouter("max", **request) == ["xhigh"]
+    assert ConfigWithExtraBody().resolve_chat_call_target(target).optional_params == {
+        "reasoning_effort": "xhigh",
+        "extra_body": {**request_extra_body.get("extra_body", {}), **class_extra_body},
+    }
 
 
 def test_openrouter_reasoning_effort_max_does_not_mutate_caller_dict():
