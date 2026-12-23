@@ -729,8 +729,10 @@ def _validate_replayed_web_search_call(item: object) -> None:
         REPLAYED_WEB_SEARCH_CALL.validate_python(item)
 
 
-def _request_loc(loc: tuple[int | str, ...]) -> tuple[int | str, ...]:
-    return loc[:1] + loc[2:] if loc[:1] == ("action",) and len(loc) > 1 else loc
+def _request_path(item_path: str, loc: tuple[int | str, ...]) -> str:
+    request_loc: Final = loc[:1] + loc[2:] if loc[:1] == ("action",) and len(loc) > 1 else loc
+    segments: Final = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in request_loc)
+    return (item_path + segments).lstrip(".")
 
 
 def _invalid_web_search_call(item: object, item_path: str = "") -> _InvalidWebSearchCall | None:
@@ -738,7 +740,7 @@ def _invalid_web_search_call(item: object, item_path: str = "") -> _InvalidWebSe
         _validate_replayed_web_search_call(item)
     except ValidationError as exc:
         errors: Final = exc.errors(include_url=False, include_input=False)
-        paths: Final = [".".join(filter(None, (item_path, *map(str, _request_loc(error["loc"]))))) for error in errors]
+        paths: Final = [_request_path(item_path, error["loc"]) for error in errors]
         fields: Final = (f"{path}: {error['msg']}" for path, error in zip(paths, errors, strict=True))
         return _InvalidWebSearchCall(
             message=f"Invalid web_search_call input item. {'; '.join(fields)}",
@@ -922,9 +924,11 @@ def _without_superseded_hosted_searches(
     result, which Anthropic rejects, unless the client also resent that result.
     """
     finished_ids: Final = frozenset(
-        item.get("id")
+        search_id
         for item in input_items
-        if item.get("type") == "web_search_call" and item.get("status") != "in_progress"
+        if item.get("type") == "web_search_call"
+        and item.get("status") != "in_progress"
+        and isinstance(search_id := item.get("id"), str)
     )
     superseded_ids: Final = frozenset(
         search_id for search_id in finished_ids if search_id not in resent_result_search_ids

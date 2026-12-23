@@ -6470,6 +6470,30 @@ class TestHostedWebSearchReplay:
             },
         }
 
+    def test_keeps_a_pending_search_without_id_beside_a_finished_one_without_id(self) -> None:
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Find the ferry timetable"},
+                {"type": "web_search_call", "status": "completed", "action": {"type": "search", "query": "ferry"}},
+                {
+                    "type": "web_search_call",
+                    "status": "in_progress",
+                    "action": {"type": "find_in_page", "pattern": "Saturday departures"},
+                },
+                {"role": "user", "content": "Which pattern did you look for?"},
+            ],
+            responses_api_request={},
+        )
+
+        assistant_parts: Final = chain.from_iterable(
+            message["content"] for message in messages if message["role"] == "assistant"
+        )
+        replayed: Final = [json.loads(part["text"].removeprefix("Hosted web search: ")) for part in assistant_parts]
+        assert [search.get("action") for search in replayed] == [
+            {"type": "search", "query": "ferry"},
+            {"type": "find_in_page", "pattern": "Saturday departures"},
+        ]
+
     def test_replays_a_partial_search_whose_action_is_an_sdk_object(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=[
@@ -6555,8 +6579,13 @@ class TestHostedWebSearchReplay:
                 "input[1].action.url",
                 "input[1].action.url: Input should be a valid string",
             ),
+            (
+                {"action": {"type": "search", "query": "q", "sources": [{"type": "url", "url": 7}]}},
+                "input[1].action.sources[0].url",
+                "input[1].action.sources[0].url: Input should be a valid string",
+            ),
         ),
-        ids=("id", "nested-action-field"),
+        ids=("id", "nested-action-field", "source-in-a-list"),
     )
     def test_names_the_invalid_search_field_in_the_error(
         self, search: Mapping[str, object], param: str, message: str
