@@ -246,7 +246,8 @@ async def test_an_mcp_tool_search_embedding_charges_personal_spend_only_for_a_tr
         return SimpleNamespace(model_dump=lambda: {"data": [{"embedding": [1.0]} for _ in input]})
 
     hooks: Final = SimpleNamespace(pre_call_hook=AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data))
-    await router_embedder(SimpleNamespace(aembedding=aembedding), "emb", auth, hooks)(("weather",))
+    router: Final = SimpleNamespace(aembedding=aembedding, settings=lambda: SimpleNamespace(tag_routing_prefix=None))
+    await router_embedder(router, "emb", auth, hooks)(("weather",))
 
     counters: Final[list[tuple[str, str, bool]]] = []  # mutable-ok: test spy recording spend counter charges
 

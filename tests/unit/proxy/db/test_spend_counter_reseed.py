@@ -674,3 +674,13 @@ async def test_window_from_spend_logs_counts_only_personal_rows_toward_a_user_wh
             window_start=window_start,
         )
     assert result == pytest.approx(expected_total)
+
+
+@pytest.mark.asyncio
+async def test_from_db_reads_no_key_row_for_a_jwt_session_counter():
+    keys: Final = _FakeFindUniqueTable(row=SimpleNamespace(spend=3.0))
+    prisma: Final = SimpleNamespace(db=SimpleNamespace(litellm_verificationtoken=keys))
+
+    assert await SpendCounterReseed.from_db(prisma, "spend:key:jwt-session-alice") is None
+    assert await SpendCounterReseed.from_db(prisma, "spend:key:cli-session-alice") == 3.0
+    assert keys.where_clauses == [{"token": "cli-session-alice"}]

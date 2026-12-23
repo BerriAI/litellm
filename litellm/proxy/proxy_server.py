@@ -398,6 +398,7 @@ from litellm.constants import (
     DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL,
     DEFAULT_MAX_LRU_CACHE_SIZE,
     DEFAULT_MODEL_CREATED_AT_TIME,
+    JWT_SESSION_KEY_PREFIX,
     LITELLM_PROXY_ADMIN_NAME,
     LITELLM_PROXY_BUDGET_NAME,
     MONTHLY_SPEND_REPORT_JOB_ID,
@@ -653,7 +654,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
 from litellm.proxy.common_utils.load_config_utils import BucketReadErrorLog, get_config_from_bucket
-from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse, rendered_model_response
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
     CallerAliases,
@@ -3980,6 +3981,8 @@ async def _accounting_scope_windows(
 async def _stored_budget_limits(entity_type: Litellm_EntityType, entity_id: str) -> object:
     """Read only: caching the row here could race a delete and put a just-deleted key back into the auth cache."""
     if prisma_client is None:
+        return None
+    if entity_type == Litellm_EntityType.KEY and entity_id.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
         return None
     absent_key: Final = budget_windows_absent_cache_key(entity_type.value, entity_id)
     if _budget_windows_absent_marker(absent_key) is True:
@@ -15160,7 +15163,7 @@ async def embeddings(
             version=version,
         )
 
-        return response
+        return rendered_model_response(response, fastapi_response)
     except Exception as e:
         raise await base_llm_response_processor.handle_llm_api_exception(
             e=_embedding_block_exception(e) if isinstance(e, ModifyResponseException) else e,
@@ -21892,7 +21895,7 @@ async def onboarding(invite_link: str, request: Request):
         master_key,
         algorithm="HS256",
     )
-    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(user_obj.user_role)
 
     returned_ui_token_object: Final = ReturnedUITokenObject(
         user_id=user_obj.user_id,
@@ -22004,7 +22007,7 @@ async def _generate_onboarding_ui_session_token(user_obj: _UserTableRow) -> str:
 
     from litellm.types.proxy.ui_sso import ReturnedUITokenObject
 
-    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(user_obj.user_role)
     returned_ui_token_object: Final = ReturnedUITokenObject(
         user_id=user_obj.user_id,
         key=key,

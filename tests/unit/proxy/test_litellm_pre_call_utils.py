@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import copy
+import hashlib
 import io
 import json
 import logging
@@ -13117,6 +13118,168 @@ def test_add_user_api_key_auth_to_request_metadata_keeps_the_hashed_token_for_vi
 
     assert metadata["user_api_key"] == hashed
     assert metadata["user_api_key_hash"] == hashed
+
+
+_VIRTUAL_KEY_HASH: Final = hashlib.sha256(b"a virtual key").hexdigest()
+
+
+def _by_custom_auth(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return caller.model_copy(update={"authenticated_by_custom_auth": True})
+
+
+def _by_trusted_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return caller.model_copy(update={"via_trusted_header": True})
+
+
+def _with_a_mapped_user_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+        {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]},
+        caller,
+        {"x-attribution": "bob"},
+    )
+
+
+@pytest.mark.parametrize(
+    ("caller", "logged_key"),
+    [
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="alice", team_id="team-1", jwt_claims={"sub": "alice"}),
+            "jwt-session-alice",
+            id="keyless_jwt_with_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, team_id="team-1", jwt_claims={"team_id": "team-1"}),
+            None,
+            id="keyless_jwt_without_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=_VIRTUAL_KEY_HASH, user_id="alice", jwt_claims={"sub": "alice"}),
+            _VIRTUAL_KEY_HASH,
+            id="jwt_mapped_to_a_virtual_key",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(
+                api_key="cli-session-Qm7xJ2kP9sLw4vT1nR8yAa",
+                key_alias="cli-session-alice",
+                user_id="alice",
+                is_session_token=True,
+            ),
+            "cli-session-alice",
+            id="cli_session",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, token=_VIRTUAL_KEY_HASH, key_alias="admin-key", user_id="alice"),
+            None,
+            id="impersonated_user",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(user_id="alice", team_id="team-1")),
+            "jwt-session-alice",
+            id="custom_auth_user_without_a_key",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(team_id="team-1")),
+            None,
+            id="custom_auth_without_a_user_or_a_key",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(api_key="partner-credential", user_id="alice")),
+            "partner-credential",
+            id="custom_auth_user_with_a_key",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(token=_VIRTUAL_KEY_HASH, user_id="alice")),
+            "jwt-session-alice",
+            id="custom_auth_user_with_only_a_token",
+        ),
+        pytest.param(
+            _by_trusted_header(UserAPIKeyAuth(user_id="alice", team_id="team-1")),
+            "jwt-session-alice",
+            id="trusted_header_user",
+        ),
+        pytest.param(
+            _by_trusted_header(UserAPIKeyAuth(team_id="team-1")),
+            None,
+            id="trusted_header_team_without_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(user_id="alice", team_id="team-1"),
+            None,
+            id="internal_call_for_a_user_who_did_not_sign_in",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(UserAPIKeyAuth(team_id="team-1", jwt_claims={"team_id": "team-1"})),
+            "jwt-session-bob",
+            id="keyless_jwt_whose_only_user_is_a_mapped_header",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(_by_custom_auth(UserAPIKeyAuth(team_id="team-1"))),
+            "jwt-session-bob",
+            id="custom_auth_whose_only_user_is_a_mapped_header",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(_by_trusted_header(UserAPIKeyAuth(team_id="team-1"))),
+            "jwt-session-bob",
+            id="trusted_header_team_whose_only_user_is_a_mapped_header",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(_by_custom_auth(UserAPIKeyAuth(user_id="alice", team_id="team-1"))),
+            "jwt-session-bob",
+            id="signed_in_user_with_a_mapped_header",
+        ),
+        pytest.param(
+            UserAPIKeyAuth.model_validate(
+                {
+                    "user_id": "alice",
+                    "via_trusted_header": True,
+                    "authenticated_by_custom_auth": True,
+                    "metadata": {"via_trusted_header": True},
+                }
+            ),
+            None,
+            id="sign_in_markers_sent_as_input",
+        ),
+    ],
+)
+def test_add_user_api_key_auth_to_request_metadata_logs_a_sign_in_without_a_key_under_its_rows_user(
+    caller: UserAPIKeyAuth, logged_key: str | None
+):
+    metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"model": "gpt-5.4-nano", "messages": [], "litellm_metadata": {}},
+        user_api_key_dict=caller,
+        _metadata_variable_name="litellm_metadata",
+    )["litellm_metadata"]
+
+    assert metadata["user_api_key"] == logged_key
+    assert metadata["user_api_key_hash"] == logged_key
+    assert metadata["user_api_key_alias"] == caller.key_alias
+    assert metadata["user_api_key_user_id"] == caller.user_id
+
+
+@pytest.mark.parametrize(
+    ("jwt_user_id", "headers"),
+    [
+        pytest.param("jane.doe@example.com", {}, id="a_user_id_with_two_dots"),
+        pytest.param("alice", {"x-attribution": "jane.doe@example.com"}, id="a_header_mapped_user_id_with_two_dots"),
+    ],
+)
+def test_an_auth_object_rebuilt_from_a_jwt_users_request_metadata_logs_the_same_jwt_session_key(
+    jwt_user_id: str, headers: Mapping[str, str]
+) -> None:
+    settings: Final = {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]}
+    caller: Final = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+        settings, UserAPIKeyAuth(api_key=None, user_id=jwt_user_id, jwt_claims={"sub": jwt_user_id}), headers
+    )
+    metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"model": "gpt-5.4-nano", "messages": [], "metadata": {}},
+        user_api_key_dict=caller,
+        _metadata_variable_name="metadata",
+    )["metadata"]
+
+    rebuilt: Final = UserAPIKeyAuth(user_id=metadata["user_api_key_user_id"], api_key=metadata["user_api_key"])
+
+    assert metadata["user_api_key"] == "jwt-session-jane.doe@example.com"
+    assert LiteLLMProxyRequestSetup.get_logged_api_key(rebuilt) == "jwt-session-jane.doe@example.com"
 
 
 @pytest.mark.asyncio

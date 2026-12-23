@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import functools
+import hashlib
 import itertools
 import json
 import logging
@@ -28,7 +29,12 @@ from litellm.integrations.customer_budget_webhook import CustomerBudgetWebhook
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
+from litellm.proxy._types import (
+    DailyTagSpendTransaction,
+    Litellm_EntityType,
+    SpendLogsPayload,
+    SpendUpdateQueueItem,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import (
     _SPEND_TABLE_COMMIT_ORDER,
@@ -1956,8 +1962,7 @@ async def test_add_spend_log_transaction_to_daily_tag_transaction_with_request_i
     # Check that request_id is included in both transactions
     for call in writer.daily_tag_spend_update_queue.add_update.call_args_list:
         transaction_dict = call[1]["update"]
-        # Each transaction should have one key with the format tag_date_api_key_model_provider
-        for key, transaction in transaction_dict.items():
+        for transaction in transaction_dict.values():
             assert transaction["request_id"] == request_id, (
                 f"request_id should be {request_id} but got {transaction.get('request_id')}"
             )
@@ -2002,8 +2007,7 @@ async def test_add_spend_log_transaction_to_daily_org_transaction_injects_org_id
     call_args = writer.daily_org_spend_update_queue.add_update.call_args[1]
     update_dict = call_args["update"]
     assert len(update_dict) == 1
-    for key, transaction in update_dict.items():
-        assert key == f"{org_id}_2024-01-01_test-key_gpt-4_openai_"
+    for transaction in update_dict.values():
         assert transaction["organization_id"] == org_id
         assert transaction["date"] == "2024-01-01"
         assert transaction["api_key"] == "test-key"
@@ -2079,8 +2083,7 @@ async def test_add_spend_log_transaction_to_daily_end_user_transaction_injects_e
     call_args = writer.daily_end_user_spend_update_queue.add_update.call_args[1]
     update_dict = call_args["update"]
     assert len(update_dict) == 1
-    for key, transaction in update_dict.items():
-        assert key == f"{end_user_id}_2024-01-01_test-key_gpt-4_openai_"
+    for transaction in update_dict.values():
         assert transaction["end_user_id"] == end_user_id
         assert transaction["date"] == "2024-01-01"
         assert transaction["api_key"] == "test-key"
@@ -2155,8 +2158,7 @@ async def test_add_spend_log_transaction_to_daily_agent_transaction_injects_agen
     call_args = writer.daily_agent_spend_update_queue.add_update.call_args[1]
     update_dict = call_args["update"]
     assert len(update_dict) == 1
-    for key, transaction in update_dict.items():
-        assert key == f"{agent_id}_2024-01-01_test-key_gpt-4_openai_"
+    for transaction in update_dict.values():
         assert transaction["agent_id"] == agent_id
         assert transaction["date"] == "2024-01-01"
         assert transaction["api_key"] == "test-key"
@@ -2730,6 +2732,70 @@ async def test_team_spend_for_the_same_tool_name_on_two_mcp_servers_stays_on_sep
     ]
 
 
+async def _queue_shared_rollups(writer: DBSpendUpdateWriter, prisma: MagicMock, row: Mapping[str, object]) -> None:
+    payload: Final = cast(
+        SpendLogsPayload,
+        {
+            "request_id": "req",
+            "user": "test-user",
+            "end_user": "shared-end-user",
+            "agent_id": "shared-agent",
+            "request_tags": '["shared-tag"]',
+            "startTime": "2024-01-01T00:00:00",
+            "model_group": "group",
+            "custom_llm_provider": "openai",
+            "prompt_tokens": 1,
+            "completion_tokens": 1,
+            "metadata": '{"usage_object": {}}',
+            **row,
+        },
+    )
+    await writer.add_spend_log_transaction_to_daily_org_transaction(payload, prisma, org_id="shared-org")
+    await writer.add_spend_log_transaction_to_daily_end_user_transaction(payload, prisma)
+    await writer.add_spend_log_transaction_to_daily_agent_transaction(payload, prisma)
+    await writer.add_spend_log_transaction_to_daily_tag_transaction(payload, prisma)
+
+
+@pytest.mark.parametrize(
+    "queue_name",
+    [
+        "daily_org_spend_update_queue",
+        "daily_end_user_spend_update_queue",
+        "daily_agent_spend_update_queue",
+        "daily_tag_spend_update_queue",
+    ],
+)
+@pytest.mark.asyncio
+async def test_shared_rollups_keep_callers_whose_key_and_model_join_to_the_same_text_on_separate_rows(
+    queue_name: str,
+) -> None:
+    writer: Final = DBSpendUpdateWriter()
+    prisma: Final = MagicMock()
+    prisma.get_request_status = MagicMock(return_value="success")
+    jane: Final = {"api_key": "jwt-session-jane", "model": "claude_haiku"}
+    jane_claude: Final = {"api_key": "jwt-session-jane_claude", "model": "haiku"}
+    for row in (
+        {**jane, "spend": 0.25},
+        {**jane_claude, "spend": 0.5},
+        {**jane, "spend": 1.0},
+        {**jane, "spend": 2.0, "mcp_namespaced_tool_name": "github-search"},
+    ):
+        await _queue_shared_rollups(writer, prisma, row)
+
+    rows: Final = await _DAILY_SPEND_QUEUES[queue_name](
+        writer
+    ).flush_and_get_aggregated_daily_spend_update_transactions()
+
+    assert sorted(
+        (row["api_key"], row["model"], row["mcp_namespaced_tool_name"] or "", row["spend"], row["api_requests"])
+        for row in rows.values()
+    ) == [
+        ("jwt-session-jane", "claude_haiku", "", 1.25, 2),
+        ("jwt-session-jane", "claude_haiku", "github-search", 2.0, 1),
+        ("jwt-session-jane_claude", "haiku", "", 0.5, 1),
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("response_cost", [float("nan"), float("inf"), float("-inf")])
 async def test_update_database_records_a_non_finite_response_cost_as_zero(response_cost: float) -> None:
@@ -2782,6 +2848,74 @@ async def test_update_database_records_a_non_finite_response_cost_as_zero(respon
     (team_row,) = daily_team.values()
     assert (user_row["api_requests"], user_row["spend"]) == (1, 0)
     assert (team_row["api_requests"], team_row["spend"]) == (1, 0)
+
+
+_VIRTUAL_KEY_HASH: Final = hashlib.sha256(b"a virtual key").hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("logged_key", "key_alias", "key_spend"),
+    [
+        pytest.param("jwt-session-alice", None, {}, id="jwt_session_queues_no_key_spend"),
+        pytest.param(
+            "cli-session-alice", "cli-session-alice", {"cli-session-alice": 0.1}, id="cli_session_still_queues_its_key"
+        ),
+        pytest.param(_VIRTUAL_KEY_HASH, None, {_VIRTUAL_KEY_HASH: 0.1}, id="virtual_key_still_queues_its_key"),
+    ],
+)
+async def test_update_database_queues_no_key_spend_for_a_jwt_session_and_every_other_charge_stays(
+    logged_key: str, key_alias: str | None, key_spend: Mapping[str, float]
+) -> None:
+    db_writer: Final = DBSpendUpdateWriter()
+    prisma: Final = _tool_usage_prisma()
+    prisma.get_request_status = MagicMock(return_value="success")
+    with (
+        patch("litellm.proxy.proxy_server.disable_spend_logs", False),
+        patch("litellm.proxy.proxy_server.prisma_client", prisma),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
+        patch("litellm.proxy.proxy_server.litellm_proxy_budget_name", "test-budget"),
+    ):
+        await db_writer.update_database(
+            token=logged_key,
+            user_id="alice",
+            end_user_id=None,
+            team_id="test-team",
+            org_id=None,
+            kwargs={
+                "model": "gpt-5.6-luna",
+                "custom_llm_provider": "openai",
+                "call_type": "acompletion",
+                "litellm_call_id": "req-jwt-session-key-spend",
+                "litellm_params": {
+                    "metadata": {
+                        "user_api_key": logged_key,
+                        "user_api_key_hash": logged_key,
+                        "user_api_key_alias": key_alias,
+                        "user_api_key_user_id": "alice",
+                        "user_api_key_team_id": "test-team",
+                    }
+                },
+            },
+            completion_response=litellm.ModelResponse(
+                model="gpt-5.6-luna", usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+            ),
+            start_time=datetime.now(timezone.utc),
+            end_time=datetime.now(timezone.utc),
+            response_cost=0.1,
+        )
+        await drain_logging_tasks()
+
+    spend: Final = await db_writer.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
+    daily_team: Final = (
+        await db_writer.daily_team_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
+    )
+    assert spend["key_list_transactions"] == key_spend
+    assert spend["user_list_transactions"] == {"alice": 0.1}
+    assert spend["team_list_transactions"] == {"test-team": 0.1}
+    assert [row["api_key"] for row in prisma.spend_log_transactions] == [logged_key]
+    assert daily_team is not None
+    assert [(row["api_key"], row["spend"]) for row in daily_team.values()] == [(logged_key, 0.1)]
 
 
 @pytest.mark.asyncio
@@ -6804,6 +6938,8 @@ def test_unless_the_ledger_is_on_only_a_request_charged_to_a_customer_organizati
     capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
 
     assert request_uses_spend_logs_ledger(settings, charged) is ledger
+
+
 NOT_A_STRING_AGENT_IDS: Final = (
     pytest.param({"a": 1}, id="dict"),
     pytest.param([{"a": 1}], id="list_of_dicts"),
