@@ -357,7 +357,9 @@ async def _realtime_http_bearer_token(
 
 def _caller_extra_headers(custom_llm_provider: str, kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
     extra_headers: Final = as_str_mapping(kwargs.get("extra_headers"))
-    return None if extra_headers is None else with_canonical_authorization(custom_llm_provider, dict(extra_headers))
+    return (
+        None if extra_headers is None else with_canonical_authorization(custom_llm_provider, None, dict(extra_headers))
+    )
 
 
 async def _get_realtime_http_extra_headers(
