@@ -220,6 +220,7 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
 )
 from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
+    USER_IDS_ADVISORY_LOCK_SQL,
     USER_ROWS_LOCK_SQL,
     AccessGroupSyncTx,
     invalidate_access_group_caches,
@@ -1460,21 +1461,48 @@ async def _check_org_team_limits(
             },
         )
 
-    # Check guaranteed throughput limits (only if applicable)
-    rpm_limit_type: Final = getattr(data, "rpm_limit_type", None) or (
-        data.metadata.get("rpm_limit_type", None) if data.metadata else None
-    )
-    tpm_limit_type: Final = getattr(data, "tpm_limit_type", None) or (
-        data.metadata.get("tpm_limit_type", None) if data.metadata else None
-    )
+    if _requests_guaranteed_throughput(data):
+        await _check_org_guaranteed_throughput(org_table, data, _team_db(prisma_client))
 
-    if tpm_limit_type != "guaranteed_throughput" and rpm_limit_type != "guaranteed_throughput":
-        return
-    # get all organization teams
-    # calculate allocated tpm/rpm limit
-    # check if specified tpm/rpm limit is greater than allocated tpm/rpm limit
 
-    teams: Final = await _team_db(prisma_client).find_many(
+_ORG_TEAM_ALLOCATION_LOCK_SQL: Final = (
+    "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext('org_team_allocation'), hashtext($1))"
+)
+
+
+def _requests_guaranteed_throughput(data: NewTeamRequest | UpdateTeamRequest) -> bool:
+    metadata: Final[Mapping[str, object]] = data.metadata or {}
+    limit_types: Final = (
+        _as_object(getattr(data, "rpm_limit_type", None)) or metadata.get("rpm_limit_type"),
+        _as_object(getattr(data, "tpm_limit_type", None)) or metadata.get("tpm_limit_type"),
+    )
+    return "guaranteed_throughput" in limit_types
+
+
+class _OrgAllocationTx(Protocol):
+    @property
+    def litellm_teamtable(self) -> "TableActions[prisma_models.LiteLLM_TeamTable]": ...
+
+    async def query_raw(self, query: str, *args: object) -> object: ...
+
+
+async def _recheck_org_guaranteed_throughput_locked(
+    tx: _OrgAllocationTx,
+    org_table: LiteLLM_OrganizationTable,
+    data: NewTeamRequest | UpdateTeamRequest,
+) -> None:
+    """Holds the organization's allocation lock until `tx` ends, so the team write that follows on `tx` is
+    checked against every allocation committed before it."""
+    await tx.query_raw(_ORG_TEAM_ALLOCATION_LOCK_SQL, org_table.organization_id)
+    await _check_org_guaranteed_throughput(org_table, data, tx.litellm_teamtable)
+
+
+async def _check_org_guaranteed_throughput(
+    org_table: LiteLLM_OrganizationTable,
+    data: NewTeamRequest | UpdateTeamRequest,
+    team_table: "TableActions[prisma_models.LiteLLM_TeamTable]",
+) -> None:
+    teams: Final = await team_table.find_many(
         where={"organization_id": org_table.organization_id},
     )
 
@@ -1639,18 +1667,34 @@ _TEAM_UPDATE_INCLUDE: Final = MappingProxyType(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _OrgAllocation:
+    org_table: LiteLLM_OrganizationTable
+    data: UpdateTeamRequest
+
+
 async def _write_team_update(
     prisma_client: PrismaClient | None,
     team_id: str,
     team_update_data: Mapping[str, object],
     max_budget_guard: _MaxBudgetGuard | None,
     original_windows: Sequence[BudgetLimitEntry] | None,
+    org_allocation: "_OrgAllocation | None" = None,
 ) -> "prisma_models.LiteLLM_TeamTable | None":
-    if ("budget_limits" in team_update_data or "budget_duration" in team_update_data) and prisma_client is not None:
+    rebases_windows: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
+    if (rebases_windows or org_allocation is not None) and prisma_client is not None:
         async with prisma_client.tx() as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
-            rebased: Final = await rebase_budget_limits_update(
-                tx, "LiteLLM_TeamTable", team_id, original_windows, team_update_data
+            if org_allocation is not None:
+                await _recheck_org_guaranteed_throughput_locked(
+                    cast("_OrgAllocationTx", tx_ctx),  # cast-ok: transaction exposes the same table actions
+                    org_allocation.org_table,
+                    org_allocation.data,
+                )
+            rebased: Final = (
+                await rebase_budget_limits_update(tx, "LiteLLM_TeamTable", team_id, original_windows, team_update_data)
+                if rebases_windows
+                else team_update_data
             )
             return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
     return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
@@ -2085,6 +2129,7 @@ async def new_team(
             stored_max_budget=None,
         )
 
+        guaranteed_org: LiteLLM_OrganizationTable | None = None  # rebind-ok: set once the org check ran
         # check org key limits - done here to handle inheriting org id from team
         if data.organization_id is not None and prisma_client is not None:
             try:
@@ -2108,6 +2153,8 @@ async def new_team(
                 prisma_client=prisma_client,
                 llm_router=llm_router,
             )
+            if _requests_guaranteed_throughput(data):
+                guaranteed_org = org_table  # rebind-ok: set once the org check ran
 
         if (
             user_api_key_dict.user_role is None or user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
@@ -2287,6 +2334,8 @@ async def new_team(
             complete_team_data_dict = prisma_client.jsonify_team_object(db_data=complete_team_data_dict)
             team_creation_data: Final[Mapping[str, object]] = complete_team_data_dict
 
+            if guaranteed_org is not None:
+                await _recheck_org_guaranteed_throughput_locked(tx, guaranteed_org, data)
             team_row: Final = await tx.litellm_teamtable.create(
                 data=team_creation_data,
                 include=_INCLUDE_MODEL_TABLE,
@@ -3025,6 +3074,7 @@ async def update_team(
         org_id_to_check: Final[object] = _as_object(
             data.organization_id if data.organization_id is not None else existing_team_row.organization_id
         )
+        org_allocation: _OrgAllocation | None = None  # rebind-ok: set once the org check ran
         if org_id_to_check is not None and isinstance(org_id_to_check, str) and prisma_client is not None:
             org_table: Final = await get_org_object(
                 org_id=org_id_to_check,
@@ -3039,6 +3089,10 @@ async def update_team(
                     prisma_client=prisma_client,
                     llm_router=llm_router,
                 )
+                if _requests_guaranteed_throughput(data):
+                    org_allocation = _OrgAllocation(  # rebind-ok: set once the org check ran
+                        org_table=org_table, data=data
+                    )
 
         # A team admin grows its own team's spend ceiling only when granted raise_max_budget, and then
         # within the org limits _check_org_team_limits() enforced above. Org admins are governed by those alone.
@@ -3258,7 +3312,12 @@ async def update_team(
                 prisma_client=prisma_client,
             )
         team_row: Final = await _write_team_update(
-            prisma_client, data.team_id, team_update_data, max_budget_guard, existing_team.budget_limits
+            prisma_client,
+            data.team_id,
+            team_update_data,
+            max_budget_guard,
+            existing_team.budget_limits,
+            org_allocation,
         )
 
         if team_row is None or team_row.team_id is None:
@@ -3711,7 +3770,9 @@ async def _lock_requested_member_rows(tx: "Prisma", members: Sequence[Member]) -
     emails_only: Final = tuple(m.user_email for m in members if m.user_id is None and m.user_email is not None)
     matched: Final = await find_many_in(_user_tx_db(tx), "user_email", emails_only)
     named: Final = (m.user_id for m in members if m.user_id is not None)
-    await tx.query_raw(USER_ROWS_LOCK_SQL, sorted({*named, *(row.user_id for row in matched)}))
+    user_ids: Final = sorted({*named, *(row.user_id for row in matched)})
+    await tx.query_raw(USER_IDS_ADVISORY_LOCK_SQL, user_ids)
+    await tx.query_raw(USER_ROWS_LOCK_SQL, user_ids)
 
 
 async def _add_team_members_to_team(
@@ -3732,6 +3793,8 @@ async def _add_team_members_to_team(
 
     Every existing user row the request names is locked through ``USER_ROWS_LOCK_SQL`` before
     the first member write, so a list of members never waits on a SCIM group push in a cycle.
+    The user ids are locked through ``USER_IDS_ADVISORY_LOCK_SQL`` before that, so a row this
+    call is about to create is covered too and two adds creating the same user cannot deadlock.
 
     The user and membership writes run on this transaction too, not on a second
     connection from the pool: a lock waiter that needs a connection it hasn't got yet is

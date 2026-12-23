@@ -135,6 +135,7 @@ from litellm.proxy.mcp_server.exceptions import (
 )
 from litellm.proxy.mcp_server.faults.list_outcomes import (
     ServerListFault,
+    classify_list_exception,
     per_user_oauth_recovery_error,
     raise_classified_list_failure,
     retry_upstream_rate_limit,
@@ -342,6 +343,7 @@ _USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096  # cap to prevent unbounded growth
 _ListedToolsByCaller: TypeAlias = Mapping[str | None, Mapping[str, MCPTool]]
 _LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
 _INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS: Final = 60.0
+_INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM: Final = frozenset({"timeout", "unreachable", "upstream_error"})
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 _GUARDRAIL_NAMES: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
 _TOOLSET_PERMISSIONS: Final[TypeAdapter[dict[str, list[str]] | None]] = TypeAdapter(dict[str, list[str]] | None)
@@ -1924,6 +1926,16 @@ def _upstream_failure_suffix(exc: BaseException) -> str:
     return f"\n  upstream exchange: {detail}" if detail else ""
 
 
+def _challenge_rejected_forwarded_read(server: MCPServer, error: BaseException) -> None:
+    """Ask the client to sign in again when the upstream answered a read with 401 to its own token."""
+    if not server.is_client_forwarded_token or server.spec_path:
+        return
+    response: Final = get_scope_response()
+    failure: Final = _extract_upstream_auth_failure(error)
+    if response is not None and failure is not None and failure[0] == 401:
+        response.deny(MCPUpstreamAuthError(401, None, server.name, client_reauth=True))
+
+
 async def _note_scope_refusal(
     server: MCPServer, user_api_key_auth: UserAPIKeyAuth | None, error: BaseException
 ) -> None:
@@ -2141,9 +2153,14 @@ def _config_description_as_text(raw_description: object) -> str | None:
     """Return a config file ``description`` as text.
 
     YAML parses unquoted values like ``2024``, ``true`` or a date as
-    non-string types, which ``MCPServer`` rejects.
+    non-string types, which ``MCPServer`` rejects. A ``!!binary`` value
+    arrives as bytes and is decoded, since ``str()`` would give ``b'...'``.
     """
-    return None if raw_description is None else str(raw_description)
+    if raw_description is None:
+        return None
+    if isinstance(raw_description, bytes):
+        return raw_description.decode("utf-8", errors="replace")
+    return str(raw_description)
 
 
 def _normalize_mcp_server_cost_info(mcp_info: MCPInfo) -> None:
@@ -2459,6 +2476,7 @@ class MCPServerManager:
         self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
         # Kept across catalog reloads, which run more often than the cooldown lasts.
         self._initialize_listing_unanswered_at: Final[dict[str, float]] = {}  # mutable-ok: last time per server
+        self._abandoned_initialize_listings: Final[set[asyncio.Future[None]]] = set()  # mutable-ok: keeps tasks alive
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -3015,20 +3033,37 @@ class MCPServerManager:
             and (time.monotonic() - last_unanswered_at) < _INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS
         ):
             return
+        listing: Final = asyncio.ensure_future(self._list_tools_as_initialize_caller(server, caller, scope_servers))
         try:
-            await asyncio.wait_for(
-                self._list_tools_as_initialize_caller(server, caller, scope_servers),
-                timeout=MCP_HEALTH_CHECK_TIMEOUT,
-            )
-        except asyncio.TimeoutError:
+            finished, _ = await asyncio.wait({listing}, timeout=MCP_HEALTH_CHECK_TIMEOUT)
+        except asyncio.CancelledError:
+            self._abandon_initialize_listing(listing)
+            raise
+        if not finished:
             self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
+            self._abandon_initialize_listing(listing)
             return
-        except MCPServerListError as e:
-            if isinstance(e.fault, ServerListFault) and e.fault.tag == "timeout":
+        try:
+            listing.result()
+        except Exception as e:
+            fault: Final = classify_list_exception(e)
+            # A 429 can be one caller's own rate limit, so it never quiets the server for everyone.
+            if fault.tag in _INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM and fault.status_code != 429:
                 self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
             raise
         if not self._upstream_initialize_instructions_by_server_id.get(server.server_id):
             self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
+
+    def _abandon_initialize_listing(self, listing: asyncio.Future[None]) -> None:
+        """Cancel without awaiting: closing the upstream session can wait on the upstream again."""
+        self._abandoned_initialize_listings.add(listing)
+        listing.add_done_callback(self._forget_abandoned_initialize_listing)
+        listing.cancel()
+
+    def _forget_abandoned_initialize_listing(self, listing: asyncio.Future[None]) -> None:
+        self._abandoned_initialize_listings.discard(listing)
+        if not listing.cancelled():
+            listing.exception()
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 
@@ -6014,6 +6049,7 @@ class MCPServerManager:
                 allow_input_required=allow_input_required,
             )
         except Exception as error:
+            _challenge_rejected_forwarded_read(server, error)
             await _note_scope_refusal(server, user_api_key_auth, error)
             raise
         return bind_target(result, server) if isinstance(result, InputRequiredResult) else result
@@ -6067,6 +6103,7 @@ class MCPServerManager:
                 get_prompt_request_params, allow_input_required=allow_input_required
             )
         except Exception as error:
+            _challenge_rejected_forwarded_read(server, error)
             await _note_scope_refusal(server, user_api_key_auth, error)
             raise
         return bind_target(result, server) if isinstance(result, InputRequiredResult) else result
@@ -7893,6 +7930,13 @@ class MCPServerManager:
 
         Raises ValueError for an unknown tool and a 403 HTTPException for a blocked stdio server."""
         return tuple(self._resolve_mcp_server_for_tool_call(server_name, name).guardrails or ())
+
+    def server_for_tool_call(self, server_name: str, name: str) -> MCPServer | None:
+        """The server ``call_tool`` runs this tool on, or None when it would refuse the call."""
+        try:
+            return self._resolve_mcp_server_for_tool_call(server_name, name)
+        except (ValueError, HTTPException):
+            return None
 
     def _resolve_mcp_server_for_tool_call(
         self,

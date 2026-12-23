@@ -126,6 +126,18 @@ def test_get_model_info_raises_for_non_object_payload_instead_of_defaulting(
         LemonadeChatConfig().get_model_info(model=f"lemonade/{MODEL}", api_base=LEMONADE_BASE)
 
 
+def test_a_model_info_lookup_gives_up_on_a_silent_server_well_inside_the_retry_window(
+    respx_mock: respx.MockRouter,
+) -> None:
+    lookup: Final = respx_mock.get(f"{LEMONADE_BASE}/models/{MODEL}").respond(json={"max_tokens": 5})
+
+    LemonadeChatConfig().get_model_info(model=f"lemonade/{MODEL}", api_base=LEMONADE_BASE)
+
+    waits: Final = lookup.calls.last.request.extensions["timeout"]
+    assert None not in waits.values()
+    assert waits["connect"] + waits["read"] < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS / 10
+
+
 def test_get_model_info_defaults_when_server_errors(respx_mock: respx.MockRouter) -> None:
     respx_mock.get(f"{LEMONADE_BASE}/models/{MODEL}").respond(503, json={"max_tokens": 5})
 

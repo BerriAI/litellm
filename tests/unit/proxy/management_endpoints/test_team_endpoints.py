@@ -20733,6 +20733,55 @@ async def test_check_org_team_limits_expands_org_access_groups(
 
 
 @pytest.mark.asyncio
+async def test_team_update_is_refused_when_another_team_took_the_org_throughput_first() -> None:
+    """The org guarantees 1000 TPM. team-1 asks for 690 while team-2 stood at 300, which fits, but team-2's
+    raise to 400 committed before team-1's write. The write must see 400 and refuse, not store 1090."""
+    from litellm.proxy.management_endpoints.team_endpoints import _OrgAllocation, _write_team_update
+
+    tx: Final = MagicMock()
+    tx.query_raw = AsyncMock(return_value=[{"locked": 1}])
+    tx.litellm_teamtable.find_many = AsyncMock(
+        return_value=[
+            LiteLLM_TeamTable(team_id="team-1", organization_id="org-1", tpm_limit=600),
+            LiteLLM_TeamTable(team_id="team-2", organization_id="org-1", tpm_limit=400),
+        ]
+    )
+    tx.litellm_teamtable.update = AsyncMock()
+    tx_cm: Final = MagicMock()
+    tx_cm.__aenter__ = AsyncMock(return_value=tx)
+    tx_cm.__aexit__ = AsyncMock(return_value=False)
+    prisma_client: Final = MagicMock()
+    prisma_client.tx = MagicMock(return_value=tx_cm)
+    prisma_client.db.litellm_teamtable.update = AsyncMock()
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-1",
+        budget_id="budget-1",
+        models=[],
+        created_by="admin",
+        updated_by="admin",
+        litellm_budget_table=LiteLLM_BudgetTable(tpm_limit=1000),
+    )
+    request_data: Final = UpdateTeamRequest(
+        team_id="team-1", tpm_limit=690, metadata={"tpm_limit_type": "guaranteed_throughput"}
+    )
+
+    with pytest.raises(HTTPException, match=r"Allocated TPM limit=400 .* greater than organization TPM limit=1000"):
+        await _write_team_update(
+            prisma_client,
+            "team-1",
+            {"tpm_limit": 690},
+            None,
+            None,
+            _OrgAllocation(org_table=org_table, data=request_data),
+        )
+
+    tx.litellm_teamtable.update.assert_not_awaited()
+    prisma_client.db.litellm_teamtable.update.assert_not_awaited()
+    lock_sql, lock_key = tx.query_raw.await_args.args
+    assert "pg_advisory_xact_lock" in lock_sql and lock_key == "org-1"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("request_data", "should_allow"),
     [
