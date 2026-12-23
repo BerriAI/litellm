@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.llm_response_utils.get_api_base import configure
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
+from litellm.llms.ollama.common_utils import server_reported_model_info
 from litellm.proxy._types import SpecialModelNames, UserAPIKeyAuth
 from litellm.proxy.common_utils.model_listing_utils import CallerAliases, alias_map, dispatched_model
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -1120,11 +1121,19 @@ def model_info_cost_map_entry(model: str) -> Mapping[str, object]:
     return _catalog_entry(model) or _catalog_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
 
 
+_OLLAMA_PROVIDERS: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OLLAMA_CHAT.value})
+
+
 def deployment_model_info(model: str, litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     """``get_model_info`` for a deployment, asking the server it is served from when the provider has to be asked."""
     if not looks_up_model_info_at_runtime(model, None):
         return litellm.get_model_info(model)
-    return with_batch_rates(get_model_info_for_call(model, None, *deployment_server(litellm_params)))
+    server: Final = deployment_server(litellm_params)
+    model_info: Final = with_batch_rates(get_model_info_for_call(model, None, *server))
+    if model.partition("/")[0] not in _OLLAMA_PROVIDERS:
+        return model_info
+    reported: Final = server_reported_model_info(model, server.api_base, server.api_key if server.api_base else None)
+    return {**model_info, **{name: value for name, value in reported.items() if model_info.get(name) is None}}
 
 
 def _get_wildcard_models(

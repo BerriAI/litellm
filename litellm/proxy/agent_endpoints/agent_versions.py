@@ -81,14 +81,24 @@ class _Row:
 _ROW: Final = TypeAdapter(_Row)
 
 
-async def _read(tx: PrismaTransaction, agent_id: str) -> _Row | None:
-    raw: Final = next(iter(await tx.query_raw(_READ, agent_id)), None)
+@dataclass(frozen=True, slots=True)
+class LiveAgent:
+    """An agent as it is now. History holds this configuration under this version."""
+
+    version: int
+    snapshot: AgentSnapshot = field(repr=False)
+
+
+async def _read(tx: PrismaTransaction, agent_id: str, lock: Literal["", " FOR NO KEY UPDATE"] = "") -> _Row | None:
+    raw: Final = next(iter(await tx.query_raw(_READ + lock, agent_id)), None)
     return None if raw is None else _ROW.validate_python({**raw, "columns": raw})
 
 
-async def _read_in_turn(tx: PrismaTransaction, agent_id: str) -> _Row | None:
+async def _read_in_turn(
+    tx: PrismaTransaction, agent_id: str, lock: Literal["", " FOR NO KEY UPDATE"] = ""
+) -> _Row | None:
     await tx.query_raw(_TAKE_TURN, agent_id)
-    return await _read(tx, agent_id)
+    return await _read(tx, agent_id, lock)
 
 
 async def _append(
@@ -145,6 +155,28 @@ async def _recorded_version(tx: PrismaTransaction, row: _Row) -> int:
     kind: Final[_Kind] = "baseline" if baseline else "admin_edit"
     await _append(tx, row.agent_id, version, kind, actor, live, saved_at=row.updated_at)
     return version
+
+
+async def hold_live(tx: PrismaTransaction, agent_id: str) -> LiveAgent | None:
+    """The agent as it is now, with no save able to move it until the transaction ends. None when there is none.
+
+    Records what history is missing and moves the version there, so commit even when the answer is used to refuse.
+    Raises UnreadableRevision for an agent whose configuration cannot be read.
+    """
+    row: Final = await _read_in_turn(tx, agent_id, " FOR NO KEY UPDATE")
+    if row is None:
+        return None
+    snapshot: Final = row.snapshot()
+    version: Final = await _recorded_version(tx, row)
+    if version != row.version:
+        await tx.execute_raw(_SET_VERSION, agent_id, version)
+    return LiveAgent(version, snapshot)
+
+
+async def config_at(tx: PrismaTransaction, agent_id: str, version: int) -> AgentSnapshot | None:
+    """The configuration history holds under ``version``. None for one it never held, or for a deletion."""
+    stored: Final = next(iter(await tx.query_raw(_CONFIG_AT, agent_id, version)), None)
+    return None if stored is None or stored["config"] is None else unseal(str(stored["config"]))
 
 
 async def save_version(
