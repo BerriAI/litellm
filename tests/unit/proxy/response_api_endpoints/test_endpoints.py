@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import dataclasses
 import datetime
+import functools
 import json
 import re
 import unittest
@@ -872,6 +873,11 @@ async def test_a_cache_polled_background_stream_is_priced_by_its_own_stream():
     assert polled_metadata["user_api_key_alias"] == "creator"
 
 
+def _nested(depth: int) -> object:
+    """A value nested deeper than the stored row's JSON column accepts."""
+    return functools.reduce(lambda inner, _: {"k": inner}, range(depth), "leaf")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("requested", "stored"),
@@ -891,6 +897,12 @@ async def test_a_cache_polled_background_stream_is_priced_by_its_own_stream():
             id="extra_body_wins_over_top_level",
         ),
         pytest.param({}, None, id="no_options"),
+        pytest.param(
+            {"background_options": {"completion_window": "2h", "extra": _nested(300)}},
+            {"completion_window": "2h"},
+            id="only_the_window_is_kept",
+        ),
+        pytest.param({"background_options": {"completion_window": _nested(300)}}, None, id="window_not_a_string"),
     ],
 )
 async def test_responses_api_background_create_stores_the_completion_window_the_provider_does_not_echo(
@@ -944,6 +956,7 @@ async def test_responses_api_background_create_stores_the_completion_window_the_
     assert result.model_dump().get("background_options") is None
     stored_response: Final = managed_files.store_unified_object_id.await_args.kwargs["file_object"]
     assert stored_response.model_dump().get("background_options") == stored
+    assert json.loads(stored_response.model_dump_json()).get("background_options") == stored
 
 
 @pytest.mark.asyncio
