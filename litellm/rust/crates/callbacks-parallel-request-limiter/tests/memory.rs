@@ -1203,6 +1203,10 @@ async fn calls_admitted_while_redis_was_down_still_count_once_it_is_back() {
             None,
         )
     };
+    let before = LimiterState::default();
+    assert_eq!(worker.pre_call(&before, call(), None).await, None);
+    worker.release_on_disconnect(&before).await;
+
     server.stop().await.unwrap();
     let held: [LimiterState; 2] = Default::default();
     assert_eq!(worker.pre_call(&held[0], call(), None).await, None);
@@ -1229,4 +1233,13 @@ async fn calls_admitted_while_redis_was_down_still_count_once_it_is_back() {
         .pre_call(&LimiterState::default(), call(), None)
         .await;
     assert_eq!(over.map(|abort| abort.status), Some(429));
+
+    worker.release_on_disconnect(&held[0]).await;
+    worker.release_on_disconnect(&held[1]).await;
+    assert_eq!(
+        worker
+            .pre_call(&LimiterState::default(), call(), None)
+            .await,
+        None
+    );
 }

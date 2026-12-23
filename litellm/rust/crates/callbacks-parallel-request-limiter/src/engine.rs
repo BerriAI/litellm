@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use futures_util::future::join_all;
 use litellm_python_compat::{
@@ -137,6 +141,9 @@ pub struct Engine {
     settings: Settings,
     now: Now,
     relabel: Option<Relabel>,
+    /// Slots this worker admitted from memory because Redis was unreachable, by gauge. Redis never
+    /// counted them, so while any is held the worker's own count refuses before Redis is asked.
+    admitted_in_memory: Mutex<HashMap<Scope, Vec<(String, f64)>>>,
 }
 
 fn limit_kind(kind: Kind) -> LimitKind {
@@ -226,6 +233,7 @@ impl Engine {
             settings,
             now,
             relabel: None,
+            admitted_in_memory: Mutex::default(),
         }
     }
 
@@ -822,12 +830,8 @@ impl Engine {
                 windows: None,
             });
         }
-        for (gauge, scope) in gauges.iter().zip(&scopes) {
-            let Some(held @ Local::Slots(_)) = self.local(Entry::Gauge(scope.clone())) else {
-                continue;
-            };
-            let in_flight = self.in_flight(Some(held));
-            if in_flight >= gauge.limit {
+        for (gauge, in_flight) in gauges.iter().zip(self.local_gauge_counts(&scopes)) {
+            if in_flight >= gauge.limit && self.holds_slots_admitted_in_memory(&gauge.scope) {
                 return Ok(Response::over(gauge_status(
                     gauge,
                     in_flight,
@@ -930,13 +934,49 @@ impl Engine {
                 gauge_status(gauge, in_flight + 1, Code::Ok)
             })
             .collect();
+        if self.store.has_redis() {
+            let mut admitted = self
+                .admitted_in_memory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for gauge in gauges {
+                let slots = admitted.entry(gauge.scope.clone()).or_default();
+                slots.retain(|(id, at)| id != slot_id && *at >= cutoff);
+                slots.push((slot_id.to_owned(), now));
+            }
+        }
         Response::ok(statuses)
+    }
+
+    fn holds_slots_admitted_in_memory(&self, scope: &Scope) -> bool {
+        let cutoff = self.now() - SLOT_TTL_SECONDS as f64;
+        self.admitted_in_memory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(scope)
+            .is_some_and(|slots| slots.iter().any(|(_, at)| *at >= cutoff))
+    }
+
+    fn forget_slots_admitted_in_memory(&self, acquisition: &SlotAcquisition) {
+        let mut admitted = self
+            .admitted_in_memory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for scope in &acquisition.gauges {
+            if let Some(slots) = admitted.get_mut(scope) {
+                slots.retain(|(id, _)| *id != acquisition.slot_id);
+                if slots.is_empty() {
+                    admitted.remove(scope);
+                }
+            }
+        }
     }
 
     pub async fn release_slots(&self, acquisition: &SlotAcquisition) {
         if acquisition.gauges.is_empty() || acquisition.slot_id.is_empty() {
             return;
         }
+        self.forget_slots_admitted_in_memory(acquisition);
         if self.store.has_redis() {
             let reply = match self.store.parallel_release(
                 RedisSend::Now,
@@ -984,6 +1024,7 @@ impl Engine {
     }
 
     async fn release_in_memory(&self, acquisition: &SlotAcquisition) {
+        self.forget_slots_admitted_in_memory(acquisition);
         let _guard = self.store.memory_guard();
         let ttl = Some(Duration::from_secs(SLOT_TTL_SECONDS as u64));
         for scope in &acquisition.gauges {
