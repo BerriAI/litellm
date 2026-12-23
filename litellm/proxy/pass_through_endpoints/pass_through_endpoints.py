@@ -46,6 +46,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.requests import HTTPConnection
 from starlette.routing import BaseRoute, Match, Route
 from starlette.types import Scope
 from starlette.websockets import WebSocketState
@@ -1879,7 +1880,7 @@ def _prepare_passthrough_billing(
         prepare_custom_guardrail_billing(body)
 
 
-async def _guardrail_request_context(request: Request, auth: UserAPIKeyAuth) -> GuardrailRequestContext:
+async def _guardrail_request_context(request: HTTPConnection, auth: UserAPIKeyAuth) -> GuardrailRequestContext:
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import redact_caller_secrets
     from litellm.proxy.proxy_server import general_settings_view
 
@@ -2657,6 +2658,7 @@ async def pass_through_request(
             # so we re-attach the configured guardrails here so should_run_guardrail
             # sees them.
             hook_data: Final = dict(_parsed_body or {})
+            hook_data["proxy_server_request"] = await _guardrail_request_context(request, user_api_key_dict)
             existing_metadata = hook_data.get("metadata")
             if not isinstance(existing_metadata, dict):
                 existing_metadata = {}
@@ -4121,7 +4123,13 @@ async def websocket_passthrough_request(
 
     ### CALL HOOKS ### - modify incoming data / reject request before calling the model
     websocket_hook_data: Final = guardrail_request_data_with_streaming(
-        MappingProxyType({"litellm_call_id": litellm_call_id}), is_streaming=True
+        MappingProxyType(
+            {
+                "litellm_call_id": litellm_call_id,
+                "proxy_server_request": await _guardrail_request_context(websocket, user_api_key_dict),
+            }
+        ),
+        is_streaming=True,
     )
     stamp_request_team_id(websocket_hook_data, user_api_key_dict.team_id)
     try:

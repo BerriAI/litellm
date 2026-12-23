@@ -30,7 +30,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from pydantic import TypeAdapter, ValidationError
-from starlette.datastructures import FormData, Headers, QueryParams
+from starlette.datastructures import URL, FormData, Headers, QueryParams
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.types import Message
 
@@ -6697,13 +6697,18 @@ def _client_json_request(path: str, query: bytes, headers: Sequence[tuple[bytes,
 
 async def _send_through_pass_through(
     request: Request, strip_litellm_params: bool, auth: UserAPIKeyAuth
-) -> tuple[object, bytes]:
+) -> tuple[object, object, bytes]:
     hook_contexts: Final[list[object]] = []
+    post_call_contexts: Final[list[object]] = []
     upstream_bodies: Final[list[bytes]] = []
 
     def capture_hook_context(**kwargs: dict[str, object]) -> dict[str, object]:
         hook_contexts.append(kwargs["data"].get("proxy_server_request"))
         return kwargs["data"]
+
+    def capture_post_call_context(**kwargs: dict[str, object]) -> object:
+        post_call_contexts.append(kwargs["data"].get("proxy_server_request"))
+        return kwargs["response"]
 
     def upstream(upstream_request: httpx.Request) -> httpx.Response:
         upstream_bodies.append(upstream_request.read())
@@ -6714,11 +6719,13 @@ async def _send_through_pass_through(
         with ExitStack() as stack:
             mock_proxy_logging, _ = _enter_relay_logging_mocks(stack, {})
             mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=capture_hook_context)
+            mock_proxy_logging.post_call_success_hook = AsyncMock(side_effect=capture_post_call_context)
             response: Final = await pass_through_request(
                 request=request,
                 target="http://upstream.test/v1/messages",
                 custom_headers={},
                 user_api_key_dict=auth,
+                guardrails_config=["header-guardrail"],
                 strip_litellm_params=strip_litellm_params,
             )
     finally:
@@ -6726,7 +6733,7 @@ async def _send_through_pass_through(
         await fake_client.aclose()
 
     assert response.status_code == 200
-    return hook_contexts[0], upstream_bodies[0]
+    return hook_contexts[0], post_call_contexts[0], upstream_bodies[0]
 
 
 @pytest.mark.asyncio
@@ -6749,11 +6756,12 @@ async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes
             (b"x-api-key", virtual_key.encode()),
             (b"litellm_user_api_key", virtual_key.encode()),
             (b"x-tenant-key", virtual_key.encode()),
+            (b"x-pass-x-service-key", b"upstream-only-secret"),
         ],
         body,
     )
 
-    hook_context, upstream_body = await _send_through_pass_through(
+    hook_context, post_call_context, upstream_body = await _send_through_pass_through(
         request, strip_litellm_params, UserAPIKeyAuth(api_key=virtual_key)
     )
 
@@ -6762,6 +6770,8 @@ async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes
     assert hook_context["method"] == "POST"
     assert hook_context["headers"]["x-moderate-images"] == "yes"
     assert virtual_key not in json.dumps(hook_context)
+    assert "upstream-only-secret" not in json.dumps(hook_context)
+    assert post_call_context == hook_context
     client_value_forwarded: Final = client_sent_context and not strip_litellm_params
     assert json.loads(upstream_body).get("proxy_server_request") == (forged if client_value_forwarded else None)
 
@@ -6776,7 +6786,7 @@ async def test_pass_through_pre_call_hook_url_hides_a_virtual_key_sent_as_the_ke
         {"contents": []},
     )
 
-    hook_context, _ = await _send_through_pass_through(request, strip_litellm_params=True, auth=UserAPIKeyAuth())
+    hook_context, _, _ = await _send_through_pass_through(request, strip_litellm_params=True, auth=UserAPIKeyAuth())
 
     assert isinstance(hook_context, dict)
     hook_url: Final = httpx.URL(hook_context["url"])
@@ -8648,6 +8658,42 @@ def _patched_websocket_passthrough_environment(upstream_ws):
 
 async def _pending_receive():
     await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_websocket_pass_through_pre_call_hook_sees_the_real_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "master_key", f"sk-{uuid.uuid4().hex}")
+    virtual_key: Final = f"sk-{uuid.uuid4().hex}"
+    websocket: Final = _client_websocket(AsyncMock(return_value={"type": "websocket.disconnect"}))
+    websocket.url = URL("ws://proxy.test/openai/v1/realtime?model=gpt-realtime")
+    websocket.query_params = QueryParams("model=gpt-realtime")
+    websocket.headers = Headers(
+        {
+            "x-moderate-images": "yes",
+            "authorization": f"Bearer {virtual_key}",
+            "x-pass-openai-key": "upstream-only-secret",
+        }
+    )
+
+    with _patched_websocket_passthrough_environment(FakeUpstreamWebSocket()) as mock_proxy_logging:
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://api.openai.com/v1/realtime?model=gpt-realtime",
+            custom_headers={"Authorization": "Bearer sk-upstream"},
+            user_api_key_dict=UserAPIKeyAuth(api_key=virtual_key),
+            forward_headers=False,
+            endpoint="/openai/v1/realtime",
+            accept_websocket=True,
+        )
+
+    hook_context: Final = mock_proxy_logging.pre_call_hook.call_args.kwargs["data"]["proxy_server_request"]
+    assert hook_context["url"] == "ws://proxy.test/openai/v1/realtime?model=gpt-realtime"
+    assert hook_context["method"] == "GET"
+    assert hook_context["headers"]["x-moderate-images"] == "yes"
+    assert virtual_key not in json.dumps(hook_context)
+    assert "upstream-only-secret" not in json.dumps(hook_context)
 
 
 @pytest.mark.asyncio

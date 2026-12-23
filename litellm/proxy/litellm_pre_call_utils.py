@@ -3645,7 +3645,7 @@ def _forwards_llm_provider_auth_headers(general_settings: Mapping[str, object] |
 
 
 def _cleaned_request_headers(
-    request: Request,
+    request: HTTPConnection,
     general_settings: Mapping[str, object] | None,
     *,
     allow_client_message_redaction_opt_out: bool,
@@ -3669,7 +3669,7 @@ def _cleaned_request_headers(
 
 
 async def _client_request_headers(
-    request: Request,
+    request: HTTPConnection,
     general_settings: Mapping[str, object] | None,
     *,
     allow_client_message_redaction_opt_out: bool,
@@ -3719,14 +3719,14 @@ class GuardrailRequestContext(TypedDict):
     headers: ReadOnly[Mapping[str, str]]
 
 
-def _url_with_redacted_query_key(request: Request) -> str:
+def _url_with_redacted_query_key(request: HTTPConnection) -> str:
     return str(
         request.url.include_query_params(key=REDACTED_HEADER_VALUE) if "key" in request.query_params else request.url
     )
 
 
 async def guardrail_request_context(
-    request: Request,
+    request: HTTPConnection,
     general_settings: Mapping[str, object] | None,
     user_api_key_dict: UserAPIKeyAuth,
 ) -> GuardrailRequestContext:
@@ -3740,7 +3740,7 @@ async def guardrail_request_context(
     )
     return {
         "url": _url_with_redacted_query_key(request),
-        "method": request.method,
+        "method": request.method if isinstance(request, Request) else "GET",
         "headers": _logging_safe_headers_from(headers),
     }
 

@@ -3692,7 +3692,9 @@ def redact_caller_secrets(headers: Mapping[str, str], user_api_key_dict: UserAPI
     key_headers: Final = _caller_key_header_names()
     return {
         name: REDACTED_HEADER_VALUE
-        if name.lower() in key_headers or _is_authenticated_caller_secret(value, user_api_key_dict)
+        if name.lower() in key_headers
+        or name.lower().startswith(PASS_THROUGH_HEADER_PREFIX)
+        or _is_authenticated_caller_secret(value, user_api_key_dict)
         else value
         for name, value in headers.items()
     }
