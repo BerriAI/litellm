@@ -1938,7 +1938,7 @@ class CustomStreamWrapper:
         if self.merge_reasoning_content_in_choices is not True:
             return
         delta: Final = model_response.choices[0].delta
-        self._merged_away_empty_reasoning = bool(getattr(delta, "reasoning_content", None) == "")
+        self._merged_away_empty_reasoning = _has_only_empty_reasoning(model_response)
         reasoning_content: Final = getattr(delta, "reasoning_content", None) or ""
         content: Final = delta.content or ""
         ends_thinking: Final = bool(content or delta.tool_calls or delta.function_call)
