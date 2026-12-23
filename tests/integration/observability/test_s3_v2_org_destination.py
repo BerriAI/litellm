@@ -709,7 +709,7 @@ def test_only_a_proxy_admin_changes_an_organizations_destination(rig: Rig, route
 
         another: Final[dict[str, JsonValue]] = {"organization_alias": _marker(), "metadata": {"logging": [first]}}
         created: Final = rig.proxy.request("POST", "/organization/new", another, key=org_admin)
-        assert (created.status_code, "Only admins can create orgs" in created.text) == (401, True), created.text
+        assert (created.status_code, "Only proxy admins can create" in created.text) == (401, True), created.text
 
 
 @pytest.mark.parametrize("organization_from", ("key", "team"))
