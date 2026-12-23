@@ -5929,41 +5929,41 @@ def test_a_comma_separated_batch_counts_toward_the_opt_in_model_cap() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    ("route", "batch_skipping_fields"),
-    [
-        ("/v1/chat/completions", (("api_base", "https://caller.example.com/v1"),)),
-        ("/v1/chat/completions", (("api_key", "sk-caller"),)),
-        ("/v1/embeddings", ()),
-    ],
-    ids=["chat-with-api-base", "chat-with-api-key", "embeddings"],
-)
 @pytest.mark.parametrize("judged_after_key_lookup", [False, True])
-def test_a_model_group_named_with_a_comma_keeps_its_opt_in_when_the_proxy_serves_the_whole_name(
-    route: str, batch_skipping_fields: tuple[tuple[str, str], ...], judged_after_key_lookup: bool
+@pytest.mark.parametrize(
+    "route, model, fallbacks",
+    [
+        ("/v1/embeddings", "haiku,us", ()),
+        ("/queue/chat/completions", "haiku,us", ()),
+        ("/v1/chat/completions", "region-optin", ("haiku,us",)),
+    ],
+    ids=["embeddings", "queued_chat", "chat_fallback"],
+)
+def test_a_model_group_named_with_a_comma_keeps_its_opt_in_where_the_name_is_never_split(
+    judged_after_key_lookup: bool, route: str, model: str, fallbacks: tuple[str, ...]
 ) -> None:
+    opted_in_params: Final = {
+        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+        "aws_access_key_id": "AKIA-config",
+        "aws_secret_access_key": "config-secret",
+        "aws_region_name": "us-east-1",
+        "configurable_clientside_auth_params": ["api_base", "aws_region_name"],
+    }
     router: Final = Router(
         model_list=[
-            {
-                "model_name": "haiku,us",
-                "litellm_params": {
-                    "model": "bedrock/us.anthropic.claude-haiku-5-5",
-                    "aws_access_key_id": "AKIA-config",
-                    "aws_secret_access_key": "config-secret",
-                    "aws_region_name": "us-east-1",
-                    "configurable_clientside_auth_params": ["api_base", "aws_region_name"],
-                },
-            }
+            {"model_name": "haiku,us", "litellm_params": opted_in_params},
+            {"model_name": "region-optin", "litellm_params": opted_in_params},
         ]
     )
     assert (
         is_request_body_safe(
-            request_body={"model": "haiku,us", **dict(batch_skipping_fields), "aws_region_name": "us-west-2"},
+            request_body={"model": model, "fallbacks": list(fallbacks), "aws_region_name": "us-west-2"},
             general_settings={},
             llm_router=router,
-            model="haiku,us",
+            model=model,
             route=route,
-            served_models=("haiku,us",) if judged_after_key_lookup else None,
+            served_models=(model,) if judged_after_key_lookup else None,
+            served_fallback_models=fallbacks if judged_after_key_lookup else (),
         )
         is True
     )

@@ -12,7 +12,7 @@ import base64
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial, reduce
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
@@ -138,6 +138,7 @@ from litellm.proxy.auth.auth_utils import (
     log_model_access_denial,
     mark_authentication_failure,
     normalize_request_route,
+    parsed_body_skips_comma_batch,
     pass_through_request_is_open,
     pass_through_serving_entries,
     pre_db_read_auth_checks,
@@ -187,6 +188,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     can_rewrite_request_model,
     dispatched_url_model,
     get_tags_from_request_body,
+    handler_url_model,
     is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
@@ -442,9 +444,15 @@ async def budget_served_model(
     return request_served_model(model, valid_token, group_alias, llm_router)
 
 
+@dataclass(frozen=True, slots=True)
+class BodyCheckServedModels:
+    models: tuple[str, ...]
+    fallback_models: tuple[str, ...]
+
+
 async def body_check_served_models(
     request_data: Mapping[str, object], valid_token: UserAPIKeyAuth, llm_router: litellm.Router | None
-) -> tuple[str, ...]:
+) -> BodyCheckServedModels:
     from litellm.proxy import proxy_server as proxy
 
     settings: Final = await proxy.proxy_config.get_hierarchical_router_settings(
@@ -462,14 +470,16 @@ async def body_check_served_models(
         for name in selected
         if isinstance(name, str) and name
     )
-    return tuple(
-        dict.fromkeys(
-            (
-                *served,
-                *request_fallback_model_names(request_data),
-                *request_fallback_model_names(MappingProxyType({"router_settings_override": router_settings})),
+    return BodyCheckServedModels(
+        models=tuple(dict.fromkeys(served)),
+        fallback_models=tuple(
+            dict.fromkeys(
+                (
+                    *request_fallback_model_names(request_data),
+                    *request_fallback_model_names(MappingProxyType({"router_settings_override": router_settings})),
+                )
             )
-        )
+        ),
     )
 
 
@@ -3051,6 +3061,9 @@ async def _recheck_request_body_after_key_lookup(
     if not carries_aws and getattr(request.state, "deferred_model_body_check", False) is not True:
         return
     body_model: Final = request_data.get("model")
+    served: Final = (
+        await body_check_served_models(request_data, user_api_key_auth_obj, llm_router) if carries_aws else None
+    )
     is_request_body_safe(
         request_body=body,
         general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings_view()),
@@ -3059,9 +3072,10 @@ async def _recheck_request_body_after_key_lookup(
         route=route,
         team_id=user_api_key_auth_obj.team_id,
         defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
-        served_models=(
-            await body_check_served_models(request_data, user_api_key_auth_obj, llm_router) if carries_aws else None
-        ),
+        served_models=served.models if served is not None else None,
+        served_fallback_models=served.fallback_models if served is not None else (),
+        body_skips_batch=parsed_body_skips_comma_batch(request),
+        url_model=handler_url_model(request),
     )
 
 

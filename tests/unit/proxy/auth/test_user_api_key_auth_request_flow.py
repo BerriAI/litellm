@@ -3729,6 +3729,218 @@ async def test_body_aws_fields_are_checked_against_every_model_the_key_can_be_se
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "query_string, body_fields, body_model, is_allowed",
+    [
+        (b"api_key=sk-caller", (), "openai/gpt-5.6,pinned-bedrock", False),
+        (b"", (("api_key", "sk-caller"),), "haiku,us", True),
+        (b"", (("api_base", "https://caller.example.com/v1"),), "haiku,us", True),
+    ],
+    ids=[
+        "query_api_key_leaves_the_batch_split",
+        "body_api_key_serves_a_comma_named_group_whole",
+        "body_api_base_serves_a_comma_named_group_whole",
+    ],
+)
+async def test_the_comma_batch_judgement_follows_the_request_body_the_router_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    query_string: bytes,
+    body_fields: tuple[tuple[str, str], ...],
+    body_model: str,
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    bedrock_params: Final = {
+        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+        "aws_access_key_id": "AKIA-config",
+        "aws_secret_access_key": "config-secret",
+        "aws_region_name": "us-east-1",
+    }
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": {},
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "pinned-bedrock", "litellm_params": bedrock_params},
+                {
+                    "model_name": "haiku,us",
+                    "litellm_params": {
+                        **bedrock_params,
+                        "configurable_clientside_auth_params": ["api_base", "aws_region_name"],
+                    },
+                },
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "headers": [],
+            "query_string": query_string,
+            "route": SimpleNamespace(path=route),
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {
+                        "model": body_model,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "aws_region_name": "us-west-2",
+                        **dict(body_fields),
+                    }
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer external-token")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+    assert int(rejection.value.code) == 401
+    assert "aws_region_name" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_template, path, path_params, query_string, is_allowed",
+    [
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/pinned-bedrock/chat/completions",
+            {"model": "pinned-bedrock"},
+            b"",
+            False,
+        ),
+        (
+            "/engines/{model:path}/completions",
+            "/engines/pinned-bedrock/completions",
+            {"model": "pinned-bedrock"},
+            b"",
+            False,
+        ),
+        (
+            "/engines/{model:path}/embeddings",
+            "/engines/pinned-bedrock/embeddings",
+            {"model": "pinned-bedrock"},
+            b"",
+            False,
+        ),
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/region-optin,pinned-bedrock/chat/completions",
+            {"model": "region-optin,pinned-bedrock"},
+            b"",
+            False,
+        ),
+        ("/queue/chat/completions", "/queue/chat/completions", {}, b"model=pinned-bedrock", False),
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/region-optin/chat/completions",
+            {"model": "region-optin"},
+            b"",
+            True,
+        ),
+    ],
+    ids=[
+        "engines_chat",
+        "engines_completions",
+        "engines_embeddings",
+        "engines_chat_comma_batch",
+        "queue_query_model",
+        "engines_url_model_opted_in",
+    ],
+)
+async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serves(
+    monkeypatch: pytest.MonkeyPatch,
+    route_template: str,
+    path: str,
+    path_params: Mapping[str, str],
+    query_string: bytes,
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.proxy_server import app
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    bedrock_params: Final = {
+        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+        "aws_access_key_id": "AKIA-config",
+        "aws_secret_access_key": "config-secret",
+        "aws_region_name": "us-east-1",
+    }
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": {},
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "pinned-bedrock", "litellm_params": bedrock_params},
+                {
+                    "model_name": "region-optin",
+                    "litellm_params": {**bedrock_params, "configurable_clientside_auth_params": ["aws_region_name"]},
+                },
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    route: Final = next(
+        candidate
+        for candidate in app.routes
+        if getattr(candidate, "path", None) == route_template and "POST" in getattr(candidate, "methods", ())
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": [],
+            "query_string": query_string,
+            "route": route,
+            "endpoint": getattr(route, "endpoint"),
+            "path_params": path_params,
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {"model": "region-optin", "input": "hi", "prompt": "hi", "aws_region_name": "us-west-2"}
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer external-token")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+    assert int(rejection.value.code) == 401
+    assert "aws_region_name" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "path,dispatched_to_pass_through,is_allowed",
     [("/MS_Office/upstream/authorize", True, True), ("/v1/chat/completions", False, False)],
 )

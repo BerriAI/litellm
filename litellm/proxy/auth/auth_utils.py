@@ -59,6 +59,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     ResolvedModelTarget,
     dispatched_url_model,
     extract_nested_form_metadata,
+    handler_url_model,
     read_request_path_params,
     resolve_inference_model,
     safe_get_request_parsed_body,
@@ -847,10 +848,15 @@ def _opt_in_model_groups(
 _MAX_OPT_IN_FALLBACK_MODELS: Final = 100
 
 
-def _runs_as_comma_batch(route: str | None, request_body: Mapping[str, object]) -> bool:
-    if "api_key" in request_body or "api_base" in request_body:
-        return False
-    return route is None or route.endswith("/chat/completions")
+def _runs_as_comma_batch(route: str | None, body_skips_batch: bool) -> bool:
+    return not body_skips_batch and (
+        route is None or (route.endswith("/chat/completions") and not route.startswith("/queue/"))
+    )
+
+
+def parsed_body_skips_comma_batch(request: Request) -> bool:
+    body: Final = safe_get_request_parsed_body(request)
+    return body is not None and ("api_key" in body or "api_base" in body)
 
 
 def _batch_members(models: tuple[str, ...], runs_as_batch: bool) -> tuple[str, ...]:
@@ -912,17 +918,18 @@ def _distinct_opt_in_groups(
 
 
 def _resolve_opt_in_groups(
-    model: str,
-    also_requested_models: tuple[str, ...],
+    models: tuple[str, ...],
+    fallback_models: tuple[str, ...],
     llm_router: Router | None,
     team_id: str | None = None,
     *,
     served_models: tuple[str, ...] | None = None,
+    served_fallback_models: tuple[str, ...] = (),
     unresolved: UnresolvedModel = "reads",
     aws_fields_reach_provider: bool = True,
     runs_as_batch: bool = True,
 ) -> _OptInGroups:
-    requested: Final = _batch_members((model, *also_requested_models), runs_as_batch)
+    requested: Final = (*_batch_members(models, runs_as_batch), *fallback_models)
     if len(frozenset(requested[1:])) > _MAX_OPT_IN_FALLBACK_MODELS:
         raise ValueError(
             f"Rejected Request: the request names more than {_MAX_OPT_IN_FALLBACK_MODELS} fallback models, "
@@ -933,7 +940,9 @@ def _resolve_opt_in_groups(
         every
         if served_models is None
         else _distinct_opt_in_groups(
-            _opt_in_model_groups(_batch_members(served_models or ("",), runs_as_batch), llm_router, team_id),
+            _opt_in_model_groups(
+                (*_batch_members(served_models, runs_as_batch), *served_fallback_models) or ("",), llm_router, team_id
+            ),
             llm_router,
             team_id,
         )
@@ -1252,8 +1261,11 @@ def is_request_body_safe(
     defer_model_checks: bool = False,
     defer_s3_buckets: bool = False,
     served_models: tuple[str, ...] | None = None,
+    served_fallback_models: tuple[str, ...] = (),
     unresolved: UnresolvedModel = "reads",
     aws_fields_reach_provider: bool = True,
+    body_skips_batch: bool = False,
+    url_model: str | None = None,
 ) -> bool:
     """
     Check if the request body is safe.
@@ -1284,22 +1296,19 @@ def is_request_body_safe(
         raise ValueError("Rejected Request: model_list is not allowed in the request body.")
     manages_deployments: Final = route_manages_deployments(route)
     root_body: Final = _without_route_named_vertex_target(request_body, route)
-    route_model: Final = _model_from_route_path(route) if route is not None else None
-    also_requested_models: Final = (
-        *request_fallback_model_names(root_body),
-        *((route_model,) if route_model else ()),
-    )
-    served: Final = None if served_models is None else (*served_models, *((route_model,) if route_model else ()))
+    route_model: Final = url_model or (_model_from_route_path(route) if route is not None else None)
+    route_models: Final = (route_model,) if route_model else ()
     opt_in_groups: Final = cache(
         lambda: _resolve_opt_in_groups(
-            model or route_model or "",
-            also_requested_models,
+            (model or route_model or "", *route_models),
+            request_fallback_model_names(root_body),
             llm_router,
             team_id,
-            served_models=served,
+            served_models=None if served_models is None else (*served_models, *route_models),
+            served_fallback_models=served_fallback_models,
             unresolved=unresolved,
             aws_fields_reach_provider=aws_fields_reach_provider,
-            runs_as_batch=_runs_as_comma_batch(route, request_body),
+            runs_as_batch=_runs_as_comma_batch(route, body_skips_batch),
         )
     )
     _check_banned_params(
@@ -1604,6 +1613,8 @@ async def pre_db_read_auth_checks(
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
         unresolved="deferred" if defer_team_checks else "reads",
+        body_skips_batch=parsed_body_skips_comma_batch(request),
+        url_model=handler_url_model(request),
     )
 
     # Check 3. Check if IP address is allowed
