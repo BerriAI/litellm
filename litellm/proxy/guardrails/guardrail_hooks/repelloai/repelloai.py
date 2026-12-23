@@ -24,6 +24,7 @@ from litellm.proxy.common_utils.callback_utils import (
 from litellm.proxy.guardrails._content_utils import build_inspection_messages
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks, Mode
+from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
 from litellm.types.proxy.guardrails.guardrail_hooks.repelloai import (
     RepelloAIAnalyzeResponse,
@@ -498,7 +499,7 @@ class RepelloAIGuardrail(CustomGuardrail):
     def _extract_response_text(response: object) -> str | None:
         if _is_object_dict(response):
             response_dict = response
-        elif isinstance(response, ModelResponse):
+        elif isinstance(response, (ModelResponse, ResponsesAPIResponse)):
             response_dict = (
                 response.model_dump()  # pyright: ignore[reportUnknownMemberType]
             )
@@ -543,8 +544,8 @@ class RepelloAIGuardrail(CustomGuardrail):
             if not _is_object_dict(output_item):
                 continue
             item_type = output_item.get("type")
-            if item_type == "function_call":
-                arguments = output_item.get("arguments")
+            if item_type in ("function_call", "custom_tool_call"):
+                arguments = output_item.get("arguments" if item_type == "function_call" else "input")
                 if isinstance(arguments, str) and arguments:
                     texts.append(arguments)
                 continue
