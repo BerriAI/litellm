@@ -3,6 +3,7 @@ import datetime
 import itertools
 import json
 import threading
+import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from datetime import timezone
@@ -39,6 +40,10 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup, get_standard_logging_object_payload
+from litellm.litellm_core_utils.routing_common_utils import (
+    format_fallback_outcome_message,
+    truncate_fallback_error_detail,
+)
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.proxy._types import (
@@ -5028,6 +5033,8 @@ def test_redact_prompt_leaks_combined_quoted_key_and_pydantic_assignment():
             r'{"error": "{\"input\\\": \": \"v\"}"}',
         ),
         (r'upstream said "input": \"secret\"', r'upstream said "input": \"REDACTED_BY_LITELM\"'),
+        ("{'input': 'don't leak this', 'x': 1}", "{'input': \"REDACTED_BY_LITELM\", 'x': 1}"),
+        ('{"input"\x1c: "secret prompt"}', '{"input"\x1c: "REDACTED_BY_LITELM"}'),
     ],
     ids=[
         "every_prompt_key_in_any_case",
@@ -5036,6 +5043,8 @@ def test_redact_prompt_leaks_combined_quoted_key_and_pydantic_assignment():
         "input_value_in_any_case",
         "escaped_key_text_holding_a_quote_and_colon",
         "escaped_value_after_a_plain_key",
+        "repr_string_holding_an_apostrophe",
+        "control_character_before_the_colon",
     ],
 )
 def test_redact_prompt_leaks_redacts_the_value_after_every_prompt_key(error_text: str, redacted: str) -> None:
@@ -5077,53 +5086,84 @@ def test_redact_prompt_leaks_keeps_an_escaped_json_body_valid_at_every_depth(
     assert _redact_prompt_leaks_in_error_string(wrapped(json.dumps(body))) == wrapped(json.dumps(kept))
 
 
+NO_FALLBACK_LINE: Final = format_fallback_outcome_message("m", None, "")
+TRUNCATED_ECHO: Final = truncate_fallback_error_detail('{"input": "' + "secret " * 400)
+
+
+def _chained_traceback(cause_message: str) -> str:
+    error: Final = RuntimeError("fallback also failed")
+    error.__cause__ = ValueError(cause_message)
+    return "".join(traceback.format_exception(error))
+
+
 @pytest.mark.parametrize(
     ("error_text", "redacted"),
     [
         (
-            '{"input": "secret prompt cut\nReceived Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None',
-            '{"input": "REDACTED_BY_LITELM"\nReceived Model Group=openrouter-mistral\n'
-            "Available Model Group Fallbacks=None",
+            '{"input": "secret prompt cut' + NO_FALLBACK_LINE,
+            '{"input": "REDACTED_BY_LITELM"' + NO_FALLBACK_LINE,
         ),
         (
-            '{"error": "{\\"input\\": \\"secret prompt cut\nReceived Model Group=openrouter-mistral\n'
-            "Available Model Group Fallbacks=None",
-            '{"error": "{\\"input\\": \\"REDACTED_BY_LITELM\\"\nReceived Model Group=openrouter-mistral\n'
-            "Available Model Group Fallbacks=None",
+            '{"error": "{\\"input\\": \\"secret prompt cut' + NO_FALLBACK_LINE,
+            '{"error": "{\\"input\\": \\"REDACTED_BY_LITELM\\"' + NO_FALLBACK_LINE,
         ),
         (
-            "{'system': 'secret prompt cut\r\nReceived Model Group=m\r\nAvailable Model Group Fallbacks=['fallback']",
-            "{'system': \"REDACTED_BY_LITELM\"\r\nReceived Model Group=m\r\nAvailable Model Group Fallbacks=['fallback']",
+            "{'system': 'line one secret\r\nline two secret's end" + NO_FALLBACK_LINE,
+            "{'system': \"REDACTED_BY_LITELM\"" + NO_FALLBACK_LINE,
         ),
         (
-            '{"messages": [{"role": "user", "content": "secret prompt cut\nReceived Model Group=m\n'
-            "Available Model Group Fallbacks=None",
-            '{"messages": "REDACTED_BY_LITELM"\nReceived Model Group=m\nAvailable Model Group Fallbacks=None',
+            '{"messages": [{"role": "user", "content": "line one secret\nline two secret' + NO_FALLBACK_LINE,
+            '{"messages": "REDACTED_BY_LITELM"' + NO_FALLBACK_LINE,
         ),
         (
-            '{"error": "{\\"messages\\": [{\\"content\\": \\"secret prompt\\"},\nReceived Model Group=m',
-            '{"error": "{\\"messages\\": \\"REDACTED_BY_LITELM\\"\nReceived Model Group=m',
+            '{"error": "{\\"messages\\": [{\\"content\\": \\"secret prompt\\"},' + NO_FALLBACK_LINE,
+            '{"error": "{\\"messages\\": \\"REDACTED_BY_LITELM\\"' + NO_FALLBACK_LINE,
         ),
+        (
+            '{"messages": [{"content": "secret prompt"}, {"content": "secret prompt"},' + NO_FALLBACK_LINE,
+            '{"messages": "REDACTED_BY_LITELM"' + NO_FALLBACK_LINE,
+        ),
+        ('{"input": "line one secret\nline two secret', '{"input": "REDACTED_BY_LITELM"'),
         (
             '{"messages": [\n  {"content": "secret prompt"},\n  {"content": "secret prompt"',
             '{"messages": "REDACTED_BY_LITELM"',
         ),
         (
-            '{"input": "secret prompt cut\nLiteLLM: fallback also failed: {"input": "secret prompt"}',
-            '{"input": "REDACTED_BY_LITELM"\nLiteLLM: fallback also failed: {"input": "REDACTED_BY_LITELM"}',
+            '{"input": "secret prompt cut' + format_fallback_outcome_message("m", ["f"], '{"input": "secret prompt"}'),
+            '{"input": "REDACTED_BY_LITELM"'
+            + format_fallback_outcome_message("m", ["f"], '{"input": "REDACTED_BY_LITELM"}'),
+        ),
+        (
+            _chained_traceback('{"input": "secret prompt cut\nsecond line secret'),
+            _chained_traceback('{"input": "REDACTED_BY_LITELM"'),
+        ),
+        (
+            format_fallback_outcome_message("m", ["f"], TRUNCATED_ECHO),
+            format_fallback_outcome_message(
+                "m", ["f"], '{"input": "REDACTED_BY_LITELM"' + TRUNCATED_ECHO[TRUNCATED_ECHO.rindex("... [truncated ") :]
+            ),
+        ),
+        (
+            '{"input": "it says ... [truncated 5 characters] here", "model": "m"}',
+            '{"input": "REDACTED_BY_LITELM", "model": "m"}',
         ),
     ],
     ids=[
-        "string_before_litellm_lines",
-        "escaped_string_before_litellm_lines",
-        "repr_string_before_a_later_quote",
-        "array_cut_inside_a_string",
+        "string_before_the_router_line",
+        "escaped_string_before_the_router_line",
+        "multi_line_repr_string_before_the_router_line",
+        "array_cut_inside_a_multi_line_string",
         "escaped_array_cut_between_items",
+        "array_cut_between_items_before_the_router_line",
+        "multi_line_string_with_no_litellm_line_runs_to_the_end",
         "pretty_printed_array_cut_between_items_runs_to_the_end",
         "string_before_a_later_echoed_key",
+        "string_before_a_chained_traceback",
+        "string_before_the_router_truncation_note",
+        "complete_string_quoting_the_truncation_note",
     ],
 )
-def test_redact_prompt_leaks_ends_a_cut_off_value_at_its_line_break(error_text: str, redacted: str) -> None:
+def test_redact_prompt_leaks_ends_a_cut_off_value_where_litellm_adds_text(error_text: str, redacted: str) -> None:
     assert _redact_prompt_leaks_in_error_string(error_text) == redacted
 
 

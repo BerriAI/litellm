@@ -1,5 +1,6 @@
 import json
 import re
+from bisect import bisect_left
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -9,7 +10,7 @@ from typing import Final
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import redact_internal_details_from_client_fields
-from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE, REDACTED_BY_LITELM_STRING
+from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE, REDACTED_BY_LITELM_STRING, ROUTER_OUTCOME_LEAD
 from litellm.litellm_core_utils.core_helpers import http_error_status
 
 _ERROR_BODY: Final = TypeAdapter(dict[str, object])
@@ -37,9 +38,14 @@ _PROMPT_KEY: Final = re.compile(
 _QUOTES: Final = ('"', "'")
 _CLOSING_BRACKETS: Final = MappingProxyType({"[": "]", "{": "}"})
 _BACKSLASH_RUN: Final = re.compile(r"\\*")
-_LINE_BREAK: Final = re.compile(r"[\n\r]")
 _LINE_BREAKS: Final = r"\n\r"
 _CLOSES: Final = "(?![A-Za-z0-9_])"
+_LITELLM_ADDED_LINE: Final = re.compile(
+    re.escape(ROUTER_OUTCOME_LEAD)
+    + r"|\n\n(?:The above exception was the direct cause of the following exception"
+    + r"|During handling of the above exception, another exception occurred):\n"
+)
+_TRUNCATED_DETAIL_NOTE: Final = re.compile(r"\.\.\. \[truncated \d+ characters\]")
 
 
 def _backslashes(count: int) -> str:
@@ -48,12 +54,11 @@ def _backslashes(count: int) -> str:
 
 def _string_body(quote: str, run: int, excluded: str) -> str:
     other: Final = "[^" + quote + r"\\" + excluded + "]"
-    return other + "*(?:" + _escape(other, quote, run, excluded) + other + "*)*"
+    escape: Final = _escape(other, quote, run, excluded) if run else r"(?:\\[\s\S]|" + quote + "(?=[A-Za-z0-9_]))"
+    return other + "*(?:" + escape + other + "*)*"
 
 
 def _escape(other: str, quote: str, run: int, excluded: str) -> str:
-    if not run:
-        return r"\\[^" + excluded + "]" if excluded else r"\\[\s\S]"
     period: Final = 2 << run.bit_length()
     escaped_quote: Final = _backslashes(run + period // 2) + quote
     partial_period: Final = r"\\{1," + str(period - 1) + "}" + other
@@ -66,6 +71,8 @@ def _quoted_string(quote: str, run: int) -> str:
 
 def _string_rest(quote: str, run: int) -> str:
     closing: Final = _backslashes(run) + quote
+    if not run:
+        return _string_body(quote, run, "") + closing + _CLOSES
     same_line: Final = _string_body(quote, run, _LINE_BREAKS) + closing
     return "(?:" + same_line + "|" + _string_body(quote, run, "") + closing + _CLOSES + ")"
 
@@ -101,8 +108,10 @@ def redact_prompt_leaks_in_error_string(text: str, marker: str = REDACTED_BY_LIT
     The value after every quoted prompt-bearing key (``"input": ...``, ``'Messages': [...]``, any case) and after
     Pydantic's ``input_value=`` or a repr's ``content=`` is replaced in place. A key written with backslash-escaped
     quotes (a JSON body embedded in a JSON string, at any depth) gets a replacement escaped the same way, so the
-    surrounding text stays valid. A quoted value runs to its closing quote, across line breaks when that quote is not followed by a letter,
-    digit or underscore. Otherwise the value was cut off and ends at its first line break.
+    surrounding text stays valid. A quoted value runs to its closing quote, and a quote followed by a letter, digit or
+    underscore only closes a backslash-escaped value on its own line. A value that never closes was cut off, so it runs to
+    the router's truncation note, else to the next line LiteLLM or Python added (the router's ``LiteLLM: model group``
+    line, a chained traceback's separator), else to the end of the text.
     """
     if not text:
         return text
@@ -110,9 +119,10 @@ def redact_prompt_leaks_in_error_string(text: str, marker: str = REDACTED_BY_LIT
 
 
 def _pieces_with_prompt_values_redacted(text: str, marker: str) -> Iterator[str]:
+    added_lines: Final = tuple(added.start() for added in _LITELLM_ADDED_LINE.finditer(text))
     position = 0  # rebind-ok: scan cursor that moves past each key and redacted value
     while (key := _PROMPT_KEY.search(text, position)) is not None:
-        value = _prompt_value(text, key)
+        value = _prompt_value(text, key, _next_added_line(added_lines, key.end(), len(text)))
         yield text[position : key.end()]
         if value is not None:
             yield _redaction(marker, value.run, value.quote)
@@ -127,7 +137,12 @@ def _redaction(marker: str, run: int, quote: str) -> str:
     return f'"{marker}"'
 
 
-def _prompt_value(text: str, key: re.Match[str]) -> _PromptValue | None:
+def _next_added_line(added_lines: tuple[int, ...], position: int, text_end: int) -> int:
+    index: Final = bisect_left(added_lines, position)
+    return added_lines[index] if index < len(added_lines) else text_end
+
+
+def _prompt_value(text: str, key: re.Match[str], limit: int) -> _PromptValue | None:
     key_run: Final = key.end(1) - key.start(1)
     if key_run != key.end(2) - key.start(2):
         return None
@@ -135,12 +150,14 @@ def _prompt_value(text: str, key: re.Match[str]) -> _PromptValue | None:
     value_run: Final = _backslash_run(text, start)
     first: Final = text[start + value_run : start + value_run + 1]
     if first in _QUOTES and value_run >= key_run:
-        string_end: Final = _string_end(first, value_run).match(text, start + value_run + 1)
-        return _PromptValue(_line_end(text, start) if string_end is None else string_end.end(), value_run, first)
+        string_end: Final = _string_end(first, value_run).match(text, start + value_run + 1, limit)
+        return _PromptValue(
+            _cut_off_end(text, start, limit) if string_end is None else string_end.end(), value_run, first
+        )
     if first in _CLOSING_BRACKETS and not value_run:
         key_quote: Final = text[key.start() + key_run] if key_run else ""
         skip: Final = _bracket_skip(first, key_quote, key_run)
-        return _PromptValue(_bracket_value_end(text, start, first, skip), key_run, key_quote)
+        return _PromptValue(_bracket_value_end(text, start, first, skip, limit), key_run, key_quote)
     return None
 
 
@@ -149,16 +166,16 @@ def _backslash_run(text: str, position: int) -> int:
     return 0 if run is None else run.end() - position
 
 
-def _line_end(text: str, position: int) -> int:
-    line_break: Final = _LINE_BREAK.search(text, position)
-    return len(text) if line_break is None else line_break.start()
+def _cut_off_end(text: str, start: int, limit: int) -> int:
+    notes: Final = tuple(note.start() for note in _TRUNCATED_DETAIL_NOTE.finditer(text, start, limit))
+    return notes[-1] if notes else limit
 
 
-def _bracket_value_end(text: str, start: int, opening: str, skip: re.Pattern[str]) -> int:
+def _bracket_value_end(text: str, start: int, opening: str, skip: re.Pattern[str], limit: int) -> int:
     closing: Final = _CLOSING_BRACKETS[opening]
     depth = 0  # rebind-ok: nesting depth of the bracket being matched
     position = start  # rebind-ok: scan cursor that jumps from one bracket to the next
-    while (stop := _skipped_to(text, position, skip)) < len(text):
+    while (stop := _skipped_to(text, position, skip, limit)) < limit:
         if text[stop] == opening:
             depth += 1
         elif text[stop] == closing and depth > 1:
@@ -166,13 +183,13 @@ def _bracket_value_end(text: str, start: int, opening: str, skip: re.Pattern[str
         elif text[stop] == closing:
             return stop + 1
         else:
-            return _line_end(text, stop)
+            return _cut_off_end(text, start, limit)
         position = stop + 1
-    return len(text)
+    return _cut_off_end(text, start, limit)
 
 
-def _skipped_to(text: str, position: int, skip: re.Pattern[str]) -> int:
-    skipped: Final = skip.match(text, position)
+def _skipped_to(text: str, position: int, skip: re.Pattern[str], limit: int) -> int:
+    skipped: Final = skip.match(text, position, limit)
     return position if skipped is None else skipped.end()
 
 

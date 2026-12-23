@@ -20769,7 +20769,7 @@ _REDACTED_PROVIDER_BODY: Final = '{"detail":[{"type":"union_tag_invalid","input"
         (False, [{"content": "secret prompt"}], _ECHOED_PROVIDER_BODY),
     ],
 )
-def test_failure_standard_logging_payload_redacts_echoed_prompt_only_when_message_logging_off(
+def test_failure_standard_logging_payload_redacts_provider_specific_fields_when_message_logging_off(
     monkeypatch: pytest.MonkeyPatch,
     turn_off_message_logging: bool,
     expected_input: object,

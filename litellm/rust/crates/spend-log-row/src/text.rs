@@ -21,9 +21,21 @@ static PROMPT_KEY: LazyLock<Regex> = LazyLock::new(|| {
     keys.sort_unstable();
     let keys = keys.join("|");
     Regex::new(&format!(
-        r#"\\+["'](?i:{keys})\\+["']\s*:\s*|["'](?i:{keys})["']\s*:\s*|\b(?i:contents?|input_value)\s*=\s*"#
+        r#"\\+["'](?i:{keys})\\+["'][\s\x1C-\x1F]*:[\s\x1C-\x1F]*|["'](?i:{keys})["'][\s\x1C-\x1F]*:[\s\x1C-\x1F]*|\b(?i:contents?|input_value)[\s\x1C-\x1F]*=[\s\x1C-\x1F]*"#
     ))
     .expect("prompt key pattern compiles")
+});
+static LITELLM_ADDED_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\n\nLiteLLM: model group '",
+        r"|\n\n(?:The above exception was the direct cause of the following exception",
+        r"|During handling of the above exception, another exception occurred):\n",
+    ))
+    .expect("litellm added line pattern compiles")
+});
+static TRUNCATED_DETAIL_NOTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\.\.\. \[truncated \d+ characters\]")
+        .expect("truncated detail note pattern compiles")
 });
 static TRUNCATION_MARKER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
@@ -64,11 +76,9 @@ fn backslash_run(text: &[u8], from: usize) -> usize {
         .count()
 }
 
-fn line_end(text: &[u8], from: usize) -> usize {
-    text[from..]
-        .iter()
-        .position(|&byte| matches!(byte, b'\n' | b'\r'))
-        .map_or(text.len(), |offset| from + offset)
+fn followed_by_word(text: &[u8], at: usize) -> bool {
+    text.get(at)
+        .is_some_and(|&byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn string_end(text: &[u8], from: usize, quoting: Quoting) -> Option<usize> {
@@ -83,6 +93,7 @@ fn string_end(text: &[u8], from: usize, quoting: Quoting) -> Option<usize> {
                 crossed_line |= matches!(byte, b'\n' | b'\r');
                 after + 1
             }
+            _ if run == 0 && quoting.run == 0 && followed_by_word(text, after + 1) => after + 1,
             _ if run == quoting.run => return closed_string_end(text, after + 1, crossed_line),
             _ if run == quoting.run + period / 2 => after + 1,
             _ => return None,
@@ -91,10 +102,7 @@ fn string_end(text: &[u8], from: usize, quoting: Quoting) -> Option<usize> {
 }
 
 fn closed_string_end(text: &[u8], end: usize, crossed_line: bool) -> Option<usize> {
-    let followed_by_word = text
-        .get(end)
-        .is_some_and(|&byte| byte.is_ascii_alphanumeric() || byte == b'_');
-    (!crossed_line || !followed_by_word).then_some(end)
+    (!crossed_line || !followed_by_word(text, end)).then_some(end)
 }
 
 fn token_end(text: &[u8], index: usize, quoting: Quoting) -> Option<usize> {
@@ -113,7 +121,7 @@ fn token_end(text: &[u8], index: usize, quoting: Quoting) -> Option<usize> {
     }
 }
 
-fn bracket_end(text: &[u8], start: usize, opening: u8, quoting: Quoting) -> usize {
+fn bracket_end(text: &[u8], start: usize, opening: u8, quoting: Quoting) -> Option<usize> {
     let closing = if opening == b'[' { b']' } else { b'}' };
     let mut depth = 0usize;
     let mut index = start;
@@ -127,14 +135,23 @@ fn bracket_end(text: &[u8], start: usize, opening: u8, quoting: Quoting) -> usiz
                 depth -= 1;
                 index + 1
             }
-            _ if byte == closing => return index + 1,
-            _ => match token_end(text, index, quoting) {
-                Some(end) => end,
-                None => return line_end(text, index),
-            },
+            _ if byte == closing => return Some(index + 1),
+            _ => token_end(text, index, quoting)?,
         };
     }
-    text.len()
+    None
+}
+
+fn cut_off_end(text: &str, start: usize, limit: usize) -> usize {
+    TRUNCATED_DETAIL_NOTE
+        .find_iter(&text[start..limit])
+        .last()
+        .map_or(limit, |note| start + note.start())
+}
+
+fn next_added_line(added_lines: &[usize], position: usize, text_end: usize) -> usize {
+    let index = added_lines.partition_point(|&start| start < position);
+    added_lines.get(index).copied().unwrap_or(text_end)
 }
 
 fn key_quoting(key: &[u8]) -> Option<Quoting> {
@@ -150,25 +167,30 @@ fn key_quoting(key: &[u8]) -> Option<Quoting> {
     })
 }
 
-fn prompt_value(text: &[u8], key_start: usize, start: usize) -> Option<PromptValue> {
-    let key = key_quoting(&text[key_start..start])?;
-    let value_run = backslash_run(text, start);
-    match *text.get(start + value_run)? {
+fn prompt_value(text: &str, key_start: usize, start: usize, limit: usize) -> Option<PromptValue> {
+    let bytes = text.as_bytes();
+    let bounded = &bytes[..limit];
+    let key = key_quoting(&bytes[key_start..start])?;
+    let value_run = backslash_run(bytes, start);
+    let end = match *bytes.get(start + value_run)? {
         quote @ (b'"' | b'\'') if value_run >= key.run => {
             let quoting = Quoting {
                 run: value_run,
                 quote,
             };
-            let end = string_end(text, start + value_run + 1, quoting)
-                .unwrap_or_else(|| line_end(text, start));
-            Some(PromptValue { end, quoting })
+            let end = string_end(bounded, start + value_run + 1, quoting);
+            return Some(PromptValue {
+                end: end.unwrap_or_else(|| cut_off_end(text, start, limit)),
+                quoting,
+            });
         }
-        opening @ (b'[' | b'{') if value_run == 0 => Some(PromptValue {
-            end: bracket_end(text, start, opening, key),
-            quoting: key,
-        }),
-        _ => None,
-    }
+        opening @ (b'[' | b'{') if value_run == 0 => bracket_end(bounded, start, opening, key),
+        _ => return None,
+    };
+    Some(PromptValue {
+        end: end.unwrap_or_else(|| cut_off_end(text, start, limit)),
+        quoting: key,
+    })
 }
 
 fn redaction(quoting: Quoting) -> String {
@@ -182,14 +204,21 @@ fn redaction(quoting: Quoting) -> String {
 /// `redact_prompt_leaks_in_error_string(text)`: error text, or a string inside a provider error's
 /// fields such as a raw upstream body, with the value after every prompt-bearing key (any case,
 /// quoted or backslash-escaped at any depth) and after `input_value=` or `content=` redacted in place.
-/// A quoted value runs to its closing quote, across line breaks when no letter, digit or underscore
-/// follows that quote. Otherwise it was cut off and ends at its first line break.
+/// A quoted value runs to its closing quote, and a quote followed by a letter, digit or underscore
+/// only closes a backslash-escaped value on its own line. A value that never closes was cut off, so it
+/// runs to the router's truncation note, else to the next line LiteLLM or Python added (the router's
+/// `LiteLLM: model group` line, a chained traceback's separator), else to the end of the text.
 pub(crate) fn redact_prompt_leaks_in_error_string(text: &str) -> String {
+    let added_lines: Vec<usize> = LITELLM_ADDED_LINE
+        .find_iter(text)
+        .map(|added| added.start())
+        .collect();
     let mut out = String::with_capacity(text.len());
     let mut position = 0;
     while let Some(key) = PROMPT_KEY.find_at(text, position) {
         out.push_str(&text[position..key.end()]);
-        let Some(value) = prompt_value(text.as_bytes(), key.start(), key.end()) else {
+        let limit = next_added_line(&added_lines, key.end(), text.len());
+        let Some(value) = prompt_value(text, key.start(), key.end(), limit) else {
             position = key.end();
             continue;
         };
@@ -448,36 +477,60 @@ mod tests {
         r#"{'raw': '{"error": "{\\"messages\\": [{\\"role\\": \\"user\\", \\"content\\": \\"secret \\\\\\"quoted\\\\\\" ] \\\\\\\\\\\\\\" prompt ending in \\\\\\\\\\"}], \\"Input\\": \\"secret\\", \\"model\\": \\"m\\"}"}'}"#,
         r#"{'raw': '{"error": "{\\"messages\\": \\"REDACTED_BY_LITELM\\", \\"Input\\": \\"REDACTED_BY_LITELM\\", \\"model\\": \\"m\\"}"}'}"#
     )]
+    #[case::repr_string_holding_an_apostrophe(
+        "{'input': 'don't leak this', 'x': 1}",
+        "{'input': \"REDACTED_BY_LITELM\", 'x': 1}"
+    )]
+    #[case::control_character_before_the_colon(
+        "{\"input\"\x1c: \"secret prompt\"}",
+        "{\"input\"\x1c: \"REDACTED_BY_LITELM\"}"
+    )]
     fn redacts_the_value_after_every_prompt_key(#[case] text: &str, #[case] redacted: &str) {
         assert_eq!(redact_prompt_leaks_in_error_string(text), redacted);
     }
 
     #[rstest]
-    #[case::string_before_litellm_lines(
-        "{\"input\": \"secret prompt cut\nReceived Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None",
-        "{\"input\": \"REDACTED_BY_LITELM\"\nReceived Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None"
+    #[case::string_before_the_router_line(
+        "{\"input\": \"secret prompt cut\n\nLiteLLM: model group 'm' failed with the error above. No fallback was attempted.",
+        "{\"input\": \"REDACTED_BY_LITELM\"\n\nLiteLLM: model group 'm' failed with the error above. No fallback was attempted."
     )]
-    #[case::escaped_string_before_litellm_lines(
-        "{\"error\": \"{\\\"input\\\": \\\"secret prompt cut\nReceived Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None",
-        "{\"error\": \"{\\\"input\\\": \\\"REDACTED_BY_LITELM\\\"\nReceived Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None"
+    #[case::escaped_string_before_the_router_line(
+        "{\"error\": \"{\\\"input\\\": \\\"secret prompt cut\n\nLiteLLM: model group 'm' failed with the error above. No fallback was attempted.",
+        "{\"error\": \"{\\\"input\\\": \\\"REDACTED_BY_LITELM\\\"\n\nLiteLLM: model group 'm' failed with the error above. No fallback was attempted."
     )]
-    #[case::repr_string_before_a_later_quote(
-        "{'system': 'secret prompt cut\r\nReceived Model Group=m\r\nAvailable Model Group Fallbacks=['fallback']",
-        "{'system': \"REDACTED_BY_LITELM\"\r\nReceived Model Group=m\r\nAvailable Model Group Fallbacks=['fallback']"
+    #[case::multi_line_repr_string_before_the_router_line(
+        "{'system': 'line one secret\r\nline two secret's end\n\nLiteLLM: model group 'm' failed with the error above. No fallback was attempted.",
+        "{'system': \"REDACTED_BY_LITELM\"\n\nLiteLLM: model group 'm' failed with the error above. No fallback was attempted."
     )]
-    #[case::array_cut_inside_a_string(
-        "{\"messages\": [{\"role\": \"user\", \"content\": \"secret prompt cut\nReceived Model Group=m\nAvailable Model Group Fallbacks=None",
-        "{\"messages\": \"REDACTED_BY_LITELM\"\nReceived Model Group=m\nAvailable Model Group Fallbacks=None"
+    #[case::array_cut_inside_a_multi_line_string(
+        "{\"messages\": [{\"role\": \"user\", \"content\": \"line one secret\nline two secret\n\nLiteLLM: model group 'm' failed with the error above. No fallback was attempted.",
+        "{\"messages\": \"REDACTED_BY_LITELM\"\n\nLiteLLM: model group 'm' failed with the error above. No fallback was attempted."
     )]
     #[case::escaped_array_cut_between_items(
-        "{\"error\": \"{\\\"messages\\\": [{\\\"content\\\": \\\"secret prompt\\\"},\nReceived Model Group=m",
-        "{\"error\": \"{\\\"messages\\\": \\\"REDACTED_BY_LITELM\\\"\nReceived Model Group=m"
+        "{\"error\": \"{\\\"messages\\\": [{\\\"content\\\": \\\"secret prompt\\\"},\n\nLiteLLM: model group 'm' failed with the error above. No fallback was attempted.",
+        "{\"error\": \"{\\\"messages\\\": \\\"REDACTED_BY_LITELM\\\"\n\nLiteLLM: model group 'm' failed with the error above. No fallback was attempted."
+    )]
+    #[case::multi_line_string_with_no_litellm_line_runs_to_the_end(
+        "{\"input\": \"line one secret\nline two secret",
+        "{\"input\": \"REDACTED_BY_LITELM\""
     )]
     #[case::pretty_printed_array_cut_between_items_runs_to_the_end(
         "{\"messages\": [\n  {\"content\": \"secret prompt\"},\n  {\"content\": \"secret prompt\"",
         "{\"messages\": \"REDACTED_BY_LITELM\""
     )]
-    fn ends_a_cut_off_value_at_its_line_break(#[case] text: &str, #[case] redacted: &str) {
+    #[case::string_before_a_chained_traceback(
+        "{\"input\": \"secret prompt cut\nsecond line secret\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\nRuntimeError: fallback also failed\n",
+        "{\"input\": \"REDACTED_BY_LITELM\"\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\nRuntimeError: fallback also failed\n"
+    )]
+    #[case::string_before_the_router_truncation_note(
+        "{\"input\": \"secret secret secret... [truncated 812 characters]",
+        "{\"input\": \"REDACTED_BY_LITELM\"... [truncated 812 characters]"
+    )]
+    #[case::complete_string_quoting_the_truncation_note(
+        "{\"input\": \"it says ... [truncated 5 characters] here\", \"model\": \"m\"}",
+        "{\"input\": \"REDACTED_BY_LITELM\", \"model\": \"m\"}"
+    )]
+    fn ends_a_cut_off_value_where_litellm_adds_text(#[case] text: &str, #[case] redacted: &str) {
         assert_eq!(redact_prompt_leaks_in_error_string(text), redacted);
     }
 

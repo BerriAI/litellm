@@ -5144,7 +5144,7 @@ def test_retried_request_body_is_redacted_when_message_logging_is_off(mode: str)
         assert slo_in_place["recovered_provider_errors"] == expected_recovered
 
 
-def test_redact_standard_logging_payload_redacts_echoed_prompt_in_error_fields_in_place() -> None:
+def test_redact_standard_logging_payload_redacts_error_provider_specific_fields() -> None:
     from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
 
     echoed: Final = "Provider returned error - {'messages': [{'role': 'user', 'content': 'secret prompt'}], 'model': 'm'}"
@@ -5190,10 +5190,10 @@ def test_redact_standard_logging_payload_redacts_echoed_prompt_in_error_fields_i
         ),
         ('Provider returned error {"input": ', 'Provider returned error {"input": '),
         (
-            'Provider returned error {"messages": [{"role": "user", "content": "secret prompt cut\n'
-            "Received Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None",
-            'Provider returned error {"messages": "redacted-by-litellm"\n'
-            "Received Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None",
+            'Provider returned error {"messages": [{"role": "user", "content": "secret prompt cut\nmore secret prompt'
+            "\n\nLiteLLM: model group 'openrouter-mistral' failed with the error above. No fallback was attempted.",
+            'Provider returned error {"messages": "redacted-by-litellm"'
+            "\n\nLiteLLM: model group 'openrouter-mistral' failed with the error above. No fallback was attempted.",
         ),
     ],
     ids=["unterminated_value", "key_at_end", "cut_before_litellm_lines"],
