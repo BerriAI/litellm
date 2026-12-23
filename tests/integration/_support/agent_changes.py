@@ -167,7 +167,6 @@ class Fleet:
         )
 
 
-@contextmanager
 def _alert_receiver(request: Request) -> Reply:
     """Takes every alert, except that it hangs up on the site whose receiver is down."""
     return Reply(drop_connection=request.target == "/unreachable")

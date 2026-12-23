@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Final, TypeAlias
 
 import httpx
@@ -59,7 +60,7 @@ def _decide(world: World, actor: str, change: str, *, deploy: bool, site: Site =
     return world.send(actor, "POST", f"{ROOT}/{change}/decide", body, site)
 
 
-def _second_admin(world: World) -> None:
+def _second_admin(world: World) -> Person:
     gateway: Final = world.fleet.at("on")
     user: Final = string_value(
         gateway.post(
@@ -67,7 +68,7 @@ def _second_admin(world: World) -> None:
             {"user_id": f"person-{uuid.uuid4().hex}", "user_role": "proxy_admin", "auto_create_key": False},
         )["user_id"]
     )
-    world.people["second"] = Person(user, string_value(gateway.post("/key/generate", {"user_id": user})["key"]))
+    return Person(user, string_value(gateway.post("/key/generate", {"user_id": user})["key"]))
 
 
 def _waiting_on_a_lock(world: World) -> int:
@@ -86,6 +87,7 @@ def test_a_proposal_and_its_approval_are_reported(seeded: World) -> None:
 
     assert approved.status_code == 200, approved.text
     assert _received(seeded) == _alert(seeded, "decided", change, "reviewer", "deployed", 4)
+    assert seeded.fleet.alerts.disconnected.empty()
 
 
 def test_a_rejection_is_reported(seeded: World) -> None:
@@ -156,19 +158,19 @@ def test_refusals_and_restores_are_not_reported(seeded: World) -> None:
 
 
 def test_two_admins_deciding_at_once_are_reported_once(seeded: World) -> None:
-    _second_admin(seeded)
+    admins: Final = replace(seeded, people={**seeded.people, "second": _second_admin(seeded)})
     change: Final = _propose(seeded)
     _received(seeded)
     with ThreadPoolExecutor(2) as pool:
         with seeded.locked('SELECT id FROM "LiteLLM_AgentRevision" WHERE id = %s FOR UPDATE', change):
             deciding: Final = tuple(
-                pool.submit(_decide, seeded, admin, change, deploy=True) for admin in ("reviewer", "second")
+                pool.submit(_decide, admins, admin, change, deploy=True) for admin in ("reviewer", "second")
             )
             eventually(lambda: _waiting_on_a_lock(seeded), lambda waiting: waiting == 2)
         answers: Final = tuple(future.result().status_code for future in deciding)
     assert sorted(answers) == [200, 409]
     winner: Final = ("reviewer", "second")[answers.index(200)]
-    assert _received(seeded) == _alert(seeded, "decided", change, winner, "deployed", 4)
+    assert _received(seeded) == _alert(admins, "decided", change, winner, "deployed", 4)
 
     after: Final = _propose(seeded, made_from=4)
 
@@ -200,6 +202,9 @@ def test_an_alert_type_that_is_off_sends_nothing(seeded: World) -> None:
 
 
 def test_a_receiver_that_is_down_does_not_change_the_answers(seeded: World) -> None:
+    receiver: Final = seeded.fleet.alerts
+    assert httpx.post(f"{receiver.url}/alerting", content=b"{}").status_code == 200
+    receiver.drain()
     change: Final = _propose(seeded, "unreachable")
     assert _received(seeded) == _alert(seeded, "proposed", change, "owner", "proposed")
 
@@ -207,3 +212,4 @@ def test_a_receiver_that_is_down_does_not_change_the_answers(seeded: World) -> N
 
     assert (approved.status_code, approved.json()["status"]) == (200, "deployed")
     assert _received(seeded) == _alert(seeded, "decided", change, "reviewer", "deployed", 4)
+    assert tuple(receiver.disconnected.get(timeout=5) for _ in range(2)) == ("/unreachable", "/unreachable")
