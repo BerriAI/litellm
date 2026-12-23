@@ -1240,7 +1240,7 @@ class TestAgenticStreamingIteratorHoldBack:
         ],
     )
     async def test_a_follow_up_on_claude_drops_its_thinking_when_the_live_part_had_none(
-        self, custom_llm_provider, model, base_model
+        self, custom_llm_provider: str, model: str, base_model: str | None
     ):
         """Claude rejects the follow-up's thinking in the client's next request even with no live thinking beside it."""
         follow_up: Final = _follow_up_stream_thinking_first(_thinking_block(0, "Follow-up thinking."))
@@ -1268,7 +1268,7 @@ class TestAgenticStreamingIteratorHoldBack:
         ids=["target-is-not-claude", "claude-name-on-a-host-that-replays-unsigned-thinking"],
     )
     async def test_a_follow_up_keeps_its_thinking_when_the_target_does_not_verify_signatures(
-        self, custom_llm_provider, model, api_base
+        self, custom_llm_provider: str, model: str, api_base: str | None
     ):
         follow_up: Final = _follow_up_stream_thinking_first(_thinking_block(0, "Follow-up thinking."))
         iterator: Final = _build_hold_back_iterator(
