@@ -510,7 +510,12 @@ def test_history_a_moved_cache_marker_still_covers_is_sent_as_the_marked_turn_se
     marked_tool_result: Final = {
         "role": "user",
         "content": [
-            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny", "cache_control": {"type": "ephemeral"}}
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "Sunny",
+                "cache_control": {"type": "ephemeral"},
+            }
         ],
     }
     unmarked_question: Final = {"role": "user", "content": [{"type": "text", "text": "Call get_weather for Paris."}]}
@@ -659,7 +664,13 @@ def test_a_bound_follow_up_with_nothing_left_to_cut_still_makes_one_embedding_ca
     route: Final = respx_mock.post("https://api.openai.com/v1/embeddings").mock(side_effect=_embeddings_for_each_input)
     marked_notes: Final = {
         "role": "user",
-        "content": [{"type": "text", "text": "Gardening notes: tomatoes need sun. " * 300, "cache_control": {"type": "ephemeral"}}],
+        "content": [
+            {
+                "type": "text",
+                "text": "Gardening notes: tomatoes need sun. " * 300,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ],
     }
     messages: Final = [
         marked_notes,
