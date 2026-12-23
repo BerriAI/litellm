@@ -211,6 +211,10 @@ class SyncStreamThatClosesItsResponse(Generic[_ChunkT]):
         self._chunks: Final = chunks
         self._response: Final = response
 
+    @property
+    def response(self) -> httpx.Response:
+        return self._response
+
     def __iter__(self) -> Iterator[_ChunkT]:
         return self
 

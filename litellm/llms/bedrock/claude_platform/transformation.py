@@ -2,7 +2,8 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import TYPE_CHECKING, Final
 
 import litellm
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest, request_extra_body
+from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
@@ -26,9 +27,6 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
     @property
     def custom_llm_provider(self) -> str | None:
         return "bedrock"
-
-    def should_strip_billing_metadata(self) -> bool:
-        return True
 
     def runs_hosted_mcp(self) -> bool:
         return True
@@ -97,6 +95,23 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
             ),
             litellm_params=litellm_params,
             headers=headers,
+        )
+
+    def transform_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        fields: Final = request_extra_body(extra_body)
+        if isinstance(fields, AnthropicError):
+            raise fields
+        return super().transform_extra_body(
+            extra_body=filter_claude_platform_request_body(fields, unsupported_override=frozenset()),
+            request=request,
+            model=model,
+            litellm_params=litellm_params,
         )
 
     def get_model_response_iterator(

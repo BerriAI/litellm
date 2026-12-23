@@ -34,6 +34,10 @@ class RealtimeTranscriptionProtocolError(ValueError):
     pass
 
 
+class RealtimeClientEventRefusedError(RealtimeTranscriptionProtocolError):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class TranscriptionAudioFormat:
     layout: Literal["beta", "ga"]
