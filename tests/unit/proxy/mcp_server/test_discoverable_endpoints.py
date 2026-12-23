@@ -17923,3 +17923,80 @@ class TestVendorClientMissing:
     async def test_register_still_answers_everyone_else(self, url: str, fields: dict[str, object]) -> None:
         response: Final = await self._register(self._register_server(url, **fields))
         assert response == {"client_id": "github", "client_secret": "dummy", "redirect_uris": [self.CALLBACK]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_config", [False, True], ids=["server_row", "config_server"])
+async def test_a_save_that_loses_to_another_sign_in_reuses_the_replica_copy_when_the_primary_drops(
+    monkeypatch: pytest.MonkeyPatch, from_config: bool
+) -> None:
+    from prisma.errors import UniqueViolationError
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.db.prisma_client import PrismaWrapper
+    from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
+    from litellm.proxy.mcp_server.db import encrypt_credentials
+    from litellm.proxy.mcp_server.discoverable_endpoints import _persist_dcr_client_registration
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "registration-save-salt")
+    redirect_uri: Final = "https://gateway.example/callback"
+    edited_at: Final = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    winner: Final = encrypt_credentials(
+        credentials={"client_id": "winner", "redirect_uris": [redirect_uri]}, encryption_key="registration-save-salt"
+    )
+    rows: Final = () if from_config else (_server_row(["admin"], edited_at),)
+    replica: Final = _Database(*rows)
+    replica.litellm_mcpserveroauthclient = _ClientStore()
+    primary_is_down: Final = []
+
+    class _ServerRowsWhereThePrimaryDropsAfterTheLosingSave(_ServerRows):
+        async def find_unique(self, *, where: "Mapping[str, str]") -> LiteLLM_MCPServerTable | None:
+            if primary_is_down:
+                raise ConnectionError("primary is unreachable")
+            return await super().find_unique(where=where)
+
+        async def update_many(self, *, where: "Mapping[str, object]", data: "Mapping[str, object]") -> int:
+            await self.update(where={"server_id": "replicated"}, data={"credentials": json.dumps(winner)})
+            replica.litellm_mcpservertable.rows["replicated"] = self.rows["replicated"]
+            saved: Final = await super().update_many(where=where, data=data)
+            primary_is_down.append(True)
+            return saved
+
+    class _StoreWhereThePrimaryDropsAfterTheLosingSave(_ClientStore):
+        async def find_unique(self, *, where: "Mapping[str, str]") -> SimpleNamespace | None:
+            if primary_is_down:
+                raise ConnectionError("primary is unreachable")
+            return await super().find_unique(where=where)
+
+        async def create(self, **_: object) -> None:
+            replica.litellm_mcpserveroauthclient.rows["replicated"] = SimpleNamespace(credentials=dict(winner))
+            primary_is_down.append(True)
+            raise UniqueViolationError({"user_facing_error": {"meta": {}, "message": "already saved"}})
+
+    primary: Final = _Database()
+    primary.litellm_mcpservertable = _ServerRowsWhereThePrimaryDropsAfterTheLosingSave(*rows)
+    primary.litellm_mcpserveroauthclient = _StoreWhereThePrimaryDropsAfterTheLosingSave()
+    routed: Final = RoutingPrismaWrapper(
+        writer=PrismaWrapper(original_prisma=primary, iam_token_db_auth=False),
+        reader=PrismaWrapper(original_prisma=replica, iam_token_db_auth=False),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=routed, writer_db=routed.writer))
+    server: Final = MCPServer(
+        server_id="replicated",
+        name="replicated",
+        transport="http",
+        auth_type=MCPAuth.oauth2,
+        url="https://resource.example/mcp",
+        authorization_url="https://idp.example/authorize",
+        token_url="https://idp.example/token",
+    )
+    monkeypatch.setattr(global_mcp_server_manager, "registry", {})
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {"replicated": server} if from_config else {})
+
+    result: Final = await _persist_dcr_client_registration(
+        server, {"client_id": "loser"}, redirect_uri, replace_stale_client=False if from_config else True
+    )
+
+    assert (result, server.client_id) == ("reused", "winner")

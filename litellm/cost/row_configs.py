@@ -87,6 +87,7 @@ ROW_CONFIG_TYPES: Final[Mapping[str, RowConfigType]] = MappingProxyType(
                         "converse_supports_tool_result_status",
                         "invoke_takes_openai_chat_body",
                         "output_config_effort_ceiling",
+                        "supports_converse_ultrafast_service_tier",
                         "supports_tool_call_streaming",
                     ),
                     **_supports_prefixed(

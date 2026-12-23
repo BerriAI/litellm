@@ -682,10 +682,16 @@ def _build_responses_kwargs(
     """
     Build the kwargs dict to pass directly to litellm.responses() / litellm.aresponses().
     """
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        reject_background_on_messages,
+        without_dropped_background_for_responses,
+    )
     from litellm.responses.bridge_check import drop_refused_forwarded_reasoning
 
-    forwarded_kwargs: Final = _without_dropped_persistent_effort(
-        drop_refused_forwarded_reasoning(_forwarded_kwargs(extra_kwargs), model=model)
+    forwarded_kwargs: Final = without_dropped_background_for_responses(
+        _without_dropped_persistent_effort(
+            drop_refused_forwarded_reasoning(_forwarded_kwargs(extra_kwargs), model=model)
+        )
     )
     target_provider: Final = forwarded_kwargs.get("custom_llm_provider")
     unsupported_param_error: Final = previous_response_id_error(forwarded_kwargs)
@@ -696,6 +702,7 @@ def _build_responses_kwargs(
             llm_provider=target_provider if isinstance(target_provider, str) else None,
         )
     reject_malformed_text(messages, model, forwarded_kwargs)
+    reject_background_on_messages(model, forwarded_kwargs)
     explicitly_dropped: Final = drop_policy(forwarded_kwargs).additional_drop_params
     explicitly_drops_mcp_servers: Final = "mcp_servers" in explicitly_dropped
     sent_mcp_servers: Final = None if explicitly_drops_mcp_servers else mcp_servers

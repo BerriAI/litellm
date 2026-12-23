@@ -18232,3 +18232,196 @@ def test_caller_authorization_header_replaces_the_openai_key_on_another_provider
     )
 
     assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+_OTHER_PROVIDER_MODERATION_BASE: Final = "https://other-provider.unit-test/v1"
+_MODERATION_RESPONSE: Final = MappingProxyType({"id": "modr_1", "model": "some-model", "results": [{"flagged": False}]})
+
+
+def _moderate_sync(model: str) -> object:
+    return litellm.moderation(input="hi", model=model, api_base=_OTHER_PROVIDER_MODERATION_BASE)
+
+
+def _moderate_async(model: str) -> object:
+    return asyncio.run(litellm.amoderation(input="hi", model=model, api_base=_OTHER_PROVIDER_MODERATION_BASE))
+
+
+@pytest.fixture
+def only_the_openai_key_is_set(monkeypatch: pytest.MonkeyPatch) -> str:
+    for name in ("CEREBRAS_API_KEY", "HOSTED_VLLM_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for attribute in ("api_key", "openai_key"):
+        monkeypatch.setattr(litellm, attribute, None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    return "openai-canary"
+
+
+@pytest.mark.parametrize("moderate", (_moderate_sync, _moderate_async), ids=("sync", "async"))
+def test_moderation_for_another_provider_without_its_key_never_sends_the_openai_key(
+    only_the_openai_key_is_set: str, moderate: Callable[[str], object]
+):
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.route().respond(200, json=dict(_MODERATION_RESPONSE))
+        with pytest.raises(litellm.AuthenticationError, match="No API key found for cerebras"):
+            moderate("cerebras/some-model")
+
+    assert route.call_count == 0
+
+
+@pytest.mark.parametrize("moderate", (_moderate_sync, _moderate_async), ids=("sync", "async"))
+@pytest.mark.parametrize(
+    ("model", "provider_key_env", "expected_authorization"),
+    (
+        ("cerebras/some-model", "CEREBRAS_API_KEY", "Bearer cerebras-own-key"),
+        ("openai/omni-moderation-latest", "CEREBRAS_API_KEY", "Bearer openai-canary"),
+    ),
+    ids=("other-provider-sends-its-own-key", "openai-keeps-the-openai-key"),
+)
+def test_moderation_sends_each_provider_its_own_key(
+    monkeypatch: pytest.MonkeyPatch,
+    only_the_openai_key_is_set: str,
+    moderate: Callable[[str], object],
+    model: str,
+    provider_key_env: str,
+    expected_authorization: str,
+):
+    monkeypatch.setenv(provider_key_env, "cerebras-own-key")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        moderate(model)
+
+    assert route.calls.last.request.headers["authorization"] == expected_authorization
+
+
+def test_async_moderation_sends_a_provider_key_only_to_that_providers_base(
+    monkeypatch: pytest.MonkeyPatch, only_the_openai_key_is_set: str
+):
+    monkeypatch.delenv("CEREBRAS_API_BASE", raising=False)
+    monkeypatch.setenv("CEREBRAS_API_KEY", "cerebras-own-key")
+
+    with respx.mock(assert_all_called=False) as upstream:
+        cerebras: Final = upstream.post(url__regex=r"https://api\.cerebras\.ai/.*moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        elsewhere: Final = upstream.route().respond(200, json=dict(_MODERATION_RESPONSE))
+        asyncio.run(litellm.amoderation(input="hi", model="cerebras/some-model"))
+
+    assert elsewhere.call_count == 0
+    assert cerebras.calls.last.request.headers["authorization"] == "Bearer cerebras-own-key"
+
+
+@pytest.mark.parametrize(
+    ("moderate_without_a_base", "model", "provider_key_env"),
+    (
+        (litellm.moderation, "cerebras/some-model", "CEREBRAS_API_KEY"),
+        (litellm.moderation, "hosted_vllm/some-model", "HOSTED_VLLM_API_KEY"),
+        (litellm.amoderation, "hosted_vllm/some-model", "HOSTED_VLLM_API_KEY"),
+        (litellm.amoderation, "lm_studio/some-model", "LM_STUDIO_API_KEY"),
+    ),
+    ids=("sync-cerebras", "sync-hosted_vllm", "async-hosted_vllm", "async-lm_studio"),
+)
+def test_moderation_without_a_provider_base_stays_an_openai_call_and_never_sends_the_provider_key(
+    monkeypatch: pytest.MonkeyPatch,
+    only_the_openai_key_is_set: str,
+    moderate_without_a_base: Callable[..., object],
+    model: str,
+    provider_key_env: str,
+):
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "HOSTED_VLLM_API_BASE", "LM_STUDIO_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.setenv(provider_key_env, "provider-own-key")
+
+    with respx.mock(assert_all_called=False) as upstream:
+        openai_host: Final = upstream.post("https://api.openai.com/v1/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        elsewhere: Final = upstream.route().respond(200, json=dict(_MODERATION_RESPONSE))
+        result: Final = moderate_without_a_base(input="hi", model=model)
+        _ = asyncio.run(result) if asyncio.iscoroutine(result) else result
+
+    assert elsewhere.call_count == 0
+    assert openai_host.calls.last.request.headers["authorization"] == "Bearer openai-canary"
+
+
+def test_sync_moderation_sends_the_callers_model_name_unchanged(only_the_openai_key_is_set: str):
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        litellm.moderation(
+            input="hi",
+            model="openai/omni-moderation-latest",
+            api_base=_OTHER_PROVIDER_MODERATION_BASE,
+            api_key="caller-own-key",
+        )
+
+    assert json.loads(route.calls.last.request.content)["model"] == "openai/omni-moderation-latest"
+    assert route.calls.last.request.headers["authorization"] == "Bearer caller-own-key"
+
+
+@pytest.mark.parametrize("moderate", (_moderate_sync, _moderate_async), ids=("sync", "async"))
+def test_xinference_moderation_without_a_key_sends_its_stub_key_and_never_the_openai_key(
+    monkeypatch: pytest.MonkeyPatch, only_the_openai_key_is_set: str, moderate: Callable[[str], object]
+):
+    monkeypatch.delenv("XINFERENCE_API_KEY", raising=False)
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        moderate("xinference/some-model")
+
+    authorization: Final = route.calls.last.request.headers["authorization"]
+    assert authorization.startswith("Bearer ")
+    assert only_the_openai_key_is_set not in authorization
+
+
+@pytest.mark.parametrize("moderate", (_moderate_sync, _moderate_async), ids=("sync", "async"))
+@pytest.mark.parametrize(
+    ("model", "provider_key_env"),
+    (
+        ("hosted_vllm/some-model", None),
+        ("lm_studio/some-model", None),
+        ("cerebras/some-model", "CEREBRAS_API_KEY"),
+    ),
+    ids=("hosted_vllm-stub-key", "lm_studio-stub-key", "cerebras-env-key"),
+)
+def test_moderation_keeps_sending_the_global_key_ahead_of_a_provider_env_or_stub_key(
+    monkeypatch: pytest.MonkeyPatch,
+    only_the_openai_key_is_set: str,
+    moderate: Callable[[str], object],
+    model: str,
+    provider_key_env: str | None,
+):
+    monkeypatch.setattr(litellm, "api_key", "global-own-key")
+    if provider_key_env is not None:
+        monkeypatch.setenv(provider_key_env, "provider-own-key")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        moderate(model)
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer global-own-key"
+
+
+def test_sync_moderation_with_an_explicit_provider_never_sends_the_openai_key(only_the_openai_key_is_set: str):
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        litellm.moderation(
+            input="hi",
+            model="some-model",
+            custom_llm_provider="hosted_vllm",
+            api_base=_OTHER_PROVIDER_MODERATION_BASE,
+        )
+
+    assert only_the_openai_key_is_set not in route.calls.last.request.headers["authorization"]
+    assert json.loads(route.calls.last.request.content)["model"] == "some-model"
