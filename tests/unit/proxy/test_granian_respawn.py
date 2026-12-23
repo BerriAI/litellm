@@ -192,6 +192,18 @@ def test_process_is_running(pid: int, running: bool) -> None:
     assert process_is_running(pid) is running
 
 
+@pytest.mark.parametrize(
+    ("status", "running"),
+    [
+        pytest.param(b"Name:\tpython\nState:\tD (disk sleep)\nCoreDumping:\t1\nThreads:\t1\n", False, id="dumping-core"),
+        pytest.param(b"Name:\tpython\nState:\tS (sleeping)\nCoreDumping:\t0\nThreads:\t4\n", True, id="not-dumping"),
+        pytest.param(b"", True, id="no-proc-status"),
+    ],
+)
+def test_a_process_dumping_core_counts_as_exited(status: bytes, running: bool) -> None:
+    assert process_is_running(os.getpid(), lambda _pid: status) is running
+
+
 def test_the_server_runs_without_respawn_when_the_host_has_no_temp_directory(tmp_path: Path) -> None:
     on, off = threading.Event(), threading.Event()
     with respawn_after_startup(_switch(on, off), _no_exit, _not_shutting_down, temp_root=str(tmp_path / "missing")):

@@ -7,7 +7,9 @@ a worker has started with none exited and Granian not shutting down. A worker th
 that exit stops the instance with exit code 1, as uvicorn's supervisor stops on a worker's startup failure.
 Granian's own crash-loop check only catches a replacement that exits within 5.5 s of its spawn, which a LiteLLM
 startup outlasts, so a replacement, a worker spawned after respawn turned on, that exits within 5.5 s after it
-reported its startup also turns respawn off, unless Granian is shutting down. Thread workers and Windows keep
+reported its startup also turns respawn off, unless Granian is shutting down. A worker dumping core counts as
+exited, since the kernel keeps it until the core dump handler, such as apport, finishes, which can take longer than
+5.5 s on a busy host. Thread workers and Windows keep
 Granian's default of stopping on the first exit, since their workers share one process id or run as one worker.
 """
 
@@ -73,14 +75,21 @@ async def report_worker_failed() -> None:
         await asyncio.sleep(_POLL_SECONDS)
 
 
-def process_is_running(pid: int) -> bool:
+def _proc_status(pid: int) -> bytes:
+    try:
+        return Path(f"/proc/{pid}/status").read_bytes()
+    except OSError:
+        return b""
+
+
+def process_is_running(pid: int, proc_status: Callable[[int], bytes] = _proc_status) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    return True
+    return b"CoreDumping:\t1" not in proc_status(pid).splitlines()
 
 
 def _exited_right_after_its_startup(report: Path, now_ns: int, worker_is_running: Callable[[int], bool]) -> bool:
