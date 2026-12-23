@@ -3459,6 +3459,38 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
+    @pytest.mark.parametrize("as_blocks", [True, False])
+    async def test_billing_header_with_a_long_counter_is_kept_first_and_out_of_the_scan(
+        self, counter_field: str, as_blocks: bool
+    ):
+        long_counter_header: Final = f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}=1234567;"
+        guardrail: Final = MockCompactingGuardrail(
+            replacement_messages=[
+                {"role": "system", "content": "short rules"},
+                {"role": "user", "content": "compacted history"},
+            ]
+        )
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": (
+                [{"type": "text", "text": long_counter_header}, {"type": "text", "text": "Be concise."}]
+                if as_blocks
+                else f"{long_counter_header}\nBe concise."
+            ),
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert guardrail.inputs is not None
+        assert not any("1234567" in text for text in guardrail.inputs["texts"])
+        assert data["system"] == [
+            {"type": "text", "text": long_counter_header},
+            {"type": "text", "text": "short rules"},
+        ]
+
+    @pytest.mark.asyncio
     async def test_skip_system_message_keeps_the_top_level_system_out(self):
         handler = AnthropicMessagesHandler()
         guardrail = InputsRecordingGuardrail()
