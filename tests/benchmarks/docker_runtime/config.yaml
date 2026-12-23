@@ -1,0 +1,8 @@
+model_list:
+  - model_name: mock
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_base: http://127.0.0.1:9000/v1
+      api_key: unused
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
