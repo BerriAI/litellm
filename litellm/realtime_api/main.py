@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.base_llm.realtime.http_transformation import BaseRealtimeHTTPConfig
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.openai.common_utils import resolve_openai_compatible_api_key
 from litellm.llms.xai.common_utils import XAIModelInfo
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES, VertexAccessTokenResolver
@@ -334,7 +335,7 @@ def _get_realtime_http_provider_config(
     resolved_api_key: Final = (
         provider_config.get_api_key(api_key=raw_api_key, litellm_params=litellm_params)
         if provider_config is not None
-        else (raw_api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY") or "")
+        else (resolve_openai_compatible_api_key(raw_api_key, custom_llm_provider, raw_api_base, get_secret_str) or "")
     )
     resolved_api_base: Final = (
         provider_config.get_api_base(api_base=raw_api_base)
