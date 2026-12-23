@@ -314,7 +314,6 @@ def _url_image_dimensions(url: str) -> tuple[int, int]:
     try:
         dimensions: Final = _image_dimensions_from_bytes(_downloaded_image(url))
     except BaseException as error:
-        del sizes[url]
         claim.set_exception(error)
         raise
     claim.set_result(dimensions)

@@ -23,7 +23,7 @@ from datetime import datetime
 from functools import partial
 from itertools import chain
 from types import MappingProxyType
-from typing import Any, Final, TypeVar
+from typing import Any, Final, TypeAlias, TypeVar
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -1030,9 +1030,10 @@ async def _raise_if_turn_input_passes_itpm(
     raise refusal
 
 
-def _estimate_key(
-    deployment: Mapping[str, object], request_kwargs: Mapping[str, object]
-) -> tuple[str, tuple[str, ...], EmbeddingInputType, tuple[str | None, ...]]:
+_EstimateKey: TypeAlias = tuple[str, tuple[str, ...], EmbeddingInputType, tuple[str | None, ...]]
+
+
+def _estimate_key(deployment: Mapping[str, object], request_kwargs: Mapping[str, object]) -> _EstimateKey:
     tokenizer_model, _ = _tokenizer_and_served_models(deployment)
     input_type, source_images = _sent_media(request_kwargs, deployment)
     return (
@@ -1051,6 +1052,14 @@ def _passes_itpm_on_its_own(deployment: Mapping[str, object], estimated_input: i
 _DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
 
 
+def _estimates_by_key(
+    request_kwargs: Mapping[str, object], limited: Mapping[_EstimateKey, _DeploymentT]
+) -> Mapping[_EstimateKey, int]:
+    return MappingProxyType(
+        {key: _estimate_input_tokens(request_kwargs, deployment, model=key[0]) for key, deployment in limited.items()}
+    )
+
+
 async def async_deployments_the_request_fits(
     deployments: Sequence[_DeploymentT], request_kwargs: Mapping[str, object]
 ) -> tuple[_DeploymentT, ...]:
@@ -1061,13 +1070,7 @@ async def async_deployments_the_request_fits(
             if get_deployment_io_token_limits(dict(deployment))[0] is not None
         }
     )
-    estimates: Final = await asyncio.gather(
-        *(
-            offload_token_count(_estimate_input_tokens)(request_kwargs, deployment, model=key[0])
-            for key, deployment in limited.items()
-        )
-    )
-    estimated_input: Final = MappingProxyType(dict(zip(limited, estimates, strict=True)))
+    estimated_input: Final = await offload_token_count(_estimates_by_key)(request_kwargs, limited)
     return tuple(
         deployment
         for deployment in deployments

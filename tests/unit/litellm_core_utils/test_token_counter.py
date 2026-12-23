@@ -4603,7 +4603,7 @@ def test_an_image_url_is_downloaded_once_per_call_however_often_the_call_sizes_i
     assert downloads.urls == [url, url]
 
 
-def test_an_image_url_whose_download_failed_is_downloaded_again_in_the_same_call(
+def test_an_image_url_whose_download_failed_is_downloaded_again_only_in_the_next_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     downloads: Final = _ImageDownloads(ConnectionError("unreachable"), _png_bytes(512, 384))
@@ -4611,11 +4611,14 @@ def test_an_image_url_whose_download_failed_is_downloaded_again_in_the_same_call
     url: Final = f"https://example.com/{uuid4().hex}.png"
 
     with image_urls_sized_once_per_call():
-        with contextlib.suppress(ValueError):
+        with pytest.raises(ValueError, match="Could not fetch the image URL"):
             get_image_dimensions(url)
-        retried: Final = get_image_dimensions(url)
+        with pytest.raises(ValueError, match="Could not fetch the image URL"):
+            get_image_dimensions(url)
+    with image_urls_sized_once_per_call():
+        next_call: Final = get_image_dimensions(url)
 
-    assert retried == (512, 384)
+    assert next_call == (512, 384)
     assert downloads.urls == [url, url]
 
 

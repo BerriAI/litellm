@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextvars
 import random
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict
@@ -22,11 +23,12 @@ from starlette.websockets import WebSocket
 
 import litellm
 from litellm import Router
-from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
+from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION, TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
 from litellm.litellm_core_utils.attempt_settlement import routed_attempt
 from litellm.litellm_core_utils.internal_call_metadata import IO_TOKEN_RESERVATION_ID_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
@@ -2886,6 +2888,49 @@ async def test_a_remote_image_two_limited_models_size_at_once_is_downloaded_once
         await _acompletion_with(router, messages)
 
     assert image.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_slow_image_download_leaves_token_counting_room_whatever_the_groups_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": f"{UNMAPPED_MODEL}-{index}", "api_key": "<API_KEY>", "itpm": 1_000_000},
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            }
+            for index in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        enable_pre_call_checks=True,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+    download_started: Final = threading.Event()
+    release_download: Final = threading.Event()
+
+    def _held_image(_request: httpx.Request) -> httpx.Response:
+        download_started.set()
+        release_download.wait(10)
+        return httpx.Response(200, content=image_bytes)
+
+    await offload_token_count(len)("warm the limiter")
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(side_effect=_held_image)
+        slow: Final = asyncio.create_task(_acompletion_with(router, messages))
+        try:
+            await asyncio.to_thread(download_started.wait, 5)
+            await asyncio.sleep(0.2)
+            other_caller: Final = await asyncio.wait_for(offload_token_count(len)("another caller"), timeout=2)
+        finally:
+            release_download.set()
+            await slow
+
+    assert other_caller == len("another caller")
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call", [_aembedding, _embedding], ids=lambda call: call.__name__)
