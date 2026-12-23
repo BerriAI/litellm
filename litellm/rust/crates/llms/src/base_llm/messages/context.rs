@@ -35,10 +35,15 @@ pub struct MessagesShapeOptions {
 pub struct MessagesModelCapabilities {
     #[serde(default)]
     pub supports_reasoning: bool,
+    /// Mirrors Python's `is_known_non_reasoning_model`, which an unlisted model never is
+    #[serde(default)]
+    pub known_non_reasoning: bool,
     #[serde(default)]
     pub supports_adaptive_thinking: bool,
     #[serde(default)]
     pub thinking_always_on: bool,
+    #[serde(default)]
+    pub supports_between_tools_thinking: bool,
     #[serde(default)]
     pub thinking_on_by_default: bool,
     #[serde(default)]
@@ -51,6 +56,8 @@ pub struct MessagesModelCapabilities {
     pub supports_speed: bool,
     #[serde(default)]
     pub supports_mid_conversation_system: bool,
+    #[serde(default)]
+    pub supports_per_turn_effort: bool,
     #[serde(default)]
     pub effort_tiers: SupportedEffortTiers,
     #[serde(default)]
@@ -75,6 +82,8 @@ pub struct BedrockCapabilities {
     pub supports_tool_search: bool,
     #[serde(default)]
     pub supports_per_turn_control: bool,
+    #[serde(default)]
+    pub supports_per_turn_effort: bool,
     #[serde(default)]
     pub supports_server_side_fallback: bool,
     #[serde(default)]
@@ -111,14 +120,17 @@ impl Default for MessagesModelCapabilities {
     fn default() -> Self {
         Self {
             supports_reasoning: false,
+            known_non_reasoning: false,
             supports_adaptive_thinking: false,
             thinking_always_on: false,
+            supports_between_tools_thinking: false,
             thinking_on_by_default: false,
             supports_legacy_thinking: false,
             supports_output_config: false,
             supports_sampling_params: true,
             supports_speed: false,
             supports_mid_conversation_system: false,
+            supports_per_turn_effort: false,
             effort_tiers: SupportedEffortTiers::default(),
             bedrock: BedrockCapabilities::default(),
         }
@@ -183,6 +195,7 @@ pub struct ThinkingContext {
     /// Python's Mantle and Vertex AI routes log why they drop `thinking: {"type": "disabled"}` on
     /// a model that always thinks.
     pub warns_dropped_disabled_thinking: bool,
+    pub keeps_clear_thinking_edits: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessagesTransformContext {
@@ -192,6 +205,7 @@ pub struct MessagesTransformContext {
     pub global_drop_params: bool,
     pub claude_base_model: bool,
     pub keeps_unsigned_thinking: bool,
+    pub caller_final_turn_opens_with_unsigned_thinking: bool,
 }
 impl MessagesTransformContext {
     pub fn new(capabilities: MessagesModelCapabilities, drop_params: bool) -> Self {
@@ -210,12 +224,14 @@ impl MessagesTransformContext {
                 drop_params,
                 keeps_display_updates: false,
                 warns_dropped_disabled_thinking: false,
+                keeps_clear_thinking_edits: false,
             },
             drop_params,
             drops_unsupported_params: false,
             global_drop_params: false,
             claude_base_model: false,
             keeps_unsigned_thinking: false,
+            caller_final_turn_opens_with_unsigned_thinking: false,
         }
     }
 
@@ -225,6 +241,17 @@ impl MessagesTransformContext {
         Self {
             thinking: ThinkingContext {
                 warns_dropped_disabled_thinking: true,
+                ..self.thinking
+            },
+            ..*self
+        }
+    }
+
+    #[must_use]
+    pub fn keeping_clear_thinking_edits(&self) -> Self {
+        Self {
+            thinking: ThinkingContext {
+                keeps_clear_thinking_edits: true,
                 ..self.thinking
             },
             ..*self

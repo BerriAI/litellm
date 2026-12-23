@@ -3,14 +3,15 @@
 from collections.abc import Mapping
 from typing import Final
 
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import ORJSONResponse
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 
 router: Final = APIRouter()
@@ -19,25 +20,25 @@ router: Final = APIRouter()
 @router.post(
     "/v1/search/{search_tool_name}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 @router.post(
     "/search/{search_tool_name}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 @router.post(
     "/v1/search",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 @router.post(
     "/search",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 async def search(
@@ -128,9 +129,12 @@ async def search(
         version,
     )
 
-    # Read request body
-    body: Final = await request.body()
-    data: Final = orjson.loads(body)
+    try:
+        data: Final = meteorjson.loads(await request.body())
+        if not isinstance(data, dict):
+            raise TypeError("search request body must be a JSON object")
+    except (RuntimeError, ValueError, TypeError) as error:
+        raise form_labelled_body_error(request, error) from None
 
     # If search_tool_name is provided in URL path, use it (takes precedence over body)
     if search_tool_name is not None:
@@ -221,13 +225,13 @@ async def search(
 @router.get(
     "/v1/search/tools",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 @router.get(
     "/search/tools",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 async def list_search_tools(

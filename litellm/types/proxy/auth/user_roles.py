@@ -101,6 +101,7 @@ class KeyManagementRoutes(str, enum.Enum):
     KEY_UNBLOCK = "/key/unblock"
     KEY_BULK_UPDATE = "/key/bulk_update"
     TEAM_KEY_BULK_UPDATE = "/team/key/bulk_update"
+    TEAM_KEY_BULK_GENERATE = "/team/key/bulk_generate"
     KEY_RESET_SPEND = "/key/{key_id}/reset_spend"
 
     # Field-level opt-in permission (not a real HTTP route). When present in a

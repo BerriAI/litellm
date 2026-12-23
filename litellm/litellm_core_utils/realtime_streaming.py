@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import functools
+import io
 import json
 import time
 import traceback
@@ -18,18 +19,21 @@ from litellm._logging import redact_internal_details_from_client_message, verbos
 from litellm._uuid import uuid
 from litellm.constants import (
     BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY,
+    REALTIME_GUARDRAIL_EVENT_ID_PREFIX,
     REALTIME_LAZY_SETUP_CONTENT_GRACE_SECONDS,
     REALTIME_LAZY_SETUP_DEADLINE_SECONDS,
     REALTIME_METERED_USAGE_KEY,
+    REALTIME_OPEN_RESPONSE_USAGE_WAIT_SECONDS,
     REALTIME_OVER_LIMIT_USAGE_WAIT_SECONDS,
     REALTIME_OVER_TOKEN_LIMIT_CLOSE_CODE,
     REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
     REALTIME_SESSION_REFUSAL_KEY,
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
 )
-from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
+from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds, realtime_speech_characters
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     decoded_json_object,
@@ -42,6 +46,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.realtime.transcription_protocol import (
     SESSION_UPDATE_EVENT_TYPES,
+    RealtimeClientEventRefusedError,
     RealtimeTranscriptionProtocolError,
 )
 from litellm.llms.base_llm.realtime.transformation import (
@@ -58,7 +63,7 @@ from litellm.types.llms.openai import (
     OpenAIRealtimeTranslationClosedEvent,
     OpenAIRealtimeTranslationDurationUsage,
 )
-from litellm.types.realtime import ALL_DELTA_TYPES
+from litellm.types.realtime import ALL_DELTA_TYPES, RealtimeResponseTypedDict
 
 from .litellm_logging import Logging as LiteLLMLogging
 from .realtime_errors import client_close_code, realtime_error_event, websocket_close_reason
@@ -104,13 +109,21 @@ class BackendClose:
     code: int
     reason: str
     ended_by_token_limit: bool = False
+    refused_request: bool = False
+    upstream_closed: bool = True
 
     @property
     def ended_cleanly(self) -> bool:
         return self.code == 1000 or self.ended_by_token_limit
 
     @property
+    def error_type(self) -> str:
+        return "invalid_request_error" if self.refused_request else "server_error"
+
+    @property
     def message(self) -> str:
+        if self.refused_request or not self.upstream_closed:
+            return self.reason
         if not self.reason:
             return f"upstream websocket closed with code {self.code}"
         return f"upstream websocket closed with code {self.code}: {self.reason}"
@@ -127,6 +140,13 @@ OVER_TOKEN_LIMIT_CLOSE: Final = BackendClose(
     reason="session ended at its token rate limit",
     ended_by_token_limit=True,
 )
+UPSTREAM_RELAY_FAILED_CLOSE: Final = BackendClose(
+    code=1011, reason="proxy failed while relaying the upstream websocket"
+)
+CLIENT_MESSAGE_RELAY_FAILED_CLOSE: Final = BackendClose(
+    code=1011, reason="proxy failed while relaying a client message", upstream_closed=False
+)
+CLIENT_HUNG_UP_CLOSE: Final = BackendClose(code=1000, reason="client disconnected", upstream_closed=False)
 
 
 def backend_close_from(error: "ConnectionClosed") -> BackendClose:
@@ -210,6 +230,13 @@ def _session_update_frame(session: Mapping[str, object]) -> str:
     return json.dumps(frame, default=_SESSION_FIELDS.validate_python)
 
 
+def _spoken_text_item(texts: tuple[str, ...]) -> str:
+    content: Final = tuple({"type": "input_text", "text": text} for text in texts)
+    return json.dumps(
+        {"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": content}}
+    )
+
+
 _HELD_SESSION_UPDATE_TOO_LARGE: Final = RealtimeSessionUpdateRejection(
     code="session_update_too_large",
     message=(
@@ -237,6 +264,23 @@ def _unscreened_audio_error_event(client_event_id: object) -> Mapping[str, objec
     }
 
 
+def _held_spoken_text_too_large_error_event(client_event_id: object) -> Mapping[str, object]:
+    return {
+        "type": "error",
+        "event_id": f"event_{uuid.uuid4()}",
+        "error": {
+            "type": "invalid_request_error",
+            "code": "held_text_too_large",
+            "message": (
+                "The text sent since the last response.create adds up to more than 10 MB, so this item was not "
+                "added. Send response.create to speak the text held so far"
+            ),
+            "param": "item",
+            "event_id": client_event_id if isinstance(client_event_id, str) else None,
+        },
+    }
+
+
 def _decode_json(payload: str) -> object:
     return _DECODED_JSON.validate_python(json.loads(payload))
 
@@ -251,7 +295,6 @@ _GUARDRAIL_TURN_DETECTION_GATE: Final[Mapping[str, object]] = MappingProxyType(
 )
 _EMPTY_SESSION: Final[Mapping[str, object]] = MappingProxyType({})
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
-_GUARDRAIL_EVENT_ID_PREFIX: Final = "litellm_guardrail_"
 
 
 def _json_object(value: object) -> Mapping[str, object] | None:
@@ -350,7 +393,7 @@ def beta_item_to_ga(item: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _guardrail_event_id() -> str:
-    return f"{_GUARDRAIL_EVENT_ID_PREFIX}{uuid.uuid4().hex}"
+    return f"{REALTIME_GUARDRAIL_EVENT_ID_PREFIX}{uuid.uuid4().hex}"
 
 
 def _error_event_id(event: Mapping[str, object]) -> str | None:
@@ -429,7 +472,7 @@ def _translation_audio_bytes_per_second(audio_format: "str | RealtimeAudioFormat
 
 class RealtimeEventNormalizer(Protocol):
     def should_drop(self, event: object) -> bool: ...
-    def normalize(self, event: dict) -> dict: ...
+    def normalize(self, event: dict[str, object]) -> dict[str, object]: ...
     def patch_outgoing_session(self, session: dict[str, object]) -> dict[str, object]: ...
     def gate_turn_detection(self, turn_detection: object, /) -> Mapping[str, object]: ...
     @property
@@ -530,6 +573,7 @@ class RealTimeStreaming:
         listens_only: bool = False,
         lazy_setup_deadline_seconds: float = REALTIME_LAZY_SETUP_DEADLINE_SECONDS,
         lazy_setup_content_grace_seconds: float = REALTIME_LAZY_SETUP_CONTENT_GRACE_SECONDS,
+        open_response_usage_wait_seconds: float = REALTIME_OPEN_RESPONSE_USAGE_WAIT_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         turn_limiters: RealtimeTurnLimiterSource = registered_realtime_turn_limiters,
     ):
@@ -540,10 +584,13 @@ class RealTimeStreaming:
         self._call_closed_at: float | None = None
         self._lazy_setup_deadline: Final = clock() + lazy_setup_deadline_seconds
         self._lazy_setup_content_grace_seconds: Final = lazy_setup_content_grace_seconds
+        self._open_response_usage_wait_seconds: Final = open_response_usage_wait_seconds
+        self._open_response_ids: frozenset[str] = frozenset()
         self._held_client_content: tuple[str, ...] = ()
         self._held_client_content_bytes: int = 0
         self._held_client_content_deadline: float | None = None
         self._awaiting_setup_complete: bool = False
+        self._response_relay_lock: Final = asyncio.Lock()
         self._replay_scope: Final = client_websocket_scope(self.websocket)
         self.backend_ws = backend_ws
         self.logging_obj = logging_obj
@@ -551,6 +598,7 @@ class RealTimeStreaming:
         self.messages: list[object] = []
         self._backend_sent_frames: bool = False
         self._backend_sent_non_error_frames: bool = False
+        self._terminal_error_sent = False
         self._backend_error_before_session: object = None
         self.input_message: dict = {}
         self.input_messages: list[dict[str, str]] = []
@@ -592,6 +640,8 @@ class RealTimeStreaming:
             turn_limiters, user_api_key_dict, logging_obj.model_call_details, model
         )
         self._ended_over_token_limit: bool = False
+        self._client_exit: ClientLoopExit | None = None
+        self._client_closed: bool = False
         self._refused_response_ids: frozenset[str] = frozenset()
         self._refused_item_ids: frozenset[str] = frozenset()
         self._over_limit_usage_wait: asyncio.Task[None] | None = None
@@ -600,6 +650,9 @@ class RealTimeStreaming:
         # When a text message is blocked, hold the guardrail reason so the next
         # response.create can be rewritten to include the failure context.
         self._pending_guardrail_message: str | None = None
+        self._held_spoken_text = io.StringIO()
+        self._held_spoken_text_bytes = 0
+        self._replayed_client_messages: tuple[str, ...] = ()
         # Track whether session.created has already been sent to the client
         # (e.g. synthetic event in deferred setup mode).
         self.session_created_sent_to_client: bool = False
@@ -719,6 +772,8 @@ class RealTimeStreaming:
         if message_fields is not None:
             self._collect_tool_calls_from_response_done(message_fields)
         if not self._should_store_message(message_obj):
+            if message_fields is not None and (characters := realtime_speech_characters(message_fields)):
+                self.messages.append({"type": "response.done", "response": {"usage": {"input_characters": characters}}})
             return
         try:
             fields: Final = decoded_json_object(message_obj)
@@ -1073,6 +1128,7 @@ class RealTimeStreaming:
                 )
             return False
         if self.provider_config:
+            self._record_accepted_session_update(authorized_message)
             transformed: Final = self.provider_config.transform_realtime_request(
                 authorized_message, self.model, self.session_configuration_request
             )
@@ -1127,6 +1183,13 @@ class RealTimeStreaming:
         if self._is_translation_session:
             return await self._enforce_translation_nested_transcription_model(message)
         return message
+
+    def _record_accepted_session_update(self, message: str) -> None:
+        if self.provider_config is None or "session.update" not in message:
+            return
+        session: Final = as_str_mapping((self._session_update_message_obj(message) or {}).get("session"))
+        if session is not None:
+            self.provider_config.record_accepted_session_update(session)
 
     def _session_update_message_obj(self, message: str) -> Mapping[str, object] | None:
         try:
@@ -1214,6 +1277,7 @@ class RealTimeStreaming:
         session: Final = client_event.get("session")
         update: Final = _SESSION_FIELDS.validate_python(session) if isinstance(session, Mapping) else _NO_SESSION_FIELDS
         if self._leaves_applied_setup_unchanged(update):
+            provider_config.record_accepted_session_update(update)
             await self._acknowledge_session_setup(self._applied_session_fields or _NO_SESSION_FIELDS)
             return True
         rejection: Final = provider_config.setup_session_update_rejection(
@@ -1333,8 +1397,15 @@ class RealTimeStreaming:
         so the gate only opens once nothing is left to send."""
         while self._held_client_content:
             for message in self._take_held_client_content():
-                await self._forward_to_backend(message)
+                await self._forward_unless_refused(message)
         self._awaiting_setup_complete = False
+
+    async def _forward_unless_refused(self, message: str) -> bool:
+        try:
+            return await self._forward_to_backend(message)
+        except RealtimeClientEventRefusedError as e:
+            await self.websocket.send_text(realtime_error_event(str(e), error_type="invalid_request_error"))
+            return False
 
     def _take_held_client_content(self) -> Sequence[str]:
         held: Final = self._collapse_buffered_audio_messages(list(self._held_client_content))
@@ -1349,7 +1420,17 @@ class RealTimeStreaming:
         self._held_client_content_bytes = 0
         self._held_client_content_deadline = None
         for message in held:
-            await self._send_to_backend(message)
+            await self._send_client_message_to_backend(message)
+
+    async def _send_client_message_to_backend(self, message: str) -> bool:
+        try:
+            return await self._send_to_backend(message)
+        except RealtimeTranscriptionProtocolError as e:
+            await self.websocket.send_text(realtime_error_event(str(e), error_type="invalid_request_error"))
+            if self._uses_deferred_backend_setup() and not isinstance(e, RealtimeClientEventRefusedError):
+                await self._close_client(CLIENT_MESSAGE_RELAY_FAILED_CLOSE, notify=False)
+                raise
+            return False
 
     def _setup_deadline(self) -> float:
         content_deadline: Final = self._held_client_content_deadline
@@ -1546,7 +1627,7 @@ class RealTimeStreaming:
         self._pending_messages_byte_total = 0
         for idx, message in enumerate(pending):
             try:
-                await self._send_to_backend(message)
+                await self._send_client_message_to_backend(message)
             except Exception as e:
                 unsent = pending[idx:]
                 self._pending_messages_until_setup = unsent + self._pending_messages_until_setup
@@ -1567,7 +1648,7 @@ class RealTimeStreaming:
             return self._event_normalizer.should_drop(event)
         return False
 
-    def _normalize_event_for_ga_client(self, event: dict) -> dict[str, object]:
+    def _normalize_event_for_ga_client(self, event: dict[str, object]) -> dict[str, object]:
         """Apply per-provider GA normalization before forwarding to clients."""
         if self._event_normalizer is not None:
             return self._event_normalizer.normalize(event)
@@ -1589,10 +1670,11 @@ class RealTimeStreaming:
         return event
 
     async def _send_event_to_client(self, event: object, event_str: str) -> bool:
-        if self._should_drop_event_from_client(event):
+        if self._client_closed or self._should_drop_event_from_client(event):
             return False
-        if isinstance(event, dict):
-            event = self._without_refused_turn_output(self._normalize_event_for_ga_client(event))
+        fields: Final = as_str_mapping(event)
+        if isinstance(fields, dict):
+            event = self._without_refused_turn_output(self._normalize_event_for_ga_client(fields))
             event_str = json.dumps(event)
         if self._client_wants_beta and isinstance(event, dict):
             try:
@@ -1636,7 +1718,9 @@ class RealTimeStreaming:
 
     def _make_disable_auto_response_message(self) -> str:
         """Return a session.update that disables VAD auto-response."""
-        return json.dumps(self._make_turn_detection_update(self._gate_turn_detection(None)))
+        return json.dumps(
+            {**self._make_turn_detection_update(self._gate_turn_detection(None)), "event_id": _guardrail_event_id()}
+        )
 
     async def _send_guardrail_cancel(self, response_id: str | None = None) -> bool:
         event_id: Final = _guardrail_event_id()
@@ -1657,6 +1741,9 @@ class RealTimeStreaming:
         if self.provider_config is None:
             return client_event.get("type") == "response.create"
         return self.provider_config.client_event_starts_response(client_event)
+
+    def _client_event_ends_turn(self, client_event: Mapping[str, object]) -> bool:
+        return self.provider_config is None or self.provider_config.client_event_ends_turn(client_event)
 
     async def _send_proxy_response_create(self, events: Sequence[str]) -> None:
         if await self._refuses_turn_over_token_limit():
@@ -1770,7 +1857,7 @@ class RealTimeStreaming:
         return True
 
     async def _send_blocked_turn_to_backend(self, pre_block_backend_message: str | None, item_id: str | None) -> None:
-        if pre_block_backend_message is None and self._is_transcription_session:
+        if pre_block_backend_message is None and not self._has_assistant_turn:
             return
         await self._send_setup_before_content("conversation.item.create")
         # Deliver any caller-supplied backend message FIRST so that
@@ -1780,7 +1867,7 @@ class RealTimeStreaming:
         # clientContent / cancel messages are sent.
         if pre_block_backend_message is not None:
             await self._send_to_backend(pre_block_backend_message)
-        if not self._is_transcription_session:
+        if self._has_assistant_turn:
             await self._withdraw_blocked_turn(item_id)
 
     async def _withdraw_blocked_turn(self, item_id: str | None) -> None:
@@ -1865,12 +1952,20 @@ class RealTimeStreaming:
 
         return self._has_realtime_guardrails_for_event_hooks([GuardrailEventHooks.realtime_input_transcription])
 
+    @property
+    def _has_assistant_turn(self) -> bool:
+        return not self._is_transcription_session and (
+            self.provider_config is None or self.provider_config.has_assistant_turn()
+        )
+
+    @property
+    def _ends_sessions_with_normal_close(self) -> bool:
+        return self.provider_config is not None and self.provider_config.ends_sessions_with_normal_close()
+
     def _should_disable_vad_auto_response(self) -> bool:
         """Transcription and translation sessions have no assistant turn to gate and reject realtime session updates."""
         return (
-            not self._is_transcription_session
-            and not self._is_translation_session
-            and self._has_audio_transcription_guardrails()
+            self._has_assistant_turn and not self._is_translation_session and self._has_audio_transcription_guardrails()
         )
 
     def _refuses_unscreened_audio(self, msg_type: object) -> bool:
@@ -1914,6 +2009,40 @@ class RealTimeStreaming:
         ):
             raise TypeError(f"Realtime guardrails cannot screen a {type(transcript).__name__} transcript")
         return False
+
+    def _spoken_text_to_hold(self, guarded_item: RealtimeGuardedItem | None) -> tuple[str, ...] | None:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        if not isinstance(guarded_item, RealtimeMessageText) or guarded_item.role != "user":
+            return None
+        if self._is_transcription_session or self._has_assistant_turn:
+            return None
+        screening: Final = realtime_screening_guardrails(
+            "user", (GuardrailEventHooks.pre_call,), {**self.request_data, "stream": True}, self._guardrail_callbacks()
+        )
+        return guarded_item.texts if screening else None
+
+    async def _hold_spoken_text(self, spoken_text: tuple[str, ...], client_event_id: object) -> None:
+        text: Final = "".join(spoken_text)
+        held_bytes: Final = self._held_spoken_text_bytes + len(text.encode("utf-8"))
+        if held_bytes > RealTimeStreaming._MAX_BUFFERED_BYTES:
+            await self.websocket.send_text(json.dumps(_held_spoken_text_too_large_error_event(client_event_id)))
+            return
+        self._held_spoken_text.write(text)
+        self._held_spoken_text_bytes = held_bytes
+
+    async def _screen_held_spoken_texts(self) -> tuple[str, ...] | None:
+        held: Final = (self._held_spoken_text.getvalue(),)
+        self._held_spoken_text = io.StringIO()
+        self._held_spoken_text_bytes = 0
+        match await self._screen_client_item(RealtimeMessageText(role="user", texts=held)):
+            case RealtimeGuardrailBlock():
+                self._pending_guardrail_message = held[0]
+                return None
+            case RealtimeGuardrailRewrite(texts=masked):
+                return masked
+            case None:
+                return held
 
     async def _screen_client_item(self, guarded_item: RealtimeGuardedItem | None) -> RealtimeGuardrailVerdict:
         from litellm.types.guardrails import GuardrailEventHooks
@@ -1968,21 +2097,22 @@ class RealTimeStreaming:
         )
         if not isinstance(block, RealtimeGuardrailBlock):
             return block
-        await self._send_blocked_turn_to_backend(pre_block_backend_message, item_id)
-        await self.websocket.send_text(guardrail_violation_error_event(block.message))
-        if not self._is_transcription_session:
-            await self._send_proxy_response_create(guardrail_voice_prompt_events(block.message))
-
         self._violation_count += 1
-        if block.ends_session(self._violation_count):
-            verbose_logger.warning("[realtime guardrail] ending session after violation %d", self._violation_count)
-            await self.backend_ws.close()
-
         verbose_logger.warning(
             "[realtime guardrail] BLOCKED transcript (violation %d): %r",
             self._violation_count,
             " ".join(texts)[:80],
         )
+        try:
+            await self._send_blocked_turn_to_backend(pre_block_backend_message, item_id)
+        finally:
+            await self.websocket.send_text(guardrail_violation_error_event(block.message))
+        if self._has_assistant_turn:
+            await self._send_proxy_response_create(guardrail_voice_prompt_events(block.message))
+
+        if block.ends_session(self._violation_count):
+            verbose_logger.warning("[realtime guardrail] ending session after violation %d", self._violation_count)
+            await self.backend_ws.close()
         return block
 
     async def _handle_provider_config_message(self, raw_response: str) -> None:
@@ -1990,21 +2120,47 @@ class RealTimeStreaming:
         provider_config: Final = self.provider_config
         if provider_config is None:
             raise RuntimeError("Provider response handling requires a provider configuration")
-        returned_object: Final = provider_config.transform_realtime_response(
-            raw_response,
-            self.model,
-            self.logging_obj,
-            realtime_response_transform_input={
-                "session_configuration_request": self.session_configuration_request,
-                "current_output_item_id": self.current_output_item_id,
-                "current_response_id": self.current_response_id,
-                "current_delta_chunks": self.current_delta_chunks,
-                "current_conversation_id": self.current_conversation_id,
-                "current_item_chunks": self.current_item_chunks,
-                "current_delta_type": self.current_delta_type,
-            },
-        )
+        async with self._response_relay_lock:
+            returned_object: Final = provider_config.transform_realtime_response(
+                raw_response,
+                self.model,
+                self.logging_obj,
+                realtime_response_transform_input={
+                    "session_configuration_request": self.session_configuration_request,
+                    "current_output_item_id": self.current_output_item_id,
+                    "current_response_id": self.current_response_id,
+                    "current_delta_chunks": self.current_delta_chunks,
+                    "current_conversation_id": self.current_conversation_id,
+                    "current_item_chunks": self.current_item_chunks,
+                    "current_delta_type": self.current_delta_type,
+                },
+            )
+            await self._relay_transformed_response(returned_object)
 
+    async def _cancelled_response_locally(self, message: str) -> bool:
+        provider_config: Final = self.provider_config
+        if provider_config is None or not provider_config.cancels_responses_locally():
+            return False
+        requested_response_id: Final = _decode_json_object(message).get("response_id")
+        async with self._response_relay_lock:
+            returned_object: Final = provider_config.cancel_response_locally(
+                {
+                    "session_configuration_request": self.session_configuration_request,
+                    "current_output_item_id": self.current_output_item_id,
+                    "current_response_id": self.current_response_id,
+                    "current_delta_chunks": self.current_delta_chunks,
+                    "current_conversation_id": self.current_conversation_id,
+                    "current_item_chunks": self.current_item_chunks,
+                    "current_delta_type": self.current_delta_type,
+                },
+                requested_response_id if isinstance(requested_response_id, str) else None,
+            )
+            if returned_object is None:
+                return False
+            await self._relay_transformed_response(returned_object)
+            return True
+
+    async def _relay_transformed_response(self, returned_object: RealtimeResponseTypedDict) -> None:
         transformed_response: Final = returned_object["response"]
         self.current_output_item_id = returned_object["current_output_item_id"]
         self.current_response_id = returned_object["current_response_id"]
@@ -2014,7 +2170,7 @@ class RealTimeStreaming:
         self.current_delta_type = returned_object["current_delta_type"]
         self.session_configuration_request = returned_object["session_configuration_request"]
         events: Final = transformed_response if isinstance(transformed_response, list) else [transformed_response]
-        logged_before_send: Final = self._log_transcriptions_before_sending(events)
+        logged_before_send: Final = self._log_audio_usage_before_sending(events)
         for index, event in enumerate(events):
             if await self._dropped_after_token_limit_end(
                 event, logged=index in logged_before_send
@@ -2069,26 +2225,32 @@ class RealTimeStreaming:
                     await self._send_proxy_response_create((json.dumps({"type": "response.create"}),))
                 continue
             ## LOGGING
-            self.store_message(event_str)
+            if index not in logged_before_send:
+                self.store_message(event_str)
             await self._charge_finished_turn(event)
-            await self._send_event_to_client(event, event_str)
+            if await self._send_event_to_client(event, event_str) and returned_object.get("terminal_error"):
+                self._terminal_error_sent = True
 
-    def _log_transcriptions_before_sending(self, events: Sequence[object]) -> frozenset[int]:
+    def _log_audio_usage_before_sending(self, events: Sequence[object]) -> frozenset[int]:
         if self._ended_over_token_limit:
             return frozenset()
         mappings: Final = tuple((index, as_str_mapping(event)) for index, event in enumerate(events))
-        transcriptions: Final = tuple(
+        billable: Final = tuple(
             (index, event)
             for index, event in mappings
             if event is not None
-            and event.get("type") == "conversation.item.input_audio_transcription.completed"
+            and (
+                event.get("type") == "conversation.item.input_audio_transcription.completed"
+                or realtime_speech_characters(event) > 0
+            )
             and not self._should_drop_event_from_client(event)
         )
-        for _, transcription in transcriptions:
-            self._collect_user_input_from_backend_event(transcription)
-            self.store_message(dict(transcription))
-            self._capture_transcription_usage(transcription)
-        return frozenset(index for index, _ in transcriptions)
+        for _, event in billable:
+            self.store_message(dict(event))
+            if event.get("type") == "conversation.item.input_audio_transcription.completed":
+                self._collect_user_input_from_backend_event(event)
+                self._capture_transcription_usage(event)
+        return frozenset(index for index, _ in billable)
 
     async def _complete_deferred_backend_setup(self) -> None:
         if not self._uses_deferred_backend_setup() or self._backend_setup_complete:
@@ -2159,10 +2321,7 @@ class RealTimeStreaming:
 
     async def _relay_backend_messages(self) -> NoReturn:
         while True:
-            try:
-                received = await self.backend_ws.recv(decode=False)
-            except TypeError:
-                received = await self.backend_ws.recv()
+            received = await self._receive_backend_frame()
             self._backend_sent_frames = True
 
             if (raw_response := self._decoded_backend_frame(received)) is None:
@@ -2181,6 +2340,7 @@ class RealTimeStreaming:
                 if event is None:
                     await self._forward_unparsed_backend_frame(raw_response)
                     continue
+                self._track_open_response(event)
 
                 if self._should_drop_event_from_client(event):
                     continue
@@ -2222,13 +2382,104 @@ class RealTimeStreaming:
         elif not self._backend_sent_non_error_frames and self._backend_error_before_session is None:
             self._backend_error_before_session = event.get("error")
 
+    def _track_open_response(self, event: Mapping[str, object]) -> None:
+        response_id: Final = realtime_response_id(event)
+        if response_id is None:
+            return
+        if event.get("type") == "response.created":
+            self._open_response_ids = self._open_response_ids | {response_id}
+        elif event.get("type") == "response.done":
+            self._open_response_ids = self._open_response_ids - {response_id}
+
+    async def _receive_backend_frame(self) -> str | bytes:
+        try:
+            return await self.backend_ws.recv(decode=False)
+        except TypeError:
+            return await self.backend_ws.recv()
+
+    async def _record_open_response_end(self) -> None:
+        received: Final = self._decoded_backend_frame(await self._receive_backend_frame())
+        event: Final = None if received is None else self._parse_backend_event(received)
+        if event is None:
+            return
+        open_before: Final = self._open_response_ids
+        self._track_open_response(event)
+        for response_id in self._open_response_ids - open_before:
+            await self._send_guardrail_cancel(response_id)
+        if event.get("type") != "response.done":
+            return
+        normalized: Final = self._normalize_event_for_ga_client(event)
+        self.store_message(normalized)
+        await self._charge_finished_turn(normalized)
+
+    async def _cancel_and_record_open_responses(self) -> None:
+        for response_id in self._open_response_ids:
+            await self._send_guardrail_cancel(response_id)
+        while self._open_response_ids:
+            await self._record_open_response_end()
+
+    async def _release_parallel_slot_before_usage_wait(self) -> None:
+        if self._turn_limits is None or not await self._turn_limits.release_session_slot():
+            return
+        self.logging_obj.model_call_details[REALTIME_SESSION_SLOT_RELEASED_KEY] = True
+
+    @property
+    def _waits_for_cut_off_usage(self) -> bool:
+        return not self._listens_only and self._usage_meter is None and self._open_response_usage_wait_seconds > 0
+
+    async def _settle_open_responses(self) -> None:
+        import websockets
+
+        if not self._open_response_ids or not self._waits_for_cut_off_usage:
+            return
+        await self._release_parallel_slot_before_usage_wait()
+        try:
+            await asyncio.wait_for(self._cancel_and_record_open_responses(), self._open_response_usage_wait_seconds)
+        except asyncio.TimeoutError:
+            verbose_logger.warning(
+                "Realtime session %s (%s): the provider did not report usage for %d cut-off response(s) within %s s, "
+                "so the session is logged without it",
+                self.logging_obj.model_call_details.get("litellm_call_id"),
+                self.model,
+                len(self._open_response_ids),
+                self._open_response_usage_wait_seconds,
+            )
+        except websockets.exceptions.ConnectionClosed as e:
+            verbose_logger.warning(
+                "Realtime session %s (%s): the provider closed the connection before reporting usage for %d "
+                "cut-off response(s), so the session is logged without it: %r",
+                self.logging_obj.model_call_details.get("litellm_call_id"),
+                self.model,
+                len(self._open_response_ids),
+                e,
+            )
+
+    async def _settle_open_responses_then_end_session(self, transport_refusal: Exception | None) -> None:
+        try:
+            if self._client_exit is ClientLoopExit.RELAY_FAILED:
+                await self._close_client(CLIENT_MESSAGE_RELAY_FAILED_CLOSE)
+            await self._settle_open_responses()
+        finally:
+            await self._end_backend_session(transport_refusal)
+
+    async def _end_backend_session_after_open_responses(self, transport_refusal: Exception | None) -> None:
+        ending: Final = asyncio.ensure_future(self._settle_open_responses_then_end_session(transport_refusal))
+        try:
+            await asyncio.shield(ending)
+        except asyncio.CancelledError:
+            await ending
+            raise
+
     async def backend_to_client_send_messages(self) -> BackendClose:
         import websockets
+        from starlette.websockets import WebSocketDisconnect
 
         try:
             await self._relay_backend_messages()
         except websockets.exceptions.ConnectionClosed as e:
-            if self._listens_only:
+            if isinstance(e, websockets.exceptions.ConnectionClosedOK) and self._ends_sessions_with_normal_close:
+                verbose_logger.debug("Realtime backend closed normally - %s", e)
+            elif self._listens_only:
                 verbose_logger.warning("The provider closed the connection the proxy listens to a call on - %s", e)
             else:
                 verbose_logger.exception("Connection closed in backend to client send messages - %s", e)
@@ -2236,12 +2487,26 @@ class RealTimeStreaming:
             await self._end_backend_session(self._upstream_refusal(e) if self._backend_refused_session(close) else None)
             return OVER_TOKEN_LIMIT_CLOSE if self._ended_over_token_limit else close
         except asyncio.CancelledError:
-            await self._end_backend_session(self._refusal_before_relay_ended())
+            await (
+                self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
+                if self._client_exit in (ClientLoopExit.CLIENT_DISCONNECTED, ClientLoopExit.RELAY_FAILED)
+                else self._end_backend_session(self._refusal_before_relay_ended())
+            )
             raise
+        except RealtimeTranscriptionProtocolError as e:
+            verbose_logger.warning("Ended a realtime session the provider cannot serve as asked: %s", e)
+            await self._end_backend_session(self._refusal_before_relay_ended())
+            return BackendClose(code=1008, reason=str(e), refused_request=True)
+        except WebSocketDisconnect as e:
+            verbose_logger.debug("Client disconnected while the proxy relayed a provider event: %s", e)
+            await self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
+            return CLIENT_HUNG_UP_CLOSE
         except Exception as e:
             verbose_logger.exception("Error in backend to client send messages: %s", e)
-            await self._end_backend_session(self._refusal_before_relay_ended())
-            return BackendClose(code=1011, reason="proxy failed while relaying the upstream websocket")
+            self.logging_obj.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] = True
+            await self._close_client(UPSTREAM_RELAY_FAILED_CLOSE)
+            await self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
+            return UPSTREAM_RELAY_FAILED_CLOSE
 
     def _backend_refused_session(self, close: BackendClose) -> bool:
         heard_nothing: Final = self._listens_only and self._is_translation_session and not self._backend_sent_frames
@@ -2535,15 +2800,24 @@ class RealTimeStreaming:
             verbose_logger.debug("Client disconnected: %s", e)
             return None
 
+    async def _next_client_message(self) -> tuple[str | None, bool]:
+        replayed: Final = self._replayed_client_messages
+        if not replayed:
+            return await self._receive_client_message_before_setup_deadline(), False
+        self._replayed_client_messages = replayed[1:]
+        return replayed[0], True
+
     async def client_ack_messages(self) -> ClientLoopExit:
         import websockets
 
         client_event: Mapping[str, object]
         try:
             while True:
-                message = await self._receive_client_message_before_setup_deadline()
+                message, replayed = await self._next_client_message()
                 if message is None:
                     return ClientLoopExit.CLIENT_DISCONNECTED
+                if not replayed and self.provider_config is not None:
+                    self.provider_config.note_client_message()
 
                 ## GUARDRAIL: intercept conversation.item.create for text-based injection.
                 guardrail_turn_detection_injected = False
@@ -2556,7 +2830,19 @@ class RealTimeStreaming:
                     if msg_type == "conversation.item.create":
                         self._pending_guardrail_message = None
 
-                    match await self._screen_client_item(guarded_item := realtime_guarded_item(client_event)):
+                    guarded_item = realtime_guarded_item(client_event)
+                    if not replayed and (spoken_text := self._spoken_text_to_hold(guarded_item)) is not None:
+                        await self._hold_spoken_text(spoken_text, client_event.get("event_id"))
+                        continue
+                    if (
+                        self._held_spoken_text_bytes
+                        and self._client_event_ends_turn(client_event)
+                        and (screened_text := await self._screen_held_spoken_texts()) is not None
+                    ):
+                        self._replayed_client_messages = (_spoken_text_item(screened_text), message)
+                        continue
+
+                    match None if replayed else await self._screen_client_item(guarded_item):
                         case RealtimeGuardrailBlock():
                             if isinstance(guarded_item, RealtimeMessageText):
                                 self._pending_guardrail_message = " ".join(guarded_item.texts)
@@ -2741,15 +3027,11 @@ class RealTimeStreaming:
                     if self._pending_messages_until_setup:
                         await self._send_held_session_update_as_setup()
                     continue
+                if msg_type == "response.cancel" and await self._cancelled_response_locally(message):
+                    continue
                 if msg_type in RealTimeStreaming._CLIENT_CONTENT_TYPES:
                     await self._send_setup_before_content(msg_type)
-                try:
-                    sent = await self._send_to_backend(message)
-                except RealtimeTranscriptionProtocolError as e:
-                    await self.websocket.send_text(realtime_error_event(str(e), error_type="invalid_request_error"))
-                    if self._uses_deferred_backend_setup():
-                        raise
-                    continue
+                sent = await self._send_client_message_to_backend(message)
                 if guardrail_turn_detection_injected and sent:
                     self._guardrail_turn_detection_update_sent = True
 
@@ -2775,6 +3057,7 @@ class RealTimeStreaming:
                 await forward_task
                 return
             client_exit: Final = client_task.result() if client_task.done() else None
+            self._client_exit = client_exit
             if client_exit is ClientLoopExit.RELAY_FAILED and self.logging_obj:
                 self.logging_obj.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] = True
             if client_exit in (ClientLoopExit.CLIENT_DISCONNECTED, ClientLoopExit.RELAY_FAILED):
@@ -2782,18 +3065,21 @@ class RealTimeStreaming:
             close: Final = await forward_task
             if not close.ended_cleanly and self.logging_obj:
                 self.logging_obj.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] = True
-            await self._close_client(close)
+            await self._close_client(close, notify=not self._terminal_error_sent)
         finally:
             forward_task.cancel()
             client_task.cancel()
             await asyncio.gather(forward_task, client_task, return_exceptions=True)
 
-    async def _close_client(self, close: BackendClose) -> None:
+    async def _close_client(self, close: BackendClose, notify: bool = True) -> None:
+        if self._client_closed:
+            return
+        self._client_closed = True
         redacted_message: Final = redact_internal_details_from_client_message(close.message)
         redacted_reason: Final = redact_internal_details_from_client_message(close.reason)
         try:
-            if not close.ended_cleanly:
-                await self.websocket.send_text(realtime_error_event(redacted_message, error_type="server_error"))
+            if notify and not close.ended_cleanly:
+                await self.websocket.send_text(realtime_error_event(redacted_message, error_type=close.error_type))
             await self.websocket.close(
                 code=client_close_code(close.code),
                 reason=websocket_close_reason(redacted_reason, fallback=redacted_message),
@@ -2802,6 +3088,6 @@ class RealTimeStreaming:
             verbose_logger.debug("Could not relay the upstream close to the client: %s", e)
 
 
-def client_sent_openai_beta_realtime_header(websocket: ScopedWebSocket) -> bool:
+def client_sent_openai_beta_realtime_header(websocket: object) -> bool:
     """True when the client WebSocket includes ``OpenAI-Beta: realtime=v1``."""
     return RealTimeStreaming.detect_beta_header(websocket)

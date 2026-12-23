@@ -36,6 +36,7 @@ export const CALLBACK_CONFIGS: CallbackConfig[] = [
     dynamic_params: {
       arize_api_key: "password",
       arize_space_id: "password",
+      arize_project_name: "text",
       arize_success_sampling_rate: "number",
       arize_error_sampling_rate: "number",
       arize_otlp_protocol: "select",
@@ -43,7 +44,7 @@ export const CALLBACK_CONFIGS: CallbackConfig[] = [
     dynamic_param_options: {
       arize_otlp_protocol: ["grpc", "http/protobuf"],
     },
-    success_event_params: ["arize_otlp_protocol"],
+    success_event_params: ["arize_otlp_protocol", "arize_project_name"],
     descriptionKey: "callbackInfo.descriptions.arize",
   },
   {

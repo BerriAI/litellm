@@ -2,6 +2,7 @@
 CRUD endpoints for storing reusable credentials.
 """
 
+import asyncio
 import time
 import unicodedata
 from collections.abc import Mapping
@@ -24,7 +25,7 @@ from litellm.constants import (
     GITHUB_COPILOT_PER_USER_AUTH_TYPE,
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
-from litellm.litellm_core_utils.litellm_logging import get_masked_values, has_sensitive_keyword
+from litellm.litellm_core_utils.litellm_logging import get_masked_values, has_sensitive_keyword, is_masked_value
 from litellm.llms.anthropic.wif import (
     ExportedJwks,
     NotAnInternalIssuerCredential,
@@ -33,6 +34,7 @@ from litellm.llms.anthropic.wif import (
 )
 from litellm.models.credentials import (
     CredentialView,
+    ResolvedCredentialItem,
     UpdateCredentialItem,
     UserConnectionDeleteResponse,
     UserConnectionFlowHandle,
@@ -52,8 +54,10 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.credential_hydration import (
     decrypted_credential,
+    environment_reference,
     hydrate_named_credential_authoritative,
     named_credential_wif_fields,
+    resolved_credential,
     stored_credential_provider,
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
@@ -61,6 +65,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import handle_exception_on_proxy, jsonify_object
 from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.credentials_repository import CredentialsRepository
@@ -88,7 +93,6 @@ _DISPLAY_NAME_MAX_LENGTH: Final = 255
 _DISPLAY_NAME_FORBIDDEN_CATEGORIES: Final = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _MASK_UNMASKED_LENGTH: Final = 4
 _MASK_ASTERISKS: Final = 4
-_SHORT_SECRET_MASK: Final = "*****"
 _MASKED_READ_BACK_DEPTH: Final = 20
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
@@ -150,6 +154,25 @@ def _reject_non_admin_wif_fields(
     )
 
 
+def _reject_non_admin_environment_references(
+    values: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    """An ``os.environ/`` reference makes the proxy read one of its own secrets, and a credential's other values
+    decide where that secret is sent. Only proxy admins may write one, or edit a credential that holds one.
+    """
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    referenced: Final = next((key for key, value in values.items() if environment_reference(key, value)), None)
+    if referenced is not None:
+        raise ProxyException(
+            message=f"Only proxy admins can write a credential with an os.environ/ reference ({referenced!r}).",
+            type=ProxyErrorTypes.auth_error.value,
+            code=status.HTTP_403_FORBIDDEN,
+            param=referenced,
+        )
+
+
 def _incoming_wif_fields(incoming_values: Mapping[str, object], credential: UpdateCredentialItem) -> tuple[str, ...]:
     """WIF fields the request touches: the ones its values set (to any value, ``None`` included,
     since the key alone is what the federation resolver reacts to), whether the caller sent them
@@ -190,7 +213,7 @@ def _without_null_values(credential_values: Mapping[str, object]) -> dict[str, o
     return {key: value for key, value in credential_values.items() if value is not None}
 
 
-def _sync_in_memory_credential(credential: CredentialItem, credential_name: str) -> None:
+async def _sync_in_memory_credential(credential: CredentialItem, credential_name: str) -> None:
     """Mirror a DB credential update into the in-memory ``credential_list`` used by request-time
     resolution; a no-op if the credential isn't loaded in memory (e.g. proxy restarted since boot).
     """
@@ -203,7 +226,7 @@ def _sync_in_memory_credential(credential: CredentialItem, credential_name: str)
     if existing_in_memory is None:
         return
 
-    in_memory_values: Final = dict(existing_in_memory.credential_values or {})
+    in_memory_values: Final = dict(existing_in_memory.written_values)
     if credential.credential_values:
         in_memory_values.update(_without_null_values(credential.credential_values))
     for key in credential.credential_values_to_delete or ():
@@ -217,7 +240,7 @@ def _sync_in_memory_credential(credential: CredentialItem, credential_name: str)
         credential_values=in_memory_values,
         credential_info=in_memory_info,
     )
-    CredentialAccessor.upsert_credentials([updated_in_memory])
+    CredentialAccessor.upsert_credentials([await asyncio.to_thread(resolved_credential, updated_in_memory)])
 
 
 class CredentialHelperUtils:
@@ -265,6 +288,18 @@ def _normalized_display_name(display_name: str | None) -> str | None:
             type=ProxyErrorTypes.validation_error.value,
             code=status.HTTP_400_BAD_REQUEST,
             param="display_name",
+        )
+    return trimmed
+
+
+def _normalized_credential_name(credential_name: str) -> str:
+    trimmed: Final = credential_name.strip()
+    if not trimmed:
+        raise ProxyException(
+            message="credential_name cannot be blank.",
+            type=ProxyErrorTypes.validation_error.value,
+            code=status.HTTP_400_BAD_REQUEST,
+            param="credential_name",
         )
     return trimmed
 
@@ -317,6 +352,14 @@ def get_llm_router() -> litellm.Router | None:
     return llm_router
 
 
+def _as_written(credential_name: str | None, credential_values: Mapping[str, object]) -> Mapping[str, object]:
+    """A deployment's credential values with the ``os.environ/`` references its named credential holds put back."""
+    named: Final = None if credential_name is None else CredentialAccessor.find_credential(credential_name)
+    if not isinstance(named, ResolvedCredentialItem):
+        return credential_values
+    return MappingProxyType({**credential_values, **named.references})
+
+
 def _resolve_deployment_credentials(llm_router: litellm.Router | None, model_id: str) -> Mapping[str, object]:
     if llm_router is None:
         raise HTTPException(
@@ -324,12 +367,15 @@ def _resolve_deployment_credentials(llm_router: litellm.Router | None, model_id:
             detail="LLM router not found. Please ensure you have a valid router instance.",
         )
     registry: Final = llm_router.registry()
-    if registry.deployment(model_id) is None:
+    deployment: Final = registry.deployment(model_id)
+    if deployment is None:
         raise HTTPException(status_code=404, detail="Model not found")
     credential_values: Final = registry.credentials(model_id)
     if credential_values is None:
         raise HTTPException(status_code=404, detail="Model not found")
-    return _CREDENTIAL_DICT_ADAPTER.validate_python(credential_values)
+    return _CREDENTIAL_DICT_ADAPTER.validate_python(
+        _as_written(deployment.litellm_params.litellm_credential_name, credential_values)
+    )
 
 
 @router.post(
@@ -353,6 +399,7 @@ async def create_credential(
     from litellm.proxy.proxy_server import DB_RECONCILE_LOCK, prisma_client
 
     try:
+        credential_name: Final = _normalized_credential_name(credential.credential_name)
         if prisma_client is None:
             raise HTTPException(
                 status_code=500,
@@ -376,14 +423,15 @@ async def create_credential(
             credential_info,
         )
         _reject_non_admin_wif_fields(server_owned_wif_fields_written(copilot_values), user_api_key_dict)
+        _reject_non_admin_environment_references(copilot_values, user_api_key_dict)
         normalized_values: Final = _without_keys(copilot_values, blank_app_fields(copilot_values))
         _validate_github_app_values(normalized_values)
         _reject_non_admin_wif_fields(
-            await named_credential_wif_fields(credential.credential_name, prisma_client), user_api_key_dict
+            await named_credential_wif_fields(credential_name, prisma_client), user_api_key_dict
         )
-        _reject_config_defined_name(credential.credential_name)
+        _reject_config_defined_name(credential_name)
         processed_credential: Final = CredentialItem(
-            credential_name=credential.credential_name,
+            credential_name=credential_name,
             display_name=_normalized_display_name(credential.display_name),
             credential_values=_without_null_values(normalized_values),
             credential_info=credential_info,
@@ -393,6 +441,7 @@ async def create_credential(
         credentials_dict_jsonified: Final = cast(  # cast-ok: deep-copies a model_dump, so keys are str
             "dict[str, object]", jsonify_object(credentials_dict)
         )
+        loaded_credential: Final = await asyncio.to_thread(resolved_credential, processed_credential)
         async with DB_RECONCILE_LOCK:
             try:
                 await CredentialsRepository(prisma_client).create(
@@ -405,10 +454,10 @@ async def create_credential(
             except Exception as e:
                 if not is_unique_violation(e):
                     raise
-                raise HTTPException(status_code=409, detail=_credential_exists_detail(credential.credential_name))
+                raise HTTPException(status_code=409, detail=_credential_exists_detail(credential_name))
 
             ## ADD TO LITELLM ##
-            CredentialAccessor.upsert_credentials([processed_credential])
+            CredentialAccessor.upsert_credentials([loaded_credential])
 
         return {"success": True, "message": "Credential created successfully"}
     except Exception as e:
@@ -434,7 +483,7 @@ async def get_credentials(
             _credential_view(
                 credential,
                 get_masked_values(
-                    credential.credential_values,
+                    credential.written_values,
                     unmasked_length=_MASK_UNMASKED_LENGTH,
                     number_of_asterisks=_MASK_ASTERISKS,
                 ),
@@ -467,7 +516,7 @@ async def get_credential_by_name(
                 return _credential_view(
                     credential,
                     get_masked_values(
-                        credential.credential_values,
+                        credential.written_values,
                         unmasked_length=_MASK_UNMASKED_LENGTH,
                         number_of_asterisks=_MASK_ASTERISKS,
                     ),
@@ -568,7 +617,7 @@ async def get_credential_by_model(
         if credential_values is None:
             raise HTTPException(status_code=404, detail="Model not found")
         masked_credential_values: Final = get_masked_values(
-            credential_values,
+            _as_written(model.litellm_params.litellm_credential_name, credential_values),
             unmasked_length=_MASK_UNMASKED_LENGTH,
             number_of_asterisks=_MASK_ASTERISKS,
         )
@@ -615,6 +664,7 @@ def _per_user_credential_names() -> tuple[str, ...]:
 
 @router.get(
     "/credentials/user_connections",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserProviderConnectionsResponse,
@@ -674,6 +724,7 @@ def _decode_flow_handle(flow_handle: str) -> UserConnectionFlowHandle | None:
 
 @router.post(
     "/credentials/{credential_name:path}/user_connection/start",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserConnectionStartResponse,
@@ -722,6 +773,7 @@ async def start_user_connection(
 
 @router.post(
     "/credentials/{credential_name:path}/user_connection/poll",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserConnectionPollResponse,
@@ -808,6 +860,7 @@ async def poll_user_connection(
 
 @router.delete(
     "/credentials/{credential_name:path}/user_connection",
+    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=UserConnectionDeleteResponse,
@@ -957,15 +1010,6 @@ def update_db_credential(
     return merged_credential
 
 
-def _is_masked_read_back(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    if value == _SHORT_SECRET_MASK:
-        return True
-    shown: Final = _MASK_UNMASKED_LENGTH // 2
-    return len(value) == _MASK_UNMASKED_LENGTH + _MASK_ASTERISKS and value[shown:-shown] == "*" * _MASK_ASTERISKS
-
-
 def _as_fields(value: object) -> Mapping[str, object] | None:
     try:
         return _CREDENTIAL_DICT_ADAPTER.validate_python(value, strict=True)
@@ -979,7 +1023,7 @@ def _kept_value(key: str, value: object, stored: Mapping[str, object], depth: in
     fields: Final = _as_fields(value)
     if fields is not None and depth < _MASKED_READ_BACK_DEPTH:
         return key, _without_masked_read_backs(fields, _as_fields(stored.get(key)) or _NO_FIELDS, depth + 1)
-    if not _is_masked_read_back(value):
+    if not is_masked_value(value, _MASK_UNMASKED_LENGTH, _MASK_ASTERISKS):
         return key, value
     if key in stored:
         return key, stored[key]
@@ -1050,6 +1094,8 @@ async def update_credential(
                 decrypted_stored_credential.credential_values
             )
             unmasked_values: Final = _without_masked_read_backs(requested_values, _stored_objects(decrypted_values))
+            _reject_non_admin_environment_references(decrypted_values, user_api_key_dict)
+            _reject_non_admin_environment_references(unmasked_values, user_api_key_dict)
             cleared_app_fields: Final = blank_app_fields(unmasked_values)
             incoming_values: Final = _without_keys(unmasked_values, cleared_app_fields)
             patch: Final = CredentialItem(
@@ -1093,7 +1139,7 @@ async def update_credential(
                 },
             )
             # Sync in-memory credential_list (skip if not in memory - e.g., proxy restarted)
-            _sync_in_memory_credential(normalized_patch, credential_name)
+            await _sync_in_memory_credential(normalized_patch, credential_name)
 
         from litellm.llms.github_copilot.github_host import normalized_github_host
 

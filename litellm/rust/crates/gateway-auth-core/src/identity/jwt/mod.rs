@@ -139,6 +139,7 @@ pub struct Org<R> {
 /// `JWTIdentity`
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClaimIdentity<R> {
+    pub is_proxy_admin: bool,
     pub user_id: Option<String>,
     pub agent_id: Option<String>,
     pub user: Option<R>,

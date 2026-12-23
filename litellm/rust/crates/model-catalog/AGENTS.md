@@ -58,6 +58,8 @@ Catalog errors use one opaque `Error` with typed causes and JSON Pointer accesso
 
 `model_info.rs` holds types only. The functions over it land with its first caller
 
+`listing.rs` reads a row's `litellm_provider` apart. `Listing::provider` is the provider that sells the row, as a call names it, whichever of that provider's lists the cost map put the row on (`vertex_ai-anthropic_models`, `bedrock_converse`). Ask it who sells a row instead of comparing or prefix-matching the raw string, and never write a list's spelling outside that file
+
 `resolve/` holds the catalog's general lookups. Each file is a port of named Python functions and says which. Which rows a call bills, and in which order, is completion_cost's rule and lives in litellm-cost's `candidates`, never here
 
 - `names.rs` builds the seven names `get_model_info` tries for a known provider (`Candidates::potential`)
@@ -111,4 +113,4 @@ A new `N`, image size or resolution in an existing key shape parses with no Rust
 
 `BUNDLED_REGISTRY` embeds the root `model_prices_and_context_window.json`, so the tests over it fail a JSON change with a bad value or a key no type reads
 
-`Catalog::problems` is the one definition of a mergeable cost map. The bundled test asserts it is empty, and the cost map guard workflow runs it on a pull request's JSON through `cargo run --bin check-registry <path>`
+`Catalog::problems` is the one definition of a mergeable cost map. The bundled test asserts it is empty, and the cost map guard workflow runs it on the cost map a pull request would merge into its base branch through `cargo run --bin check-registry <path>`

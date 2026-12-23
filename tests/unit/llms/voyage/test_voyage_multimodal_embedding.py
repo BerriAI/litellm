@@ -74,7 +74,7 @@ class TestVoyageMultimodalEmbeddings:
         assert request["output_dimension"] == 512
         assert request["inputs"][0]["content"][1] == {
             "type": "image_base64",
-            "image_base64": "AAAA",
+            "image_base64": data_uri,
         }
         assert request["inputs"][0]["content"][2] == {
             "type": "image_url",

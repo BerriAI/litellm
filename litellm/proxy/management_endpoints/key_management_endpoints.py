@@ -19,6 +19,7 @@ import re
 import secrets
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain, groupby
@@ -28,6 +29,7 @@ from typing import (
     Annotated,
     Final,
     Literal,
+    NamedTuple,
     Optional,
     Protocol,
     TypeVar,
@@ -36,7 +38,7 @@ from typing import (
 
 import fastapi
 import yaml
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
@@ -51,7 +53,12 @@ from litellm.constants import (
     MINIMUM_CUSTOM_KEY_LENGTH,
     UI_SESSION_TOKEN_TEAM_ID,
 )
-from litellm.integrations.lens.policy import LENS_ENABLED_METADATA_KEY, lens_logging_metadata_error
+from litellm.integrations.lens.policy import (
+    LENS_ENABLED_METADATA_KEY,
+    keeping_lens_switch,
+    lens_logging_metadata_error,
+    lens_switch_changed,
+)
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -85,14 +92,19 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_team_object,
 )
 from litellm.proxy.auth.auth_utils import (
+    BUDGET_THROTTLE_METADATA_KEY,
     abbreviate_api_key,
     enforce_batch_limits_are_admin_only,
+    enforce_budget_throttle_is_admin_only,
     enforce_output_token_estimates_are_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
+    key_config_model_list_denial,
+    parse_key_ip_network,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     evict_and_broadcast,
 )
@@ -180,10 +192,15 @@ from litellm.proxy.management_helpers.access_group_key_sync import (
     sync_key_regeneration_access_group_membership,
     sync_key_update_access_group_membership,
 )
-from litellm.proxy.management_helpers.audit_logs import with_audit_actor
+from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, track_audit_task, with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_windows, build_budget_limits_usage
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.management_helpers.managed_resource_owner_sync import repoint_key_owned_managed_resources
+from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import (
+    GrantedKeyWriter,
+    granted_key_writer,
+    requested_grants,
+)
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     ObjectPermissionUpsert,
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -207,6 +224,7 @@ from litellm.proxy.mcp_server.db import (
 from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
     rotate_sso_identity_assertions_master_key,
 )
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.search_endpoints.search_tool_registry import rotate_search_tools_master_key
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
 from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  # legacy module exports
@@ -235,6 +253,7 @@ from litellm.repositories.budget_limits_repository import (
     rebase_budget_limits_update,
 )
 from litellm.repositories.budget_repository import BudgetRepository
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigParam, ConfigRepository
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.model_repository import ModelRepository
@@ -242,7 +261,6 @@ from litellm.repositories.object_permission_repository import ObjectPermissionRe
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     DeletedVerificationTokenRepository,
-    DeprecatedVerificationTokenRepository,
 )
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -253,15 +271,30 @@ from litellm.router import Router
 from litellm.secret_managers.base_secret_manager import raise_if_unsafe_secret_name
 from litellm.secret_managers.main import get_secret
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.proxy.control_plane.fleet_keys import (
+    FleetKeyLimits,
+    RegionalFleetKey,
+    RegionalFleetKeyPage,
+    RegionalFleetKeyRef,
+    RegionalFleetKeySelector,
+)
 from litellm.types.proxy.management_endpoints.key_management_endpoints import (
+    BULK_GENERATE_TEAM_ID_PLACEHOLDER,
+    BULK_GENERATE_USER_ID_PLACEHOLDER,
+    BulkGeneratedTeamKey,
+    BulkGenerateTeamKeysRequest,
+    BulkGenerateTeamKeysResponse,
     BulkUpdateKeyRequest,
     BulkUpdateKeyResponse,
     BulkUpdateTeamKeysRequest,
     CustomKeyPolicyRequest,
     FailedKeyUpdate,
+    FailedTeamKeyMember,
     KeySearchWhere,
+    SkippedTeamKeyMember,
     SuccessfulKeyUpdate,
 )
+from litellm.types.proxy.management_endpoints.ui_sso import LiteLLM_UpperboundKeyGenerateParams
 from litellm.types.router import Deployment
 from litellm.types.utils import (
     BudgetConfig,
@@ -368,6 +401,11 @@ class _KeyUpdateTx(BudgetLimitsTransaction, Protocol):
     @property
     def litellm_objectpermissiontable(self) -> "TableActions[prisma_models.LiteLLM_ObjectPermissionTable]": ...
 
+    @property
+    def litellm_deprecatedverificationtoken(
+        self,
+    ) -> "TableActions[prisma_models.LiteLLM_DeprecatedVerificationToken]": ...
+
 
 class _ConfigTableActions(Protocol):
     """Config table surface this module needs; the shared repository seam exposes no ``update``."""
@@ -399,6 +437,15 @@ def _writer_project_table(
     )
 
 
+def _writer_verification_token_table(
+    prisma_client: PrismaClient,
+) -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
+    return cast(  # cast-ok: writer_db exposes generated Prisma tables through a dynamic wrapper
+        "TableActions[prisma_models.LiteLLM_VerificationToken]",
+        prisma_client.writer_db.litellm_verificationtoken,
+    )
+
+
 class KeyProjectBindingError(HTTPException):
     pass
 
@@ -415,12 +462,6 @@ def _deleted_verification_token_table(
     prisma_client: PrismaClient,
 ) -> "TableActions[prisma_models.LiteLLM_DeletedVerificationToken]":
     return DeletedVerificationTokenRepository(prisma_client).table
-
-
-def _deprecated_verification_token_table(
-    prisma_client: PrismaClient,
-) -> "TableActions[prisma_models.LiteLLM_DeprecatedVerificationToken]":
-    return DeprecatedVerificationTokenRepository(prisma_client).table
 
 
 def _user_table(prisma_client: PrismaClient) -> TableActions[_UserRowLike]:
@@ -567,7 +608,17 @@ def _generate_budget_windows(
     )
 
 
-def _effective_key_for_generate(data: GenerateKeyRequest, now: datetime) -> LiteLLM_VerificationToken:
+def _key_expiry_at(duration: str, start: datetime) -> datetime:
+    return start + timedelta(seconds=duration_in_seconds_from(start.astimezone(), duration))
+
+
+def _effective_key_for_generate(
+    data: GenerateKeyRequest,
+    now: datetime,
+    member_expiry: datetime | None = None,
+    *,
+    allowed_ips: Sequence[str] | None = None,
+) -> LiteLLM_VerificationToken:
     requested: Final = _as_object_dict(data.model_dump(exclude_unset=True, exclude_none=True))
     metadata_fields: Final = MappingProxyType(
         {field: value for field, value in requested.items() if field in _KEY_METADATA_REQUEST_FIELDS}
@@ -584,7 +635,7 @@ def _effective_key_for_generate(data: GenerateKeyRequest, now: datetime) -> Lite
         if default_allowed_routes is None
         else {**preset_columns, "allowed_routes": list(default_allowed_routes)}
     )
-    expires: Final = (
+    expires: Final = member_expiry or (
         now + timedelta(seconds=duration_in_seconds(duration=data.duration)) if data.duration is not None else None
     )
     budget_reset_at: Final = (
@@ -599,6 +650,7 @@ def _effective_key_for_generate(data: GenerateKeyRequest, now: datetime) -> Lite
         MappingProxyType(
             {
                 **columns,
+                "allowed_ips": list(allowed_ips or ()),
                 "metadata": encrypt_callback_vars(folded_metadata, logging_references_approved=True),
                 "expires": expires,
                 "budget_reset_at": budget_reset_at,
@@ -757,7 +809,7 @@ def _is_allowed_to_make_key_request(
     team_id: str | None,
 ) -> bool:
     """
-    Assert user only creates/updates keys for themselves
+    Check that a user only creates/updates keys for themselves
 
     Relevant issue: https://github.com/BerriAI/litellm/issues/7336
     """
@@ -765,8 +817,8 @@ def _is_allowed_to_make_key_request(
     if user_api_key_dict.user_role is not None and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
         return True
 
-    if user_id is not None:
-        assert user_id == user_api_key_dict.user_id, (
+    if user_id is not None and user_id != user_api_key_dict.user_id:
+        raise AssertionError(
             f"User can only create keys for themselves. Got user_id={user_id}, Your ID={user_api_key_dict.user_id}"
         )
 
@@ -829,7 +881,7 @@ def _key_generation_required_param_check(data: GenerateKeyRequest, required_para
 
     data_dict: Final = data.model_dump(exclude_unset=True)
     for param in required_params:
-        if param not in data_dict:
+        if data_dict.get(param) is None:
             raise HTTPException(
                 status_code=400,
                 detail=f"Required param {param} not in data",
@@ -1049,6 +1101,31 @@ def raise_on_logging_credential_change(
         raise HTTPException(status_code=rejection.status_code, detail={"error": rejection.message})
 
 
+def raise_on_key_config_model_list_change(
+    requested_config: object, existing_config: object, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    denial: Final = key_config_model_list_denial(requested_config, existing_config, user_api_key_dict)
+    if denial is not None:
+        raise HTTPException(status_code=403, detail={"error": denial})
+
+
+def raise_on_lens_switch_change(
+    requested_metadata: object, existing_key_row: LiteLLM_VerificationToken | None, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    """On a gateway that manages Lens collection, only a gateway administrator changes a key's Lens switch."""
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    stored_metadata: Final = (
+        None
+        if existing_key_row is None
+        else _StoredKeyMetadata.model_validate(existing_key_row, from_attributes=True).metadata
+    )
+    if lens_switch_changed(as_str_mapping(requested_metadata), as_str_mapping(stored_metadata)):
+        raise HTTPException(
+            status_code=403, detail={"error": "Only a gateway administrator can change Lens collection for a key."}
+        )
+
+
 def common_key_access_checks(
     user_api_key_dict: UserAPIKeyAuth,
     data: GenerateKeyRequest | UpdateKeyRequest,
@@ -1216,12 +1293,46 @@ def _validate_caller_can_change_key_ownership(
         )
 
 
+def resolve_key_allowed_ips(
+    allowed_ips: list[str] | None,  # mutable-ok: validated JSON list passed through to Prisma
+    user_api_key_dict: UserAPIKeyAuth | None,
+) -> list[str] | None:  # mutable-ok: validated JSON list passed through to Prisma
+    if user_api_key_dict is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return allowed_ips
+    caller_ips: Final = user_api_key_dict.allowed_ips
+    if allowed_ips is None:
+        return caller_ips
+    if not caller_ips:
+        raise HTTPException(status_code=403, detail="Only proxy admins can change a key's allowed_ips")
+    caller_networks: Final = tuple(parse_key_ip_network(entry) for entry in caller_ips)
+    requested_networks: Final = tuple(parse_key_ip_network(entry) for entry in allowed_ips)
+    if not requested_networks or any(
+        not any(network.version == parent.version and network.subnet_of(parent) for parent in caller_networks)
+        for network in requested_networks
+    ):
+        raise HTTPException(status_code=403, detail="A key's allowed_ips cannot exceed the caller's allowed_ips")
+    return allowed_ips
+
+
+_ALLOWED_ROUTES_REGENERATE_FORBIDDEN_ERROR: Final = (
+    "Only proxy admins can set `allowed_routes` or use the `management` key type on a key."
+)
+_ALLOWED_ROUTES_FORBIDDEN_ERROR: Final = (
+    f"{_ALLOWED_ROUTES_REGENERATE_FORBIDDEN_ERROR} Use `key_type` `default`, `llm_api` or `read_only` instead."
+)
+_ALLOWED_ROUTES_UPDATE_FORBIDDEN_ERROR: Final = (
+    "Only proxy admins can set `management_routes` or custom `allowed_routes` on a key, "
+    "or change the routes of a Management, Read Only or custom-routes key."
+)
+
+
 def _check_allowed_routes_caller_permission(
     allowed_routes: Sequence[object] | None,
     user_api_key_dict: UserAPIKeyAuth,
     *,
     allowed_routes_was_provided: bool = False,
     allow_safe_presets: bool = False,
+    forbidden_error: str = _ALLOWED_ROUTES_FORBIDDEN_ERROR,
 ) -> None:
     """
     Require PROXY_ADMIN when `allowed_routes` is present in the request body,
@@ -1248,15 +1359,7 @@ def _check_allowed_routes_caller_permission(
         and all(r in _NON_ADMIN_SAFE_ALLOWED_ROUTES_PRESETS for r in allowed_routes)
     ):
         return
-    raise HTTPException(
-        status_code=403,
-        detail={
-            "error": (
-                "Only proxy admins can set `allowed_routes` on a key. "
-                "Use `key_type` to pick a preset route bucket instead."
-            )
-        },
-    )
+    raise HTTPException(status_code=403, detail={"error": forbidden_error})
 
 
 _READ_ONLY_ALLOWED_ROUTES_PRESET: Final = frozenset(("info_routes",))
@@ -1308,6 +1411,7 @@ def _enforce_allowed_routes_update_permission(
         allowed_routes=data.allowed_routes,
         user_api_key_dict=user_api_key_dict,
         allowed_routes_was_provided="allowed_routes" in data.model_fields_set,
+        forbidden_error=_ALLOWED_ROUTES_UPDATE_FORBIDDEN_ERROR,
     )
 
 
@@ -1334,6 +1438,25 @@ def check_permissions_caller_permission(
 
 
 _check_permissions_caller_permission: Final = check_permissions_caller_permission
+
+
+def _is_same_json(sent: object, stored: object) -> bool:
+    # `==` alone treats 1 as True, and only an identical JSON encoding keeps the value's type
+    return sent == stored and json.dumps(sent, sort_keys=True) == json.dumps(stored, sort_keys=True)
+
+
+def _resends_stored_permissions(
+    data: UpdateKeyRequest | RegenerateKeyRequest,
+    existing_key_row: LiteLLM_VerificationToken,
+) -> bool:
+    return (
+        "permissions" in data.model_fields_set
+        and data.permissions is not None
+        and _is_same_json(
+            data.permissions,  # pyright: ignore[reportUnknownMemberType]  # request models declare `permissions` as bare dict
+            existing_key_row.permissions or {},  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the key row declares `permissions` as bare Dict
+        )
+    )
 
 
 def _check_budget_limits_delegation_ceiling(
@@ -1474,6 +1597,7 @@ async def validate_team_id_used_in_service_account_request(
 def _enforce_upperbound_key_params(
     data: GenerateKeyRequest | UpdateKeyRequest,
     fill_defaults: bool = True,
+    existing_key_row: LiteLLM_VerificationToken | None = None,
 ) -> None:
     """
     Enforce upperbound limits on key parameters.
@@ -1505,6 +1629,8 @@ def _enforce_upperbound_key_params(
     if upperbound is None:
         return
 
+    if existing_key_row is not None:
+        _reject_removing_capped_limit(data, upperbound, existing_key_row)
     _enforce_duration_upperbound(data, "duration", data.duration, upperbound.duration, fill_defaults=fill_defaults)
     _enforce_numeric_upperbound(data, "max_budget", data.max_budget, upperbound.max_budget, fill_defaults=fill_defaults)
     _enforce_numeric_upperbound(
@@ -1518,6 +1644,40 @@ def _enforce_upperbound_key_params(
     _enforce_numeric_upperbound(data, "rpm_limit", data.rpm_limit, upperbound.rpm_limit, fill_defaults=fill_defaults)
     _enforce_duration_upperbound(
         data, "budget_duration", data.budget_duration, upperbound.budget_duration, fill_defaults=fill_defaults
+    )
+
+
+def _reject_removing_capped_limit(
+    data: GenerateKeyRequest | UpdateKeyRequest,
+    upperbound: LiteLLM_UpperboundKeyGenerateParams,
+    existing_key_row: LiteLLM_VerificationToken,
+) -> None:
+    capped_fields: Final = (
+        ("duration", data.duration, upperbound.duration, existing_key_row.expires),
+        ("max_budget", data.max_budget, upperbound.max_budget, existing_key_row.max_budget),
+        (
+            "max_parallel_requests",
+            data.max_parallel_requests,
+            upperbound.max_parallel_requests,
+            existing_key_row.max_parallel_requests,
+        ),
+        ("tpm_limit", data.tpm_limit, upperbound.tpm_limit, existing_key_row.tpm_limit),
+        ("rpm_limit", data.rpm_limit, upperbound.rpm_limit, existing_key_row.rpm_limit),
+        ("budget_duration", data.budget_duration, upperbound.budget_duration, existing_key_row.budget_duration),
+    )
+    removed: Final = next(
+        (
+            (key, cap)
+            for key, value, cap, stored in capped_fields
+            if value is None and cap is not None and stored is not None and key in data.model_fields_set
+        ),
+        None,
+    )
+    if removed is None:
+        return
+    raise HTTPException(
+        status_code=400,
+        detail={"error": f"{removed[0]} cannot be removed, max limit set in config - max_value={removed[1]}"},
     )
 
 
@@ -1564,6 +1724,34 @@ def _enforce_duration_upperbound(
     user_duration: Final = float("inf") if value == "-1" else duration_in_seconds(duration=value)
     if user_duration > upperbound_duration:
         raise _over_upperbound_error(key, value, upperbound_value)
+
+
+def _enterprise_member_key_request(
+    data: GenerateKeyRequest, team_table: LiteLLM_TeamTableCachedObj | None, requested_duration: str | None
+) -> tuple[GenerateKeyRequest, datetime | None]:
+    try:
+        from litellm_enterprise.proxy.management_endpoints.key_management_endpoints import (
+            apply_enterprise_key_management_params,
+        )
+
+        enterprise_data: Final[object] = apply_enterprise_key_management_params(data, team_table)
+        configured: Final = GenerateKeyRequest.model_validate(enterprise_data)
+    except Exception as e:
+        verbose_proxy_logger.debug(
+            "litellm.proxy.proxy_server.generate_key_fn(): Enterprise key management params not applied - %s", e
+        )
+        return data, None
+    if requested_duration is None or configured.duration is None or requested_duration == configured.duration:
+        return configured, None
+    start: Final = datetime.now(timezone.utc)
+    try:
+        requested_expiry: Final = _key_expiry_at(requested_duration, start)
+        configured_expiry: Final = _key_expiry_at(configured.duration, start)
+    except (ValueError, OverflowError):
+        return configured, None
+    if requested_expiry < configured_expiry:
+        return configured.model_copy(update={"duration": requested_duration}), requested_expiry
+    return configured, configured_expiry
 
 
 def _team_admin_requests_member_key(
@@ -1616,6 +1804,25 @@ def customer_key_actor(value: object) -> UserAPIKeyAuth | None:
     return value if isinstance(value, UserAPIKeyAuth) else None
 
 
+async def _new_key_budget(
+    data: GenerateKeyRequest, client: PrismaClient | None, actor: str, *, defer: bool
+) -> tuple[str | None, Mapping[str, object] | None]:
+    """Return the budget ID and, for a transactional insert, the row still to write."""
+    if client is None or data.soft_budget is None:
+        return data.budget_id, None
+    row: Final = LiteLLM_BudgetTable(soft_budget=data.soft_budget, model_max_budget=data.model_max_budget or {})
+    fields: Final = {
+        **client.jsonify_object(row.model_dump(exclude_none=True)),
+        "created_by": actor,
+        "updated_by": actor,
+    }
+    if defer:
+        budget_id: Final = str(uuid.uuid4())
+        return budget_id, {**fields, "budget_id": budget_id}
+    created: Final = await BudgetRepository(client).table.create(data=fields)
+    return getattr(created, "budget_id", None), None
+
+
 async def _common_key_generation_helper(
     data: GenerateKeyRequest,
     user_api_key_dict: UserAPIKeyAuth,
@@ -1632,6 +1839,9 @@ async def _common_key_generation_helper(
     )
 
     validated_customer_key_metadata(data.metadata, None, user_api_key_dict)
+    grants: Final = requested_grants(data, user_api_key_dict)
+    if grants and key_writer is not None:
+        raise HTTPException(status_code=400, detail="A custom key writer cannot save mcp_auth_profiles.")
 
     acting_as_team_admin: Final = _team_admin_requests_member_key(
         data=data,
@@ -1668,12 +1878,12 @@ async def _common_key_generation_helper(
         validate_semantic_cache_metadata(requested_metadata)
     raise_on_invalid_key_metadata(data.metadata)
     raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
+    raise_on_lens_switch_change(data.metadata, None, user_api_key_dict)
 
-    if data.throttle_on_budget_exceeded is True and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
-        raise HTTPException(
-            status_code=403,
-            detail={"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."},
-        )
+    allowed_ips: Final = GenerateKeyRequest.validate_allowed_ips(data.allowed_ips)
+    effective_allowed_ips: Final = resolve_key_allowed_ips(allowed_ips, user_api_key_dict)
+
+    enforce_budget_throttle_is_admin_only(data=data, stored_throttle=None, user_api_key_dict=user_api_key_dict)
 
     await _validate_end_user_budget_id_change(
         requested_budget_id=_requested_end_user_budget_id(data),
@@ -1694,6 +1904,7 @@ async def _common_key_generation_helper(
         user_api_key_dict=user_api_key_dict,
         entity="key",
     )
+    raise_on_key_config_model_list_change(data.config, None, user_api_key_dict)
     enforce_vector_store_index_grants_are_admin_only(
         data=data,
         top_level_grants=data.allowed_vector_store_indexes,
@@ -1712,6 +1923,7 @@ async def _common_key_generation_helper(
     # upperbound params can fill them, so the ceiling check and its team-key
     # exemption key off what the caller explicitly requested, not a value that
     # default_key_generate_params injected.
+    requested_member_duration: Final = data.duration if team_table is not None and data.user_id is not None else None
     _requested_max_budget: Final = data.max_budget
     _requested_team_id: Final = data.team_id
     _requested_metadata: Final = data.metadata  # pyright: ignore[reportUnknownMemberType]  # request models declare `metadata` as bare dict
@@ -1769,18 +1981,7 @@ async def _common_key_generation_helper(
     )
     await validate_guardrail_names(data.guardrails, _requested_metadata, None, prisma_client, license_first=True)
 
-    # APPLY ENTERPRISE KEY MANAGEMENT PARAMS
-    try:
-        from litellm_enterprise.proxy.management_endpoints.key_management_endpoints import (
-            apply_enterprise_key_management_params,
-        )
-
-        enterprise_data: Final[object] = apply_enterprise_key_management_params(data, team_table)
-        data = GenerateKeyRequest.model_validate(enterprise_data)
-    except Exception as e:
-        verbose_proxy_logger.debug(
-            "litellm.proxy.proxy_server.generate_key_fn(): Enterprise key management params not applied - %s", e
-        )
+    data, member_expiry = _enterprise_member_key_request(data, team_table, requested_member_duration)
 
     await _enforce_custom_key_policy(
         hook=_custom_key_policy_hook(proxy_server),
@@ -1788,33 +1989,21 @@ async def _common_key_generation_helper(
             operation="generate",
             existing_key=None,
             effective_key=_effective_key_for_generate(
-                data=_member_key_request(data, acting_as_team_admin), now=datetime.now(timezone.utc)
+                data=_member_key_request(data, acting_as_team_admin),
+                now=datetime.now(timezone.utc),
+                member_expiry=member_expiry,
+                allowed_ips=effective_allowed_ips,
             ),
             request=data,
         ),
     )
 
     # TODO: @ishaan-jaff: Migrate all budget tracking to use LiteLLM_BudgetTable
-    _budget_id = data.budget_id
-    if prisma_client is not None and data.soft_budget is not None:
-        # create the Budget Row for the LiteLLM Verification Token
-        budget_row: Final = LiteLLM_BudgetTable(
-            soft_budget=data.soft_budget,
-            model_max_budget=data.model_max_budget or {},
-        )
-        new_budget: Final = prisma_client.jsonify_object(budget_row.json(exclude_none=True))
-
-        _budget: Final[prisma_models.LiteLLM_BudgetTable] = await BudgetRepository(prisma_client).table.create(
-            data={
-                **new_budget,
-                "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
-                "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
-            }
-        )
-        _budget_id = getattr(_budget, "budget_id", None)
-
+    _budget_id, grant_budget = await _new_key_budget(
+        data, prisma_client, user_api_key_dict.user_id or litellm_proxy_admin_name, defer=bool(grants)
+    )
     created_budget_id: Final[str | None] = (
-        _budget_id if prisma_client is not None and data.soft_budget is not None else None
+        _budget_id if prisma_client is not None and data.soft_budget is not None and not grants else None
     )
 
     # ADD METADATA FIELDS
@@ -1837,7 +2026,9 @@ async def _common_key_generation_helper(
             )
             delattr(data, field)
 
-    data_json = data.model_dump(exclude_unset=True, exclude_none=True)
+    data_json = data.model_dump(exclude={"allowed_ips"}, exclude_unset=True, exclude_none=True)
+    if member_expiry is not None:
+        data_json["duration"] = member_expiry
 
     member_request: Final = _member_key_request(data, acting_as_team_admin)
     data_json = handle_key_type(member_request, data_json)
@@ -1926,6 +2117,27 @@ async def _common_key_generation_helper(
             for _op_field, _op_default_value in _default_object_permission.items():
                 _caller_object_permission.setdefault(_op_field, _op_default_value)
 
+    grants_writer: Final = (
+        await granted_key_writer(
+            prisma_client,
+            data,
+            as_str_mapping(_as_object_dict(data_json).get("object_permission")) or {},
+            grants,
+            grant_budget,
+            team_table,
+            owner_role=(
+                await _stored_user_role(prisma_client, data.user_id)
+                if data.team_id is None and litellm.personal_key_model_access_from_teams
+                else None
+            ),
+        )
+        if grants
+        else None
+    )
+    if grants_writer is not None:
+        data_json.pop("object_permission", None)
+        data_json["object_permission_id"] = grants_writer.permission.object_permission_id
+        data_json["access_group_ids"] = list(grants_writer.groups)
     should_create_object_permission: Final = prisma_client is not None and isinstance(
         data_json.get("object_permission"), dict
     )
@@ -2009,10 +2221,11 @@ async def _common_key_generation_helper(
         response = await generate_key_helper_fn(
             request_type="key",
             **data_json,
+            allowed_ips=effective_allowed_ips,
             table_name="key",
             llm_router=llm_router,
             actor=user_api_key_dict,
-            key_writer=key_writer,
+            key_writer=grants_writer or key_writer,
         )
     except (KeyProjectBindingError, KeyPersistenceError, KeyAliasConflictError):
         if prisma_client is not None:
@@ -2675,7 +2888,7 @@ async def generate_key_fn(
     - max_budget: Optional[float] - Specify max budget for a given key.
     - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d").
     - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
-    - metadata: Optional[dict] - Metadata for key, store information for key. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+    - metadata: Optional[dict] - Metadata for key, store information for key. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
     - guardrails: Optional[List[str]] - List of active guardrails for the key
     - policies: Optional[List[str]] - List of policy names to apply to the key. Policies define guardrails, conditions, and inheritance rules.
     - disable_global_guardrails: Optional[bool] - Whether to disable global guardrails for the key. Proxy admin only.
@@ -2702,6 +2915,8 @@ async def generate_key_fn(
     - prompts: Optional[List[str]] - List of prompts that the key is allowed to use.
     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
     - prompts: Optional[List[str]] - List of prompts that the key is allowed to use.
+    - allowed_ips: Optional[list[str]] - IPv4 or IPv6 addresses and CIDRs.
+      Restricted non-admin callers inherit their list unless they request a narrower one.
     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
     - allowed_passthrough_routes: Optional[list] - List of allowed pass through endpoints for the key. Store the actual endpoint or store a wildcard pattern for a set of endpoints. Example - ["/my-custom-endpoint"]. Use this instead of allowed_routes, if you just want to specify which pass through endpoints the key can access, without specifying the routes. If allowed_routes is specified, allowed_pass_through_endpoints is ignored.
     - denied_passthrough_routes: Optional[list] - List of pass through routes the key may not call, even if allowed by `allowed_passthrough_routes` or `allowed_routes`. Matches exact paths, path prefixes, and trailing `*` wildcards. Applies together with the team's `denied_passthrough_routes`. Example - ["/my-custom-endpoint/admin"].
@@ -2853,6 +3068,7 @@ async def generate_key_fn(
 
 @router.post(
     "/key/service-account/generate",
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["key management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -2890,7 +3106,7 @@ async def generate_service_account_key_fn(
     - max_budget: Optional[float] - Specify max budget for a given key.
     - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d").
     - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
-    - metadata: Optional[dict] - Metadata for key, store information for key. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+    - metadata: Optional[dict] - Metadata for key, store information for key. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
     - guardrails: Optional[List[str]] - List of active guardrails for the key
     - permissions: Optional[dict] - key-specific permissions. Currently just used for turning off pii masking (if connected). Example - {"pii": false}
     - model_max_budget: Optional[Dict[str, BudgetConfig]] - Model-specific budgets keyed by model name, `*` pattern like "claude-opus*", or model access group, e.g. {"gpt-4": {"budget_limit": 0.0005, "time_period": "30d"}}}. IF null or {} then no model specific budget.
@@ -2910,6 +3126,8 @@ async def generate_service_account_key_fn(
     - soft_budget: Optional[float] - Specify soft budget for a given key. Will trigger a slack alert when this soft budget is reached.
     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
+    - allowed_ips: Optional[list[str]] - IPv4 or IPv6 addresses and CIDRs.
+      Restricted non-admin callers inherit their list unless they request a narrower one.
     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
     - object_permission: Optional[LiteLLM_ObjectPermissionBase] - key-specific object permission. Example - {"vector_stores": ["vector_store_1", "vector_store_2"], "agents": ["agent_1", "agent_2"], "agent_access_groups": ["dev_group"]}. IF null or {} then no object permission.
     Examples:
@@ -3306,6 +3524,48 @@ async def _update_key_row_with_soft_budget(
     return result
 
 
+class _SoftBudgetChange(NamedTuple):
+    soft_budget: float | None
+    changed_by: str
+
+
+async def _key_row_after_soft_budget_write(
+    db: _KeyUpdateTx,
+    data: Mapping[str, object],
+    existing_key_row: LiteLLM_VerificationToken,
+    change: _SoftBudgetChange,
+) -> Mapping[str, object]:
+    budget_id: Final = await _update_key_soft_budget(
+        db=db,
+        existing_key_row=existing_key_row,
+        soft_budget=change.soft_budget,
+        changed_by=change.changed_by,
+    )
+    return {
+        **{field: value for field, value in data.items() if field != "soft_budget"},
+        **({"budget_id": budget_id} if budget_id is not None and existing_key_row.budget_id is None else {}),
+    }
+
+
+async def _write_key_update_in_tx(
+    tx: _KeyUpdateTx,
+    hashed_token: str,
+    data: Mapping[str, object],
+    existing_key_row: LiteLLM_VerificationToken,
+    include: Mapping[str, object] | None = None,
+    soft_budget_change: _SoftBudgetChange | None = None,
+) -> "prisma_models.LiteLLM_VerificationToken | None":
+    key_row: Final = (
+        data
+        if soft_budget_change is None
+        else await _key_row_after_soft_budget_write(tx, data, existing_key_row, soft_budget_change)
+    )
+    rebased: Final = await rebase_budget_limits_update(
+        tx, "LiteLLM_VerificationToken", hashed_token, existing_key_row.budget_limits, key_row
+    )
+    return await tx.litellm_verificationtoken.update(where={"token": hashed_token}, data=rebased, include=include)
+
+
 async def _write_key_update(
     prisma_client: PrismaClient,
     hashed_token: str,
@@ -3318,11 +3578,13 @@ async def _write_key_update(
             where={"token": hashed_token}, data=data, include=include
         )
     async with prisma_client.tx() as tx_ctx:
-        tx: Final = cast("_KeyUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
-        rebased: Final = await rebase_budget_limits_update(
-            tx, "LiteLLM_VerificationToken", hashed_token, existing_key_row.budget_limits, data
+        return await _write_key_update_in_tx(
+            cast("_KeyUpdateTx", tx_ctx),  # cast-ok: transaction exposes the same table actions
+            hashed_token,
+            data,
+            existing_key_row,
+            include,
         )
-        return await tx.litellm_verificationtoken.update(where={"token": hashed_token}, data=rebased, include=include)
 
 
 async def _update_key_row(
@@ -3430,6 +3692,8 @@ async def prepare_key_update_data(
     user_api_key_dict: UserAPIKeyAuth | None = None,
 ):
     if user_api_key_dict is not None:
+        if data.allowed_ips is not None:
+            resolve_key_allowed_ips(data.allowed_ips, user_api_key_dict)
         await _check_key_semantic_cache_update(data, existing_key_row, user_api_key_dict, prisma_client)
         raise_on_logging_credential_change(data.metadata, existing_key_row, user_api_key_dict)
         await _check_customer_header_team_change(data, existing_key_row, user_api_key_dict, prisma_client)
@@ -3449,7 +3713,14 @@ async def prepare_key_update_data(
             prisma_client=prisma_client,
             llm_router=llm_router,
         )
-    data_json: Final[dict] = data.model_dump(exclude_unset=True, exclude={LENS_ENABLED_METADATA_KEY})
+    excluded_fields: Final = (
+        frozenset({LENS_ENABLED_METADATA_KEY, "allowed_ips"})
+        if data.allowed_ips is None
+        else frozenset({LENS_ENABLED_METADATA_KEY})
+    )
+    data_json: Final[dict[str, object]] = data.model_dump(  # mutable-ok: update preparation enriches this payload
+        exclude_unset=True, exclude=set(excluded_fields)
+    )
     if "metadata" in data_json:
         customer_binding: Final = validated_customer_key_metadata(
             data.metadata,
@@ -3466,11 +3737,31 @@ async def prepare_key_update_data(
             **(as_str_mapping(requested_metadata) or {}),
             LENS_ENABLED_METADATA_KEY: data.lens_enabled,
         }
+    if (
+        user_api_key_dict is not None
+        and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
+        and "metadata" in data_json
+    ):
+        sent_metadata: Final = as_str_mapping(_StoredKeyMetadata.model_validate(data_json).metadata)
+        kept_metadata: Final = (
+            keeping_lens_switch(
+                sent_metadata,
+                as_str_mapping(_StoredKeyMetadata.model_validate(existing_key_row, from_attributes=True).metadata),
+            )
+            if sent_metadata is not None
+            else None
+        )
+        data_json["metadata"] = None if kept_metadata is None else dict(kept_metadata)
+        raise_on_lens_switch_change(kept_metadata, existing_key_row, user_api_key_dict)
     data_json.pop("key", None)
     data_json.pop("new_key", None)
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
+    data_json.pop("send_invite_email", None)
+    data_json.pop("new_master_key", None)
     if _resends_stored_routes(data, existing_key_row):
         data_json.pop("allowed_routes", None)
+    if _resends_stored_permissions(data, existing_key_row):
+        data_json.pop("permissions", None)
     if (
         data.metadata is not None
         and data.metadata.get("service_account_id") is not None
@@ -3586,6 +3877,14 @@ async def _write_prepared_key_update_object_permission(
         where={"object_permission_id": upsert.object_permission_id},
         data={"create": upsert.record, "update": upsert.record},
     )
+    return _key_update_pointing_at_object_permission(data_json, upsert)
+
+
+def _key_update_pointing_at_object_permission(
+    data_json: Mapping[str, object], upsert: ObjectPermissionUpsert | None
+) -> Mapping[str, object]:
+    if upsert is None:
+        return data_json
     return MappingProxyType({**data_json, "object_permission_id": upsert.object_permission_id})
 
 
@@ -3698,23 +3997,6 @@ def _resolve_token_to_update(data: UpdateKeyRequest, existing_key_row: LiteLLM_V
     return existing_key_row.token
 
 
-async def _check_single_key_update_team_permissions(
-    user_api_key_dict: UserAPIKeyAuth,
-    prisma_client: PrismaClient | None,
-    existing_key_row: LiteLLM_VerificationToken,
-    user_api_key_cache: UserApiKeyCache,
-) -> None:
-    if prisma_client is None:
-        return
-    await TeamMemberPermissionChecks.can_team_member_execute_key_management_endpoint(
-        user_api_key_dict=user_api_key_dict,
-        route=KeyManagementRoutes.KEY_UPDATE,
-        prisma_client=prisma_client,
-        existing_key_row=existing_key_row,
-        user_api_key_cache=user_api_key_cache,
-    )
-
-
 async def _process_single_key_update(
     update_key_request: UpdateKeyRequest,
     user_api_key_dict: UserAPIKeyAuth,
@@ -3753,56 +4035,22 @@ async def _process_single_key_update(
     _validate_max_budget(update_key_request.max_budget)
     validate_budget_duration(update_key_request.budget_duration)
 
-    check_permissions_caller_permission(
-        data=update_key_request,
-        user_api_key_dict=user_api_key_dict,
-    )
-
-    # Get and validate existing key
     if existing_key_row is None:
         existing_key_row = await _get_and_validate_existing_key(
             token=update_key_request.key,
             prisma_client=prisma_client,
         )
 
-    check_disable_global_guardrails_caller_permission(
-        update_key_request.disable_global_guardrails,
-        update_key_request.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
-        user_api_key_dict,
-        existing_metadata=existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_VerificationToken.metadata is a bare dict
-    )
+    from litellm.proxy.proxy_server import premium_user
 
-    enforce_batch_limits_are_admin_only(
+    await _validate_update_key_data(
         data=update_key_request,
-        existing_metadata=existing_key_row.metadata,
-        user_api_key_dict=user_api_key_dict,
-        entity="key",
-    )
-    enforce_vector_store_index_grants_are_admin_only(
-        data=update_key_request,
-        top_level_grants=update_key_request.allowed_vector_store_indexes,
-        existing_metadata=existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_VerificationToken.metadata is a bare dict
-        user_api_key_dict=user_api_key_dict,
-        entity="key",
-    )
-
-    await _check_single_key_update_team_permissions(
-        user_api_key_dict=user_api_key_dict,
-        prisma_client=prisma_client,
         existing_key_row=existing_key_row,
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+        premium_user=premium_user,
+        prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
-    )
-    check_denied_passthrough_routes_caller_permission(
-        update_key_request,
-        user_api_key_dict,
-        existing_metadata=existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_VerificationToken.metadata is a bare dict
-    )
-    await validate_guardrail_names(
-        update_key_request.guardrails,
-        update_key_request.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
-        existing_key_row.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_VerificationToken.metadata is a bare dict
-        prisma_client,
-        license_first=True,
     )
 
     # Custom key update hook
@@ -3817,58 +4065,11 @@ async def _process_single_key_update(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=message)
 
     # Enforce upperbound key params on update (don't fill defaults)
-    _enforce_upperbound_key_params(update_key_request, fill_defaults=False)
-
-    # Get team object and check team limits if team_id is provided
-    team_obj: LiteLLM_TeamTableCachedObj | None = None
-    if update_key_request.team_id is not None:
-        team_obj = await get_team_object(
-            team_id=update_key_request.team_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            check_db_only=True,
-        )
-
-        if team_obj is not None and prisma_client is not None:
-            await _check_team_key_limits(
-                team_table=team_obj,
-                data=update_key_request,
-                prisma_client=prisma_client,
-            )
-
-    # Validate team change if team is being changed
-    if is_different_team(data=update_key_request, existing_key_row=existing_key_row):
-        if llm_router is None:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "LLM router not found. Please set it up by passing in a valid config.yaml or adding models via the UI."
-                },
-            )
-        if team_obj is None:
-            raise HTTPException(
-                status_code=500,
-                detail={"error": "Team object not found for team change validation"},
-            )
-        await validate_key_team_change(
-            key=existing_key_row,
-            team=team_obj,
-            change_initiated_by=user_api_key_dict,
-            llm_router=llm_router,
-        )
-
-    key_request: Final = await _with_validated_object_permission(
-        update_key_request=update_key_request,
-        team_obj=team_obj,
-        existing_key_row=existing_key_row,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        user_api_key_dict=user_api_key_dict,
-    )
+    _enforce_upperbound_key_params(update_key_request, fill_defaults=False, existing_key_row=existing_key_row)
 
     # Prepare update data
     non_default_values = await prepare_key_update_data(
-        data=key_request,
+        data=update_key_request,
         existing_key_row=existing_key_row,
         prisma_client=prisma_client,
         llm_router=llm_router,
@@ -3881,7 +4082,7 @@ async def _process_single_key_update(
             operation="update",
             existing_key_row=existing_key_row,
             non_default_values=non_default_values,
-            request=key_request,
+            request=update_key_request,
         ),
     )
 
@@ -3901,7 +4102,7 @@ async def _process_single_key_update(
         {field: value for field, value in non_default_values.items() if field != "object_permission"}
     )
     await _check_key_project_team_on_mutation(
-        data=key_request,
+        data=update_key_request,
         existing_key_row=existing_key_row,
         prisma_client=prisma_client,
     )
@@ -3912,7 +4113,7 @@ async def _process_single_key_update(
     )
     response: Final[Mapping[str, object] | None] = await _update_key_row(
         prisma_client,
-        cast("str", key_request.key),  # cast-ok: bulk requests contain the key resolved for this row
+        cast("str", update_key_request.key),  # cast-ok: bulk requests contain the key resolved for this row
         update_values,
         existing_key_row,
     )
@@ -3926,7 +4127,7 @@ async def _process_single_key_update(
         user_api_key_cache=user_api_key_cache,
     )
     await delete_cache_key_object(
-        hashed_token=hash_token_if_needed(key_request.key),
+        hashed_token=hash_token_if_needed(update_key_request.key),
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
     )
@@ -3935,15 +4136,17 @@ async def _process_single_key_update(
     # authenticating against the access groups it just lost.
     await sync_key_update_access_group_membership(
         prisma_client=prisma_client,
-        key_token=hash_token_if_needed(_resolve_token_to_update(data=key_request, existing_key_row=existing_key_row)),
-        data=key_request,
+        key_token=hash_token_if_needed(
+            _resolve_token_to_update(data=update_key_request, existing_key_row=existing_key_row)
+        ),
+        data=update_key_request,
         existing_key_row=existing_key_row,
     )
 
     # Trigger async hook
     asyncio.create_task(
         KeyManagementEventHooks.async_key_updated_hook(
-            data=key_request,
+            data=update_key_request,
             existing_key_row=existing_key_row,
             response=response,
             user_api_key_dict=user_api_key_dict,
@@ -3964,31 +4167,6 @@ async def _process_single_key_update(
     updated_key_info.pop("token", None)
 
     return updated_key_info
-
-
-async def _with_validated_object_permission(
-    update_key_request: UpdateKeyRequest,
-    team_obj: LiteLLM_TeamTableCachedObj | None,
-    existing_key_row: LiteLLM_VerificationToken,
-    prisma_client: PrismaClient | None,
-    user_api_key_cache: UserApiKeyCache,
-    user_api_key_dict: UserAPIKeyAuth,
-) -> UpdateKeyRequest:
-    if update_key_request.object_permission is None:
-        return update_key_request
-    normalized_object_permission: Final = await _validate_mcp_servers_for_key_update(
-        data=update_key_request,
-        team_obj=team_obj,
-        existing_key_row=existing_key_row,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value,
-    )
-    if normalized_object_permission is None:
-        return update_key_request
-    return update_key_request.model_copy(
-        update=MappingProxyType({"object_permission": LiteLLM_ObjectPermissionBase(**normalized_object_permission)})
-    )
 
 
 async def _validate_mcp_servers_for_key_update(
@@ -4118,6 +4296,46 @@ async def _acting_as_team_admin_for_key_update(
     return True
 
 
+def _caller_created_and_owns_key(key_row: LiteLLM_VerificationToken, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    """
+    Personal-key bypass: the caller both created the key AND still owns it. Checking only created_by would let a
+    demoted admin who created a key for another user keep editing it without admin rights after it was reassigned.
+    """
+    return (
+        user_api_key_dict.user_id is not None
+        and key_row.created_by == user_api_key_dict.user_id
+        and key_row.user_id == user_api_key_dict.user_id
+    )
+
+
+async def _require_regenerate_budget_change_rights(
+    update_request: UpdateKeyRequest,
+    key_in_db: LiteLLM_VerificationToken,
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+) -> None:
+    budget_change: Final = classify_key_budget_change(data=update_request, existing=key_in_db)
+    if isinstance(budget_change, KeyBudgetUnchanged):
+        return
+    if _caller_created_and_owns_key(key_in_db, user_api_key_dict) and await _owner_may_change_key_budget(
+        budget_change=budget_change,
+        data=update_request,
+        existing_key_row=key_in_db,
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    ):
+        return
+    await _check_key_admin_access(
+        user_api_key_dict=user_api_key_dict,
+        hashed_token=key_in_db.token,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        route="/key/regenerate (max_budget/spend)",
+    )
+
+
 async def _owner_may_change_key_budget(
     budget_change: KeyBudgetChange,
     data: UpdateKeyRequest,
@@ -4174,6 +4392,11 @@ async def _owner_may_change_key_budget(
             return True
 
 
+def _stored_budget_throttle(key_row: object) -> object:
+    metadata: Final[object] = getattr(key_row, "metadata", None)
+    return metadata.get(BUDGET_THROTTLE_METADATA_KEY) if isinstance(metadata, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # stored metadata is a bare dict
+
+
 async def _validate_update_key_data(
     data: UpdateKeyRequest,
     existing_key_row: LiteLLM_VerificationToken,
@@ -4198,10 +4421,11 @@ async def _validate_update_key_data(
         user_api_key_dict=user_api_key_dict,
     )
     check_allowed_passthrough_routes_caller_permission(data, user_api_key_dict)
-    check_permissions_caller_permission(
-        data=data,
-        user_api_key_dict=user_api_key_dict,
-    )
+    if not _resends_stored_permissions(data, existing_key_row):
+        check_permissions_caller_permission(
+            data=data,
+            user_api_key_dict=user_api_key_dict,
+        )
     check_disable_global_guardrails_caller_permission(
         data.disable_global_guardrails,
         data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
@@ -4277,14 +4501,9 @@ async def _validate_update_key_data(
     _is_budget_change: Final = not isinstance(budget_change, KeyBudgetUnchanged)
 
     _existing_metadata: Final = getattr(existing_key_row, "metadata", None)
-    _existing_throttle: Final = (
-        _existing_metadata.get("throttle_on_budget_exceeded") if isinstance(_existing_metadata, dict) else None
+    enforce_budget_throttle_is_admin_only(
+        data=data, stored_throttle=_stored_budget_throttle(existing_key_row), user_api_key_dict=user_api_key_dict
     )
-    if data.throttle_on_budget_exceeded is True and _existing_throttle is not True and not _is_proxy_admin:
-        raise HTTPException(
-            status_code=403,
-            detail={"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."},
-        )
 
     await _validate_end_user_budget_id_change(
         requested_budget_id=_requested_end_user_budget_id(data),
@@ -4308,6 +4527,7 @@ async def _validate_update_key_data(
         user_api_key_dict=user_api_key_dict,
         entity="key",
     )
+    raise_on_key_config_model_list_change(data.config, existing_key_row.config, user_api_key_dict)
     enforce_vector_store_index_grants_are_admin_only(
         data=data,
         top_level_grants=data.allowed_vector_store_indexes,
@@ -4316,15 +4536,7 @@ async def _validate_update_key_data(
         entity="key",
     )
 
-    # Personal-key bypass: the caller both created the key AND still owns it
-    # (user_id == caller).  Checking only created_by would let a demoted admin
-    # who originally created a key for another user continue editing it without
-    # admin authorization after the key was reassigned.
-    caller_is_creator: Final = (
-        user_api_key_dict.user_id is not None
-        and getattr(existing_key_row, "created_by", None) == user_api_key_dict.user_id
-        and getattr(existing_key_row, "user_id", None) == user_api_key_dict.user_id
-    )
+    caller_is_creator: Final = _caller_created_and_owns_key(existing_key_row, user_api_key_dict)
     # Team keys: can_team_member_execute_key_management_endpoint (called above)
     # already validated team membership + /key/update permission and would have
     # raised if the caller lacked it.  Reaching this point on a team key for a
@@ -4491,6 +4703,117 @@ async def _validate_update_key_data(
             data.object_permission = LiteLLM_ObjectPermissionBase(**normalized_object_permission)
 
 
+FLEET_KEY_PAGE_SIZE: Final = 500
+
+
+@router.get("/key/fleet/list", include_in_schema=False, tags=["key management"])
+async def fleet_key_list(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    after: str | None = None,
+) -> RegionalFleetKeyPage:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can list fleet keys.")
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database not connected.")
+    rows: Final = await _writer_verification_token_table(prisma_client).find_many(
+        where={"key_id": {"not": None, **({"gt": after} if after is not None else {})}},
+        order={"key_id": "asc"},
+        take=FLEET_KEY_PAGE_SIZE + 1,
+    )
+    page: Final = tuple(
+        RegionalFleetKeyRef(key_id=row.key_id, key_alias=row.key_alias)
+        for row in rows[:FLEET_KEY_PAGE_SIZE]
+        if row.key_id is not None
+    )
+    return RegionalFleetKeyPage(
+        keys=page, next_after=page[-1].key_id if len(rows) > FLEET_KEY_PAGE_SIZE and page else None
+    )
+
+
+@router.get("/key/fleet/info", include_in_schema=False, tags=["key management"])
+async def fleet_key_info(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    key_alias: str | None = None,
+    key_id: str | None = None,
+) -> RegionalFleetKey:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can read fleet key limits.")
+    if (key_alias is None) == (key_id is None):
+        raise HTTPException(status_code=400, detail="Specify exactly one regional key selector.")
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database not connected.")
+    where: Final = {"key_alias": key_alias} if key_alias is not None else {"key_id": key_id}
+    rows: Final = await _writer_verification_token_table(prisma_client).find_many(where=where, take=2)
+    if not rows:
+        raise HTTPException(status_code=404, detail="Regional key not found.")
+    row: Final = rows[0]
+    if len(rows) != 1 or row.key_id is None:
+        raise HTTPException(status_code=409, detail="Regional key requires one exact match with a stable ID.")
+    return RegionalFleetKey(
+        key_id=row.key_id,
+        models=tuple(row.models),
+        tpm_limit=row.tpm_limit,
+        rpm_limit=row.rpm_limit,
+        max_budget=row.max_budget,
+    )
+
+
+@router.post("/key/fleet/delete", include_in_schema=False, tags=["key management"], status_code=204)
+async def fleet_key_delete(
+    data: RegionalFleetKeySelector,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    litellm_changed_by: Annotated[str | None, Header()] = None,
+) -> Response:
+    """Delete the key with this stable ID, succeeding when it is already gone."""
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can delete fleet keys.")
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database not connected.")
+    row: Final = await _writer_verification_token_table(prisma_client).find_unique(where={"key_id": data.key_id})
+    if row is None:
+        return Response(status_code=204)
+    deleted, keys_being_deleted = await delete_verification_tokens(
+        tokens=[row.token],
+        user_api_key_cache=user_api_key_cache,
+        user_api_key_dict=user_api_key_dict,
+        litellm_changed_by=litellm_changed_by,
+    )
+    await KeyManagementEventHooks.async_key_deleted_hook(
+        data=KeyRequest(keys=[row.token]),
+        keys_being_deleted=keys_being_deleted,
+        user_api_key_dict=user_api_key_dict,
+        litellm_changed_by=litellm_changed_by,
+        response=deleted or {},
+    )
+    return Response(status_code=204)
+
+
+async def _select_fleet_key(
+    key_id: str, data: UpdateKeyRequest, prisma_client: PrismaClient | None, actor: UserAPIKeyAuth
+) -> LiteLLM_VerificationToken:
+    if actor.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can update fleet key limits.")
+    managed_fields: Final = data.model_fields_set - {"fleet_key_id"}
+    if not managed_fields or not managed_fields <= FleetKeyLimits.model_fields.keys():
+        raise HTTPException(status_code=400, detail="Only fleet-managed key limits may be updated.")
+    if "models" in managed_fields and data.models is None:
+        raise HTTPException(status_code=400, detail="Only fleet-managed key limits may be updated.")
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database not connected.")
+    row: Final = await _writer_verification_token_table(prisma_client).find_unique(
+        where={"key_id": key_id}, include={"object_permission": True}
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Regional key not found.")
+    return LiteLLM_VerificationToken.model_validate(row, from_attributes=True)
+
+
 @router.post("/key/update", tags=["key management"], dependencies=[Depends(user_api_key_auth)])
 @management_endpoint_wrapper
 async def update_key_fn(
@@ -4513,6 +4836,8 @@ async def update_key_fn(
     Parameters:
     - key: Optional[str] - The key to update. Either key or key_alias must be provided.
     - key_alias: Optional[str] - User-friendly key alias. If key is omitted, also identifies the key to update (must match exactly one key, same as /key/delete's key_aliases)
+    - fleet_key_id: str | None - Proxy-admin-only regional ID selector for fleet limit updates.
+      Do not combine it with key or key_alias.
     - user_id: Optional[str] - User ID associated with key
     - team_id: Optional[str] - Team ID associated with key
     - agent_id: Optional[str] - The agent id associated with the key.
@@ -4558,6 +4883,8 @@ async def update_key_fn(
     - config: Optional[dict] - [DEPRECATED PARAM] Key-specific config.
     - temp_budget_increase: Optional[float] - Temporary budget increase for the key (Enterprise only).
     - temp_budget_expiry: Optional[str] - Expiry time for the temporary budget increase (Enterprise only).
+    - allowed_ips: Optional[list[str]] - Omit or pass null to keep the list. Only proxy admins may clear it.
+      Restricted non-admin callers may set a list within their own.
     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
     - allowed_passthrough_routes: Optional[list] - List of allowed pass through routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/my-custom-endpoint"]. Use this instead of allowed_routes, if you just want to specify which pass through routes the key can access, without specifying the routes. If allowed_routes is specified, allowed_passthrough_routes is ignored.
     - denied_passthrough_routes: Optional[list] - List of pass through routes the key may not call, even if allowed by `allowed_passthrough_routes` or `allowed_routes`. Matches exact paths, path prefixes, and trailing `*` wildcards. Applies together with the team's `denied_passthrough_routes`. Example - ["/my-custom-endpoint/admin"].
@@ -4596,6 +4923,7 @@ async def update_key_fn(
         user_api_key_cache,
     )
 
+    fleet_key_id: Final = data.fleet_key_id
     try:
         # Validate budget values are not negative and are finite numbers
         if data.max_budget is not None and (not math.isfinite(data.max_budget) or data.max_budget < 0):
@@ -4607,13 +4935,14 @@ async def update_key_fn(
         _validate_soft_budget_value(data.soft_budget)
 
         # get the row from db
-        existing_key_row: Final = await _get_and_validate_existing_key(
-            token=data.key,
-            prisma_client=prisma_client,
-            key_alias=data.key_alias,
+        existing_key_row: Final = (
+            await _get_and_validate_existing_key(token=data.key, prisma_client=prisma_client, key_alias=data.key_alias)
+            if fleet_key_id is None
+            else await _select_fleet_key(fleet_key_id, data, prisma_client, user_api_key_dict)
         )
         key: Final = _resolve_token_to_update(data=data, existing_key_row=existing_key_row)
-        data.key = key
+        if fleet_key_id is None:
+            data.key = key
 
         await _validate_update_key_data(
             data=data,
@@ -4628,7 +4957,7 @@ async def update_key_fn(
         await _enforce_custom_key_update_policy(hook=_custom_key_update_hook(proxy_server), data=data)
 
         # Enforce upperbound key params on update (don't fill defaults)
-        _enforce_upperbound_key_params(data, fill_defaults=False)
+        _enforce_upperbound_key_params(data, fill_defaults=False, existing_key_row=existing_key_row)
         non_default_values: Final = await prepare_key_update_data(
             data=data,
             existing_key_row=existing_key_row,
@@ -4696,6 +5025,34 @@ async def update_key_fn(
             )
         )
         changed_by: Final = user_api_key_dict.user_id or litellm_proxy_admin_name
+        if fleet_key_id is not None:
+            managed_values: Final = {
+                field: value for field, value in update_values.items() if field in FleetKeyLimits.model_fields
+            }
+            updated: Final = await _writer_verification_token_table(prisma_client).update_many(
+                where={"key_id": fleet_key_id, "token": key},
+                data=with_settings_updated_at(managed_values),
+            )
+            if updated != 1:
+                raise HTTPException(status_code=409, detail="Regional key changed during the update.")
+            await delete_cache_key_object(
+                hashed_token=key, user_api_key_cache=user_api_key_cache, proxy_logging_obj=proxy_logging_obj
+            )
+            track_audit_task(
+                asyncio.create_task(
+                    create_object_audit_log(
+                        object_id=key,
+                        action="updated",
+                        litellm_changed_by=litellm_changed_by,
+                        user_api_key_dict=user_api_key_dict,
+                        litellm_proxy_admin_name=litellm_proxy_admin_name,
+                        table_name=LitellmTableNames.KEY_TABLE_NAME,
+                        before_value=existing_key_row.model_dump_json(include=set(managed_values)),
+                        after_value=json.dumps(managed_values, default=str),
+                    )
+                )
+            )
+            return Response(status_code=204)
         response: Final = (
             await _update_key_row_with_soft_budget(
                 prisma_client=prisma_client,
@@ -4773,10 +5130,13 @@ async def update_key_fn(
 
         if response is None:
             raise ValueError("Failed to update key got response = None")
-
         return {"key": key, **response["data"]}
         # update based on remaining passed in values
     except Exception as e:
+        if fleet_key_id is not None:
+            if isinstance(e, (HTTPException, ProxyException)):
+                raise
+            raise HTTPException(status_code=500, detail="Regional key update failed.") from None
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.update_key_fn(): Exception occured - %s", e)
         if isinstance(e, ProxyException):
             raise
@@ -4926,13 +5286,12 @@ async def bulk_update_keys(
                     table_name="key",
                     query_type="find_unique",
                 )
-                if existing_key_row is not None:
-                    if has_attributes(existing_key_row, SupportsModelDump, "model_dump"):
-                        key_info = existing_key_row.model_dump()
-                    elif has_attributes(existing_key_row, SupportsDict, "dict"):
-                        key_info = existing_key_row.dict()
-                    if key_info:
-                        key_info.pop("token", None)
+                if has_attributes(existing_key_row, SupportsModelDump, "model_dump"):
+                    key_info = existing_key_row.model_dump()
+                elif has_attributes(existing_key_row, SupportsDict, "dict"):
+                    key_info = existing_key_row.dict()
+                if key_info:
+                    key_info.pop("token", None)
             except Exception:
                 pass
 
@@ -4978,6 +5337,271 @@ def _build_failed_team_key_update(
             key_info.pop("token", None)
 
     return FailedKeyUpdate(key=token, key_info=key_info, failed_reason=error_message)
+
+
+BULK_GENERATE_MAX_BATCH_SIZE: Final = 500
+
+
+async def _key_created_email_status(
+    response: GenerateKeyResponse,
+) -> tuple[Literal["sent", "not_sent"], str | None]:
+    try:
+        handed_off: Final = await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True)
+    except Exception as e:  # noqa: BLE001  # any sender failure is reported as not_sent, the key already exists
+        verbose_proxy_logger.warning("Failed to send key created email to user_id=%s: %s", response.user_id, e)
+        return "not_sent", f"Sending the email failed: {e}"
+    if not handed_off:
+        return "not_sent", "Email is not configured on this proxy"
+    return "sent", None
+
+
+async def _release_alias_from_inactive_keys(
+    prisma_client: PrismaClient, team_id: str, user_id: str, key_alias: str
+) -> int:
+    return await _writer_verification_token_table(prisma_client).update_many(
+        where={
+            "key_alias": key_alias,
+            "team_id": team_id,
+            "user_id": user_id,
+            "OR": [{"blocked": True}, {"expires": {"lte": datetime.now(timezone.utc)}}],
+        },
+        data={"key_alias": None},
+    )
+
+
+async def _generate_team_member_key(
+    data: BulkGenerateTeamKeysRequest,
+    user_id: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    litellm_changed_by: str | None,
+    prisma_client: PrismaClient,
+) -> BulkGeneratedTeamKey | FailedTeamKeyMember:
+    key_alias: Final = (
+        None
+        if data.key_alias_template is None
+        else data.key_alias_template.replace(BULK_GENERATE_USER_ID_PLACEHOLDER, user_id).replace(
+            BULK_GENERATE_TEAM_ID_PLACEHOLDER, data.team_id
+        )
+    )
+    request: Final = GenerateKeyRequest.model_validate(
+        {
+            **data.key_fields.model_dump(exclude_unset=True),
+            "team_id": data.team_id,
+            "user_id": user_id,
+            "key_alias": key_alias,
+        }
+    )
+
+    async def generate() -> GenerateKeyResponse:
+        return await generate_key_fn(
+            data=request.model_copy(deep=True),
+            user_api_key_dict=user_api_key_dict,
+            litellm_changed_by=litellm_changed_by,
+            key_writer=None,
+        )
+
+    async def generate_after_freeing_alias() -> GenerateKeyResponse:
+        try:
+            return await generate()
+        except KeyAliasConflictError:
+            # the conflict is raised after every permission check, so only an allowed caller frees the alias
+            if key_alias is None or not await _release_alias_from_inactive_keys(
+                prisma_client, data.team_id, user_id, key_alias
+            ):
+                raise
+            return await generate()
+
+    try:
+        response: Final = await generate_after_freeing_alias()
+    except Exception as e:  # noqa: BLE001  # one member failing must not stop the rest of the batch
+        return FailedTeamKeyMember(
+            user_id=user_id,
+            failed_reason=e.message if isinstance(e, ProxyException) else str(e),
+        )
+    email_status, email_not_sent_reason = (
+        await _key_created_email_status(response) if data.send_invite_email else ("not_requested", None)
+    )
+    return BulkGeneratedTeamKey(
+        user_id=user_id,
+        key=response.key,
+        token_id=response.token_id,
+        key_alias=response.key_alias,
+        expires=response.expires,
+        email_status=email_status,
+        email_not_sent_reason=email_not_sent_reason,
+    )
+
+
+@router.post(
+    "/team/key/bulk_generate",
+    tags=["key management"],
+    dependencies=[Depends(user_api_key_auth)],
+    response_model=BulkGenerateTeamKeysResponse,
+)
+@management_endpoint_wrapper
+async def bulk_generate_team_keys(
+    data: BulkGenerateTeamKeysRequest,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    litellm_changed_by: Annotated[
+        str | None,
+        Header(
+            description="The litellm-changed-by header enables tracking of actions performed by authorized users on behalf of other users, providing an audit trail for accountability"
+        ),
+    ] = None,
+) -> BulkGenerateTeamKeysResponse:
+    """
+    Create one key for each member of a team, each owned by that member.
+
+    Pass `team_id` plus either `user_ids` or `all_members_without_key=True`. `key_fields` is applied to every key, and
+    `key_alias_template` names them, e.g. `"eng-{user_id}"`. Every member goes through the same checks as
+    `/key/generate`, and one member failing does not stop the others.
+
+    `all_members_without_key=True` leaves out `default_user_id`, the member the master key adds when it creates a
+    team, and reports a member who has an email but no `user_id` as failed. A member who already owns a key in the
+    team that is neither blocked nor expired is skipped, so the call can be repeated once the previous call has
+    finished. Two calls that overlap can each create a key for the same member. A blocked or expired key
+    of that member gives up its alias when the new key needs it. At most 500 members are handled per call. With
+    `all_members_without_key=True` on a larger team, `members_remaining` says how many are left, and calling again
+    continues with them.
+
+    With `send_invite_email=True` each member is emailed their own key, and `email_status` reports the outcome per
+    member. The key is created and returned even when the email cannot be sent.
+
+    Callable by proxy admins, or by team admins when a proxy admin has added `create_member_keys` to
+    `team_admin_editable_team_fields`.
+
+    Example:
+    ```bash
+    curl --location 'http://0.0.0.0:4000/team/key/bulk_generate' \
+    --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
+    --header 'Content-Type: application/json' \
+    --data '{
+        "team_id": "my-team",
+        "all_members_without_key": true,
+        "key_fields": {"duration": "90d", "rpm_limit": 100},
+        "key_alias_template": "my-team-{user_id}",
+        "send_invite_email": true
+    }'
+    ```
+    """
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    if prisma_client is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error": CommonProxyErrors.db_not_connected_error.value},
+        )
+    if data.user_ids is not None and len(data.user_ids) > BULK_GENERATE_MAX_BATCH_SIZE:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": f"Maximum {BULK_GENERATE_MAX_BATCH_SIZE} members can be given keys at once. Found {len(data.user_ids)} user_ids."
+            },
+        )
+
+    try:
+        team_table: Final = await get_team_object(
+            team_id=data.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            check_db_only=True,
+        )
+    except Exception as e:
+        verbose_proxy_logger.debug("Error getting team object in `/team/key/bulk_generate`: %s", e)
+        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "Only proxy admins and admins of this team can create keys for its members."},
+            ) from e
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail={"error": f"Team not found for team_id={data.team_id}"}
+        ) from e
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value and not is_team_admin(
+        user_api_key_dict=user_api_key_dict, team_obj=team_table
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "Only proxy admins and admins of this team can create keys for its members."},
+        )
+
+    member_ids: Final = tuple(
+        dict.fromkeys(member.user_id for member in team_table.members_with_roles if member.user_id is not None)
+    )
+    requested_ids: Final = (
+        tuple(user_id for user_id in member_ids if user_id != SpecialProxyStrings.default_user_id.value)
+        if data.all_members_without_key
+        else tuple(dict.fromkeys(data.user_ids or ()))
+    )
+    emails_without_user_id: Final = (
+        tuple(
+            dict.fromkeys(
+                member.user_email
+                for member in team_table.members_with_roles
+                if member.user_id is None and member.user_email is not None
+            )
+        )
+        if data.all_members_without_key
+        else ()
+    )
+    non_members: Final = frozenset(requested_ids) - frozenset(member_ids)
+
+    now: Final = datetime.now(timezone.utc)
+    active_keys: Final = await find_many_in(
+        _writer_verification_token_table(prisma_client),
+        "user_id",
+        (user_id for user_id in requested_ids if user_id not in non_members),
+        where={
+            "team_id": data.team_id,
+            "AND": [
+                {"OR": [{"blocked": False}, {"blocked": None}]},
+                {"OR": [{"expires": None}, {"expires": {"gt": now}}]},
+            ],
+        },
+    )
+    members_with_key: Final = frozenset(row.user_id for row in active_keys)
+
+    without_key: Final = tuple(
+        user_id for user_id in requested_ids if user_id not in non_members and user_id not in members_with_key
+    )
+    results: Final = [
+        await _generate_team_member_key(
+            data=data,
+            user_id=user_id,
+            user_api_key_dict=user_api_key_dict,
+            litellm_changed_by=litellm_changed_by,
+            prisma_client=prisma_client,
+        )
+        for user_id in without_key[:BULK_GENERATE_MAX_BATCH_SIZE]
+    ]
+
+    return BulkGenerateTeamKeysResponse(
+        total_requested=len(requested_ids) + len(emails_without_user_id),
+        created_keys=tuple(result for result in results if isinstance(result, BulkGeneratedTeamKey)),
+        skipped_members=tuple(
+            SkippedTeamKeyMember(user_id=user_id, reason="Member already has an active key in this team")
+            for user_id in requested_ids
+            if user_id in members_with_key
+        ),
+        failed_members=(
+            *(
+                FailedTeamKeyMember(user_id=user_id, failed_reason=f"User is not a member of team {data.team_id}")
+                for user_id in requested_ids
+                if user_id in non_members
+            ),
+            *(
+                FailedTeamKeyMember(
+                    user_id=None,
+                    user_email=user_email,
+                    failed_reason="Member has no user_id on this team, so a key cannot be owned by them",
+                )
+                for user_email in emails_without_user_id
+            ),
+            *(result for result in results if isinstance(result, FailedTeamKeyMember)),
+        ),
+        members_remaining=max(len(without_key) - BULK_GENERATE_MAX_BATCH_SIZE, 0),
+    )
 
 
 @router.post(
@@ -5248,11 +5872,11 @@ async def delete_key_fn(
     Delete a key from the key management system.
 
     Parameters::
-    - keys (List[str]): A list of keys or hashed keys to delete. Example {"keys": ["sk-QWrxEynunsNpV1zT48HIrw", "837e17519f44683334df5291321d97b8bf1098cd490e49e215f6fea935aa28be"]}
+    - keys (List[str]): A list of keys or hashed keys to delete. Example {"keys": ["sk-your-key", "837e17519f44683334df5291321d97b8bf1098cd490e49e215f6fea935aa28be"]}
     - key_aliases (List[str]): A list of key aliases to delete. Can be passed instead of `keys`.Example {"key_aliases": ["alias1", "alias2"]}
 
     Returns:
-    - deleted_keys (List[str]): A list of deleted keys. Example {"deleted_keys": ["sk-QWrxEynunsNpV1zT48HIrw", "837e17519f44683334df5291321d97b8bf1098cd490e49e215f6fea935aa28be"]}
+    - deleted_keys (List[str]): A list of deleted keys. Example {"deleted_keys": ["sk-your-key", "837e17519f44683334df5291321d97b8bf1098cd490e49e215f6fea935aa28be"]}
 
     Example:
     ```bash
@@ -5260,7 +5884,7 @@ async def delete_key_fn(
     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
     --header 'Content-Type: application/json' \
     --data '{
-        "keys": ["sk-QWrxEynunsNpV1zT48HIrw"]
+        "keys": ["sk-your-key"]
     }'
     ```
 
@@ -5711,7 +6335,7 @@ def metadata_json_with_limits(
 
 async def generate_key_helper_fn(
     request_type: Literal["user", "key"],  # identifies if this request is from /user/new or /key/generate
-    duration: str | None = None,
+    duration: str | datetime | None = None,
     models: list = [],
     aliases: Mapping[str, object] = {},
     config: Mapping[str, object] = {},
@@ -5759,6 +6383,7 @@ async def generate_key_helper_fn(
     created_by: str | None = None,
     updated_by: str | None = None,
     allowed_routes: list | None = None,
+    allowed_ips: list[str] | None = None,  # mutable-ok: this JSON list passes through to Prisma
     key_type: str | None = None,
     sso_user_id: str | None = None,
     object_permission_id: str | None = None,  # object_permission_id <-> LiteLLM_ObjectPermissionTable
@@ -5793,12 +6418,11 @@ async def generate_key_helper_fn(
         else:
             token = f"sk-{secrets.token_urlsafe(LENGTH_OF_LITELLM_GENERATED_KEY)}"
 
-    if duration is None:  # allow tokens that never expire
-        expires = None
-    else:
-        # Add duration to current time for exact expiration (not standardized reset time)
+    if isinstance(duration, str):
         duration_seconds: Final = duration_in_seconds(duration)
         expires = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
+    else:
+        expires = duration
 
     if key_budget_duration is None:  # one-time budget
         key_reset_at = None
@@ -5907,6 +6531,7 @@ async def generate_key_helper_fn(
             "created_by": created_by,
             "updated_by": updated_by,
             "allowed_routes": allowed_routes or [],
+            "allowed_ips": allowed_ips or [],
             "key_type": key_type,
             "object_permission_id": object_permission_id,
             "router_settings": router_settings_json,
@@ -6005,7 +6630,11 @@ async def generate_key_helper_fn(
 
             key_data["token_id"] = getattr(create_key_response, "token", None)
             created_token_hash: Final = getattr(create_key_response, "token", None)
-            if isinstance(created_token_hash, str):
+            if isinstance(key_writer, GrantedKeyWriter):
+                from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
+
+                await invalidate_access_group_caches(key_writer.groups)
+            elif isinstance(created_token_hash, str):
                 await sync_key_access_group_membership(
                     prisma_client=prisma_client,
                     key_token=created_token_hash,
@@ -6044,49 +6673,12 @@ async def generate_key_helper_fn(
     return key_data
 
 
-async def _team_key_deletion_check(
-    user_api_key_dict: UserAPIKeyAuth,
-    key_info: LiteLLM_VerificationToken,
-    prisma_client: PrismaClient,
-    user_api_key_cache: UserApiKeyCache,
-):
-    is_team_key: Final = _is_team_key(data=key_info)
-
-    if is_team_key and key_info.team_id is not None:
-        team_table: Final = await get_team_object(
-            team_id=key_info.team_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            check_db_only=True,
-        )
-        if litellm.key_generation_settings is not None and "team_key_generation" in litellm.key_generation_settings:
-            _team_key_generation = litellm.key_generation_settings["team_key_generation"]
-        else:
-            _team_key_generation = TeamUIKeyGenerationConfig(
-                allowed_team_member_roles=["admin", "user"],
-            )
-        # check if user is team admin
-        if team_table is not None:
-            return _team_key_operation_team_member_check(
-                assigned_user_id=user_api_key_dict.user_id,
-                team_table=team_table,
-                user_api_key_dict=user_api_key_dict,
-                team_key_generation=_team_key_generation,
-                route=KeyManagementRoutes.KEY_DELETE,
-            )
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"error": f"Team not found in db, and user not proxy admin. Team id = {key_info.team_id}"},
-            )
-    return False
-
-
 async def can_modify_verification_token(
     key_info: LiteLLM_VerificationToken,
     user_api_key_cache: UserApiKeyCache,
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient,
+    team_member_route: KeyManagementRoutes | None = None,
 ) -> bool:
     """
     Check if user has permission to modify (delete/regenerate) a verification token.
@@ -6094,7 +6686,8 @@ async def can_modify_verification_token(
     Rules:
     - Proxy admin can modify any key
     - Internal jobs service account can modify any key (for auto-rotation)
-    - For team keys: only team admin or key owner can modify
+    - For team keys: only team admin or key owner can modify, plus any member of the
+      key's team when the team grants `team_member_route` to its members
     - For personal keys: only key owner can modify
 
     Args:
@@ -6102,6 +6695,7 @@ async def can_modify_verification_token(
         user_api_key_cache: Cache for user API keys
         user_api_key_dict: The user making the request
         prisma_client: Prisma client for database access
+        team_member_route: The route a team can grant its members to let them modify its keys
 
     Returns:
         True if user can modify the key, False otherwise
@@ -6142,8 +6736,13 @@ async def can_modify_verification_token(
         if key_info.user_id is not None and key_info.user_id == user_api_key_dict.user_id:
             return True
 
-        # Not team admin and doesn't own the key
-        return False
+        return (
+            team_member_route is not None
+            and get_caller_team_role(team_table=team_table, user_api_key_dict=user_api_key_dict) is not None
+            and TeamMemberPermissionChecks.is_route_granted_to_team_members(
+                team_table=team_table, route=team_member_route.value
+            )
+        )
 
     # 4. For personal keys: only key owner can modify
     if key_info.user_id is not None and key_info.user_id == user_api_key_dict.user_id:
@@ -6208,6 +6807,7 @@ async def delete_verification_tokens(
                         user_api_key_cache=user_api_key_cache,
                         user_api_key_dict=user_api_key_dict,
                         prisma_client=prisma_client,
+                        team_member_route=KeyManagementRoutes.KEY_DELETE,
                     ):
                         authorized_keys.append(key)
                     else:
@@ -6266,6 +6866,9 @@ async def delete_verification_tokens(
         hashed_tokens=tuple(token for token in hashed_tokens if _HASHED_TOKEN.fullmatch(token) is not None),
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
+    )
+    await PrismaChatStore(prisma_client).delete_for_principals(
+        key_hashes=tuple(token for key in authorized_keys if (token := key.token) is not None)
     )
 
     # After credential invalidation, so a failure here can never keep a deleted key alive.
@@ -6703,65 +7306,58 @@ async def get_new_token(data: RegenerateKeyRequest | None) -> str:
     return new_token
 
 
-async def _insert_deprecated_key(
-    prisma_client: "PrismaClient",
-    old_token_hash: str,
-    new_token_hash: str,
-    grace_period: str | None,
-) -> None:
-    """
-    Insert old key into deprecated table so it remains valid during grace period.
+@dataclass(frozen=True, slots=True)
+class _InvalidGracePeriod:
+    requested: str
 
-    Uses upsert to handle concurrent rotations gracefully.
 
-    Parameters:
-        prisma_client: DB client
-        old_token_hash: Hash of the old key being rotated out
-        new_token_hash: Hash of the new replacement key
-        grace_period: Duration string (e.g. "24h", "2d") or None/empty for immediate revoke
-    """
-    grace_period_value: Final = grace_period or os.getenv("LITELLM_KEY_ROTATION_GRACE_PERIOD", "")
-    if not grace_period_value:
-        return
-
+def _grace_period_seconds(requested: str | None) -> int | _InvalidGracePeriod:
+    """How long the rotated-away key stays valid, 0 when the old key is revoked at once."""
+    env_default: Final = os.getenv("LITELLM_KEY_ROTATION_GRACE_PERIOD", "")
+    if requested and requested != env_default:
+        try:
+            return duration_in_seconds(requested)
+        except ValueError:
+            return _InvalidGracePeriod(requested)
+    if not env_default:
+        return 0
     try:
-        grace_seconds: Final = duration_in_seconds(grace_period_value)
+        return duration_in_seconds(env_default)
     except ValueError:
         verbose_proxy_logger.warning(
-            "Invalid grace_period format: %s. Expected format like '24h', '2d'.",
-            grace_period_value,
+            "Invalid LITELLM_KEY_ROTATION_GRACE_PERIOD: %s. Expected a duration like '24h' or '2d'. "
+            "Rotated keys are revoked at once until it is fixed.",
+            env_default,
         )
-        return
+        return 0
 
+
+async def _insert_deprecated_key(
+    tx: _KeyUpdateTx,
+    old_token_hash: str,
+    new_token_hash: str,
+    grace_seconds: int,
+) -> None:
+    """Keep the old key valid for the grace period, on the transaction that rotates it."""
     if grace_seconds <= 0:
         return
 
-    try:
-        revoke_at: Final = datetime.now(timezone.utc) + timedelta(seconds=grace_seconds)
-        await _deprecated_verification_token_table(prisma_client).upsert(
-            where={"token": old_token_hash},
-            data={
-                "create": {
-                    "token": old_token_hash,
-                    "active_token_id": new_token_hash,
-                    "revoke_at": revoke_at,
-                },
-                "update": {
-                    "active_token_id": new_token_hash,
-                    "revoke_at": revoke_at,
-                },
+    revoke_at: Final = datetime.now(timezone.utc) + timedelta(seconds=grace_seconds)
+    await tx.litellm_deprecatedverificationtoken.upsert(
+        where={"token": old_token_hash},
+        data={
+            "create": {
+                "token": old_token_hash,
+                "active_token_id": new_token_hash,
+                "revoke_at": revoke_at,
             },
-        )
-        verbose_proxy_logger.debug(
-            "Deprecated key retained for %s (revoke_at: %s)",
-            grace_period_value,
-            revoke_at,
-        )
-    except Exception as deprecated_err:
-        verbose_proxy_logger.warning(
-            "Failed to insert deprecated key for grace period: %s",
-            deprecated_err,
-        )
+            "update": {
+                "active_token_id": new_token_hash,
+                "revoke_at": revoke_at,
+            },
+        },
+    )
+    verbose_proxy_logger.debug("Deprecated key retained until %s", revoke_at)
 
 
 async def _execute_virtual_key_regeneration(
@@ -6780,6 +7376,19 @@ async def _execute_virtual_key_regeneration(
     """Generate new token, update DB, invalidate cache, and return response."""
     from litellm.proxy import proxy_server
     from litellm.proxy.proxy_server import hash_token
+
+    if user_api_key_dict.allowed_ips and (data is None or data.allowed_ips is None):
+        resolve_key_allowed_ips(key_in_db.allowed_ips or [], user_api_key_dict)
+
+    grace_seconds: Final = _grace_period_seconds(data.grace_period if data else None)
+    if isinstance(grace_seconds, _InvalidGracePeriod):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": f"Invalid grace_period: '{grace_seconds.requested}'. "
+                "Expected a duration like '30s', '24h', or '2d'. The key was not regenerated."
+            },
+        )
 
     # Mirror the /key/update ownership rebind guard. See helper docstring.
     _validate_caller_can_change_key_ownership(
@@ -6806,6 +7415,9 @@ async def _execute_virtual_key_regeneration(
 
     if data is not None:
         _existing_key_metadata: Final = getattr(key_in_db, "metadata", None)
+        enforce_budget_throttle_is_admin_only(
+            data=data, stored_throttle=_stored_budget_throttle(key_in_db), user_api_key_dict=user_api_key_dict
+        )
         enforce_output_token_estimates_are_admin_only(
             data=data,
             existing_metadata=_existing_key_metadata if isinstance(_existing_key_metadata, dict) else None,
@@ -6818,6 +7430,7 @@ async def _execute_virtual_key_regeneration(
             user_api_key_dict=user_api_key_dict,
             entity="key",
         )
+        raise_on_key_config_model_list_change(data.config, key_in_db.config, user_api_key_dict)
         enforce_vector_store_index_grants_are_admin_only(
             data=data,
             top_level_grants=data.allowed_vector_store_indexes,
@@ -6843,8 +7456,21 @@ async def _execute_virtual_key_regeneration(
         update_request: Final = _regenerate_request_as_update_request(key=hashed_api_key, data=data)
         if update_request is not None:
             await _enforce_custom_key_update_policy(hook=_custom_key_update_hook(proxy_server), data=update_request)
+            await _require_regenerate_budget_change_rights(
+                update_request=update_request,
+                key_in_db=key_in_db,
+                user_api_key_dict=user_api_key_dict,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+            )
+        _validate_soft_budget_value(data.soft_budget)
+        if {"soft_budget", "budget_id"} <= data.model_fields_set:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "soft_budget and budget_id cannot be changed in the same /key/regenerate request."},
+            )
         # Enforce upperbound key params on regenerate (don't fill defaults)
-        _enforce_upperbound_key_params(data, fill_defaults=False)
+        _enforce_upperbound_key_params(data, fill_defaults=False, existing_key_row=key_in_db)
         non_default_values = await prepare_key_update_data(
             data=data,
             existing_key_row=key_in_db,
@@ -6887,12 +7513,22 @@ async def _execute_virtual_key_regeneration(
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
             )
-    update_values: Final = await _write_prepared_key_update_object_permission(
-        data_json=key_update_values,
-        upsert=object_permission_upsert,
-        prisma_client=prisma_client,
+    update_values: Final = _key_update_pointing_at_object_permission(key_update_values, object_permission_upsert)
+    aliasless_key_id: Final = (
+        str(uuid.uuid4())
+        if key_in_db.key_id is None
+        and not key_in_db.key_alias
+        and KeyManagementEventHooks.stored_virtual_key_secret_manager() is not None
+        else None
     )
-    update_data: Final = MappingProxyType({"token": new_token_hash, "key_name": new_token_key_name, **update_values})
+    update_data: Final = MappingProxyType(
+        {
+            "token": new_token_hash,
+            "key_name": new_token_key_name,
+            **update_values,
+            **({"key_id": aliasless_key_id} if aliasless_key_id is not None else {}),
+        }
+    )
 
     jsonified_update_data: Final[Mapping[str, object]] = prisma_client.jsonify_object(data=update_data)
 
@@ -6903,28 +7539,42 @@ async def _execute_virtual_key_regeneration(
         prisma_client=prisma_client,
     )
 
-    await persist_deleted_verification_tokens(
-        keys=[key_in_db],
-        prisma_client=prisma_client,
-        user_api_key_dict=user_api_key_dict,
-        litellm_changed_by=litellm_changed_by,
-    )
-
-    # If grace period set, insert deprecated key so old key remains valid
-    await _insert_deprecated_key(
-        prisma_client=prisma_client,
-        old_token_hash=hashed_api_key,
-        new_token_hash=new_token_hash,
-        grace_period=data.grace_period if data else None,
-    )
-
-    updated_token: Final = await _write_key_update(
-        prisma_client=prisma_client,
-        hashed_token=hashed_api_key,
-        data=with_settings_updated_at(jsonified_update_data),
-        existing_key_row=key_in_db,
-    )
-    updated_token_dict: Final[dict[str, object]] = dict(updated_token) if updated_token is not None else {}
+    async with prisma_client.tx() as tx:
+        key_tx: Final = cast("_KeyUpdateTx", tx)  # cast-ok: transaction exposes the same table actions
+        if object_permission_upsert is not None:
+            await key_tx.litellm_objectpermissiontable.upsert(
+                where={"object_permission_id": object_permission_upsert.object_permission_id},
+                data={"create": object_permission_upsert.record, "update": object_permission_upsert.record},
+            )
+        updated_token: Final = await _write_key_update_in_tx(
+            key_tx,
+            hashed_api_key,
+            with_settings_updated_at(jsonified_update_data),
+            key_in_db,
+            soft_budget_change=(
+                _SoftBudgetChange(data.soft_budget, user_api_key_dict.user_id or proxy_server.litellm_proxy_admin_name)
+                if data is not None and "soft_budget" in data.model_fields_set
+                else None
+            ),
+        )
+        if updated_token is None:
+            raise HTTPException(status_code=404, detail={"error": "Key not found. It may have just been rotated."})
+        await persist_deleted_verification_tokens(
+            keys=[
+                key_in_db.model_copy(update={"key_id": aliasless_key_id}) if aliasless_key_id is not None else key_in_db
+            ],
+            prisma_client=prisma_client,
+            user_api_key_dict=user_api_key_dict,
+            litellm_changed_by=litellm_changed_by,
+            tx=tx,
+        )
+        await _insert_deprecated_key(
+            tx=key_tx,
+            old_token_hash=hashed_api_key,
+            new_token_hash=new_token_hash,
+            grace_seconds=grace_seconds,
+        )
+    updated_token_dict: Final[dict[str, object]] = dict(updated_token)
     updated_token_dict["key"] = new_token
     updated_token_dict["token_id"] = updated_token_dict.pop("token")
 
@@ -7017,6 +7667,8 @@ async def regenerate_key_fn(
         - key: Optional[str] - The key to regenerate.
         - new_master_key: Optional[str] - The new master key to use, if key is the master key.
         - new_key: Optional[str] - The new key to use, if key is not the master key. Must start with 'sk-' and be at least 16 characters long. If both set, new_master_key will be used.
+        - allowed_ips: Optional[list[str]] - Omit or pass null to keep the list. Only proxy admins may clear it.
+          The regenerated key must stay within a restricted non-admin caller's list.
         - key_alias: Optional[str] - User-friendly key alias
         - user_id: Optional[str] - User ID associated with key
         - team_id: Optional[str] - Team ID associated with key
@@ -7075,6 +7727,7 @@ async def regenerate_key_fn(
                 allowed_routes=data.allowed_routes,
                 user_api_key_dict=user_api_key_dict,
                 allowed_routes_was_provided="allowed_routes" in data.model_fields_set,
+                forbidden_error=_ALLOWED_ROUTES_REGENERATE_FORBIDDEN_ERROR,
             )
             check_allowed_passthrough_routes_caller_permission(data, user_api_key_dict)
             check_permissions_caller_permission(
@@ -7094,6 +7747,7 @@ async def regenerate_key_fn(
                 allowed_routes=handle_key_type(data, {}).get("allowed_routes"),
                 user_api_key_dict=user_api_key_dict,
                 allow_safe_presets=True,
+                forbidden_error=_ALLOWED_ROUTES_REGENERATE_FORBIDDEN_ERROR,
             )
 
         # Premium-gate bypass for master-key rotation must verify the
@@ -8068,6 +8722,7 @@ def _validate_sort_params(
         "updated_at",
         "token",
         "key_alias",
+        "user_id",
         "expires",
         "last_active",
         "budget_reset_at",
@@ -8089,7 +8744,7 @@ def _validate_sort_params(
         )
 
     direction: Final = sort_order.lower()
-    nullable_sort_columns: Final = ("expires", "last_active", "budget_reset_at", "tpm_limit", "rpm_limit")
+    nullable_sort_columns: Final = ("user_id", "expires", "last_active", "budget_reset_at", "tpm_limit", "rpm_limit")
     if sort_by not in (*nullable_sort_columns, "total_spend"):
         return {sort_by: direction}
     return [
@@ -8537,7 +9192,7 @@ async def block_key(
     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
     --header 'Content-Type: application/json' \
     --data '{
-        "key": "sk-Fn8Ej39NxjAXrvpUGKghGw"
+        "key": "sk-your-key"
     }'
     ```
 
@@ -8654,7 +9309,7 @@ async def unblock_key(
     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
     --header 'Content-Type: application/json' \
     --data '{
-        "key": "sk-Fn8Ej39NxjAXrvpUGKghGw"
+        "key": "sk-your-key"
     }'
     ```
 
@@ -9041,6 +9696,22 @@ async def _enforce_unique_key_alias(
                 param="key_alias",
                 code=status.HTTP_400_BAD_REQUEST,
             )
+
+
+def require_model_max_budget_license(model_max_budget: object) -> None:
+    """Refuse a non-empty model_max_budget on a proxy without an enterprise license."""
+    if not model_max_budget:
+        return
+    from litellm.proxy.proxy_server import CommonProxyErrors, premium_user
+
+    if premium_user is not True:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "Invalid model_max_budget: You must have an enterprise license to set model_max_budget. "
+                + CommonProxyErrors.not_premium_user.value
+            },
+        )
 
 
 def validate_model_max_budget(model_max_budget: dict | None) -> None:

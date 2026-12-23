@@ -1,6 +1,7 @@
 import asyncio
 import threading
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
 from typing import Final
@@ -13,6 +14,7 @@ import respx
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.types.router import RetryPolicy
 from litellm.types.utils import ImageResponse
 
 _NOT_CHARGED: Final = (
@@ -265,7 +267,22 @@ def test_image_next_to_a_refused_candidate_is_still_returned(route: str, model: 
     assert [image.b64_json for image in response.data or []] == ["aW1n"]
 
 
-def _upstream_calls_through_a_retrying_router(reply: httpx.Response) -> int:
+_GEMINI_UNAVAILABLE: Final = httpx.Response(503, json={"error": {"code": 503}})
+
+
+@dataclass(frozen=True, slots=True)
+class _RetrySettings:
+    num_retries: int | None = None
+    retry_policy: RetryPolicy | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _RouterOutcome:
+    upstream_calls: int
+    status_code: int
+
+
+def _through_a_retrying_router(replies: tuple[httpx.Response, ...], retries: _RetrySettings) -> _RouterOutcome:
     calls: Final[list[httpx.Request]] = []  # mutable-ok: MockTransport hands each request to a callback
     router: Final = litellm.Router(
         model_list=[
@@ -278,34 +295,53 @@ def _upstream_calls_through_a_retrying_router(reply: httpx.Response) -> int:
                 },
             }
         ],
-        num_retries=2,
+        num_retries=retries.num_retries,
+        retry_policy=retries.retry_policy,
     )
 
     def answer(request: httpx.Request) -> httpx.Response:
         calls.append(request)
-        return reply
+        return replies[min(len(calls), len(replies)) - 1]
 
-    with pytest.raises(openai.APIStatusError):
+    with pytest.raises(openai.APIStatusError) as raised:
         router.image_generation(
             model="image-group",
             prompt="a single small red dot",
             client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
         )
-    return len(calls)
+    return _RouterOutcome(upstream_calls=len(calls), status_code=raised.value.status_code)
 
 
 @pytest.mark.parametrize(
-    "reply",
+    ("reply", "status_code"),
     (
-        pytest.param({"candidates": [{"finishReason": "IMAGE_RECITATION", "content": {"role": "model"}}]}, id="refused"),
         pytest.param(
-            {"candidates": [{"finishReason": "NO_IMAGE", "content": {"parts": [{"text": "no"}]}}]}, id="no-image"
+            {"candidates": [{"finishReason": "IMAGE_RECITATION", "content": {"role": "model"}}]}, 400, id="refused"
+        ),
+        pytest.param(
+            {"candidates": [{"finishReason": "NO_IMAGE", "content": {"parts": [{"text": "no"}]}}]}, 422, id="no-image"
         ),
     ),
 )
-def test_router_does_not_retry_an_answer_without_an_image(reply: Mapping[str, object]):
-    assert _upstream_calls_through_a_retrying_router(httpx.Response(200, json=reply)) == 1
-    assert _upstream_calls_through_a_retrying_router(httpx.Response(503, json={"error": {"code": 503}})) == 3
+@pytest.mark.parametrize(
+    "retries",
+    (
+        pytest.param(_RetrySettings(num_retries=2), id="num_retries"),
+        pytest.param(_RetrySettings(retry_policy=RetryPolicy(DefaultRetries=2)), id="default-retries-policy"),
+        pytest.param(
+            _RetrySettings(retry_policy=RetryPolicy(ContentPolicyViolationErrorRetries=2, DefaultRetries=2)),
+            id="content-policy-retries-policy",
+        ),
+    ),
+)
+def test_router_does_not_retry_an_answer_without_an_image(
+    reply: Mapping[str, object], status_code: int, retries: _RetrySettings
+):
+    without_an_image: Final = httpx.Response(200, json=reply)
+
+    assert _through_a_retrying_router((without_an_image,), retries) == _RouterOutcome(1, status_code)
+    assert _through_a_retrying_router((_GEMINI_UNAVAILABLE,), retries) == _RouterOutcome(3, 503)
+    assert _through_a_retrying_router((_GEMINI_UNAVAILABLE, without_an_image), retries) == _RouterOutcome(2, status_code)
 
 
 

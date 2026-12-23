@@ -12,7 +12,7 @@ import respx
 
 import litellm
 from litellm import Router, completion
-from litellm.cost_calculator import cost_per_token
+from litellm.cost.dispatch import cost_per_token
 from litellm.llms.zai.chat.transformation import ZAIChatConfig
 from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 

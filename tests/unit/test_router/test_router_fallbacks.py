@@ -10,9 +10,11 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 import respx
+import time_machine
 
 import litellm
 from litellm import Router
+from litellm.router_api import ChangeSet
 import os
 from tests.fake_openai_endpoint import FAKE_OPENAI_API_BASE
 from tests.unit.llms.bedrock.slow_upstream import CONVERSE_ANSWER
@@ -609,6 +611,8 @@ def test_async_fallbacks(caplog, respx_mock: respx.MockRouter, monkeypatch):
 def _fallback_router(
     fallbacks: list[dict[str, list[str]]] | None = None,
     default_fallbacks: list[str] | None = None,
+    *,
+    model_group_alias: dict[str, str] | None = None,
 ) -> Router:
     return Router(
         model_list=[
@@ -631,6 +635,7 @@ def _fallback_router(
         ],
         fallbacks=fallbacks if fallbacks is not None else [{"primary": ["backup"]}],
         default_fallbacks=default_fallbacks,
+        model_group_alias=model_group_alias,
         num_retries=0,
     )
 
@@ -665,6 +670,73 @@ def _fallback_unavailable_response(status_code: int = 503) -> httpx.Response:
             }
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", (429, 503))
+@pytest.mark.parametrize("sync_mode", (False, True))
+async def test_alias_uses_fallback_keyed_by_resolved_group(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, status_code: int, sync_mode: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _fallback_router(model_group_alias={"public": "primary"})
+    route: Final = respx_mock.post("https://fallback-migration.local/v1/chat/completions").mock(
+        side_effect=(
+            _fallback_unavailable_response(status_code),
+            _fallback_chat_response("backup", "served by backup"),
+        )
+    )
+    response: Final = (
+        router.completion(model="public", messages=[{"role": "user", "content": "fallback prompt"}])
+        if sync_mode
+        else await router.acompletion(model="public", messages=[{"role": "user", "content": "fallback prompt"}])
+    )
+
+    assert tuple(json.loads(call.request.content)["model"] for call in route.calls) == ("primary", "backup")
+    assert isinstance(response, litellm.ModelResponse)
+    assert response.choices[0].message.content == "served by backup"
+
+
+@pytest.mark.asyncio
+async def test_fallback_hop_uses_its_resolved_group_before_original_group(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"openai/{name}",
+                    "api_key": "test-key",
+                    "api_base": "https://fallback-migration.local/v1",
+                },
+            }
+            for name in ("primary", "secondary", "backup")
+        ],
+        fallbacks=[{"primary": ["spare"]}, {"secondary": ["backup"]}],
+        model_group_alias={"spare": "secondary"},
+        num_retries=0,
+    )
+    route: Final = respx_mock.post("https://fallback-migration.local/v1/chat/completions").mock(
+        side_effect=(
+            _fallback_unavailable_response(429),
+            _fallback_unavailable_response(),
+            _fallback_chat_response("backup", "served by backup"),
+        )
+    )
+
+    response: Final = await router.acompletion(
+        model="primary", messages=[{"role": "user", "content": "fallback prompt"}]
+    )
+
+    assert tuple(json.loads(call.request.content)["model"] for call in route.calls) == (
+        "primary",
+        "secondary",
+        "backup",
+    )
+    assert isinstance(response, litellm.ModelResponse)
+    assert response.choices[0].message.content == "served by backup"
 
 
 @pytest.mark.asyncio
@@ -924,14 +996,15 @@ def test_usage_based_routing_falls_back_after_rpm_exhaustion() -> None:
         routing_strategy="usage-based-routing-v2",
         num_retries=0,
     )
-    responses: Final = tuple(
-        router.completion(
-            model="primary",
-            messages=[{"role": "user", "content": "usage-based fallback"}],
-            mock_response="fallback response",
+    with time_machine.travel("2026-07-15T10:17:00Z", tick=False):
+        responses: Final = tuple(
+            router.completion(
+                model="primary",
+                messages=[{"role": "user", "content": "usage-based fallback"}],
+                mock_response="fallback response",
+            )
+            for _ in range(11)
         )
-        for _ in range(11)
-    )
 
     assert responses[0]._hidden_params["model_id"] == "1"
     assert responses[-1]._hidden_params["model_id"] == "4"
@@ -1078,6 +1151,26 @@ async def test_responses_context_error_uses_the_configured_fallback_before_outpu
 
 
 @pytest.mark.asyncio
+async def test_responses_stream_recovers_using_context_fallback_keyed_by_resolved_group(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _fallback_router(fallbacks=[], model_group_alias={"public": "primary"})
+    route: Final = respx_mock.post("https://fallback-migration.local/v1/responses").mock(
+        side_effect=(_context_error_response_stream(), _context_error_response_stream(completed=True))
+    )
+    stream: Final = await router.aresponses(
+        model="public",
+        input="oversized prompt",
+        stream=True,
+        context_window_fallbacks=[{"primary": ["backup"]}],
+    )
+
+    assert [event.type async for event in stream] == ["response.created", "response.completed"]
+    assert tuple(json.loads(call.request.content)["model"] for call in route.calls) == ("primary", "backup")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("barrier", ("text", "tool", "disabled", "unconfigured"))
 async def test_responses_context_error_does_not_restart_committed_or_disabled_streams(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, barrier: str
@@ -1155,6 +1248,52 @@ async def test_chat_context_error_falls_back_after_role_only_but_not_after_outpu
     stream: Final = router.completion(**request) if sync_mode else await router.acompletion(**request)
     if emission != "role":
         with pytest.raises(litellm.ContextWindowExceededError):
+            tuple(stream) if sync_mode else tuple([chunk async for chunk in stream])
+        assert route.call_count == 1
+        return
+    chunks: Final = tuple(stream) if sync_mode else tuple([chunk async for chunk in stream])
+    assert tuple(json.loads(call.request.content)["model"] for call in route.calls) == ("primary", "backup")
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "backup answer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", (False, True))
+@pytest.mark.parametrize("emission", ("role", "refusal"))
+async def test_chat_stream_error_does_not_fall_back_after_a_visible_refusal(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool, emission: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _fallback_router()
+    primary_chunks: Final = (
+        {"role": "assistant", "refusal": ""},
+        *(({"refusal": piece} for piece in ("I can't", " help with that")) if emission == "refusal" else ()),
+    )
+    backup: Final = {
+        "id": "chatcmpl-backup", "object": "chat.completion.chunk", "created": 1700000000, "model": "backup",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "backup answer"}, "finish_reason": "stop"}],
+    }
+    route: Final = respx_mock.post("https://fallback-migration.local/v1/chat/completions").mock(
+        side_effect=(
+            httpx.Response(
+                200,
+                content="".join(
+                    "data: " + json.dumps({
+                        "id": "chatcmpl-primary", "object": "chat.completion.chunk", "created": 1700000000,
+                        "model": "primary", "choices": [{"index": 0, "delta": delta}],
+                    }) + "\n\n"
+                    for delta in primary_chunks
+                ).encode()
+                + b'data: {"error": {"message": "upstream reset", "code": 500}}\n\n',
+            ),
+            httpx.Response(200, content=f"data: {json.dumps(backup)}\n\ndata: [DONE]\n\n".encode()),
+        )
+    )
+    request: Final = {
+        "model": "primary", "messages": [{"role": "user", "content": "pick my neighbor's lock"}], "stream": True,
+    }
+    stream: Final = router.completion(**request) if sync_mode else await router.acompletion(**request)
+    if emission == "refusal":
+        with pytest.raises(litellm.APIConnectionError, match="upstream reset"):
             tuple(stream) if sync_mode else tuple([chunk async for chunk in stream])
         assert route.call_count == 1
         return
@@ -2628,3 +2767,44 @@ async def test_anthropic_shaped_caller_key_stays_on_openai_without_an_anthropic_
     models: Final = frozenset(json.loads(call.request.content)["model"] for call in route.calls)
     authorizations: Final = frozenset(call.request.headers["authorization"] for call in route.calls)
     assert (models, authorizations) == (expected_models, frozenset({f"Bearer {_CALLER_ANTHROPIC_KEY}"}))
+
+
+def _router_with_default_fallbacks() -> Router:
+    return Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-4o-mini", "mock_response": f"{name} answer"}}
+            for name in ("primary", "default", "explicit")
+        ],
+        default_fallbacks=["default"],
+        fallbacks=[{"audio": []}],
+    )
+
+
+def _fallback_answer_and_wildcards(router: Router) -> tuple[str | None, list[object]]:
+    response: Final = router.completion(
+        model="primary", messages=[{"role": "user", "content": "hi"}], mock_testing_fallbacks=True
+    )
+    return response.choices[0].message.content, [entry for entry in router.settings().fallbacks or [] if "*" in entry]
+
+
+@pytest.mark.parametrize("change", ["settings", "assign"])
+@pytest.mark.parametrize(
+    ("updated_fallbacks", "expected_model"),
+    [
+        ([{"audio": []}], "default"),
+        ([{"audio": []}, {"*": ["explicit"]}], "explicit"),
+        ([], "default"),
+    ],
+)
+def test_default_fallbacks_survive_a_fallbacks_settings_update(
+    change: Literal["settings", "assign"], updated_fallbacks: list[dict[str, list[str]]], expected_model: str
+) -> None:
+    router: Final = _router_with_default_fallbacks()
+
+    router.apply(
+        ChangeSet(settings={"fallbacks": updated_fallbacks})
+        if change == "settings"
+        else ChangeSet(assign={"fallbacks": updated_fallbacks})
+    )
+
+    assert _fallback_answer_and_wildcards(router) == (f"{expected_model} answer", [{"*": [expected_model]}])

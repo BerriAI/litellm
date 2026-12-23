@@ -5,6 +5,7 @@ use litellm_db::Call;
 
 use super::queries;
 use crate::Database;
+use crate::database::DefaultSchema;
 
 const ANY_SERVER_FORWARDS_HEADERS: Call = Call {
     call_type: "any_server_forwards_headers",
@@ -29,7 +30,11 @@ impl McpServerRepository {
         self.database
             .run(ANY_SERVER_FORWARDS_HEADERS, || async {
                 let mut session = self.database.writer_preferred_session().await?;
-                queries::any_server_forwards_headers(session.executor()).await
+                session
+                    .query(DefaultSchema::Public, async |db| {
+                        queries::any_server_forwards_headers(db).await
+                    })
+                    .await
             })
             .await
     }

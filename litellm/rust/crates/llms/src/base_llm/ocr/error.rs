@@ -1,6 +1,5 @@
 use std::{io, path::PathBuf, sync::Arc};
 
-use litellm_core_utils::call_arguments::ArgumentError;
 use litellm_error::Source;
 use reqwest::header::HeaderMap;
 
@@ -13,6 +12,9 @@ pub struct UpstreamResponse<'a> {
     pub body: &'a str,
     pub headers: &'a HeaderMap,
 }
+
+pub const DROP_PARAMS_HINT: &str = "To drop unsupported params, set `litellm.drop_params = True`, \
+     or `drop_params: true` under `litellm_settings` in the proxy config.";
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
@@ -53,8 +55,6 @@ pub enum Error {
         #[source]
         cause: Option<Source>,
     },
-    #[error("invalid OCR optional params")]
-    Arguments(#[from] ArgumentError),
     #[error("missing required field: {0}")]
     MissingField(&'static str),
     #[error("document URL is required")]
@@ -63,17 +63,13 @@ pub enum Error {
     InvalidDataUri,
     #[error("inline OCR document exceeds the size limit")]
     InlineDocumentTooLarge,
-    #[error("invalid OCR pages: {0}")]
+    #[error("invalid OCR pages: {0}. {hint}", hint = DROP_PARAMS_HINT)]
     Pages(PagesFault),
-    #[error("invalid OCR features")]
+    #[error("invalid OCR features. {hint}", hint = DROP_PARAMS_HINT)]
     Features,
-    #[error(
-        "invalid OCR outputContentFormat, expected text or markdown. To drop unsupported params, set `litellm.drop_params = True`."
-    )]
+    #[error("invalid OCR outputContentFormat, expected text or markdown. {hint}", hint = DROP_PARAMS_HINT)]
     OutputContentFormat,
-    #[error(
-        "unsupported OCR param {param}: {reason}. To drop unsupported params, set `litellm.drop_params = True`."
-    )]
+    #[error("unsupported OCR param {param}: {reason}. {hint}", hint = DROP_PARAMS_HINT)]
     UnsupportedParam { param: String, reason: &'static str },
     #[error("OCR model cannot be a dot segment")]
     DotModel,
@@ -223,7 +219,6 @@ impl Error {
             | Self::RejectedDocument { .. }
             | Self::RequestFormat
             | Self::RequestField { .. }
-            | Self::Arguments(_)
             | Self::MissingField(_)
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
@@ -267,7 +262,6 @@ impl Error {
             | Self::RejectedDocument { .. }
             | Self::RequestFormat
             | Self::RequestField { .. }
-            | Self::Arguments(_)
             | Self::MissingField(_)
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
@@ -322,7 +316,6 @@ impl Error {
             | Self::RejectedDocument { .. }
             | Self::RequestFormat
             | Self::RequestField { .. }
-            | Self::Arguments(_)
             | Self::MissingField(_)
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
@@ -379,7 +372,6 @@ impl Error {
             | Self::RejectedDocument { .. }
             | Self::RequestFormat
             | Self::RequestField { .. }
-            | Self::Arguments(_)
             | Self::MissingField(_)
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri

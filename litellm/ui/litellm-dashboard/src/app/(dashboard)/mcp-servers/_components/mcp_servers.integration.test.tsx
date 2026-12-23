@@ -4,21 +4,26 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { NuqsTestingAdapter, type OnUrlUpdateFunction } from "nuqs/adapters/testing";
-import { chooseSelectOption, fireEvent } from "@/../tests/test-utils";
+import { chooseSelectOption, fireEvent, jsonResponse } from "@/../tests/test-utils";
 import MCPServers from "./mcp_servers";
 import type { MCPServer } from "@/components/mcp_tools/types";
 import * as networking from "@/components/networking";
+import { toast } from "@/lib/toast";
 import { TOOLS_OAUTH_UI_STATE_KEY } from "@/hooks/mcpOAuthUtils";
-import { setSecureItem } from "@/utils/secureStorage";
+import { getSecureItem, setSecureItem } from "@/utils/secureStorage";
 import { EDIT_OAUTH_UI_STATE_KEY } from "./mcp_server_edit";
 
 vi.mock("@/components/networking", () => ({
   fetchMCPServers: vi.fn(),
   fetchMCPServerHealth: vi.fn(),
   deleteMCPServer: vi.fn(),
+  fetchDiscoverableMCPServers: vi.fn(),
+  installMCPServers: vi.fn(),
+  updateMCPServer: vi.fn(),
   getProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
   getGatewayBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
   fetchMCPClientIp: vi.fn().mockResolvedValue(null),
+  getProxyUISettings: vi.fn().mockResolvedValue({}),
   getGeneralSettingsCall: vi.fn().mockResolvedValue([]),
   updateConfigFieldSetting: vi.fn().mockResolvedValue(undefined),
   deleteConfigFieldSetting: vi.fn().mockResolvedValue(undefined),
@@ -39,6 +44,7 @@ vi.mock("@/components/networking", () => ({
   fetchMCPGatewaySessions: vi.fn(),
   terminateMCPGatewaySessions: vi.fn(),
   getUiConfig: vi.fn().mockResolvedValue({}),
+  getUiSettings: vi.fn().mockResolvedValue({}),
   getMCPSemanticFilterSettings: vi.fn().mockResolvedValue({}),
 }));
 
@@ -436,4 +442,219 @@ describe("MCPServers URL state", () => {
       expect(onUrlUpdate.mock.calls.some(([update]) => update.searchParams.has("server"))).toBe(false);
     },
   );
+});
+
+describe("MCPServers catalog install and vendor clients", () => {
+  const github = { vendor: "github", vendor_name: "GitHub", setup_url: "https://github.com", scopes: [] };
+  const needsClient = { ...urlServers[0], auth_type: "oauth2", needs_oauth_client: "github" };
+  const notion = {
+    name: "notion",
+    title: "Notion",
+    description: "Notion",
+    category: "Productivity",
+    transport: "http",
+    url: "https://notion.example/mcp",
+    one_click: true,
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    stubUiConfig({});
+    window.sessionStorage.clear();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([needsClient]);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+    vi.mocked(networking.fetchDiscoverableMCPServers).mockResolvedValue({
+      servers: [notion, { ...notion, name: "github", title: "GitHub", oauth_client: github }],
+      categories: [],
+    });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("opens the vendor's setup from the card", async () => {
+    renderPage("");
+    await userEvent.click(await screen.findByRole("button", { name: "Add client ID" }));
+    expect(await screen.findByRole("dialog", { name: "Add a client ID for GitHub" })).toBeInTheDocument();
+    expect(screen.getByText("Used by: Alpha")).toBeInTheDocument();
+  });
+
+  it("shows newly added servers without a reload", async () => {
+    vi.mocked(networking.installMCPServers).mockResolvedValue({
+      imported: [{ name: "notion", alias: "notion", server_id: "1" }],
+      skipped: [],
+      errors: [],
+    });
+    renderPage("");
+    await screen.findByRole("button", { name: "Add client ID" });
+    await userEvent.click(screen.getByRole("button", { name: /Add New MCP Server/ }));
+    const install = await screen.findByRole("button", { name: "Install Notion" });
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
+    await userEvent.click(install);
+    expect(await screen.findByText("Bravo")).toBeInTheDocument();
+  });
+
+  it("installs a server from Set up once and asks for its client ID, also after Cancel", async () => {
+    const google = { ...github, vendor: "google", vendor_name: "Google" };
+    vi.mocked(networking.fetchDiscoverableMCPServers).mockResolvedValue({
+      servers: [{ ...notion, name: "gmail", title: "Gmail", oauth_client: google }],
+      categories: [],
+    });
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([urlServers[1]]);
+    const gmail = { ...needsClient, server_id: "gmail-id", server_name: "gmail", alias: "gmail" };
+    vi.mocked(networking.installMCPServers).mockImplementation(async () => {
+      vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+        urlServers[1],
+        { ...gmail, needs_oauth_client: "gmail" },
+      ]);
+      return { imported: [{ name: "gmail", alias: "gmail", server_id: "gmail-id" }], skipped: [], errors: [] };
+    });
+    const success = vi.spyOn(toast, "success");
+    const clientDialog = () => screen.findByRole("dialog", { name: "Add a client ID for Google" });
+    const openCatalog = async () => userEvent.click(await screen.findByRole("button", { name: /Add New MCP Server/ }));
+
+    renderPage("");
+    await screen.findByText("Bravo");
+    await openCatalog();
+    await userEvent.click(await screen.findByRole("button", { name: "Set up Gmail" }));
+    expect(await clientDialog()).toHaveTextContent("Used by: gmail");
+    expect(screen.queryByRole("dialog", { name: "Add MCP Server" })).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await openCatalog();
+    await userEvent.click(await screen.findByRole("button", { name: "Set up Gmail" }));
+    expect(await clientDialog()).toHaveTextContent("Used by: gmail");
+    expect(networking.installMCPServers).toHaveBeenCalledOnce();
+    expect(success).not.toHaveBeenCalled();
+  });
+
+  const offersNoInstall = async (userRole: string, opener: string, then?: string) => {
+    renderPage("", { userRole });
+    await userEvent.click(await screen.findByRole("button", { name: new RegExp(opener) }));
+    if (then) await userEvent.click(await screen.findByRole("button", { name: then }));
+    expect(await screen.findByRole("button", { name: "Notion" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Install Notion" })).not.toBeInTheDocument();
+  };
+
+  it.each(["Internal User", "Internal Viewer", "Org Admin"])(
+    "shows %s the plain list behind the submit form's back arrow",
+    (userRole) => offersNoInstall(userRole, "Submit MCP Server", "←"),
+  );
+
+  it.each(["org_admin", "Admin Viewer"])("shows %s the plain list when adding a server", (userRole) =>
+    offersNoInstall(userRole, "Add New MCP Server"),
+  );
+
+  it("offers one click install to proxy_admin", async () => {
+    renderPage("", { userRole: "proxy_admin" });
+    await userEvent.click(await screen.findByRole("button", { name: /Add New MCP Server/ }));
+    expect(await screen.findByRole("button", { name: "Install Notion" })).toBeInTheDocument();
+  });
+
+  it.each(["org_admin", "Admin Viewer"])("offers %s no client ID button", async (userRole) => {
+    renderPage("", { userRole });
+    await screen.findByText("Alpha");
+    expect(networking.fetchDiscoverableMCPServers).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Add client ID" })).not.toBeInTheDocument();
+  });
+
+  it.each(["org_admin", "Admin Viewer"])("leaves a GitHub app returned to %s alone", async (userRole) => {
+    setSecureItem("litellm-github-app-state", "from-this-tab");
+    renderPage("code=abc&state=from-this-tab", { userRole });
+    await screen.findByText("Alpha");
+    expect(getSecureItem("litellm-github-app-state")).toBe("from-this-tab");
+  });
+});
+
+const PERMISSIONS_PATH = "/management/v1/users/me/permissions";
+
+const stubPermissions = (answer: () => Response) =>
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = input instanceof Request ? input.url : String(input);
+    return url.includes(PERMISSIONS_PATH) ? answer() : jsonResponse({});
+  });
+
+const permissionRequests = () =>
+  vi
+    .mocked(globalThis.fetch)
+    .mock.calls.filter(([input]) => (input instanceof Request ? input.url : String(input)).includes(PERMISSIONS_PATH));
+
+const UNAVAILABLE = /Your permissions could not be loaded/;
+
+const tabNames = () => screen.getAllByRole("tab").map((tab) => tab.textContent);
+
+const headerButtons = () =>
+  ["Import from JSON", "+ Add New MCP Server", "+ Submit MCP Server"].filter((name) =>
+    screen.queryByRole("button", { name }),
+  );
+
+const cardMenuItems = async () => {
+  const trigger = screen.queryAllByRole("button", { name: /actions/i })[0];
+  if (!trigger) return [];
+  await userEvent.click(trigger);
+  return (await screen.findAllByRole("menuitem")).map((item) => item.textContent);
+};
+
+const EVERYONE_TABS = ["All Servers", "Toolsets", "Connect"];
+const ADMIN_TABS = [...EVERYONE_TABS, "Semantic Filter", "Tool Search", "Network Settings", "Submitted MCPs"];
+const ADMIN_BUTTONS = ["Import from JSON", "+ Add New MCP Server"];
+
+describe("MCPServers with roles", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.sessionStorage.clear();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(networking.getUiSettings).mockResolvedValue({});
+  });
+
+  const admin = { isViewOnly: false, buttons: ADMIN_BUTTONS, canDelete: true };
+  const member = { tabs: EVERYONE_TABS, buttons: ["+ Submit MCP Server"], canDelete: false };
+
+  it.each([
+    { ...admin, userRole: "Admin", tabs: [...ADMIN_TABS, "Live Connections"] },
+    { ...admin, userRole: "Admin", tabs: [...ADMIN_TABS, "Live Connections"], isViewOnly: true, canDelete: false },
+    { ...admin, userRole: "org_admin", tabs: ADMIN_TABS },
+    { ...member, userRole: "Internal User", isViewOnly: false },
+    { ...member, userRole: "Internal Viewer", isViewOnly: true },
+  ])(
+    "with roles off shows $userRole (view only: $isViewOnly) main's controls and asks for no permissions",
+    async ({ userRole, isViewOnly, tabs, buttons, canDelete }) => {
+      vi.mocked(networking.getUiSettings).mockResolvedValue({});
+      stubPermissions(() => jsonResponse({ permissions: ["mcp.server.delete"] }));
+      const props = { userRole, isViewOnly };
+
+      renderPage("", props);
+      await screen.findByText("Alpha");
+
+      expect(tabNames()).toEqual(tabs);
+      expect(headerButtons()).toEqual(buttons);
+      expect((await cardMenuItems()).includes("Delete")).toBe(canDelete);
+      expect(permissionRequests()).toEqual([]);
+      expect(screen.queryByText(UNAVAILABLE)).not.toBeInTheDocument();
+    },
+  );
+
+  it("shows the settings of a server to someone who may see its configuration", async () => {
+    stubPermissions(() => jsonResponse({ permissions: ["mcp.server.read", "mcp.server.config.read"] }));
+
+    renderPage("?server=alpha", { userRole: "Internal User" });
+
+    expect(await screen.findByRole("tab", { name: "Settings" })).toBeInTheDocument();
+  });
+
+  it("says once that permissions could not be loaded and keeps the page as it was", async () => {
+    stubPermissions(() => jsonResponse({ error: "unavailable" }, 500));
+
+    renderPage("", { userRole: "org_admin" });
+
+    expect(await screen.findByText(UNAVAILABLE)).toBeInTheDocument();
+    expect(screen.getAllByText(UNAVAILABLE)).toHaveLength(1);
+    expect(tabNames()).toEqual(ADMIN_TABS);
+    expect(headerButtons()).toEqual(ADMIN_BUTTONS);
+    expect((await cardMenuItems()).includes("Delete")).toBe(true);
+  });
 });

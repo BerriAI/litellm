@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::model_cost::row_fields;
 use jiff::Timestamp;
-use litellm_cost::call::CallContext;
+use litellm_cost::call::{CallContext, CompletionWindow};
 use litellm_cost::money::UnitPrice;
 use litellm_cost::price::{
     Adjustments, CacheReadMode, CacheTtl, Channel, InputUnit, Meter, OutputUnit, Residency,
@@ -21,12 +21,13 @@ use litellm_cost::priced::Outcome;
 use litellm_cost::query::TokenUsage;
 use litellm_cost::quote::Quote;
 use litellm_cost::usage::Usage;
-use litellm_host_python::from_py_argument;
+use litellm_host_python::{from_py_argument, json_from_py};
 use litellm_model_catalog::wire::{EntryWire, Fields};
 use litellm_model_catalog::{BilledPrices, billed_prices};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyMapping;
+use serde::Deserialize;
 use serde_json::Value;
 
 /// One row's prices and uplifts. A key whose value JSON cannot hold or the catalog cannot read is left out, as a
@@ -90,6 +91,20 @@ pub(crate) struct RustQuote {
 
 #[pymethods]
 impl RustPrices {
+    /// Whether billing accepts this value as a unit price.
+    #[staticmethod]
+    fn is_unit_price(value: &Bound<'_, PyAny>) -> bool {
+        json_from_py(value).is_ok_and(|written| UnitPrice::deserialize(&written).is_ok())
+    }
+
+    #[staticmethod]
+    fn token_tiers_price_input(tiers: &Bound<'_, PyAny>) -> bool {
+        json_from_py(tiers).is_ok_and(|written| {
+            let fields = Fields::from_iter([("tiered_pricing".to_owned(), written)]);
+            EntryWire::read(&fields).token_tiers_price_input()
+        })
+    }
+
     /// `provider` is the call's provider and replaces the row's `litellm_provider`
     #[new]
     fn new(row: &Bound<'_, PyMapping>, provider: Option<&str>) -> PyResult<Self> {
@@ -170,12 +185,13 @@ impl RustTokenUsage {
 impl RustCallContext {
     /// `at` is the aware moment the call is billed at, for off-peak windows
     #[new]
-    #[pyo3(signature = (*, service_tier, data_residency, vertex_location, at))]
+    #[pyo3(signature = (*, service_tier, data_residency, vertex_location, at, completion_window=None))]
     fn new(
         service_tier: Option<&str>,
         data_residency: Option<&str>,
         vertex_location: Option<&str>,
         at: Timestamp,
+        completion_window: Option<&str>,
     ) -> Self {
         let residency = data_residency.map(str::to_lowercase);
         Self(CallContext {
@@ -191,6 +207,7 @@ impl RustCallContext {
                 .is_some_and(|location| location.to_lowercase() != "global"),
             speed: None,
             inference_geo: None,
+            completion_window: completion_window.and_then(CompletionWindow::named),
             at,
             overlay: None,
         })

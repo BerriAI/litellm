@@ -1,11 +1,20 @@
 import { backgroundFetchClient } from "./api";
+import { ApiError } from "./client";
 
 export const LENS_UI_AUTH = "bearer-v1";
 export type LensCredentials = { accessToken: string; headerName: string };
 export type LensWorkspaceAvailability =
   | { state: "served"; auth: "bearer" | "cookie" }
-  | { state: "unconfigured" | "unavailable" }
+  | { state: "unconfigured" | "unavailable" | "signedOut" | "forbidden" }
   | { state: "unsupported"; browserUrl: string };
+
+function unavailable(error: unknown): LensWorkspaceAvailability {
+  if (error instanceof ApiError) {
+    if (error.status === 401) return { state: "signedOut" };
+    if (error.status === 403) return { state: "forbidden" };
+  }
+  return { state: "unavailable" };
+}
 
 export const lensWorkspaceAvailability = async (
   url: string,
@@ -16,7 +25,7 @@ export const lensWorkspaceAvailability = async (
   const probe = new AbortController();
   const abortProbe = () => probe.abort();
   signal.addEventListener("abort", abortProbe, { once: true });
-  const timeout = setTimeout(abortProbe, 5000);
+  let timeout = setTimeout(abortProbe, 5000);
   try {
     const lensUrl = new URL(url, window.location.href);
     const response = await fetch(lensUrl, {
@@ -29,8 +38,10 @@ export const lensWorkspaceAvailability = async (
       new URL(response.url || lensUrl.href).origin === window.location.origin;
     const capability = response.headers.get("X-Lens-UI-Auth");
     const supportedAuth = capability === null || capability === LENS_UI_AUTH;
+    clearTimeout(timeout);
+    timeout = setTimeout(abortProbe, 5000);
     const { data: connection } = await backgroundFetchClient.GET("/lens/service", {
-      signal,
+      signal: probe.signal,
       credentials: "include",
       headers: { [headerName]: `Bearer ${accessToken}` },
     });
@@ -40,8 +51,8 @@ export const lensWorkspaceAvailability = async (
       return { state: "served", auth: capability === LENS_UI_AUTH ? "bearer" : "cookie" };
     }
     return { state: "unsupported", browserUrl: connection.browser_url ?? "" };
-  } catch {
-    return { state: "unavailable" };
+  } catch (error) {
+    return unavailable(error);
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener("abort", abortProbe);

@@ -17,6 +17,7 @@ from typing_extensions import LiteralString
 from litellm._logging import verbose_proxy_logger
 from litellm.models.alert import (
     METRIC_ALERT_TYPES,
+    SUMMARY_ALERT_TYPES,
     Alert,
     AlertBulkUpdate,
     AlertDetection,
@@ -27,6 +28,7 @@ from litellm.models.alert import (
     AlertResourceType,
     AlertStatus,
     AlertSummary,
+    AlertSummaryGroup,
     AlertView,
 )
 from litellm.repositories.prisma_protocols import PrismaRecord, TableActions
@@ -176,7 +178,7 @@ class AlertRepository:
 
     async def latest_id(self) -> int:
         async with self._database.tx(timeout=timedelta(seconds=5)) as transaction:
-            await transaction.query_raw("SELECT set_config('statement_timeout', '2s', true)")
+            await transaction.execute_raw("SET LOCAL statement_timeout = '2s'")
             rows: Final = _LATEST_ALERT.validate_python(
                 await transaction.query_raw('SELECT COALESCE(MAX(id), 0) AS id FROM "LiteLLM_Alert"')
             )
@@ -184,7 +186,7 @@ class AlertRepository:
 
     async def recipients(self, after: str) -> tuple[AlertRecipient, ...]:
         async with self._database.tx(timeout=timedelta(seconds=5)) as transaction:
-            await transaction.query_raw("SELECT set_config('statement_timeout', '2s', true)")
+            await transaction.execute_raw("SET LOCAL statement_timeout = '2s'")
             rows: Final = await transaction.query_raw(
                 """SELECT user_id, LOWER(TRIM(user_email)) AS email FROM "LiteLLM_UserTable"
                 WHERE user_role = 'proxy_admin' AND user_id > $1 AND LENGTH(TRIM(user_email)) BETWEEN 3 AND 320
@@ -193,15 +195,17 @@ class AlertRepository:
             )
         return _RECIPIENTS.validate_python(rows)
 
-    async def summaries(self, after: int, through: int) -> tuple[AlertSummary, ...]:
+    async def summaries(self, after: int, through: int, group: AlertSummaryGroup = "all") -> tuple[AlertSummary, ...]:
         async with self._database.tx(timeout=timedelta(seconds=5)) as transaction:
-            await transaction.query_raw("SELECT set_config('statement_timeout', '2s', true)")
+            await transaction.execute_raw("SET LOCAL statement_timeout = '2s'")
             rows: Final = await transaction.query_raw(
                 """SELECT a.id::text, a.type, a.resource_type, a.created_at AT TIME ZONE 'UTC' AS created_at,
-                    LEFT(COALESCE(k.key_alias, t.team_alias, u.user_alias,
+                    LEFT(COALESCE(k.key_alias, t.team_alias, u.user_alias, a.evidence->>'provider_model',
                         CASE WHEN a.resource_type = 'model' THEN a.resource_id ELSE a.resource_type END), 120) AS resource_name,
-                    jsonb_build_object('value', a.evidence->'value', 'baseline', a.evidence->'baseline',
-                        'unit', a.evidence->'unit', 'sample_size', a.evidence->'sample_size') AS evidence
+                    CASE WHEN a.type = 'prompt_cache' THEN NULL ELSE jsonb_build_object(
+                        'value', a.evidence->'value', 'baseline', a.evidence->'baseline',
+                        'unit', a.evidence->'unit', 'sample_size', a.evidence->'sample_size') END AS evidence,
+                    (a.evidence->>'consecutive_misses')::bigint AS misses
                 FROM "LiteLLM_Alert" a
                 LEFT JOIN "LiteLLM_VerificationToken" k ON a.resource_type = 'key' AND k.token = a.resource_id
                 LEFT JOIN "LiteLLM_TeamTable" t ON a.resource_type = 'team' AND t.team_id = a.resource_id
@@ -210,7 +214,7 @@ class AlertRepository:
                 ORDER BY a.id DESC LIMIT 5""",
                 after,
                 through,
-                list(METRIC_ALERT_TYPES),
+                list(SUMMARY_ALERT_TYPES[group]),
             )
         return _SUMMARIES.validate_python(rows)
 
@@ -264,7 +268,7 @@ class AlertRepository:
 
     async def set_open_status(self, data: AlertBulkUpdate, actor: str) -> int:
         async with self._database.tx(timeout=timedelta(seconds=10)) as transaction:
-            await transaction.query_raw("SELECT set_config('statement_timeout', '6s', true)")
+            await transaction.execute_raw("SET LOCAL statement_timeout = '6s'")
             return await transaction.execute_raw(
                 """UPDATE "LiteLLM_Alert" SET status = $1, updated_by = $2,
                     updated_at = now() AT TIME ZONE 'UTC'
@@ -302,10 +306,9 @@ class AlertRepository:
         ) {histories} ORDER BY id, date"""
         try:
             async with self._database.tx(timeout=timedelta(seconds=3)) as transaction:
-                await transaction.query_raw(
-                    "SELECT set_config('statement_timeout', '2s', true), set_config('work_mem', '1MB', true), "
-                    "set_config('max_parallel_workers_per_gather', '0', true)"
-                )
+                await transaction.execute_raw("SET LOCAL statement_timeout = '2s'")
+                await transaction.execute_raw("SET LOCAL work_mem = '1MB'")
+                await transaction.execute_raw("SET LOCAL max_parallel_workers_per_gather = 0")
                 rows: Final = _HISTORY_ROWS.validate_python(await transaction.query_raw(query, json.dumps(requested)))
             return tuple(_view(alert, rows) for alert in alerts)
         except (PrismaError, TimeoutError, ValueError) as error:

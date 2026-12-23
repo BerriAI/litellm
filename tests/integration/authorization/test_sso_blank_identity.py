@@ -169,7 +169,9 @@ class SamlIdp:
             "</IDPSSODescriptor></EntityDescriptor>"
         )
 
-    def response(self, acs: str, request_id: str | None, name_id: str, email: str | None) -> str:
+    def response(
+        self, acs: str, request_id: str | None, name_id: str, email: str | None, surname_field: str | None = None
+    ) -> str:
         now: Final = datetime.now(timezone.utc)
         in_response_to: Final = "" if request_id is None else f' InResponseTo="{request_id}"'
         issued: Final = (now - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -179,6 +181,11 @@ class SamlIdp:
             '<saml:Attribute Name="givenName"><saml:AttributeValue>Saml</saml:AttributeValue></saml:Attribute>'
             if email is None
             else f'<saml:Attribute Name="email"><saml:AttributeValue>{email}</saml:AttributeValue></saml:Attribute>'
+        )
+        surname: Final = (
+            f'<saml:Attribute Name="{surname_field}"><saml:AttributeValue>Rivera</saml:AttributeValue></saml:Attribute>'
+            if surname_field
+            else ""
         )
         assertion: Final = (
             '<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" '
@@ -196,7 +203,7 @@ class SamlIdp:
             "<saml:AuthnContext><saml:AuthnContextClassRef>"
             "urn:oasis:names:tc:SAML:2.0:ac:classes:Password"
             "</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>"
-            f"<saml:AttributeStatement>{attributes}</saml:AttributeStatement>"
+            f"<saml:AttributeStatement>{attributes}{surname}</saml:AttributeStatement>"
             "</saml:Assertion>"
         )
         signed: Final = OneLogin_Saml2_Utils.add_sign(assertion, self.key_pem, self.cert_pem)
@@ -243,17 +250,19 @@ def saml(saml_idp: SamlIdp, gateway_module: Gateway, tmp_path_factory: pytest.Te
     with owned_proxy_process(
         gateway_module,
         tmp_path_factory.mktemp("sso-blank-identity-saml"),
-        {"SAML_IDP_METADATA_XML": saml_idp.metadata(), "SAML_SP_ENTITY_ID": SAML_SP_ENTITY},
-        remove_environment=("PROXY_BASE_URL",),
+        {"SAML_IDP_METADATA_XML": saml_idp.metadata(), "SAML_SP_ENTITY_ID": SAML_SP_ENTITY, "ENABLE_SSO_DEBUG": "true"},
+        remove_environment=("PROXY_BASE_URL", "GENERIC_CLIENT_ID", "MICROSOFT_CLIENT_ID", "GOOGLE_CLIENT_ID"),
         workers=2,
     ) as owned:
         yield owned
 
 
-def _saml_sign_in(proxy: Gateway, idp: SamlIdp, name_id: str, email: str | None) -> httpx.Response:
+def _saml_sign_in(
+    proxy: Gateway, idp: SamlIdp, name_id: str, email: str | None, entry: str = "/sso/saml/login"
+) -> httpx.Response:
     acs: Final = f"{_proxy_url(proxy)}/sso/saml/callback"
     with _browser() as browser:
-        login: Final = browser.get(f"{_proxy_url(proxy)}/sso/saml/login")
+        login: Final = browser.get(f"{_proxy_url(proxy)}{entry}")
         assert login.is_redirect, f"{login.status_code} {login.text}"
         request_id: Final = login.cookies[SAML_STATE_COOKIE]
         return browser.post(acs, data={"SAMLResponse": idp.response(acs, request_id, name_id, email)})
@@ -877,6 +886,36 @@ def _saml_round_trip(
     relay_state: Final = parse_qs(urlparse(login.headers["location"]).query)["RelayState"][0]
     saml_response: Final = idp.response(acs, login.cookies[SAML_STATE_COOKIE], email, email)
     return relay_state, browser.post(acs, data={"SAMLResponse": saml_response, "RelayState": relay_state})
+
+
+@pytest.mark.parametrize("surname_field", ("surname", "customFamilyName", None))
+def test_saml_debug_displays_raw_attributes_and_mapped_identity(
+    saml: OwnedProxy, saml_idp: SamlIdp, surname_field: str | None
+) -> None:
+    proxy: Final = _proxy_url(saml.gateway)
+    acs: Final = f"{proxy}/sso/saml/callback"
+    email: Final = f"saml-debug-{uuid.uuid4().hex}@example.com"
+    with _browser() as browser:
+        login: Final = browser.get(f"{proxy}/sso/debug/login")
+        assert login.is_redirect, f"{login.status_code} {login.text}"
+        assertion: Final = saml_idp.response(acs, login.cookies[SAML_STATE_COOKIE], email, email, surname_field)
+        relay: Final = parse_qs(urlparse(login.headers["location"]).query).get("RelayState", [""])[0]
+        callback: Final = browser.post(acs, data={"SAMLResponse": assertion, "RelayState": relay})
+    assert callback.status_code == 200 and _session(callback) is None
+    payload: Final = JSON_OBJECT.validate_json(callback.text.split("const ssoData = ", 1)[1].split(";\n", 1)[0])
+    raw: Final = JSON_OBJECT.validate_python(payload["raw_claims"])
+    parsed: Final = JSON_OBJECT.validate_python(payload["parsed_by_proxy"])
+    assert raw == {"email": [email], **({surname_field: ["Rivera"]} if surname_field else {})}
+    assert parsed["email"] == email
+    assert parsed.get("last_name") == ("Rivera" if surname_field == "surname" else None)
+    assert assertion not in callback.text
+    assert not saml.gateway.rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_email = %s', (email,))
+
+
+def test_saml_debug_sign_in_is_refused_if_the_provider_omits_relay_state(saml: OwnedProxy, saml_idp: SamlIdp) -> None:
+    email: Final = f"saml-debug-{uuid.uuid4().hex}@example.com"
+    callback: Final = _saml_sign_in(saml.gateway, saml_idp, email, email, entry="/sso/debug/login")
+    assert callback.status_code == 401 and _session(callback) is None
 
 
 def test_saml_cli_sign_in_completes_and_the_poll_returns_the_session(
