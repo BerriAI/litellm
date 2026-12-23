@@ -10,7 +10,6 @@ from pydantic import BaseModel, TypeAdapter
 from typing_extensions import Protocol
 
 from litellm._logging import verbose_proxy_logger
-from litellm.caching.in_memory_cache import DEFAULT_MAX_SIZE_IN_MEMORY
 from litellm.caching.redis_cache import RedisCache
 from litellm.constants import DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL
 from litellm.models.team import LiteLLM_TeamTableCachedObj
@@ -57,6 +56,9 @@ class _DecodedModel:
     model: BaseModel
 
 
+DEFAULT_AUTH_CACHE_MAX_SIZE: Final = 10_000
+
+
 class CacheLease:
     __slots__ = ("__weakref__", "key", "shared")
 
@@ -80,7 +82,7 @@ class UserApiKeyCache:
     def __init__(
         self,
         default_in_memory_ttl: float | None = None,
-        max_size_in_memory: int = DEFAULT_MAX_SIZE_IN_MEMORY,
+        max_size_in_memory: int = DEFAULT_AUTH_CACHE_MAX_SIZE,
         auth_cache: AuthCacheFactory = _native_auth_cache,
     ) -> None:
         self.default_in_memory_ttl: float | None = default_in_memory_ttl
@@ -112,8 +114,8 @@ class UserApiKeyCache:
         self._store.reconfigure(self._settings())
 
     def update_in_memory_max_size(self, max_size: int | None) -> None:
-        """None restores the default size, as ``DualCache.update_in_memory_max_size`` does."""
-        self.max_size_in_memory = DEFAULT_MAX_SIZE_IN_MEMORY if max_size is None else max_size
+        """None restores the default size."""
+        self.max_size_in_memory = DEFAULT_AUTH_CACHE_MAX_SIZE if max_size is None else max_size
         self._store.reconfigure(self._settings())
 
     def attach_redis_cache(self, redis_cache: RedisCache) -> None:

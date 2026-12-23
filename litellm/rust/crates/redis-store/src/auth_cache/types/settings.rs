@@ -10,10 +10,10 @@ pub struct Settings {
 }
 
 impl Default for Settings {
-    /// `InMemoryCache`'s 200 entries.
+    /// The Python proxy's `DEFAULT_AUTH_CACHE_MAX_SIZE` entries.
     fn default() -> Self {
         Self {
-            memory_entries: 200,
+            memory_entries: 10_000,
             memory_ttl: None,
         }
     }

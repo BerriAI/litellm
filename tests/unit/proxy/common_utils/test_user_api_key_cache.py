@@ -12,7 +12,12 @@ from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.constants import DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL
 from litellm.models.team import Member
 from litellm.proxy._types import LiteLLM_TeamTableCachedObj, LiteLLM_UserTable, UserAPIKeyAuth
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, cache_audit, get_management_object_ttl
+from litellm.proxy.common_utils.user_api_key_cache import (
+    DEFAULT_AUTH_CACHE_MAX_SIZE,
+    UserApiKeyCache,
+    cache_audit,
+    get_management_object_ttl,
+)
 from litellm.proxy.proxy_server import UserAPIKeyCacheTTLEnum
 from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore, AuthObject
 from litellm.rust_bridge._rust import RedisStoreError
@@ -451,8 +456,8 @@ class TestReconfigure:
         cache.update_in_memory_max_size(500)
 
         assert fake.settings == [
-            AuthCacheSettings(memory_entries=200, memory_ttl=None),
-            AuthCacheSettings(memory_entries=200, memory_ttl=7),
+            AuthCacheSettings(memory_entries=DEFAULT_AUTH_CACHE_MAX_SIZE, memory_ttl=None),
+            AuthCacheSettings(memory_entries=DEFAULT_AUTH_CACHE_MAX_SIZE, memory_ttl=7),
             AuthCacheSettings(memory_entries=500, memory_ttl=7),
         ]
 

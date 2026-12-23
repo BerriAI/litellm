@@ -2963,7 +2963,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         gt=0,
         description=(
             "max number of entries (virtual keys, teams, users, end users, memberships, ...) each worker keeps in "
-            "its in-memory auth cache. Defaults to 200. Raise this if you have more active keys than that or auth "
+            "its in-memory auth cache. Defaults to 10000. An active key takes several entries. Raise this if auth "
             "lookups keep hitting the DB"
         ),
     )

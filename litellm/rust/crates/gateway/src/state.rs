@@ -357,7 +357,7 @@ const KEY_TTL: Duration = Duration::from_secs(60);
 /// What the proxy's startup makes of `user_api_key_cache` (`load_config` in `proxy_server.py`):
 /// `user_api_key_cache_ttl` seconds for every entry, in memory and in Redis, else
 /// `UserAPIKeyCacheTTLEnum`'s 60, and `user_api_key_cache_max_size` entries in each partition, else
-/// `InMemoryCache`'s 200.
+/// the auth store's default.
 fn auth_cache_settings(settings: &GeneralSettings) -> Settings {
     Settings {
         memory_entries: settings
