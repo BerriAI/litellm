@@ -27,9 +27,11 @@ from litellm.proxy.client.cli.commands.agents import (
     agent_model_sync_env,
     agent_profile,
     build_agent_env,
+    claude_gateway_models_path,
     codex_model_sync_args,
     opencode_model_sync_env,
     run_agent,
+    seed_claude_gateway_models,
     verify_proxy_key,
     verify_subscription_key,
 )
@@ -572,11 +574,108 @@ class TestVerifyProxyKey:
 
         verify_subscription_key("http://localhost:4000", "sk-key", get=fake_get)
 
-        assert captured["headers"] == {"x-litellm-api-key": "Bearer sk-key"}
+        assert captured["headers"]["x-litellm-api-key"] == "Bearer sk-key"
+        assert "Authorization" not in captured["headers"]
+
+    def test_subscription_probe_asks_for_claude_codes_view_and_returns_the_listing(self):
+        captured = {}
+        listing = _FakeResponse(200, {"data": [{"id": "claude-opus-5-5[1m]"}]})
+
+        def fake_get(url, headers, timeout):
+            captured["headers"] = headers
+            return listing
+
+        assert verify_subscription_key("http://localhost:4000", "sk-key", get=fake_get) is listing
+        assert captured["headers"]["anthropic-version"]
+        assert captured["headers"]["x-gateway-client"] == "claude-code"
 
     def test_subscription_probe_reports_a_rejected_key(self):
         with pytest.raises(AgentRunError, match="rejected your key"):
             verify_subscription_key("http://localhost:4000", "sk-key", get=lambda *a, **k: _FakeResponse(401))
+
+
+_FIXED_NOW: Final = 1_797_380_878.091
+
+
+def _claude_listing(*models, status=200):
+    return _FakeResponse(status, {"data": list(models), "has_more": False})
+
+
+class TestSeedClaudeGatewayModels:
+    @staticmethod
+    def _seed(probe, environ, base_url=PROXY + "/"):
+        return seed_claude_gateway_models(probe, base_url, environ, now=lambda: _FIXED_NOW)
+
+    @pytest.fixture
+    def environ(self, tmp_path):
+        return {"CLAUDE_CONFIG_DIR": str(tmp_path / "claude-config")}
+
+    def test_writes_the_listed_ids_and_names_for_this_proxy(self, environ):
+        listed = [
+            {"type": "model", "id": "claude-opus-5-5[1m]", "display_name": "claude-opus-5-5"},
+            {"type": "model", "id": "claude-router-6770742d362d32", "display_name": "gpt-6-2"},
+        ]
+
+        assert self._seed(_claude_listing(*listed), environ) is None
+
+        cache = json.loads(claude_gateway_models_path(environ).read_text())
+        assert cache["baseUrl"] == PROXY
+        assert cache["fetchedAt"] == int(_FIXED_NOW * 1000)
+        assert cache["models"] == [{"id": m["id"], "display_name": m["display_name"]} for m in listed]
+
+    def test_a_model_without_a_display_name_is_shown_under_its_id(self, environ):
+        self._seed(_claude_listing({"id": "kimi-k2"}), environ)
+
+        cache = json.loads(claude_gateway_models_path(environ).read_text())
+        assert cache["models"] == [{"id": "kimi-k2", "display_name": "kimi-k2"}]
+
+    def test_the_cache_lives_beside_claude_codes_settings_json(self, environ):
+        assert claude_gateway_models_path(environ).parent.parent == Path(environ["CLAUDE_CONFIG_DIR"])
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+    def test_the_cache_is_private(self, environ):
+        self._seed(_claude_listing({"id": "kimi-k2"}), environ)
+
+        assert stat.S_IMODE(claude_gateway_models_path(environ).stat().st_mode) == 0o600
+
+    def test_replaces_an_older_list_for_the_same_proxy(self, environ):
+        path = claude_gateway_models_path(environ)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"baseUrl": PROXY, "fetchedAt": 1, "models": [{"id": "gone"}]}))
+
+        assert self._seed(_claude_listing({"id": "new-model"}), environ) is None
+        assert [m["id"] for m in json.loads(path.read_text())["models"]] == ["new-model"]
+
+    @pytest.mark.parametrize(
+        ("existing", "reason"),
+        [
+            (json.dumps({"baseUrl": OTHER_PROXY, "fetchedAt": 1, "models": []}), "another gateway"),
+            (json.dumps({"baseUrl": PROXY, "models": [], "version": 2}), "format"),
+            (json.dumps([{"id": "x"}]), "format"),
+            ("{not json", "format"),
+        ],
+    )
+    def test_leaves_a_cache_it_does_not_own_byte_for_byte(self, environ, existing, reason):
+        path = claude_gateway_models_path(environ)
+        path.parent.mkdir(parents=True)
+        path.write_text(existing)
+
+        unseeded = self._seed(_claude_listing({"id": "new-model"}), environ)
+
+        assert reason in unseeded
+        assert path.read_text() == existing
+
+    @pytest.mark.parametrize(
+        ("probe", "reason"),
+        [
+            (_claude_listing(status=500), "HTTP 500"),
+            (_FakeResponse(200, {"object": "list"}), "unexpected body"),
+            (_claude_listing(), "no models"),
+        ],
+    )
+    def test_writes_nothing_when_the_listing_is_unusable(self, environ, probe, reason):
+        assert reason in self._seed(probe, environ)
+        assert not claude_gateway_models_path(environ).exists()
 
 
 class TestOpencodeModelSync:
@@ -2592,6 +2691,80 @@ class TestRunAgent:
         )
         assert warnings == []
         assert "model_catalog_json" not in json.dumps(launched["args"])
+
+    @staticmethod
+    def _claude_launch(tmp_path, *, subscription=True, skip_verify=False, verify_subscription=None, command="claude"):
+        environ = {"CLAUDE_CONFIG_DIR": str(tmp_path / "claude-config")}
+        warnings = []
+        launched = {}
+        run_agent(
+            PROXY,
+            "sk-key",
+            [command],
+            subscription=subscription,
+            skip_verify=skip_verify,
+            base_env=environ,
+            which=lambda name: f"/usr/local/bin/{name}",
+            verify=lambda *a: _claude_listing({"id": "from-the-bearer-probe"}),
+            verify_subscription=verify_subscription or (lambda *a: _claude_listing({"id": "claude-opus-5-5[1m]"})),
+            sync_models=lambda *a: {},
+            preparers={},
+            warn=warnings.append,
+            launcher=lambda p, a, e: launched.update(args=tuple(a)),
+            read_settings=lambda path: {},
+            write_overlay=_overlay_writer(tmp_path),
+            project_dir=tmp_path / "repo",
+        )
+        return claude_gateway_models_path(environ), warnings, launched
+
+    def test_subscription_launch_refreshes_claude_codes_model_list_from_the_probe(self, tmp_path):
+        path, warnings, launched = self._claude_launch(tmp_path)
+
+        assert [m["id"] for m in json.loads(path.read_text())["models"]] == ["claude-opus-5-5[1m]"]
+        assert warnings == []
+        assert launched["args"][0] == "claude"
+
+    def test_subscription_launch_warns_and_still_launches_when_the_cache_is_another_gateways(self, tmp_path):
+        path = claude_gateway_models_path({"CLAUDE_CONFIG_DIR": str(tmp_path / "claude-config")})
+        path.parent.mkdir(parents=True)
+        foreign = json.dumps({"baseUrl": OTHER_PROXY, "fetchedAt": 1, "models": []})
+        path.write_text(foreign)
+
+        _, warnings, launched = self._claude_launch(tmp_path)
+
+        assert path.read_text() == foreign
+        assert any("not syncing Claude Code models" in w and "another gateway" in w for w in warnings)
+        assert launched["args"][0] == "claude"
+
+    def test_subscription_launch_survives_a_failed_listing(self, tmp_path):
+        path, warnings, launched = self._claude_launch(
+            tmp_path, verify_subscription=lambda *a: _claude_listing(status=502)
+        )
+
+        assert not path.exists()
+        assert any("HTTP 502" in w for w in warnings)
+        assert launched["args"][0] == "claude"
+
+    def test_subscription_launch_still_aborts_on_a_rejected_key(self, tmp_path):
+        def rejected(*a):
+            raise AgentRunError("LiteLLM rejected your key (HTTP 401).")
+
+        with pytest.raises(AgentRunError, match="rejected"):
+            self._claude_launch(tmp_path, verify_subscription=rejected)
+        assert not claude_gateway_models_path({"CLAUDE_CONFIG_DIR": str(tmp_path / "claude-config")}).exists()
+
+    @pytest.mark.parametrize(
+        "launch",
+        [
+            {"skip_verify": True},
+            {"subscription": False},
+            {"command": "codex"},
+        ],
+    )
+    def test_only_a_verified_claude_subscription_launch_touches_the_cache(self, tmp_path, launch):
+        path, _, _ = self._claude_launch(tmp_path, **launch)
+
+        assert not path.exists()
 
     def test_default_launch_still_probes_with_the_bearer(self):
         probed = []
