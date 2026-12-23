@@ -470,9 +470,15 @@ def kwargs_for_input(
 ) -> dict[str, object]:  # mutable-ok: spread as the cache key kwargs
     """The call kwargs narrowed to one input and the ``extra_body`` item written for it, so a cached embedding is only
     reused for the same input under the same item."""
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
     return {
         **kwargs,
         "input": input,
+        **(
+            {"litellm_params": {k: v for k, v in litellm_params.items() if k != "preset_cache_key"}}
+            if litellm_params is not None
+            else {}
+        ),
         **(
             {"extra_body": extra_body_for_inputs(kwargs["extra_body"], (input_index,))}
             if has_per_input_extra_body(kwargs)
@@ -685,7 +691,7 @@ class Cache:
                 embedding_timeout=semantic_cache_embedding_timeout,
             )
         elif type == LiteLLMCacheType.LOCAL:
-            self.cache = InMemoryCache()
+            self.cache = InMemoryCache.for_responses()
         elif type == LiteLLMCacheType.S3:
             self.cache = S3Cache(
                 s3_bucket_name=s3_bucket_name,

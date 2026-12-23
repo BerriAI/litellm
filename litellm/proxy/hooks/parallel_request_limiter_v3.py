@@ -140,7 +140,7 @@ if TYPE_CHECKING:
         ParallelRequestLimiterState,
     )
     from litellm.types.agents import AgentResponse
-    from litellm.types.responses.streaming_websocket import ResponsesWsQuotaRefund
+    from litellm.types.responses.streaming_websocket import ResponsesWsFrameQuotaSettlement
 
     Span = _Span
     InternalUsageCache = _InternalUsageCache
@@ -1320,7 +1320,7 @@ class ParallelRequestLimiterHook(CustomLogger):
         requested_model: str | None,
         estimated_input_tokens: int,
         estimated_output_tokens: int,
-    ) -> "ResponsesWsQuotaRefund | None":
+    ) -> "ResponsesWsFrameQuotaSettlement | None":
         """Reserve one WebSocket ``response.create`` frame's tokens against
         the caller's project ITPM/OTPM quota.
 
@@ -1328,41 +1328,42 @@ class ParallelRequestLimiterHook(CustomLogger):
         per connection, but a connection accepts many ``response.create``
         frames over its lifetime. Without this, a project caller could send
         unlimited high-token generations after a single minimal reservation.
-        There is no per-frame post-call hook to reconcile against, so --
-        like the batch rate limiter -- this charges the estimate immediately.
-        The returned refund gives the charge back for a turn refused before it
-        reached the provider, and is a no-op once the charged window has rolled.
+        The returned settlement moves each counter from the estimate to the
+        tokens the turn used in one write, as an HTTP request settles, and
+        only while the reservation's window is still open.
         """
         if user_api_key_dict is None:
             return None
+        held: Final = (max(0, estimated_input_tokens), max(0, estimated_output_tokens))
         scoped: Final = await run_scoped(
             self,
             user_api_key_dict,
             MappingProxyType({"model": requested_model}),
             {"kind": "project_io"},
-            {
-                "kind": "reserve_io",
-                "input_tokens": estimated_input_tokens,
-                "output_tokens": estimated_output_tokens,
-            },
+            {"kind": "reserve_io", "input_tokens": held[0], "output_tokens": held[1]},
         )
         response: Final = _native_reply(scoped.reply)
         if response["overall_code"] == "OVER_LIMIT":
             handle_rate_limit_error(self, response, scoped.descriptors, requested_model)
-        refund_operations: Final = _project_io_refund_operations(
-            scoped.descriptors,
-            response.get("reservation_windows", frozenset()),
-            estimated_input_tokens,
-            estimated_output_tokens,
-            self.window_size,
-        )
-        if not refund_operations:
+        if not scoped.descriptors:
             return None
+        descriptors: Final = scoped.descriptors
+        reservation_windows: Final = response.get("reservation_windows", frozenset())
 
-        async def refund() -> None:
-            await increment_reservation_aware_tokens(self, refund_operations, user_api_key_dict.parent_otel_span)
+        async def settle(input_tokens: int, output_tokens: int) -> None:
+            await increment_reservation_aware_tokens(
+                self,
+                _project_io_settlement_operations(
+                    descriptors,
+                    reservation_windows,
+                    held,
+                    (input_tokens, output_tokens),
+                    self.window_size,
+                ),
+                user_api_key_dict.parent_otel_span,
+            )
 
-        return refund
+        return settle
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def enforce_token_limits_for_frame(
@@ -2806,31 +2807,40 @@ async def request_capacity(
             raise cancellation
 
 
-def _project_io_refund_operations(
+def _project_io_settlement_operations(
     descriptors: Sequence[RateLimitDescriptor],
     reservation_windows: frozenset[ReservationWindowIdentity],
-    input_tokens: int,
-    output_tokens: int,
+    reserved: tuple[int, int],
+    used: tuple[int, int],
     ttl: int,
-) -> tuple[WindowGuardedIncrement, ...]:
-    reserved: Final = MappingProxyType(
+) -> tuple[ReservationOperation, ...]:
+    windows: Final = MappingProxyType({window[0]: window for window in reservation_windows})
+    held_and_used: Final = MappingProxyType(
         {
             RateLimitScope(descriptor["key"], descriptor["value"]).counter("tokens"): (
-                input_tokens if descriptor["key"] in ITPM_DESCRIPTOR_KEYS else output_tokens
+                (reserved[0], used[0]) if descriptor["key"] in ITPM_DESCRIPTOR_KEYS else (reserved[1], used[1])
             )
             for descriptor in descriptors
             if descriptor["key"] in ITPM_DESCRIPTOR_KEYS | OTPM_DESCRIPTOR_KEYS
         }
     )
     return tuple(
-        WindowGuardedIncrement(
-            increment=CounterIncrement(counter=counter, amount=-reserved[counter], ttl=ttl),
-            expected_window_start=window_start,
-            reservation_backend=backend,
+        _io_settlement_operation(
+            CounterIncrement(counter=counter, amount=tokens_used - tokens_held, ttl=ttl),
+            windows.get(counter),
         )
-        for counter, window_start, backend in sorted(reservation_windows)
-        if reserved.get(counter)
+        for counter, (tokens_held, tokens_used) in sorted(held_and_used.items())
+        if tokens_used != tokens_held
     )
+
+
+def _io_settlement_operation(
+    increment: CounterIncrement, reservation_window: ReservationWindowIdentity | None
+) -> ReservationOperation:
+    if reservation_window is None:
+        return increment
+    _, window_start, backend = reservation_window
+    return WindowGuardedIncrement(increment=increment, expected_window_start=window_start, reservation_backend=backend)
 
 
 def socket_turn_reservation_id(kwargs: Mapping[str, object], key: str) -> str | None:

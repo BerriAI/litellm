@@ -21,6 +21,7 @@ from litellm.proxy.auth.auth_checks import (
     _check_agent_caller_model_access,
     can_agent_call_model,
     can_customer_access_model,
+    can_key_call_model,
     can_team_access_model,
 )
 from litellm.proxy.auth.auth_utils import get_model_from_request
@@ -998,3 +999,25 @@ def test_a_latest_name_served_by_a_dated_snapshot_counts_against_the_model_it_sn
         model_group_alias={} if name == ALIAS else {ALIAS: "pool"},
     )
     assert latest_alias_counted_models(ALIAS, router, None) == counted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_models", "allowed"),
+    [((VERSIONED,), True), (("my-chain",), True), ((ALIAS,), False), (("ours",), False)],
+    ids=["served model", "alias name", "latest name", "another model"],
+)
+async def test_a_narrowed_key_calls_a_team_alias_to_a_latest_name_by_the_alias_or_the_model_that_serves_it(
+    key_models: tuple[str, ...], allowed: bool
+) -> None:
+    key: Final = UserAPIKeyAuth(
+        token="t", team_id="team-1", models=list(key_models), team_model_aliases={"my-chain": ALIAS}
+    )
+    check: Final = can_key_call_model(
+        model="my-chain", llm_model_list=None, valid_token=key, llm_router=_router(("ours", ELSEWHERE), ("pinned", VERSIONED))
+    )
+    if allowed:
+        await check
+        return
+    with pytest.raises(ProxyException):
+        await check
