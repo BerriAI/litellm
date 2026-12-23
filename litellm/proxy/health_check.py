@@ -716,10 +716,14 @@ async def _run_model_health_check(model: dict):
     )
 
 
-async def _start_probe_then_yield(probe: Coroutine[object, object, object]) -> asyncio.Task[object]:
-    task: Final = asyncio.create_task(probe)
-    await asyncio.sleep(0)
-    return task
+async def _run_probe_in_its_own_loop_turn(probe: Coroutine[object, object, object], turn: asyncio.Lock) -> object:
+    try:
+        async with turn:
+            await asyncio.sleep(0)
+    except BaseException:
+        probe.close()
+        raise
+    return await probe
 
 
 async def _run_health_checks_with_bounded_concurrency(models: list, concurrency_limit: int) -> tuple[list[object], int]:
@@ -785,7 +789,11 @@ async def _perform_health_check(
         dispatch_mode = "bounded"
         results, peak_in_flight = await _run_health_checks_with_bounded_concurrency(model_list, max_concurrency)
     else:
-        tasks: Final = tuple([await _start_probe_then_yield(_run_model_health_check(model)) for model in model_list])
+        turn: Final = asyncio.Lock()
+        tasks: Final = [
+            asyncio.create_task(_run_probe_in_its_own_loop_turn(_run_model_health_check(model), turn))
+            for model in model_list
+        ]
         peak_in_flight = len(tasks)
         results = await asyncio.gather(*tasks, return_exceptions=True)
 

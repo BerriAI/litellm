@@ -1492,3 +1492,38 @@ async def test_unbounded_health_sweep_lets_other_requests_run_before_every_probe
         f"a request needing 3 event-loop turns waited behind {started_when_request_ran} of {len(deployments)} probes"
     )
     assert (len(healthy), len(unhealthy), len(probes_started)) == (50, 0, 50)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_an_unbounded_health_sweep_stops_probes_that_have_not_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployments: Final = [
+        {
+            "model_name": f"group-{i}",
+            "litellm_params": {"model": "openai/gpt-4o-mini"},
+            "model_info": {"id": str(i)},
+        }
+        for i in range(50)
+    ]
+    probes_started: Final[list[object]] = []
+
+    async def probe(*args: object, **kwargs: object) -> dict[str, object]:
+        probes_started.append(args)
+        await asyncio.sleep(0)
+        return {}
+
+    monkeypatch.setattr(litellm, "ahealth_check", probe)
+
+    sweep: Final = asyncio.create_task(_perform_health_check(deployments, max_concurrency=None))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    sweep.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sweep
+    started_at_cancel: Final = len(probes_started)
+    for _ in range(200):
+        await asyncio.sleep(0)
+
+    assert 0 < started_at_cancel < len(deployments)
+    assert len(probes_started) == started_at_cancel
