@@ -32,7 +32,9 @@ MAX_CONCURRENT_REMOTE_MEDIA_FETCHES: Final = 20
 _Fetched = TypeVar("_Fetched")
 _FETCH_ATTEMPTS: Final = 3
 
-in_memory_cache: Final = InMemoryCache(max_size_in_memory=MAX_IMGS_IN_MEMORY)
+MAX_CACHED_IMG_SIZE_KB: Final = 8 * 1024
+
+in_memory_cache: Final = InMemoryCache(max_size_in_memory=MAX_IMGS_IN_MEMORY, max_size_per_item=MAX_CACHED_IMG_SIZE_KB)
 pdf_probe_verdicts: Final = InMemoryCache()
 
 
@@ -89,8 +91,12 @@ def _process_image_response(response: Response, url: str, download_budget: int |
         ) from e
 
     result: Final = f"data:{img_type};base64,{base64_image}"
-    in_memory_cache.set_cache(url, result)
+    _cache_data_url(url, result)
     return result
+
+
+def _cache_data_url(url: str, data_url: str) -> None:
+    in_memory_cache.set_cache(url, data_url)
 
 
 def _attempt_timeouts(timeout: float | httpx.Timeout | None) -> Iterable[float | httpx.Timeout | None]:
@@ -106,6 +112,18 @@ def _rejected_image_fetch(url: str, verdict: SSRFError) -> "litellm.ImageFetchEr
         "Error: Unable to fetch image from URL. The proxy could not resolve this host or its URL policy rejected it; "
         f"an admin can check the proxy log and `user_url_allowed_hosts` in litellm_settings. url={url}"
     )
+
+
+def cached_base64_and_media_type(url: str) -> tuple[str, str] | None:
+    cached: Final = _cached_image(url, None)
+    if cached is None:
+        return None
+    header, _, base64_data = cached.rpartition(";base64,")
+    return base64_data, header.removeprefix("data:")
+
+
+def cache_base64_and_media_type(url: str, base64_data: str, media_type: str) -> None:
+    _cache_data_url(url, f"data:{media_type};base64,{base64_data}")
 
 
 def _cached_image(url: str, max_bytes: int | None) -> str | None:

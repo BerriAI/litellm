@@ -216,6 +216,29 @@ def test_image_within_size_limit(monkeypatch):
     assert result.startswith("data:image/jpeg;base64,")
 
 
+def test_a_five_megabyte_image_is_downloaded_once_across_requests(monkeypatch):
+    url = f"https://img.example/{uuid.uuid4()}.png"
+    fetched = []
+
+    class FiveMegabyteImageClient:
+        def get(self, url, follow_redirects=True):
+            fetched.append(url)
+            return Response(
+                200,
+                content=b"\x89PNG" + b"x" * (5 * 1024 * 1024),
+                headers={"Content-Type": "image/png"},
+                request=Request("GET", url),
+            )
+
+    monkeypatch.setattr(litellm, "module_level_client", FiveMegabyteImageClient())
+
+    first = convert_url_to_base64(url)
+    second = convert_url_to_base64(url)
+
+    assert fetched == [url]
+    assert second == first
+
+
 def test_streaming_download_handles_petabyte_file(monkeypatch):
     """
     Test that streaming download can handle extremely large file URLs (e.g., petabyte-sized)

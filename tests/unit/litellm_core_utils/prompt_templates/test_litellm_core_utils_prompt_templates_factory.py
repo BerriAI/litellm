@@ -23,6 +23,7 @@ import respx
 
 import litellm
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.prompt_templates import factory as prompt_factory_module
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_completion_messages,
 )
@@ -12002,3 +12003,47 @@ def test_anthropic_messages_pt_sends_a_search_result_back_in_the_later_turn_that
         [("server_tool_use", "srvtoolu_late"), ("tool_use", "toolu_one")],
         second_assistant_turn,
     ], "a result is replayed only in answer to a server_tool_use an earlier turn left unanswered"
+
+
+def _count_bedrock_image_fetches(monkeypatch, served_content_type):
+    fetched = []
+
+    def serve(client, url, **kwargs):
+        fetched.append(url)
+        return httpx.Response(
+            200,
+            content=b"\x89PNG\r\n\x1a\n" + b"x" * 64,
+            headers={"content-type": served_content_type},
+            request=httpx.Request("GET", url),
+        )
+
+    async def async_serve(client, url, **kwargs):
+        return serve(client, url, **kwargs)
+
+    monkeypatch.setattr(prompt_factory_module, "safe_get", serve)
+    monkeypatch.setattr(prompt_factory_module, "async_safe_get", async_serve)
+    return fetched
+
+
+def test_bedrock_sync_image_url_is_downloaded_once_across_requests(monkeypatch):
+    fetched = _count_bedrock_image_fetches(monkeypatch, "image/png; charset=binary")
+    url = f"https://img.example/{uuid.uuid4()}.png"
+
+    first = BedrockImageProcessor.process_image_sync(url)
+    second = BedrockImageProcessor.process_image_sync(url)
+
+    assert fetched == [url]
+    assert second == first
+    assert first["image"]["format"] == "png"
+
+
+async def test_bedrock_async_image_url_is_downloaded_once_across_requests(monkeypatch):
+    fetched = _count_bedrock_image_fetches(monkeypatch, "image/png")
+    url = f"https://img.example/{uuid.uuid4()}.png"
+
+    first = await BedrockImageProcessor.process_image_async(url)
+    second = await BedrockImageProcessor.process_image_async(url)
+
+    assert fetched == [url]
+    assert second == first
+    assert first["image"]["source"]["bytes"]

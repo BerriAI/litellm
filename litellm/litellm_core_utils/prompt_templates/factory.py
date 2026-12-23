@@ -99,7 +99,12 @@ from .common_utils import (
     parse_tool_call_arguments,
     salvage_concatenated_tool_arguments,
 )
-from .image_handling import convert_url_to_base64, is_pdf_media_type
+from .image_handling import (
+    cache_base64_and_media_type,
+    cached_base64_and_media_type,
+    convert_url_to_base64,
+    is_pdf_media_type,
+)
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
 from .tool_call_json_repair import parse_tool_call_arguments_object
 
@@ -4959,11 +4964,20 @@ class BedrockImageProcessor:
 
         # Convert the image content to base64 bytes
         base64_bytes: Final = base64.b64encode(response.content).decode("utf-8")
+        cache_base64_and_media_type(image_url, base64_bytes, content_type)
 
         return base64_bytes, content_type
 
     @staticmethod
+    def _cached_image_details(image_url: str) -> tuple[str, str] | None:
+        cached: Final = cached_base64_and_media_type(image_url)
+        return None if cached is None else (cached[0], _parse_content_type(cached[1]))
+
+    @staticmethod
     async def get_image_details_async(image_url: str) -> tuple[str, str]:
+        cached: Final = BedrockImageProcessor._cached_image_details(image_url)
+        if cached is not None:
+            return cached
         try:
             client: Final = get_async_httpx_client(
                 llm_provider=httpxSpecialProvider.PromptFactory,
@@ -4980,6 +4994,9 @@ class BedrockImageProcessor:
 
     @staticmethod
     def get_image_details(image_url: str) -> tuple[str, str]:
+        cached: Final = BedrockImageProcessor._cached_image_details(image_url)
+        if cached is not None:
+            return cached
         try:
             client: Final = HTTPHandler(concurrent_limit=1)
             # Send a GET request to the image URL
