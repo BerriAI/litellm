@@ -158,6 +158,7 @@ describe("OrgS3LoggingSection", () => {
   it("shows an unsupported entry that was stored before and saves the bucket in its place once it is removed", async () => {
     const { patchOrganization, user } = renderSection({ org: orgWithLangfuse });
     expect(screen.getByText("langfuse")).toBeInTheDocument();
+    expect(screen.getByText(/^Not used/)).toBeInTheDocument();
     expect(screen.queryByText("h")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Edit S3 Logging" }));
@@ -193,6 +194,7 @@ describe("OrgS3LoggingSection", () => {
 
     expect(screen.getByText("org-logs")).toBeInTheDocument();
     expect(screen.getByText("eu-west-1")).toBeInTheDocument();
+    expect(screen.queryByText(/^Not used/)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit S3 Logging" })).not.toBeInTheDocument();
   });
 

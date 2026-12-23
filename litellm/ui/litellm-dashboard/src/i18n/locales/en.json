@@ -18078,7 +18078,7 @@
       },
       "s3Logging": {
         "title": "S3 Logging",
-        "description": "This organization's request logs go to this bucket instead of the proxy-wide S3 bucket. Blank fields use the proxy's own S3 settings.",
+        "description": "This organization's request logs go to this bucket instead of the proxy-wide s3_v2 bucket. Blank fields use the proxy's own S3 settings.",
         "editButton": "Edit S3 Logging"
       },
       "settings": {
@@ -19284,7 +19284,8 @@
         "add": "Add S3 Bucket",
         "emptyTitle": "No S3 bucket configured",
         "emptyDescription": "This organization's requests use the proxy-wide logging settings",
-        "unsupported": "Organizations only support an S3 bucket here. Remove this entry before you save."
+        "unsupported": "Organizations only support an S3 bucket here. Remove this entry before you save.",
+        "notUsed": "Not used. Organizations only support an S3 bucket here."
       },
       "callbackTypes": {
         "success": "Success Only",

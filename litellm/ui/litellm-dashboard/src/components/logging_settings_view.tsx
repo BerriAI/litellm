@@ -91,6 +91,11 @@ export function LoggingIntegrationList({ loggingConfigs, level = "key_team" }: L
                     })}
                   </span>
                 )}
+                {level === "organization" && !paramLabels && (
+                  <span className="block text-xs text-muted-foreground">
+                    {t("teams.loggingSettings.organization.notUsed")}
+                  </span>
+                )}
               </div>
             </div>
             <Badge variant={getEventTypeVariant(config.callback_type)}>{getEventTypeLabel(config.callback_type)}</Badge>

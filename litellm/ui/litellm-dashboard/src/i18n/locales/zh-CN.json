@@ -17676,7 +17676,7 @@
       },
       "s3Logging": {
         "title": "S3 日志",
-        "description": "此组织的请求日志会写入此存储桶，而不是代理级 S3 存储桶。留空的字段使用代理自身的 S3 设置。",
+        "description": "此组织的请求日志会写入此存储桶，而不是代理级 s3_v2 存储桶。留空的字段使用代理自身的 S3 设置。",
         "editButton": "编辑 S3 日志"
       },
       "settings": {
@@ -18879,7 +18879,8 @@
         "add": "添加 S3 存储桶",
         "emptyTitle": "未配置 S3 存储桶",
         "emptyDescription": "此组织的请求使用代理级日志设置",
-        "unsupported": "组织在此仅支持 S3 存储桶。请先移除此条目再保存。"
+        "unsupported": "组织在此仅支持 S3 存储桶。请先移除此条目再保存。",
+        "notUsed": "未使用。组织在此仅支持 S3 存储桶。"
       },
       "callbackTypes": {
         "success": "仅成功",
