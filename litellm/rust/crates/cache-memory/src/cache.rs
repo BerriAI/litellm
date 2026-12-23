@@ -133,8 +133,6 @@ impl<V: Clone> InMemoryCache<V> {
         Ok(self.len()? == 0)
     }
 
-    /// A full cache gives up the entry written longest ago instead of the one soonest to expire,
-    /// so a short-lived entry outlives the request that wrote it.
     pub fn evict_oldest_write_first(&self) {
         self.state.lock().evict_by(Eviction::OldestWrite);
     }

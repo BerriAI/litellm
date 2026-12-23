@@ -15,7 +15,6 @@ struct Entry<V> {
     written: u64,
 }
 
-/// Which entry a full cache gives up for a new key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Eviction {
     #[default]
@@ -46,6 +45,14 @@ impl<V> State<V> {
 
     pub(crate) fn evict_by(&mut self, eviction: Eviction) {
         self.eviction = eviction;
+        self.by_write = match eviction {
+            Eviction::SoonestToExpire => BTreeSet::new(),
+            Eviction::OldestWrite => self
+                .entries
+                .iter()
+                .map(|(key, entry)| (entry.written, key.clone()))
+                .collect(),
+        };
     }
 
     pub(crate) fn get(&mut self, key: &str, now: Duration) -> Option<&V> {
@@ -103,7 +110,9 @@ impl<V> State<V> {
         self.writes += 1;
         let written = self.writes;
         self.by_expiry.insert((expires_at, key.clone()));
-        self.by_write.insert((written, key.clone()));
+        if self.eviction == Eviction::OldestWrite {
+            self.by_write.insert((written, key.clone()));
+        }
         self.entries.insert(
             key,
             Entry {
@@ -127,7 +136,9 @@ impl<V> State<V> {
     fn take(&mut self, key: &str) -> Option<Entry<V>> {
         let entry = self.entries.remove(key)?;
         self.by_expiry.remove(&(entry.expires_at, key.to_owned()));
-        self.by_write.remove(&(entry.written, key.to_owned()));
+        if self.eviction == Eviction::OldestWrite {
+            self.by_write.remove(&(entry.written, key.to_owned()));
+        }
         Some(entry)
     }
 
@@ -139,6 +150,7 @@ impl<V> State<V> {
         {
             if let Some((_, key)) = self.by_expiry.pop_first()
                 && let Some(entry) = self.entries.remove(&key)
+                && self.eviction == Eviction::OldestWrite
             {
                 self.by_write.remove(&(entry.written, key));
             }
@@ -234,6 +246,24 @@ mod tests {
                 state.get("new", START).copied()
             ),
             (None, Some("b"), Some("c"))
+        );
+    }
+
+    #[rstest]
+    fn entries_written_before_the_switch_to_oldest_write_are_evicted_in_write_order() {
+        let mut state = State::new();
+        put(&mut state, "long lived", "a", 60);
+        put(&mut state, "short lived", "b", 5);
+        state.evict_by(Eviction::OldestWrite);
+
+        put(&mut state, "new", "c", 60);
+
+        assert_eq!(
+            (
+                state.get("long lived", START).copied(),
+                state.get("short lived", START).copied()
+            ),
+            (None, Some("b"))
         );
     }
 
