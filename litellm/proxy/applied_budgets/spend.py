@@ -11,6 +11,7 @@ from litellm.proxy.applied_budgets.entities import LINKED, MIGRATED, ORGANIZATIO
 from litellm.proxy.applied_budgets.statements import (
     add_spend,
     apply_limits,
+    delete_orphans,
     period_spend,
     record_total_spend,
     return_due_spend,
@@ -73,6 +74,7 @@ async def record_total_spends(database: SpendDatabase) -> int:
     for spec in MIGRATED:
         while moved := await database.execute_raw(record_total_spend(spec), TOTAL_SPEND_BATCH_SIZE):
             recorded += moved
+        _ = await database.execute_raw(delete_orphans(spec), TOTAL_SPEND_BATCH_SIZE)
     return recorded
 
 

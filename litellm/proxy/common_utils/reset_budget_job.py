@@ -49,7 +49,7 @@ from litellm.proxy._types import (
     LiteLLM_UserTable,
     LiteLLM_VerificationToken,
 )
-from litellm.proxy.applied_budgets.entities import TEAM
+from litellm.proxy.applied_budgets.entities import KEY, TEAM
 from litellm.proxy.applied_budgets.spend import entity_period_spend, return_spend_of_due_budgets, user_period_spend
 from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions
 from litellm.proxy.common_utils.timezone_utils import (
@@ -1807,8 +1807,20 @@ class ResetBudgetJob:
             updated_keys: Final[list[_RowReset[_KeyResetRow]]] = []
             failed_keys: Final[list[Mapping[str, object]]] = []
             if keys_to_reset is not None and len(keys_to_reset) > 0:
-                for key in keys_to_reset:
+                reset_key_tokens: Final = tuple(
+                    (token,) for key in keys_to_reset if isinstance(token := getattr(key, "token", None), str)
+                )
+                key_period_spend: Final = await self._with_db_retry(
+                    lambda: entity_period_spend(self.prisma_client.db, KEY, reset_key_tokens),
+                    reason="reset_budget_read_keys_failure",
+                )
+                for stored_key in keys_to_reset:
                     try:
+                        key = (
+                            stored_key.model_copy(update={"spend": key_period_spend[stored_token]})
+                            if (stored_token := stored_key.token) in key_period_spend and stored_token is not None
+                            else stored_key
+                        )
                         pre_reset_spend, expected_reset_at = (
                             float(key.spend or 0.0),
                             key.budget_reset_at,
@@ -1829,8 +1841,8 @@ class ResetBudgetJob:
                         else:
                             failed_keys.append({"key": key, "error": "Returned None without exception"})
                     except Exception as e:
-                        failed_keys.append({"key": key, "error": str(e)})
-                        verbose_proxy_logger.exception("Failed to reset budget for key: %s", key)
+                        failed_keys.append({"key": stored_key, "error": str(e)})
+                        verbose_proxy_logger.exception("Failed to reset budget for key: %s", stored_key)
 
                 verbose_proxy_logger.debug("Updated keys %s", _LazyJson(updated_keys))
 

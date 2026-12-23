@@ -47,6 +47,18 @@ class LinkedBudget:
 
 
 @dataclass(frozen=True, slots=True)
+class OwnOrLinked:
+    """The entity row holds limits and may also point at a shared budget rule. With a limit of its own it gets a
+    rule only it uses, which holds every value in effect for it, and no applied budget for the shared rule. Without
+    one its applied budget points at the shared rule. ``effective`` is one SQL value per rule column of ``own``,
+    over the entity row ``e`` and the shared rule ``shared``."""
+
+    own: OwnLimits
+    column: LiteralString
+    effective: tuple[LiteralString, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class EntitySpec:
     """``entity_id`` and ``limited`` are SQL over the entity row, with ``{a}`` standing for its alias."""
 
@@ -54,7 +66,7 @@ class EntitySpec:
     table: LiteralString
     keys: tuple[LiteralString, ...]
     entity_id: LiteralString
-    limits: OwnLimits | LinkedBudget
+    limits: OwnLimits | LinkedBudget | OwnOrLinked
     has_total_spend: bool = True
     total_spend_starts_at_spend: bool = False
     compound: tuple[LiteralString, LiteralString] | None = None
@@ -105,6 +117,48 @@ TEAM: Final = EntitySpec(
             "{a}.max_budget IS NOT NULL OR {a}.soft_budget IS NOT NULL OR {a}.budget_duration IS NOT NULL"
             " OR {a}.tpm_limit IS NOT NULL OR {a}.rpm_limit IS NOT NULL OR {a}.tpd_limit IS NOT NULL"
             " OR {a}.max_parallel_requests IS NOT NULL OR COALESCE({a}.model_max_budget, '{{}}') <> '{{}}'"
+        ),
+    ),
+)
+
+KEY: Final = EntitySpec(
+    entity_type="key",
+    table='"LiteLLM_VerificationToken"',
+    keys=("token",),
+    entity_id="{a}.token",
+    limits=OwnOrLinked(
+        own=OwnLimits(
+            rule_columns=(
+                "max_budget",
+                "soft_budget",
+                "budget_duration",
+                "tpm_limit",
+                "rpm_limit",
+                "tpd_limit",
+                "max_parallel_requests",
+                "model_max_budget",
+                "budget_fallbacks",
+            ),
+            progress_columns=("budget_reset_at", "soft_budget_cooldown"),
+            limited=(
+                "{a}.max_budget IS NOT NULL OR {a}.budget_duration IS NOT NULL OR {a}.tpm_limit IS NOT NULL"
+                " OR {a}.rpm_limit IS NOT NULL OR {a}.tpd_limit IS NOT NULL OR {a}.max_parallel_requests IS NOT NULL"
+                " OR COALESCE({a}.model_max_budget, '{{}}') <> '{{}}'"
+                " OR COALESCE({a}.budget_fallbacks, '{{}}') <> '{{}}'"
+            ),
+        ),
+        column="budget_id",
+        effective=(
+            "COALESCE(e.max_budget, shared.max_budget)",
+            "shared.soft_budget",
+            "e.budget_duration",
+            "COALESCE(e.tpm_limit, shared.tpm_limit)",
+            "COALESCE(e.rpm_limit, shared.rpm_limit)",
+            "COALESCE(e.tpd_limit, shared.tpd_limit)",
+            "e.max_parallel_requests",
+            "CASE WHEN e.model_max_budget = '{}' THEN COALESCE(shared.model_max_budget, e.model_max_budget)"
+            " ELSE e.model_max_budget END",
+            "e.budget_fallbacks",
         ),
     ),
 )
@@ -171,6 +225,7 @@ END_USER: Final = EntitySpec(
 # The entity types the job carries, in the order it carries them. A type joins once its load, edit, spend, and
 # reset paths all follow the stored state.
 MIGRATED: Final[tuple[EntitySpec, ...]] = (
+    KEY,
     USER,
     TEAM,
     TEAM_MEMBER,
@@ -181,4 +236,6 @@ MIGRATED: Final[tuple[EntitySpec, ...]] = (
     MODEL_ACCESS_GROUP,
     END_USER,
 )
-LINKED: Final[tuple[EntitySpec, ...]] = tuple(spec for spec in MIGRATED if isinstance(spec.limits, LinkedBudget))
+LINKED: Final[tuple[EntitySpec, ...]] = tuple(
+    spec for spec in MIGRATED if isinstance(spec.limits, (LinkedBudget, OwnOrLinked))
+)

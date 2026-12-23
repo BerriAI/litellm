@@ -13,6 +13,7 @@ from typing_extensions import LiteralString
 
 from litellm.proxy.applied_budgets.entities import (
     END_USER,
+    KEY,
     MODEL_ACCESS_GROUP,
     ORGANIZATION,
     ORGANIZATION_MEMBER,
@@ -853,3 +854,106 @@ async def test_a_team_cost_follows_its_limits_between_the_team_row_and_its_appli
         [],
         [{"spend": 2.75, "total_spend": 7.75}],
     )
+
+
+KEY_BUDGETS: Final[LiteralString] = """
+SELECT a.entity_id AS key, (a.budget_id LIKE 'applied-own:key:%%') AS own, b.max_budget, b.tpm_limit, b.soft_budget,
+    a.spend
+FROM "LiteLLM_AppliedBudget" AS a JOIN "LiteLLM_BudgetTable" AS b ON b.budget_id = a.budget_id
+WHERE a.entity_type = 'key' ORDER BY a.entity_id
+"""
+KEY_ROWS: Final[LiteralString] = """
+SELECT token, spend, total_spend FROM "LiteLLM_VerificationToken" ORDER BY token
+"""
+
+
+async def _charge_keys(database: Database, cost: float) -> None:
+    flush: Final = Flush(database, [])
+    add_linked_spend(flush, KEY, [((token,), cost) for token in ("linked", "overlap", "own", "unlimited")])
+    for statement in flush.waiting:
+        _ = await statement
+
+
+async def test_a_key_with_its_own_limit_gets_the_values_in_effect_and_no_applied_budget_for_its_shared_rule(
+    database: Database,
+) -> None:
+    await database.enter("on", "done")
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, tpm_limit, soft_budget, created_by, updated_by,
+               updated_at)
+           VALUES ('shared', 50, 900, 40, 't', 't', NOW())"""
+    )
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_VerificationToken" (token, max_budget, budget_id, spend, total_spend)
+           VALUES ('own', 5, NULL, 1, 1), ('linked', NULL, 'shared', 1, 1), ('overlap', 7, 'shared', 1, 1),
+               ('unlimited', NULL, NULL, 1, 1)"""
+    )
+
+    await _charge_keys(database, 0.25)
+    charged: Final = (await database.rows(KEY_BUDGETS), await database.rows(KEY_ROWS))
+    _ = await database.connection.execute(
+        """UPDATE "LiteLLM_VerificationToken" SET max_budget = NULL WHERE token = 'overlap'"""
+    )
+    await _charge_keys(database, 0.5)
+
+    assert (charged, await database.rows(KEY_BUDGETS), await database.rows(KEY_ROWS)) == (
+        (
+            [
+                {
+                    "key": "linked",
+                    "own": False,
+                    "max_budget": 50.0,
+                    "tpm_limit": 900,
+                    "soft_budget": 40.0,
+                    "spend": 0.25,
+                },
+                {
+                    "key": "overlap",
+                    "own": True,
+                    "max_budget": 7.0,
+                    "tpm_limit": 900,
+                    "soft_budget": 40.0,
+                    "spend": 0.25,
+                },
+                {"key": "own", "own": True, "max_budget": 5.0, "tpm_limit": None, "soft_budget": None, "spend": 0.25},
+            ],
+            [
+                {"token": "linked", "spend": 1.0, "total_spend": 1.0},
+                {"token": "overlap", "spend": 1.0, "total_spend": 1.0},
+                {"token": "own", "spend": 1.0, "total_spend": 1.0},
+                {"token": "unlimited", "spend": 1.25, "total_spend": 1.25},
+            ],
+        ),
+        [
+            {"key": "linked", "own": False, "max_budget": 50.0, "tpm_limit": 900, "soft_budget": 40.0, "spend": 0.75},
+            {"key": "overlap", "own": False, "max_budget": 50.0, "tpm_limit": 900, "soft_budget": 40.0, "spend": 0.5},
+            {"key": "own", "own": True, "max_budget": 5.0, "tpm_limit": None, "soft_budget": None, "spend": 0.75},
+        ],
+        [
+            {"token": "linked", "spend": 1.0, "total_spend": 1.0},
+            {"token": "overlap", "spend": 1.25, "total_spend": 1.25},
+            {"token": "own", "spend": 1.0, "total_spend": 1.0},
+            {"token": "unlimited", "spend": 1.75, "total_spend": 1.75},
+        ],
+    )
+
+
+async def test_applied_budgets_of_a_deleted_key_are_dropped_and_its_shared_rule_is_kept(database: Database) -> None:
+    await database.enter("on", "done")
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, created_by, updated_by, updated_at)
+           VALUES ('shared', 50, 't', 't', NOW())"""
+    )
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_VerificationToken" (token, max_budget, budget_id)
+           VALUES ('own', 5, NULL), ('linked', NULL, 'shared'), ('overlap', 7, 'shared'), ('unlimited', NULL, NULL)"""
+    )
+    await _charge_keys(database, 0.25)
+    _ = await database.connection.execute("""DELETE FROM "LiteLLM_VerificationToken" WHERE token <> 'overlap'""")
+
+    _ = await record_total_spends(database)
+
+    assert (
+        await database.rows("""SELECT entity_id FROM "LiteLLM_AppliedBudget" WHERE entity_type = 'key'"""),
+        await database.rows("""SELECT budget_id FROM "LiteLLM_BudgetTable" ORDER BY budget_id"""),
+    ) == ([{"entity_id": "overlap"}], [{"budget_id": "applied-own:key:overlap"}, {"budget_id": "shared"}])

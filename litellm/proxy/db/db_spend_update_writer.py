@@ -60,6 +60,7 @@ from litellm.proxy._types import (
     ToolDiscoveryQueueItem,
 )
 from litellm.proxy.applied_budgets.entities import (
+    KEY,
     MODEL_ACCESS_GROUP,
     ORGANIZATION,
     ORGANIZATION_MEMBER,
@@ -775,6 +776,13 @@ async def _requeue_daily_spend_the_commit_left_behind(
 # The per-team advisory lock the team endpoints hold while changing a roster (TEAM_ADVISORY_LOCK_SQL),
 # so the roster check below cannot interleave with their writes. A row lock would deadlock with the
 # access-group endpoints, which lock a team row after an access-group lock.
+_KEYS_LAST_ACTIVE_SQL: Final = """
+UPDATE "LiteLLM_VerificationToken" AS k SET last_active = NOW() AT TIME ZONE 'UTC'
+FROM (
+    SELECT token FROM "LiteLLM_VerificationToken" WHERE token = ANY($1::text[]) ORDER BY token FOR UPDATE
+) AS active
+WHERE k.token = active.token
+"""
 _TEAM_ADVISORY_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext($1)) IS NULL AS locked"
 
 # One statement adds every member's cost to their membership row. A missing row is created only
@@ -3012,8 +3020,15 @@ class DBSpendUpdateWriter:
                         prisma_client, "LiteLLM_VerificationToken", outer_transaction=outer_transaction
                     ) as transaction:
                         async with transaction.batch_() as batcher:
+                            if flush_decides_destination():
+                                add_linked_spend(
+                                    batcher, KEY, [((token,), cost) for token, cost in key_list_transactions.items()]
+                                )
+                                batcher.execute_raw(_KEYS_LAST_ACTIVE_SQL, sorted(key_list_transactions))
                             # Sort by token for consistent lock ordering across pods to prevent deadlocks.
-                            for token, response_cost in sorted(key_list_transactions.items()):
+                            for token, response_cost in (
+                                () if flush_decides_destination() else sorted(key_list_transactions.items())
+                            ):
                                 spend_increment: _SpendIncrement = {"increment": response_cost}
                                 batcher.litellm_verificationtoken.update_many(  # 'update_many' prevents error from being raised if no row exists
                                     where={"token": token},

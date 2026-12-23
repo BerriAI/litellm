@@ -5,7 +5,7 @@ from typing import Final
 
 from typing_extensions import LiteralString
 
-from litellm.proxy.applied_budgets.entities import EntitySpec, LinkedBudget
+from litellm.proxy.applied_budgets.entities import EntitySpec, LinkedBudget, OwnLimits, OwnOrLinked
 
 _STATE: Final[LiteralString] = """state AS (
     SELECT COALESCE(
@@ -39,9 +39,11 @@ def _entity_id(spec: EntitySpec, alias: LiteralString) -> LiteralString:
 
 def primary_budget(spec: EntitySpec, applied: LiteralString, entity_id: LiteralString) -> LiteralString:
     """Picks the applied budget that mirrors the entity row, the one legacy spend moves to and from."""
-    if isinstance(spec.limits, LinkedBudget):
-        return f"{applied}.id = 'legacy-link:{spec.entity_type}:' || {entity_id}"
-    return f"{applied}.budget_id = 'applied-own:{spec.entity_type}:' || {entity_id}"
+    linked: Final[LiteralString] = f"{applied}.id = 'legacy-link:{spec.entity_type}:' || {entity_id}"
+    own: Final[LiteralString] = f"{applied}.budget_id = 'applied-own:{spec.entity_type}:' || {entity_id}"
+    if isinstance(spec.limits, OwnOrLinked):
+        return f"({linked} OR {own})"
+    return linked if isinstance(spec.limits, LinkedBudget) else own
 
 
 def _return_spend(spec: EntitySpec, source: LiteralString) -> LiteralString:
@@ -51,92 +53,117 @@ def _return_spend(spec: EntitySpec, source: LiteralString) -> LiteralString:
     return f"spend = COALESCE(e.spend, 0) + {source}.spend{total}"
 
 
-def _apply_own_limits(
-    spec: EntitySpec, rule: tuple[LiteralString, ...], progress: tuple[LiteralString, ...], limited: LiteralString
-) -> LiteralString:
-    kind: Final = spec.entity_type
-    rule_updates: Final = ", ".join(tuple(f"{name} = EXCLUDED.{name}" for name in rule))
-    progress_updates: Final = ", ".join(tuple(f"{name} = EXCLUDED.{name}" for name in progress))
-    return f"""
-WITH {_STATE}, entities AS (
-    SELECT {_columns(spec.keys, "e.")}, {_entity_id(spec, "e")} AS entity_id,
-        'applied-own:{kind}:' || {_entity_id(spec, "e")} AS budget_id,
-        {_columns(rule, "e.")}, {_columns(progress, "e.")}, ({limited.format(a="e")}) AS limited
+def _entities(spec: EntitySpec, selected: LiteralString, joined: LiteralString = "") -> LiteralString:
+    return f"""entities AS (
+    SELECT {_columns(spec.keys, "e.")}, {_entity_id(spec, "e")} AS entity_id, {selected}
     FROM {spec.table} AS e
-    JOIN {_keys(spec, "k")} ON {_same(spec, "e", "k")}
+    JOIN {_keys(spec, "k")} ON {_same(spec, "e", "k")}{joined}
     CROSS JOIN state
     WHERE state.at IN {_TAKES_LIMITS}
     FOR UPDATE OF e
-), budget AS (
+)"""
+
+
+def _own_selected(spec: EntitySpec, own: OwnLimits, values: tuple[LiteralString, ...]) -> LiteralString:
+    rule: Final = ", ".join(tuple(f"{value} AS {name}" for name, value in zip(own.rule_columns, values, strict=True)))
+    return (
+        f"'applied-own:{spec.entity_type}:' || {_entity_id(spec, 'e')} AS own_budget_id, {rule},"
+        f" {_columns(own.progress_columns, 'e.')}, ({own.limited.format(a='e')}) AS limited"
+    )
+
+
+def _own_steps(spec: EntitySpec, own: OwnLimits) -> LiteralString:
+    """Gives each limited entity a budget rule only it uses, and takes it away, with its spend, from the rest."""
+    kind: Final = spec.entity_type
+    rule: Final = own.rule_columns
+    progress: Final = own.progress_columns
+    rule_updates: Final = ", ".join(tuple(f"{name} = EXCLUDED.{name}" for name in rule))
+    progress_updates: Final = ", ".join(tuple(f"{name} = EXCLUDED.{name}" for name in progress))
+    return f"""own_budget AS (
     INSERT INTO "LiteLLM_BudgetTable" AS stored (
         budget_id, {_columns(rule)}, budget_reset_at, created_by, updated_by, updated_at
     )
-    SELECT budget_id, {_columns(rule)}, TIMESTAMP '9999-12-31 00:00:00', 'applied_budgets', 'applied_budgets', {_NOW}
+    SELECT own_budget_id, {_columns(rule)}, TIMESTAMP '9999-12-31 00:00:00', 'applied_budgets', 'applied_budgets',
+        {_NOW}
     FROM entities WHERE limited
     ON CONFLICT (budget_id) DO UPDATE SET {rule_updates}, updated_at = EXCLUDED.updated_at
     WHERE ({_columns(rule, "stored.")}) IS DISTINCT FROM ({_columns(rule, "EXCLUDED.")})
-), applied AS (
+), own_applied AS (
     INSERT INTO "LiteLLM_AppliedBudget" AS stored (id, entity_type, entity_id, budget_id, {_columns(progress)}, updated_at)
-    SELECT gen_random_uuid()::text, '{kind}', entity_id, budget_id, {_columns(progress)}, {_NOW}
+    SELECT gen_random_uuid()::text, '{kind}', entity_id, own_budget_id, {_columns(progress)}, {_NOW}
     FROM entities WHERE limited
     ON CONFLICT (entity_type, entity_id, budget_id) DO UPDATE SET
         {progress_updates}, updated_at = EXCLUDED.updated_at
     WHERE ({_columns(progress, "stored.")}) IS DISTINCT FROM ({_columns(progress, "EXCLUDED.")})
-), removed AS (
+), own_removed AS (
     DELETE FROM "LiteLLM_AppliedBudget" AS gone USING entities
     WHERE NOT entities.limited AND gone.entity_type = '{kind}' AND gone.entity_id = entities.entity_id
-        AND gone.budget_id = entities.budget_id
+        AND gone.budget_id = entities.own_budget_id
     RETURNING gone.entity_id, gone.budget_id, gone.spend, gone.unrecorded_total_spend
-), returned_spend AS (
-    UPDATE {spec.table} AS e
-    SET {_return_spend(spec, "removed")}
-    FROM removed
-    JOIN entities AS k ON k.entity_id = removed.entity_id
-    WHERE {_same(spec, "e", "k")} AND (removed.spend <> 0 OR removed.unrecorded_total_spend <> 0)
-), removed_budget AS (
-    DELETE FROM "LiteLLM_BudgetTable" AS gone USING removed WHERE gone.budget_id = removed.budget_id
-)
-SELECT {_columns(spec.keys)} FROM entities
-"""
+), own_removed_budget AS (
+    DELETE FROM "LiteLLM_BudgetTable" AS gone USING own_removed WHERE gone.budget_id = own_removed.budget_id
+)"""
 
 
-def _apply_linked_budget(spec: EntitySpec, column: LiteralString) -> LiteralString:
+def _linked_steps(spec: EntitySpec) -> LiteralString:
+    """Points each entity's applied budget at the shared rule its row names, and removes it when the row names
+    none."""
     kind: Final = spec.entity_type
-    return f"""
-WITH {_STATE}, entities AS (
-    SELECT {_columns(spec.keys, "e.")}, {_entity_id(spec, "e")} AS entity_id, e.{column} AS budget_id
-    FROM {spec.table} AS e
-    JOIN {_keys(spec, "k")} ON {_same(spec, "e", "k")}
-    CROSS JOIN state
-    WHERE state.at IN {_TAKES_LIMITS}
-    FOR UPDATE OF e
-), applied AS (
+    return f"""linked_applied AS (
     INSERT INTO "LiteLLM_AppliedBudget" AS stored (id, entity_type, entity_id, budget_id, budget_reset_at, updated_at)
-    SELECT 'legacy-link:{kind}:' || entities.entity_id, '{kind}', entities.entity_id, entities.budget_id,
+    SELECT 'legacy-link:{kind}:' || entities.entity_id, '{kind}', entities.entity_id, entities.linked_budget_id,
         b.budget_reset_at, {_NOW}
     FROM entities
-    JOIN "LiteLLM_BudgetTable" AS b ON b.budget_id = entities.budget_id
+    JOIN "LiteLLM_BudgetTable" AS b ON b.budget_id = entities.linked_budget_id
     WHERE NOT EXISTS (
         SELECT 1 FROM "LiteLLM_AppliedBudget" AS other
         WHERE other.entity_type = '{kind}' AND other.entity_id = entities.entity_id
-            AND other.budget_id = entities.budget_id AND other.id <> 'legacy-link:{kind}:' || entities.entity_id
+            AND other.budget_id = entities.linked_budget_id
+            AND other.id <> 'legacy-link:{kind}:' || entities.entity_id
     )
     ON CONFLICT (id) DO UPDATE SET
         budget_id = EXCLUDED.budget_id, budget_reset_at = EXCLUDED.budget_reset_at, updated_at = EXCLUDED.updated_at
     WHERE stored.budget_id <> EXCLUDED.budget_id
-), removed AS (
+), linked_removed AS (
     DELETE FROM "LiteLLM_AppliedBudget" AS gone USING entities
-    WHERE entities.budget_id IS NULL AND gone.id = 'legacy-link:{kind}:' || entities.entity_id
+    WHERE entities.linked_budget_id IS NULL AND gone.id = 'legacy-link:{kind}:' || entities.entity_id
     RETURNING gone.entity_id, gone.spend, gone.unrecorded_total_spend
-), returned_spend AS (
-    UPDATE {spec.table} AS e
-    SET {_return_spend(spec, "removed")}
-    FROM removed
-    JOIN entities AS k ON k.entity_id = removed.entity_id
-    WHERE {_same(spec, "e", "k")} AND (removed.spend <> 0 OR removed.unrecorded_total_spend <> 0)
-)
-SELECT {_columns(spec.keys)} FROM entities
-"""
+)"""
+
+
+_OWN_REMOVED: Final[LiteralString] = "SELECT entity_id, spend, unrecorded_total_spend FROM own_removed"
+_LINKED_REMOVED: Final[LiteralString] = "SELECT entity_id, spend, unrecorded_total_spend FROM linked_removed"
+
+
+def _own_limits(spec: EntitySpec, own: OwnLimits) -> tuple[LiteralString, LiteralString, LiteralString]:
+    selected: Final = _own_selected(spec, own, tuple("e." + name for name in own.rule_columns))
+    return _entities(spec, selected), _own_steps(spec, own), _OWN_REMOVED
+
+
+def _own_or_linked(spec: EntitySpec, limits: OwnOrLinked) -> tuple[LiteralString, LiteralString, LiteralString]:
+    """Both kinds of applied budget never exist for one entity, so the one that goes away is the only one that
+    returns spend to the row, and the spend job moves it to the one that replaced it."""
+    selected: Final = (
+        f"{_own_selected(spec, limits.own, limits.effective)}, CASE WHEN {limits.own.limited.format(a='e')} THEN NULL"
+        f" ELSE e.{limits.column} END AS linked_budget_id"
+    )
+    joined: Final = f"""
+    LEFT JOIN "LiteLLM_BudgetTable" AS shared ON shared.budget_id = e.{limits.column}"""
+    return (
+        _entities(spec, selected, joined),
+        f"{_own_steps(spec, limits.own)}, {_linked_steps(spec)}",
+        f"{_OWN_REMOVED} UNION ALL {_LINKED_REMOVED}",
+    )
+
+
+def _limit_steps(spec: EntitySpec) -> tuple[LiteralString, LiteralString, LiteralString]:
+    """The rows read, the applied budgets written, and the applied budgets removed, for the kind of limits a type
+    has."""
+    if isinstance(spec.limits, OwnOrLinked):
+        return _own_or_linked(spec, spec.limits)
+    if isinstance(spec.limits, LinkedBudget):
+        return _entities(spec, f"e.{spec.limits.column} AS linked_budget_id"), _linked_steps(spec), _LINKED_REMOVED
+    return _own_limits(spec, spec.limits)
 
 
 def _is_entity(spec: EntitySpec, row: LiteralString, entity_id: LiteralString) -> LiteralString:
@@ -179,12 +206,21 @@ UPDATE "LiteLLM_AppliedBudget" AS a SET spend = 0 FROM returned WHERE a.id = ret
 @cache
 def apply_limits(spec: EntitySpec) -> LiteralString:
     """Runs after an entity's legacy limits were written, on the same connection, and reads the stored state itself.
-    Rerunning it changes nothing."""
-    return (
-        _apply_linked_budget(spec, spec.limits.column)
-        if isinstance(spec.limits, LinkedBudget)
-        else _apply_own_limits(spec, spec.limits.rule_columns, spec.limits.progress_columns, spec.limits.limited)
-    )
+    Rerunning it changes nothing. An applied budget that goes away hands its spend back to the entity row, so no
+    cost is dropped with it."""
+    entities, steps, removed = _limit_steps(spec)
+    return f"""
+WITH {_STATE}, {entities}, {steps}, removed AS (
+    {removed}
+), returned_spend AS (
+    UPDATE {spec.table} AS e
+    SET {_return_spend(spec, "removed")}
+    FROM removed
+    JOIN entities AS k ON k.entity_id = removed.entity_id
+    WHERE {_same(spec, "e", "k")} AND (removed.spend <> 0 OR removed.unrecorded_total_spend <> 0)
+)
+SELECT {_columns(spec.keys)} FROM entities
+"""
 
 
 @cache
@@ -260,6 +296,28 @@ UPDATE {spec.table} AS e
 SET total_spend = e.total_spend + moved.amount
 FROM (SELECT entity_id, SUM(amount) AS amount FROM due GROUP BY entity_id) AS moved
 WHERE {_is_entity(spec, "e", "moved.entity_id")}
+"""
+
+
+@cache
+def delete_orphans(spec: EntitySpec) -> LiteralString:
+    """Drops applied budgets whose entity row is gone, which covers every delete path that no foreign key does."""
+    kind: Final = spec.entity_type
+    return f"""
+WITH gone AS (
+    DELETE FROM "LiteLLM_AppliedBudget" AS a
+    WHERE a.id IN (
+        SELECT orphan.id FROM "LiteLLM_AppliedBudget" AS orphan
+        WHERE orphan.entity_type = '{kind}'
+            AND NOT EXISTS (SELECT 1 FROM {spec.table} AS e WHERE {_is_entity(spec, "e", "orphan.entity_id")})
+        ORDER BY orphan.id
+        LIMIT $1::int
+        FOR UPDATE OF orphan SKIP LOCKED
+    )
+    RETURNING a.budget_id
+)
+DELETE FROM "LiteLLM_BudgetTable" AS b USING gone
+WHERE b.budget_id = gone.budget_id AND b.budget_id LIKE 'applied-own:{kind}:%'
 """
 
 

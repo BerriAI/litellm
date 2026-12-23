@@ -2,7 +2,11 @@ SELECT v.token,
        v.key_name,
        v.key_alias,
        v.soft_budget_cooldown,
-       v.spend,
+       v.spend + COALESCE((
+           SELECT SUM(a.spend) FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.entity_type = 'key' AND a.entity_id = v.token
+             AND (a.id = 'legacy-link:key:' || v.token OR a.budget_id = 'applied-own:key:' || v.token)
+       ), 0) AS "spend!",
        v.total_spend,
        v.expires,
        COALESCE(v.models, '{}') AS "models!",

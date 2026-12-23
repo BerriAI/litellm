@@ -94,6 +94,14 @@ WHERE a.entity_type = '{kind}' AND a.entity_id = closed.entity_id
 
 _USER_APPLIED_SPEND_RESET_SQL: Final = _applied_spend_reset_sql("user", "LiteLLM_UserTable", "user_id")
 _TEAM_APPLIED_SPEND_RESET_SQL: Final = _applied_spend_reset_sql("team", "LiteLLM_TeamTable", "team_id")
+_KEY_APPLIED_SPEND_RESET_SQL: Final = _applied_spend_reset_sql("key", "LiteLLM_VerificationToken", "token")
+_KEY_APPLIED_RESET_MIRROR_SQL: Final = """
+UPDATE "LiteLLM_AppliedBudget" AS a
+SET budget_reset_at = k.budget_reset_at
+FROM "LiteLLM_VerificationToken" AS k
+WHERE k.token = $1 AND a.entity_type = 'key' AND a.entity_id = k.token
+    AND a.budget_id = 'applied-own:key:' || k.token
+"""
 _USER_APPLIED_RESET_MIRROR_SQL: Final = """
 UPDATE "LiteLLM_AppliedBudget" AS a
 SET budget_reset_at = u.budget_reset_at, rollover_credit = u.rollover_credit
@@ -191,7 +199,20 @@ class KeySpendResetWrites:
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
     ) -> None:
-        if _queue_guarded_spend_reset(
+        takes_spend: Final = _applied_budgets_take_spend()
+        if takes_spend:
+            _ = _queue_guarded_spend_reset(
+                self.batch,
+                _KEY_APPLIED_SPEND_RESET_SQL,
+                token,
+                budget_reset_at,
+                spend_decrement,
+                expected_reset_at,
+                spend_after_reset,
+                expected_max_budget,
+                expected_budget_duration,
+            )
+        if not _queue_guarded_spend_reset(
             self.batch,
             _KEY_SPEND_RESET_SQL,
             token,
@@ -202,11 +223,16 @@ class KeySpendResetWrites:
             expected_max_budget,
             expected_budget_duration,
         ):
-            return
-        self.table.update_many(
-            where={"token": token, "budget_reset_at": expected_reset_at, "budget_duration": expected_budget_duration},
-            data=_spend_reset_data(budget_reset_at, spend_decrement),
-        )
+            self.table.update_many(
+                where={
+                    "token": token,
+                    "budget_reset_at": expected_reset_at,
+                    "budget_duration": expected_budget_duration,
+                },
+                data=_spend_reset_data(budget_reset_at, spend_decrement),
+            )
+        if takes_spend:
+            self.batch.execute_raw(_KEY_APPLIED_RESET_MIRROR_SQL, token)
 
 
 @dataclass(frozen=True, slots=True)

@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy._types import Litellm_EntityType
 from litellm.proxy.applied_budgets.entities import (
     END_USER,
+    KEY,
     ORGANIZATION,
     PROJECT,
     TEAM,
@@ -110,7 +111,13 @@ def recorded_window_spend(
 
 
 _APPLIED_COUNTERS: Final[Mapping[str, EntitySpec]] = MappingProxyType(
-    {"spend:user:": USER, "spend:team:": TEAM, "spend:org:": ORGANIZATION, "spend:project:": PROJECT}
+    {
+        "spend:key:": KEY,
+        "spend:user:": USER,
+        "spend:team:": TEAM,
+        "spend:org:": ORGANIZATION,
+        "spend:project:": PROJECT,
+    }
 )
 
 
