@@ -730,7 +730,7 @@ def _next_wake_before(
     wakes: "queue.SimpleQueue[Callable[[], None] | None]", due: FirstOutputDue
 ) -> Callable[[], None] | None:
     try:
-        return wakes.get(timeout=max(0.0, due.at - time.monotonic()))
+        return wakes.get(timeout=min(threading.TIMEOUT_MAX, max(0.0, due.at - time.monotonic())))
     except queue.Empty:
         return None
 
