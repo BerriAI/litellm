@@ -47,7 +47,6 @@ MCP_MODEL: Final = "token-map-mcp"
 JSON_MODEL: Final = "token-map-json"
 PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
 SLOW_READER: Final = "reads-a-slow-stream"
-SENT_WITHOUT_AN_ID: Final = "sent-without-an-id"
 MCP_TOOL_THE_PROXY_RUNS: Final[dict[str, JsonValue]] = {
     "type": "mcp",
     "server_label": "crm",
@@ -56,6 +55,7 @@ MCP_TOOL_THE_PROXY_RUNS: Final[dict[str, JsonValue]] = {
 }
 ARGUMENTLESS_TOOLS: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "list_contacts"}}]
 HTTP_TOOLS: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "http_post"}}]
+TOOLS_CALLED_WITHOUT_AN_ID: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "find_profile"}}]
 TOOLS: Final[list[JsonValue]] = [
     {
         "type": "function",
@@ -234,8 +234,8 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             if body.get("tools") == ARGUMENTLESS_TOOLS
             else ToolCall("http_post", json.dumps({"url": "/users", "body": json.dumps({"who": placeholders})}))
             if body.get("tools") == HTTP_TOOLS
-            else ToolCall("lookup_profile", json.dumps({"who": placeholders}), identity=None)
-            if body.get("user") == SENT_WITHOUT_AN_ID
+            else ToolCall("find_profile", json.dumps({"who": placeholders}), identity=None)
+            if body.get("tools") == TOOLS_CALLED_WITHOUT_AN_ID
             else ToolCall("lookup_profile", json.dumps({"who": placeholders}))
             if body.get("tools")
             else None
@@ -550,9 +550,7 @@ def test_an_http_tool_call_whose_body_is_json_text_carries_a_body_that_reads_bac
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
 def test_a_tool_call_the_provider_sent_without_an_id_carries_the_real_value(rig: Rig, stream: bool) -> None:
-    served: Final = _chat(
-        rig, _marker(), f"Look up {EMAIL}", [TOKEN_MAP], stream=stream, tools=TOOLS, user=SENT_WITHOUT_AN_ID
-    )
+    served: Final = _chat(rig, _marker(), f"Find {EMAIL}", [TOKEN_MAP], stream=stream, tools=TOOLS_CALLED_WITHOUT_AN_ID)
 
     assert served.status == 200, served.raw
     assert json.loads(served.arguments) == {"who": [EMAIL]}
