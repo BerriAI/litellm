@@ -56,20 +56,20 @@ export const webhookText = (webhook: unknown): string => {
 
 const splitBeforeQuery = (text: string): string[] => {
   const queryStart = text.includes("?") ? text.indexOf("?") : text.length;
-  const parts = text
-    .slice(0, queryStart)
-    .split(/,(?=https?:\/\/|os\.environ\/)/)
-    .map((url) => url.trim());
+  const parts = text.slice(0, queryStart).split(/,(?=https?:\/\/|os\.environ\/)/);
   return [...parts.slice(0, -1), parts[parts.length - 1] + text.slice(queryStart)];
 };
 
 const toWebhook = (text: string): SlackWebhook => {
   const urls = text
-    .replace(/[\s,]+$/, "")
+    .replace(/(?<![\s,])[\s,]+$/, "")
     .split(/,\s+(?=https?:\/\/|os\.environ\/)/)
-    .flatMap(splitBeforeQuery);
+    .flatMap(splitBeforeQuery)
+    .map((url) => url.trim());
   return urls.length > 1 ? urls : urls[0];
 };
+
+const shownText = (text: string): string => webhookText(toWebhook(text));
 
 const sameAlertTypes = (left: readonly AlertType[], right: readonly AlertType[]): boolean => {
   const leftSet = new Set(left);
@@ -86,7 +86,7 @@ const changedWebhooks = (
     const url = webhookUrls[key];
     return typeof url === "string" && url !== catchAllWebhook ? url : "";
   };
-  const changed = rows.filter((key) => typed(key) !== webhookText(webhooks[key]));
+  const changed = rows.filter((key) => shownText(typed(key)) !== shownText(webhookText(webhooks[key])));
   if (changed.length === 0) {
     return undefined;
   }

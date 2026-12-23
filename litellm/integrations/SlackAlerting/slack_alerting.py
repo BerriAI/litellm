@@ -12,6 +12,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import timedelta
 from functools import partial
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
 from urllib.parse import urlparse
@@ -112,13 +113,18 @@ def _destination_digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-_JOINED_WEBHOOKS: Final = re.compile(r",\s*(?=https?://)")
+_SPACED_COMMA_BEFORE_URL: Final = re.compile(r",\s+(?=https?://)")
+_COMMA_BEFORE_URL: Final = re.compile(r",(?=https?://)")
+
+
+def _split_before_query(text: str) -> tuple[str, ...]:
+    before_query, query_mark, query = text.partition("?")
+    parts: Final = tuple(_COMMA_BEFORE_URL.split(before_query))
+    return (*parts[:-1], parts[-1] + query_mark + query)
 
 
 def _split_joined_webhooks(text: str) -> tuple[str, ...]:
-    before_query, query_mark, query = text.partition("?")
-    parts: Final = tuple(_JOINED_WEBHOOKS.split(before_query))
-    return (*parts[:-1], parts[-1] + query_mark + query)
+    return tuple(chain.from_iterable(_split_before_query(piece) for piece in _SPACED_COMMA_BEFORE_URL.split(text)))
 
 
 def _is_http_url(url: str) -> bool:

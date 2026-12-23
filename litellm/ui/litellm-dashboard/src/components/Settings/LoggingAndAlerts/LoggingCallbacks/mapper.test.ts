@@ -28,6 +28,10 @@ describe("slackToPayload", () => {
       "https://example.invalid/a?thread=1, https://example.invalid/b",
       ["https://example.invalid/a?thread=1", "https://example.invalid/b"],
     ],
+    [
+      "https://example.invalid/a?thread=1 , https://example.invalid/b",
+      ["https://example.invalid/a?thread=1", "https://example.invalid/b"],
+    ],
   ])("saves the webhook text %s as %j", (typed, saved) => {
     expect(
       slackToPayload(
@@ -36,6 +40,16 @@ describe("slackToPayload", () => {
         savedWithOneWebhook,
       ),
     ).toEqual({ general_settings: { alert_to_webhook_url: { llm_exceptions: saved } } });
+  });
+
+  it("leaves out a saved list typed back with commas and no spaces", () => {
+    const saved = ["https://example.invalid/a", "https://example.invalid/b"];
+    expect(
+      slackToPayload({ activeAlerts: ["llm_exceptions"], llm_exceptions: saved.join(",") }, ["llm_exceptions"], {
+        ...savedWithOneWebhook,
+        webhooks: { llm_exceptions: saved },
+      }),
+    ).toEqual({ general_settings: {} });
   });
 
   it("keeps every URL of a saved list whose first URL has a query string when that row is edited", () => {

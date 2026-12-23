@@ -888,8 +888,12 @@ async def test_send_alert_drops_the_alert_without_raising_when_no_webhook_url_is
             "https://chat.example.com/hooks/a,https://chat.example.com/hooks/b?thread=1,2",
             ["https://chat.example.com/hooks/a", "https://chat.example.com/hooks/b?thread=1,2"],
         ),
+        (
+            "https://chat.example.com/hooks/a?thread=1, https://chat.example.com/hooks/b",
+            ["https://chat.example.com/hooks/a?thread=1", "https://chat.example.com/hooks/b"],
+        ),
     ],
-    ids=["comma-joined", "list-with-empty-entry", "url-in-query-string", "query-on-last-url"],
+    ids=["comma-joined", "list-with-empty-entry", "url-in-query-string", "query-on-last-url", "query-on-first-url"],
 )
 async def test_send_alert_posts_to_each_url_in_a_saved_webhook(
     monkeypatch: pytest.MonkeyPatch, saved_webhook: list[str] | str, expected_urls: list[str]
