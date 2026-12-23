@@ -3639,13 +3639,15 @@ def _sequence_items(value: object) -> tuple[object, ...]:
     return ()
 
 
-def _has_replayable_thinking_block(message: AllMessageValues, *, drop_params: bool = False) -> bool:
+def has_replayable_thinking_block(
+    message: AllMessageValues, *, drop_params: bool = False, keeps_unsigned_thinking: bool = True
+) -> bool:
     candidates: Final = (
         *_sequence_items(message_field(message, "thinking_blocks")),
         *_sequence_items(message_field(message, "content")),
     )
     return any(
-        _is_replayable_thinking_block(block, drop_params=drop_params, keeps_unsigned_thinking=True)
+        _is_replayable_thinking_block(block, drop_params=drop_params, keeps_unsigned_thinking=keeps_unsigned_thinking)
         for item in candidates
         if (block := _as_thinking_block(item)) is not None
     )
@@ -3656,7 +3658,7 @@ def with_reasoning_content_as_thinking_block(
 ) -> AllMessageValues:
     match message:
         case {"role": "assistant", "reasoning_content": str() as reasoning} if reasoning.strip() and not (
-            _has_replayable_thinking_block(message, drop_params=drop_params)
+            has_replayable_thinking_block(message, drop_params=drop_params)
         ):
             thinking_block: Final = ChatCompletionThinkingBlock(type="thinking", thinking=reasoning)
             return cast(  # cast-ok: the pattern matched an assistant message, which carries thinking_blocks
@@ -3690,11 +3692,10 @@ def _thinking_identity(item: object) -> tuple[str | None, ...] | None:
 
 
 def _unsigned_thinking_identity(kind: str, thinking: object, signature: object) -> tuple[str | None, ...] | None:
-    match thinking, signature:
-        case (str() | None as text, str() | None as signed):
-            return (kind, text, signed)
-        case _:
-            return None
+    if thinking is not None and not isinstance(thinking, str):
+        return None
+    normalized_signature: Final = signature if isinstance(signature, str) and signature else None
+    return (kind, thinking, normalized_signature)
 
 
 _Replayed = TypeVar("_Replayed")
