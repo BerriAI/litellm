@@ -1302,6 +1302,54 @@ def _dependency_order(refs_by_target: Mapping[str, tuple[str, ...]]) -> tuple[st
         return None
 
 
+def _alias_ref(definition: object) -> str | None:
+    match definition:
+        case {"$ref": str() as ref, **siblings} if not siblings:
+            return ref
+        case _:
+            return None
+
+
+def _holds_defs(nodes: Iterable[object]) -> bool:
+    pending: Final[list[object]] = list(nodes)  # mutable-ok: an explicit stack keeps deep nesting off the call stack
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(cast("list[object]", node))  # cast-ok: a JSON array
+            continue
+        if not isinstance(node, dict):
+            continue
+        mapping = cast("Mapping[str, object]", node)  # cast-ok: a JSON object
+        if _local_defs(mapping):
+            return True
+        pending.extend(mapping.values())
+    return False
+
+
+def _alias_resolving(defs: Mapping[str, object], ref: str) -> str | None:
+    resolved: Final = _resolve_in_scope((defs,), ref)
+    return None if resolved is None or _alias_ref(resolved[1]) is None else resolved[0]
+
+
+def _defs_with_alias_chains_shortened(defs: Mapping[str, object]) -> Mapping[str, object]:
+    alias_refs: Final = {key: ref for key, definition in defs.items() if (ref := _alias_ref(definition)) is not None}
+    next_alias: Final = {key: _alias_resolving(defs, ref) for key, ref in alias_refs.items()}
+    order: Final = _dependency_order({key: () if alias is None else (alias,) for key, alias in next_alias.items()})
+    if order is None:
+        return defs
+    last_hops: Final[dict[str, str]] = {}  # mutable-ok: filled in dependency order from finished entries
+    for key in order:
+        last_hops[key] = alias_refs[key] if (alias := next_alias[key]) is None else last_hops[alias]
+    return {key: {"$ref": last_hops[key]} if key in last_hops else definition for key, definition in defs.items()}
+
+
+def defs_with_alias_chains_shortened(body: Mapping[str, object], defs: object) -> Mapping[str, object]:
+    root_defs: Final = _mapping_or_empty(defs)
+    if _holds_defs((body, *root_defs.values())):
+        return root_defs
+    return _defs_with_alias_chains_shortened(root_defs)
+
+
 def defs_expand_past(
     schema: Mapping[str, object],
     max_inlined_bytes: int,
@@ -1340,7 +1388,7 @@ def inlined_defs_bytes_at_least(
 
 def unpack_defs(
     schema: dict,
-    defs: dict,
+    defs: Mapping[str, object],
     max_inlined_bytes: int | None = None,
     keep_ref_siblings: bool = False,
     *,
@@ -1382,13 +1430,12 @@ def unpack_defs(
     # the current node.  Local keys shadow parent keys to match JSON-schema
     # scoping rules.
     json_schema: Final = cast("Mapping[str, object]", schema)  # cast-ok: unpack_defs takes untyped JSON
-    caller_defs: Final = cast("Mapping[str, object]", defs)  # cast-ok: unpack_defs takes untyped JSON
-    root_defs: Final[_DefsScope] = ({**caller_defs, **_local_defs(json_schema)},)
+    root_defs: Final[_DefsScope] = ({**defs, **_local_defs(json_schema)},)
     if (
         max_inlined_bytes is not None
         and not keep_ref_siblings
         and inlined_defs_bytes_at_least(
-            json_schema, caller_defs, max_inlined_bytes + 1, keeps_ref=keeps_ref, estimate_bytes=estimate_bytes
+            json_schema, defs, max_inlined_bytes + 1, keeps_ref=keeps_ref, estimate_bytes=estimate_bytes
         )
         > max_inlined_bytes
     ):
@@ -1535,8 +1582,8 @@ def defs_unpacked(
     dollar_defs: Final = unpacked.pop("$defs", None)
     definitions: Final = unpacked.pop("definitions", None)
     defs: Final = {
-        **(definitions if isinstance(definitions, dict) else {}),
-        **(dollar_defs if isinstance(dollar_defs, dict) else {}),
+        **_mapping_or_empty(definitions),
+        **_mapping_or_empty(dollar_defs),
         **_definitions_shadowed_by_defs(json_schema),
     }
     if defs:

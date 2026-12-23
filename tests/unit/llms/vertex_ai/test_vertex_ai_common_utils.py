@@ -3167,6 +3167,34 @@ def test_vertex_ai_google_gemini_not_detected_as_gemma_maas():
     assert not VertexAIPartnerModels.should_use_openai_handler("google/gemini-1.5-pro")
 
 
+def test_build_vertex_schema_sends_a_recursive_def_reached_through_aliases_like_the_def_itself() -> None:
+    node: Final = {"type": "object", "properties": {"label": {"type": "string"}, "child": {"$ref": "#/$defs/Node"}}}
+    aliased: Final = {
+        "type": "object",
+        "properties": {"root": {"$ref": "#/$defs/Tree"}},
+        "$defs": {"Tree": {"$ref": "#/$defs/Subtree"}, "Subtree": {"$ref": "#/$defs/Node"}, "Node": node},
+    }
+    direct: Final = {"type": "object", "properties": {"root": {"$ref": "#/$defs/Node"}}, "$defs": {"Node": node}}
+
+    assert build_vertex_schema(aliased) == build_vertex_schema(direct)
+
+
+def test_build_vertex_schema_resolves_each_alias_hop_in_the_scope_that_uses_it() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            "count": {
+                "type": "object",
+                "$defs": {"Middle": {"type": "integer"}},
+                "properties": {"value": {"$ref": "#/$defs/Alias"}},
+            }
+        },
+        "$defs": {"Alias": {"$ref": "#/$defs/Middle"}, "Middle": {"$ref": "#/$defs/Value"}, "Value": {"type": "string"}},
+    }
+
+    assert build_vertex_schema(schema)["properties"]["count"]["properties"]["value"] == {"type": "integer"}
+
+
 def test_build_vertex_schema_empty_properties():
     """
     Test build_vertex_schema handles empty properties objects correctly.

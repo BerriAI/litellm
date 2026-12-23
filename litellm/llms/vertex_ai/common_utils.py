@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     DEFS_MAX_INLINED_BYTES,
     DefsInliningBudgetExceededError,
     defs_expand_past,
+    defs_with_alias_chains_shortened,
     estimate_json_structure_bytes,
     estimate_sent_json_bytes,
     inlined_defs_bytes_at_least,
@@ -960,10 +961,10 @@ def _function_name_and_parameters(tool: JsonValue) -> tuple[str, Mapping[str, Js
 
 
 def _defs_bytes_inlined_at_least(parameters: Mapping[str, JsonValue]) -> int:
-    defs: Final = parameters.get("$defs")
+    body: Final = {key: value for key, value in parameters.items() if key != "$defs"}
     return inlined_defs_bytes_at_least(
-        {key: value for key, value in parameters.items() if key != "$defs"},
-        defs if isinstance(defs, dict) else {},
+        body,
+        defs_with_alias_chains_shortened(body, parameters.get("$defs")),
         DEFS_MAX_INLINED_BYTES + 1,
         estimate_bytes=estimate_sent_json_bytes,
     )
@@ -1385,7 +1386,7 @@ def build_vertex_schema_within(
     try:
         inlined_bytes: Final = unpack_defs(
             parameters,
-            defs if isinstance(defs, dict) else {},
+            defs_with_alias_chains_shortened(parameters, defs),
             max_inlined_bytes=merge_budget.inlined_defs_bytes_left,
             estimate_bytes=estimate_sent_json_bytes,
         )

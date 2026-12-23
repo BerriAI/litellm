@@ -721,6 +721,34 @@ def test_a_tool_sharing_one_integer_enum_def_across_many_fields_maps_under_the_l
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_whose_fields_reach_one_def_through_a_long_alias_chain_maps_under_the_limit(
+    config: VertexGeminiConfig,
+) -> None:
+    hops: Final = 300
+    codes: Final = {
+        "type": "object",
+        "properties": {f"code{index}": {"$ref": "#/$defs/Alias0"} for index in range(1600)},
+        "$defs": {
+            **{f"Alias{index}": {"$ref": f"#/$defs/Alias{index + 1}"} for index in range(hops)},
+            f"Alias{hops}": {"type": "string", "description": "A product code."},
+        },
+    }
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={"tools": [_function_tool("codes", codes)]},
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+
+    assert mapped["tools"][0]["function_declarations"][0]["parameters"]["properties"]["code1599"] == {
+        "type": "string",
+        "description": "A product code.",
+    }
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
 )
