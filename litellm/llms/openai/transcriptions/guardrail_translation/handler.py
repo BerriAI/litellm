@@ -1640,7 +1640,9 @@ def _says_the_same(copy: str, scanned: str) -> bool:
 def _masked_words(sent: str, returned: str) -> tuple[bool, ...]:
     originals: Final = _tokens(sent)
     changes: Final = _aligned_texts(originals, _tokens(returned), keep_added=False)
-    return tuple(word != change for word, change in zip(originals, changes) if word.strip(_WORD_END_MARKS))
+    return tuple(
+        word.casefold() != change.casefold() for word, change in zip(originals, changes) if word.strip(_WORD_END_MARKS)
+    )
 
 
 def _hides_all(sent: str, shown: str, other: str) -> bool:

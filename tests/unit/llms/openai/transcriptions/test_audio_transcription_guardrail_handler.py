@@ -5256,7 +5256,7 @@ class _PatternMask(CustomGuardrail):
             re.sub(
                 r"\b\d{3}-\d{3}\b|\b\d{3}, \d{3}\b|\b\d{6}\b|\b\d{3} \d{3} \d{4}\b|one two three four five six",
                 "[NUMBER]",
-                re.sub("[Dd]ana", "[PERSON]", re.sub(r"\bcard\b", "[CARD]", text)),
+                re.sub("[Dd]ana", "[PERSON]", re.sub(r"\bcard\b", "[CARD]", re.sub(r"Kim(?=,)", "KIM", re.sub(r"Kim(?=\s)", "[PERSON]", text)))),
             )
             for text in texts
         )
@@ -5382,6 +5382,16 @@ class TestCopiesTheGuardrailReturnedNothingFor:
                 {"text": "My Card, is here.", "words": ["my", "[CARD]", "is", "here"]},
                 2,
                 id="mask_label_that_spells_the_word_it_hides",
+            ),
+            pytest.param(
+                "first",
+                "Hello Kim, welcome back.",
+                None,
+                None,
+                "Hello Kim welcome back",
+                {"text": "Hello KIM, welcome back.", "words": ["Hello", "[PERSON]", "welcome", "back"]},
+                2,
+                id="carried_change_of_letter_case_is_not_a_mask",
             ),
             pytest.param(
                 "first",
