@@ -228,10 +228,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value, self._beta_headers_provider
         )
 
-    def drop_unserved_resumption(self, optional_params: dict[str, object]) -> None:
+    def drop_unserved_resumption(self, params: dict[str, object]) -> None:  # mutable-ok: pops the request's own dict
         if not self.supports_resumption():
-            optional_params.pop("resumption", None)
-            optional_params.pop("server_timeout_minutes", None)
+            params.pop("resumption", None)
+            params.pop("server_timeout_minutes", None)
 
     def supports_safeguards(self) -> bool:
         """
