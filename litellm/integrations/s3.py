@@ -437,9 +437,7 @@ def _assume_role_credentials(destination: Mapping[str, str]) -> Mapping[str, obj
 
 def _org_s3_logger(destination: Mapping[str, str]) -> S3Logger:
     override: Final[Mapping[str, object]] = (
-        {**destination, **_assume_role_credentials(destination)}
-        if destination.get("s3_aws_role_name")
-        else destination
+        {**destination, **_assume_role_credentials(destination)} if destination.get("s3_aws_role_name") else destination
     )
     return S3Logger(s3_callback_params_override=override)
 
