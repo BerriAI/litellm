@@ -3491,22 +3491,24 @@ def _sequence_items(value: object) -> tuple[object, ...]:
     return ()
 
 
-def _has_replayable_thinking_block(message: AllMessageValues) -> bool:
+def _has_replayable_thinking_block(message: AllMessageValues, *, drop_params: bool = False) -> bool:
     candidates: Final = (
         *_sequence_items(message_field(message, "thinking_blocks")),
         *_sequence_items(message_field(message, "content")),
     )
     return any(
-        _is_replayable_thinking_block(block, drop_params=False, keeps_unsigned_thinking=True)
+        _is_replayable_thinking_block(block, drop_params=drop_params, keeps_unsigned_thinking=True)
         for item in candidates
         if (block := _as_thinking_block(item)) is not None
     )
 
 
-def with_reasoning_content_as_thinking_block(message: AllMessageValues) -> AllMessageValues:
+def with_reasoning_content_as_thinking_block(
+    message: AllMessageValues, *, drop_params: bool = False
+) -> AllMessageValues:
     match message:
         case {"role": "assistant", "reasoning_content": str() as reasoning} if reasoning.strip() and not (
-            _has_replayable_thinking_block(message)
+            _has_replayable_thinking_block(message, drop_params=drop_params)
         ):
             thinking_block: Final = ChatCompletionThinkingBlock(type="thinking", thinking=reasoning)
             return cast(  # cast-ok: the pattern matched an assistant message, which carries thinking_blocks

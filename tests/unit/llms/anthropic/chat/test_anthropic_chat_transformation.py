@@ -14142,3 +14142,28 @@ def test_strict_is_not_forwarded_when_the_caller_forbids_tool_calls(caplog: pyte
 
     assert "strict" not in tool
     assert _strict_drop_warnings(caplog) == ()
+
+
+def test_blank_redacted_thinking_falls_back_to_reasoning_content_when_drop_params_is_true() -> None:
+    config: Final = AnthropicConfig()
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Check the weather"},
+        {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Need to call weather tool first",
+            "thinking_blocks": [{"type": "redacted_thinking", "data": ""}],
+        },
+        {"role": "user", "content": "Thanks"},
+    ]
+
+    result: Final = config.transform_request(
+        model="kimi-k3",
+        messages=messages,
+        optional_params={},
+        litellm_params={"drop_params": True},
+        headers={},
+    )
+
+    assistant_blocks: Final = result["messages"][1]["content"]
+    assert {"type": "thinking", "thinking": "Need to call weather tool first"} in assistant_blocks

@@ -3019,7 +3019,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             else translated_messages
         )
         replayed_messages: Final = (
-            [with_reasoning_content_as_thinking_block(message) for message in capped_messages]
+            [with_reasoning_content_as_thinking_block(message, drop_params=drop_params) for message in capped_messages]
             if keeps_unsigned_thinking
             else capped_messages
         )
