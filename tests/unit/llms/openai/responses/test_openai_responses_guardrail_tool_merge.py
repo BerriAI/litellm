@@ -606,6 +606,23 @@ def test_a_guardrail_edit_to_a_custom_tools_generated_schema_still_reaches_the_p
     assert schema_edit.items() <= merged[0].items()
 
 
+@pytest.mark.parametrize(
+    "added",
+    ({"cache_control": {"type": "ephemeral"}}, {"input_examples": [{"content": "echo hi"}]}, {"eager_input_streaming": True}),
+    ids=("cache_control", "input_examples", "eager_input_streaming"),
+)
+def test_a_field_only_a_function_tool_carries_still_reaches_the_provider_when_the_guardrail_adds_it(
+    added: Mapping[str, object],
+) -> None:
+    custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", "format": _GRAMMAR}
+    groups: Final = _groups([custom])
+
+    merged: Final = merge_guardrailed_tools([custom], groups, [{**_flat(groups)[0], **added}])
+    sent, _ = LiteLLMCompletionResponsesConfig.transform_responses_api_tools_to_chat_completion_tools(list(merged))
+
+    assert added.items() <= sent[0].items()
+
+
 def test_fields_the_provider_does_not_know_are_not_copied_from_the_guardrail_onto_a_custom_tool() -> None:
     custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", "format": _GRAMMAR}
     groups: Final = _groups([custom])
@@ -634,11 +651,23 @@ def test_fields_the_guardrail_clears_on_a_custom_tool_are_not_sent(cleared: Mapp
     assert list(merged) == [{"type": "custom", "name": "exec", "description": ""}]
 
 
-def test_text_the_guardrail_masks_inside_a_custom_tools_grammar_is_not_sent_in_its_format() -> None:
+@pytest.mark.parametrize("description", ("Safe tool", ""), ids=("replaced", "emptied"))
+def test_custom_tool_keeps_its_grammar_when_the_guardrail_replaces_the_whole_description(description: str) -> None:
+    custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", "format": _GRAMMAR}
+    groups: Final = _groups([custom])
+    edited: Final = [_with_function_fields(_flat(groups)[0], {"description": description})]
+
+    merged: Final = merge_guardrailed_tools([custom], groups, edited)
+
+    assert list(merged) == [{**custom, "description": description}]
+
+
+@pytest.mark.parametrize("whitespace", ("\n", " "), ids=("kept", "collapsed"))
+def test_text_the_guardrail_masks_inside_a_custom_tools_grammar_is_not_sent_in_its_format(whitespace: str) -> None:
     grammar: Final = {"type": "grammar", "syntax": "lark", "definition": 'start: "hunter2"'}
     original: Final = [{"type": "custom", "name": "exec", "description": "Run a command", "format": grammar}]
     groups: Final = _groups(original)
-    edited: Final = [_with_description_edit(_flat(groups)[0], "hunter2", "****")]
+    edited: Final = [_with_description_edit(_with_description_edit(_flat(groups)[0], "hunter2", "****"), "\n", whitespace)]
 
     merged: Final = merge_guardrailed_tools(original, groups, edited)
 
