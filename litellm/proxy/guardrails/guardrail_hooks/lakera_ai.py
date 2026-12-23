@@ -232,10 +232,11 @@ class lakeraAI_Moderation(CustomGuardrail):
             if len(lakera_input) == 0:
                 verbose_proxy_logger.debug("Skipping lakera prompt injection, no roles with messages found")
                 return
-            _data: Final = {"input": lakera_input}
             _json_data = json.dumps(
-                _data,
-                **self.get_guardrail_dynamic_request_body_params(request_data=data),
+                {
+                    **self.get_guardrail_dynamic_request_body_params(request_data=data),
+                    "input": lakera_input,
+                }
             )
         elif "input" in data and isinstance(data["input"], str):
             text = data["input"]

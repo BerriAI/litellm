@@ -34,6 +34,7 @@ from pydantic import BaseModel, model_serializer
 import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RETURN_RAW_MODEL_NAME_METADATA_KEY
+from litellm.integrations.custom_guardrail import ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
@@ -3541,3 +3542,61 @@ async def test_async_data_generator_lets_other_tasks_run_during_a_stream_that_ne
 
     assert "other" in order[:-1], order
     assert order.index("other") >= 3, order
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_raised_before_a_responses_stream_sends_a_frame_streams_the_replacement_text() -> (
+    None
+):
+    async def upstream() -> AsyncIterator[object]:
+        raise ModifyResponseException(
+            message="blocked by policy", model="local-model", request_data={"stream": True}, guardrail_name="g"
+        )
+        yield
+
+    frames: Final = tuple(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in select_data_generator(
+                response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
+            )
+        ]
+    )
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in "".join(frames).splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events][-1] == "response.completed"
+    assert "response.failed" not in [event["type"] for event in events]
+    assert [event["delta"] for event in events if event["type"] == "response.output_text.delta"] == [
+        "blocked by policy"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_the_failure_hook_replaced_fails_a_responses_stream_with_the_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ReplacesClientErrors()])
+
+    async def upstream() -> AsyncIterator[object]:
+        raise ModifyResponseException(
+            message="blocked by policy", model="local-model", request_data={"stream": True}, guardrail_name="g"
+        )
+        yield
+
+    frames: Final = "".join(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in select_data_generator(
+                response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
+            )
+        ]
+    )
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in frames.splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events] == ["response.failed"], frames
+    assert "Request blocked by policy" in events[0]["response"]["error"]["message"], frames
+    assert "blocked by policy" not in frames.replace("Request blocked by policy", ""), frames
