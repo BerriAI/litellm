@@ -1422,11 +1422,11 @@ def convert_to_gemini_tool_call_invoke(
         tool_calls: Final = message.get("tool_calls", None)
         function_call: Final = message.get("function_call", None)
 
-        from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
-            VertexGeminiConfig,
-        )
+        from litellm.llms.vertex_ai.common_utils import gemini_row_flag
 
-        needs_dummy_signature: Final = model is not None and VertexGeminiConfig.is_gemini_3_or_newer(model)
+        needs_dummy_signature: Final = model is not None and gemini_row_flag(
+            model, "gemini_requires_thought_signature", custom_llm_provider=custom_llm_provider
+        )
 
         if tool_calls is not None:
             for tool in tool_calls:

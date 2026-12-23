@@ -118,6 +118,9 @@ from litellm.proxy.auth.auth_utils import (
     log_model_access_denial,
     mark_authentication_failure,
     normalize_request_route,
+    pass_through_auth_enabled,
+    pass_through_request_is_open,
+    pass_through_serving_entries,
     pre_db_read_auth_checks,
     refusals_fail_authentication,
     request_dispatched_to_pass_through_endpoint,
@@ -1443,14 +1446,13 @@ def get_api_key(
         passed_in_key = google_auth_key
         api_key = google_auth_key
     elif pass_through_endpoints is not None:
-        for endpoint in pass_through_endpoints:
-            if endpoint.get("path", "") == route:
-                headers: dict | None = endpoint.get("headers", None)
-                if headers is not None:
-                    header_key: str = headers.get("litellm_user_api_key", "")
-                    if request.headers.get(header_key) is not None:
-                        api_key = request.headers.get(header_key) or ""
-                        passed_in_key = api_key
+        for endpoint in pass_through_serving_entries(pass_through_endpoints, route, request):
+            headers: dict | None = endpoint.get("headers", None)
+            if headers is not None:
+                header_key: str = headers.get("litellm_user_api_key", "")
+                if request.headers.get(header_key) is not None:
+                    api_key = request.headers.get(header_key) or ""
+                    passed_in_key = api_key
     return api_key, passed_in_key
 
 
@@ -1471,16 +1473,19 @@ async def check_api_key_for_custom_headers_or_pass_through_endpoints(
         if request.headers.get("litellm_user_api_key") is not None:
             api_key = request.headers.get("litellm_user_api_key") or ""
     if pass_through_endpoints is not None:
-        for endpoint in pass_through_endpoints:
-            if isinstance(endpoint, dict) and endpoint.get("path", "") == route:
-                ## IF AUTH DISABLED
-                # Default to True: a config dict with no ``auth`` key
-                # otherwise produced an unauthenticated forwarder. The
-                # Pydantic ``PassThroughGenericEndpoint.auth`` default
-                # is also True, but raw config dicts skip that path —
-                # so this runtime check has to default to True too.
-                if endpoint.get("auth", True) is not True:
-                    return UserAPIKeyAuth()
+        ## IF AUTH DISABLED
+        # Default to True: a config dict with no ``auth`` key
+        # otherwise produced an unauthenticated forwarder. The
+        # Pydantic ``PassThroughGenericEndpoint.auth`` default
+        # is also True, but raw config dicts skip that path —
+        # so this runtime check has to default to True too.
+        if pass_through_request_is_open(pass_through_endpoints, route, request, default_auth=True):
+            return UserAPIKeyAuth()
+        for endpoint in pass_through_serving_entries(pass_through_endpoints, route, request):
+            if pass_through_auth_enabled(
+                cast(dict[str, object], endpoint),  # cast-ok: raw config dict
+                default=True,
+            ):
                 ## IF AUTH ENABLED
                 ### IF CUSTOM PARSER REQUIRED
                 if endpoint.get("custom_auth_parser") is not None and endpoint.get("custom_auth_parser") == "langfuse":
@@ -2313,6 +2318,73 @@ async def _resolve_object_permission_for_unresolvable_team(
     )
 
 
+_KNOWN_USER_ROLES: Final = frozenset(role.value for role in LitellmUserRoles)
+
+
+async def _oauth2_proxy_internal_user_role(
+    user_id: str,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    parent_otel_span: Span | None,
+    proxy_logging_obj: ProxyLogging,
+) -> LitellmUserRoles | None:
+    try:
+        user: Final = await get_user_object(
+            user_id=user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # not-found, plain and driver errors all leave the role unknown
+        return None
+    if user is None or user.user_id != user_id:
+        return None
+    if user.user_role is not None and user.user_role not in _KNOWN_USER_ROLES:
+        return None
+    role: Final = get_user_role(user_obj=user)
+    return role if role is not None and role.is_internal_user_role else None
+
+
+async def _authenticate_oauth2_proxy(
+    request: Request,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    parent_otel_span: Span | None,
+    proxy_logging_obj: ProxyLogging,
+) -> UserAPIKeyAuth:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    oauth2_proxy_auth: Final = await handle_oauth2_proxy_request(request=request)
+    if (
+        oauth2_proxy_auth.user_id is None
+        or prisma_client is None
+        or general_settings_view().get("oauth2_proxy_resolve_user_role") is False
+    ):
+        return oauth2_proxy_auth
+    oauth2_proxy_role: Final = await _oauth2_proxy_internal_user_role(
+        user_id=oauth2_proxy_auth.user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    if oauth2_proxy_role is None:
+        return oauth2_proxy_auth
+    return oauth2_proxy_auth.model_copy(update={"user_role": oauth2_proxy_role})
+
+
+def _should_enforce_custom_auth_key_models() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    settings: Final = general_settings_view()
+    return bool(
+        settings.get("custom_auth_run_common_checks", False)
+        and settings.get("custom_auth_enforce_key_models", True) is not False
+    )
+
+
 async def user_api_key_auth_builder(
     request: Request,
     api_key: str,
@@ -2416,6 +2488,15 @@ async def user_api_key_auth_builder(
                     route=route,
                     parent_otel_span=parent_otel_span,
                 )
+            elif _should_enforce_custom_auth_key_models():
+                await enforce_key_and_fallback_model_access(
+                    valid_token=validated,
+                    request_data=request_data,
+                    route=route,
+                    request=request,
+                    llm_model_list=litellm.proxy.proxy_server.llm_model_list,
+                    llm_router=llm_router,
+                )
             validated.authenticated_by_custom_auth = True
             return validated
 
@@ -2465,7 +2546,13 @@ async def user_api_key_auth_builder(
 
         if general_settings.get("enable_oauth2_proxy_auth", False) is True:
             with refusals_fail_authentication():
-                return await handle_oauth2_proxy_request(request=request)
+                return await _authenticate_oauth2_proxy(
+                    request=request,
+                    prisma_client=prisma_client,
+                    user_api_key_cache=user_api_key_cache,
+                    parent_otel_span=parent_otel_span,
+                    proxy_logging_obj=proxy_logging_obj,
+                )
 
         if general_settings.get("enable_jwt_auth", False) is True:
             is_jwt = jwt_handler.is_jwt(token=api_key)
@@ -2539,6 +2626,9 @@ async def user_api_key_auth_builder(
                                         parent_otel_span=parent_otel_span,
                                         proxy_logging_obj=proxy_logging_obj,
                                         user_email=mapped_user_email,
+                                        email_verified=jwt_handler.get_email_verified(
+                                            mapped_claims  # pyright: ignore[reportUnknownArgumentType]  # untyped dict token
+                                        ),
                                     )
                                 except Exception as e:
                                     verbose_proxy_logger.debug("JWT mapped-key user_email backfill skipped: %s", e)
@@ -3734,10 +3824,12 @@ async def run_centralized_common_checks(
     # admin-only. The "auth" flag on the endpoint config is the
     # contract; honor it.
     pass_through_endpoints: Final = general_settings.get("pass_through_endpoints", None)
-    if not force_virtual_key_checks and pass_through_endpoints is not None:
-        for endpoint in pass_through_endpoints:
-            if isinstance(endpoint, dict) and endpoint.get("path", "") == route and endpoint.get("auth") is not True:
-                return
+    if (
+        not force_virtual_key_checks
+        and pass_through_endpoints is not None
+        and pass_through_request_is_open(pass_through_endpoints, route, request, default_auth=False)
+    ):
+        return
 
     # No-auth dev mode: master_key unset AND no JWT/OAuth2 auth
     # configured. The builder returns an INTERNAL_USER token for any
@@ -4708,15 +4800,8 @@ async def enforce_key_and_fallback_model_access(
     """
     await _normalize_claude_model(request_data, valid_token, request, route)
     await _resolve_router_settings_model_group_alias(request_data, valid_token, request, route)
-    config: Final = valid_token.config
 
-    if config != {}:
-        model_list: Final = config.get("model_list", [])
-        new_model_list: Final = model_list
-        verbose_proxy_logger.debug("\n new llm router model list %s", new_model_list)
-    elif isinstance(valid_token.models, list) and "all-team-models" in valid_token.models:
-        pass
-    else:
+    if not (isinstance(valid_token.models, list) and "all-team-models" in valid_token.models):
         model: Final = _get_model_from_request_context(
             request_data=request_data,
             route=route,
@@ -4810,7 +4895,7 @@ async def _run_post_custom_auth_checks(
             mark_authentication_failure(expired)
             raise expired
 
-    if general_settings.get("custom_auth_run_common_checks", False):
+    if _should_enforce_custom_auth_key_models():
         await enforce_key_and_fallback_model_access(
             valid_token=valid_token,
             request_data=request_data,

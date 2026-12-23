@@ -174,8 +174,29 @@ def guardrail_from_db_row(row: Iterable[tuple[str, object]]) -> Guardrail:
     fields: Final = dict(row)
     stored_params: Final = _as_json_object(fields.get("litellm_params"))
     if stored_params is None:
-        return Guardrail(**fields)
-    return Guardrail(**{**fields, "litellm_params": decrypt_guardrail_litellm_params(stored_params)})
+        return Guardrail(**fields)  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
+    decrypted: Final = {**fields, "litellm_params": decrypt_guardrail_litellm_params(stored_params)}
+    return Guardrail(**decrypted)  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
+
+
+def _team_guardrails_resolve_env_references() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("team_guardrails_resolve_os_environ") is True
+
+
+def _team_scope(team_id: object) -> str | None:
+    if not team_id:
+        return None
+    from litellm.proxy.proxy_server import general_settings_view
+
+    applies_to_all_teams: Final = general_settings_view().get("team_guardrails_apply_to_all_teams") is True
+    return None if applies_to_all_teams else str(team_id)
+
+
+def _apply_team_origin(callback: CustomGuardrail, team_id: object) -> None:
+    callback.team_id = _team_scope(team_id)  # rebind-ok: records the team on the guardrail being loaded
+    callback.team_submitted = bool(team_id)  # rebind-ok: records the team on the guardrail being loaded
 
 
 async def _rotate_guardrail_row(
@@ -765,10 +786,13 @@ class InMemoryGuardrailHandler:
             lakera_category_thresholds: Final = LakeraCategoryThresholds(**litellm_params_data["category_thresholds"])
             litellm_params.category_thresholds = lakera_category_thresholds
 
-        if litellm_params.api_key and litellm_params.api_key.startswith("os.environ/"):
+        team_id: Final = guardrail.get("team_id") if source == "db" else None
+        resolves_env_references: Final = not team_id or _team_guardrails_resolve_env_references()
+
+        if resolves_env_references and litellm_params.api_key and litellm_params.api_key.startswith("os.environ/"):
             litellm_params.api_key = str(get_secret(litellm_params.api_key))
 
-        if litellm_params.api_base and litellm_params.api_base.startswith("os.environ/"):
+        if resolves_env_references and litellm_params.api_base and litellm_params.api_base.startswith("os.environ/"):
             litellm_params.api_base = str(get_secret(litellm_params.api_base))
 
         guardrail_type: Final = litellm_params.guardrail
@@ -785,6 +809,7 @@ class InMemoryGuardrailHandler:
         )
         try:
             for custom_guardrail_callback in created_callbacks:
+                _apply_team_origin(custom_guardrail_callback, team_id)
                 _configure_callback_scoping(
                     custom_guardrail_callback,
                     guardrail["guardrail_name"],
@@ -801,6 +826,7 @@ class InMemoryGuardrailHandler:
             guardrail_name=guardrail["guardrail_name"],
             litellm_params=litellm_params,
             guardrail_info=guardrail.get("guardrail_info"),
+            team_id=team_id,
         )
 
         # store references to the guardrail in memory
@@ -1178,7 +1204,7 @@ class InMemoryGuardrailHandler:
         ):
             return existing
         return Guardrail(
-            **{
+            **{  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
                 **guardrail,
                 "litellm_params": {
                     key: loaded_params.get(key) if contains_encrypted_marker(value) else value
@@ -1224,6 +1250,8 @@ class InMemoryGuardrailHandler:
         # source marker reflects that even if it was previously set differently
         # (e.g. a config entry whose UUID later collided with a DB row).
         self._sources[guardrail_id] = "db"
+        for tracked_callback in self._tracked_callbacks(guardrail_id):
+            _apply_team_origin(tracked_callback, synced.get("team_id"))
         return self.IN_MEMORY_GUARDRAILS.get(guardrail_id)
 
 

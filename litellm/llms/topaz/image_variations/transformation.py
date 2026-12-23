@@ -54,7 +54,8 @@ class TopazImageVariationConfig(TopazModelInfo, BaseImageVariationConfig):
                 optional_params["output_format"] = v
             elif k == "size":
                 split_v = v.split("x")
-                assert len(split_v) == 2, "size must be in the format of widthxheight"
+                if len(split_v) != 2:
+                    raise ValueError("size must be in the format of widthxheight")
                 optional_params["output_width"] = split_v[0]
                 optional_params["output_height"] = split_v[1]
         return optional_params

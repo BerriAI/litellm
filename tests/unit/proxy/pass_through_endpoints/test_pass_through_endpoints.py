@@ -7,11 +7,12 @@ import os
 import sys
 import uuid
 import zlib
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
+from pathlib import Path
 from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Final, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -27,6 +28,7 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import FormData, Headers, QueryParams
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.types import Message
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -37,6 +39,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.common_utils.http_parsing_utils import read_request_body
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
@@ -1954,7 +1957,7 @@ async def test_pass_through_request_strips_client_guardrail_information(allow_cl
             )
 
     hooked_body: Final = mock_proxy_logging.pre_call_hook.call_args.kwargs["data"]
-    assert hooked_body["metadata"] == {"trace_id": "keep-me"}
+    assert hooked_body["metadata"] == {"trace_id": "keep-me", "user_api_key_team_id": None}
     assert ("input_cost_per_token" in hooked_body) is allow_client_pricing_override
 
 
@@ -2359,7 +2362,7 @@ async def test_streaming_pass_through_drops_marker_after_hook_rebuilds_body_from
                     request=mock_request,
                     target="https://api.openai.com/v1/chat/completions",
                     custom_headers={},
-                    user_api_key_dict=MagicMock(),
+                    user_api_key_dict=MagicMock(team_id=None),
                 )
 
                 upstream_json = async_client.build_request.call_args.kwargs["json"]
@@ -7052,6 +7055,64 @@ async def test_websocket_passthrough_forwards_non_ascii_first_frame():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("key_team", "runs"), [("team-a", True), ("team-b", False), (None, False)])
+async def test_websocket_passthrough_team_guardrail_follows_the_key_team(key_team, runs):
+    from starlette.websockets import WebSocketState
+
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    guardrail = CustomGuardrail(
+        guardrail_name="team-guard",
+        event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+        default_on=True,
+    )
+    guardrail.team_id = "team-a"
+    decisions = []
+
+    def _pre_call(*, user_api_key_dict, data, call_type, endpoint_type=None):
+        decisions.append(guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call))
+        return data
+
+    def _post_call(*, data, user_api_key_dict, response):
+        decisions.append(guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call))
+
+    websocket = MagicMock()
+    websocket.accept = AsyncMock()
+    websocket.send_text = AsyncMock()
+    websocket.close = AsyncMock()
+    websocket.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
+    websocket.headers = {}
+    websocket.client_state = WebSocketState.CONNECTED
+
+    with (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
+            return_value=FakeUpstreamConnect(FakeUpstreamWebSocket("{}")),
+        ),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as mock_worker,
+    ):
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=_pre_call)
+        mock_proxy_logging.post_call_success_hook = AsyncMock(side_effect=_post_call)
+        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: async_coroutine.close()
+        )
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://api.openai.com/v1/realtime?model=gpt-realtime",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(team_id=key_team),
+            forward_headers=False,
+            endpoint="/openai/v1/realtime",
+            accept_websocket=True,
+        )
+
+    assert decisions == [runs, runs]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("forward_headers", [True, False])
 @pytest.mark.parametrize("span_source", ["auth_parent_span", "ambient_span"])
 async def test_websocket_passthrough_propagates_active_trace_context(
@@ -8709,10 +8770,23 @@ def test_passthrough_metadata_carries_key_team_project_tags_and_key_spend_logs_m
     }
 
 
+def _adapter_request(body: bytes, content_type: str = "application/json", call_id: str | None = None) -> Request:
+    headers: Final = [(b"content-type", content_type.encode())]
+    if call_id is not None:
+        headers.append((b"x-litellm-call-id", call_id.encode()))
+    chunks: Final = iter((body,))
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": next(chunks, b""), "more_body": False}
+
+    scope: Final = {"type": "http", "method": "POST", "path": "/adapter", "headers": headers, "query_string": b""}
+    return Request(scope, receive)
+
+
 @pytest.mark.asyncio
 async def test_chat_completion_pass_through_endpoint_answers_an_openai_typed_error_for_an_unknown_model(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     """A bare HTTPException carries no type or param, so the tail used to ship the
     literal string "None" in both fields."""
     proxy_logging = MagicMock()
@@ -8728,9 +8802,8 @@ async def test_chat_completion_pass_through_endpoint_answers_an_openai_typed_err
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
 
-    request = MagicMock(spec=Request)
-    request.body = AsyncMock(
-        return_value=json.dumps({"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    request: Final = _adapter_request(
+        json.dumps({"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
     )
 
     with pytest.raises(ProxyException) as raised:
@@ -8747,7 +8820,7 @@ async def test_chat_completion_pass_through_endpoint_answers_an_openai_typed_err
 @pytest.mark.asyncio
 async def test_chat_completion_pass_through_endpoint_keeps_the_raw_model_out_of_the_spend_log_error(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     raw_model: Final = "opus-4.6 Please summarize my medical records\nPatient has diabetes"
     proxy_logging: Final = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
@@ -8762,9 +8835,8 @@ async def test_chat_completion_pass_through_endpoint_keeps_the_raw_model_out_of_
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
 
-    request: Final = MagicMock(spec=Request)
-    request.body = AsyncMock(
-        return_value=json.dumps({"model": raw_model, "messages": [{"role": "user", "content": "hi"}]}).encode()
+    request: Final = _adapter_request(
+        json.dumps({"model": raw_model, "messages": [{"role": "user", "content": "hi"}]}).encode()
     )
 
     with pytest.raises(ProxyException) as raised:
@@ -8788,7 +8860,7 @@ async def test_chat_completion_pass_through_endpoint_keeps_the_raw_model_out_of_
 async def test_chat_completion_pass_through_endpoint_failure_carries_the_callers_litellm_call_id(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-):
+) -> None:
     call_id = "lit7836-pass-through-call-id"
     proxy_logging = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
@@ -8803,10 +8875,9 @@ async def test_chat_completion_pass_through_endpoint_failure_carries_the_callers
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
 
-    request = MagicMock(spec=Request)
-    request.headers = Headers({"x-litellm-call-id": call_id})
-    request.body = AsyncMock(
-        return_value=json.dumps({"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    request: Final = _adapter_request(
+        json.dumps({"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+        call_id=call_id,
     )
 
     with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"), pytest.raises(ProxyException) as raised:
@@ -8821,6 +8892,52 @@ async def test_chat_completion_pass_through_endpoint_failure_carries_the_callers
     record = next(r for r in caplog.records if "Exception occured" in r.getMessage())
     assert record.litellm_call_id == call_id
     assert call_id in record.getMessage()
+
+
+@pytest.mark.parametrize(
+    "content_type, general_settings, expected_body_read, expected_seen",
+    [
+        ("Multipart/Form-Data; boundary=x", {}, {}, {"model": None}),
+        ("application/x-protobuf", {}, {}, {"model": None}),
+        (
+            "application/x-protobuf",
+            {"parse_request_body_like_route": False},
+            {},
+            {"model": "protected", "api_base": "http://elsewhere"},
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_chat_completion_pass_through_endpoint_reads_the_body_sign_in_read(
+    content_type: str,
+    general_settings: dict[str, object],
+    expected_body_read: dict[str, object],
+    expected_seen: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_litellm_data: Final = AsyncMock(side_effect=HTTPException(status_code=400, detail="stop after the body is read"))
+    proxy_logging: Final = MagicMock()
+    proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+    proxy_logging.post_call_failure_hook = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", add_litellm_data)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+
+    request: Final = _adapter_request(b"{'model': 'protected', 'api_base': 'http://elsewhere'}", content_type)
+    assert await read_request_body(request) == expected_body_read
+
+    with pytest.raises(ProxyException):
+        await chat_completion_pass_through_endpoint(
+            fastapi_response=Response(),
+            request=request,
+            adapter_id="anthropic",
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        )
+
+    seen: Final = add_litellm_data.call_args.kwargs["data"]
+    assert {key: seen.get(key) for key in expected_seen} == expected_seen
 
 
 def test_passthrough_attributes_a_cli_session_to_its_alias_not_the_login_token():
@@ -10382,17 +10499,21 @@ _ADAPTER_PYTHON_LITERAL_BODY_WITH_S3_IMAGE_IN_TUPLES: Final = repr(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "body",
-    [_ADAPTER_BODY_WITH_S3_IMAGE, _ADAPTER_PYTHON_LITERAL_BODY_WITH_S3_IMAGE_IN_TUPLES],
+    "body, general_settings",
+    [
+        (_ADAPTER_BODY_WITH_S3_IMAGE, {}),
+        (_ADAPTER_PYTHON_LITERAL_BODY_WITH_S3_IMAGE_IN_TUPLES, {"parse_request_body_like_route": False}),
+    ],
     ids=["json", "python_literal_with_tuples"],
 )
 async def test_chat_completion_pass_through_endpoint_refuses_an_s3_image_in_an_unlisted_bucket(
     monkeypatch: pytest.MonkeyPatch,
     body: bytes,
+    general_settings: dict[str, object],
 ):
     proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
-    request: Final = MagicMock(spec=Request)
-    request.body = AsyncMock(return_value=body)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+    request: Final = _request_with_body("application/json", body)
 
     with pytest.raises(ProxyException) as raised:
         await chat_completion_pass_through_endpoint(
@@ -10428,3 +10549,157 @@ async def test_chat_completion_pass_through_endpoint_routes_an_s3_image_in_a_lis
 
     assert raised.value.code == "400"
     assert raised.value.message == str(ProxyModelNotFoundError(route="completion", model_name="unknown-model"))
+
+
+_LANGFUSE_HOST_ADDRESSES: Final = MappingProxyType(
+    {"a.test": "93.184.216.34", "b.test": "93.184.216.35", "lan.test": "10.0.0.5"}
+)
+_GET: Final = MappingProxyType({"method": "GET"})
+_POST: Final = MappingProxyType({"method": "POST", "json": {"q": 1}})
+_STREAM: Final = MappingProxyType({"method": "POST", "json": {"q": 1, "stream": True}})
+_FILES: Final = MappingProxyType({"method": "POST", "files": {"file": ("t.txt", b"trace")}})
+
+
+def _from_start(status: int, location: str) -> Mapping[str, tuple[int, str]]:
+    return {"a.test/api/public/start": (status, location)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_kwargs", "dynamic_host", "settings", "hops", "status", "hosts"),
+    [
+        (_GET, True, {}, _from_start(302, "http://10.0.0.5/x"), 400, ["a.test"]),
+        (_POST, True, {}, _from_start(307, "http://lan.test/x"), 400, ["a.test"]),
+        (_POST, True, {}, _from_start(308, "http://[::1]/x"), 400, ["a.test"]),
+        (
+            _POST,
+            True,
+            {},
+            {**_from_start(302, "http://b.test/hop"), "b.test/hop": (302, "http://lan.test/x")},
+            400,
+            ["a.test", "b.test"],
+        ),
+        (_POST, True, {}, _from_start(302, "https://missing.test/x"), 500, ["a.test"]),
+        (_POST, True, {}, _from_start(303, "/api/public/final"), 200, ["a.test", "a.test"]),
+        (_POST, True, {}, _from_start(307, "/api/public/final"), 200, ["a.test", "a.test"]),
+        (_GET, True, {}, _from_start(301, "https://a.test/api/public/final"), 200, ["a.test", "a.test"]),
+        (_STREAM, True, {}, _from_start(302, "http://lan.test/x"), 400, ["a.test"]),
+        (_STREAM, True, {}, _from_start(302, "/api/public/final"), 200, ["a.test", "a.test"]),
+        (_FILES, True, {}, _from_start(307, "http://lan.test/x"), 400, ["a.test"]),
+        (_FILES, True, {}, _from_start(307, "/api/public/final"), 200, ["a.test", "a.test"]),
+        (
+            _POST,
+            True,
+            {"user_url_allowed_hosts": ["lan.test"]},
+            _from_start(307, "http://lan.test/x"),
+            200,
+            ["a.test", "lan.test"],
+        ),
+        (
+            _POST,
+            True,
+            {"user_url_validation": False},
+            _from_start(302, "http://lan.test/x"),
+            200,
+            ["a.test", "lan.test"],
+        ),
+        (_POST, False, {}, _from_start(302, "http://lan.test/x"), 200, ["a.test", "lan.test"]),
+        (_POST, True, {}, _from_start(304, ""), 304, ["a.test"]),
+        (_POST, True, {}, _from_start(302, ""), 302, ["a.test"]),
+        (_POST, True, {}, _from_start(300, "/api/public/final"), 300, ["a.test"]),
+    ],
+    ids=[
+        "get-ipv4-literal",
+        "post-private-hostname",
+        "post-ipv6-loopback",
+        "later-hop",
+        "name-does-not-resolve",
+        "same-origin-303",
+        "same-origin-307",
+        "http-to-https",
+        "streaming-private",
+        "streaming-same-origin",
+        "multipart-private",
+        "multipart-same-origin",
+        "allowlisted-internal-target",
+        "validation-off",
+        "env-host",
+        "not-modified",
+        "redirect-without-location",
+        "multiple-choices",
+    ],
+)
+@pytest.mark.parametrize("metadata_source", ["key", "team"])
+async def test_langfuse_route_checks_redirect_hops_only_for_a_key_or_team_host(
+    tmp_path: Path,
+    metadata_source: str,
+    monkeypatch: pytest.MonkeyPatch,
+    request_kwargs: Mapping[str, object],
+    dynamic_host: bool,
+    settings: Mapping[str, object],
+    hops: Mapping[str, tuple[int, str]],
+    status: int,
+    hosts: Sequence[str],
+) -> None:
+    import socket
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.proxy_server import ProxyLogging, app, hash_token, user_api_key_cache
+
+    def resolve(host: str, port: int, *, proto: int) -> Sequence[tuple[int, int, int, str, tuple[str, int]]]:
+        if host == "missing.test":
+            raise socket.gaierror("Name or service not known")
+        address: Final = _LANGFUSE_HOST_ADDRESSES.get(host, host)
+        family: Final = socket.AF_INET6 if ":" in address else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, proto, "", (address, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(litellm, "ssl_verify", True)
+    for name, value in settings.items():
+        monkeypatch.setattr(litellm, name, value, raising=False)
+    for name, value in {
+        "LANGFUSE_HOST": "http://a.test",
+        "LANGFUSE_PUBLIC_KEY": "pk",
+        "LANGFUSE_SECRET_KEY": "sk",
+    }.items():
+        monkeypatch.setenv(name, value)
+    await _boot_db_backed_proxy(
+        tmp_path, monkeypatch, config_pass_through_endpoints=[], db_pass_through_endpoints=[], master_key=MASTER_KEY
+    )
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", user_api_key_cache)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=user_api_key_cache))
+    proxy_server.proxy_logging_obj._init_litellm_callbacks()
+    key: Final = f"virtual-key-stub-{uuid.uuid4().hex}"
+    callback_vars: Final = {"langfuse_public_key": "pk", "langfuse_secret_key": "sk", "langfuse_host": "http://a.test"}
+    callback: Final = {"callback_name": "langfuse", "callback_type": "success", "callback_vars": callback_vars}
+    user_api_key_cache.set_cache(
+        key=hash_token(key),
+        value=UserAPIKeyAuth(
+            token=hash_token(key),
+            metadata={"logging": [callback]} if dynamic_host and metadata_source == "key" else {},
+            team_metadata={"logging": [callback]} if dynamic_host and metadata_source == "team" else {},
+        ),
+    )
+    upstream_requests: Final[list[httpx.Request]] = []  # mutable-ok: records what the fake upstream received
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        upstream_requests.append(request)
+        hop_status, location = hops.get(f"{request.headers['host']}{request.url.path}", (200, ""))
+        return httpx.Response(hop_status, headers={"Location": location} if location else {}, request=request)
+
+    fake_client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(upstream), timeout=None)
+    fake_client.follow_redirects = True
+    basic_auth: Final = base64.b64encode(f"pk:{key}".encode()).decode("ascii")
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+            response: Final = await client.request(
+                url="/langfuse/api/public/start", headers={"Authorization": f"Basic {basic_auth}"}, **request_kwargs
+            )
+    finally:
+        cleanup()
+        await fake_client.aclose()
+
+    assert response.status_code == status
+    assert [request.headers["host"] for request in upstream_requests] == hosts
+    assert all(r.content == upstream_requests[0].content for r in upstream_requests if r.method == "POST")

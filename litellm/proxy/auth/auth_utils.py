@@ -1,8 +1,9 @@
 import importlib.util
+import json
 import os
 import re
 import sys
-from collections.abc import Callable, Collection, Generator, Iterator, Mapping
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from functools import lru_cache
 from itertools import accumulate, chain, repeat
@@ -51,6 +52,70 @@ from litellm.types.router import (
 from litellm.types.router import reject_server_owned_wif_params as _reject_server_owned_wif_params
 from litellm.types.utils import CustomPricingLiteLLMParams, oauth_token_exchange_litellm_params
 from litellm.types.videos.main import DecodedVideoId
+
+_PASS_THROUGH_AUTH_FLAG: Final = TypeAdapter(bool)
+
+
+# interface-ok: registration and request checks must agree on explicit auth values
+
+
+def _key_config_model_list(config: object) -> object:
+    return (config.get("model_list") if isinstance(config, Mapping) else None) or None
+
+
+def key_config_model_list_denial(
+    requested_config: object,
+    existing_config: object,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> str | None:
+    """Return why the caller may not set ``model_list`` in a key's ``config``, or None when allowed.
+
+    A key-scoped deployment list is a proxy admin setting. Every other ``config`` entry stays
+    writable by whoever can edit the key, and a request resending the stored list is allowed.
+    """
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
+        return None
+    requested_model_list: Final = _key_config_model_list(requested_config)
+    if requested_model_list is None or requested_model_list == _key_config_model_list(existing_config):
+        return None
+    return "Only proxy admins can set config.model_list on a key."
+
+
+def pass_through_auth_enabled(endpoint: Mapping[str, object], *, default: bool) -> bool:
+    try:
+        return _PASS_THROUGH_AUTH_FLAG.validate_python(endpoint.get("auth", default))
+    except ValidationError:
+        # Legacy raw YAML treats unrecognized values as public.
+        return False
+
+
+def pass_through_entry_serves(endpoint: Mapping[str, object], route: str, request: Request) -> bool:
+    if endpoint.get("path", "") != route:
+        return False
+    methods: Final = endpoint.get("methods")
+    if not isinstance(methods, (list, tuple)) or not methods:
+        return True
+    method: Final = request.scope.get("method")
+    return isinstance(method, str) and method.upper() in (str(m).upper() for m in methods)
+
+
+def pass_through_serving_entries(
+    endpoints: Sequence[object], route: str, request: Request
+) -> tuple[Mapping[str, object], ...]:
+    """The proxy falls back to GET when no route handles HEAD directly."""
+    entries: Final = tuple(endpoint for endpoint in endpoints if isinstance(endpoint, dict))
+    serving: Final = tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, request))
+    if serving or str(request.scope.get("method", "")).upper() != "HEAD":
+        return serving
+    as_get: Final = Request(scope={**request.scope, "method": "GET"})
+    return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
+
+
+def pass_through_request_is_open(
+    endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
+) -> bool:
+    serving: Final = pass_through_serving_entries(endpoints, route, request)
+    return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)
 
 
 def is_invalid_virtual_key_error(exception: BaseException | None) -> bool:
@@ -574,9 +639,35 @@ def client_side_s3_bucket_check(general_settings: Mapping[str, object]) -> Calla
     return ClientSideStorageAllowlist.model_validate(general_settings).admits_s3_bucket
 
 
+def _is_credential_document(api_key: object) -> bool:
+    """Recognize objects, including the two JSON layers accepted by SAP service keys."""
+    if isinstance(api_key, str) and not api_key.lstrip().startswith(("{", '"')):
+        return False
+    if not isinstance(api_key, (str, bytes, bytearray)):
+        return isinstance(api_key, Mapping)
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(json.loads(api_key))
+        return isinstance(decoded, dict) or (isinstance(decoded, str) and isinstance(json.loads(decoded), dict))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    except (RecursionError, ValueError):
+        # Fail closed when the JSON decoder hits its nesting or integer limit.
+        return True
+
+
+def reject_unopted_credential_document(api_key: object, general_settings: Mapping[str, object]) -> None:
+    """A fallback may use a different provider, so a model group's permission cannot authorize a document."""
+    if general_settings.get("allow_client_side_credentials") is not True and _is_credential_document(api_key):
+        raise ValueError(
+            "Rejected Request: api_key is not allowed in request body or forwarded x-api-key headers as a JSON object. "
+            "Set `general_settings.allow_client_side_credentials: true` in config.yaml to allow credential documents. "
+            "This proxy-wide setting also permits other credential and endpoint overrides."
+        )
+
+
 def _check_banned_params(
     body: Mapping[str, object],
-    general_settings: dict,
+    general_settings: Mapping[str, object],
     llm_router: Router | None,
     model: str,
     *,
@@ -601,6 +692,8 @@ def _check_banned_params(
         reject_federated_credential_reference(body)
         if rejects_secret_references:
             _reject_secret_references(body)
+    if "api_key" in body:
+        reject_unopted_credential_document(body["api_key"], general_settings)
     for param in banned_params:
         if param not in body:
             continue
@@ -774,7 +867,7 @@ def _reject_url_valued_fallback_target(value: str) -> None:
 
 def is_request_body_safe(
     request_body: dict,
-    general_settings: dict,
+    general_settings: Mapping[str, object],
     llm_router: Router | None,
     model: str,
     *,

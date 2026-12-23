@@ -12857,3 +12857,241 @@ async def test_an_image_served_after_a_billed_failure_sums_the_tokens_of_both_at
     logged: Final = logging_obj.model_call_details["standard_logging_object"]
     assert (combined.prompt_tokens, combined.completion_tokens, combined.total_tokens) == (1009, 514, 1523)
     assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1009, 514, 1523)
+
+
+def test_standard_logging_and_spend_logs_record_fireworks_served_model():
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    now: Final = datetime_unit_test(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    response: Final = ModelResponse(
+        id="chatcmpl-auto-1",
+        model="auto",
+        usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+    )
+    response.hidden_params = {
+        "additional_headers": {
+            "llm_provider-x-firerouter-served-model": "glm-5p3-flash",
+        }
+    }
+    logging_obj: Final = LitellmLogging(
+        model="accounts/fireworks/routers/auto",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=now,
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    kwargs: Final = {
+        "model": "accounts/fireworks/routers/auto",
+        "custom_llm_provider": "fireworks_ai",
+        "call_type": "completion",
+        "response_cost": 0.0042,
+        "litellm_call_id": "call-1",
+        "litellm_params": {
+            "metadata": {
+                "model_group": "auto",
+                "user_api_key_hash": "key-hash-1",
+                "user_api_key_user_id": "dev-1",
+                "user_api_key_team_id": "team-1",
+            }
+        },
+    }
+
+    slp: Final = get_standard_logging_object_payload(
+        kwargs=kwargs,
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert slp is not None
+    assert slp["model"] == "glm-5p3-flash"
+    assert slp["model_group"] == "auto"
+    assert slp["response_cost"] == 0.0042
+
+    spend_payload: Final = get_logging_payload(
+        kwargs={**kwargs, "standard_logging_object": slp},
+        response_obj=response,
+        start_time=now,
+        end_time=now,
+    )
+    assert spend_payload["model"] == "glm-5p3-flash"
+    assert spend_payload["model_group"] == "auto"
+    assert spend_payload["spend"] == 0.0042
+
+
+def test_non_fireworks_provider_ignores_firerouter_served_model_header():
+    now: Final = datetime_unit_test(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    response: Final = ModelResponse(
+        id="chatcmpl-openai-1",
+        model="gpt-4o",
+        usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+    response.hidden_params = {"additional_headers": {"llm_provider-x-firerouter-served-model": "spoofed-model"}}
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=now,
+        litellm_call_id="call-2",
+        function_id="fn-2",
+    )
+    slp: Final = get_standard_logging_object_payload(
+        kwargs={
+            "model": "gpt-4o",
+            "custom_llm_provider": "openai",
+            "call_type": "completion",
+            "litellm_call_id": "call-2",
+            "litellm_params": {"metadata": {"model_group": "gpt-4o"}},
+        },
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert slp is not None
+    assert slp["model"] == "gpt-4o"
+
+
+def test_error_information_preserves_azure_responses_content_filter_provider_specific_fields() -> None:
+    import json
+
+    from litellm.litellm_core_utils.exception_mapping_utils import exception_type
+    from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
+    from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
+    from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
+
+    azure_body: Final[dict[str, object]] = {
+        "error": {
+            "message": "The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
+            "type": "invalid_request_error",
+            "param": "prompt",
+            "code": "content_filter",
+            "innererror": {
+                "code": "ContentFiltered",
+                "content_filter_result": {
+                    "jailbreak": {"filtered": True, "detected": True},
+                    "hate": {"filtered": False, "severity": "safe"},
+                },
+            },
+            "content_filters": [
+                {
+                    "blocked": True,
+                    "source_type": "prompt",
+                    "content_filter_results": {
+                        "jailbreak": {"filtered": True, "detected": True},
+                    },
+                }
+            ],
+        }
+    }
+    with pytest.raises(RelayOnlyBodyLLMException) as raw_exc_info:
+        AzureOpenAIResponsesAPIConfig().get_error_class(
+            error_message=json.dumps(azure_body),
+            status_code=400,
+            headers={"apim-request-id": "azure-req-12042"},
+        )
+    with pytest.raises(litellm.ContentPolicyViolationError) as mapped_exc_info:
+        exception_type(
+            model="azure/gpt-4o",
+            original_exception=raw_exc_info.value,
+            custom_llm_provider="azure",
+            completion_kwargs={},
+        )
+    mapped: Final = mapped_exc_info.value
+
+    error_info: Final = StandardLoggingPayloadSetup.get_error_information(original_exception=mapped)
+    assert error_info.get("provider_specific_fields") == relayed_provider_specific_fields(mapped)
+    provider_fields: Final = error_info["provider_specific_fields"]
+    assert isinstance(provider_fields, Mapping)
+    assert provider_fields["innererror"] == azure_body["error"]["innererror"]
+    azure_error: Final = provider_fields["azure_error"]
+    assert isinstance(azure_error, Mapping)
+    assert azure_error["content_filters"] == azure_body["error"]["content_filters"]
+
+    plain_info: Final = StandardLoggingPayloadSetup.get_error_information(
+        original_exception=ValueError("plain validation failure")
+    )
+    assert "provider_specific_fields" not in plain_info
+
+
+def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body() -> None:
+    from types import MappingProxyType
+
+    class _NonStringKeyBodyError(Exception):
+        def __init__(self) -> None:
+            super().__init__("non-string-key")
+            self.body = {1: "bad"}
+            self.provider_specific_fields = {2: "also-bad"}
+
+    class _MappingProxyBodyError(Exception):
+        def __init__(self) -> None:
+            from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
+
+            super().__init__("proxy-body")
+            self.body = MappingProxyType({"message": "ignored"})
+            setattr(
+                self,
+                PROVIDER_ERROR_BODY_ATTRIBUTE,
+                {"message": "filtered", "innererror": {"code": "ContentFiltered"}},
+            )
+
+    non_str_info: Final = StandardLoggingPayloadSetup.get_error_information(
+        original_exception=_NonStringKeyBodyError()
+    )
+    assert "provider_specific_fields" not in non_str_info
+
+    fallback_info: Final = StandardLoggingPayloadSetup.get_error_information(
+        original_exception=_MappingProxyBodyError()
+    )
+    assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
+
+
+def test_failure_standard_logging_payload_redacts_provider_specific_fields_when_message_logging_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
+
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logging_obj: Final = Logging(
+        model="azure/gpt-4o-mini",
+        messages=[{"role": "user", "content": "secret prompt"}],
+        stream=False,
+        call_type="aresponses",
+        start_time=now,
+        litellm_call_id="call-redact-failure",
+        function_id="fn-redact-failure",
+    )
+    exc: Final = litellm.ContentPolicyViolationError(
+        message="Filtered",
+        model="gpt-4o-mini",
+        llm_provider="azure",
+    )
+    exc.body = {
+        "message": "Filtered",
+        "code": "content_filter",
+        "innererror": {"code": "ContentFiltered"},
+        "input": [{"content": "secret prompt"}],
+    }
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={"model": "azure/gpt-4o-mini", "litellm_params": {"metadata": {}}},
+        init_response_obj=None,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="failure",
+        error_str="Filtered",
+        original_exception=exc,
+    )
+    assert payload is not None
+    error_info: Final = payload["error_information"]
+    assert isinstance(error_info, Mapping)
+    provider_fields: Final = error_info.get("provider_specific_fields")
+    assert isinstance(provider_fields, Mapping)
+    assert provider_fields["innererror"] == {"code": "ContentFiltered"}
+    assert provider_fields["input"] == "REDACTED_BY_LITELM"

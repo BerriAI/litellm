@@ -19,7 +19,6 @@ from collections.abc import Mapping
 from typing import Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.responses import ORJSONResponse
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
@@ -31,6 +30,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     read_request_body,
     safe_get_request_query_params,
 )
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 
 router: Final = APIRouter(tags=["gemini managed agents"])
 
@@ -154,7 +154,7 @@ def _proxy_server_imports():
 @router.post(
     "/v1beta/agents",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def create_gemini_agent(
     request: Request,
@@ -227,7 +227,7 @@ async def create_gemini_agent(
 @router.get(
     "/v1beta/agents",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def list_gemini_agents(
     request: Request,
@@ -285,7 +285,7 @@ async def list_gemini_agents(
 @router.get(
     "/v1beta/agents/{name}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def get_gemini_agent(
     request: Request,
@@ -344,7 +344,7 @@ async def get_gemini_agent(
 @router.delete(
     "/v1beta/agents/{name}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def delete_gemini_agent(
     request: Request,
@@ -403,7 +403,7 @@ async def delete_gemini_agent(
 @router.get(
     "/v1beta/agents/{name}/versions",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
 )
 async def list_gemini_agent_versions(
     request: Request,

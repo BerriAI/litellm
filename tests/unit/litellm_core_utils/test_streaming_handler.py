@@ -8631,3 +8631,127 @@ async def test_async_stream_end_logs_a_provider_billed_stream_when_the_client_di
     assert client_scope.cancel_called
     assert await asyncio.to_thread(recorder.logged.wait, 5)
     assert len(recorder.responses) == 1
+
+
+def test_a_stream_that_breaks_bills_its_own_chunks_over_usage_recorded_before_it_started() -> None:
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="partial-usage-after-an-earlier-attempt",
+        function_id="partial-usage-after-an-earlier-attempt",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    logging_obj.model_call_details["combined_usage_object"] = Usage(prompt_tokens=7, completion_tokens=7, total_tokens=14)
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=None, model="gpt-4o-mini", logging_obj=logging_obj, custom_llm_provider="openai"
+    )
+    wrapper.chunks = [
+        ModelResponseStream(
+            id="chatcmpl-partial-after-earlier-attempt",
+            created=1742056047,
+            model="gpt-4o-mini",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content="The Roman", role="assistant"))],
+            usage=Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31),
+        )
+    ]
+
+    wrapper._record_partial_usage_for_failure()
+
+    billed: Final = logging_obj.model_call_details["combined_usage_object"]
+    assert isinstance(billed, Usage)
+    assert (billed.prompt_tokens, billed.completion_tokens) == (30, 1)
+
+
+_FAILED_RESPONSES_API_BASE: Final = "https://bridged-failed-response.test/v1"
+
+
+class _FailureBillingRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.billed: tuple[tuple[object, object, object], ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        self.billed = (*self.billed, (payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]))
+        self.logged.set()
+
+
+def _responses_stream_that_fails(usage: Mapping[str, object]) -> httpx.Response:
+    response: Final = {"id": "resp_failed", "object": "response", "created_at": 1, "model": "gpt-5.6", "output": []}
+    failed: Final = {
+        **response,
+        "status": "failed",
+        "usage": dict(usage),
+        "error": {"code": "server_error", "message": "The model failed to finish the response."},
+    }
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "hello there",
+        },
+        {"type": "response.failed", "sequence_number": 2, "response": failed},
+    )
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in events).encode(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "usage",
+    [
+        pytest.param({"input_tokens": 15, "output_tokens": None, "total_tokens": None}, id="output_count_missing"),
+        pytest.param({"input_tokens": 15, "output_tokens": 7, "total_tokens": 22}, id="counted"),
+    ],
+)
+async def test_a_chat_stream_bridged_to_a_failed_response_bills_the_same_streamed_output_on_its_row_and_callback(
+    usage: Mapping[str, object], respx_mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(f"{_FAILED_RESPONSES_API_BASE}/responses").mock(return_value=_responses_stream_that_fails(usage))
+    recorder: Final = _FailureBillingRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    stream: Final = await litellm.acompletion(
+        model="openai/responses/gpt-5.6",
+        api_base=_FAILED_RESPONSES_API_BASE,
+        api_key="sk-test",
+        stream=True,
+        stream_options={"include_usage": True},
+        messages=[{"role": "user", "content": "Reply with exactly these two words: hello there"}],
+    )
+    with pytest.raises(MidStreamFallbackError):
+        async for _ in stream:
+            pass
+    _ = await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+    row: Final = _failure_fields_to_lift({"litellm_logging_obj": stream.logging_obj})
+    row_usage: Final = row["combined_usage_object"]
+
+    streamed_output: Final = litellm.token_counter(model="gpt-5.6", text="hello there", count_response_tokens=True)
+    reported_output: Final = usage["output_tokens"]
+    billed_output: Final = reported_output if isinstance(reported_output, int) else streamed_output
+    prompt_cost, completion_cost = litellm.cost_per_token(
+        model="gpt-5.6", prompt_tokens=15, completion_tokens=billed_output, custom_llm_provider="openai"
+    )
+
+    assert streamed_output > 0
+    assert recorder.billed == (
+        (row_usage.prompt_tokens, row_usage.completion_tokens, pytest.approx(row["response_cost"])),
+    )
+    assert (row_usage.prompt_tokens, row_usage.completion_tokens) == (usage["input_tokens"], billed_output)
+    assert row["response_cost"] == pytest.approx(prompt_cost + completion_cost)

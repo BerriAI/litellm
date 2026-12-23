@@ -14625,6 +14625,18 @@
               "description": "Only honored by guardrail='generic_guardrail_api'. When True, structured_messages reaches the guardrail exactly as the client sent it, so rows can carry provider-native content blocks and keys the OpenAI chat types do not declare. Default False sends OpenAI-format chat rows with undeclared keys removed.",
               "title": "Forward Messages As Sent"
             },
+            "full_request_metadata": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default",
+              "title": "Full Request Metadata"
+            },
             "guard_name": {
               "anyOf": [
                 {
@@ -15691,6 +15703,9 @@
                 }
               ],
               "title": "Policy Template"
+            },
+            "team_id": {
+              "title": "Team Id"
             },
             "updated_at": {
               "anyOf": [
@@ -16988,6 +17003,18 @@
               "default": false,
               "description": "Only honored by guardrail='generic_guardrail_api'. When True, structured_messages reaches the guardrail exactly as the client sent it, so rows can carry provider-native content blocks and keys the OpenAI chat types do not declare. Default False sends OpenAI-format chat rows with undeclared keys removed.",
               "title": "Forward Messages As Sent"
+            },
+            "full_request_metadata": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Custom code guardrail: when true, apply_guardrail receives the request metadata as the proxy merged it, rather than a plain-data copy. Off by default",
+              "title": "Full Request Metadata"
             },
             "gateway_name": {
               "anyOf": [

@@ -1,18 +1,33 @@
+import asyncio
+import datetime
+import json
 import sys
 import types
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from mcp.types import CallToolResult, TextContent
 
 import litellm  # noqa: F401 - ensures litellm.responses.main is registered in sys.modules
+from litellm.completion_extras.litellm_responses_transformation.transformation import (
+    OpenAiResponsesToChatCompletionStreamIterator,
+)
+from litellm.constants import REDACTED_BY_LITELLM
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.anthropic.pass_through.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.mcp.mcp_streaming_iterator import (
     MAX_MCP_TOOL_CALL_ROUNDS,
     MCPEnhancedStreamingIterator,
 )
+from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
     ResponsesAPIResponse,
@@ -567,3 +582,179 @@ async def test_stream_without_auto_execute_is_forwarded_unchanged(monkeypatch):
     assert [c.output_index for c in chunks if hasattr(c, "output_index")] == [0, 0]
     assert [c.sequence_number for c in chunks if hasattr(c, "sequence_number")] == [0, 1, 2]
     aresponses_mock.assert_not_called()
+
+
+_UNCOUNTED_PROMPT: Final = "Reply with periwinkle"
+_UNCOUNTED_REPLY: Final = "periwinkle"
+
+
+def _only_round_without_an_output_count() -> ResponsesAPIStreamingIterator:
+    response: Final = {"id": "resp_uncounted", "object": "response", "created_at": 1, "model": "gpt-4o-mini", "output": []}
+    usage: Final = {"input_tokens": 12, "output_tokens": None, "total_tokens": None}
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {"type": "response.output_text.delta", "sequence_number": 1, "item_id": "msg_1", "output_index": 0,
+         "content_index": 0, "delta": _UNCOUNTED_REPLY},
+        {"type": "response.completed", "sequence_number": 2,
+         "response": {**response, "status": "completed", "usage": usage}},
+    )
+    return ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=Logging(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": _UNCOUNTED_PROMPT}],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime.datetime(2026, 1, 1),
+            litellm_call_id="mcp-uncounted-output",
+            function_id="mcp-uncounted-output",
+        ),
+        request_data={"model": "gpt-4o-mini", "input": _UNCOUNTED_PROMPT},
+        custom_llm_provider="openai",
+    )
+
+
+async def _served_through_messages(stream: MCPEnhancedStreamingIterator) -> tuple[tuple[object, object], ...]:
+    bridge: Final = AnthropicResponsesStreamWrapper(responses_stream=stream, model="gpt-4o-mini")
+    usages: Final = [as_str_mapping(chunk.get("usage")) or {} async for chunk in bridge if chunk.get("type") == "message_delta"]
+    return tuple((usage.get("input_tokens"), usage.get("output_tokens")) for usage in usages)
+
+
+async def _served_through_chat(stream: MCPEnhancedStreamingIterator) -> tuple[tuple[object, object], ...]:
+    bridge: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=stream, sync_stream=False)
+    usages: Final = [chunk.usage async for chunk in bridge if getattr(chunk, "usage", None) is not None]
+    return tuple((usage.prompt_tokens, usage.completion_tokens) for usage in usages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("served_through", (_served_through_messages, _served_through_chat), ids=("messages", "chat"))
+async def test_auto_execute_stream_whose_only_round_omits_output_count_reaches_a_bridged_client_filled(
+    served_through: Callable[[MCPEnhancedStreamingIterator], Awaitable[tuple[tuple[object, object], ...]]],
+) -> None:
+    estimated_output: Final = litellm.token_counter(
+        model="gpt-4o-mini", text=_UNCOUNTED_REPLY, count_response_tokens=True
+    )
+    stream: Final = MCPEnhancedStreamingIterator(
+        base_iterator=_only_round_without_an_output_count(),
+        mcp_events=[],
+        tool_server_map={},
+        mcp_tools_with_litellm_proxy=[{"require_approval": "never"}],
+        user_api_key_auth=None,
+        original_request_params={"model": "gpt-4o-mini", "input": _UNCOUNTED_PROMPT, "tools": [{"type": "mcp"}]},
+    )
+
+    assert estimated_output > 0
+    assert await served_through(stream) == ((12, estimated_output),)
+
+
+_REVERSE_TEXT_ARGUMENTS: Final = '{"text": "lavender field"}'
+
+
+class _ToolArgumentsRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged_arguments: tuple[object, ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        reply: Final = kwargs.get("async_complete_streaming_response")
+        self.logged_arguments = (
+            *self.logged_arguments,
+            *(getattr(item, "arguments", None) for item in getattr(reply, "output", ())),
+        )
+        self.logged.set()
+
+
+def _tool_round_failing_validation(recorder: _ToolArgumentsRecorder) -> ResponsesAPIStreamingIterator:
+    tool_call: Final = {
+        "id": "fc_1",
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "reverse_text",
+        "arguments": _REVERSE_TEXT_ARGUMENTS,
+        "status": "completed",
+    }
+    completed: Final = {
+        "type": "response.completed",
+        "sequence_number": 1,
+        "response": {
+            "id": "resp_tool_round",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "grok-4.7",
+            "truncation": "",
+            "output": [tool_call],
+            "usage": {"input_tokens": 9, "output_tokens": 4, "total_tokens": 13},
+        },
+    }
+    logging_obj: Final = Logging(
+        model="grok-4.7",
+        messages=[{"role": "user", "content": "Reverse lavender field"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="mcp-redacted-tool-round",
+        function_id="mcp-redacted-tool-round",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="grok-4.7",
+        user=None,
+        optional_params={},
+        litellm_params={"aresponses": True},
+        custom_llm_provider="perplexity",
+    )
+    return ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=f"data: {json.dumps(completed)}\n\n".encode()),
+        model="grok-4.7",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "grok-4.7", "input": "Reverse lavender field"},
+        custom_llm_provider="perplexity",
+    )
+
+
+async def _after_logging_ran(
+    stream: ResponsesAPIStreamingIterator, recorder: _ToolArgumentsRecorder
+) -> AsyncIterator[object]:
+    async for event in stream:
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.RESPONSE_COMPLETED:
+            _ = await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+        yield event
+
+
+@pytest.mark.asyncio
+async def test_auto_execute_runs_the_tool_with_real_arguments_while_message_logging_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    call_tool: Final = _mock_mcp_environment(monkeypatch)
+    follow_up: Final = AsyncMock(return_value=_text_only_stream("dleif redneval", response_id="resp_final"))
+    monkeypatch.setattr(responses_main_module, "aresponses", follow_up)
+    recorder: Final = _ToolArgumentsRecorder()
+    stream: Final = MCPEnhancedStreamingIterator(
+        base_iterator=cast(
+            "ResponsesAPIStreamingIterator", _after_logging_ran(_tool_round_failing_validation(recorder), recorder)
+        ),
+        mcp_events=[],
+        tool_server_map={"reverse_text": "rig"},
+        mcp_tools_with_litellm_proxy=[{"require_approval": "never"}],
+        user_api_key_auth=None,
+        original_request_params={"model": "grok-4.7", "input": "Reverse lavender field", "tools": [{"type": "mcp"}]},
+    )
+
+    _ = [chunk async for chunk in stream]
+
+    round_two_calls: Final = [
+        item
+        for item in follow_up.call_args.kwargs["input"]
+        if isinstance(item, dict) and item.get("type") == "function_call"
+    ]
+    assert (
+        recorder.logged_arguments,
+        call_tool.call_args.kwargs["arguments"],
+        [item["arguments"] for item in round_two_calls],
+    ) == ((REDACTED_BY_LITELLM,), json.loads(_REVERSE_TEXT_ARGUMENTS), [_REVERSE_TEXT_ARGUMENTS])
