@@ -794,6 +794,7 @@ from litellm.proxy.fine_tuning_endpoints.endpoints import router as fine_tuning_
 from litellm.proxy.fine_tuning_endpoints.endpoints import set_fine_tuning_config
 from litellm.proxy.google_endpoints.endpoints import google_token_count_request
 from litellm.proxy.google_endpoints.endpoints import router as google_router
+from litellm.proxy.guardrails.guardrail_helpers import listed_guardrail_names, loaded_guardrail_names
 from litellm.proxy.guardrails.init_guardrails import (
     init_guardrails_v2,
     initialize_guardrails,
@@ -5565,7 +5566,19 @@ _RELOADED_BUCKET_SECTIONS: Final = frozenset(
     }
 )
 _RELOADED_ROUTER_SETTINGS: Final = RUNTIME_UPDATABLE_ROUTER_SETTINGS - {"content_policy_fallbacks"}
-_RELOADED_LITELLM_SETTINGS: Final = frozenset({*LITELLM_SETTINGS_SAFE_DB_OVERRIDES, "responses"})
+_LITELLM_SETTINGS_READ_AT_LOGGER_INIT: Final = frozenset(
+    {
+        "aws_sqs_callback_params",
+        "datadog_llm_observability_params",
+        "datadog_params",
+        "newrelic_params",
+        "pointfive_params",
+    }
+)
+_LIVE_LITELLM_DB_OVERRIDES: Final = (
+    frozenset(LITELLM_SETTINGS_SAFE_DB_OVERRIDES) - _LITELLM_SETTINGS_READ_AT_LOGGER_INIT
+)
+_RELOADED_LITELLM_SETTINGS: Final = _LIVE_LITELLM_DB_OVERRIDES | {"responses"}
 _GENERAL_SETTINGS_READ_AT_STARTUP: Final = frozenset(
     {
         "alert_to_webhook_url",
@@ -5853,6 +5866,22 @@ def _router_refusal(
         model_id for model_id in upsert_ids if not _router_serves(router, upload.deployments[model_id])
     )
     return (refused, "it did not serve them") if refused else None
+
+
+def _model_guardrail_names(model: Mapping[str, object] | None) -> frozenset[str]:
+    return listed_guardrail_names(None if model is None else model.get("litellm_params"))
+
+
+def _unloaded_guardrails_by_model(
+    previous: Mapping[str, Mapping[str, object]], models: Mapping[str, Mapping[str, object]]
+) -> Mapping[str, frozenset[str]]:
+    loaded: Final = loaded_guardrail_names()
+    added: Final = (
+        (model_id, _model_guardrail_names(model) - _model_guardrail_names(previous.get(model_id)) - loaded)
+        for model_id, model in models.items()
+        if not _serves_one_deployment_per_organization(model)
+    )
+    return MappingProxyType({model_id: names for model_id, names in added if names})
 
 
 class BucketConfigReader(Protocol):
@@ -6356,7 +6385,7 @@ class ProxyConfig:
         self._bucket_config_at_start: Mapping[str, object] | None = None
         self._bucket_config_unresolved: frozenset[str] = frozenset()
         self._litellm_setting_defaults: Final = MappingProxyType(
-            {key: _litellm_attribute(key) for key in LITELLM_SETTINGS_SAFE_DB_OVERRIDES}
+            {key: _litellm_attribute(key) for key in _LIVE_LITELLM_DB_OVERRIDES}
         )
         self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
         self.skill_hub_refresh_tokens: object = None
@@ -9661,6 +9690,18 @@ class ProxyConfig:
         if llm_router is None:
             return False
         previous: Final = self._config_models_on_router
+        unloaded_guardrails: Final = _unloaded_guardrails_by_model(previous, upload.models)
+        if unloaded_guardrails:
+            self._log_refused_bucket_config_once(
+                upload.content,
+                logging.WARNING,
+                "Bucket config reload: %s gives %s guardrails %s that this worker has not loaded, keeping the last "
+                "good config. Guardrails defined in the file load only at a restart",
+                upload.location,
+                sorted(_config_model_names(upload.models, unloaded_guardrails)),
+                sorted(frozenset[str]().union(*unloaded_guardrails.values())),
+            )
+            return False
         credentials_before: Final = tuple(litellm.credential_list)
         live_credentials: Final = MappingProxyType(
             {credential.credential_name: credential for credential in credentials_before}

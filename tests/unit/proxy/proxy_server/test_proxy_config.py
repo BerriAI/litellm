@@ -2954,6 +2954,78 @@ async def test_bucket_config_reload_applies_a_db_safe_litellm_setting_and_only_w
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "logger_params",
+    ["aws_sqs_callback_params", "datadog_llm_observability_params", "datadog_params", "newrelic_params", "pointfive_params"],
+)
+async def test_bucket_config_reload_warns_that_a_logger_message_logging_switch_needs_a_restart(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, logger_params: str
+) -> None:
+    monkeypatch.setattr(litellm, logger_params, None)
+    bucket: Final = _FakeBucket(
+        {**_LUNA_V1, "litellm_settings": {logger_params: {"turn_off_message_logging": False}}}
+    )
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {**_LUNA_V1, "litellm_settings": {logger_params: {"turn_off_message_logging": True}}}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    assert getattr(litellm, logger_params) == {"turn_off_message_logging": False}
+    (needing_restart,) = _reload_warnings(caplog, "proxy restart")
+    assert f"['litellm_settings.{logger_params}']" in needing_restart
+
+
+def _luna_content_filter(guardrail_name: str) -> Mapping[str, object]:
+    return {
+        "guardrail_name": guardrail_name,
+        "litellm_params": {
+            "guardrail": "litellm_content_filter",
+            "mode": "pre_call",
+            "patterns": [{"pattern_type": "prebuilt", "pattern_name": "us_ssn", "action": "MASK"}],
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrails_at_boot", "served_after", "refusals"),
+    [
+        (("luna-dlp-old",), ["luna-dlp-old"], 1),
+        (("luna-dlp-old", "luna-dlp-new"), ["luna-dlp-new"], 0),
+    ],
+    ids=["new-guardrail-not-loaded", "new-guardrail-loaded-at-boot"],
+)
+async def test_bucket_config_reload_moves_a_model_to_a_guardrail_only_once_the_worker_has_loaded_it(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    guardrails_at_boot: tuple[str, ...],
+    served_after: list[str],
+    refusals: int,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    bucket: Final = _FakeBucket(
+        {
+            "model_list": [_luna_entry("luna-fast", {"guardrails": ["luna-dlp-old"]})],
+            "guardrails": [_luna_content_filter(name) for name in guardrails_at_boot],
+        }
+    )
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {
+        "model_list": [_luna_entry("luna-fast", {"guardrails": ["luna-dlp-new"]})],
+        "guardrails": [_luna_content_filter("luna-dlp-old"), _luna_content_filter("luna-dlp-new")],
+    }
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+        await proxy_config.reload_bucket_config_models()
+
+    (luna_fast,) = _deployments_named(router, "luna-fast")
+    assert luna_fast.litellm_params.model_dump()["guardrails"] == served_after
+    assert len(_reload_warnings(caplog, "has not loaded")) == refusals
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_reload_with_a_db_adds_a_callback_without_a_restart_warning(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
