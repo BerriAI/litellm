@@ -616,3 +616,19 @@ fn the_converse_sampling_flag_inside_bedrock_provider_config_is_refused() {
         "{problems:#?}"
     );
 }
+
+#[rstest]
+#[case::string(json!("false"))]
+#[case::number(json!(0))]
+fn a_converse_sampling_flag_that_is_not_a_boolean_is_refused(#[case] value: Value) {
+    let document = json!({
+        "fallback_generalizations": {"rules": [{"name": "family", "pattern": "^new-", "model_info": {}}]},
+        "Test": {"litellm_provider": "bedrock_converse", "bedrock_converse_supports_sampling_params": value}
+    });
+    let problems: Vec<String> = Catalog::problems(document.to_string().as_bytes())
+        .iter()
+        .map(report)
+        .collect();
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    assert!(problems[0].contains("expected a boolean"), "{problems:#?}");
+}
