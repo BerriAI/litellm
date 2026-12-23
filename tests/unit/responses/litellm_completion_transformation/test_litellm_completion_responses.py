@@ -6470,6 +6470,47 @@ class TestHostedWebSearchReplay:
             },
         }
 
+    def test_replays_a_partial_search_whose_action_is_an_sdk_object(self) -> None:
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Search for the latest release"},
+                {
+                    "type": "web_search_call",
+                    "status": "completed",
+                    "action": ActionSearch.model_construct(type="search", queries=["litellm release"]),
+                },
+            ],
+            responses_api_request={},
+        )
+
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert json.loads(content.removeprefix("Hosted web search: ")) == {
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {"type": "search", "queries": ["litellm release"]},
+        }
+
+    def test_names_the_invalid_search_after_a_valid_one_holding_an_sdk_action(self) -> None:
+        with pytest.raises(
+            litellm.BadRequestError, match=re.escape("input[2].id: Input should be a valid string")
+        ) as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Search for the latest release"},
+                    {
+                        "type": "web_search_call",
+                        "id": "ws_ok",
+                        "status": "completed",
+                        "action": ActionSearch(type="search", query="litellm release"),
+                    },
+                    {"type": "web_search_call", "id": 42},
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.param == "input[2].id"
+
     @pytest.mark.parametrize(
         "fields",
         (
@@ -6511,8 +6552,8 @@ class TestHostedWebSearchReplay:
             ({"id": 42}, "input[1].id", "input[1].id: Input should be a valid string"),
             (
                 {"action": {"type": "find_in_page", "url": 7}},
-                "input[1].action.find_in_page.url",
-                "input[1].action.find_in_page.url: Input should be a valid string",
+                "input[1].action.url",
+                "input[1].action.url: Input should be a valid string",
             ),
         ),
         ids=("id", "nested-action-field"),

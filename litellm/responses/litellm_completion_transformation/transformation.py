@@ -30,6 +30,7 @@ from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomPara
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
 from pydantic import TypeAdapter, ValidationError
+from pydantic_core import PydanticSerializationError, to_jsonable_python
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -721,12 +722,23 @@ class _InvalidWebSearchCall(BadRequestError):
     pass
 
 
+def _validate_replayed_web_search_call(item: object) -> None:
+    try:
+        REPLAYED_WEB_SEARCH_CALL.validate_python(to_jsonable_python(item, exclude_none=True))
+    except PydanticSerializationError:
+        REPLAYED_WEB_SEARCH_CALL.validate_python(item)
+
+
+def _request_loc(loc: tuple[int | str, ...]) -> tuple[int | str, ...]:
+    return loc[:1] + loc[2:] if loc[:1] == ("action",) and len(loc) > 1 else loc
+
+
 def _invalid_web_search_call(item: object, item_path: str = "") -> _InvalidWebSearchCall | None:
     try:
-        REPLAYED_WEB_SEARCH_CALL.validate_python(item)
+        _validate_replayed_web_search_call(item)
     except ValidationError as exc:
         errors: Final = exc.errors(include_url=False, include_input=False)
-        paths: Final = [".".join(filter(None, (item_path, *map(str, error["loc"])))) for error in errors]
+        paths: Final = [".".join(filter(None, (item_path, *map(str, _request_loc(error["loc"]))))) for error in errors]
         fields: Final = (f"{path}: {error['msg']}" for path, error in zip(paths, errors, strict=True))
         return _InvalidWebSearchCall(
             message=f"Invalid web_search_call input item. {'; '.join(fields)}",
