@@ -182,6 +182,7 @@ class RustCallContext:
         data_residency: str | None,
         vertex_location: str | None,
         at: datetime,
+        completion_window: str | None = None,
     ) -> RustCallContext: ...
 
 @final
@@ -1297,18 +1298,25 @@ class RustDenial:
 
     @final
     class ModelAccess(RustDenial):
-        __match_args__: tuple[Literal["status"], Literal["detail"], Literal["internal_message"]] = (
+        __match_args__: tuple[
+            Literal["status"], Literal["detail"], Literal["internal_message"], Literal["error_type"]
+        ] = (
             "status",
             "detail",
             "internal_message",
+            "error_type",
         )
-        def __new__(cls, status: int, detail: str, internal_message: str) -> RustDenial.ModelAccess: ...
+        def __new__(
+            cls, status: int, detail: str, internal_message: str, error_type: str
+        ) -> RustDenial.ModelAccess: ...
         @property
         def status(self) -> int: ...
         @property
         def detail(self) -> str: ...
         @property
         def internal_message(self) -> str: ...
+        @property
+        def error_type(self) -> str: ...
 
     @final
     class Plain(RustDenial):
@@ -3549,8 +3557,8 @@ class RouterCoreHandle:
     def routing_context(self, model: str, routing_strategy: str | None = None) -> SelectorKey: ...
     def retire(self) -> None: ...
     # A stream that failed before content: what may still take over it, and the retry budget for
-    # a failure of `kind`: {"can_retry", "can_fall_back", "refusal_fallback", "context_window_fallback": bool,
-    # "retry_budget": int | None, "policy_applies": bool}.
+    # a failure of `kind`: {"can_retry", "can_fall_back", "refusal_fallback", "context_window_fallback",
+    # "context_window_takeover": bool, "retry_budget": int | None, "policy_applies": bool}.
     def stream_policy(
         self, request: _Document, origin: _Document, kind: str | None = None
     ) -> dict[str, bool | int | None]: ...

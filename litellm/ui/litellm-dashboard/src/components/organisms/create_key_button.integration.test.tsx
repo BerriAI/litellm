@@ -1405,6 +1405,15 @@ describe("CreateKey", () => {
 
       expect((await createdPayload()).key_type).toBe("management");
     });
+
+    it("ignores a management key type prefill for a non proxy admin", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      renderCreateKey({ autoOpenCreate: true, prefillData: { key_type: "management" } });
+
+      const keyType = await screen.findByLabelText("Key Type");
+      expect(keyType).toHaveTextContent("AI APIs");
+      expect(keyType).not.toHaveTextContent("Management");
+    });
   });
 
   describe("models dropdown team gating", () => {
@@ -1817,6 +1826,15 @@ describe("CreateKey", () => {
       const payload = await createdPayload();
       expect(payload.key_type).toBe("management");
       expect(payload.models).toStrictEqual([]);
+    });
+
+    it("disables the Management key type for a non proxy admin", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      await openModal();
+      await userEvent.click(await screen.findByLabelText("Key Type"));
+
+      expect(await screen.findByRole("option", { name: /^Management/ })).toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByRole("option", { name: /^AI APIs/ })).not.toHaveAttribute("aria-disabled", "true");
     });
   });
 

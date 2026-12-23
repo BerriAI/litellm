@@ -1523,7 +1523,6 @@ class TestFunctionCallTransformation:
                 "function": {"name": "shell", "arguments": {"command": "ls"}},
             },
             tool_call_id="call_456",
-            index=0,
         )
 
         assert json.loads(chunk["function"]["arguments"]) == {"command": "ls"}
@@ -1533,10 +1532,41 @@ class TestFunctionCallTransformation:
         chunk = LiteLLMCompletionResponsesConfig._create_tool_call_chunk(
             tool_use_definition={"id": "call_789", "type": "function", "function": {"name": "shell"}},
             tool_call_id="call_789",
-            index=0,
         )
 
-        assert chunk["function"]["arguments"] == "{}"
+        assert chunk == {
+            "id": "call_789",
+            "type": "function",
+            "function": {"name": "shell", "arguments": "{}"},
+        }
+
+    def test_replayed_function_call_tool_calls_omit_streaming_index_field(self) -> None:
+        """Outbound chat assistant tool_calls from Responses function_call items must not include streaming index."""
+        chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model="openai/gpt-4o",
+            input=[
+                {
+                    "type": "function_call",
+                    "call_id": "call_123",
+                    "name": "shell",
+                    "arguments": '{"command": "pytest"}',
+                }
+            ],
+            responses_api_request={},
+        )
+        assert chat_request["messages"] == [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_123",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": '{"command": "pytest"}'},
+                    }
+                ],
+            }
+        ]
 
     @pytest.mark.parametrize(
         ("tool_call_item", "expected_arguments"),

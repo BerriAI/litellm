@@ -159,11 +159,11 @@ from litellm.utils import (
     catalog_with_runtime_registrations,
     declares_foreign_provider,
     deployment_row_registered_alone,
-    get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
     model_cost_registration_batch,
     model_cost_registration_key,
+    potential_model_names_in_lookup_order,
     pricing_with_overrides,
 )
 
@@ -460,6 +460,10 @@ def _inherited_unset_prices(
         model_info.get(field) is not None for field in ("input_cost_per_token", "output_cost_per_token")
     )
     superseded: Final = base_fields_replaced_by(model_info)
+    replaced_cache_read_variants: Final = (
+        *(("_tokens",) if model_info.get("cache_read_input_token_cost") is not None else ()),
+        *(("_batches",) if model_info.get("cache_read_input_token_cost_batches") is not None else ()),
+    )
     modality_rates_of_set_directions: Final = tuple(
         f"{direction}_cost_per_"
         for direction in ("input", "output")
@@ -475,6 +479,9 @@ def _inherited_unset_prices(
             for field, value in backend_entry.items()
             if (
                 _is_token_rate(field)
+                and not (
+                    field.startswith("cache_read_input_token_cost_") and field.endswith(replaced_cache_read_variants)
+                )
                 and not field.startswith(modality_rates_of_set_directions)
                 and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))
             )
@@ -711,17 +718,7 @@ def _catalog_backend_keys(
     )
     if catalog_provider is None:
         return (*backend_keys, model)
-    potential_names: Final = get_potential_model_names(model, catalog_provider)
-    return (
-        *backend_keys,
-        model,
-        potential_names["split_model"],
-        potential_names["stripped_model_name"],
-        potential_names["combined_model_name"],
-        potential_names["combined_stripped_model_name"],
-        potential_names["provider_prefixed_model_name"],
-        potential_names["region_free_combined_model_name"],
-    )
+    return (*backend_keys, *potential_model_names_in_lookup_order(model, catalog_provider))
 
 
 def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object]) -> None:
@@ -1069,6 +1066,7 @@ class HostRegistry(HostModelInfo):
         self._zero_cost_cache: dict[str, bool] = {}  # mutable-ok: the auth checks write into it
         self._group_members_cache: dict[str, tuple[object, GroupMembers | None]] = {}  # mutable-ok: by model group
         self._group_counters_cache = {}
+        self._deployment_catalog_keys = {}
         # The routing cache usage reads come from; RustCore sets it to the one its Rust core writes.
         self._core_cache: DualCache = DualCache()
         # The tpm/rpm store usage reads come from; RustCore sets it to the one its Rust core writes.
@@ -1345,6 +1343,7 @@ class HostRegistry(HostModelInfo):
         self._core_cached_deployment_model_info.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self.cached_deployment_tracks_usage.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self._zero_cost_cache.clear()
+        self._deployment_catalog_keys.clear()
 
     def set_routing_groups(self, groups: Sequence[RoutingGroup]) -> None:
         """``_init_routing_groups``' registry side: the groups by name, and the caches they feed."""

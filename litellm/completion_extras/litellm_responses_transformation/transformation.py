@@ -31,6 +31,7 @@ from litellm.completion_extras.litellm_responses_transformation.history import (
     UnknownPhase,
     message_item_phase,
     output_message_text,
+    persistent_reasoning_fields,
     reasoning_input_item,
     replay_fields,
     replay_items,
@@ -65,7 +66,12 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     responses_reasoning_items_from_thinking_blocks,
     thinking_blocks_from_reasoning_items,
 )
-from litellm.litellm_core_utils.tool_fields import qualified_member_name
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    requests_persistent_reasoning,
+    with_persistent_reasoning_requirements,
+    without_persistent_reasoning_items,
+)
+from litellm.litellm_core_utils.tool_fields import drop_policy, qualified_member_name
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
     CompletionTransformationBridge,
@@ -84,6 +90,7 @@ from litellm.responses.utils import (
     FillsMissingUsageCounts,
     ResponseAPILoggingUtils,
     ResponsesAPIRequestUtils,
+    ignores_persistent_reasoning,
     normalize_responses_api_stream_options,
     opt_in_auto_reasoning_summary,
     responses_api_response_typed_where_valid,
@@ -267,6 +274,14 @@ def _extra_body_params_to_lift(optional_params: Mapping[str, object]) -> Mapping
         for key, value in extra_body.items()
         if key in _LIFTED_EXTRA_BODY_PARAMS
     }
+
+
+def _null_reasoning_replaces_persistent_effort(optional_params: Mapping[str, object]) -> bool:
+    return (
+        "reasoning" in optional_params
+        and optional_params["reasoning"] is None
+        and requests_persistent_reasoning(optional_params.get("reasoning_effort"))
+    )
 
 
 def _last_reasoning_param(optional_params: Mapping[str, object]) -> tuple[str, object] | None:
@@ -918,9 +933,11 @@ def _fold_choices_into_one(
 def _with_replay_fields(
     choice: "Choices", output_items: Sequence[object], *, completed: bool, structured_output: bool
 ) -> "Choices":
+    carried: Final = {**(choice.message.provider_specific_fields or {}), **persistent_reasoning_fields(output_items)}
+    carrying: Final = choice.message.model_copy(update={"provider_specific_fields": carried or None})
     fields: Final = {
-        **(choice.message.provider_specific_fields or {}),
-        **replay_fields(output_items, choice.message, completed=completed, first_message_only=structured_output),
+        **carried,
+        **replay_fields(output_items, carrying, completed=completed, first_message_only=structured_output),
     }
     message: Final = choice.message.model_copy(update={"provider_specific_fields": fields or None})
     return choice.model_copy(update={"message": message})
@@ -940,15 +957,16 @@ def completed_stream_history(
 ) -> dict[str, object] | None:  # mutable-ok: Delta.provider_specific_fields is typed as a dict
     items: Final = _STREAMED_OUTPUT_ITEMS.validate_python(output_payload)
     calls: Final = tuple(item for item in items if item.get("type") in ("function_call", "custom_tool_call"))
+    carried: Final = {**(tool_search_fields or {}), **persistent_reasoning_fields(items)}
     streamed_message: Final = {
         "role": "assistant",
         "content": output_message_text(items, first_message_only=structured_output),
         "tool_calls": [tool_call_dict_from_output_item(call, index) for index, call in enumerate(calls)],
         "reasoning_items": list(_reasoning_items_from_output_items(items)),
-        "provider_specific_fields": tool_search_fields,
+        "provider_specific_fields": carried or None,
     }
     fields: Final = {
-        **(tool_search_fields or {}),
+        **carried,
         **replay_fields(items, streamed_message, completed=completed, first_message_only=structured_output),
     }
     return fields or None
@@ -980,14 +998,44 @@ def requests_background_run(params: Mapping[str, object]) -> bool:
     )
 
 
+_BACKGROUND_RUN_FIELDS: Final = frozenset({"background", "background_options"})
+_BACKGROUND_OPTIONS_FIELD: Final = frozenset({"background_options"})
+
+
+def _without_fields(
+    optional_params: Mapping[str, object], fields: frozenset[str]
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    kept: Final = {key: value for key, value in optional_params.items() if key not in fields}
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+    if extra_body is None or fields.isdisjoint(extra_body):
+        return kept
+    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key not in fields}}
+
+
 def without_background(
     optional_params: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    kept: Final = {key: value for key, value in optional_params.items() if key != "background"}
-    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
-    if extra_body is None or "background" not in extra_body:
-        return kept
-    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key != "background"}}
+    return _without_fields(optional_params, _BACKGROUND_RUN_FIELDS)
+
+
+def without_dropped_background_for_responses(params: Mapping[str, object]) -> Mapping[str, object]:
+    if not drop_policy(params).drops("background"):
+        return params
+    return _without_fields(
+        params, _BACKGROUND_RUN_FIELDS if requests_background_run(params) else _BACKGROUND_OPTIONS_FIELD
+    )
+
+
+def without_dropped_background_for_chat(params: Mapping[str, object]) -> Mapping[str, object]:
+    if not drop_policy(params).drops("background"):
+        return params
+    return without_background(params)
+
+
+_DROP_BACKGROUND_HINT: Final = (
+    "To drop it, pass `additional_drop_params=['background']`, set `litellm.drop_params=True`, "
+    "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+)
 
 
 def unretrievable_background_run(
@@ -1003,9 +1051,22 @@ def unretrievable_background_run(
         llm_provider=custom_llm_provider,
         message=(
             f"LiteLLM does not support parameters: ['background'], for model={model} outside the Responses API. "
-            f"{outcome} that only the Responses API can retrieve. "
-            "To drop it, pass `additional_drop_params=['background']`, set `litellm.drop_params=True`, "
-            "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+            f"{outcome} that only the Responses API can retrieve. {_DROP_BACKGROUND_HINT}"
+        ),
+    )
+
+
+def reject_background_on_messages(model: str, params: Mapping[str, object]) -> None:
+    if not requests_background_run(params) or drop_policy(params).drops("background"):
+        return
+    provider_hint: Final = params.get("custom_llm_provider")
+    raise litellm.UnsupportedParamsError(
+        model=model,
+        llm_provider=provider_hint if isinstance(provider_hint, str) else litellm.get_llm_provider(model=model)[1],
+        message=(
+            f"/v1/messages does not support parameters: ['background'], for model={model}. "
+            "A background run answers with a response id the Anthropic Messages API has no way to retrieve. "
+            f"{_DROP_BACKGROUND_HINT}"
         ),
     )
 
@@ -1589,6 +1650,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
     def _responses_reasoning(
         self, optional_params: Mapping[str, object], model: str | None = None, custom_llm_provider: str | None = None
     ) -> Reasoning | None:
+        if _null_reasoning_replaces_persistent_effort(optional_params):
+            return None
         match _last_reasoning_param(optional_params):
             case ("reasoning_effort", reasoning_effort):
                 return self.map_reasoning_effort(reasoning_effort, model, custom_llm_provider)
@@ -1697,6 +1760,9 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         base_model: Final = litellm_params.get("base_model")
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
         named_models: Final = (model, base_model) if isinstance(base_model, str) and base_model else (model,)
+        supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
+            provider == LlmProviders.BEDROCK.value and litellm.BedrockOpenAIResponsesConfig.supports_model(model)
+        )
         supports_prompt_cache_breakpoint: Final = any(
             supports_openai_prompt_cache_breakpoint(name, provider, model_info) for name in named_models
         )
@@ -1722,7 +1788,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             target_trims_breakpoints=drops_unsupported_params(litellm_params.get("drop_params")),
             keep_prompt_cache_breakpoints=supports_prompt_cache_breakpoint,
             keep_system_order=marked_a_system_string,
-            preserve_system_instructions=preserve_system_instructions or provider not in _SYSTEM_INPUT_PROVIDERS,
+            preserve_system_instructions=preserve_system_instructions or not supports_system_input,
             replay_tool_search=_requests_tool_search(cast(object, optional_params)),  # cast-ok: upcast
             include_namespace=True,
             replay_openai_history=replays_responses_history(provider),
@@ -1798,7 +1864,13 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         if headers:
             request_data["extra_headers"] = headers
 
-        return dict(with_long_instructions_in_input(request_data))
+        return dict(
+            with_long_instructions_in_input(
+                without_persistent_reasoning_items(request_data)
+                if ignores_persistent_reasoning(model, provider)
+                else with_persistent_reasoning_requirements(request_data)
+            )
+        )
 
     @staticmethod
     def _convert_response_output_to_choices(

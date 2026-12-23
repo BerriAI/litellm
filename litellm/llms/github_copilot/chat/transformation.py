@@ -28,6 +28,7 @@ from ..common_utils import (
     GetAccessTokenError,
     get_copilot_default_headers,
     pin_session_authorization,
+    with_caller_headers,
 )
 from ..per_user_auth import require_github_copilot_user_session
 from ..usage import chat_usage_with_copilot_cache
@@ -192,7 +193,7 @@ class GithubCopilotConfig(OpenAIConfig):
             cast("dict[str, object]", litellm_params)  # cast-ok: litellm_params arrives as an untyped request dict
         )
         session_token: Final = user_session.token if user_session is not None else None
-        validated_headers: Final = {**self._copilot_headers(session_token), **parent_headers}
+        validated_headers: Final = with_caller_headers(self._copilot_headers(session_token), parent_headers)
         if user_session is not None:
             # the caller's stored session token wins unconditionally, even over a
             # caller-supplied api_key or the parent's placeholder Authorization
