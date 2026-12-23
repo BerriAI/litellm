@@ -2129,6 +2129,36 @@ async fn an_order_chain_ending_on_a_filtered_out_tier_raises_the_deployment_fail
     }));
 }
 
+/// The chain ends on the `backup` group, not an order tier, so its empty answer stays the error.
+#[tokio::test]
+async fn an_order_chain_ending_on_a_filtered_out_fallback_group_raises_its_empty_answer() {
+    let host = Arc::new(ScriptedHost {
+        untagged_ids: &["p2", "b1"],
+        ..ScriptedHost::failing("primary", vec![failure(FailureKind::Authentication, 401)])
+    });
+    let router = router(
+        tiers(true),
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+
+    let refused = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                filter_tags: true,
+                ..request()
+            },
+        )
+        .await;
+
+    assert!(
+        matches!(refused, Err(Error::NoHealthyDeployments { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(host.selected(), ["p1"]);
+}
+
 #[rstest]
 #[case::context_window_skips_it(context_window(), "backup")]
 #[case::a_rate_limit_takes_it(failure(FailureKind::RateLimit, 429), "primary")]

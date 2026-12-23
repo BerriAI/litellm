@@ -654,8 +654,9 @@ impl<H: RouterHost> Call<'_, H> {
         // window or content policy error stays the one the caller sees, and so does a refusal with
         // its own status that the host raised while picking (a routing filter's, with its headers)
         // when no tier of the chain reached a deployment and the last one had none to try. A
-        // deployment's own answer stays too when the last tier had none to try and none of its
-        // deployments is cooling down, since no wait makes that tier serve the request.
+        // deployment's own answer stays too when the chain ends on an order tier that had none to try
+        // and none of its deployments is cooling down, since no wait makes that tier serve the
+        // request.
         let refused_before_any_attempt = raised_while_picking
             && !level.chain.reached_a_deployment
             && matches!(&error, Error::Attempt { failure, .. } if failure.status.is_some());
@@ -664,7 +665,10 @@ impl<H: RouterHost> Call<'_, H> {
         let keeps_original = (last_tier_was_empty
             && (refused_before_any_attempt
                 || (failed_on_a_deployment
-                    && !self.is_cooling_down(&level, last_tier.as_ref()).await)))
+                    && match &last_tier {
+                        Some(tier) => !self.is_cooling_down(&level, tier).await,
+                        None => false,
+                    })))
             || retried_failure(&error).is_some_and(|failure| {
                 failure.is_a("ContextWindowExceededError")
                     || failure.is_a("ContentPolicyViolationError")
@@ -679,10 +683,7 @@ impl<H: RouterHost> Call<'_, H> {
 
     /// Whether a deployment of the order tier is cooling down, so a later try of the same request
     /// can find it.
-    async fn is_cooling_down(&self, level: &Level<'_>, tier: Option<&(String, i64)>) -> bool {
-        let Some((group, order)) = tier else {
-            return false;
-        };
+    async fn is_cooling_down(&self, level: &Level<'_>, (group, order): &(String, i64)) -> bool {
         let listing_team = level.request.listing_team_id.as_deref();
         let members: Vec<_> = group_members(level.snapshot, group, listing_team)
             .into_iter()
