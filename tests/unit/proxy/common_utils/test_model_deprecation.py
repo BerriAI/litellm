@@ -753,3 +753,66 @@ class TestRecommendationSources:
         assert info.successor_model == "b-next"
         assert info.successor_model_source == "model_cost_map"
         assert info.deprecation_source == "https://provider.example/b"
+
+    @pytest.mark.parametrize(
+        ("rows", "expected"),
+        (
+            pytest.param({"next": {"deprecation_date": "2026-05-31"}}, None, id="retired-with-nothing-after-it"),
+            pytest.param({"next": {"deprecation_date": "2026-06-01"}}, "next", id="last-day-is-still-live"),
+            pytest.param({"next": {}}, "next", id="no-date"),
+            pytest.param({}, "next", id="not-in-the-cost-map"),
+            pytest.param(
+                {
+                    "next": {"deprecation_date": "2026-02-01", "successor_model": "later"},
+                    "later": {"deprecation_date": "2026-03-01", "successor_model": "live"},
+                    "live": {"deprecation_date": "2027-01-01"},
+                },
+                "live",
+                id="two-retired-in-a-row",
+            ),
+            pytest.param(
+                {"next": {"deprecation_date": "2026-02-01", "successor_model": "old"}},
+                None,
+                id="leads-back-to-the-deprecated-model",
+            ),
+            pytest.param(
+                {
+                    "next": {"deprecation_date": "2026-02-01", "successor_model": "later"},
+                    "later": {"deprecation_date": "2026-03-01", "successor_model": "next"},
+                },
+                None,
+                id="retired-models-name-each-other",
+            ),
+        ),
+    )
+    def test_should_not_recommend_a_cost_map_successor_that_has_already_retired(
+        self, monkeypatch: pytest.MonkeyPatch, rows: Mapping[str, Mapping[str, str]], expected: str | None
+    ) -> None:
+        monkeypatch.setattr(
+            litellm, "model_cost", {"old": {"deprecation_date": "2026-06-10", "successor_model": "next"}, **rows}
+        )
+        router: Final = _make_router(
+            [{"model_name": "support", "litellm_params": {"model": "openai/old"}, "model_info": {}}]
+        )
+        info: Final = collect_model_deprecations(llm_router=router, today=date(2026, 6, 1)).imminent[0]
+        assert info.successor_model == expected
+        assert info.successor_model_source == ("model_cost_map" if expected is not None else None)
+
+    def test_should_keep_a_configured_successor_even_when_it_has_retired(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            litellm,
+            "model_cost",
+            {"old": {"deprecation_date": "2026-06-10"}, "my-pick": {"deprecation_date": "2026-01-01"}},
+        )
+        router: Final = _make_router(
+            [
+                {
+                    "model_name": "support",
+                    "litellm_params": {"model": "openai/old"},
+                    "model_info": {"successor_model": "my-pick"},
+                }
+            ]
+        )
+        info: Final = collect_model_deprecations(llm_router=router, today=date(2026, 6, 1)).imminent[0]
+        assert info.successor_model == "my-pick"
+        assert info.successor_model_source == "deployment_config"
