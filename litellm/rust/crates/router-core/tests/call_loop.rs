@@ -2100,47 +2100,23 @@ async fn an_order_chain_ending_on_an_empty_tier_raises_by_whether_a_deployment_w
 }
 
 /// A routing filter leaves order 2 of `primary` nothing to try, and none of it is cooling down.
+/// The deployment's 401 stays the error only when the chain ends on that order tier.
+#[rstest]
+#[case::ending_on_the_order_tier_keeps_the_deployment_failure(json!({"num_retries": 0}), Some(401))]
+#[case::ending_on_a_fallback_group_keeps_its_empty_answer(
+    json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+    None
+)]
 #[tokio::test]
-async fn an_order_chain_ending_on_a_filtered_out_tier_raises_the_deployment_failure() {
-    let host = Arc::new(ScriptedHost {
-        untagged_ids: &["p2"],
-        ..ScriptedHost::failing("primary", vec![failure(FailureKind::Authentication, 401)])
-    });
-    let router = router(tiers(true), json!({"num_retries": 0}), host.clone());
-
-    let refused = router
-        .call(
-            Op::from("acompletion"),
-            RouterRequest {
-                filter_tags: true,
-                ..request()
-            },
-        )
-        .await;
-
-    assert!(
-        matches!(&refused, Err(Error::Attempt { failure: failed, .. }) if failed.status == Some(401)),
-        "{refused:?}"
-    );
-    assert_eq!(host.selected(), ["p1"]);
-    assert!(host.events.lock().contains(&RouterEvent::OrderChainFailed {
-        level: 0,
-        last_hop: false
-    }));
-}
-
-/// The chain ends on the `backup` group, not an order tier, so its empty answer stays the error.
-#[tokio::test]
-async fn an_order_chain_ending_on_a_filtered_out_fallback_group_raises_its_empty_answer() {
+async fn an_order_chain_past_a_filtered_out_tier_raises_by_where_it_ends(
+    #[case] dynamic: serde_json::Value,
+    #[case] kept_status: Option<u16>,
+) {
     let host = Arc::new(ScriptedHost {
         untagged_ids: &["p2", "b1"],
         ..ScriptedHost::failing("primary", vec![failure(FailureKind::Authentication, 401)])
     });
-    let router = router(
-        tiers(true),
-        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
-        host.clone(),
-    );
+    let router = router(tiers(true), dynamic, host.clone());
 
     let refused = router
         .call(
@@ -2152,11 +2128,19 @@ async fn an_order_chain_ending_on_a_filtered_out_fallback_group_raises_its_empty
         )
         .await;
 
-    assert!(
-        matches!(refused, Err(Error::NoHealthyDeployments { .. })),
-        "{refused:?}"
-    );
+    let raised_status = match &refused {
+        Err(Error::Attempt {
+            failure: failed, ..
+        }) => failed.status,
+        Err(Error::NoHealthyDeployments { .. }) => None,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(raised_status, kept_status, "{refused:?}");
     assert_eq!(host.selected(), ["p1"]);
+    assert!(host.events.lock().contains(&RouterEvent::OrderChainFailed {
+        level: 0,
+        last_hop: kept_status.is_none()
+    }));
 }
 
 #[rstest]
