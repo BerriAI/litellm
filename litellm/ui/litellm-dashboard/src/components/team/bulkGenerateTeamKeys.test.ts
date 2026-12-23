@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { bulkGenerateKeysSchema } from "./bulk-generate-keys-form/schema";
 import {
   buildBulkGenerateKeysRequest,
   buildCreatedKeysCsv,
   EMPTY_BULK_GENERATE_KEYS_FORM,
   keysNotEmailed,
   memberIdsWithoutEmail,
-  validateBulkGenerateKeysForm,
 } from "./bulkGenerateTeamKeys";
 
 describe("buildBulkGenerateKeysRequest", () => {
@@ -41,13 +41,18 @@ describe("buildBulkGenerateKeysRequest", () => {
   });
 });
 
-describe("validateBulkGenerateKeysForm", () => {
+const schemaErrors = (values: typeof EMPTY_BULK_GENERATE_KEYS_FORM) => {
+  const result = bulkGenerateKeysSchema.safeParse(values);
+  return result.success ? [] : result.error.issues.map((issue) => issue.message);
+};
+
+describe("bulkGenerateKeysSchema", () => {
   it("accepts an untouched form", () => {
-    expect(validateBulkGenerateKeysForm(EMPTY_BULK_GENERATE_KEYS_FORM)).toEqual([]);
+    expect(schemaErrors(EMPTY_BULK_GENERATE_KEYS_FORM)).toEqual([]);
   });
 
   it("rejects an alias pattern that would give every member the same alias", () => {
-    expect(validateBulkGenerateKeysForm({ ...EMPTY_BULK_GENERATE_KEYS_FORM, keyAliasTemplate: "team-key" })).toEqual([
+    expect(schemaErrors({ ...EMPTY_BULK_GENERATE_KEYS_FORM, keyAliasTemplate: "team-key" })).toEqual([
       "aliasNeedsUserId",
     ]);
   });
@@ -55,13 +60,13 @@ describe("validateBulkGenerateKeysForm", () => {
   it("rejects negative, fractional and non-numeric limits", () => {
     const invalid = { ...EMPTY_BULK_GENERATE_KEYS_FORM, maxBudget: "-1", tpmLimit: "1.5", rpmLimit: "abc" };
 
-    expect(validateBulkGenerateKeysForm(invalid)).toEqual(["invalidBudget", "invalidTpm", "invalidRpm"]);
+    expect(schemaErrors(invalid)).toEqual(["invalidBudget", "invalidTpm", "invalidRpm"]);
   });
 
   it("accepts a fractional budget and zero limits", () => {
     const valid = { ...EMPTY_BULK_GENERATE_KEYS_FORM, maxBudget: "0.5", tpmLimit: "0", rpmLimit: "0" };
 
-    expect(validateBulkGenerateKeysForm(valid)).toEqual([]);
+    expect(schemaErrors(valid)).toEqual([]);
   });
 });
 

@@ -26,10 +26,15 @@ test.describe("Proxy Admin - Team bulk forms", () => {
   test.use({ storageState: ADMIN_STORAGE_PATH });
 
   const createdTeams: string[] = [];
+  const createdUsers = new Set<string>();
 
   test.afterEach(async ({ request }) => {
     for (const teamId of createdTeams.splice(0)) {
       await request.post("/team/delete", { headers: auth(), data: { team_ids: [teamId] } });
+    }
+    if (createdUsers.size > 0) {
+      await request.post("/user/delete", { headers: auth(), data: { user_ids: [...createdUsers] } });
+      createdUsers.clear();
     }
   });
 
@@ -70,11 +75,19 @@ test.describe("Proxy Admin - Team bulk forms", () => {
       .poll(
         async () => {
           const info = await teamInfo(page, teamId);
-          return info.team_info.members_with_roles.filter(
+          const added = info.team_info.members_with_roles.filter(
             (m) => m.user_email === emailA || m.user_email === emailB,
-          ).length;
+          );
+          for (const member of added) {
+            if (member.user_id) createdUsers.add(member.user_id);
+          }
+          const budgets = added.map((member) => {
+            const membership = info.team_memberships.find((m) => m.user_id === member.user_id);
+            return membership?.litellm_budget_table?.max_budget ?? null;
+          });
+          return budgets.filter((b) => b === 40).length;
         },
-        { message: "bulk-added members never appeared in /team/info", timeout: 20_000 },
+        { message: "bulk-added members with budget 40 never appeared in /team/info", timeout: 20_000 },
       )
       .toBe(2);
 
