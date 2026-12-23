@@ -6027,7 +6027,11 @@ def _created_batch(batch_id: str, hidden_params: Mapping[str, object]) -> "LiteL
 
 
 _CANCEL_ERRORS: Final = MappingProxyType(
-    {409: "Batch state changed while cancelling, please retry", 400: "Batch cannot be cancelled"}
+    {
+        409: "Batch state changed while cancelling, please retry",
+        400: "Batch cannot be cancelled",
+        504: "Gateway timeout",
+    }
 )
 
 
@@ -6143,12 +6147,16 @@ async def test_post_call_batch_create_cancels_the_provider_batch_when_its_row_ca
             (409, 200),
             "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
         ),
+        (
+            (504, 200),
+            "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+        ),
         ((409, 409), _NOT_CANCELLED_FOR_A_USER),
     ],
-    ids=["conflict-then-cancelled", "conflict-twice"],
+    ids=["conflict-then-cancelled", "gateway-timeout-then-cancelled", "conflict-twice"],
 )
 @respx.mock
-async def test_post_call_batch_create_sends_the_cancel_once_more_when_the_provider_answers_a_conflict(
+async def test_post_call_batch_create_sends_the_cancel_once_more_when_the_provider_answers_a_transient_error(
     cancel_answers: tuple[int, int], expected_message: str
 ):
     pauses: Final[list[float]] = []  # mutable-ok: records the injected sleep calls
@@ -6167,6 +6175,50 @@ async def test_post_call_batch_create_sends_the_cancel_once_more_when_the_provid
     )
 
     assert (cancel_route.call_count, len(pauses), client_error.message) == (2, 1, expected_message)
+
+
+class _RouterWhoseCancelAnswers:
+    def __init__(self, *answers: Exception | None) -> None:
+        self._answers: Final = iter(answers)
+        self.cancel_calls: int = 0
+
+    async def acancel_batch(self, **_: object) -> None:
+        self.cancel_calls += 1
+        answer: Final = next(self._answers)
+        if answer is not None:
+            raise answer
+
+
+def _bedrock_conflict() -> Exception:
+    from botocore.exceptions import ClientError
+
+    return ClientError(
+        {
+            "Error": {"Code": "ConflictException", "Message": "The job is not in a state that can be stopped"},
+            "ResponseMetadata": {"HTTPStatusCode": 409},
+        },
+        "StopModelInvocationJob",
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_call_batch_create_sends_the_cancel_once_more_when_bedrock_answers_a_conflict():
+    async def _no_pause(_: float) -> None:
+        return None
+
+    router: Final = _RouterWhoseCancelAnswers(_bedrock_conflict(), None)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        router,
+        RAW_PROVIDER_BATCH_ID,
+        _MANAGED_INPUT_FILE_BATCH,
+        managed_files=_managed_files_whose_batch_writes_fail(sleep=_no_pause),
+    )
+
+    assert (router.cancel_calls, client_error.message) == (
+        2,
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+    )
 
 
 @pytest.mark.asyncio

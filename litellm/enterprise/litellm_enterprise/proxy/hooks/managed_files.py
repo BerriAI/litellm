@@ -468,8 +468,9 @@ _UNSAVED_BATCH_NOT_CANCELLED_MESSAGE: Final = (
 )
 
 
-_CANCEL_CONFLICT_STATUS: Final = 409
-_CANCEL_CONFLICT_RETRY_SECONDS: Final = 1.0
+_CANCEL_RETRY_STATUSES: Final = frozenset({408, 409, 429})
+_FIRST_SERVER_ERROR_STATUS: Final = 500
+_CANCEL_RETRY_SECONDS: Final = 1.0
 
 
 class _UnsavedBatchError(Exception):
@@ -613,9 +614,16 @@ async def _send_cancel(
     return None
 
 
-def _provider_reports_a_conflict(error: Exception) -> bool:
+def _aws_status_code(error: Exception) -> object:
+    response: Final = as_str_mapping(getattr(error, "response", None))
+    metadata: Final = None if response is None else as_str_mapping(response.get("ResponseMetadata"))
+    return None if metadata is None else metadata.get("HTTPStatusCode")
+
+
+def _provider_asks_for_a_retry(error: Exception) -> bool:
     status_code: Final[object] = getattr(error, "status_code", None)
-    return status_code == _CANCEL_CONFLICT_STATUS
+    answered: Final = status_code if isinstance(status_code, int) else _aws_status_code(error)
+    return isinstance(answered, int) and (answered in _CANCEL_RETRY_STATUSES or answered >= _FIRST_SERVER_ERROR_STATUS)
 
 
 async def _cancel_unsaved_batch(
@@ -628,9 +636,9 @@ async def _cancel_unsaved_batch(
     try:
         return await _send_cancel(batch, llm_router, user_api_key_dict, data)
     except Exception as error:  # noqa: BLE001  # the 500 reports a failed cancel, never raises it over the save error
-        if not _provider_reports_a_conflict(error):
+        if not _provider_asks_for_a_retry(error):
             return str(error)
-    await sleep(_CANCEL_CONFLICT_RETRY_SECONDS)
+    await sleep(_CANCEL_RETRY_SECONDS)
     try:
         return await _send_cancel(batch, llm_router, user_api_key_dict, data)
     except Exception as error:  # noqa: BLE001  # the 500 reports a failed cancel, never raises it over the save error
