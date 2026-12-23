@@ -280,6 +280,22 @@ def _base64_decoded_byte_count(data: str) -> int:
     return max(len(data) * 3 // 4 - padding, 0)
 
 
+def _output_item_done_events(events: Sequence[OpenAIRealtimeEvents]) -> Sequence[OpenAIRealtimeOutputItemDone]:
+    return [
+        cast(OpenAIRealtimeOutputItemDone, event)  # cast-ok: the type literal discriminates the union
+        for event in events
+        if event["type"] == "response.output_item.done"
+    ]
+
+
+def _output_items_after_last_done(events: Sequence[OpenAIRealtimeEvents]) -> Sequence[OpenAIRealtimeOutputItemDone]:
+    """Items emitted after the last response.done in ``events`` belong to the response still open."""
+    last_done: Final = max(
+        (index for index, event in enumerate(events) if event["type"] == "response.done"), default=-1
+    )
+    return _output_item_done_events(events[last_done + 1 :])
+
+
 _JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -352,6 +368,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         super().__init__()
         self.drop_params = drop_params
         self._tool_call_id_to_name: OrderedDict[str, str] = OrderedDict()
+        # output items produced since the previous response.done (Gemini lists none)
+        self._pending_output_items: tuple[OpenAIRealtimeOutputItemDone, ...] = ()
         # Gemini Live sometimes emits usageMetadata in a standalone frame between
         # turns; buffer it here so the next response.done carries the token counts.
         self._pending_usage_metadata: Mapping[str, object] | None = None
@@ -1571,7 +1589,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             message=BidiGenerateContentServerMessage(),
             current_response_id=response_id,
             current_conversation_id=realtime_response_transform_input["current_conversation_id"],
-            output_items=None,
+            output_items=list(self._take_output_items(closed_item_events)) or None,
             session_configuration_request=realtime_response_transform_input["session_configuration_request"],
             cancel_reason="client_cancelled",
         )
@@ -1637,6 +1655,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if self._in_progress_response_id is not None and not self._held_answer_started:
             self._user_turn_in_thinking_pause = True
 
+    def _take_output_items(self, events: Sequence[OpenAIRealtimeEvents]) -> tuple[OpenAIRealtimeOutputItemDone, ...]:
+        """The open response's items: those of earlier frames plus those emitted since the last response.done."""
+        output_items: Final = (*self._pending_output_items, *_output_items_after_last_done(events))
+        self._pending_output_items = ()
+        return output_items
+
     def _held_response_done_for_new_user_turn(
         self,
         frame: Mapping[str, object],
@@ -1655,7 +1679,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             message=BidiGenerateContentServerMessage(),
             current_response_id=held_response_id,
             current_conversation_id=current_conversation_id,
-            output_items=None,
+            output_items=list(self._take_output_items(())) or None,
             session_configuration_request=session_configuration_request,
         )
 
@@ -2398,18 +2422,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                         object="realtime.response",
                         status="completed",
                         status_details=None,
-                        output=[
-                            {
-                                "id": te["item_id"],
-                                "object": "realtime.item",
-                                "type": "function_call",
-                                "status": "completed",
-                                "call_id": te["call_id"],
-                                "name": te["name"],
-                                "arguments": te["arguments"],
-                            }
-                            for te in tool_call_events
-                        ],
+                        # a line spoken before the call is part of this response too
+                        output=[output_item["item"] for output_item in self._take_output_items(returned_message)],
                         conversation_id=current_conversation_id,
                         modalities=tool_call_modalities,
                         usage=_tool_usage_dict,
@@ -2469,12 +2483,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     current_output_item_id = None
                     server_content_handled = True
                     continue
+                done_output_items = self._take_output_items(returned_message)
                 transformed_response_done_event = self.transform_response_done_event(
                     message=BidiGenerateContentServerMessage(**json_message),
                     current_response_id=current_response_id,
                     current_conversation_id=current_conversation_id,
                     session_configuration_request=session_configuration_request,
-                    output_items=None,
+                    output_items=list(done_output_items) or None,
                     cancel_reason="turn_detected" if turn_cancelled else None,
                 )
                 self._cancelled_response_id = None
@@ -2545,6 +2560,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             transformed_message=returned_message,
             current_delta_chunks=current_delta_chunks,
         )
+        self._pending_output_items = (*self._pending_output_items, *_output_items_after_last_done(returned_message))
         current_item_chunks = self.update_current_item_chunks(
             transformed_message=returned_message,
             current_item_chunks=current_item_chunks,

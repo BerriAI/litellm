@@ -9132,6 +9132,7 @@ async def test_response_cancel_ends_the_gemini_live_response_and_stops_its_audio
         "cancelled",
         {"type": "cancelled", "reason": "client_cancelled"},
     ), cancelled
+    assert [item["id"] for item in cancelled["output"]] == [cancel_events[2]["item"]["id"]], cancelled
 
     generation_complete: Final = json.dumps({"serverContent": {"generationComplete": True}})
     await _relay_gemini_frames(
@@ -9173,6 +9174,8 @@ async def test_response_cancel_ends_the_gemini_live_response_and_stops_its_audio
         "completed",
         100,
     ), next_done
+    # the cancelled response's item is not listed again by the next response.done
+    assert [item["id"] for item in next_done["output"]] == [next_turn[-2]["item"]["id"]], next_done
 
 
 @pytest.mark.asyncio
