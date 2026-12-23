@@ -5226,6 +5226,144 @@
     "completion": 0.0,
     "total": 0.0
    }
+  },
+  {
+   "kind": "search",
+   "name": "tavily_advanced_depth",
+   "row_key": "tavily/search",
+   "row": {
+    "input_cost_per_query": 0.008,
+    "litellm_provider": "tavily",
+    "mode": "search"
+   },
+   "provider": "tavily",
+   "queries": 3,
+   "max_results": null,
+   "mode": "advanced",
+   "extra_rows": {
+    "tavily/search-advanced": {
+     "input_cost_per_query": 0.016,
+     "litellm_provider": "tavily",
+     "mode": "search"
+    }
+   },
+   "expected": {
+    "prompt": 0.048,
+    "completion": 0.0,
+    "total": 0.048
+   }
+  },
+  {
+   "kind": "search",
+   "name": "tavily_unpriced_depth",
+   "row_key": "tavily/search",
+   "row": {
+    "input_cost_per_query": 0.008,
+    "litellm_provider": "tavily",
+    "mode": "search"
+   },
+   "provider": "tavily",
+   "queries": 3,
+   "max_results": null,
+   "mode": "ultra",
+   "extra_rows": {
+    "tavily/search-advanced": {
+     "input_cost_per_query": 0.016,
+     "litellm_provider": "tavily",
+     "mode": "search"
+    }
+   },
+   "expected": {
+    "prompt": 0.024,
+    "completion": 0.0,
+    "total": 0.024
+   }
+  },
+  {
+   "kind": "search",
+   "name": "linkup_deep",
+   "row_key": "linkup/search",
+   "row": {
+    "input_cost_per_query": 0.00587,
+    "litellm_provider": "linkup",
+    "mode": "search"
+   },
+   "provider": "linkup",
+   "queries": 3,
+   "max_results": null,
+   "mode": "deep",
+   "extra_rows": {
+    "linkup/search-deep": {
+     "input_cost_per_query": 0.05867,
+     "litellm_provider": "linkup",
+     "mode": "search"
+    }
+   },
+   "expected": {
+    "prompt": 0.17601,
+    "completion": 0.0,
+    "total": 0.17601
+   }
+  },
+  {
+   "kind": "search",
+   "name": "seltz_tier_is_trimmed_and_lowercased",
+   "row_key": "seltz/search",
+   "row": {
+    "input_cost_per_query": 0.005,
+    "litellm_provider": "seltz",
+    "mode": "search",
+    "source": "https://docs.seltz.ai/pricing",
+    "metadata": {
+     "notes": "Seltz POST /v1/search Pro tier, the default when tier is omitted. $5 per 1,000 searches. https://docs.seltz.ai/pricing"
+    }
+   },
+   "provider": "seltz",
+   "queries": 3,
+   "max_results": null,
+   "mode": " Base ",
+   "extra_rows": {
+    "seltz/search-base": {
+     "input_cost_per_query": 0.003,
+     "litellm_provider": "seltz",
+     "mode": "search",
+     "source": "https://docs.seltz.ai/pricing",
+     "metadata": {
+      "notes": "Seltz POST /v1/search Base tier. $3 per 1,000 searches. https://docs.seltz.ai/pricing"
+     }
+    }
+   },
+   "expected": {
+    "prompt": 0.009000000000000001,
+    "completion": 0.0,
+    "total": 0.009000000000000001
+   }
+  },
+  {
+   "kind": "search",
+   "name": "mode_on_a_named_model_is_ignored",
+   "row_key": "tavily/search-advanced",
+   "row": {
+    "input_cost_per_query": 0.016,
+    "litellm_provider": "tavily",
+    "mode": "search"
+   },
+   "provider": "tavily",
+   "queries": 3,
+   "max_results": null,
+   "mode": "basic",
+   "extra_rows": {
+    "tavily/search": {
+     "input_cost_per_query": 0.008,
+     "litellm_provider": "tavily",
+     "mode": "search"
+    }
+   },
+   "expected": {
+    "prompt": 0.048,
+    "completion": 0.0,
+    "total": 0.048
+   }
   }
  ]
 }

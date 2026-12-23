@@ -118,6 +118,7 @@ mod parity {
             })),
             "search" => PriceQuery::Search(Box::new(SearchQuery {
                 header,
+                mode: case["mode"].as_str().map(Into::into),
                 queries: case["queries"].as_u64().unwrap(),
                 max_results: case["max_results"].as_u64(),
                 additional_results: 0,
@@ -406,6 +407,14 @@ mod parity {
             }
             None => (TestSource::default(), Vec::new()),
         };
+        let source = case
+            .get("extra_rows")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .fold(source, |source, (key, row)| {
+                source.and_row(key, fixture_row(row))
+            });
         let (source, header) = match case.get("deployment_row").filter(|row| row.is_object()) {
             Some(row) => (
                 source.and_row("deployment", fixture_row(row)),
@@ -457,6 +466,14 @@ mod parity {
     #[case::search_tiered_second_tier("search", "tiered_second_tier")]
     #[case::search_tiered_past_every_tier("search", "tiered_past_every_tier")]
     #[case::search_tiered_zero_results("search", "tiered_zero_results")]
+    #[case::search_tavily_advanced_depth("search", "tavily_advanced_depth")]
+    #[case::search_tavily_unpriced_depth("search", "tavily_unpriced_depth")]
+    #[case::search_linkup_deep("search", "linkup_deep")]
+    #[case::search_seltz_tier_is_trimmed_and_lowercased(
+        "search",
+        "seltz_tier_is_trimmed_and_lowercased"
+    )]
+    #[case::search_mode_on_a_named_model_is_ignored("search", "mode_on_a_named_model_is_ignored")]
     #[case::rerank_search_units("rerank", "search_units")]
     #[case::rerank_search_units_and_tokens("rerank", "search_units_and_tokens")]
     #[case::rerank_no_billed_units("rerank", "no_billed_units")]

@@ -1,8 +1,9 @@
 //! The `search` kind, a port of `search_cost` (`litellm/cost/search/calculator.py`) and the Parallel AI rule
 //! beside it. A call bills its queries at the row's query rate, or at the tier the requested result count picks
 //! when the row lists `tiered_pricing`, plus results past the included ones at `cost_per_additional_result`.
-//! Which row a search mode names (Tavily `search_depth`, Linkup `depth`, Parallel AI `mode`) is the caller's
-//! candidate order
+//! A search mode (Tavily `search_depth`, Linkup `depth`, Seltz `tier`) moves the provider's generic `search`
+//! candidate to the row priced for that mode, as `_pricing_model` does. Which row a Parallel AI `mode` names is
+//! the caller's candidate order
 
 use std::num::NonZeroU64;
 
@@ -10,9 +11,9 @@ use crate::metered::{self, Billed, Charge};
 use crate::money::UnitPrice;
 use crate::price::{Feature, InputUnit, Meter, Prices};
 use crate::priced::Quantity;
-use crate::query::{Header, Kind};
+use crate::query::{Candidate, Header, Kind};
 use crate::receipt::PriceOutcome;
-use crate::row::RowSource;
+use crate::row::{Provenance, RowSource};
 
 const QUERY: Meter = Meter::Input(InputUnit::Query { over_results: None });
 const ADDITIONAL_RESULT: Meter = Meter::Feature(Feature::AdditionalResult);
@@ -35,13 +36,68 @@ pub struct SearchQuery {
     /// The deployment's `input_cost_per_query`, which wins over every row
     #[cfg_attr(feature = "serde", serde(default))]
     pub configured_cost_per_query: Option<UnitPrice>,
+    /// The mode the request asked for, or the depth Tavily picked when the request named none
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mode: Option<Box<str>>,
+}
+
+/// `_pricing_model`: the generic `<provider>/search` name becomes `<provider>/search-<mode>` when that row exists,
+/// unless the generic row was registered at runtime and the mode row was not
+fn mode_candidate<S: RowSource>(
+    source: &S,
+    candidate: &Candidate,
+    mode: &str,
+) -> Option<Candidate> {
+    let provider = candidate.provider.to_string();
+    if !["tavily", "linkup", "seltz"].contains(&provider.as_str()) {
+        return None;
+    }
+    let generic = format!("{provider}/search");
+    if *candidate.model != *generic && *candidate.model != *format!("{provider}/{generic}") {
+        return None;
+    }
+    let mode = match provider.as_str() {
+        "seltz" => mode.trim().to_lowercase(),
+        _ => mode.to_owned(),
+    };
+    let moded = Candidate {
+        model: format!("{generic}-{mode}").into(),
+        provider: candidate.provider.clone(),
+    };
+    let registered = |candidate: &Candidate| {
+        source
+            .resolve(candidate)
+            .map(|at| at.provenance == Provenance::Registered)
+    };
+    let mode_registered = registered(&moded)?;
+    let generic_registered = registered(&Candidate {
+        model: generic.into(),
+        provider: candidate.provider.clone(),
+    })
+    .unwrap_or(false);
+    (!generic_registered || mode_registered).then_some(moded)
 }
 
 pub(crate) fn price<S: RowSource>(source: &S, query: &SearchQuery) -> PriceOutcome {
     if let Some(rate) = query.configured_cost_per_query {
         return metered::stated(source, &query.header, rate * Quantity::Count(query.queries));
     }
-    metered::price(source, &query.header, Kind::Search, |prices, _| {
+    let header = Header {
+        candidates: query
+            .header
+            .candidates
+            .iter()
+            .map(|candidate| {
+                query
+                    .mode
+                    .as_deref()
+                    .and_then(|mode| mode_candidate(source, candidate, mode))
+                    .unwrap_or_else(|| candidate.clone())
+            })
+            .collect(),
+        ..query.header.clone()
+    };
+    metered::price(source, &header, Kind::Search, |prices, _| {
         let meter = tier(prices, query.max_results.unwrap_or(DEFAULT_MAX_RESULTS)).unwrap_or(QUERY);
         Billed::Charges(
             [
@@ -86,6 +142,7 @@ fn tier(prices: &Prices, max_results: u64) -> Option<Meter> {
 
 #[cfg(test)]
 mod tests {
+    use crate::row::Provenance;
     use std::num::NonZeroU64;
 
     use rstest::rstest;
@@ -116,6 +173,7 @@ mod tests {
             max_results,
             additional_results,
             configured_cost_per_query: None,
+            mode: None,
         }
     }
 
@@ -165,6 +223,30 @@ mod tests {
             ..query(2, None, 0)
         };
         assert_eq!(total_of(price(&source, &configured)), 1.0);
+    }
+
+    #[rstest]
+    #[case::neither_registered(Provenance::Catalog, Provenance::Catalog, 4.0)]
+    #[case::only_the_generic_row_registered(Provenance::Registered, Provenance::Catalog, 1.0)]
+    #[case::both_registered(Provenance::Registered, Provenance::Registered, 4.0)]
+    fn a_runtime_price_on_the_generic_row_holds_until_the_mode_row_is_registered(
+        #[case] generic: Provenance,
+        #[case] moded: Provenance,
+        #[case] expected: f64,
+    ) {
+        let source = TestSource::with_row("tavily/search", unit_row(&[(QUERY, 0.5)]))
+            .and_row("tavily/search-advanced", unit_row(&[(QUERY, 2.0)]))
+            .with_provenance("tavily/search", generic)
+            .with_provenance("tavily/search-advanced", moded);
+        let advanced = SearchQuery {
+            header: header(vec![candidate(
+                Provider::Other("tavily".into()),
+                "tavily/search",
+            )]),
+            mode: Some("advanced".into()),
+            ..query(2, None, 0)
+        };
+        assert_eq!(total_of(price(&source, &advanced)), expected);
     }
 
     #[rstest]
