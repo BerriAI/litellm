@@ -33350,6 +33350,8 @@ export interface components {
             data?: string;
             /** Index */
             index?: number;
+            /** Text Offset */
+            text_offset?: number;
             /**
              * Type
              * @constant
@@ -33400,6 +33402,8 @@ export interface components {
             index?: number;
             /** Signature */
             signature?: string | null;
+            /** Text Offset */
+            text_offset?: number;
             /** Thinking */
             thinking?: string;
             /**
