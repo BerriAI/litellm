@@ -3,13 +3,14 @@ import json
 import math
 import re
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache, partial
-from itertools import accumulate, chain, starmap, takewhile
+from itertools import accumulate, chain, islice, starmap, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, TypeVar, cast, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
@@ -242,7 +243,7 @@ def map_vertex_image_size(size: object, model: str) -> Mapping[str, str] | None:
     return MappingProxyType(image_config)
 
 
-def gemini_video_metadata_from_openai(video_metadata: Mapping[str, object]) -> dict[str, object]:
+def gemini_video_metadata_from_openai(video_metadata: Mapping[str, object]) -> Mapping[str, object]:
     return {
         gemini_key: video_metadata[openai_key]
         for openai_key, gemini_key in GEMINI_VIDEO_METADATA_KEYS.items()
@@ -816,7 +817,7 @@ def get_gemini_url(
 _get_gemini_url = get_gemini_url
 
 
-def check_text_in_content(parts: list[PartType]) -> bool:
+def check_text_in_content(parts: Sequence[PartType]) -> bool:
     """
     check that user_content has 'text' parameter.
         - Known Vertex Error: Unable to submit request because it must have a text parameter.
@@ -977,14 +978,49 @@ def _function_name_and_parameters(tool: JsonValue) -> tuple[str, Mapping[str, Js
             return None
 
 
-def _defs_bytes_inlined_at_least(parameters: Mapping[str, JsonValue]) -> int:
-    body: Final = {key: value for key, value in parameters.items() if key not in ("$defs", "definitions")}
-    return inlined_defs_bytes_at_least(
-        body,
-        defs_with_alias_chains_shortened(body, root_defs_of(parameters)),
-        DEFS_MAX_INLINED_BYTES + 1,
-        estimate_bytes=estimate_sent_json_bytes,
+def _root_defs(parameters: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    return cast("Mapping[str, JsonValue]", root_defs_of(parameters))  # cast-ok: definitions are parts of the schema
+
+
+def _defs_bytes_inlined_within(body: Mapping[str, JsonValue], defs: Mapping[str, object], bytes_left: int) -> int:
+    return inlined_defs_bytes_at_least(body, defs, bytes_left + 1, estimate_bytes=estimate_sent_json_bytes)
+
+
+def _schema_parts_gemini_receives(
+    body: Mapping[str, JsonValue], defs: Mapping[str, JsonValue], bytes_left: int, types_keeping_enums: AbstractSet[str]
+) -> tuple[dict[str, JsonValue], Mapping[str, object], int]:
+    received_body: Final = _node_gemini_receives(body, types_keeping_enums)
+    received_defs: Final = defs_with_alias_chains_shortened(
+        received_body,
+        {name: _schema_gemini_receives(definition, types_keeping_enums) for name, definition in defs.items()},
     )
+    return received_body, received_defs, _defs_bytes_inlined_within(received_body, received_defs, bytes_left)
+
+
+def _schema_parts_to_inline_within(
+    body: dict[str, JsonValue], defs: Mapping[str, JsonValue], bytes_left: int, sends_integer_enums: bool = False
+) -> tuple[dict[str, JsonValue], Mapping[str, object], int]:
+    as_written: Final = defs_with_alias_chains_shortened(body, defs)
+    bytes_as_written: Final = _defs_bytes_inlined_within(body, as_written, bytes_left)
+    if bytes_as_written <= bytes_left or any(map(_sends_a_ref_as_written, (body, *defs.values()))):
+        return body, as_written, bytes_as_written
+    with_integer_enums: Final = (
+        _schema_parts_gemini_receives(body, defs, bytes_left, _TYPES_KEEPING_ENUMS_WITH_INTEGER_ENUMS)
+        if sends_integer_enums
+        else None
+    )
+    if with_integer_enums is not None and with_integer_enums[2] <= bytes_left:
+        return with_integer_enums
+    return _schema_parts_gemini_receives(body, defs, bytes_left, _TYPES_KEEPING_ENUMS)
+
+
+def _defs_bytes_inlined_at_least(parameters: Mapping[str, JsonValue], bytes_left: int) -> int:
+    body: Final = {key: value for key, value in parameters.items() if key not in ("$defs", "definitions")}
+    return _schema_parts_to_inline_within(body, _root_defs(parameters), bytes_left)[2]
+
+
+def _defs_bytes_left_after(bytes_left: int, parameters: Mapping[str, JsonValue]) -> int:
+    return bytes_left - _defs_bytes_inlined_at_least(parameters, bytes_left)
 
 
 def _defs_past_shared_limit_error(schema_name: str, after_earlier_tools: bool) -> DefsInliningBudgetExceededError:
@@ -996,18 +1032,24 @@ def _defs_past_shared_limit_error(schema_name: str, after_earlier_tools: bool) -
 
 def raise_if_tools_inline_defs_past_the_limit(tools: Iterable[JsonValue]) -> None:
     named_parameters: Final = tuple(filter(None, map(_function_name_and_parameters, tools)))
-    inlined_bytes: Final = tuple(_defs_bytes_inlined_at_least(parameters) for _, parameters in named_parameters)
+    bytes_left_after_each: Final = accumulate(
+        (parameters for _, parameters in named_parameters), _defs_bytes_left_after, initial=DEFS_MAX_INLINED_BYTES
+    )
     past_the_limit: Final = next(
         (
-            (name, own_bytes <= DEFS_MAX_INLINED_BYTES)
-            for (name, _), own_bytes, total in zip(named_parameters, inlined_bytes, accumulate(inlined_bytes))
-            if total > DEFS_MAX_INLINED_BYTES
+            named
+            for named, bytes_left in zip(named_parameters, islice(bytes_left_after_each, 1, None))
+            if bytes_left < 0
         ),
         None,
     )
     if past_the_limit is not None:
-        name, after_earlier_tools = past_the_limit
-        raise _defs_past_shared_limit_error(f"tool '{name}'", after_earlier_tools)
+        name, parameters = past_the_limit
+        raise _defs_past_shared_limit_error(
+            f"tool '{name}'",
+            after_earlier_tools=_defs_bytes_inlined_at_least(parameters, DEFS_MAX_INLINED_BYTES)
+            <= DEFS_MAX_INLINED_BYTES,
+        )
 
 
 @contextmanager
@@ -1233,6 +1275,95 @@ def drop_annotations_gemini_tools_lack(tools: Iterable[JsonValue]) -> None:
                 pass
 
 
+_GEMINI_SCHEMA_FIELDS: Final = frozenset(get_type_hints(Schema))
+_SUBSCHEMA_KEYWORDS_GEMINI_SCHEMAS_LACK: Final = frozenset(
+    {
+        "not",
+        "if",
+        "then",
+        "else",
+        "contains",
+        "propertyNames",
+        "dependentSchemas",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+        "contentSchema",
+        "discriminator",
+    }
+)
+
+
+_TYPES_KEEPING_ENUMS: Final = frozenset({"string"})
+_TYPES_KEEPING_ENUMS_WITH_INTEGER_ENUMS: Final = _TYPES_KEEPING_ENUMS | {"integer"}
+
+
+def _build_drops_enum(node: Mapping[str, JsonValue], types_keeping_enums: AbstractSet[str]) -> bool:
+    node_type: Final = node.get("type")
+    return isinstance(node_type, str) and node_type.lower() not in types_keeping_enums and "anyOf" not in node
+
+
+def _gemini_receives(keyword: str, node: Mapping[str, JsonValue], types_keeping_enums: AbstractSet[str]) -> bool:
+    if keyword in _SUBSCHEMA_KEYWORDS_GEMINI_SCHEMAS_LACK or keyword.startswith("x-"):
+        return False
+    return keyword != "enum" or not _build_drops_enum(node, types_keeping_enums)
+
+
+def _subschemas_gemini_receives(
+    keyword: str, value: JsonValue, types_keeping_enums: AbstractSet[str], depth: int
+) -> JsonValue:
+    match keyword, value:
+        case "properties", dict() as properties:
+            return {
+                name: _schema_gemini_receives(subschema, types_keeping_enums, depth + 1)
+                for name, subschema in properties.items()
+            }
+        case "items", dict() as items:
+            return _schema_gemini_receives(items, types_keeping_enums, depth + 1)
+        case "anyOf", list() as branches:
+            return [_schema_gemini_receives(branch, types_keeping_enums, depth + 1) for branch in branches]
+        case _:
+            return value
+
+
+def _node_gemini_receives(
+    node: Mapping[str, JsonValue], types_keeping_enums: AbstractSet[str], depth: int = 0
+) -> dict[str, JsonValue]:
+    received: Final = {
+        keyword: value for keyword, value in node.items() if _gemini_receives(keyword, node, types_keeping_enums)
+    }
+    kept: Final = node if _is_vacuous(received) and not _is_vacuous(node) else received
+    return {
+        keyword: _subschemas_gemini_receives(keyword, value, types_keeping_enums, depth)
+        for keyword, value in kept.items()
+    }
+
+
+def _schema_gemini_receives(schema: JsonValue, types_keeping_enums: AbstractSet[str], depth: int = 0) -> JsonValue:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
+        return schema
+    return _node_gemini_receives(schema, types_keeping_enums, depth)
+
+
+def _keyword_sends_a_ref_as_written(keyword: str, value: JsonValue, depth: int) -> bool:
+    match keyword, value:
+        case "properties", dict() as properties:
+            return any(_sends_a_ref_as_written(subschema, depth + 1) for subschema in properties.values())
+        case "items", dict() as items:
+            return _sends_a_ref_as_written(items, depth + 1)
+        case "anyOf", list() as branches:
+            return any(_sends_a_ref_as_written(branch, depth + 1) for branch in branches)
+        case _:
+            return keyword in _GEMINI_SCHEMA_FIELDS and has_ref(value)
+
+
+def _sends_a_ref_as_written(schema: JsonValue, depth: int = 0) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    return depth > DEFAULT_MAX_RECURSE_DEPTH or any(
+        _keyword_sends_a_ref_as_written(keyword, value, depth) for keyword, value in schema.items()
+    )
+
+
 def _const_as_declared(value: JsonValue, declared_type: JsonValue) -> JsonValue:
     match value:
         case float() if value.is_integer() and not _declared_type_holds(declared_type, "number"):
@@ -1389,23 +1520,22 @@ def build_vertex_schema_within(
     *,
     schema_name: str,
 ) -> tuple[dict[str, object], AnyOfMergeBudget]:
-    # Get valid fields from Schema TypedDict
-    valid_schema_fields: Final = set(get_type_hints(Schema).keys())
-
-    _drop_annotations_gemini_schemas_lack(
-        cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
+    schema: Final = cast("dict[str, JsonValue]", parameters)  # cast-ok: tool and response schemas are JSON request data
+    _drop_annotations_gemini_schemas_lack(schema)
+    defs: Final = _root_defs(schema)
+    schema.pop("$defs", None)
+    schema.pop("definitions", None)
+    body, defs_to_inline, _ = _schema_parts_to_inline_within(
+        schema, defs, merge_budget.inlined_defs_bytes_left, sends_integer_enums=send_integer_enums
     )
-    defs: Final = root_defs_of(parameters)
-    parameters.pop("$defs", None)
-    parameters.pop("definitions", None)
     # Expand $ref references in parameters using the definitions
     # Note: We don't pre-flatten defs as that causes exponential memory growth
     # with circular references (see issue #19098). unpack_defs handles nested
     # refs recursively and correctly detects/skips circular references.
     try:
         inlined_bytes: Final = unpack_defs(
-            parameters,
-            defs_with_alias_chains_shortened(parameters, defs),
+            body,
+            defs_to_inline,
             max_inlined_bytes=merge_budget.inlined_defs_bytes_left,
             estimate_bytes=estimate_sent_json_bytes,
         )
@@ -1413,17 +1543,12 @@ def build_vertex_schema_within(
         raise _defs_past_shared_limit_error(
             schema_name, after_earlier_tools=merge_budget.inlined_defs_bytes_left < DEFS_MAX_INLINED_BYTES
         ) from error
-    _replace_boolean_subschemas(
-        cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
-    )
+    _replace_boolean_subschemas(body)
     if pin_consts:
-        _pin_scalar_consts(
-            cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
-            pins_empty_string=False,
-        )
+        _pin_scalar_consts(body, pins_empty_string=False)
 
     converted, budget_left = _convert_schema_types(
-        parameters,
+        body,
         replace(merge_budget, inlined_defs_bytes_left=merge_budget.inlined_defs_bytes_left - inlined_bytes),
     )
     converted_parameters: Final = dict(converted)
@@ -1446,7 +1571,7 @@ def build_vertex_schema_within(
     # Postprocessing
     # Filter out fields that don't exist in Schema
 
-    filtered: Final = filter_schema_fields(converted_parameters, valid_schema_fields)
+    filtered: Final = filter_schema_fields(converted_parameters, _GEMINI_SCHEMA_FIELDS)
 
     if add_property_ordering:
         set_schema_property_ordering(filtered)
@@ -1735,7 +1860,7 @@ def set_schema_property_ordering(schema: dict[str, object], depth: int = 0) -> d
 
 
 def filter_schema_fields(
-    schema_dict: dict[str, object], valid_fields: set[str], processed: set[int] | None = None
+    schema_dict: dict[str, object], valid_fields: AbstractSet[str], processed: set[int] | None = None
 ) -> dict[str, object]:
     """
     Recursively filter a schema dictionary to keep only valid fields.
@@ -2031,7 +2156,7 @@ def _json_bytes(value: object) -> int:
     return len(json.dumps(value, separators=(",", ":"), skipkeys=True, default=str))
 
 
-def _type_branch(node: Mapping[str, object], json_type: str) -> dict[str, object]:
+def _type_branch(node: Mapping[str, object], json_type: str) -> Mapping[str, object]:
     if json_type in ("object", "array"):
         return {
             "type": json_type,
