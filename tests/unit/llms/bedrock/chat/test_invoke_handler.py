@@ -3122,6 +3122,8 @@ def _assert_unknown_operation_is_a_bad_gateway(error: litellm.BadGatewayError) -
         "bedrock/invoke/moonshot.kimi-k2-thinking",
         f"bedrock/invoke/qwen2/{_ARN_ACCOUNT}:imported-model/a1b2c3d4e5f6",
         f"bedrock/invoke/qwen3/{_ARN_ACCOUNT}:imported-model/a1b2c3d4e5f6",
+        "bedrock/invoke/qwen.qwen3-32b-v1:0",
+        "bedrock/invoke/mistral.mistral-large-3-675b-instruct",
         "bedrock/converse/us.anthropic.claude-haiku-5-5",
     ],
 )
@@ -3315,6 +3317,54 @@ def test_an_arn_whose_base_model_takes_an_openai_chat_body_returns_its_tool_call
     tool_calls: Final = response.choices[0].message.tool_calls
     assert tool_calls is not None
     assert [(call.function.name, json.loads(call.function.arguments)) for call in tool_calls] == [("save", {"a": 1})]
+
+
+_QWEN_BASE_MODEL: Final = "qwen.qwen3-32b-v1:0"
+_QWEN_ARN_STREAM_REQUEST: Final = MappingProxyType(
+    {
+        "model": f"bedrock/invoke/{_APPLICATION_PROFILE_ARN}",
+        "base_model": _QWEN_BASE_MODEL,
+        "messages": [{"role": "user", "content": "weather in Paris"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+)
+
+
+def _qwen_tool_call_stream_upstream() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(200, content=_openai_tool_call_stream(_QWEN_BASE_MODEL), request=request)
+    )
+
+
+def _assert_streamed_qwen_tool_call(response: litellm.ModelResponse) -> None:
+    tool_call: Final = response.choices[0].message.tool_calls[0]
+    assert (tool_call.function.name, tool_call.function.arguments) == ("get_weather", '{"city": "Paris"}')
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (21, 9)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_a_streamed_arn_whose_base_model_takes_an_openai_chat_body_returns_its_tool_call(
+    _aws_test_credentials: None,
+) -> None:
+    stream: Final = litellm.completion(
+        **_QWEN_ARN_STREAM_REQUEST, client=HTTPHandler(client=httpx.Client(transport=_qwen_tool_call_stream_upstream()))
+    )
+
+    _assert_streamed_qwen_tool_call(litellm.stream_chunk_builder(list(stream)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+async def test_an_async_streamed_arn_whose_base_model_takes_an_openai_chat_body_returns_its_tool_call(
+    _aws_test_credentials: None,
+) -> None:
+    stream: Final = await litellm.acompletion(
+        **_QWEN_ARN_STREAM_REQUEST, client=AsyncHTTPHandler(transport=_qwen_tool_call_stream_upstream())
+    )
+
+    _assert_streamed_qwen_tool_call(litellm.stream_chunk_builder([chunk async for chunk in stream]))
 
 
 @pytest.mark.usefixtures("local_model_cost_map")

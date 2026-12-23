@@ -580,6 +580,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             json_mode=json_mode,
             stream_chunk_size=chunk_size,
             timeout=timeout,
+            capability_model=bedrock_capability_model(model, litellm_params.get("base_model")),
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
@@ -625,6 +626,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             json_mode=json_mode,
             stream_chunk_size=chunk_size,
             timeout=timeout,
+            capability_model=bedrock_capability_model(model, litellm_params.get("base_model")),
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,

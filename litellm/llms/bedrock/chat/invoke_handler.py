@@ -381,6 +381,7 @@ def _stream_decoder(
     json_mode: bool | None,
     sync_stream: bool,
     response_format_schema: ResponseFormatSchema | None = None,
+    capability_model: str | None = None,
 ) -> "AWSEventStreamDecoder":
     if bedrock_invoke_provider == "anthropic":
         return AmazonAnthropicClaudeStreamDecoder(
@@ -393,7 +394,7 @@ def _stream_decoder(
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
     if bedrock_invoke_provider in ("moonshot", "openai"):
         return AmazonOpenAICompatibleStreamDecoder(model=model, sync_stream=sync_stream)
-    if bedrock_invoke_provider is not None and invoke_takes_openai_chat_body(model):
+    if bedrock_invoke_provider is not None and invoke_takes_openai_chat_body(capability_model or model):
         from litellm.llms.bedrock.chat.chat_completions.transformation import (
             BedrockRuntimeChatCompletionsStreamingHandler,
         )
@@ -440,6 +441,7 @@ async def make_call(
     timeout: float | httpx.Timeout | None = None,
     optional_params: Mapping[str, object] | None = None,
     signed_json_body: bytes | None = None,
+    capability_model: str | None = None,
 ) -> tuple[
     base_model_iterator.MockResponseIterator | AsyncIterator[GChunk | ModelResponseStream | dict[str, object]],
     httpx.Headers,
@@ -505,6 +507,7 @@ async def make_call(
                 json_mode=json_mode,
                 sync_stream=False,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
+                capability_model=capability_model,
             )
             completion_stream = AsyncStreamThatClosesItsResponse(
                 decoder.aiter_bytes(
@@ -552,6 +555,7 @@ def make_sync_call(
     bedrock_invoke_provider: litellm.BEDROCK_INVOKE_PROVIDERS_LITERAL | None = None,
     stream_chunk_size: int | None = None,
     timeout: float | httpx.Timeout | None = None,
+    capability_model: str | None = None,
 ) -> tuple[
     base_model_iterator.MockResponseIterator | Iterator[GChunk | ModelResponseStream | dict[str, object]], httpx.Headers
 ]:
@@ -614,6 +618,7 @@ def make_sync_call(
                 json_mode=json_mode,
                 sync_stream=True,
                 response_format_schema=response_format_schema_from_request(data, json_mode),
+                capability_model=capability_model,
             )
             completion_stream = SyncStreamThatClosesItsResponse(
                 decoder.iter_bytes(
