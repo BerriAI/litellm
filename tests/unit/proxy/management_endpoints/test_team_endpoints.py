@@ -20873,3 +20873,37 @@ async def test_org_team_model_limit_reads_only_that_teams_deployments(
     with pytest.raises(HTTPException) as denied:
         await check
     assert denied.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_all_team_models_on_an_org_list_still_admits_no_team_model() -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "shared-global", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"}}]
+    )
+    organization: Final = LiteLLM_OrganizationTableWithMembers(
+        organization_id="org-sentinel",
+        budget_id="org-budget",
+        models=["all-team-models"],
+        created_by="admin",
+        updated_by="admin",
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+    )
+    with pytest.raises(ProxyException) as move_denied:
+        validate_team_org_change(
+            team=LiteLLM_TeamTable(team_id="team-y", models=["shared-global"]),
+            organization=organization,
+            llm_router=router,
+            is_proxy_admin=True,
+        )
+    assert move_denied.value.code == "403"
+    with pytest.raises(HTTPException) as create_denied:
+        await _check_org_team_limits(
+            org_table=organization,
+            data=NewTeamRequest(team_id="team-y", organization_id="org-sentinel", models=["shared-global"]),
+            prisma_client=MagicMock(),
+            llm_router=router,
+        )
+    assert create_denied.value.status_code == 400

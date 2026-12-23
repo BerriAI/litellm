@@ -5207,6 +5207,8 @@ def check_model_access_helper(
     models: list[str],
     team_model_aliases: dict[str, str] | None = None,
     team_id: str | None = None,
+    *,
+    expand_all_team_models: bool = True,
 ) -> bool:
     ## check if model in allowed model names
     from collections import defaultdict
@@ -5219,7 +5221,7 @@ def check_model_access_helper(
     models = _resolve_all_team_model_sentinel_for_auth_check(
         models=models,
         llm_router=llm_router,
-        team_id=team_id,
+        team_id=team_id if expand_all_team_models else None,
     )
 
     if len(access_groups) > 0 and llm_router is not None:  # check if token contains any model access groups
@@ -5381,6 +5383,8 @@ def _can_object_call_model(
         )
     )
 
+    models_scoped_under_team: Final = object_type not in ("customer", "org", "user")
+
     ## check model access for alias + underlying model - allow if either is in allowed models
     for m in potential_models:
         if check_model_access_helper(
@@ -5389,10 +5393,17 @@ def _can_object_call_model(
             models=models,
             team_model_aliases=team_aliases_in_scope if team_aliases_grant_access else None,
             team_id=team_id,
+            expand_all_team_models=models_scoped_under_team,
         ):
             return True
     if any(
-        check_model_access_helper(model=name, llm_router=llm_router, models=models, team_id=team_id)
+        check_model_access_helper(
+            model=name,
+            llm_router=llm_router,
+            models=models,
+            team_id=team_id,
+            expand_all_team_models=models_scoped_under_team,
+        )
         for name in owning_team_names
     ):
         return True
@@ -5599,6 +5610,7 @@ async def _check_agent_caller_model_access(
         llm_router=llm_router,
         user_object=caller_user,
         key_model_aliases=caller_key_model_aliases,
+        team_id=valid_token.team_id,
     )
 
 
@@ -6363,6 +6375,7 @@ async def can_user_call_model(
     llm_router: Router | None,
     user_object: LiteLLM_UserTable | None,
     key_model_aliases: Mapping[str, str] | None = None,
+    team_id: str | None = None,
 ) -> Literal[True]:
     from litellm.proxy.auth.resolvers.grants import (
         RestrictedModelGrant,
@@ -6403,6 +6416,7 @@ async def can_user_call_model(
                 model=model,
                 llm_router=llm_router,
                 models=list(models),
+                team_id=team_id,
                 key_model_aliases=key_model_aliases,
                 object_type="user",
             )

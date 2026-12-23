@@ -13704,3 +13704,50 @@ async def test_one_rows_skipped_email_does_not_hold_back_another_rows_fill() -> 
     third: Final = await _sign_in(table, claim_id="third", email="owner@example.com", cache=third_cache)
 
     assert third is not None and third.user_email == "owner@example.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("agent_team_id", "user_models", "model", "allowed"),
+    [
+        ("team-x", ["my-tag"], "dup-name", False),
+        ("team-y", ["my-tag"], "dup-name", True),
+        ("team-y", ["all-team-models"], "shared-global", False),
+    ],
+)
+async def test_agent_key_acting_for_a_teamless_user_reads_the_agent_teams_deployments(
+    agent_team_id: str, user_models: list[str], model: str, allowed: bool
+) -> None:
+    from litellm import Router
+
+    router: Final = Router(
+        model_list=[
+            *(
+                {
+                    "model_name": "dup-name",
+                    "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                    "model_info": {"id": f"dup-name-{owner}", "team_id": owner, "access_groups": [group]},
+                }
+                for owner, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
+            ),
+            {"model_name": "shared-global", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"}},
+        ]
+    )
+    agent_key: Final = UserAPIKeyAuth(token="agent-token", agent_id="agent-1", team_id=agent_team_id)
+    agent_key.agent_caller = AgentCaller(user_id="alice", team_id=None)
+    load_team, load_user, _ = _caller_loaders(None, LiteLLM_UserTable(user_id="alice", models=user_models))
+    check: Final = _check_agent_caller_model_access(
+        model=model,
+        valid_token=agent_key,
+        llm_router=router,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
+        load_team=load_team,
+        load_user=load_user,
+    )
+    if allowed:
+        await check
+        return
+    with pytest.raises(ProxyException):
+        await check

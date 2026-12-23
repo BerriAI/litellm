@@ -3269,3 +3269,21 @@ async def test_resolved_model_customer_limit_reads_only_the_calling_teams_deploy
             llm_router=_two_teams_sharing_a_model_name(),
         )
     assert denied.value.type == "customer_model_access_denied"
+
+
+@pytest.mark.parametrize("team_id", ["team-y", None])
+def test_all_team_models_on_an_end_user_list_still_admits_no_model(team_id: str | None) -> None:
+    from litellm.proxy.auth.auth_checks import can_customer_access_model
+
+    with pytest.raises(ProxyException) as denied:
+        can_customer_access_model(
+            model="shared-global",
+            end_user_object=LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["all-team-models"]),
+            llm_router=litellm.Router(
+                model_list=[
+                    {"model_name": "shared-global", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"}}
+                ]
+            ),
+            valid_token=UserAPIKeyAuth(api_key="sk-caller", team_id=team_id),
+        )
+    assert denied.value.code == "403"
