@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -93,6 +94,76 @@ def test_literal_ai_sync_logging_uploads_each_step_once(
     uploads: Final = [json.loads(call.request.content)["variables"] for call in route.calls]
     assert [(upload["id_0"], upload["id_1"]) for upload in uploads] == [("a", "b"), ("c", "d")]
     assert not any("id_2" in upload for upload in uploads)
+    assert logger.log_queue == []
+
+
+def _recording_logger(uploaded: list[str], statuses: list[int]) -> LiteralAILogger:
+    def record(request: httpx.Request) -> httpx.Response:
+        status: Final = statuses.pop(0) if statuses else 200
+        if status == 200:
+            variables: Final = json.loads(request.content)["variables"]
+            uploaded.extend(value for name, value in variables.items() if name.startswith("id_"))
+        return httpx.Response(status, json={})
+
+    logger: Final = LiteralAILogger(literalai_api_key="literal-key")
+    logger.sync_http_handler.client = httpx.Client(transport=httpx.MockTransport(record))
+    return logger
+
+
+def test_literal_ai_sync_logging_uploads_a_failed_batch_again_with_the_next_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "2")
+    uploaded: Final[list[str]] = []
+    logger: Final = _recording_logger(uploaded, statuses=[500])
+
+    for step_id in ("a", "b", "c", "d"):
+        logger.log_success_event(_logged_call({}, step_id), None, START, START)
+
+    assert uploaded == ["a", "b", "c"]
+    assert [step["id"] for step in logger.log_queue] == ["d"]
+
+
+def test_literal_ai_sync_logging_keeps_only_the_newest_steps_while_uploads_keep_failing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "2")
+    logger: Final = _recording_logger([], statuses=[500] * 5)
+    logger.max_queue_size = 3
+
+    for step_id in ("a", "b", "c", "d", "e"):
+        logger.log_success_event(_logged_call({}, step_id), None, START, START)
+
+    assert [step["id"] for step in logger.log_queue] == ["c", "d", "e"]
+
+
+def test_literal_ai_sync_logging_uploads_a_partial_batch_once_the_flush_interval_passed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "100")
+    uploaded: Final[list[str]] = []
+    logger: Final = _recording_logger(uploaded, statuses=[])
+    logger.flush_interval = 0
+
+    logger.log_success_event(_logged_call({}, "only"), None, START, START)
+
+    assert uploaded == ["only"]
+    assert logger.log_queue == []
+
+
+def test_literal_ai_uploads_steps_still_queued_when_the_program_exits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "100")
+    exit_callbacks: Final[list[tuple[object, tuple[object, ...]]]] = []
+    monkeypatch.setattr(atexit, "register", lambda callback, *args: exit_callbacks.append((callback, args)))
+    uploaded: Final[list[str]] = []
+    logger: Final = _recording_logger(uploaded, statuses=[])
+    logger.log_success_event(_logged_call({}, "last"), None, START, START)
+    assert uploaded == []
+
+    for callback, args in exit_callbacks:
+        callback(*args)
+
+    assert uploaded == ["last"]
     assert logger.log_queue == []
 
 

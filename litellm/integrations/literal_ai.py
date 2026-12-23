@@ -1,9 +1,11 @@
 #### What this does ####
 # This file contains the LiteralAILogger class which is used to log steps to the LiteralAI observability platform.
 import asyncio
+import atexit
 import os
 import threading
 import time
+import weakref
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Final
@@ -82,6 +84,7 @@ class LiteralAILogger(CustomBatchLogger):
             flush_lock=self.flush_lock,
             batch_size=int(batch_size) if batch_size else None,
         )
+        atexit.register(LiteralAILogger._send_remaining_steps, weakref.ref(self))
 
     def log_success_event(
         self, kwargs: _LiteralAILoggingKwargs, response_obj: object, start_time: datetime, end_time: datetime
@@ -99,7 +102,7 @@ class LiteralAILogger(CustomBatchLogger):
                 len(self.log_queue),
                 self.batch_size,
             )
-            if len(self.log_queue) >= self.batch_size:
+            if self._sync_batch_is_due():
                 self._send_batch()
         except Exception:
             verbose_logger.exception("Literal AI Layer Error - error logging success event.")
@@ -116,10 +119,26 @@ class LiteralAILogger(CustomBatchLogger):
                 len(self.log_queue),
                 self.batch_size,
             )
-            if len(self.log_queue) >= self.batch_size:
+            if self._sync_batch_is_due():
                 self._send_batch()
         except Exception:
             verbose_logger.exception("Literal AI Layer Error - error logging failure event.")
+
+    @staticmethod
+    def _send_remaining_steps(logger_ref: "weakref.ref[LiteralAILogger]") -> None:
+        logger: Final = logger_ref()
+        if logger is not None:
+            logger._send_batch()
+
+    def _sync_batch_is_due(self) -> bool:
+        return len(self.log_queue) >= self.batch_size or time.time() - self.last_flush_time >= self.flush_interval
+
+    def _requeue_steps(self, steps: Sequence[Mapping[str, object]]) -> None:
+        with self._queue_lock:
+            self.log_queue[:0] = steps
+            overflow: Final = len(self.log_queue) - self.max_queue_size
+            if overflow > 0:
+                del self.log_queue[:overflow]
 
     def _take_steps(self) -> tuple[Mapping[str, object], ...]:
         with self._queue_lock:
@@ -135,6 +154,7 @@ class LiteralAILogger(CustomBatchLogger):
 
     def _send_batch(self):
         steps: Final = self._take_steps()
+        self.last_flush_time = time.time()
         if not steps:
             return
 
@@ -153,10 +173,12 @@ class LiteralAILogger(CustomBatchLogger):
 
             if response.status_code >= 300:
                 verbose_logger.error("Literal AI Error: %s - %s", response.status_code, response.text)
+                self._requeue_steps(steps)
             else:
                 verbose_logger.debug("Batch of %s runs successfully created", len(steps))
         except Exception:
             verbose_logger.exception("Literal AI Layer Error")
+            self._requeue_steps(steps)
 
     async def async_log_success_event(
         self, kwargs: _LiteralAILoggingKwargs, response_obj: object, start_time: datetime, end_time: datetime
