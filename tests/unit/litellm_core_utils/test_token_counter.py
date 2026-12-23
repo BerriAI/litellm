@@ -5086,7 +5086,7 @@ def test_token_count_memo_returns_a_cached_count_while_another_thread_holds_its_
     count: Final = memo.wrap(object(), _CallCountingCounter())
     expected: Final = count(_MEMOIZED_TEXT)
 
-    with ThreadPoolExecutor(max_workers=1) as pool, memo._lock:
+    with ThreadPoolExecutor(max_workers=1) as pool, memo._long._lock:
         hit: Final = pool.submit(count, _MEMOIZED_TEXT)
         wait((hit,), timeout=5)
         assert hit.done(), "a memo hit waited for the lock another thread holds"
@@ -5113,6 +5113,19 @@ def test_token_count_memo_evicts_the_least_recently_used_count():
     assert counter.calls == 3
     count(second)
     assert counter.calls == 4
+
+
+def test_token_count_memo_keeps_a_long_text_count_when_short_texts_overflow():
+    counter: Final = _CallCountingCounter()
+    count: Final = TokenCountMemo(max_short_entries=2).wrap(object(), counter)
+
+    count(_MEMOIZED_TEXT)
+    tuple(map(count, ("call_1", "call_2", "call_3", "call_4")))
+    assert counter.calls == 5
+    count(_MEMOIZED_TEXT)
+    assert counter.calls == 5
+    count("call_1")
+    assert counter.calls == 6
 
 
 def test_token_count_memo_holds_no_reference_to_the_text():

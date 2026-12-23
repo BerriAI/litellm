@@ -1616,47 +1616,71 @@ _MemoKey: TypeAlias = tuple[int, int, int]
 _MemoEntry: TypeAlias = tuple[object, int]
 
 
+class _LeastRecentCounts:
+    __slots__ = ("_counts", "_lock", "_max_entries")
+
+    def __init__(self, max_entries: int) -> None:
+        self._counts: Final[OrderedDict[_MemoKey, _MemoEntry]] = OrderedDict()  # mutable-ok: an LRU evicts in place
+        self._lock: Final = threading.Lock()
+        self._max_entries: Final = max_entries
+
+    def get(self, key: _MemoKey) -> int | None:
+        cached: Final = self._counts.get(key)
+        if cached is None:
+            return None
+        if self._lock.acquire(blocking=False):
+            try:
+                if key in self._counts:
+                    self._counts.move_to_end(key)
+            finally:
+                self._lock.release()
+        return cached[1]
+
+    def put(self, key: _MemoKey, tokenizer: object, counted: int) -> None:
+        with self._lock:
+            self._counts[key] = (tokenizer, counted)
+            self._counts.move_to_end(key)
+            if len(self._counts) > self._max_entries:
+                self._counts.popitem(last=False)
+
+
 class TokenCountMemo:
     """Least recently used token counts of texts, so a conversation resent with one more turn only tokenizes
     the new turn. Entries are keyed by the tokenizer's id and the text's length and hash, never the text itself, and
     hold their tokenizer so that id cannot be reused by another one while the entry lives.
 
+    Texts under `long_chars` and the rest evict only within their own group, so the many short turns, tool arguments,
+    and ids of an agent conversation never push out the counts of long texts, which cost the most to redo.
+
     A hit never waits: it reads without the lock and skips its recency update when the lock is taken, because every
     wait and every tokenizer call hands the GIL to another counting thread, and offloaded counts of many short
     messages then cost several times their serial time."""
 
-    __slots__ = ("_counts", "_lock", "_max_entries", "_min_chars")
+    __slots__ = ("_long", "_long_chars", "_min_chars", "_short")
 
-    def __init__(self, max_entries: int = 65_536, min_chars: int = 1) -> None:
-        self._counts: Final[OrderedDict[_MemoKey, _MemoEntry]] = OrderedDict()  # mutable-ok: an LRU evicts in place
-        self._lock: Final = threading.Lock()
-        self._max_entries: Final = max_entries
+    def __init__(
+        self,
+        max_entries: int = 16_384,
+        min_chars: int = 1,
+        long_chars: int = 1024,
+        max_short_entries: int = 49_152,
+    ) -> None:
+        self._long: Final = _LeastRecentCounts(max_entries)
+        self._short: Final = _LeastRecentCounts(max_short_entries)
+        self._long_chars: Final = long_chars
         self._min_chars: Final = min_chars
-
-    def _touch(self, key: _MemoKey) -> None:
-        if not self._lock.acquire(blocking=False):
-            return
-        try:
-            if key in self._counts:
-                self._counts.move_to_end(key)
-        finally:
-            self._lock.release()
 
     def wrap(self, tokenizer: object, count: TokenCounterFunction) -> TokenCounterFunction:
         def count_tokens(text: str) -> int:
             if len(text) < self._min_chars:
                 return count(text)
+            counts: Final = self._short if len(text) < self._long_chars else self._long
             key: Final = (id(tokenizer), len(text), hash(text))
-            cached: Final = self._counts.get(key)
+            cached: Final = counts.get(key)
             if cached is not None:
-                self._touch(key)
-                return cached[1]
+                return cached
             counted: Final = count(text)
-            with self._lock:
-                self._counts[key] = (tokenizer, counted)
-                self._counts.move_to_end(key)
-                if len(self._counts) > self._max_entries:
-                    self._counts.popitem(last=False)
+            counts.put(key, tokenizer, counted)
             return counted
 
         return count_tokens
