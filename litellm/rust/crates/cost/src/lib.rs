@@ -26,6 +26,7 @@ pub mod row;
 pub mod schedule;
 pub mod search;
 pub mod session;
+pub mod size_category;
 pub mod speech;
 #[cfg(test)]
 mod testing;
