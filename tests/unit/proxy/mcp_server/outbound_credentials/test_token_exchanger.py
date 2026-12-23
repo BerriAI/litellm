@@ -33,7 +33,7 @@ _CONFIG = TokenExchangeConfig(
 _SERVER = ServerSpec(server_id="srv", resource="https://up.example.com", config=_CONFIG)
 
 _JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
-# audience + a non-default subject_token_type are set deliberately: the entra_obo form must drop both.
+# Entra ignores these RFC 8693 fields in both the request and the cache key.
 _ENTRA_CONFIG = TokenExchangeConfig(
     profile="entra_obo",
     token_exchange_endpoint="https://login.microsoftonline.com/tid/oauth2/v2.0/token",
@@ -494,7 +494,6 @@ async def test_unusable_expires_in_falls_back_to_default_ttl(body):
 async def test_entra_obo_emits_rfc7523_jwt_bearer_form():
     # Microsoft Entra OBO is the RFC 7523 jwt-bearer grant, not RFC 8693: the inbound token is the
     # `assertion`, the target rides in `scope`, and `requested_token_use=on_behalf_of` is required.
-    # subject_token / subject_token_type / audience must NOT appear even though the config carries them.
     post = _RecordingPost({"access_token": "minted", "expires_in": 3600})
     result = await OboTokenExchanger(post, clock=_Clock()).exchange(
         "caller-entra-jwt", _spec(_ENTRA_CONFIG), _ENTRA_CONFIG
@@ -511,6 +510,24 @@ async def test_entra_obo_emits_rfc7523_jwt_bearer_form():
         "scope": "api://target-api/.default",
         "requested_token_use": "on_behalf_of",
     }
+
+
+@pytest.mark.asyncio
+async def test_entra_cache_tracks_scope_and_ignores_rfc8693_fields() -> None:
+    post = _RecordingPost({"access_token": "minted", "expires_in": 3600})
+    exchanger = OboTokenExchanger(post, clock=_Clock())
+    equivalent = _ENTRA_CONFIG.model_copy(
+        update={"audience": None, "resource": None, "subject_token_type": _CONFIG.subject_token_type}
+    )
+    other_scope = equivalent.model_copy(update={"scopes": ("api://other/.default",)})
+
+    for config in (_ENTRA_CONFIG, equivalent, other_scope):
+        assert isinstance(await exchanger.exchange("caller", _spec(config), config), Ok)
+    assert [form["scope"] for _, form in post.calls] == ["api://target-api/.default", "api://other/.default"]
+
+    await exchanger.invalidate("caller", _spec(equivalent), equivalent)
+    await exchanger.exchange("caller", _spec(_ENTRA_CONFIG), _ENTRA_CONFIG)
+    assert len(post.calls) == 3
 
 
 @pytest.mark.asyncio

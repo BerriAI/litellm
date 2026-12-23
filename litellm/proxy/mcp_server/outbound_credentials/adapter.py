@@ -206,7 +206,7 @@ def _token_exchange_spec(server: MCPServer, resource: str) -> ServerSpec:
             token_exchange_endpoint=endpoint,
             token_exchange_endpoint_field="token_exchange_endpoint" if server.token_exchange_endpoint else "token_url",
             audience=server.audience,
-            resource=resolve_upstream_resource(server) if profile == "rfc8693" else None,
+            resource=resolve_upstream_resource(server),
             client_id=server.client_id,
             client_secret=SecretStr(server.client_secret) if server.client_secret else None,
             token_endpoint_auth_method=server.token_endpoint_auth_method,
