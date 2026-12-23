@@ -40877,6 +40877,10 @@ export interface components {
             azure_scope?: string | null;
             /** Azure Username */
             azure_username?: string | null;
+            /** Background Completion Window Discount Multiplier 2H */
+            background_completion_window_discount_multiplier_2h?: number | null;
+            /** Background Completion Window Discount Multiplier 8H */
+            background_completion_window_discount_multiplier_8h?: number | null;
             /** Bedrock Tags */
             bedrock_tags?: unknown[] | null;
             /** Bucket Name */
@@ -51123,9 +51127,7 @@ export interface components {
              */
             mode: "auto" | "required";
             /** Tools */
-            tools: {
-                [key: string]: unknown;
-            }[];
+            tools: unknown[];
             /**
              * Type
              * @constant
@@ -59307,6 +59309,10 @@ export interface components {
             azure_scope?: string | null;
             /** Azure Username */
             azure_username?: string | null;
+            /** Background Completion Window Discount Multiplier 2H */
+            background_completion_window_discount_multiplier_2h?: number | null;
+            /** Background Completion Window Discount Multiplier 8H */
+            background_completion_window_discount_multiplier_8h?: number | null;
             /** Bedrock Tags */
             bedrock_tags?: unknown[] | null;
             /** Bucket Name */

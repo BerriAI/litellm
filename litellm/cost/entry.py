@@ -289,6 +289,7 @@ def _cost_request(
         ),
         (get_response_model(completion_response), request_pricing_provider),
         *(((model, request_pricing_provider),) if model is not None else ()),
+        *(((router_model_id, request_pricing_provider),) if deployment_row_cannot_price_speech else ()),
     )
     potential_model_names: Final = (
         raw_candidates if custom_pricing is True else priced_candidates_before_unpriced_rules(raw_candidates)
@@ -402,7 +403,9 @@ def completion_cost(
         custom_pricing=custom_pricing,
         custom_cost_per_token=custom_cost_per_token,
         custom_cost_per_second=custom_cost_per_second,
-        requested_model_info_override=requested_model_info_override,
+        requested_model_info_override=requested_model_info_override
+        if getattr(litellm_logging_obj, "per_call_pricing_beats_provider_total", True) is True
+        else None,
         request_set_prices=getattr(litellm_logging_obj, "prices_set_by_request", False) is True,
         router_model_id=router_model_id,
         call_type=infer_call_type(call_type, completion_response),
