@@ -171,7 +171,6 @@ from ..common_utils import (
     refusal_params,
     requests_thinking,
     requires_native_compaction_beta,
-    resolve_native_advisor_model,
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
     tool_search_result_renamed,
@@ -179,6 +178,7 @@ from ..common_utils import (
     validated_object_list,
     validated_object_mapping,
     with_mcp_toolsets,
+    with_resolved_native_advisor_models,
     without_stale_tool_search_results,
 )
 
@@ -1683,7 +1683,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             _advisor_tool: Final = AnthropicAdvisorTool(
                 type=ANTHROPIC_ADVISOR_TOOL_TYPE,
                 name="advisor",
-                model=resolve_native_advisor_model(advisor_model),
+                model=advisor_model,
             )
             if _tool_dict.get("max_uses") is not None:
                 _advisor_tool["max_uses"] = _tool_dict["max_uses"]
@@ -2983,6 +2983,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook, cache_control_count
         from litellm.litellm_core_utils.prompt_templates.factory import (
             anthropic_messages_pt,
+            awaits_code_execution_result,
+            replayed_container_id,
             with_reasoning_content_as_thinking_block,
         )
         from litellm.llms.anthropic.messages.native.utils import renames_tool_use_ids_up_front
@@ -3179,8 +3181,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             )
             or []
         )
-        tools: Final = self.add_code_execution_tool(messages=anthropic_messages, tools=_tools)
-        if len(tools) > 1:
+        tools: Final = with_resolved_native_advisor_models(
+            self.add_code_execution_tool(messages=anthropic_messages, tools=_tools), litellm_params
+        )
+        if tools:
             optional_params["tools"] = tools
 
         ## Load Config
@@ -3257,6 +3261,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if output_format is not None and not isinstance(output_format, Mapping) and drop_params:
             request_params.pop("output_format")
 
+        carried_container_id: Final = (
+            replayed_container_id(messages)
+            if "container" not in request_params
+            and "container" not in extra_body
+            and awaits_code_execution_result(anthropic_messages)
+            else None
+        )
         translated_body: Final[Mapping[str, object]] = {
             "model": model,
             "messages": anthropic_messages,
@@ -3266,6 +3277,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if key not in ("extra_body", STRICT_FORWARDED_TOOL_NAMES_PARAM)
             },
             **({} if marked_tools is None else {"tools": list(marked_tools)}),
+            **({} if carried_container_id is None else {"container": carried_container_id}),
         }
         request_body: Final = dict(
             with_mcp_toolsets(translated_body, sent_headers) if self.sends_mcp_toolsets() else translated_body

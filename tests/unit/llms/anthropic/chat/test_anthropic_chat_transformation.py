@@ -1827,6 +1827,96 @@ def test_tool_search_complete_response_parsing():
     assert usage.server_tool_use.tool_search_requests == 1  # Counted from server_tool_use blocks
 
 
+_CODE_RUN_CONTAINER: Final = {"id": "container_01", "expires_at": "2026-12-16T06:00:00Z"}
+_PARIS_CODE_CALL: Final = {
+    "id": "srvtoolu_01Code",
+    "type": "function",
+    "function": {"name": "code_execution", "arguments": json.dumps({"code": "print(get_weather('Paris'))"})},
+}
+_PARIS_TOOL_CALL: Final = {
+    "id": "toolu_01Paris",
+    "type": "function",
+    "function": {"name": "get_weather", "arguments": json.dumps({"city": "Paris"})},
+    "caller": {"type": "code_execution_20260120", "tool_id": "srvtoolu_01Code"},
+}
+_PARIS_CODE_RESULT: Final = {
+    "type": "code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01Code",
+    "content": {"type": "code_execution_result", "stdout": "sunny\n", "stderr": "", "return_code": 0, "content": []},
+}
+
+
+def _paris_code_run_turn(server_tool_calls: list[dict]) -> dict:
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [_PARIS_TOOL_CALL],
+        "provider_specific_fields": {"server_tool_calls": server_tool_calls, "container": _CODE_RUN_CONTAINER},
+    }
+
+
+_PARIS_TOOL_ANSWER: Final = {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"}
+_WAITING_CODE_RUN: Final = (
+    {"role": "user", "content": "What is the weather in Paris?"},
+    _paris_code_run_turn([_PARIS_CODE_CALL]),
+    _PARIS_TOOL_ANSWER,
+)
+
+
+@pytest.mark.parametrize(
+    ("messages", "optional_params", "expected_container"),
+    [
+        pytest.param(_WAITING_CODE_RUN, {}, "container_01", id="code_run_waiting_on_the_tool"),
+        pytest.param(_WAITING_CODE_RUN, {"container": "container_02"}, "container_02", id="container_passed"),
+        pytest.param(
+            _WAITING_CODE_RUN,
+            {"extra_body": {"container": "container_02"}},
+            "container_02",
+            id="container_in_extra_body",
+        ),
+        pytest.param(
+            (
+                *_WAITING_CODE_RUN,
+                {
+                    "role": "assistant",
+                    "content": "Paris is sunny.",
+                    "provider_specific_fields": {
+                        "tool_results": [_PARIS_CODE_RESULT],
+                        "container": _CODE_RUN_CONTAINER,
+                    },
+                },
+                {"role": "user", "content": "Thanks. And tomorrow?"},
+            ),
+            {},
+            None,
+            id="code_run_finished",
+        ),
+        pytest.param(
+            (
+                {"role": "user", "content": "What is the weather in Paris?"},
+                _paris_code_run_turn([]),
+                _PARIS_TOOL_ANSWER,
+            ),
+            {},
+            None,
+            id="code_run_not_in_request",
+        ),
+    ],
+)
+def test_transform_request_sends_the_replayed_container_only_while_a_code_run_waits_on_a_tool(
+    messages: tuple[dict, ...], optional_params: dict, expected_container: str | None
+) -> None:
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-sonnet-5-5",
+        messages=list(messages),
+        optional_params={"tools": [{"type": "code_execution_20260120", "name": "code_execution"}], **optional_params},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result.get("container") == expected_container
+
+
 def test_allowed_callers_field_preservation():
     """Test that allowed_callers field is preserved during tool transformation."""
     config = AnthropicConfig()
@@ -5787,7 +5877,20 @@ def test_advisor_tool_map_tool_helper():
     assert mcp_server is None
 
 
-def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_proxy_model_group_serves(monkeypatch):
+@pytest.mark.parametrize(
+    ("team_id", "advisor_model", "sent_model"),
+    [
+        (None, "code/claude-opus-4-8", "claude-opus-4-8"),
+        ("team-a", "code/claude-opus-4-8", "claude-opus-4-8"),
+        ("team-a", "team-advisor", "claude-opus-4-7"),
+        ("team-b", "team-advisor", "claude-opus-4-6"),
+        ("team-c", "team-advisor", "team-advisor"),
+        (None, "team-advisor", "team-advisor"),
+    ],
+)
+def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_proxy_model_group_serves(
+    monkeypatch: pytest.MonkeyPatch, team_id: str | None, advisor_model: str, sent_model: str
+) -> None:
     import litellm.proxy.proxy_server as proxy_server
     from litellm import Router
 
@@ -5796,17 +5899,37 @@ def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_p
         "llm_router",
         Router(
             model_list=[
-                {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}}
+                {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {
+                    "model_name": "model_name_team-a_1",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "team-advisor"},
+                },
+                {
+                    "model_name": "model_name_team-b_1",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-6"},
+                    "model_info": {"team_id": "team-b", "team_public_model_name": "team-advisor"},
+                },
             ]
         ),
     )
+    config: Final = AnthropicConfig()
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model, "max_uses": 2}
 
-    returned_tool, mcp_server = AnthropicConfig().map_tool_helper(
-        {"type": "advisor_20260301", "name": "advisor", "model": "code/claude-opus-4-8", "max_uses": 2}
+    request: Final = config.transform_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        optional_params=config.map_openai_params(
+            non_default_params={"tools": [advisor_tool]},
+            optional_params={},
+            model="claude-sonnet-5",
+            drop_params=False,
+        ),
+        litellm_params={"metadata": {"user_api_key_team_id": team_id}},
+        headers={},
     )
 
-    assert returned_tool == {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-4-8", "max_uses": 2}
-    assert mcp_server is None
+    assert request["tools"] == [{**advisor_tool, "model": sent_model}]
 
 
 def test_advisor_tool_map_tool_helper_with_optional_fields():
@@ -11259,6 +11382,13 @@ def test_refusal_without_an_explanation_sets_no_message_refusal(stop_details: di
     result: Final = _transform_message_body(_refusal_message_body("refusal", stop_details))
 
     assert result.choices[0].message.get("refusal") is None
+
+
+def test_schema_enforcement_failure_is_not_reported_as_a_clean_stop():
+    result: Final = _transform_message_body(_refusal_message_body("schema_enforcement_failed", None))
+
+    assert result.choices[0].finish_reason == "length"
+    assert result.choices[0].message.provider_specific_fields["stop_reason"] == "schema_enforcement_failed"
 
 
 _RAN_SEARCH: Final = {
