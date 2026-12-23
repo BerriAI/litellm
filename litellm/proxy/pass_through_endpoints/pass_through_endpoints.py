@@ -66,6 +66,7 @@ from litellm.constants import (
     PASSTHROUGH_UPSTREAM_ERROR_BODY_MAX_LOG_CHARS,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_BY_LITELLM,
+    SENT_SESSION_ID_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     WEBSOCKET_CLOSE_REASON_MAX_BYTES,
@@ -275,6 +276,7 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
             "used_client_oauth_token",
             "claude_subscription_usage",
             "routing_decision",
+            SENT_SESSION_ID_METADATA_KEY,
             SESSION_ID_INHERITED_METADATA_KEY,
         )
         and (key != "model_info" or isinstance(value, Mapping))
