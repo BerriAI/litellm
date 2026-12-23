@@ -1,6 +1,6 @@
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final
 
 import pytest
@@ -351,6 +351,38 @@ class TestOllamaGetModelInfo:
         assert info["max_input_tokens"] == 8192
         assert lookup_authorizations == (call_authorization,)
         assert "Bearer openai-key" not in lookup_authorizations
+
+    @pytest.mark.respx(assert_all_called=False)
+    @pytest.mark.parametrize(
+        "look_up",
+        [
+            lambda: litellm.get_model_info("key-probe", custom_llm_provider="ollama_chat"),
+            lambda: litellm.supports_function_calling("ollama_chat/key-probe"),
+        ],
+        ids=["provider-passed-separately", "supports-helper"],
+    )
+    def test_lookups_that_split_off_the_provider_send_the_ollama_chat_key(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, look_up: Callable[[], object]
+    ) -> None:
+        from litellm.utils import cached_get_model_info_helper
+
+        monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+        monkeypatch.setattr(litellm, "openai_key", "openai-key")
+        monkeypatch.setattr(litellm, "api_key", "global-provider-key")
+        monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
+        show: Final = respx_mock.post("http://ollama-default.test:11434/api/show").respond(
+            200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+        )
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+        try:
+            look_up()
+        finally:
+            litellm.get_model_info.cache_clear()
+            cached_get_model_info_helper.cache_clear()
+
+        assert [call.request.headers.get("authorization") for call in show.calls] == ["Bearer module-ollama-key"]
 
     @pytest.mark.respx(assert_all_called=False)
     def test_default_server_lookups_go_to_the_server_an_ollama_chat_call_uses(

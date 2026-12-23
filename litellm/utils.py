@@ -12124,7 +12124,7 @@ class ProviderConfigManager:
             # Dynamic model listing for Ollama server
             from litellm.llms.ollama.common_utils import OllamaModelInfo
 
-            return OllamaModelInfo()
+            return OllamaModelInfo(custom_llm_provider=provider.value)
         elif LlmProviders.VLLM == provider:
             from litellm.llms.vllm.common_utils import VLLMModelInfo
 

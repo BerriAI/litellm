@@ -138,6 +138,9 @@ class OllamaModelInfo(BaseLLMModelInfo):
     Returns the union of all model names.
     """
 
+    def __init__(self, custom_llm_provider: str = "ollama") -> None:
+        self.custom_llm_provider: Final = custom_llm_provider
+
     @staticmethod
     def get_api_key(api_key: str | None = None) -> str | None:
         """Get API key from environment variables or litellm configuration"""
@@ -291,7 +294,10 @@ class OllamaModelInfo(BaseLLMModelInfo):
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
         from litellm import module_level_client
 
-        ollama_chat_key: Final = litellm.ollama_key if model.startswith("ollama_chat/") else None
+        route: Final = (
+            model.partition("/")[0] if model.startswith(("ollama/", "ollama_chat/")) else self.custom_llm_provider
+        )
+        ollama_chat_key: Final = litellm.ollama_key if route == "ollama_chat" else None
         model = self._strip_ollama_model_prefix(model)
         passed_api_base: Final = api_base
         api_base = self.get_server_api_base(api_base)
