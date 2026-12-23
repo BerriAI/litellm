@@ -4882,8 +4882,9 @@ class TestResponsesWSFirstFrameModelAuth:
             ({"type": "response.create", "input": []}, False),
         ],
     )
+    @pytest.mark.parametrize("model_in_url", [True, False])
     async def test_a_socket_opened_with_a_buffer_event_gives_its_budget_hold_back_while_it_is_open(
-        self, first_frame: Mapping[str, object], released_while_open: bool
+        self, first_frame: Mapping[str, object], released_while_open: bool, model_in_url: bool
     ):
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
@@ -4894,9 +4895,16 @@ class TestResponsesWSFirstFrameModelAuth:
         ws.scope = {"headers": []}
         ws.url = "ws://testserver/v1/responses"
         ws.accept = AsyncMock()
-        ws.receive_text = AsyncMock(return_value=json.dumps(first_frame))
+        frame_model = {} if model_in_url else {"model": "gpt-audio-group"}
+        ws.receive_text = AsyncMock(return_value=json.dumps({**first_frame, **frame_model}))
         ws.close = AsyncMock()
         budget_reservation = {"reserved_cost": 0.5, "entries": []}
+        frame_model_reservation = {"reserved_cost": 0.75, "entries": []}
+
+        async def authorize_frame_model(user_api_key_dict, **kwargs):
+            user_api_key_dict.budget_reservation = frame_model_reservation
+
+        held = budget_reservation if model_in_url else frame_model_reservation
         user_api_key_dict = UserAPIKeyAuth(
             api_key="sk-socket", request_route="/v1/responses", budget_reservation=budget_reservation
         )
@@ -4931,11 +4939,18 @@ class TestResponsesWSFirstFrameModelAuth:
                 "litellm.proxy.proxy_server.proxy_logging_obj",
                 proxy_logging_obj,
             ),
+            patch(  # test-quality-ok: the frame's model is authorized against a live proxy; the hold it takes is under test
+                "litellm.proxy.response_api_endpoints.endpoints._enforce_responses_ws_first_frame_model_auth",
+                new_callable=AsyncMock,
+                side_effect=authorize_frame_model,
+            ),
         ):
-            await responses_websocket_endpoint(websocket=ws, model="gpt-audio-group", user_api_key_dict=user_api_key_dict)
+            await responses_websocket_endpoint(
+                websocket=ws, model="gpt-audio-group" if model_in_url else None, user_api_key_dict=user_api_key_dict
+            )
 
-        assert released_before_relay == ([budget_reservation] if released_while_open else [])
-        assert held_at_admission == [None if released_while_open else budget_reservation]
+        assert released_before_relay == ([held] if released_while_open else [])
+        assert held_at_admission == [None if released_while_open else held]
 
     @pytest.mark.asyncio
     async def test_a_refused_turn_row_shares_the_session_id_of_the_turns_the_router_relays(self):

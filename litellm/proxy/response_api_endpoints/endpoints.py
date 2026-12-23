@@ -2934,8 +2934,6 @@ async def _responses_websocket_session(
     if result is None:
         return
     resolved_model, first_message = result
-    if not _is_response_create(first_message):
-        await _release_admission_budget_hold(user_api_key_dict)
 
     data: dict[str, object] = {
         "model": resolved_model,
@@ -2972,6 +2970,8 @@ async def _responses_websocket_session(
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
             )
+        if not _is_response_create(first_message):
+            await _release_admission_budget_hold(user_api_key_dict)
         (
             data,
             litellm_logging_obj,
