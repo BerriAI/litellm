@@ -372,13 +372,17 @@ if MCP_AVAILABLE:
             handle_mcp_tool_call,
             handle_mcp_tool_search,
             handle_skill_search,
+            mcp_tool_search_enabled,
         )
         from litellm.proxy.proxy_server import general_settings, proxy_config, proxy_logging_obj
 
-        if not getattr(getattr(user_api_key_dict, "object_permission", None), "mcp_tool_search_enabled", False):
+        if not mcp_tool_search_enabled(user_api_key_dict):
             raise HTTPException(
                 status_code=403,
-                detail={"error": "forbidden", "message": f"{tool_name} requires mcp_tool_search_enabled on the key"},
+                detail={
+                    "error": "forbidden",
+                    "message": f"{tool_name} requires mcp_tool_search_enabled on the key or its team",
+                },
             )
         tool_arguments: Final = data.get("arguments") or _NO_TOOL_ARGUMENTS
         if tool_name == AGENT_SEARCH_TOOL_NAME:
@@ -1122,20 +1126,17 @@ if MCP_AVAILABLE:
             if server_id is None:
                 server_id = mcp_server_name
 
+            from litellm.proxy.mcp_server.tool_search import (
+                get_virtual_tool_definitions,
+                mcp_tool_search_enabled,
+            )
+
             if (
                 apply_tool_filters
                 and server_id is None
                 and toolset_name is None
-                and getattr(
-                    getattr(user_api_key_dict, "object_permission", None),
-                    "mcp_tool_search_enabled",
-                    False,
-                )
+                and mcp_tool_search_enabled(user_api_key_dict)
             ):
-                from litellm.proxy.mcp_server.tool_search import (
-                    get_virtual_tool_definitions,
-                )
-
                 return {
                     "tools": get_virtual_tool_definitions(),
                     "error": None,

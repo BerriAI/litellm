@@ -618,6 +618,38 @@ class TestGetVirtualToolDefinitions:
         }
 
 
+class TestMcpToolSearchEnabledResolution:
+    @pytest.mark.parametrize(
+        ("key_choice", "team_choice", "expected"),
+        [
+            (None, None, False),
+            (None, True, True),
+            (None, False, False),
+            (True, None, True),
+            (False, True, False),
+            (True, False, True),
+        ],
+    )
+    def test_key_choice_wins_and_team_choice_fills_in(
+        self, key_choice: bool | None, team_choice: bool | None, expected: bool
+    ) -> None:
+        from litellm.proxy.mcp_server.tool_search import mcp_tool_search_enabled
+
+        user_api_key_dict = UserAPIKeyAuth(
+            api_key="k",
+            team_id="team-1",
+            object_permission=_make_perm(mcp_tool_search_enabled=key_choice),
+            team_object_permission=_make_perm(mcp_tool_search_enabled=team_choice),
+        )
+
+        assert mcp_tool_search_enabled(user_api_key_dict) is expected
+
+    def test_no_caller_means_disabled(self) -> None:
+        from litellm.proxy.mcp_server.tool_search import mcp_tool_search_enabled
+
+        assert mcp_tool_search_enabled(None) is False
+
+
 class TestListToolRestApiWithToolSearch:
     @pytest.mark.asyncio
     async def test_returns_only_virtual_tools_when_flag_enabled(self) -> None:
@@ -650,6 +682,38 @@ class TestListToolRestApiWithToolSearch:
         assert result["error"] is None
         tool_names = [t["name"] for t in result["tools"]]
         assert set(tool_names) == {
+            MCP_TOOL_SEARCH_TOOL_NAME,
+            MCP_TOOL_CALL_TOOL_NAME,
+            AGENT_SEARCH_TOOL_NAME,
+            SKILL_SEARCH_TOOL_NAME,
+        }
+
+    @pytest.mark.asyncio
+    async def test_returns_only_virtual_tools_when_only_the_team_enables_search(self) -> None:
+        from litellm.proxy.mcp_server.rest_endpoints import router
+
+        user_api_key_dict = UserAPIKeyAuth(
+            api_key="test_key",
+            team_id="team-1",
+            object_permission=_make_perm(mcp_servers=["github", "slack"]),
+            team_object_permission=_make_perm(mcp_tool_search_enabled=True),
+        )
+        mock_request = MagicMock()
+        mock_request.headers = {}
+        list_fn = next(
+            r.endpoint
+            for r in router.routes
+            if hasattr(r, "path") and r.path.endswith("/tools/list") and hasattr(r, "methods") and "GET" in r.methods
+        )
+
+        result = await list_fn(
+            request=mock_request,
+            server_id=None,
+            include_disabled_tools=False,
+            user_api_key_dict=user_api_key_dict,
+        )
+
+        assert {t["name"] for t in result["tools"]} == {
             MCP_TOOL_SEARCH_TOOL_NAME,
             MCP_TOOL_CALL_TOOL_NAME,
             AGENT_SEARCH_TOOL_NAME,
