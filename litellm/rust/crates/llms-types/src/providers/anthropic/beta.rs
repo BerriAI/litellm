@@ -114,6 +114,8 @@ pub enum AnthropicBeta {
     TextEditor20250124,
     #[strum(serialize = "thinking-binding-controls-2026-08-01")]
     ThinkingBindingControls20260801,
+    #[strum(serialize = "thinking-display-titles-2026-12-01")]
+    ThinkingDisplayTitles20261201,
     #[strum(serialize = "thinking-display-updates-2026-08-18")]
     ThinkingDisplayUpdates20260818,
     #[strum(serialize = "token-efficient-tools-2025-02-19")]
@@ -205,7 +207,7 @@ pub enum AnthropicBeta {
 }
 
 impl AnthropicBeta {
-    pub const KNOWN: [Self; 78] = [
+    pub const KNOWN: [Self; 79] = [
         Self::Oauth20250420,
         Self::WebFetch20250910,
         Self::WebSearch20250305,
@@ -241,6 +243,7 @@ impl AnthropicBeta {
         Self::TextEditor20241022,
         Self::TextEditor20250124,
         Self::ThinkingBindingControls20260801,
+        Self::ThinkingDisplayTitles20261201,
         Self::ThinkingDisplayUpdates20260818,
         Self::TokenEfficientTools20250219,
         Self::ToolExamples20251029,
@@ -400,6 +403,7 @@ impl AnthropicBeta {
             | Self::Effort20251124
             | Self::FineGrainedToolStreaming20250514
             | Self::ThinkingBindingControls20260801
+            | Self::ThinkingDisplayTitles20261201
             | Self::ThinkingDisplayUpdates20260818 => &[],
             Self::InterleavedThinking20250514
             | Self::Output128k20250219
@@ -562,6 +566,7 @@ mod tests {
             AnthropicBeta::TextEditor20241022,
             AnthropicBeta::TextEditor20250124,
             AnthropicBeta::ThinkingBindingControls20260801,
+            AnthropicBeta::ThinkingDisplayTitles20261201,
             AnthropicBeta::ThinkingDisplayUpdates20260818,
             AnthropicBeta::TokenEfficientTools20250219,
             AnthropicBeta::ToolExamples20251029,
