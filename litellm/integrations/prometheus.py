@@ -2931,9 +2931,12 @@ class PrometheusLogger(CustomLogger):
             enum_values=enum_values,
             label_context=label_context,
         )
-        self.litellm_provider_filtered_responses_total.labels(
-            **{label: reason if label == PROVIDER_FILTER_REASON_LABEL else value for label, value in labels.items()}
-        ).inc()
+        counter: Final = self.litellm_provider_filtered_responses_total
+        filled: Final = {
+            label: reason if label == PROVIDER_FILTER_REASON_LABEL else value for label, value in labels.items()
+        }
+        series: Final = counter.labels(**filled) if filled else counter
+        series.inc()
 
     def set_spend_capture_rate(self, api_provider: str, capture_rate: float | None) -> None:
         labels: Final = prometheus_label_factory(

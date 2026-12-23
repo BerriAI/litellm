@@ -7,6 +7,7 @@ import pytest
 from prometheus_client import REGISTRY
 from prometheus_client.samples import Sample
 
+import litellm
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.internal_call_metadata import (
     BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN,
@@ -195,3 +196,17 @@ async def test_a_stored_response_is_counted_where_its_spend_is(
         metadata={INTERNAL_CALL_ORIGIN_METADATA_KEY: origin} if origin is not None else {},
     )
     assert tuple(_counted().values()) == ((1,) if counted else ())
+
+
+@pytest.mark.asyncio
+async def test_a_filtered_response_keeps_its_token_metrics_when_every_label_is_excluded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "prometheus_exclude_labels", ["model", "api_provider", "reason"])
+    await _log_success(_chat(_choice("content_filter")))
+    totals: Final = {
+        sample.name: sample.value
+        for sample in _samples()
+        if sample.name in (METRIC, "litellm_total_tokens_metric_total")
+    }
+    assert totals == {METRIC: 1, "litellm_total_tokens_metric_total": 9}
