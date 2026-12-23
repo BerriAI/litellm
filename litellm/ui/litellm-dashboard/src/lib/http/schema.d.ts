@@ -29299,6 +29299,10 @@ export interface components {
             agents?: string[] | null;
             /** Mcp Access Groups */
             mcp_access_groups?: string[] | null;
+            /** Mcp Auth Profiles */
+            mcp_auth_profiles?: {
+                [key: string]: string;
+            } | null;
             /** Mcp Servers */
             mcp_servers?: string[] | null;
             /** Mcp Tool Permissions */

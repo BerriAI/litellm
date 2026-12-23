@@ -19,6 +19,7 @@ from typing_extensions import TypeIs  # noqa: TID251  # narrows the raw payload 
 from litellm.types.proxy.management_endpoints.request_base import (
     GenerateRequestBase,
     PermissionWithAccounts,
+    parse_account_permission,
 )
 from litellm.types.router import ContentPolicyFallbackRules, UpdateRouterConfig
 from litellm.types.utils import LiteLLMPydanticObjectBase
@@ -112,9 +113,7 @@ class GenerateKeyRequest(KeyRequestBase):
     @field_validator("object_permission", mode="before", json_schema_input_type=PermissionWithAccounts | None)
     @classmethod
     def parse_new_key_permission(cls, value: object) -> object:
-        if _is_mapping(value) and "mcp_auth_profiles" in value:
-            return PermissionWithAccounts.model_validate(value)
-        return value
+        return parse_account_permission(value)
 
     tpm_limit: int | None = Field(default=None, ge=0)
     rpm_limit: int | None = Field(default=None, ge=0)
@@ -145,6 +144,8 @@ def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:  # guard-ok: 
 
 
 class UpdateKeyRequest(KeyRequestBase):
+    _keep_accounts = field_validator("object_permission", mode="before")(parse_account_permission)
+
     fleet_key_id: str | None = Field(default=None, min_length=1, exclude=True)
     tpm_limit: int | None = Field(default=None, ge=0)
     rpm_limit: int | None = Field(default=None, ge=0)
@@ -205,7 +206,7 @@ class RegenerateKeyRequest(GenerateKeyRequest):
     @field_validator("object_permission", mode="before")
     @classmethod
     def parse_new_key_permission(cls, value: object) -> object:
-        return value
+        return parse_account_permission(value)
 
     # This needs to be different from UpdateKeyRequest, because "key" is optional for this
     key: str | None = None

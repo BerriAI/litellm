@@ -91,6 +91,7 @@ async def prepare_object_permission_upsert(
     existing_object_permission_id: str | None,
     prisma_client: DatabaseClient,
     can_grant_apps: bool = False,
+    carries_accounts: bool = False,
 ) -> ObjectPermissionUpsert:
     """
     Read-and-merge half of an object permission upsert; performs no writes.
@@ -108,7 +109,9 @@ async def prepare_object_permission_upsert(
     update cannot leave permission changes live.
     """
     object_permission_id: Final = existing_object_permission_id or str(uuid.uuid4())
-    existing_object_permission: Final = await ObjectPermissionRepository(prisma_client).table.find_unique(
+    permissions: Final = ObjectPermissionRepository(prisma_client)
+    reads: Final = permissions.writer_table if carries_accounts else permissions.table
+    existing_object_permission: Final = await reads.find_unique(
         where={"object_permission_id": object_permission_id},
     )
     existing_fields: Final[dict[str, object]] = (
@@ -123,6 +126,7 @@ async def prepare_object_permission_upsert(
         prisma_client=prisma_client,
     )
     # An empty list read back and rewritten changes nothing, and can undo what another edit just put there.
+    # The account map has its own write: Prisma rows can't carry the column.
     merged: Final[dict[str, object]] = {
         key: value
         for key, value in (
@@ -130,7 +134,7 @@ async def prepare_object_permission_upsert(
             *new_object_permission.items(),
             ("object_permission_id", object_permission_id),
         )
-        if can_grant_apps or key != "apps"
+        if key != "mcp_auth_profiles" and (can_grant_apps or key != "apps")
     }
     record: Final[dict[str, object]] = {
         **merged,

@@ -4,13 +4,14 @@ import json
 import os
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, TypeVar
 
 import psycopg
 import pytest
@@ -36,6 +37,8 @@ LICENSE_REASON: Final = "needs an enterprise license: set LITELLM_LICENSE"
 LICENSE: Final = os.environ.get("LITELLM_LICENSE")
 LICENSED: Final = pytest.mark.skipif(not LICENSE, reason=LICENSE_REASON)
 _DEFAULTS: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
+
+_Answer = TypeVar("_Answer")
 
 HolderKind: TypeAlias = Literal["key", "team", "agent"]
 
@@ -105,7 +108,7 @@ def use_cluster_database(cluster: Cluster, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @contextmanager
-def joined_pod(cluster: Cluster, directory: Path, overrides: Mapping[str, str]) -> Iterator[Gateway]:
+def joined_pod(cluster: Cluster, directory: Path, overrides: Mapping[str, str] = MappingProxyType({})) -> Iterator[Gateway]:
     """Another pod on the cluster's database and Redis."""
     with owned_proxy(cluster.pod, directory, {**cluster.environment, **overrides}) as pod:
         yield replace(pod, database_url=cluster.database_url)
@@ -196,6 +199,16 @@ def write_grants(holder: Holder, grants: JsonValue) -> None:
     )
 
 
+def row_of(holder: Holder) -> Mapping[str, JsonValue]:
+    table, column = _HOLDER_TABLE[holder.kind]
+    query: Final = sql.SQL("SELECT to_jsonb(h) - 'updated_at' AS row FROM {} h WHERE {} = %s").format(
+        sql.Identifier(table), sql.Identifier(column)
+    )
+    with psycopg.connect(os.environ["DATABASE_URL"]) as connection:
+        (row,) = connection.execute(query, (holder.id,)).fetchall()
+    return TypeAdapter(dict[str, JsonValue]).validate_python(row[0])
+
+
 @contextmanager
 def refused_writes(table: str, condition: sql.Composable, *, at_commit: bool = False) -> Iterator[None]:
     """Postgres itself refuses every insert or update of ``table`` that matches, at the statement or at commit."""
@@ -220,6 +233,45 @@ def refused_writes(table: str, condition: sql.Composable, *, at_commit: bool = F
         finally:
             admin.execute(sql.SQL("DROP TRIGGER {} ON {}").format(name, target))
             admin.execute(sql.SQL("DROP FUNCTION {}()").format(name))
+
+
+def while_row_is_locked(
+    table: str, column: str, value: str, request: Callable[[], _Answer], meanwhile: sql.Composable | None = None
+) -> _Answer:
+    """Hold the row, start ``request``, wait until it is blocked on the row, run ``meanwhile`` and commit."""
+    locked: Final = sql.SQL("SELECT 1 FROM {} WHERE {} = %s FOR UPDATE").format(
+        sql.Identifier(table), sql.Identifier(column)
+    )
+    blocked: Final = (
+        "SELECT count(*) FROM pg_stat_activity "
+        "WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0"
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(os.environ["DATABASE_URL"]) as holder:
+        assert holder.execute(locked, (value,)).fetchone() is not None
+        sent: Final[Future[_Answer]] = pool.submit(request)
+
+        def waiting() -> bool:
+            with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as observer:
+                found: Final = observer.execute(blocked).fetchone()
+            return found is not None and found[0] > 0
+
+        eventually(lambda: (waiting(), sent.done()), lambda state: any(state), seconds=10)
+        assert not sent.done(), f"the request answered without reaching the locked row: {sent.result()!r}"
+        if meanwhile is not None:
+            holder.execute(meanwhile)
+        holder.commit()
+        return sent.result(timeout=30)
+
+
+def delete_row(table: str, column: str, value: str) -> sql.Composable:
+    return sql.SQL("DELETE FROM {} WHERE {} = {}").format(
+        sql.Identifier(table), sql.Identifier(column), sql.Literal(value)
+    )
+
+
+def created_by_its_owner(key: str, owner: str) -> None:
+    """Only the user who created a key may edit it without being an admin."""
+    write_rows('UPDATE "LiteLLM_VerificationToken" SET created_by = %s WHERE token = %s', (owner, key_hash(key)))
 
 
 def shown_grants(permission: object) -> object:

@@ -446,6 +446,7 @@ if TYPE_CHECKING:
     from litellm.proxy.db.autorouter_session_rollup import AutoRouterTurnTransaction, UnwrittenTurns
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
+    from litellm.proxy.db.prisma_client import PrismaTransaction
     from litellm.proxy.db.spend_log_tool_index import ToolUsageTransaction
     from litellm.repositories.prisma_protocols import TableActions
     from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
@@ -525,7 +526,7 @@ def _update_many_batch(db: PrismaWrapper | RoutingPrismaWrapper) -> _UpdateManyB
 
 
 def query_raw_rows(
-    db: PrismaWrapper | RoutingPrismaWrapper, query: str, *args: object
+    db: "PrismaWrapper | RoutingPrismaWrapper | PrismaTransaction", query: str, *args: object
 ) -> Awaitable[Sequence[Mapping[str, object]]]:
     return db.query_raw(query, *args)
 

@@ -30,6 +30,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
 )
 from litellm.repositories.table_repositories import DeletedVerificationTokenRepository
 from litellm.secret_managers.base_secret_manager import BaseSecretManager
+from litellm.types.proxy.management_endpoints.request_base import PermissionWithAccounts
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -40,6 +41,23 @@ LITELLM_PREFIX_STORED_VIRTUAL_KEYS: Final = "litellm/"
 
 class _ModelDumpable(Protocol):
     def model_dump(self) -> object: ...
+
+
+def _audited_accounts(
+    data: GenerateKeyRequest | UpdateKeyRequest | RegenerateKeyRequest | None,
+) -> Mapping[str, object]:
+    """The new map or the clear an audit row records; the request's dump leaves it out."""
+    sent: Final = data.object_permission if data is not None else None
+    if not isinstance(sent, PermissionWithAccounts):
+        return {}
+    if "mcp_auth_profiles" not in sent.model_fields_set:
+        return {}
+    return {"object_permission": {**sent.model_dump(exclude_unset=True), "mcp_auth_profiles": sent.mcp_auth_profiles}}
+
+
+def _with_audited_accounts(updated_values: str, data: GenerateKeyRequest | RegenerateKeyRequest | None) -> str:
+    accounts: Final = _audited_accounts(data)
+    return json.dumps({**json.loads(updated_values), **accounts}) if accounts else updated_values
 
 
 class KeyManagementEventHooks:
@@ -66,7 +84,7 @@ class KeyManagementEventHooks:
         from litellm.proxy.proxy_server import litellm_proxy_admin_name
 
         if is_audit_logging_enabled():
-            _updated_values: Final = response.model_dump_json(exclude_none=True)
+            _updated_values: Final = _with_audited_accounts(response.model_dump_json(exclude_none=True), data)
             asyncio.create_task(
                 create_audit_log_for_update(
                     request_data=with_audit_actor(
@@ -133,6 +151,7 @@ class KeyManagementEventHooks:
             updated_fields: Final = {
                 **data.model_dump(exclude_none=True),
                 **({"project_id": data.project_id} if "project_id" in data.model_fields_set else {}),
+                **_audited_accounts(data),
             }
             audit_log: Final = with_audit_actor(
                 LiteLLM_AuditLogs(
@@ -202,7 +221,7 @@ class KeyManagementEventHooks:
                             table_name=LitellmTableNames.KEY_TABLE_NAME,
                             object_id=existing_key_row.token,
                             action="rotated",
-                            updated_values=response.model_dump_json(exclude_none=True),
+                            updated_values=_with_audited_accounts(response.model_dump_json(exclude_none=True), data),
                             before_value=existing_key_row.model_dump_json(exclude_none=True),
                         ),
                         user_api_key_dict,

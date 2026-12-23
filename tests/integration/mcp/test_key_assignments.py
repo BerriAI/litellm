@@ -2,7 +2,8 @@
 
 import json
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Final
 
@@ -26,11 +27,17 @@ from integration._support.client import (
     list_value,
     object_value,
 )
-from integration._support.database import write_rows
+from integration._support.database import read_rows, write_rows
 from integration._support.database_relay import database_relay, dropped_connection_relay, plaintext_database_url
 from integration._support.process import owned_proxy
 from pydantic import JsonValue
 
+import litellm
+from litellm.proxy import proxy_server
+from litellm.proxy._types import (
+    LitellmUserRoles,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.management_endpoints.key_management_endpoints import (
     list_key_helper,
 )
@@ -67,6 +74,11 @@ def scenario(pod: Gateway) -> Iterator[Scenario]:
 def tickets(scenario: Scenario) -> Iterator[Tickets]:
     with tickets_server(scenario, "build", "other") as value:
         yield value
+
+
+def _permission(server: str, account: str | None) -> dict[str, JsonValue]:
+    grants: Final[dict[str, JsonValue]] = {} if account is None else {"mcp_auth_profiles": {server: account}}
+    return {"mcp_servers": [server], **grants}
 
 
 def _assigned_key(scenario: Scenario, server: str, account: str = "build", **fields: JsonValue) -> str:
@@ -191,3 +203,28 @@ def test_a_dropped_map_read_shows_unavailable_and_keeps_the_page(
 
         assert _shown(pod, key) == ("unavailable",) * 2
         assert relay.dropped.is_set()
+
+
+# The cases below need a license the runner may not have. They drive the same endpoint functions in this process
+# against the cluster's database, with only the license check faked.
+_ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="account-admin", api_key="stub-admin")
+
+
+@asynccontextmanager
+async def _licensed_worker(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+    async with local_pod(monkeypatch):
+        yield
+
+
+def _audited(key: str, action: str) -> object:
+    rows: Final = read_rows(
+        'SELECT updated_values FROM "LiteLLM_AuditLog" WHERE object_id = %s AND action = %s ORDER BY updated_at',
+        (key_hash(key), action),
+    )
+    if not rows:
+        return "no row"
+    values: Final = object_value(rows[-1]["updated_values"])
+    permission: Final = values.get("object_permission")
+    return object_value(permission).get("mcp_auth_profiles", "absent") if permission else "absent"

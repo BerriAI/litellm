@@ -12,6 +12,7 @@ from litellm.proxy._types import (
     UpdateKeyRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.management_helpers.mcp_auth_assignment_types import ReplaceAssignment, requested_assignment
 from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import requested_grants
 
 
@@ -24,13 +25,13 @@ def test_ordinary_key_permissions_do_not_serialize_a_grant(permission: Mapping[s
 
 
 @pytest.mark.parametrize("request_type", [UpdateKeyRequest, RegenerateKeyRequest])
-def test_only_key_creation_accepts_mcp_auth_profiles(
+def test_key_edits_keep_the_sent_account_map(
     request_type: type[UpdateKeyRequest] | type[RegenerateKeyRequest],
 ) -> None:
-    with pytest.raises(ValidationError, match="mcp_auth_profiles can only be set when creating a key"):
-        request_type.model_validate(
-            {"key": "key-hash", "object_permission": {"mcp_auth_profiles": {"tickets": "Reader"}}}
-        )
+    request: Final = request_type.model_validate(
+        {"key": "key-hash", "object_permission": {"mcp_auth_profiles": {"tickets": "Reader"}}}
+    )
+    assert requested_assignment(request.object_permission) == ReplaceAssignment({"tickets": "Reader"})
 
 
 @pytest.mark.parametrize("size", [1, 256, 257])

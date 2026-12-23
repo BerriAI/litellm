@@ -1362,7 +1362,7 @@ async def test_key_update_recreates_missing_object_permission_with_existing_id()
 
 
 @pytest.mark.asyncio
-async def test_key_update_answers_a_vanished_key_as_main_does():
+async def test_key_update_without_accounts_answers_a_vanished_key_as_main_does():
     """A key deleted mid-request is answered with no fields and no error, permission or not."""
     from litellm.proxy.management_endpoints.key_management_endpoints import _update_key_row_in_transaction
 
@@ -1391,7 +1391,9 @@ async def _plan_key_permission(
 ) -> PermissionEdit:
     from litellm.proxy.management_endpoints.key_management_endpoints import _plan_key_permission_edit
 
-    edit: Final = await _plan_key_permission_edit(sent, existing_key_row, prisma_client)
+    edit: Final = await _plan_key_permission_edit(
+        sent, None, existing_key_row, _make_regenerate_user_api_key_dict(), prisma_client
+    )
     assert edit is not None
     return edit
 
