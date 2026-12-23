@@ -29,8 +29,8 @@ async def test_a_guardrail_block_on_a_fallback_retry_is_what_the_caller_gets(mon
     monkeypatch.setattr(litellm, "callbacks", [gate])
     router: Final = Router(
         model_list=[
-            {"model_name": "primary", "litellm_params": {"model": "openai/primary-model", "api_key": "sk-your-key"}},
-            {"model_name": "backup", "litellm_params": {"model": "openai/backup-model", "api_key": "sk-your-key"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/primary-model", "api_key": "<API_KEY>"}},
+            {"model_name": "backup", "litellm_params": {"model": "openai/backup-model", "api_key": "<API_KEY>"}},
         ],
         fallbacks=[{"primary": ["backup"]}],
         num_retries=2,
