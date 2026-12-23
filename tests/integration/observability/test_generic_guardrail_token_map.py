@@ -47,6 +47,7 @@ MCP_MODEL: Final = "token-map-mcp"
 JSON_MODEL: Final = "token-map-json"
 PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
 SLOW_READER: Final = "reads-a-slow-stream"
+SENT_WITHOUT_AN_ID: Final = "sent-without-an-id"
 MCP_TOOL_THE_PROXY_RUNS: Final[dict[str, JsonValue]] = {
     "type": "mcp",
     "server_label": "crm",
@@ -54,6 +55,7 @@ MCP_TOOL_THE_PROXY_RUNS: Final[dict[str, JsonValue]] = {
     "require_approval": "never",
 }
 ARGUMENTLESS_TOOLS: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "list_contacts"}}]
+HTTP_TOOLS: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "http_post"}}]
 TOOLS: Final[list[JsonValue]] = [
     {
         "type": "function",
@@ -142,12 +144,13 @@ def _chat_frame(identity: str, choice: Mapping[str, JsonValue]) -> bytes:
 class ToolCall:
     name: str
     arguments: str | None
+    identity: str | None = "call_1"
 
 
 def _tool_call_frames(identity: str, call: ToolCall) -> tuple[bytes, ...]:
     opening: Final[JsonValue] = {
         "index": 0,
-        "id": "call_1",
+        "id": call.identity,
         "type": "function",
         "function": {"name": call.name, "arguments": None if call.arguments is None else ""},
     }
@@ -184,7 +187,11 @@ def _complete(identity: str, text: str, call: ToolCall | None, choices: int) -> 
         if call is None
         else {
             "tool_calls": [
-                {"id": "call_1", "type": "function", "function": {"name": call.name, "arguments": call.arguments}}
+                {
+                    "id": call.identity,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments},
+                }
             ]
         }
     )
@@ -225,6 +232,10 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
         call: Final = (
             ToolCall("list_contacts", None)
             if body.get("tools") == ARGUMENTLESS_TOOLS
+            else ToolCall("http_post", json.dumps({"url": "/users", "body": json.dumps({"who": placeholders})}))
+            if body.get("tools") == HTTP_TOOLS
+            else ToolCall("lookup_profile", json.dumps({"who": placeholders}), identity=None)
+            if body.get("user") == SENT_WITHOUT_AN_ID
             else ToolCall("lookup_profile", json.dumps({"who": placeholders}))
             if body.get("tools")
             else None
@@ -524,6 +535,28 @@ def test_an_agent_tool_call_carries_the_real_values_as_valid_json(rig: Rig, stre
     assert served.text == f"Writing to {EMAIL} and {NAME}."
     assert "_1>" not in served.raw
     _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL, NAME_FRAGMENT)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_an_http_tool_call_whose_body_is_json_text_carries_a_body_that_reads_back_unchanged(
+    rig: Rig, stream: bool
+) -> None:
+    served: Final = _chat(rig, _marker(), f"Create {NAME}", [TOKEN_MAP_NAMES], stream=stream, tools=HTTP_TOOLS)
+
+    assert served.status == 200, served.raw
+    arguments: Final = json.loads(served.arguments)
+    assert (arguments["url"], json.loads(arguments["body"])) == ("/users", {"who": [NAME]})
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_a_tool_call_the_provider_sent_without_an_id_carries_the_real_value(rig: Rig, stream: bool) -> None:
+    served: Final = _chat(
+        rig, _marker(), f"Look up {EMAIL}", [TOKEN_MAP], stream=stream, tools=TOOLS, user=SENT_WITHOUT_AN_ID
+    )
+
+    assert served.status == 200, served.raw
+    assert json.loads(served.arguments) == {"who": [EMAIL]}
+    assert "<EMAIL" not in served.raw
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])

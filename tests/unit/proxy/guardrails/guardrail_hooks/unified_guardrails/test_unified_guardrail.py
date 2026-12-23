@@ -4178,6 +4178,46 @@ class TestTokenMapReplies:
         assert _streamed_tool_call_arguments(chunks) == '{"name": "<EMAIL_k7f>"}'
 
     @pytest.mark.asyncio
+    async def test_a_streamed_http_call_whose_body_is_json_text_carries_a_body_that_reads_back_unchanged(self) -> None:
+        _, request = _restoring_request({PLACEHOLDER: QUOTED_NAME}, stream=True)
+        arguments: Final = json.dumps({"url": "/users", "body": json.dumps({"name": PLACEHOLDER})})
+
+        out: Final = await _served_stream(
+            request,
+            [
+                _tool_call_chunk(0, call_id="call_1", name="http_post", arguments=arguments[:30]),
+                _tool_call_chunk(0, arguments=arguments[30:]),
+                ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="tool_calls")]),
+            ],
+        )
+
+        served: Final = json.loads(_streamed_tool_call_arguments(out))
+        assert (served["url"], json.loads(served["body"])) == ("/users", {"name": QUOTED_NAME})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("missing", [None, ""])
+    async def test_a_streamed_tool_call_the_provider_sent_without_an_id_is_restored_and_gets_one(
+        self, missing: str | None
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+
+        out: Final = await _served_stream(
+            request,
+            [
+                _tool_call_chunk(0, call_id=missing, name="look", arguments='["<EMA'),
+                _tool_call_chunk(0, call_id=missing, arguments='IL_k7f>"]'),
+                _tool_call_chunk(1, call_id="call_2", name="look", arguments='["<EMAIL_k7f>"]'),
+                ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="tool_calls")]),
+            ],
+        )
+
+        choices: Final = itertools.chain.from_iterable(item.choices for item in out)
+        calls: Final = tuple(itertools.chain.from_iterable(choice.delta.tool_calls or [] for choice in choices))
+        assert [call.function.arguments for call in calls] == [f'["{EMAIL}"]', "", f'["{EMAIL}"]']
+        assert calls[0].id and not calls[1].id
+        assert calls[2].id == "call_2" != calls[0].id
+
+    @pytest.mark.asyncio
     async def test_every_streamed_tool_call_of_every_choice_is_restored_with_its_own_arguments(self) -> None:
         _, request = _restoring_request({"<A>": "Ann", "<B>": "Bob", "<C>": "Cy"}, stream=True, n=2)
 

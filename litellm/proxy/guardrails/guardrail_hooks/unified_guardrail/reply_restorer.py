@@ -6,7 +6,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,  # pyright: ignore[reportUnknownVariableType]  # decorator is untyped upstream
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
-from litellm.litellm_core_utils.guardrail_token_map import TokenMap, restored_text, token_maps_of
+from litellm.litellm_core_utils.guardrail_token_map import TokenMap, restored_json, restored_text, token_maps_of
 from litellm.types.utils import GenericGuardrailAPIInputs
 
 _JSON_REPLY_FORMATS: Final = ("json_object", "json_schema")
@@ -27,7 +27,7 @@ def _with_restored_arguments(tool_call: object, token_map: TokenMap) -> object:
     arguments: Final = function.get("arguments")
     if not isinstance(arguments, str):
         return tool_call
-    return {**call, "function": {**function, "arguments": restored_text(arguments, token_map, as_json=True).text}}
+    return {**call, "function": {**function, "arguments": restored_json(arguments, token_map)}}
 
 
 class ReplyRestorer(CustomGuardrail):

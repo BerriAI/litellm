@@ -10,8 +10,10 @@ import asyncio
 import contextlib
 import copy
 import functools
+import itertools
 import json
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Mapping, Sequence
+import uuid
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_checkable
 
 import anyio
@@ -51,6 +53,7 @@ from litellm.types.utils import (
     MCP_GUARDRAIL_CALL_TYPES,
     CallTypes,
     CallTypesLiteral,
+    ChatCompletionDeltaToolCall,
     Delta,
     ModelResponseStream,
     StandardLoggingGuardrailInformation,
@@ -192,6 +195,26 @@ def _with_tool_calls_of(held: ModelResponseStream, rewritten: object) -> ModelRe
         for choice, after in zip(held.choices, _chunk_choices(rewritten), strict=True)
     ]
     return held.model_copy(update={"choices": choices})
+
+
+def _function_tool_call_fragments(
+    chunks: Iterable[object],
+) -> Iterator[tuple[tuple[int, int], ChatCompletionDeltaToolCall]]:
+    for choice in itertools.chain.from_iterable(map(_chunk_choices, chunks)):
+        if isinstance(choice, StreamingChoices):
+            for tool_call in choice.delta.tool_calls or ():
+                if isinstance(tool_call, ChatCompletionDeltaToolCall):
+                    yield (choice.index, tool_call.index), tool_call
+
+
+def _give_every_tool_call_an_id(chunks: Iterable[object]) -> None:
+    """The reply rebuilt from a stream leaves out a call without an id, so its arguments would keep their
+    placeholders. A complete reply gets the missing id the same way."""
+    fragments: Final = tuple(_function_tool_call_fragments(chunks))
+    identified: Final = frozenset(key for key, fragment in fragments if fragment.id)
+    opening: Final = {key: fragment for key, fragment in reversed(fragments) if key not in identified}
+    for fragment in opening.values():
+        fragment.id = str(uuid.uuid4())
 
 
 def _runs_or_hides_tool_calls(data: Mapping[str, object]) -> bool:
@@ -1197,6 +1220,8 @@ class UnifiedLLMGuardrails(CustomLogger):
         guardrail rewrote it in that copy. A block ends the stream first, so neither is ever released."""
         holds_refusal: Final = any(self._chunk_has_refusal(item) for item in responses_so_far)
         inspected: Final = copy.deepcopy(responses_so_far) if inspect or holds_refusal else ()
+        if rewrites_tool_calls:
+            _give_every_tool_call_an_id(inspected)
         if inspected:
             async for out in self._inspect_full_response_for_block(
                 endpoint_translation=endpoint_translation,

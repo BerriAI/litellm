@@ -34,6 +34,9 @@ UNRESTORABLE_TOKEN_MAP: Final = (
 
 _HTML_SAFE: Final = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"})
 _VALUES: Final = TypeAdapter(dict[Annotated[str, Field(min_length=1)], str], config=ConfigDict(strict=True))
+_JSON_STRINGS: Final = re.compile(r'("(?:[^"\\]+|\\.)*(?:"|\\?\Z))', re.DOTALL)
+_JSON_STRING: Final = TypeAdapter(str)
+_JSON_DOCUMENT: Final[TypeAdapter[dict[str, object] | list[object]]] = TypeAdapter(dict[str, object] | list[object])
 
 
 class RefusedTokenMap(GuardrailRaisedException):
@@ -134,6 +137,31 @@ def restored_text(text: str, token_map: TokenMap, *, as_json: bool = False) -> R
     cut: Final = next((match.start() for match in matches if match.start() < growing < match.end()), growing)
     ending: Final = lookup.pattern.sub(value, text[cut:])
     return RestoredText(lookup.pattern.sub(value, text[:cut]) + ending, len(ending))
+
+
+def _json_held_in(json_string: str) -> str | None:
+    try:
+        held: Final = _JSON_STRING.validate_json(json_string)
+        _ = _JSON_DOCUMENT.validate_json(held)
+    except ValidationError:
+        return None
+    return held
+
+
+def _restored_part(part: str, token_map: TokenMap) -> str:
+    held: Final = _json_held_in(part)
+    rewritten: Final = part if held is None else json.dumps(restored_json(held, token_map), ensure_ascii=False)
+    if held is None or _json_held_in(rewritten) in (None, held):
+        return restored_text(part, token_map, as_json=True).text
+    return rewritten
+
+
+def restored_json(document: str, token_map: TokenMap) -> str:
+    """A whole JSON document with its values restored. In a string that holds JSON itself, such as the body of an HTTP
+    tool, a value is escaped for both documents, so it cannot end the string it lands in."""
+    if "\\" not in document:
+        return restored_text(document, token_map, as_json=True).text
+    return "".join(_restored_part(part, token_map) for part in _JSON_STRINGS.split(document))
 
 
 class GuardrailTokenMaps:

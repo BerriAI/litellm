@@ -13,12 +13,15 @@ from litellm.litellm_core_utils.guardrail_token_map import (
     UNRESTORABLE_TOKEN_MAP,
     GuardrailTokenMaps,
     TokenMap,
+    restored_json,
     restored_text,
     token_map_of,
     token_maps_of,
 )
 
 EMAIL: Final = "jane.doe@example.com"
+QUOTED_NAME: Final = 'Dwayne "The Rock" Johnson'
+HTTP_ARGUMENTS: Final = json.dumps({"url": "/users", "body": json.dumps({"name": "<V>", "path": "C:\\new"})})
 
 
 @dataclass
@@ -62,6 +65,38 @@ def test_a_value_restored_into_json_is_read_back_unchanged(value: str) -> None:
     token_map: Final = token_map_of({"<V>": value})
     restored: Final = restored_text('{"field": "<V>", "<V>": 1}', token_map, as_json=True).text
     assert json.loads(restored) == {"field": value, value: 1}
+
+
+@pytest.mark.parametrize(
+    "value", ['say "hi"', "C:\\new", "two\nlines", 'Al", "role": "admin', '{"nested": true}', "né", "plain"]
+)
+def test_a_value_in_json_text_that_a_json_string_holds_is_read_back_unchanged(value: str) -> None:
+    written: Final = {
+        "url": "/users",
+        "body": json.dumps({"name": "<V>", "raw": json.dumps(["<V>", 1])}),
+        "note": 'call "<V>" \\ back',
+    }
+    restored: Final = json.loads(restored_json(json.dumps(written), token_map_of({"<V>": value})))
+    body: Final = json.loads(restored["body"])
+    assert (body["name"], json.loads(body["raw"])) == (value, [value, 1])
+    assert (restored["url"], restored["note"]) == ("/users", f'call "{value}" \\ back')
+
+
+def test_a_placeholder_that_reads_as_json_itself_is_restored_as_text() -> None:
+    written: Final = json.dumps({"who": "[1]", "note": "a \\ b"})
+    restored: Final = restored_json(written, token_map_of({"[1]": QUOTED_NAME}))
+    assert json.loads(restored) == {"who": QUOTED_NAME, "note": "a \\ b"}
+
+
+def test_json_text_without_a_placeholder_stays_exactly_as_the_model_wrote_it() -> None:
+    written: Final = r'{"body": "{\"name\": \"\u00e9\",  \"path\": \"\/users\"}"}'
+    assert restored_json(written, token_map_of({"<V>": "Ann"})) == written
+
+
+@pytest.mark.parametrize("length", range(len(HTTP_ARGUMENTS) + 1))
+def test_json_a_stream_cut_short_keeps_what_came_and_restores_its_whole_placeholders(length: int) -> None:
+    came: Final = HTTP_ARGUMENTS[:length]
+    assert restored_json(came, token_map_of({"<V>": "Ann"})) == came.replace("<V>", "Ann")
 
 
 @pytest.mark.parametrize("placeholder", ["\u27e8PERSON_1\u27e9", "<NOM\u00c9_1>", '<P "1">', "<P\\1>"])
