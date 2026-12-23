@@ -484,6 +484,29 @@ def test_display_name_is_configured_then_stock_for_its_own_slug_then_the_id(row,
     assert entry["display_name"] == expected
 
 
+_DESCRIBED_STOCK: Final = MappingProxyType(
+    {**_STOCK, "gpt-5.5": _STOCK["gpt-5.5"].model_copy(update={"description": "Codex's own words"})}
+)
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (_row("gpt-5.5", description="Our 5.5"), "Our 5.5"),
+        (_row("gpt-5.5"), "Codex's own words"),
+        (_row("fast-55", upstream_model="gpt-5.5", description="Fast 5.5"), "Fast 5.5"),
+        (_row("mystery", description="Fast default for code review"), "Fast default for code review"),
+        (_row("mystery"), None),
+    ],
+)
+def test_description_is_configured_then_stock_then_none(row, expected):
+    (entry,) = json.loads(codex_models_response_json((row,), stock=_DESCRIBED_STOCK, instructions=_PROMPT).json)[
+        "models"
+    ]
+
+    assert entry.get("description") == expected
+
+
 def test_priority_is_listing_order():
     entries = _models(_row("gpt-6-sol"), _row("mystery"), _row("gpt-5.5"))
 

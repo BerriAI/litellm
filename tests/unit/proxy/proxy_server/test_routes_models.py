@@ -362,38 +362,71 @@ def router_with_model_descriptions(monkeypatch: pytest.MonkeyPatch) -> Router:
     return router
 
 
+_NO_DESCRIPTION_KEY: Final = "<no description key>"
+
+
+@dataclass(frozen=True, slots=True)
+class _DescribedListing:
+    params: Mapping[str, str]
+    headers: Mapping[str, str]
+    rows_field: str
+    id_field: str
+    unset_description: str | None
+
+    def get(self, client: TestClient, params: Mapping[str, str]) -> httpx.Response:
+        return client.get("/v1/models", params={**params, **self.params}, headers=dict(self.headers))
+
+    def descriptions(self, response: httpx.Response) -> Mapping[str, object]:
+        return {
+            row[self.id_field]: row.get("description", _NO_DESCRIPTION_KEY) for row in response.json()[self.rows_field]
+        }
+
+
+_DESCRIBED_LISTINGS: Final = (
+    pytest.param(
+        _DescribedListing({}, {"anthropic-version": "2023-06-01"}, "data", "id", _NO_DESCRIPTION_KEY), id="anthropic"
+    ),
+    pytest.param(_DescribedListing({"client_version": "0.166.0"}, {}, "models", "slug", None), id="codex"),
+)
+
+
 @pytest.mark.usefixtures("router_with_model_descriptions")
+@pytest.mark.parametrize("listing", _DESCRIBED_LISTINGS)
 @pytest.mark.parametrize("params", [{}, {"scope": "expand"}], ids=["default", "expanded"])
-def test_anthropic_format_only_includes_configured_descriptions(
-    client: TestClient, auth_as: _AuthAs, params: Mapping[str, str]
+def test_listing_only_includes_configured_descriptions(
+    client: TestClient, auth_as: _AuthAs, listing: _DescribedListing, params: Mapping[str, str]
 ) -> None:
     with auth_as():
-        response = client.get("/v1/models", params=params, headers={"anthropic-version": "2023-06-01"})
+        response = listing.get(client, params)
 
     assert response.status_code == 200
-    rows = {row["id"]: row for row in response.json()["data"]}
-    assert rows["described"].get("description") == "A configured model description"
-    assert "description" not in rows["undescribed"]
+    descriptions = listing.descriptions(response)
+    assert descriptions["described"] == "A configured model description"
+    assert descriptions["undescribed"] == listing.unset_description
 
 
 @pytest.mark.usefixtures("router_with_model_descriptions")
-def test_anthropic_description_uses_internal_team_lookup_id(client: TestClient, auth_as: _AuthAs) -> None:
+@pytest.mark.parametrize("listing", _DESCRIBED_LISTINGS)
+def test_description_uses_internal_team_lookup_id(
+    client: TestClient, auth_as: _AuthAs, listing: _DescribedListing
+) -> None:
     with auth_as(team_id="team-1", team_models=["model_name_team-1_sonnet"]):
-        response = client.get("/v1/models", headers={"anthropic-version": "2023-06-01"})
+        response = listing.get(client, {})
 
     assert response.status_code == 200
-    (row,) = response.json()["data"]
-    assert (row["id"], row.get("description")) == ("team-sonnet", "A team model description")
+    assert listing.descriptions(response) == {"team-sonnet": "A team model description"}
 
 
 @pytest.mark.usefixtures("router_with_model_descriptions")
-def test_anthropic_description_uses_team_eligible_deployment(client: TestClient, auth_as: _AuthAs) -> None:
+@pytest.mark.parametrize("listing", _DESCRIBED_LISTINGS)
+def test_description_uses_team_eligible_deployment(
+    client: TestClient, auth_as: _AuthAs, listing: _DescribedListing
+) -> None:
     with auth_as(LitellmUserRoles.INTERNAL_USER, team_id="team-1", team_models=["shared"]):
-        response = client.get("/v1/models", headers={"anthropic-version": "2023-06-01"})
+        response = listing.get(client, {})
 
     assert response.status_code == 200
-    (row,) = response.json()["data"]
-    assert (row["id"], row.get("description")) == ("shared", "A shared description")
+    assert listing.descriptions(response) == {"shared": "A shared description"}
 
 
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])

@@ -13199,6 +13199,12 @@ async def model_list(
                     client_version=client_version,
                     stock=admin_codex_stock.models,
                     instructions=admin_codex_stock.instructions,
+                    descriptions=configured_descriptions(
+                        admin_entries,
+                        llm_router,
+                        team_id=effective_team_id,
+                        include_all_teams=effective_team_id is None,
+                    ),
                 ),
                 media_type="application/json",
             )
@@ -13249,6 +13255,12 @@ async def model_list(
                 client_version=client_version,
                 stock=codex_stock.models,
                 instructions=codex_stock.instructions,
+                descriptions=configured_descriptions(
+                    labels,
+                    llm_router,
+                    team_id=effective_team_id,
+                    include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
+                ),
             ),
             media_type="application/json",
         )

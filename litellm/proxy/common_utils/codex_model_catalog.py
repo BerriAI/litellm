@@ -14,7 +14,8 @@ declares (see ``codex_model_translation``). ``model_info.service_tiers`` becomes
 upstream. A ``model_info.max_input_tokens`` the operator sets replaces a known model's
 ``context_window``, up to the most Codex lets its own ``model_context_window`` raise that model to.
 A translated entry offers the model group's ``supported_reasoning_efforts`` as its reasoning levels,
-trimmed to the ones the requesting Codex release can parse.
+trimmed to the ones the requesting Codex release can parse. A ``model_info.description`` the operator sets is the
+entry's ``description``, which Codex shows beside the model in its picker, in place of Codex's own for a model it knows.
 
 The stock entries are Codex 0.166.0's bundled catalog, vendored unchanged from
 https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/models-manager/models.json (Apache-2.0)
@@ -155,7 +156,8 @@ class CodexCatalogRow:
     value per deployment behind the id, None where a deployment sets none, and
     `configured_max_input_tokens` one `model_info.max_input_tokens` per deployment the same way.
     `deployment_capabilities` holds what each deployment's model info, merged with the cost map,
-    declares. `supported_reasoning_efforts` is the model group's, None when unknown."""
+    declares. `supported_reasoning_efforts` is the model group's, None when unknown. `description` is the
+    `model_info.description` the operator set, read the way the Anthropic listing reads it."""
 
     id: str
     mode: str | None = None
@@ -170,6 +172,7 @@ class CodexCatalogRow:
     search_tool_support: tuple[bool | None, ...] = ()
     configured_max_input_tokens: tuple[int | None, ...] = ()
     deployment_capabilities: tuple[CodexDeploymentCapabilities, ...] = ()
+    description: str | None = None
 
 
 @cache
@@ -510,6 +513,7 @@ def _entry(
             priority=index,
             capabilities=combined_capabilities(row.deployment_capabilities, row.max_input_tokens),
             instructions=instructions,
+            description=row.description,
             service_tiers=configured if configured is not None else (),
             supports_search_tool=search_tool is True,
             reasoning_efforts=row.supported_reasoning_efforts or (),
@@ -524,6 +528,7 @@ def _entry(
     listing: Final = {
         "slug": row.id,
         "display_name": row.display_name if row.display_name is not None else stock_name,
+        **({} if row.description is None else {"description": row.description}),
         "priority": index,
         "visibility": "list",
         "supported_in_api": True,
@@ -765,7 +770,12 @@ def _deployment_capabilities(
 
 
 def _catalog_row(
-    row: ModelInfoResponse, lookup_id: str, label_id: str, llm_router: Router | None, team_id: str | None
+    row: ModelInfoResponse,
+    lookup_id: str,
+    label_id: str,
+    llm_router: Router | None,
+    team_id: str | None,
+    description: str | None = None,
 ) -> CodexCatalogRow:
     registry: Final = llm_router.registry() if llm_router is not None else None
     return CodexCatalogRow(
@@ -792,7 +802,11 @@ def _catalog_row(
             registry.group(lookup_id, field="max_input_tokens", team_id=team_id) if registry is not None else ()
         ),
         deployment_capabilities=_deployment_capabilities(lookup_id, registry, team_id),
+        description=description,
     )
+
+
+_NO_DESCRIPTIONS: Final[Mapping[str, str]] = MappingProxyType({})
 
 
 def codex_catalog_rows(
@@ -801,6 +815,7 @@ def codex_catalog_rows(
     llm_router: Router | None,
     team_id: str | None = None,
     label_entries: Sequence[tuple[str, str]] | None = None,
+    descriptions: Mapping[str, str] = _NO_DESCRIPTIONS,
 ) -> tuple[CodexCatalogRow, ...]:
     """`rows` joined with the router's configured metadata, looked up by each entry's internal id so
     team-scoped rows resolve the way the Anthropic listing's display names do, a `model_group_alias`
@@ -808,12 +823,18 @@ def codex_catalog_rows(
     upstream model that picks Codex's stock entry, the tiers, the configured input limits and each
     deployment's capabilities are read only off the deployments its requests can route to, and the
     reasoning efforts are the ones
-    `/model_group/info` reports for the entry. Display names are read under `label_entries`' ids when given."""
+    `/model_group/info` reports for the entry. Display names are read under `label_entries`' ids when given, and
+    `descriptions` maps a row's id to its configured `model_info.description`."""
     lookup_ids: Final = MappingProxyType(dict(entries))
     label_ids: Final = lookup_ids if label_entries is None else MappingProxyType(dict(label_entries))
     return tuple(
         _catalog_row(
-            row, lookup_ids.get(row["id"], row["id"]), label_ids.get(row["id"], row["id"]), llm_router, team_id
+            row,
+            lookup_ids.get(row["id"], row["id"]),
+            label_ids.get(row["id"], row["id"]),
+            llm_router,
+            team_id,
+            descriptions.get(row["id"]),
         )
         for row in rows
     )
@@ -829,12 +850,14 @@ def codex_model_list_body(
     client_version: str | None = None,
     stock: Mapping[str, CodexStockModel] | None = None,
     instructions: str | None = None,
+    descriptions: Mapping[str, str] = _NO_DESCRIPTIONS,
 ) -> str:
     """The `/v1/models?client_version=...` body, logging the models Codex's byte limit left out. `stock` and
-    `instructions` are the requesting Codex release's catalog and prompt, the bundled ones when None."""
+    `instructions` are the requesting Codex release's catalog and prompt, the bundled ones when None, and
+    `descriptions` each listed id's configured `model_info.description`."""
     byte_limit: Final = codex_catalog_byte_limit(client_version)
     body: Final = codex_models_response_json(
-        codex_catalog_rows(rows, entries, llm_router, team_id, label_entries),
+        codex_catalog_rows(rows, entries, llm_router, team_id, label_entries, descriptions),
         stock=stock,
         instructions=instructions,
         byte_limit=byte_limit,
