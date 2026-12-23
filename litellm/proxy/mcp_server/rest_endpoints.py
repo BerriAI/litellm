@@ -107,6 +107,7 @@ def _stamp_mcp_tool_metadata(logging_obj: "LiteLLMLoggingObj | None", server_id:
     metadata: Final[StandardLoggingMCPToolCall] = {
         "name": tool_name,
         "mcp_server_name": server.name if server is not None else server_id,
+        "mcp_server_id": server.server_id if server is not None else None,
     }
     logging_obj.model_call_details["mcp_tool_call_metadata"] = metadata
 

@@ -5,6 +5,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
+from unittest.mock import ANY
 
 import pytest
 from fastapi import FastAPI, HTTPException, Request
@@ -58,6 +59,12 @@ def _as_stored(data: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _matches(stored: object, wanted: object) -> bool:
+    if isinstance(wanted, dict) and isinstance(stored, datetime):
+        return stored < wanted["lt"]
+    return stored == wanted
+
+
 class _Table:
     def __init__(self, *rows: _Row) -> None:
         self.rows: Final = {row.guardrail_id: row for row in rows}
@@ -73,7 +80,9 @@ class _Table:
 
     async def find_unique(self, where: dict[str, object]) -> _Row | None:
         self._fail("read")
-        return next((row for row in self.rows.values() if all(getattr(row, k) == v for k, v in where.items())), None)
+        return next(
+            (row for row in self.rows.values() if all(_matches(getattr(row, k), v) for k, v in where.items())), None
+        )
 
     async def create(self, data: dict[str, object]) -> _Row:
         self._fail("create")
@@ -386,7 +395,12 @@ def test_a_decision_is_saved_only_over_the_row_that_was_read(monkeypatch: pytest
 @pytest.mark.parametrize(
     "method, path, body, where",
     [
-        ("PATCH", "/guardrails/one", {"litellm_params": {"default_on": True}}, {"guardrail_id": "one"}),
+        (
+            "PATCH",
+            "/guardrails/one",
+            {"litellm_params": {"default_on": True}},
+            {"guardrail_id": "one", "updated_at": {"lt": ANY}},
+        ),
         ("POST", "/guardrails/submissions/waiting/approve", None, {"guardrail_id": "waiting"}),
         ("POST", "/guardrails/submissions/waiting/reject", None, {"guardrail_id": "waiting"}),
     ],

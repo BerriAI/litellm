@@ -86,6 +86,7 @@ from litellm.constants import (
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
+    RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
@@ -7684,8 +7685,10 @@ def get_max_tokens(model: str) -> int | None:
             return None
 
     try:
-        if model in litellm.model_cost and "max_output_tokens" in litellm.model_cost[model]:
-            return litellm.model_cost[model]["max_output_tokens"]
+        if model in litellm.model_cost:
+            entry: Final = _get_model_info_from_model_cost(model)
+            if "max_output_tokens" in entry or entry.get("litellm_provider") in ("coreweave", "wandb"):
+                return litellm.model_cost[model].get("max_output_tokens")
         from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 
         model, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
@@ -8817,6 +8820,9 @@ def _cached_get_model_info(
     return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key)
 
 
+_cached_server_model_info: Final = VersionCached(_build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
+
+
 @VersionCached
 def get_catalog_model_info(model: str, custom_llm_provider: str | None = None) -> ModelInfo | FailedLookup[ModelInfo]:
     """``get_model_info`` read from the cost map alone, never asking a provider's server about the model."""
@@ -8933,11 +8939,12 @@ def get_model_info_for_call(
 ) -> ModelInfo:
     if not looks_up_model_info_at_runtime(model, custom_llm_provider):
         return _cached_get_model_info(model, custom_llm_provider)
-    return _cached_get_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
+    return _cached_server_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
 
 
 def _clear_model_info_caches() -> None:
     _cached_get_model_info.cache_clear()
+    _cached_server_model_info.cache_clear()
     _cached_model_info_with_batch_rates.cache_clear()
 
 
@@ -9449,6 +9456,9 @@ def validate_environment(
                 keys_in_environment = True
             else:
                 missing_keys.append("NEBIUS_API_KEY")
+        elif custom_llm_provider == "coreweave":
+            if not any(os.environ.get(name) for name in _provider_api_key_env_vars(custom_llm_provider)):
+                missing_keys.append("FORGE_API_KEY")
         elif custom_llm_provider == "wandb":
             if "WANDB_API_KEY" in os.environ:
                 keys_in_environment = True
@@ -10352,6 +10362,18 @@ def _get_valid_models_from_provider_api(
             return []
 
 
+def _coreweave_models(provider: str, params: LiteLLM_Params) -> tuple[str, ...]:
+    _, _, api_key, api_base = litellm.get_llm_provider(
+        model=f"{provider}/*", api_key=params.api_key, api_base=params.api_base
+    )
+    if not api_key or not api_base or not api_base.strip():
+        return bundled_provider_models(provider)
+
+    listing_params: Final = params.model_copy(update={"api_key": api_key, "api_base": api_base})
+    ids: Final = _get_valid_models_from_provider_api(litellm.WandbConfig(), provider, listing_params)
+    return tuple(f"{provider}/{model_id}" for model_id in ids)
+
+
 def bundled_provider_models(provider: str) -> tuple[str, ...]:
     bundled: Final[tuple[str, ...]] = tuple(litellm.models_by_provider.get(provider, ()))
     cost_map: Final = _builtin_cost_map()
@@ -10421,16 +10443,16 @@ def get_valid_models(
             valid_providers = _infer_valid_provider_from_env_vars(custom_llm_provider)
 
         for provider in valid_providers:
-            provider_config = ProviderConfigManager.get_provider_model_info(
-                model=None,
-                provider=LlmProviders(provider),
-            )
+            provider_enum = LlmProviders(provider)
+            provider_config = ProviderConfigManager.get_provider_model_info(model=None, provider=provider_enum)
 
             if custom_llm_provider and provider != custom_llm_provider:
                 continue
 
             if provider == "azure":
                 valid_models.append(AZURE_MODEL_PLACEHOLDER)
+            elif resolved_check_provider_endpoint and provider in ("coreweave", "wandb"):
+                valid_models.extend(_coreweave_models(provider_enum.value, litellm_params))
             elif provider_config is not None and resolved_check_provider_endpoint:
                 valid_models.extend(
                     _get_valid_models_from_provider_api(
