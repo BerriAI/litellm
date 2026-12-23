@@ -12,6 +12,7 @@ export const pageDescriptions: Record<string, ParseKeys> = {
   "llm-playground": "shell.pageDescriptions.llmPlayground",
   models: "shell.pageDescriptions.models",
   agents: "shell.pageDescriptions.agents",
+  "agent-policies": "shell.pageDescriptions.agentPolicies",
   agentic: "shell.pageDescriptions.agentic",
   workflows: "shell.pageDescriptions.workflows",
   "mcp-servers": "shell.pageDescriptions.mcpServers",

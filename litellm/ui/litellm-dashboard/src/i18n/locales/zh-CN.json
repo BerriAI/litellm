@@ -9248,6 +9248,7 @@
         "agents": "智能体",
         "workflowRuns": "工作流运行记录",
         "memory": "记忆",
+        "agentPolicies": "智能体策略",
         "artifacts": "制品",
         "mcpServers": "MCP 服务器",
         "skills": "技能中心",
@@ -9295,6 +9296,7 @@
       "workflows": "跟踪和查看持久化工作流的运行历史",
       "mcpServers": "配置 Model Context Protocol（MCP）服务器",
       "memory": "查看和管理 /v1/memory 中存储的智能体记忆",
+      "agentPolicies": "跨团队和编程代理配置分层策略与治理规则",
       "artifacts": "浏览和共享你的智能体通过网关发布的页面",
       "guardrails": "配置内容审核和安全护栏",
       "policies": "制定访问控制和使用策略",
@@ -18016,7 +18018,8 @@
         "userId": "用户 ID",
         "email": "邮箱",
         "role": "角色"
-      }
+      },
+      "editAgentPolicy": "编辑智能体策略"
     },
     "virtualKeysTable": {
       "columns": {
@@ -22719,6 +22722,102 @@
       "infrastructure": "集中管理，运行于您的基础设施",
       "findProblems": "找到需要修复的问题",
       "nextRun": "为下次运行提供洞察"
+    }
+  },
+  "agentPolicies": {
+    "title": "智能体策略",
+    "description": "跨全局和团队范围管理 Claude Code 与 Codex 的分层编程代理治理策略。",
+    "adminOnly": "需要代理管理员权限才能查看编程代理策略。",
+    "loadErrorTitle": "无法加载智能体策略",
+    "loadErrorFallback": "加载智能体策略失败。",
+    "saveErrorFallback": "保存智能体策略失败。",
+    "deleteErrorFallback": "删除智能体策略失败。",
+    "missingScopeId": "保存前请选择或输入 {{scope}} ID。",
+    "fixJsonError": "保存前请修复 JSON 语法错误。",
+    "savedToast": "已保存 {{scope}} 智能体策略。",
+    "deletedToast": "已删除 {{scope}} 智能体策略。",
+    "locked": "已锁定",
+    "lock": "锁定",
+    "lockedCount": "{{count}} 项已锁定",
+    "refresh": "刷新",
+    "recompute": "重新计算",
+    "deletePolicy": "删除策略",
+    "savePolicy": "保存策略",
+    "saving": "保存中...",
+    "scope": {
+      "title": "目标范围",
+      "description": "策略按全局、组织、团队、用户顺序合并。上级锁定的键无法被子范围削弱。",
+      "layerLabel": "范围层级",
+      "global": "全局（所有团队）",
+      "team": "团队",
+      "org": "组织",
+      "user": "用户",
+      "orgId": "组织 ID",
+      "userId": "用户 ID",
+      "selectTeam": "选择团队...",
+      "customTeamPlaceholder": "或输入 team_id",
+      "enterScopePlaceholder": "输入 {{scope}}_id",
+      "storedPolicies": "已保存策略："
+    },
+    "tabs": {
+      "guided": "引导式治理控制",
+      "native": "原生配置（JSON）",
+      "effective": "生效策略与来源"
+    },
+    "mcp": {
+      "title": "MCP 治理",
+      "description": "限制开发者仅使用经批准的 LiteLLM MCP Gateway 服务器并阻止本地未托管 MCP 服务器。",
+      "blockLocalLabel": "阻止本地 MCP — 仅允许 LiteLLM MCP Gateway",
+      "blockLocalHint": "启用 allowManagedMcpServersOnly 并拒绝未托管的本地 MCP 服务器。",
+      "lockManagedOnly": "锁定仅托管 MCP 设置",
+      "allowedLabel": "已批准的 MCP Gateway 服务器 URL（每行一个）",
+      "lockAllowed": "锁定已批准 MCP 服务器 URL",
+      "allowedPlaceholder": "https://litellm.example.com/mcp/*\nhttps://mcp.internal.example.com/*"
+    },
+    "safety": {
+      "title": "安全与权限",
+      "description": "跨团队强制执行不可覆盖的客户端安全边界。",
+      "disableBypassLabel": "禁用绕过 / YOLO 模式",
+      "disableBypassHint": "防止开发者在 Claude Code 中启用绕过权限模式。",
+      "lockDisableBypass": "锁定禁用绕过模式",
+      "managedHooksLabel": "仅允许托管 Hooks",
+      "managedHooksHint": "防止本地用户 Hooks 覆盖网关托管的安全 Hooks。",
+      "lockManagedHooks": "锁定仅托管 Hooks",
+      "deniedToolsLabel": "禁止的工具规则（每行一条）",
+      "lockDeniedTools": "锁定禁止的工具规则",
+      "deniedToolsPlaceholder": "Bash(rm -rf:*)\nEdit(migrations/**)"
+    },
+    "spend": {
+      "title": "成本优化、模型与技能",
+      "description": "无需手动编辑原始 JSON 即可配置默认模型别名和必需插件/技能。",
+      "sonnetLabel": "默认 Sonnet 模型别名",
+      "lockSonnet": "锁定默认 Sonnet 模型",
+      "opusLabel": "默认 Opus 模型别名",
+      "lockOpus": "锁定默认 Opus 模型",
+      "pluginsLabel": "必需插件 / 技能（每行一个）",
+      "lockPlugins": "锁定必需插件",
+      "pluginsPlaceholder": "company-security-skills@internal-marketplace"
+    },
+    "native": {
+      "title": "原生客户端配置",
+      "description": "直接粘贴或编辑已批准的客户端 JSON。未列入白名单的字段（hooks、extraKnownMarketplaces、modelPicker）将原样透传。",
+      "claudeCodeLabel": "Claude Code",
+      "codexLabel": "Codex",
+      "claudeJsonLabel": "Claude Code 设置 JSON",
+      "codexJsonLabel": "Codex 策略 JSON（供 Codex 适配器使用）",
+      "lockedKeysLabel": "锁定路径（每行一个）",
+      "lockedKeysPlaceholder": "claude_code.permissions.disableBypassPermissionsMode\nclaude_code.allowManagedMcpServersOnly"
+    },
+    "effective": {
+      "title": "生效合并策略与来源",
+      "description": "实时展示生效的每一层级以及每个配置项的来源与锁定范围。",
+      "layersApplied": "生效层级：",
+      "noPolicies": "当前范围暂无生效策略。",
+      "colPath": "策略路径",
+      "colValue": "生效值",
+      "colSetBy": "设置来源",
+      "colLockedBy": "锁定来源",
+      "mergedJsonLabel": "合并后生效 JSON"
     }
   }
 }

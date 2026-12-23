@@ -9550,6 +9550,7 @@
         "agents": "Agents",
         "workflowRuns": "Workflow Runs",
         "memory": "Memory",
+        "agentPolicies": "Agent Policies",
         "artifacts": "Artifacts",
         "mcpServers": "MCP Servers",
         "skills": "Skills Hub",
@@ -9597,6 +9598,7 @@
       "workflows": "Track and inspect durable workflow run history",
       "mcpServers": "Configure Model Context Protocol servers",
       "memory": "Inspect and manage agent memory entries stored under /v1/memory",
+      "agentPolicies": "Configure layered coding-agent policies and governance controls across teams and harnesses",
       "artifacts": "Browse and share pages your agents published through the gateway",
       "guardrails": "Set up content moderation and safety guardrails",
       "policies": "Define access control and usage policies",
@@ -18418,7 +18420,8 @@
         "userId": "User ID",
         "email": "Email",
         "role": "Role"
-      }
+      },
+      "editAgentPolicy": "Edit Agent Policy"
     },
     "virtualKeysTable": {
       "columns": {
@@ -23130,6 +23133,102 @@
       "infrastructure": "One place, your infrastructure",
       "findProblems": "Find what needs fixing",
       "nextRun": "Insights for the next run"
+    }
+  },
+  "agentPolicies": {
+    "title": "Agent Policies",
+    "description": "Manage layered coding-agent governance policies across global and team scopes for Claude Code and Codex.",
+    "adminOnly": "Proxy Admin permissions are required to view coding-agent policies.",
+    "loadErrorTitle": "Unable to load agent policies",
+    "loadErrorFallback": "Failed to load agent policies.",
+    "saveErrorFallback": "Failed to save agent policy.",
+    "deleteErrorFallback": "Failed to delete agent policy.",
+    "missingScopeId": "Select or enter a {{scope}} ID before saving.",
+    "fixJsonError": "Fix the JSON syntax error before saving.",
+    "savedToast": "Saved {{scope}} agent policy.",
+    "deletedToast": "Deleted {{scope}} agent policy.",
+    "locked": "Locked",
+    "lock": "Lock",
+    "lockedCount": "{{count}} locked",
+    "refresh": "Refresh",
+    "recompute": "Recompute",
+    "deletePolicy": "Delete Policy",
+    "savePolicy": "Save Policy",
+    "saving": "Saving...",
+    "scope": {
+      "title": "Target Scope",
+      "description": "Policies merge from Global to Org, Team, and User. Parent locked keys cannot be weakened by child scopes.",
+      "layerLabel": "Scope Layer",
+      "global": "Global (All Teams)",
+      "team": "Team",
+      "org": "Organization",
+      "user": "User",
+      "orgId": "Organization ID",
+      "userId": "User ID",
+      "selectTeam": "Select a team...",
+      "customTeamPlaceholder": "Or enter team_id",
+      "enterScopePlaceholder": "Enter {{scope}}_id",
+      "storedPolicies": "Stored policies:"
+    },
+    "tabs": {
+      "guided": "Guided Governance Controls",
+      "native": "Native Harness Config (JSON)",
+      "effective": "Effective Policy & Provenance"
+    },
+    "mcp": {
+      "title": "MCP Governance",
+      "description": "Restrict developers to approved LiteLLM MCP Gateway servers and block unmanaged local MCP servers.",
+      "blockLocalLabel": "Block local MCPs — LiteLLM MCP Gateway only",
+      "blockLocalHint": "Sets allowManagedMcpServersOnly and denies unmanaged local MCP servers.",
+      "lockManagedOnly": "Lock MCP managed-only setting",
+      "allowedLabel": "Approved MCP Gateway Server URLs (one per line)",
+      "lockAllowed": "Lock approved MCP server URLs",
+      "allowedPlaceholder": "https://litellm.example.com/mcp/*\nhttps://mcp.internal.example.com/*"
+    },
+    "safety": {
+      "title": "Safety & Permissions",
+      "description": "Enforce non-overridable client safety boundaries across teams.",
+      "disableBypassLabel": "Disable Bypass / YOLO Mode",
+      "disableBypassHint": "Prevents developers from enabling bypass permissions mode in Claude Code.",
+      "lockDisableBypass": "Lock disable bypass mode",
+      "managedHooksLabel": "Managed Hooks Only",
+      "managedHooksHint": "Prevents local user hooks from overriding gateway-managed security hooks.",
+      "lockManagedHooks": "Lock managed hooks only",
+      "deniedToolsLabel": "Denied Tool Rules (one per line)",
+      "lockDeniedTools": "Lock denied tool rules",
+      "deniedToolsPlaceholder": "Bash(rm -rf:*)\nEdit(migrations/**)"
+    },
+    "spend": {
+      "title": "Spend Optimization, Models & Skills",
+      "description": "Guide default model aliases and required plugins/skills without hand-editing raw JSON.",
+      "sonnetLabel": "Default Sonnet Model Alias",
+      "lockSonnet": "Lock default Sonnet model",
+      "opusLabel": "Default Opus Model Alias",
+      "lockOpus": "Lock default Opus model",
+      "pluginsLabel": "Required Plugins / Skills (one per line)",
+      "lockPlugins": "Lock enabled plugins",
+      "pluginsPlaceholder": "company-security-skills@internal-marketplace"
+    },
+    "native": {
+      "title": "Native Harness Configuration",
+      "description": "Paste or edit approved harness JSON directly. Unwhitelisted keys (hooks, extraKnownMarketplaces, modelPicker) pass through untouched.",
+      "claudeCodeLabel": "Claude Code",
+      "codexLabel": "Codex",
+      "claudeJsonLabel": "Claude Code settings JSON",
+      "codexJsonLabel": "Codex policy JSON (stored for Codex adapter)",
+      "lockedKeysLabel": "Locked Dot-Paths (one per line)",
+      "lockedKeysPlaceholder": "claude_code.permissions.disableBypassPermissionsMode\nclaude_code.allowManagedMcpServersOnly"
+    },
+    "effective": {
+      "title": "Effective Merged Policy & Provenance",
+      "description": "Live resolution showing every layer applied and which scope owns or locks each key.",
+      "layersApplied": "Layers applied:",
+      "noPolicies": "No policies apply to this scope yet.",
+      "colPath": "Policy Path",
+      "colValue": "Effective Value",
+      "colSetBy": "Set By",
+      "colLockedBy": "Locked By",
+      "mergedJsonLabel": "Effective Merged JSON"
     }
   }
 }

@@ -39,7 +39,7 @@ import { modelGroupHref, modelOrAccessGroupHref } from "@/utils/entityLinks";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input as UIInput } from "@/components/ui/input";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { SimpleTooltip, TooltipProvider } from "@/components/ui/tooltip";
@@ -54,7 +54,9 @@ import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filt
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useVisitedTabs } from "@/hooks/useVisitedTabs";
 import { toast } from "@/lib/toast";
-import { CheckIcon, ChevronDown, CircleMinus, CopyIcon, Info, Pencil, Plus, Save } from "lucide-react";
+import Link from "next/link";
+import { CheckIcon, ChevronDown, CircleMinus, CopyIcon, Info, Pencil, Plus, Save, ShieldCheck } from "lucide-react";
+import { uiHref } from "@/utils/uiHref";
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import i18n from "@/i18n/i18n";
@@ -700,6 +702,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   const globalGuardrailNames = guardrailsData?.globalGuardrailNames ?? new Set<string>();
   const controlPlane = useControlPlane();
   const canViewPolicies = useCan("viewPolicies") && !controlPlane;
+  const canViewAgentPolicies = useCan("viewAgentPolicies") && !controlPlane;
   const [policiesList, setPoliciesList] = useState<string[]>([]);
   const storedTeamPolicies: unknown = teamData?.team_info?.metadata?.policies;
   const legacyTeamPolicies = teamData?.team_info?.policies;
@@ -3054,6 +3057,15 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
             </Button>
           </div>
         </div>
+        {canViewAgentPolicies && (
+          <Link
+            href={`${uiHref("agent-policies")}?scope=team&scope_id=${encodeURIComponent(info.team_id)}`}
+            className={buttonVariants({ variant: "outline", size: "sm" })}
+          >
+            <ShieldCheck className="mr-1.5 h-4 w-4" />
+            {t("teams.teamInfo.editAgentPolicy")}
+          </Link>
+        )}
       </div>
 
       <Tabs value={activeTab} className="mb-4" onValueChange={handleTabChange}>
