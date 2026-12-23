@@ -269,6 +269,7 @@ def _get_cached_audio_utils():
 
 
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper as _TextCompletionStreamWrapper
+from litellm.types.litellm_params import params_the_prompt_hook_changed
 from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -318,6 +319,7 @@ from litellm.types.utils import (
     Usage,
     credential_api_key_secret_reference,
     is_litellm_owned_kwarg,
+    keep_extra_body_origin,
     with_deployment_extra_body,
 )
 from litellm.types.utils import (
@@ -7295,6 +7297,24 @@ def caller_extra_body_sets_a_request_field(extra_body: object) -> bool:
 
 def with_operator_extra_body(params: Mapping[str, object], callers_extra_body: object) -> Mapping[str, object]:
     return params if caller_extra_body_sets_a_request_field(callers_extra_body) else with_deployment_extra_body(params)
+
+
+def extra_body_before_the_prompt_hook(params: Mapping[str, object]) -> object:
+    extra_body: Final = as_str_mapping(params.get("extra_body"))
+    return params.get("extra_body") if extra_body is None else keep_extra_body_origin(extra_body, {**extra_body})
+
+
+def operator_params_the_prompt_hook_changed(
+    params_the_hook_saw: Mapping[str, object], params_it_returned: Mapping[str, object], callers_extra_body: object
+) -> Mapping[str, object]:
+    extra_body_edited_in_place: Final = (
+        "extra_body" in params_it_returned and params_it_returned["extra_body"] != callers_extra_body
+    )
+    changed: Final = params_the_prompt_hook_changed(params_the_hook_saw, params_it_returned)
+    return with_operator_extra_body(
+        {**changed, "extra_body": params_it_returned["extra_body"]} if extra_body_edited_in_place else changed,
+        callers_extra_body,
+    )
 
 
 LITELLM_ONLY_PARAMS: Final = frozenset(("cache_control_injection_points",))

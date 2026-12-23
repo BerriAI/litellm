@@ -1,7 +1,7 @@
 import datetime
 import json
 import unittest
-from typing import List, Optional, Tuple
+from typing import Final, List, Optional, Tuple
 from unittest.mock import ANY, Mock, patch
 
 import httpx
@@ -171,24 +171,57 @@ class _UpstreamModelPromptManagement(CustomPromptManagement):
         ignore_prompt_manager_model: Optional[bool] = False,
         ignore_prompt_manager_optional_params: Optional[bool] = False,
     ) -> Tuple[str, List[AllMessageValues], dict]:
-        callers_extra_body = non_default_params.get("extra_body") or {}
+        callers_extra_body: Final = non_default_params.get("extra_body") or {}
         return model, messages, {**non_default_params, "extra_body": {**callers_extra_body, "model": "gpt-6-luna"}}
+
+
+class _InPlaceUpstreamModelPromptManagement(CustomPromptManagement):
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: List[AllMessageValues],
+        non_default_params: dict,
+        prompt_id: Optional[str],
+        prompt_variables: Optional[dict],
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: object,
+        prompt_spec: Optional[PromptSpec] = None,
+        tools: Optional[List[dict]] = None,
+        prompt_label: Optional[str] = None,
+        prompt_version: Optional[int] = None,
+        ignore_prompt_manager_model: Optional[bool] = False,
+        ignore_prompt_manager_optional_params: Optional[bool] = False,
+    ) -> Tuple[str, List[AllMessageValues], dict]:
+        non_default_params.setdefault("extra_body", {})["model"] = "gpt-6-luna"
+        return model, messages, non_default_params
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "prompt_manager",
+    [
+        pytest.param(_UpstreamModelPromptManagement, id="returns-new-params"),
+        pytest.param(_InPlaceUpstreamModelPromptManagement, id="edits-params-in-place"),
+    ],
+)
+@pytest.mark.parametrize(
     ("callers_extra_body", "served_models"),
     [
         pytest.param(None, ["gpt-6-luna"], id="caller-sends-no-extra-body"),
+        pytest.param({"top_k": 3}, ["gpt-6-luna"], id="caller-sets-another-field"),
         pytest.param({"messages": [{"role": "user", "content": "from extra_body"}]}, [], id="caller-sets-messages"),
     ],
 )
 async def test_prompt_manager_extra_body_is_sent_unless_the_callers_own_sets_a_request_field(
-    monkeypatch: pytest.MonkeyPatch, respx_mock, callers_extra_body: Optional[dict], served_models: List[str]
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock,
+    prompt_manager: type[CustomPromptManagement],
+    callers_extra_body: Optional[dict],
+    served_models: List[str],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "callbacks", [_UpstreamModelPromptManagement()])
-    served = respx_mock.post("https://gateway.internal/v1/chat/completions").respond(
+    monkeypatch.setattr(litellm, "callbacks", [prompt_manager()])
+    served: Final = respx_mock.post("https://gateway.internal/v1/chat/completions").respond(
         200,
         json={
             "id": "chatcmpl-prompt-manager",
@@ -199,7 +232,7 @@ async def test_prompt_manager_extra_body_is_sent_unless_the_callers_own_sets_a_r
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         },
     )
-    request = {
+    request: Final = {
         "model": "custom_openai/served-model",
         "api_base": "https://gateway.internal/v1",
         "api_key": "test-key",
@@ -207,10 +240,12 @@ async def test_prompt_manager_extra_body_is_sent_unless_the_callers_own_sets_a_r
         "prompt_id": "luna_prompt",
     }
 
-    if callers_extra_body is None:
-        await litellm.acompletion(**request)
+    callers_params: Final = {} if callers_extra_body is None else {"extra_body": {**callers_extra_body}}
+
+    if served_models:
+        await litellm.acompletion(**request, **callers_params)
     else:
         with pytest.raises(litellm.UnsupportedParamsError):
-            await litellm.acompletion(**request, extra_body=callers_extra_body)
+            await litellm.acompletion(**request, **callers_params)
 
     assert [json.loads(call.request.content)["model"] for call in served.calls] == served_models

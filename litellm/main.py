@@ -217,7 +217,6 @@ from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED,
     ControlOptions,
     RetryStrategy,
-    params_the_prompt_hook_changed,
     prompt_management_applied,
     prompt_template_applied,
 )
@@ -253,6 +252,7 @@ from litellm.utils import (
     convert_to_model_response_object,
     create_pretrained_tokenizer,
     create_tokenizer,
+    extra_body_before_the_prompt_hook,
     get_llm_provider,
     get_model_info,
     get_non_default_completion_params,
@@ -266,6 +266,7 @@ from litellm.utils import (
     is_explicitly_disabled_factory,
     mock_completion_streaming_obj,
     mock_stream_tool_calls_chunk,
+    operator_params_the_prompt_hook_changed,
     pre_process_non_default_params,
     read_config_args,
     should_run_mock_completion,
@@ -276,7 +277,6 @@ from litellm.utils import (
     validate_and_fix_thinking_param,
     validate_chat_completion_tool_choice,
     validate_openai_optional_params,
-    with_operator_extra_body,
 )
 from litellm.utils import (
     token_counter as token_counter,  # noqa: PLC0414  # public re-export
@@ -935,6 +935,8 @@ async def acompletion(
         else ()
     )
 
+    request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
+    callers_extra_body: Final = extra_body_before_the_prompt_hook(request_kwargs)
     prompt_hook_result: Final = (
         cast(  # cast-ok: the hook returns a bare dict of request params
             "tuple[str, list[AllMessageValues], Mapping[str, object]]",
@@ -954,11 +956,8 @@ async def acompletion(
         if isinstance(litellm_logging_obj, LiteLLMLoggingObj) and applies_prompt_management
         else None
     )
-    request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
     prompt_params: Final[Mapping[str, object]] = prompt_hook_result[2] if prompt_hook_result is not None else {}
-    prompt_overrides: Final = with_operator_extra_body(
-        params_the_prompt_hook_changed(request_kwargs, prompt_params), request_kwargs.get("extra_body")
-    )
+    prompt_overrides: Final = operator_params_the_prompt_hook_changed(request_kwargs, prompt_params, callers_extra_body)
     prompt_management_marker: Final[Mapping[str, object]] = (
         PROMPT_MANAGEMENT_APPLIED
         if prompt_hook_result is not None
