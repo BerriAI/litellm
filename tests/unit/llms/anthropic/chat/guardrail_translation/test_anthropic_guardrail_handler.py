@@ -6,6 +6,7 @@ with guardrail transformations, specifically testing edge cases with empty choic
 """
 
 import asyncio
+import itertools
 import json
 import logging
 import re
@@ -3366,8 +3367,9 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={'a' * 65};", "a" * 65),
             *(
                 (f"{CLAUDE_CODE_BILLING_HEADER} {field}={word};", word)
-                for field in ("cc_team", "cc_workload", "cc_prev_req", "cc_project")
-                for word in CREDENTIAL_SHAPED_WORDS
+                for field, word in itertools.product(
+                    ("cc_team", "cc_workload", "cc_prev_req", "cc_project"), CREDENTIAL_SHAPED_WORDS
+                )
             ),
             *(
                 (CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", f"cc_entrypoint={word}"), word)
