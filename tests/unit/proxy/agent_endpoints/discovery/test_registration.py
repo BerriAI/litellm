@@ -1,12 +1,17 @@
+import random
 from collections.abc import Mapping
 from typing import Final
 from urllib.parse import quote
 
 import pytest
 
+import litellm
+from litellm.a2a_protocol.litellm_completion_bridge.handler import A2ACompletionBridgeHandler
 from litellm.proxy.agent_discovery import targets as targets_module
 from litellm.proxy.agent_discovery.contracts import DiscoverySource
 from litellm.proxy.agent_discovery.registration import RegisteredAgent, Registration, Target, registration
+from litellm.types.utils import CredentialItem
+from litellm.utils import _named_credential_values
 
 AWS: Final = DiscoverySource(
     provider="aws_agentcore", account="123456789012", region="us-east-1", credential_name="qa", name="prod"
@@ -377,6 +382,109 @@ def test_each_agent_is_walked_once_however_many_cloud_agents_are_listed(monkeypa
     for number in range(100):
         assert registration(FOUNDRY, FOUNDRY.scope + f"/agent{number}", agents, True) == NOT_REGISTERED
     assert built and len(walked) == built
+
+
+B_URL: Final = FOUNDRY_URL + "/agents/Billing/endpoint/protocols/openai"
+GATEWAY: Final = "https://gateway.example.com/v1"
+
+
+@pytest.mark.parametrize(
+    ("params", "held", "expected"),
+    [
+        ({"api_base": B_URL}, {"api_base": GATEWAY}, unresolved("a")),
+        ({}, {"api_base": B_URL}, NOT_REGISTERED),
+        ({"base_url": B_URL}, {"base_url": GATEWAY}, unresolved("a")),
+        ({}, {"base_url": B_URL}, unresolved("a")),
+        # A `responses/` model can still send these, though the agent's own value wins the first read.
+        ({"base_url": None, "api_base": GATEWAY}, {"base_url": B_URL}, unresolved("a")),
+        ({"base_url": GATEWAY}, {"base_url": B_URL}, unresolved("a")),
+        ({"extra_body": None}, {"extra_body": {"agent": "Billing"}}, unresolved("a")),
+        ({"fallbacks": ["gpt-4o"]}, {"fallbacks": [{"model": "azure_ai/agents/Billing"}]}, unresolved("a")),
+        ({}, {"extra_body": {"agent": "Billing"}}, unresolved("a")),
+    ],
+)
+def test_what_a_saved_credential_can_add_to_a_call(
+    params: Mapping[str, object], held: Mapping[str, object], expected: Registration
+) -> None:
+    target: Final = Target(_calls_openai(litellm_credential_name="c", **params), credentials={"c": held})
+    assert registration(FOUNDRY, FOUNDRY.scope + "/Billing", {"a": target}, True) == expected
+
+
+def test_a_credential_does_not_replace_the_agents_vertex_project() -> None:
+    params: Final = {
+        "model": "vertex_ai/agent_engine/1",
+        "custom_llm_provider": "vertex_ai",
+        "vertex_location": "us-east1",
+    }
+    target: Final = Target(
+        {**params, "vertex_project": "finance", "litellm_credential_name": "c"},
+        credentials={"c": {"vertex_project": "other"}},
+    )
+    assert registration(VERTEX, ENGINE, {"a": target}, True) == registered("a")
+
+
+@pytest.mark.parametrize(
+    "model", ["responses/agents/Billing", "azure_ai/responses/agents/billing", "x/agents/Billing:2"]
+)
+def test_a_model_naming_the_agent_without_the_agents_prefix_is_unresolved(model: str) -> None:
+    params: Final = {"model": model, "custom_llm_provider": "azure_ai"}
+    for url in (None, GATEWAY, FOUNDRY_URL):
+        assert match(FOUNDRY, FOUNDRY.scope + "/Billing", {"a": {**params, "api_base": url}}) == unresolved("a")
+    other: Final = FOUNDRY_URL.replace("finance", "legal")
+    assert match(FOUNDRY, FOUNDRY.scope + "/Billing", {"a": {**params, "api_base": other}}) == NOT_REGISTERED
+
+
+def test_a_same_named_agent_of_another_account_stays_not_registered() -> None:
+    other: Final = FOUNDRY_URL.replace("finance", "legal")
+    for model in ("azure_ai/agents/Billing", "responses/agents/Billing2"):
+        params = {"model": model, "custom_llm_provider": "azure_ai", "api_base": other}
+        assert match(FOUNDRY, FOUNDRY.scope + "/Billing", {"a": params}) == NOT_REGISTERED
+
+
+_ADDRESS_KEYS: Final = ("base_url", "vertex_project", "vertex_location", "extra_body", "fallbacks", "model_list")
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_target_params_are_what_the_bridge_and_its_credential_send(seed: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    rng: Final = random.Random(seed)
+
+    def some(keys: tuple[str, ...], tag: str) -> dict[str, object]:
+        return {key: rng.choice((None, "", f"{tag}-{key}")) for key in keys if rng.random() < 0.4}
+
+    held: Final = some(("api_base", *_ADDRESS_KEYS), "credential")
+    if rng.random() < 0.2:
+        held["custom_llm_provider"] = "azure_ai"
+    params: Final = {
+        "model": "gpt-4o",
+        "custom_llm_provider": "openai",
+        "litellm_credential_name": "c",
+        **some(("api_base", *_ADDRESS_KEYS), "agent"),
+    }
+    card: Final = rng.choice((None, "", "https://card.example.com"))
+    monkeypatch.setattr(
+        litellm, "credential_list", [CredentialItem(credential_name="c", credential_values=held, credential_info={})]
+    )
+    sent: Final = dict(
+        A2ACompletionBridgeHandler._build_completion_params(
+            {"message": {"role": "user", "parts": []}}, params, card, None, stream=False
+        )
+    )
+    sent.update(_named_credential_values(sent))
+    target: Final = Target(params, card, credentials={"c": held})
+
+    assert target.api_base == (sent["base_url"] if sent.get("base_url") is not None else sent["api_base"])
+    assert {key: target.params.get(key) for key in _ADDRESS_KEYS} == {key: sent.get(key) for key in _ADDRESS_KEYS}
+    assert target.params["custom_llm_provider"] == sent.get("custom_llm_provider", "openai")
+
+
+@pytest.mark.parametrize("moved", [{"vertex_location": "us-east1"}, {"vertex_project": "finance"}])
+def test_a_vertex_fallback_can_move_the_same_engine_id_here(moved: Mapping[str, str]) -> None:
+    elsewhere: Final = {"model": "vertex_ai/agent_engine/projects/9/locations/eu-west1/reasoningEngines/1"}
+    params: Final = {**elsewhere, "custom_llm_provider": "vertex_ai"}
+    assert match(VERTEX, ENGINE, {"a": params}) == NOT_REGISTERED
+    assert match(VERTEX, ENGINE, {"a": {**params, "fallbacks": [moved]}}) == unresolved("a")
+    other_engine: Final = {**params, "model": str(params["model"]) + "2", "fallbacks": [moved]}
+    assert match(VERTEX, ENGINE, {"a": other_engine}) == NOT_REGISTERED
 
 
 def test_registered_foundry_agent_does_not_hide_its_neighbors() -> None:
