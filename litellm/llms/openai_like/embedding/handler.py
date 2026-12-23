@@ -221,14 +221,15 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
                 headers=request_headers,
             )
         request_timeout: Final = timeout if client is None or isinstance(client, AsyncHTTPHandler) else None
-        if client is None or isinstance(client, AsyncHTTPHandler):
-            self.client = get_httpx_client(params=None if timeout is not None else {"timeout": None})
-        else:
-            self.client = client
+        sync_client: Final = (
+            get_httpx_client(params=None if timeout is not None else {"timeout": None})
+            if client is None or isinstance(client, AsyncHTTPHandler)
+            else client
+        )
 
         ## EMBEDDING CALL
         try:
-            response: Final = self.client.post(
+            response: Final = sync_client.post(
                 api_base,
                 headers=request_headers,
                 data=json.dumps(data),
