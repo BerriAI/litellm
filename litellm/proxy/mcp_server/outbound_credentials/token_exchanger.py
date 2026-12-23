@@ -177,7 +177,7 @@ def _entra_obo_form(
     }
 
 
-def _exchange_form(subject_token: str, config: TokenExchangeConfig) -> dict[str, str]:
+def _exchange_form(subject_token: str, config: TokenExchangeConfig) -> Mapping[str, str]:
     match config.profile:
         case "rfc8693":
             return _rfc8693_form(
@@ -193,7 +193,7 @@ def _exchange_form(subject_token: str, config: TokenExchangeConfig) -> dict[str,
             assert_never(config.profile)
 
 
-def _exchange_request(subject_token: str, tenant_id: str, config: TokenExchangeConfig) -> tuple[dict[str, str], str]:
+def _exchange_request(subject_token: str, tenant_id: str, config: TokenExchangeConfig) -> tuple[Mapping[str, str], str]:
     """Use the profile's actual grant fields for both the request and its cache key."""
     grant: Final = _exchange_form(subject_token, config)
     # Client authentication can travel in a header, so bind it separately from the grant.
