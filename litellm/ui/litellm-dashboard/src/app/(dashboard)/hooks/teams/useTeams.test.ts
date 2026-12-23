@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import React, { ReactNode } from "react";
 import {
   useTeams,
+  useMyTeams,
   useTeam,
   useAllTeams,
   useDeletedTeams,
@@ -13,7 +14,7 @@ import {
   useTeamMemberCount,
 } from "./useTeams";
 import { fetchTeams } from "@/app/(dashboard)/networking";
-import { apiClient, teamInfoCall } from "@/components/networking";
+import { apiClient, teamInfoCall, teamListCall as legacyTeamListCall } from "@/components/networking";
 import type { Team } from "@/components/key_team_helpers/key_list";
 
 vi.mock("@/app/(dashboard)/networking", () => ({
@@ -22,6 +23,7 @@ vi.mock("@/app/(dashboard)/networking", () => ({
 
 vi.mock("@/components/networking", () => ({
   teamInfoCall: vi.fn(),
+  teamListCall: vi.fn(),
   apiClient: { get: vi.fn() },
   getProxyBaseUrl: vi.fn(() => ""),
   getGlobalLitellmHeaderName: vi.fn(() => "Authorization"),
@@ -297,6 +299,40 @@ describe("useTeams", () => {
     });
 
     expect(fetchTeams).toHaveBeenCalledWith("test-access-token", null, "Admin", null);
+  });
+});
+
+describe("useMyTeams", () => {
+  const wrapper = ({ children }: { children: ReactNode }) =>
+    React.createElement(
+      QueryClientProvider,
+      { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+      children,
+    );
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("asks only for the signed-in user's teams, even for a proxy admin", async () => {
+    vi.mocked(legacyTeamListCall).mockResolvedValue(mockTeams);
+    mockUseAuthorized.mockReturnValue({ accessToken: "test-access-token", userId: "admin-user-id", userRole: "Admin" });
+
+    const { result } = renderHook(() => useMyTeams(), { wrapper });
+
+    await waitFor(() => expect(result.current.data).toEqual(mockTeams));
+    expect(legacyTeamListCall).toHaveBeenCalledTimes(1);
+    expect(legacyTeamListCall).toHaveBeenCalledWith("test-access-token", null, "admin-user-id");
+    expect(fetchTeams).not.toHaveBeenCalled();
+  });
+
+  it("sends no request when disabled", () => {
+    mockUseAuthorized.mockReturnValue({ accessToken: "test-access-token", userId: "admin-user-id", userRole: "Admin" });
+
+    const { result } = renderHook(() => useMyTeams({ enabled: false }), { wrapper });
+
+    expect(result.current.fetchStatus).toBe("idle");
+    expect(legacyTeamListCall).not.toHaveBeenCalled();
   });
 });
 
