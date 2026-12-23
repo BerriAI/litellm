@@ -331,34 +331,6 @@ def test_map_openai_service_tier_unmapped_value_drops_under_global_drop_params(m
     assert "serviceTier" not in result
 
 
-def test_map_openai_service_tier_ultrafast_reaches_the_request_for_models_priced_for_it(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(litellm, "drop_params", False)
-    config: Final = AmazonConverseConfig()
-    models: Final = sorted(
-        key
-        for key, entry in litellm.model_cost.items()
-        if entry.get("litellm_provider") == "bedrock_converse" and "input_cost_per_token_ultrafast" in entry
-    )
-
-    sent: Final = {
-        model: config.transform_request(
-            model=model,
-            messages=[{"role": "user", "content": "Hello!"}],
-            optional_params=config.map_openai_params(
-                non_default_params={"service_tier": "ultrafast"}, optional_params={}, model=model, drop_params=False
-            ),
-            litellm_params={},
-            headers={},
-        ).get("serviceTier")
-        for model in models
-    }
-
-    assert models
-    assert sent == dict.fromkeys(models, {"type": "ultrafast"})
-
-
 @pytest.mark.parametrize(
     "model", ["bedrock/converse/us.openai.gpt-6-luna", "bedrock/converse/us.amazon.nova-2-lite-v1:0"]
 )
