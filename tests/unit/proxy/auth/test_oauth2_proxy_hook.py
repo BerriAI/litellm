@@ -24,6 +24,7 @@ from litellm.proxy.auth.oauth2_proxy_hook import (
     ALLOWED_OAUTH2_PROXY_FIELDS,
     handle_oauth2_proxy_request,
 )
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
 
 def _request_with_headers(headers: dict, *, client_host: str = "127.0.0.1") -> Request:
@@ -73,6 +74,20 @@ async def test_returns_auth_for_simple_user_id_mapping(configure_proxy):
 
     assert auth.user_id == "alice"
     assert auth.user_role is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("identity_headers", "logged_key"),
+    [({"x-user-id": "alice"}, "jwt-session-alice"), ({"x-team-id": "team-corp"}, None), ({}, None)],
+)
+async def test_only_a_user_the_identity_headers_name_gets_a_session_key(configure_proxy, identity_headers, logged_key):
+    configure_proxy(mappings={"user_id": "x-user-id", "team_id": "x-team-id"})
+    signed_in = await handle_oauth2_proxy_request(_request_with_headers(identity_headers))
+
+    caller = signed_in if signed_in.user_id else signed_in.model_copy(update={"user_id": "a-mapped-user"})
+
+    assert LiteLLMProxyRequestSetup.get_logged_api_key(caller) == logged_key
 
 
 @pytest.mark.asyncio

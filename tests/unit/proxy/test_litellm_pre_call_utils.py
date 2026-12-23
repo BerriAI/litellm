@@ -12997,6 +12997,14 @@ def test_add_user_api_key_auth_to_request_metadata_keeps_the_hashed_token_for_vi
 _VIRTUAL_KEY_HASH: Final = hashlib.sha256(b"a virtual key").hexdigest()
 
 
+def _by_custom_auth(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return caller.model_copy(update={"authenticated_by_custom_auth": True})
+
+
+def _by_trusted_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return caller.model_copy(update={"via_trusted_header": True})
+
+
 @pytest.mark.parametrize(
     ("caller", "logged_key"),
     [
@@ -13030,9 +13038,51 @@ _VIRTUAL_KEY_HASH: Final = hashlib.sha256(b"a virtual key").hexdigest()
             None,
             id="impersonated_user",
         ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(user_id="alice", team_id="team-1")),
+            "jwt-session-alice",
+            id="custom_auth_user_without_a_key",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(team_id="team-1")),
+            None,
+            id="custom_auth_without_a_user_or_a_key",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(api_key="partner-credential", user_id="alice")),
+            "partner-credential",
+            id="custom_auth_user_with_a_key",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(token=_VIRTUAL_KEY_HASH, user_id="alice")),
+            None,
+            id="custom_auth_user_with_only_a_token",
+        ),
+        pytest.param(
+            _by_trusted_header(UserAPIKeyAuth(user_id="alice", team_id="team-1")),
+            "jwt-session-alice",
+            id="trusted_header_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(user_id="alice", team_id="team-1"),
+            None,
+            id="internal_call_for_a_user_who_did_not_sign_in",
+        ),
+        pytest.param(
+            UserAPIKeyAuth.model_validate(
+                {
+                    "user_id": "alice",
+                    "via_trusted_header": True,
+                    "authenticated_by_custom_auth": True,
+                    "metadata": {"via_trusted_header": True},
+                }
+            ),
+            None,
+            id="sign_in_markers_sent_as_input",
+        ),
     ],
 )
-def test_add_user_api_key_auth_to_request_metadata_gives_only_a_keyless_jwt_user_a_jwt_session_key(
+def test_add_user_api_key_auth_to_request_metadata_gives_only_a_signed_in_user_without_a_key_a_jwt_session_key(
     caller: UserAPIKeyAuth, logged_key: str | None
 ):
     metadata = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(

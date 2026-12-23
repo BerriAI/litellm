@@ -101,4 +101,5 @@ async def handle_oauth2_proxy_request(request: Request) -> UserAPIKeyAuth:
         "UserAPIKeyAuth object created with keys: %s",
         list(user_api_key_auth.__fields_set__),
     )
+    user_api_key_auth.via_trusted_header = user_api_key_auth.user_id is not None
     return user_api_key_auth

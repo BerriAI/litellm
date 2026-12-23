@@ -1033,6 +1033,13 @@ mod tests {
             ..Charged::default()
         }
     )]
+    #[case::a_jwt_that_names_a_user_with_an_empty_id(
+        jwt(Holder::User(jwt_user(""))),
+        Charged {
+            user_id: Some(String::new()),
+            ..Charged::default()
+        }
+    )]
     #[case::a_jwt_that_names_only_a_team(
         jwt(Holder::Team(jwt_team())),
         Charged {

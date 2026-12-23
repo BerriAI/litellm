@@ -143,6 +143,23 @@ def test_user_api_key_auth_hashes_a_three_part_value_that_is_not_its_own_users_j
     assert (rebuilt.api_key, rebuilt.token) == (hashed, hashed)
 
 
+@pytest.mark.parametrize(
+    "claimed",
+    [
+        pytest.param({"via_trusted_header": True}, id="a_field_custom_auth_or_a_key_row_returns"),
+        pytest.param({"jwt_claims": {"via_trusted_header": True}}, id="a_jwt_claim"),
+        pytest.param({"metadata": {"via_trusted_header": True}}, id="key_metadata"),
+    ],
+)
+def test_input_cannot_mark_a_caller_as_signed_in_by_a_trusted_header(claimed: dict[str, object]) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    caller: Final = UserAPIKeyAuth.model_validate({"user_id": "alice", **claimed})
+
+    assert caller.via_trusted_header is False
+    assert "via_trusted_header" not in caller.model_copy(update={"via_trusted_header": True}).model_dump()
+
+
 def test_proxy_exception_str_returns_message():
     """ProxyException must stringify to its message: OTEL's
     ``span.record_exception`` and ``str(exc)``-based logging read the string

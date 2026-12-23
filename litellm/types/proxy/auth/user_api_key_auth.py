@@ -48,7 +48,7 @@ def is_jwt(token: str | None) -> bool:
     return len(parts) == 3
 
 
-def _is_own_jwt_session_key(api_key: object, user_id: object) -> bool:
+def is_own_jwt_session_key(api_key: object, user_id: object) -> bool:
     return isinstance(user_id, str) and bool(user_id) and api_key == f"{JWT_SESSION_KEY_PREFIX}-{user_id}"
 
 
@@ -299,6 +299,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     authenticated_by_custom_auth: bool = Field(default=False, exclude=True)
     impersonated_by: str | None = Field(default=None, exclude=True)
     via_oauth2_introspection: bool = Field(default=False, exclude=True)
+    via_trusted_header: bool = Field(default=False, exclude=True)
     via_virtual_key: bool = Field(
         default=False,
         exclude=True,
@@ -374,6 +375,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("mcp_authorization_is_admission_credential", None)
         values.pop("mcp_toolset_id", None)
         values.pop("via_oauth2_introspection", None)
+        values.pop("via_trusted_header", None)
         values.pop("via_virtual_key", None)
         values.pop("authenticated_by_custom_auth", None)
         values.pop("impersonated_by", None)
@@ -386,7 +388,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("agent_invocation_cost", None)
         values.pop("billing_agent_policy", None)
         api_key: Final = values.get("api_key")
-        if _is_own_jwt_session_key(api_key, values.get("user_id")):
+        if is_own_jwt_session_key(api_key, values.get("user_id")):
             values.update({"token": api_key})
         elif api_key is not None:
             values.update({"token": cls._safe_hash_litellm_api_key(api_key)})  # pyright: ignore[reportArgumentType]  # non-str fails in the hasher
