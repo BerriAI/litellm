@@ -13780,3 +13780,129 @@ async def test_a_bridged_chat_follow_up_round_that_fails_drops_the_fixed_margin_
 
     (logged_prompt, logged_completion, logged_cost), = recorder.billed
     assert row == pytest.approx((logged_prompt, logged_completion, logged_cost - fixed_margin))
+
+
+_STREAM_STARTED_AT: Final = datetime.datetime(2026, 1, 1, 12, 0, 0)
+_KEEPALIVE_ARRIVAL_TIMES: Final = (
+    _STREAM_STARTED_AT + datetime.timedelta(seconds=1),
+    _STREAM_STARTED_AT + datetime.timedelta(seconds=2),
+)
+_FIRST_TOKEN_ARRIVED_AT: Final = _STREAM_STARTED_AT + datetime.timedelta(seconds=30)
+_STREAM_ENDED_AT: Final = _STREAM_STARTED_AT + datetime.timedelta(seconds=31)
+
+
+class _ControlledClock:
+    def __init__(self) -> None:
+        self.current = _STREAM_STARTED_AT
+        self.timedelta = datetime.timedelta
+        self.timezone = datetime.timezone
+        self.datetime = self
+
+    def now(self, tz: datetime.tzinfo | None = None) -> datetime.datetime:
+        return self.current
+
+
+def _timed_first_token_stream(
+    clock: _ControlledClock, opening_deltas: Sequence[dict[str, object]], first_token: dict[str, object]
+) -> Iterator[ModelResponseStream]:
+    for arrived_at, delta in zip(_KEEPALIVE_ARRIVAL_TIMES, opening_deltas, strict=True):
+        clock.current = arrived_at
+        yield _stream_chunk(dict(delta))
+    clock.current = _FIRST_TOKEN_ARRIVED_AT
+    yield _stream_chunk(first_token)
+    clock.current = _STREAM_ENDED_AT
+    yield _stream_chunk({}, finish_reason="stop")
+
+
+def _first_token_time_recorded_for_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    opening_deltas: Sequence[dict[str, object]],
+    first_token: dict[str, object],
+    sync_mode: bool,
+    merge_reasoning: bool,
+) -> datetime.datetime | None:
+    import litellm.litellm_core_utils.streaming_handler as streaming_handler
+
+    clock: Final = _ControlledClock()
+    monkeypatch.setattr(streaming_handler, "datetime", clock)
+    monkeypatch.setattr(litellm, "disable_streaming_logging", True)
+    logging_obj: Final = Logging(
+        model="claude-opus-5-6",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=_STREAM_STARTED_AT,
+        litellm_call_id="12345",
+        function_id="1245",
+    )
+    chunks: Final = _timed_first_token_stream(clock, opening_deltas, first_token)
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        for chunk in chunks:
+            yield chunk
+
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=chunks if sync_mode else upstream(),
+        model="claude-opus-5-6",
+        custom_llm_provider="anthropic",
+        logging_obj=logging_obj,
+    )
+    wrapper.merge_reasoning_content_in_choices = merge_reasoning
+    if sync_mode:
+        for _ in wrapper:
+            pass
+    else:
+
+        async def drain() -> None:
+            async for _ in wrapper:
+                pass
+
+        asyncio.run(drain())
+    return logging_obj.completion_start_time
+
+
+_EMPTY_REASONING_KEEPALIVE: Final[dict[str, object]] = {"reasoning_content": "", "content": ""}
+
+
+@pytest.mark.parametrize(
+    "first_token",
+    [
+        pytest.param({"reasoning_content": "Summary."}, id="reasoning text"),
+        pytest.param({"content": "42"}, id="answer text"),
+        pytest.param(
+            {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "f", "arguments": ""}}]},
+            id="tool call",
+        ),
+    ],
+)
+@pytest.mark.parametrize("merge_reasoning", [False, True], ids=["reasoning kept apart", "reasoning merged into content"])
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+def test_time_to_first_token_is_recorded_at_the_first_token_and_not_at_an_empty_reasoning_keepalive(
+    monkeypatch: pytest.MonkeyPatch, first_token: dict[str, object], merge_reasoning: bool, sync_mode: bool
+) -> None:
+    assert (
+        _first_token_time_recorded_for_stream(
+            monkeypatch,
+            [_EMPTY_REASONING_KEEPALIVE, _EMPTY_REASONING_KEEPALIVE],
+            first_token,
+            sync_mode=sync_mode,
+            merge_reasoning=merge_reasoning,
+        )
+        == _FIRST_TOKEN_ARRIVED_AT
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+def test_time_to_first_token_is_still_recorded_at_the_role_chunk_that_opens_a_stream(
+    monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    assert (
+        _first_token_time_recorded_for_stream(
+            monkeypatch,
+            [{"role": "assistant", "content": ""}, {"content": "4"}],
+            {"content": "2"},
+            sync_mode=sync_mode,
+            merge_reasoning=False,
+        )
+        == _KEEPALIVE_ARRIVAL_TIMES[0]
+    )
