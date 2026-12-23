@@ -279,6 +279,11 @@ async def _once_committed(clear: _CacheClear) -> None:
         hold(clear)
 
 
+async def forget_when_committed(saved: AgentResponse) -> None:
+    """Within ``announced_when_committed``, for a save this module did not make: drop what it leaves stale."""
+    await _evict_cached_bindings(saved.identity)
+
+
 @contextlib.asynccontextmanager
 async def announced_when_committed() -> AsyncGenerator[None]:
     """Around a transaction that this module's saves run in: other servers hear of a save, and caches drop what it

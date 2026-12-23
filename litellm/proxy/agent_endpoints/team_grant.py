@@ -11,21 +11,26 @@ from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
     AgentAccess,
     AgentPolicyUnavailable,
     AgentRequestHandler,
+    RestrictedAgentAccess,
     UnrestrictedAgentAccess,
     agent_access_default_deny,
 )
 from litellm.proxy.agent_endpoints.change_refusal import NOT_FOUND, Refused
+from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
 from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_team_object
 from litellm.proxy.mcp_server.ui_session_utils import clone_user_api_key_auth_with_team
 from litellm.proxy.utils import PrismaClient
+from litellm.types.agents import AgentResponse
+from litellm.types.proxy.agent_identity import AgentIdentityFailure
 
 MEMBERSHIP_REQUIRED: Final = Refused("membership_required", "Select an active team you belong to.", "team_id")
+TEAM_CHANGED: Final = Refused("team_changed", "Team access changed. Check the team and review again.")
 _NOT_A_PERSON: Final = Refused("forbidden", "An agent's key or an impersonating token cannot use change requests.")
 _AGENT_NOT_ALLOWED: Final = Refused("agent_not_allowed", "Choose an agent your team and key can access.", "resource_id")
 _MEMBERSHIP_UNAVAILABLE: Final = Refused("membership_unavailable", "Could not verify team membership. Try again.")
 _ACCESS_UNAVAILABLE: Final = Refused("access_unavailable", "Could not verify access to this agent. Try again.")
 CallGuard: TypeAlias = Callable[[str, UserAPIKeyAuth], Awaitable[bool]]
-_VIEWERS: Final = (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)
+VIEWERS: Final = (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +65,7 @@ async def access_of_author(
     machine: Final = not_a_person(auth)
     if machine is not None:
         return machine
-    if auth.user_role in _VIEWERS or team_id == UI_TEAM_ID:
+    if auth.user_role in VIEWERS or team_id == UI_TEAM_ID:
         return MEMBERSHIP_REQUIRED
     # A dashboard session's key names no real team, so its user picks one of their own.
     if not auth.user_id or auth.team_id not in (team_id, UI_TEAM_ID):
@@ -103,10 +108,8 @@ async def _team_of_member(client: PrismaClient, team_id: str, user_id: str) -> L
     return team if member and not team.blocked else MEMBERSHIP_REQUIRED
 
 
-async def _call_refusal(
-    auth: UserAPIKeyAuth, team: LiteLLM_TeamTable, agent_id: str, may_call: CallGuard
-) -> Refused | None:
-    """Why this team or this key may not call the agent. What ``may_call`` refuses is never allowed here."""
+async def _team_access(team: LiteLLM_TeamTable) -> AgentAccess | Refused:
+    """What the team's own settings let it call."""
     team_access: Final = await AgentRequestHandler._owner_team_agent_grants(  # pyright: ignore[reportPrivateUsage]  # the per-team decision has no public seam
         team, strict=True
     )
@@ -114,6 +117,16 @@ async def _call_refusal(
         return _ACCESS_UNAVAILABLE
     if isinstance(team_access, UnrestrictedAgentAccess) and agent_access_default_deny():
         return _AGENT_NOT_ALLOWED
+    return team_access
+
+
+async def _call_refusal(
+    auth: UserAPIKeyAuth, team: LiteLLM_TeamTable, agent_id: str, may_call: CallGuard
+) -> Refused | None:
+    """Why this team or this key may not call the agent. What ``may_call`` refuses is never allowed here."""
+    team_access: Final = await _team_access(team)
+    if isinstance(team_access, Refused):
+        return team_access
 
     async def loaded(_: UserAPIKeyAuth | None, *, strict: bool) -> AgentAccess:
         return team_access
@@ -129,3 +142,41 @@ async def _call_refusal(
         return None
     # With nothing restricting the caller, only a managed agent's own rules refuse, and they hide it from the caller too.
     return NOT_FOUND if isinstance(access, UnrestrictedAgentAccess) else _AGENT_NOT_ALLOWED
+
+
+def _reaches(access: AgentAccess, target: AgentResponse | None, agent_id: str) -> bool:
+    """Whether a team with ``access`` can call the agent, decided without a key."""
+    registered: Final = global_agent_registry.get_agent_by_id(agent_id)
+    if target is None and registered is not None and registered.identity_managed:
+        return False
+    if target is not None and target.identity_managed:
+        # A managed agent is called only when it is enabled and something names it.
+        if not target.enabled or target.identity is None or not target.identity.active:
+            return False
+        return isinstance(access, RestrictedAgentAccess) and target.agent_id in access.agent_ids
+    if isinstance(access, UnrestrictedAgentAccess):
+        return True
+    stable_id: Final = global_agent_registry.stable_agent_id(agent_id)
+    return not global_agent_registry.ids_for_agent(stable_id).isdisjoint(access.agent_ids)
+
+
+async def access_at_review(client: PrismaClient, team: TeamIdentity, author: str, agent_id: str) -> Refused | None:
+    """Why a proposal made for ``team`` may no longer be approved. It reads outside any transaction.
+
+    The author must still be a member of the same team, and the team must still be able to call the agent. No key is checked, since an approval is not a call by the author.
+    """
+    current: Final = await _team_of_member(client, team.team_id, author)
+    if isinstance(current, Refused):
+        return TEAM_CHANGED if current == MEMBERSHIP_REQUIRED else current
+    if current.created_at != team.created_at:
+        return TEAM_CHANGED
+    try:
+        target: Final = await AgentIdentityStore.from_client(client).agent(agent_id)
+        team_access: Final = await _team_access(current)
+    except HTTPException:
+        return _ACCESS_UNAVAILABLE
+    if isinstance(target, AgentIdentityFailure) or team_access == _ACCESS_UNAVAILABLE:
+        return _ACCESS_UNAVAILABLE
+    if isinstance(team_access, Refused):
+        return TEAM_CHANGED
+    return None if _reaches(team_access, target, agent_id) else TEAM_CHANGED
