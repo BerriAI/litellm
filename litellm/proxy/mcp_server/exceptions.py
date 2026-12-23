@@ -56,6 +56,7 @@ class MCPUpstreamAuthError(Exception):
         public_detail: object = None,
         managed_reauth: bool = False,
         local_challenge: bool = False,
+        client_reauth: bool = False,
     ) -> None:
         self.status_code = status_code
         self.www_authenticate = www_authenticate
@@ -65,6 +66,7 @@ class MCPUpstreamAuthError(Exception):
         self.public_detail = TOKEN_EXCHANGE_SUBJECT_ERROR if public_detail == TOKEN_EXCHANGE_SUBJECT_ERROR else None
         self.managed_reauth = managed_reauth
         self.local_challenge = local_challenge
+        self.client_reauth = client_reauth
         super().__init__(f"Upstream MCP server {server_name!r} returned {status_code}")
 
     def to_http_exception(
@@ -98,7 +100,8 @@ class MCPUpstreamAuthError(Exception):
         ``get_passthrough_resource_metadata_url`` in ``oauth_utils.py``.
         """
         use_aggregate_metadata: Final = (
-            (self.required_scope is not None or self.managed_reauth)
+            not self.local_challenge
+            and (self.required_scope is not None or self.managed_reauth)
             and request_path is not None
             and (
                 request_path.rstrip("/") == "/mcp"

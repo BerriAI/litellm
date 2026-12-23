@@ -2,7 +2,8 @@ import asyncio
 import functools
 import threading
 from collections.abc import Awaitable, Callable, Iterable
-from typing import Final
+from contextvars import ContextVar
+from typing import Final, Protocol
 
 import anyio
 import anyio.to_thread
@@ -95,8 +96,30 @@ def is_event_loop_running() -> bool:
     return True
 
 
+class HumanStepRunner(Protocol):
+    def __call__(self, step: Callable[[], T_Retval], /) -> T_Retval: ...
+
+
+_HUMAN_STEPS_RUN_BY: Final[ContextVar[HumanStepRunner | None]] = ContextVar("litellm_human_steps_run_by", default=None)
+
+
 def can_block_current_thread() -> bool:
-    return threading.current_thread() is threading.main_thread() and not is_event_loop_running()
+    return _HUMAN_STEPS_RUN_BY.get() is not None or (
+        threading.current_thread() is threading.main_thread() and not is_event_loop_running()
+    )
+
+
+def wait_for_a_human(step: Callable[[], T_Retval]) -> T_Retval:
+    runner: Final = _HUMAN_STEPS_RUN_BY.get()
+    return step() if runner is None else runner(step)
+
+
+def handing_human_steps_to(runner: HumanStepRunner, call: Callable[[], T_Retval]) -> T_Retval:
+    token: Final = _HUMAN_STEPS_RUN_BY.set(runner)
+    try:
+        return call()
+    finally:
+        _HUMAN_STEPS_RUN_BY.reset(token)
 
 
 def run_async_function(async_function: Callable[..., Awaitable[T_Retval]], *args: object, **kwargs: object) -> T_Retval:

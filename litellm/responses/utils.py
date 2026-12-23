@@ -1838,6 +1838,17 @@ def auto_reasoning_summary(model: str, custom_llm_provider: object) -> Reasoning
     return "detailed" if responses_config is None else responses_config.auto_reasoning_summary()
 
 
+def ignores_persistent_reasoning(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.utils import ProviderConfigManager
+
+    if custom_llm_provider is None:
+        return False
+    responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        custom_llm_provider, model.removeprefix(f"{custom_llm_provider}/")
+    )
+    return responses_config is not None and responses_config.ignores_unsupported_reasoning_fields()
+
+
 def opt_in_auto_reasoning_summary(model: str | None, custom_llm_provider: object) -> ReasoningSummaryLevel | None:
     if not (litellm.reasoning_auto_summary or os.getenv("LITELLM_REASONING_AUTO_SUMMARY", "false").lower() == "true"):
         return None
@@ -1867,6 +1878,7 @@ def _declared_values(values: Sequence[str] | None) -> frozenset[str | None] | No
 
 
 _REFUSABLE_REASONING_FIELDS: Final = frozenset({"mode", "context"})
+_REFUSABLE_WITH_PERSISTENT_REASONING: Final = _REFUSABLE_REASONING_FIELDS | {"experimental"}
 
 
 def _openai_reasoning_field_values(model: str) -> ReasoningFieldValues:
@@ -1880,6 +1892,7 @@ def _openai_reasoning_field_values(model: str) -> ReasoningFieldValues:
             "summary": REASONING_SUMMARY_VALUES,
             "mode": _declared_values(model_info.get("reasoning_modes")),
             "context": _declared_values(model_info.get("reasoning_contexts")),
+            **_persistent_reasoning_values(model_info),
         }
     )
 
@@ -1891,11 +1904,20 @@ def _catalog_values(values: object) -> frozenset[str | None]:
     return frozenset(value for value in iter_items(values) if isinstance(value, str))
 
 
-def _declared_reasoning_values(row: Mapping[str, object] | None) -> Mapping[str, frozenset[str | None]]:
+def _persistent_reasoning_values(row: Mapping[str, object]) -> Mapping[str, None]:
+    return {"experimental": None} if row.get("supports_persistent_reasoning") is True else {}
+
+
+def _declared_reasoning_values(row: Mapping[str, object] | None) -> Mapping[str, frozenset[str | None] | None]:
     if row is None:
         return {}
     return {
-        field: _catalog_values(row[key]) for field, key in _CATALOG_REASONING_FIELDS if isinstance(row.get(key), list)
+        **{
+            field: _catalog_values(row[key])
+            for field, key in _CATALOG_REASONING_FIELDS
+            if isinstance(row.get(key), list)
+        },
+        **_persistent_reasoning_values(row),
     }
 
 
@@ -2023,38 +2045,27 @@ def _judge_reasoning(
     custom_llm_provider: str,
     responses_config: BaseResponsesAPIConfig | None,
     deployment_model_info: Mapping[str, object] | None,
+    collapses_to_effort: bool,
 ) -> _ReasoningVerdict:
     values_by_field: Final = _with_declared_reasoning_values(
         defaults, model, custom_llm_provider, deployment_model_info
     )
     accepted: Final = sent if values_by_field is None else _accepted_reasoning(sent, values_by_field)
+    ignores_unsupported: Final = (
+        responses_config is not None and responses_config.ignores_unsupported_reasoning_fields()
+    )
+    refusable: Final = (
+        _REFUSABLE_REASONING_FIELDS
+        if ignores_unsupported and not collapses_to_effort
+        else _REFUSABLE_WITH_PERSISTENT_REASONING
+    )
     return _ReasoningVerdict(
         accepted=accepted,
         refused=tuple(
-            key
-            for key, value in sent.items()
-            if key in _REFUSABLE_REASONING_FIELDS and key not in accepted and value is not None
+            key for key, value in sent.items() if key in refusable and key not in accepted and value is not None
         ),
-        backend_stays_silent=responses_config is not None and responses_config.ignores_unsupported_reasoning_fields(),
+        backend_stays_silent=collapses_to_effort or ignores_unsupported,
     )
-
-
-def without_dropped_reasoning_fields(
-    fields: Mapping[str, object], dropped: frozenset[str], *, key: str = "reasoning", sent_as: str = "reasoning"
-) -> Mapping[str, object]:
-    requested: Final = as_str_mapping(fields.get(key))
-    if requested is None:
-        return fields
-    names: Final = frozenset({"reasoning", key, sent_as})
-    rest: Final = {name: value for name, value in fields.items() if name != key}
-    if not names.isdisjoint(dropped):
-        return rest
-    kept: Final = {
-        field: value for field, value in requested.items() if dropped.isdisjoint(f"{name}.{field}" for name in names)
-    }
-    if len(kept) == len(requested):
-        return fields
-    return {**rest, key: kept} if kept else rest
 
 
 def native_reasoning(
@@ -2074,12 +2085,27 @@ def native_reasoning(
         custom_llm_provider=custom_llm_provider,
         responses_config=responses_config,
         deployment_model_info=deployment_model_info,
+        collapses_to_effort=False,
     )
     if not verdict.refused:
         return requested
     if drop_params:
         return {key: value for key, value in requested.items() if key not in verdict.refused}
     return RefusedReasoningFields(verdict.refused) if verdict.backend_stays_silent else requested
+
+
+def bridged_effort_after_drops(
+    requested: Mapping[str, object], additional_drop_params: object
+) -> Mapping[str, object] | None:
+    drop_paths: Final = _additional_drop_paths(additional_drop_params)
+    if "reasoning_effort" in drop_paths:
+        return None
+    return (
+        as_str_mapping(
+            _apply_nested_drop_params({"reasoning_effort": {**requested}}, list(drop_paths)).get("reasoning_effort")
+        )
+        or {}
+    )
 
 
 def bridge_reasoning(
@@ -2096,17 +2122,11 @@ def bridge_reasoning(
     additional_drop_params: object,
     collapses_to_effort: bool = False,
 ) -> Mapping[str, object] | RefusedReasoningFields | None:
-    drop_paths: Final = _additional_drop_paths(additional_drop_params)
-    if "reasoning_effort" in drop_paths:
-        return None
     kept: Final = requested if effort_kept else {key: value for key, value in requested.items() if key != "effort"}
     with_summary: Final = reasoning_with_summary_default(kept, summary_alias, model, custom_llm_provider)
-    sent: Final = (
-        as_str_mapping(
-            _apply_nested_drop_params({"reasoning_effort": {**with_summary}}, list(drop_paths)).get("reasoning_effort")
-        )
-        or {}
-    )
+    sent: Final = bridged_effort_after_drops(with_summary, additional_drop_params)
+    if sent is None:
+        return None
     from litellm.utils import ProviderConfigManager
 
     responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(
@@ -2123,9 +2143,9 @@ def bridge_reasoning(
         custom_llm_provider=custom_llm_provider,
         responses_config=responses_config,
         deployment_model_info=deployment_model_info,
+        collapses_to_effort=collapses_to_effort,
     )
-    backend_stays_silent: Final = collapses_to_effort or verdict.backend_stays_silent
-    if verdict.refused and not drop_params and backend_stays_silent:
+    if verdict.refused and not drop_params and verdict.backend_stays_silent:
         return RefusedReasoningFields(verdict.refused)
     return (verdict.accepted if drop_params else sent) or None
 

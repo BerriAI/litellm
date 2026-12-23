@@ -21,6 +21,7 @@ from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUs
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.proxy.common_utils.token_count_settings import resolve_token_count_settings
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CompletionTokensDetailsWrapper,
@@ -162,6 +163,18 @@ def test_azure_audio_snapshot_capabilities_match_declared_modalities(model: str,
     info: Final = litellm.get_model_info(model)
     assert (info["supports_audio_input"], info["supports_audio_output"]) == expected
     assert (litellm.supports_audio_input(model), litellm.supports_audio_output(model)) == expected
+
+
+@pytest.mark.parametrize("region", ("", "us/", "eu/", "apac/"))
+@pytest.mark.parametrize("modality", ("audio", "video"))
+def test_azure_gpt_6_3_astra_media_input_matches_declared_modalities(
+    region: str, modality: str, local_model_cost_map: None, prices: CostMap
+) -> None:
+    model: Final = f"azure/{region}gpt-6.3-astra"
+    input_modalities: Final = prices[model]["supported_modalities"]
+    assert isinstance(input_modalities, list)
+    supports_input: Final = {"audio": litellm.supports_audio_input, "video": litellm.supports_video_input}[modality]
+    assert supports_input(model) == (modality in input_modalities), (model, modality, input_modalities)
 
 
 @pytest.mark.parametrize("model", ("gpt-realtime-2.1", "gpt-realtime-2.1-mini"))
@@ -375,6 +388,50 @@ def test_no_row_carries_the_retired_max_tokens_field(prices: dict) -> None:
     assert _rows_carrying_legacy_max_tokens(prices) == ()
 
 
+GOOGLE_PROVIDER_ROOTS: Final = ("gemini", "vertex_ai")
+GOOGLE_EARLY_ACCESS_ID: Final = re.compile(r"-eap(?:$|[@:])")
+
+
+def google_early_access_rows(rows: Mapping[str, object]) -> list[str]:
+    return sorted(
+        name
+        for name, entry in rows.items()
+        if GOOGLE_EARLY_ACCESS_ID.search(name)
+        and (
+            name.startswith(tuple(f"{root}/" for root in GOOGLE_PROVIDER_ROOTS))
+            or (
+                isinstance(entry, dict)
+                and str(entry.get("litellm_provider", "")).split("-", 1)[0] in GOOGLE_PROVIDER_ROOTS
+            )
+        )
+    )
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_google_early_access_ids_have_no_catalog_row(path: Path) -> None:
+    assert google_early_access_rows(json.loads(path.read_text())) == [], (
+        f"{path.name} carries a Google id ending in -eap. Google hands those ids out under a confidential early "
+        "access program and they are not public models, so they get no catalog row, with or without a price "
+        "(Kerry, 2026-12-18). Add the row under the public id once Google launches the model"
+    )
+
+
+def test_google_early_access_guard_flags_only_google_eap_ids() -> None:
+    rows: Final = {
+        "gemini/gemini-4-example-eap": {"litellm_provider": "gemini", "mode": "chat"},
+        "gemini/gemini-4-example-eap-preview": {"litellm_provider": "gemini", "mode": "chat"},
+        "gemini/gemini-4-example": {"alias_of": "gemini/gemini-example"},
+        "gemini-4-example-eap": {"litellm_provider": "vertex_ai-language-models", "mode": "chat"},
+        "vertex_ai/gemini-4-example-eap@001": {"alias_of": "gemini-4-example-eap"},
+        "other_provider/model-eap": {"litellm_provider": "other_provider", "mode": "chat"},
+    }
+    assert google_early_access_rows(rows) == [
+        "gemini-4-example-eap",
+        "gemini/gemini-4-example-eap",
+        "vertex_ai/gemini-4-example-eap@001",
+    ]
+
+
 def test_github_copilot_backup_rows_match_the_main_catalog() -> None:
     assert _github_copilot_catalog_rows(PRICES_PATH) == _github_copilot_catalog_rows(BACKUP_PRICES_PATH)
 
@@ -414,6 +471,34 @@ def test_xai_latest_aliases_carry_the_token_count_framing_of_the_model_they_name
     assert {alias: framing[alias] for alias in aliases} == {
         alias: framing[alias.removesuffix("-latest")] for alias in aliases
     }
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+@pytest.mark.parametrize("prefix", ("", "us.", "global."))
+@pytest.mark.parametrize(
+    ("model", "counted_like"),
+    (
+        ("anthropic.claude-opus-5-6", "anthropic.claude-sonnet-5-5"),
+        ("anthropic.claude-sonnet-5-6", "anthropic.claude-sonnet-5-5"),
+        ("anthropic.claude-fable-5-1", "anthropic.claude-fable-5"),
+        ("anthropic.claude-fable-5-2", "anthropic.claude-fable-5"),
+    ),
+)
+def test_bedrock_claude_rows_missing_from_mantle_count_with_the_model_their_predecessor_counts_with(
+    path: Path, prefix: str, model: str, counted_like: str
+) -> None:
+    prices: Final[CostMap] = json.loads(path.read_text())
+    row: Final = prices[f"{prefix}{model}"]
+    count_model: Final = resolve_token_count_settings({}, row, lambda: "us-east-1").count_model
+
+    assert count_model is not None
+    assert (
+        count_model
+        == resolve_token_count_settings({}, prices[f"{prefix}{counted_like}"], lambda: "us-east-1").count_model
+    )
+    provider_config: Final = row["bedrock_provider_config"]
+    assert isinstance(provider_config, Mapping)
+    assert provider_config.get("token_count_model") == row["token_count_model"]
 
 
 def test_github_copilot_rows_resolve_through_get_model_info() -> None:
@@ -468,6 +553,27 @@ def test_github_copilot_messages_claude_rows_keep_their_anthropic_thinking_capab
         )
         for key in claude_rows
     }
+
+
+def _claude_thinking_capabilities(row: Mapping[str, JsonValue]) -> tuple[bool, ...]:
+    nested: Final = row.get("anthropic_chat_model_config")
+    nested_between_tools: Final = isinstance(nested, dict) and nested.get("supports_between_tools_thinking") is True
+    return (*(row.get(key) is True for key in _THINKING_KEYS), nested_between_tools)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_every_sonnet_5_6_row_thinks_like_the_anthropic_row(path: Path) -> None:
+    prices: Final = TypeAdapter(dict[str, dict[str, JsonValue]]).validate_json(path.read_bytes())
+    sonnet_5_6_rows: Final = {
+        key: row
+        for key, row in prices.items()
+        if key.replace(".", "-").removesuffix("@default").endswith("claude-sonnet-5-6") and key != "claude-sonnet-5-6"
+    }
+    assert sonnet_5_6_rows
+    expected: Final = _claude_thinking_capabilities(prices["claude-sonnet-5-6"])
+    assert {key: _claude_thinking_capabilities(row) for key, row in sonnet_5_6_rows.items()} == dict.fromkeys(
+        sonnet_5_6_rows, expected
+    )
 
 
 def find_duplicate_keys(path: Path) -> list[str]:
@@ -872,6 +978,14 @@ def test_chat_latest_declares_the_one_effort_openai_accepts(prices: dict):
     with no declared levels resolves to None, which lets /model_group/info and the dashboard offer
     levels the upstream will 400 on."""
     assert resolve_supported_reasoning_efforts(prices["chat-latest"], deployment_is_mapped=True) == ("medium",)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_azure_luna_advertises_decisions(path: Path) -> None:
+    """https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/decisions (2026-12-18)."""
+    prices: Final = TypeAdapter(CostMap).validate_json(path.read_bytes())
+    endpoints: Final = prices["azure/gpt-6-luna"]["supported_endpoints"]
+    assert isinstance(endpoints, list) and "/v1/decisions" in endpoints
 
 
 @pytest.mark.parametrize("key", ["azure/gpt-chat-latest", "azure/chat-latest", "azure/us/gpt-chat-latest"])
@@ -1371,6 +1485,19 @@ def test_azure_realtime_specialized_models_follow_openai_modes(prices: dict, mod
     assert openai["mode"] == azure["mode"] == mode
     assert azure["supports_audio_input"] is True
     assert set(openai.get("supported_endpoints", ())) <= set(azure.get("supported_endpoints", ()))
+
+
+def test_elevenlabs_rows_list_realtime_only_for_speech_to_text(prices: dict) -> None:
+    realtime_modes: Final = {
+        name: entry["mode"]
+        for name, entry in prices.items()
+        if name.startswith("elevenlabs/") and "/v1/realtime" in entry.get("supported_endpoints", ())
+    }
+
+    assert realtime_modes
+    assert set(realtime_modes.values()) == {"audio_transcription"}, (
+        "released proxies health check every elevenlabs row listing /v1/realtime on the speech-to-text socket"
+    )
 
 
 _DATED_SNAPSHOT: Final = re.compile(r"(?P<alias>.+)-\d{4}-\d{2}-\d{2}")

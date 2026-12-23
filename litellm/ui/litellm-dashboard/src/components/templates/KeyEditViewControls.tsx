@@ -50,10 +50,12 @@ export const KeyTypeSelect = ({
   id,
   value,
   onChange,
+  canPickManagement,
 }: {
   id: string;
   value: string;
   onChange: (value: string) => void;
+  canPickManagement: boolean;
 }) => {
   const { t } = useTranslation();
   const term = useTerminology();
@@ -73,7 +75,11 @@ export const KeyTypeSelect = ({
       </SelectTrigger>
       <SelectContent>
         {keyTypeOptions.map((option) => (
-          <SelectItem key={option.value} value={option.value}>
+          <SelectItem
+            key={option.value}
+            value={option.value}
+            disabled={option.value === "management" && !canPickManagement}
+          >
             <div className="py-1">
               <div className="font-medium">{option.label}</div>
               <div className="mt-0.5 text-[11px] text-muted-foreground">{option.hint}</div>
