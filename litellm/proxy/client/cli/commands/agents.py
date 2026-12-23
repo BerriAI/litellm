@@ -55,6 +55,7 @@ from .claude_settings import (
 from .cmd_quoting import quote_for_cmd
 from .config import pkce_default, subscription_default
 from .pi import (
+    ALL_PROXY_MODELS,
     LITELLM_PROXY_API_KEY_ENV,
     PI_PROVIDER_NAME,
     ListingFailure,
@@ -572,7 +573,6 @@ class _ModelListing(LiteLLMBaseModel):
 
 _MODEL_LISTING: Final = TypeAdapter(_ModelListing)
 _CHAT_MODES: Final[frozenset[str]] = frozenset({"chat", "responses"})
-_ALL_PROXY_MODELS: Final = "all-proxy-models"
 _NO_EXTRA_ENV: Final[Mapping[str, str]] = MappingProxyType({})
 
 
@@ -620,7 +620,7 @@ def _fetch_model_listing(
         listing: Final = _MODEL_LISTING.validate_json(resp.content)
     except ValidationError:
         return ModelSyncSkipped(f"{url} returned an unexpected body")
-    return tuple(m for m in listing.data if m.id != _ALL_PROXY_MODELS)
+    return tuple(m for m in listing.data if m.id != ALL_PROXY_MODELS)
 
 
 class _DeploymentParams(LiteLLMBaseModel):

@@ -639,6 +639,11 @@ class TestOpencodeModelSync:
         env = opencode_model_sync_env(base_env or {}, base_url, "sk-key", get=_routed_get(captured, listing, groups))
         return captured, env
 
+    def test_the_unrestricted_access_label_is_not_offered_as_a_model(self):
+        _, env = self._sync(self._listing({"id": "all-proxy-models"}, {"id": "gpt-5.5", "mode": "chat"}))
+        config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        assert list(config["provider"]["litellm"]["models"]) == ["gpt-5.5"]
+
     def test_declares_proxy_as_litellm_provider_with_listed_models(self):
         listing = self._listing(
             {"id": "gpt-5.5", "object": "model", "created": 1, "owned_by": "openai", "mode": "chat"},
