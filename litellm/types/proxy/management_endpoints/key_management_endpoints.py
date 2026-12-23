@@ -2,18 +2,23 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Final, Literal, TypeAlias
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.verification_token import LiteLLM_VerificationToken
 from litellm.types.llms.base import LiteLLMBaseModel, LiteLLMPydanticObjectBase
+from litellm.types.proxy.management_endpoints.auth_field_switch import auth_profile_admin_enabled
 from litellm.types.proxy.management_endpoints.internal_user_endpoints import InsensitiveContains
 from litellm.types.proxy.management_endpoints.key_requests import (
     GenerateKeyRequest,
     RegenerateKeyRequest,
     UpdateKeyRequest,
 )
-from litellm.types.proxy.management_endpoints.request_base import LiteLLM_ObjectPermissionBase
+from litellm.types.proxy.management_endpoints.request_base import (
+    LiteLLM_ObjectPermissionBase,
+    parse_account_permission,
+)
 
 
 class KeyTokenWhere(TypedDict):
@@ -41,6 +46,8 @@ class BulkUpdateKeyRequestItem(LiteLLMBaseModel):
     team_id: str | None = None  # Team ID associated with key
     tags: list[str] | None = None  # Tags for organizing keys
     object_permission: LiteLLM_ObjectPermissionBase | None = None
+
+    _keep_accounts = field_validator("object_permission", mode="before")(parse_account_permission)
 
 
 class BulkUpdateKeyRequest(LiteLLMBaseModel):
@@ -103,6 +110,14 @@ class KeyUpdateFields(LiteLLMBaseModel):
     # Operational metadata
     tags: list[str] | None = None
     metadata: dict[str, object] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def name_who_takes_accounts(cls, values: object) -> object:
+        sent: Final = as_str_mapping((as_str_mapping(values) or {}).get("object_permission"))
+        if auth_profile_admin_enabled() and sent is not None and sent.get("mcp_auth_profiles") is not None:
+            raise ValueError("mcp_auth_profiles can only be set on keys, teams and agents")
+        return values
 
     @model_validator(mode="after")
     def validate_temp_budget(self) -> "KeyUpdateFields":

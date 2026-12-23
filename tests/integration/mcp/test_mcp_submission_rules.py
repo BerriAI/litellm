@@ -25,13 +25,13 @@ def _submission_rules_lock() -> Iterator[None]:
             connection.execute("SELECT pg_advisory_unlock(%s, %s)", (9126, 1))
 
 
-def _set_submission_rules(gateway: Gateway) -> httpx.Response:
+def _set_submission_rules(gateway: Gateway, fields: tuple[str, ...] = _REQUIRED_FIELDS) -> httpx.Response:
     return gateway.request(
         "POST",
         "/config/field/update",
         {
             "field_name": "mcp_required_fields",
-            "field_value": list(_REQUIRED_FIELDS),
+            "field_value": list(fields),
             "config_type": "general_settings",
         },
     )
@@ -147,3 +147,25 @@ def test_team_submission_missing_a_required_field_is_rejected_and_complete_one_i
             item.get("server_id") == server_id and item.get("approval_status") == "pending_review"
             for item in _submission_items(listed)
         ), listed.text
+
+
+def test_a_rule_naming_the_accounts_field_is_an_unknown_field_name(gateway: Gateway) -> None:
+    with mcp_peer() as peer, _submission_rules_lock(), gateway.scenario() as scenario:
+        updated: Final = _set_submission_rules(gateway, ("additional_auth",))
+        scenario.cleanups.callback(_delete_submission_rules, gateway)
+        assert updated.status_code == 200, updated.text
+
+        team_key: Final = scenario.key(team_id=scenario.team())
+
+        def submit() -> httpx.Response:
+            response: Final = _submit_registration(gateway, peer, team_key, f"mcp_rules_{uuid.uuid4().hex}")
+            if response.status_code == 201:
+                accepted: Final = JSON_OBJECT.validate_json(response.content)
+                scenario.cleanups.callback(forget_mcp, gateway, string_value(accepted["server_id"]))
+            return response
+
+        eventually(
+            submit,
+            lambda response: response.status_code == 500 and "unknown field names: ['additional_auth']" in response.text,
+            seconds=30,
+        )

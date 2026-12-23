@@ -29,6 +29,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import (
     NotRequired,
     ReadOnly,
@@ -108,6 +109,7 @@ from litellm.types.proxy.carried_budget_state import (
 )
 from litellm.types.proxy.control_plane_endpoints import WorkerRegistryEntry
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
+from litellm.types.proxy.management_endpoints.auth_field_switch import without_additional_auth_while_off
 from litellm.types.proxy.request_tag_mappings import RequestTagMapping
 from litellm.types.proxy.skill_scanning import SkillScannerConfig
 from litellm.types.proxy.spend_capture_rate import SpendCaptureRateCheckSettings
@@ -1344,6 +1346,9 @@ from litellm.types.proxy.management_endpoints.request_base import (  # noqa: E40
 from litellm.types.proxy.management_endpoints.request_base import (  # noqa: E402  # re-export after the definitions above
     LiteLLM_ObjectPermissionBase as LiteLLM_ObjectPermissionBase,  # noqa: PLC0414  # public re-export
 )
+from litellm.types.proxy.management_endpoints.request_base import (  # noqa: E402  # re-export after the definitions above
+    parse_account_permission,
+)
 
 
 class GenerateKeyResponse(KeyRequestBase):
@@ -1566,6 +1571,9 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
+    # Raw JSON, so that only the accounts parser reads it and no validation error repeats a secret.
+    additional_auth: SkipJsonSchema[object] = Field(default=None, exclude=True, repr=False)
+    _accounts_while_off = model_validator(mode="before")(without_additional_auth_while_off)
     # BYOM submission fields — set by the endpoint, not by the caller.
     # Any caller-provided values are silently overridden before persistence.
     approval_status: str | None = Field(
@@ -1689,6 +1697,8 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
+    additional_auth: SkipJsonSchema[object] = Field(default=None, exclude=True, repr=False)
+    _accounts_while_off = model_validator(mode="before")(without_additional_auth_while_off)
 
     @model_validator(mode="after")
     def validate_protocol_transport(self) -> "UpdateMCPServerRequest":
@@ -2143,6 +2153,8 @@ class NewTeamRequest(TeamBase):
     enforced_batch_output_expires_after: dict | None = None
     enforced_file_expires_after: dict | None = None
 
+    _keep_accounts = field_validator("object_permission", mode="before")(parse_account_permission)
+
     model_config = ConfigDict(protected_namespaces=())
 
     @field_validator("team_id", mode="before")
@@ -2176,6 +2188,8 @@ class UpdateTeamRequest(LiteLLMPydanticObjectBase):
     guardrails: Optional[List[str]] = None
     policies: Optional[List[str]] = None
     """
+
+    _keep_accounts = field_validator("object_permission", mode="before")(parse_account_permission)
 
     team_id: str  # required
     team_alias: str | None = None
