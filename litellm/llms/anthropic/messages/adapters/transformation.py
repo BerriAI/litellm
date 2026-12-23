@@ -44,6 +44,7 @@ from litellm.llms.anthropic.messages.utils import (
     prompt_cache_key_from_user_id,
     reasoning_off_level,
     reject_malformed_anthropic_tool_choice,
+    search_result_text,
     thinking_off_switch,
     unset_reasoning_effort,
 )
@@ -1881,6 +1882,8 @@ class LiteLLMAnthropicMessagesAdapter:
                 return None if text is None else ChatCompletionTextObject(type="text", text=text)
             case "image" | "document":
                 return self._source_image_url_part(block.get("source"))
+            case "search_result":
+                return self._tool_result_search_result_part(block)
             case "tool_reference":
                 return ChatCompletionToolReferenceObject(
                     type="tool_reference", tool_name=str(block.get("tool_name") or "")
@@ -1906,6 +1909,11 @@ class LiteLLMAnthropicMessagesAdapter:
         if not openai_image_url:
             return None
         return ChatCompletionImageObject(type="image_url", image_url=ChatCompletionImageUrlObject(url=openai_image_url))
+
+    @staticmethod
+    def _tool_result_search_result_part(block: Mapping[str, object]) -> ChatCompletionTextObject | None:
+        rendered: Final = search_result_text(block)
+        return ChatCompletionTextObject(type="text", text=rendered) if rendered else None
 
     def _translate_openai_content_to_anthropic(
         self,
