@@ -80,9 +80,18 @@ def _serving_model(deployment: Mapping[str, object]) -> _ServingModel:
     return _ServingModel(deployment_pricing_models(deployment), provider if isinstance(provider, str) else None)
 
 
-def _models_serving(name: str, registry: RouterRegistry, team_id: str | None) -> tuple[_ServingModel, ...]:
+def _group_models_serving(name: str, registry: RouterRegistry, team_id: str | None) -> tuple[_ServingModel, ...]:
     deployments: Final = _own_deployments(name, registry, team_id)
     return tuple(map(_serving_model, deployments)) if deployments else (_ServingModel((name,), None),)
+
+
+def _models_serving(name: str, registry: RouterRegistry, team_id: str | None) -> tuple[_ServingModel, ...]:
+    group: Final = None if _own_deployments(name, registry, team_id) else registry.routing_group(name)
+    if group is None:
+        return _group_models_serving(name, registry, team_id)
+    return tuple(
+        itertools.chain.from_iterable(_group_models_serving(member, registry, team_id) for member in group.models)
+    )
 
 
 def _without_providers(model: str) -> str:
@@ -129,7 +138,7 @@ def _shared_tail(first: tuple[str, ...], second: tuple[str, ...]) -> int:
     return next((n for n in range(shortest) if first[len(first) - 1 - n] != second[len(second) - 1 - n]), shortest)
 
 
-_NOT_LETTER_OR_DIGIT: Final = re.compile(r"[^a-z0-9]")
+_NAME_TOKEN_SEPARATOR: Final = re.compile(r"[-._]")
 
 
 def _has_digit(text: str) -> bool:
@@ -140,17 +149,28 @@ def _has_letter(text: str) -> bool:
     return any(character.isalpha() for character in text)
 
 
-def _shared_suffix(first: str, second: str) -> int:
-    shortest: Final = min(len(first), len(second))
-    return next((n for n in range(shortest) if first[len(first) - 1 - n] != second[len(second) - 1 - n]), shortest)
+def _name_tokens(name: str) -> tuple[str, ...]:
+    return tuple(token for token in _NAME_TOKEN_SEPARATOR.split(name) if token)
+
+
+def _tails_name_one_model(first: tuple[str, ...], second: tuple[str, ...], first_count: int, second_count: int) -> bool:
+    shared: Final = "".join(first[len(first) - first_count :])
+    if shared != "".join(second[len(second) - second_count :]) or not _has_letter(shared):
+        return False
+    hosts: Final = "".join((*first[: len(first) - first_count], *second[: len(second) - second_count]))
+    whole: Final = first_count == len(first) or second_count == len(second)
+    return not _has_digit(hosts) and (whole or (first_count >= 2 and second_count >= 2))
 
 
 def _same_model_name(first: str, second: str) -> bool:
-    first_name: Final = _NOT_LETTER_OR_DIGIT.sub("", first)
-    second_name: Final = _NOT_LETTER_OR_DIGIT.sub("", second)
-    shared: Final = _shared_suffix(first_name, second_name)
-    hosts: Final = first_name[: len(first_name) - shared] + second_name[: len(second_name) - shared]
-    return _has_letter(first_name[len(first_name) - shared :]) and not _has_digit(hosts)
+    first_tokens: Final = _name_tokens(first)
+    second_tokens: Final = _name_tokens(second)
+    return any(
+        _tails_name_one_model(first_tokens, second_tokens, first_count, second_count)
+        for first_count, second_count in itertools.product(
+            range(1, len(first_tokens) + 1), range(1, len(second_tokens) + 1)
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)

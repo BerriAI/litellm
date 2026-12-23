@@ -1186,3 +1186,26 @@ def test_a_latest_name_served_under_another_hosts_prefix_counts_against_its_cost
     )
     router: Final = litellm.Router(model_list=[{"model_name": alias, "litellm_params": {"model": served, "api_key": "k"}}])
     assert latest_alias_counted_models(alias, router, None) == ((alias, versioned) if counted else (alias,))
+
+
+@pytest.mark.parametrize(("member_model", "counted"), [(VERSIONED, (ALIAS, VERSIONED)), (ELSEWHERE, (ALIAS,))])
+def test_a_router_alias_to_a_routing_group_counts_the_models_its_members_serve(
+    member_model: str, counted: tuple[str, ...]
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "member", "litellm_params": {"model": member_model, "api_key": "k"}}],
+        model_group_alias={ALIAS: "grp"},
+        routing_groups=[{"group_name": "grp", "models": ["member"], "routing_strategy": "simple-shuffle"}],
+    )
+    assert latest_alias_counted_models(ALIAS, router, None) == counted
+
+
+def test_a_latest_name_served_by_another_family_with_the_same_version_is_not_counted_against_its_cost_map_model() -> None:
+    version: Final = ".".join(re.findall(r"[0-9]+", VERSIONED))
+    family_ending: Final = re.findall(r"[a-z]+", VERSIONED)[-1][-2:]
+    other_family: Final = f"openai/zz-{family_ending}-{version}"
+    litellm.register_model(
+        {other_family: {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}}
+    )
+    router: Final = litellm.Router(model_list=[{"model_name": ALIAS, "litellm_params": {"model": other_family, "api_key": "k"}}])
+    assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS,)
