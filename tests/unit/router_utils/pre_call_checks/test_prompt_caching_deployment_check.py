@@ -172,24 +172,27 @@ def test_bedrock_application_profile_uses_its_base_model_for_one_hour_ttl() -> N
         pytest.param(None, {}, False, id="neither"),
     ],
 )
+@pytest.mark.parametrize("stamped_under", ["model_info", "litellm_metadata", "metadata"])
 def test_bedrock_one_hour_pin_follows_the_deployment_ttl_verdict(
     map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
     model_info: Mapping[str, object] | None,
     map_rows: Mapping[str, Mapping[str, object]],
     honored: bool,
+    stamped_under: str,
 ) -> None:
     map_bedrock_rows(map_rows)
     standard_logging_object: Final = cast(
         StandardLoggingPayload,
         {"custom_llm_provider": "bedrock", "model": f"bedrock/converse/us.{BEDROCK_TTL_PROBE}"},
     )
-
-    assert (
-        _honors_one_hour_cache_ttl(
-            standard_logging_object, {"model_info": None if model_info is None else dict(model_info)}
-        )
-        is honored
+    deployment_info: Final = None if model_info is None else dict(model_info)
+    litellm_params: Final = (
+        {"model_info": deployment_info}
+        if stamped_under == "model_info"
+        else {"model_info": None, stamped_under: {"model_info": deployment_info}}
     )
+
+    assert _honors_one_hour_cache_ttl(standard_logging_object, litellm_params) is honored
 
 
 def test_bedrock_application_profile_cache_hit_reads_base_model_from_metadata_model_info() -> None:

@@ -17,6 +17,7 @@ from litellm import verbose_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MINIMUM_PROMPT_CACHE_TOKEN_COUNT
+from litellm.cost.shared.ptu import deployment_model_info
 from litellm.integrations.anthropic_cache_control_hook import (
     AllToolParamValues,
     AnthropicCacheControlHook,
@@ -243,7 +244,9 @@ def _honors_one_hour_cache_ttl(
             deployment_model, get_base_model_from_metadata({"litellm_params": litellm_params})
         )
         return bedrock_cache_point_ttl_supported(
-            capability_model, deployment_model, as_str_mapping(litellm_params.get("model_info"))
+            capability_model,
+            deployment_model,
+            as_str_mapping(litellm_params.get("model_info")) or deployment_model_info(litellm_params),
         )
     model_map_value: Final = standard_logging_object["model_map_information"]["model_map_value"]
     return model_map_value is not None and (model_map_value.get("cache_creation_input_token_cost_above_1hr") or 0) > 0
