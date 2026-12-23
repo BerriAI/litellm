@@ -766,6 +766,18 @@ def budget_check_model_names(
     )
 
 
+def _request_model_budgeted_as(
+    request_data: Mapping[str, object],
+    model_name: str,
+    valid_token: UserAPIKeyAuth | None,
+    llm_router: litellm.Router | None,
+) -> bool:
+    """Whether the request's own top-level ``model`` is the name per-model budgets checked as ``model_name``, so a
+    budget fallback may rewrite it."""
+    requested: Final = request_data.get("model")
+    return isinstance(requested, str) and budget_check_model_names(requested, valid_token, llm_router) == (model_name,)
+
+
 async def normalize_model_for_auth(
     request_data: dict[str, object],  # mutable-ok: normalization updates dispatch data
     valid_token: UserAPIKeyAuth,
@@ -1244,7 +1256,11 @@ async def _check_team_member_model_budget_for_model(
             model=model_name,
         )
     except litellm.BudgetExceededError:
-        if request_data.get("model") != model_name or llm_router is None or fallbacks_disabled(request_data):
+        if (
+            llm_router is None
+            or not _request_model_budgeted_as(request_data, model_name, valid_token, llm_router)
+            or fallbacks_disabled(request_data)
+        ):
             raise
         fallback_succeeded: Final = await _try_team_member_model_budget_fallback(
             user_id=user_id,
@@ -1467,8 +1483,8 @@ async def check_key_model_budget_with_fallback(
     regardless of whether they consume ``_read_request_body()``,
     ``request.json()``, or the path ``model`` parameter.
 
-    Fallback is only attempted when ``model_name`` matches the top-level
-    ``request_data["model"]``; models extracted from nested fields
+    Fallback is only attempted when ``model_name`` is the name the top-level
+    ``request_data["model"]`` is budgeted as; models extracted from nested fields
     (``session.model``, ``completion.model``, etc.) are not rewritable
     and raise immediately.
 
@@ -1482,7 +1498,7 @@ async def check_key_model_budget_with_fallback(
             model=model_name,
         )
     except litellm.BudgetExceededError as e:
-        if request_data.get("model") != model_name:
+        if not _request_model_budgeted_as(request_data, model_name, valid_token, llm_router):
             raise e
         fallback_model: Final = await model_max_budget_limiter.get_fallback_model_within_budget(
             user_api_key_dict=valid_token,

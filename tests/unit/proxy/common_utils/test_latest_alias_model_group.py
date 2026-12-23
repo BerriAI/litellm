@@ -1021,3 +1021,36 @@ async def test_a_narrowed_key_calls_a_team_alias_to_a_latest_name_by_the_alias_o
         return
     with pytest.raises(ProxyException):
         await check
+
+
+class _BudgetSpentWithFallback(_BudgetSpentOnCountedModel):
+    def __init__(self, model: str, fallback: str) -> None:
+        super().__init__(model)
+        self.fallback = fallback
+
+    async def get_fallback_model_within_budget(self, user_api_key_dict: UserAPIKeyAuth, model: str) -> str | None:
+        return self.fallback if model == self.model else None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mapping", ["key aliases", "global model_alias_map"])
+async def test_a_latest_name_an_alias_sends_to_a_spent_model_falls_back_like_that_model(
+    monkeypatch: pytest.MonkeyPatch, mapping: str
+) -> None:
+    budget: Final = {"budget_limit": 0.5, "time_period": "1d"}
+    key: Final = _caller_aliasing(monkeypatch, mapping, ALIAS, "ours")
+
+    async def custom_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return key.model_copy(update={"api_key": api_key, "model_max_budget": {"ours": budget}})
+
+    server = litellm.proxy.proxy_server
+    monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", True, raising=False)
+    monkeypatch.setattr(server, "user_custom_auth", custom_auth)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "prisma_client", None)
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "model_max_budget_limiter", _BudgetSpentWithFallback("ours", "pinned"))
+    monkeypatch.setattr(server, "llm_router", _router(("ours", ELSEWHERE), ("pinned", VERSIONED)))
+    request, _ = _chat_request(ALIAS)
+    await user_api_key_auth(request=request, api_key="Bearer external-token")
+    assert get_model_from_request(await request.json(), "/v1/chat/completions", request=request) == "pinned"
