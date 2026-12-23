@@ -148,6 +148,8 @@ export LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY:-sk-$(openssl rand -hex 16)}"
 export MOCK_LLM_URL="http://127.0.0.1:${MOCK_LLM_PORT}/v1"
 export E2E_MOCK_PRESIDIO_URL="http://127.0.0.1:${MOCK_PRESIDIO_PORT}"
 export DISABLE_SCHEMA_UPDATE="true"
+export LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION="true"
+export LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS="true"
 # The suite resolves its target from E2E_UI_BASE_URL (constants.ts), which
 # otherwise defaults to :4000 -- so without this a relocated stack would be
 # built and booted correctly and then tested against whatever happens to be
