@@ -2,6 +2,7 @@ import json
 import uuid
 from collections.abc import Mapping
 from hashlib import sha256
+from itertools import count
 from typing import Final, Literal
 
 import pytest
@@ -108,13 +109,12 @@ def test_a_streamed_mcp_tool_call_logs_the_first_token_the_caller_got_before_the
     gateway: Gateway, route: Literal["/v1/chat/completions", "/v1/responses"], model: str, call_type: str
 ) -> None:
     alias: Final = "ttft" + uuid.uuid4().hex[:8]
-    rounds: Final[list[str]] = []
+    served: Final = count(1)
 
     def respond(request: Request) -> Reply:
         if request.method == "GET" and request.target.endswith("/models"):
             return Reply(body=b'{"object":"list","data":[]}')
-        rounds.append(request.target)
-        answered: Final = len(rounds) > 1
+        answered: Final = next(served) > 1
         tool: Final = f"{alias}-wait"
         return _chat_round(tool, answered) if route == "/v1/chat/completions" else _responses_round(tool, answered)
 
@@ -140,6 +140,7 @@ def test_a_streamed_mcp_tool_call_logs_the_first_token_the_caller_got_before_the
         )
         assert response.status_code == 200, response.text
         assert ANSWER in response.text, response.text
+        rounds: Final = tuple(request.target for request in wire.drain() if not request.target.endswith("/models"))
         assert len(rounds) == 2, rounds
         assert len(tool_calls(peer.drain())) == 1
 
