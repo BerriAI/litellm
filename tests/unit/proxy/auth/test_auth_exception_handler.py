@@ -1,7 +1,9 @@
 import asyncio
 import copy
+import gc
 import json
 import sys
+import weakref
 from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -425,6 +427,39 @@ async def test_handle_authentication_error_genuine_auth_failure_stays_401(auth_e
             )
 
     assert int(exc_info.value.code) == status.HTTP_401_UNAUTHORIZED
+
+
+@pytest.mark.asyncio
+async def test_refused_request_is_freed_without_a_garbage_collection():
+    handler = UserAPIKeyAuthExceptionHandler()
+    auth_error = ProxyException(
+        message="Authentication Error, No api key passed in.",
+        type=ProxyErrorTypes.auth_error,
+        param=None,
+        code=status.HTTP_401_UNAUTHORIZED,
+    )
+    refused = weakref.ref(auth_error)
+
+    async def no_transform(**_: object) -> None:
+        return None
+
+    gc.disable()
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.proxy_logging_obj.post_call_failure_hook", no_transform),
+            patch("litellm.proxy.auth.auth_exception_handler.seed_request_identity", lambda *_, **__: None),
+            patch("litellm.proxy.proxy_server.general_settings", {"allow_requests_on_db_unavailable": False}),
+        ):
+            try:
+                await handler.handle_authentication_error(
+                    auth_error, Request(scope={"type": "http", "headers": []}), {}, "/v1/chat/completions", None, None
+                )
+            except ProxyException:
+                pass
+        del auth_error
+        assert refused() is None, "the refusal is kept alive by a reference cycle with its own traceback"
+    finally:
+        gc.enable()
 
 
 @pytest.mark.asyncio

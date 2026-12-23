@@ -1,3 +1,6 @@
+import gc
+import weakref
+from types import SimpleNamespace
 from typing import Final, TypeGuard
 
 from fastapi import HTTPException
@@ -114,3 +117,16 @@ def test_every_denial_the_core_renders_is_raised_as_exactly_one_named_class() ->
 
     assert raised == {type(denial): error_class for denial, error_class in _ERROR_CLASSES.items()}
     assert set(raised) == {value for value in vars(RustDenial).values() if _is_variant(value)}
+
+
+def test_raised_denial_is_freed_without_a_garbage_collection() -> None:
+    outcome: Final = SimpleNamespace(denial=RustDenial.KeyNotFound(hash="unknown-key-hash"), failed_authentication=True)
+    gc.disable()
+    try:
+        try:
+            auth_denial.raise_denial(outcome)
+        except KeyNotFoundError as error:
+            raised = weakref.ref(error)
+        assert raised() is None, "the raised denial is kept alive by a reference cycle with its own traceback"
+    finally:
+        gc.enable()

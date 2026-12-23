@@ -76,7 +76,10 @@ def raise_denial(outcome: RustAuthOutcome) -> NoReturn:
     denial: Final = outcome.denial
     if denial is None:
         raise RuntimeError("rust auth reported a denial without one")
-    error: Final = denial_error(denial)
-    if outcome.failed_authentication:
+    raise _marked(denial_error(denial), outcome.failed_authentication)
+
+
+def _marked(error: Exception, failed_authentication: bool) -> Exception:
+    if failed_authentication:
         mark_authentication_failure(error)
-    raise error
+    return error
