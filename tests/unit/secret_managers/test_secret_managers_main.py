@@ -864,7 +864,7 @@ async def test_aws_secrets_manager_v2_async_read_secret_runs_prepare_request_off
     main_thread_id: Final = threading.get_ident()
     prepare_threads: Final[list[int]] = []  # mutable-ok: records thread id executing _prepare_request
 
-    aws_client: Final = object.__new__(AWSSecretsManagerV2)
+    aws_client: Final = AWSSecretsManagerV2()
 
     def _fake_prepare_request(
         action: str,
