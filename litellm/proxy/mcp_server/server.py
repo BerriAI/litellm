@@ -87,6 +87,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
     well_known_root_suffix,
 )
 from litellm.proxy.mcp_server.scope_challenge import (
+    FORWARDED_TOKEN_HOLD_SECONDS,
     LISTING_METHODS,
     SCOPE_RESPONSE_KEY,
     OAuthScopeResponse,
@@ -94,6 +95,7 @@ from litellm.proxy.mcp_server.scope_challenge import (
     is_listing_request,
     is_tool_call_request,
 )
+from litellm.proxy.mcp_server.single_server_names import HiddenPrefix, hidden_prefix, hide_server_prefix
 from litellm.proxy.mcp_server.ui_session_utils import (
     ActingUser,
     GrantedToolsetIds,
@@ -741,6 +743,7 @@ if MCP_AVAILABLE:
                 verbose_logger.warning("Failed to log MCP SDK rejection")
             raise
 
+    server.middleware.insert(0, hide_server_prefix)
     server.middleware.extend((finish_scope_response, GatewayVersionPolicy(), _log_sdk_rejection))
     server.create_initialization_options = types.MethodType(_gateway_create_initialization_options, server)
     sse: Final[SseServerTransport] = SseServerTransport("/sse/messages")
@@ -1335,9 +1338,12 @@ if MCP_AVAILABLE:
             # return_exceptions=True: a per-server probe failure (incl. CancelledError
             # bubbled from anyio task group teardown on connection refused) must not
             # cancel sibling probes or 500 the gateway initialize request.
+            caller: Final = operations.prepare_context(*get_auth_context()) if is_initialize else None
             await asyncio.gather(
                 *[
-                    operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(s)
+                    operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(
+                        s, caller=caller, scope_servers=allowed
+                    )
                     for s in allowed
                     if s is not None and not s.uses_auth_profile
                 ],
@@ -1561,7 +1567,7 @@ if MCP_AVAILABLE:
             return f"ip:{hashlib.sha256(client_ip.encode('utf-8')).hexdigest()}"
         return "anonymous"
 
-    def _admission_auth_body(body: bytes, scoped_to: Sequence[str] = ()) -> bytes:
+    def _admission_auth_body(body: bytes, scoped_to: Sequence[str] = (), hidden: HiddenPrefix | None = None) -> bytes:
         """Return only the JSON-RPC method, and the tool name and server scope of a tools/call, for admission auth."""
         try:
             data: Final = TypeAdapter(dict[str, object]).validate_json(body)
@@ -1577,7 +1583,8 @@ if MCP_AVAILABLE:
         tool_name: Final = string_field(data.get("params"), "name") if method == "tools/call" else None
         if tool_name is None:
             return json.dumps({"method": method}).encode()
-        return json.dumps({"method": method, "params": {"name": tool_name}, "mcp_servers": list(scoped_to)}).encode()
+        gateway_name: Final = tool_name if hidden is None else hidden.add_to(tool_name)
+        return json.dumps({"method": method, "params": {"name": gateway_name}, "mcp_servers": list(scoped_to)}).encode()
 
     def _initialize_envelope(body: bytes) -> Mapping[str, object] | None:
         if not body:
@@ -2502,7 +2509,7 @@ if MCP_AVAILABLE:
     ) -> JSONResponse | None:
         try:
             envelope: Final = JSONRPCRequest.model_validate_json(body)
-            operation: Final = _INTERACTION_REQUEST.validate_json(body)
+            sent: Final = _INTERACTION_REQUEST.validate_json(body)
         except ValidationError:
             return None
         headers: Final = StarletteRequest(scope).headers
@@ -2510,6 +2517,14 @@ if MCP_AVAILABLE:
             classify_inbound_request(envelope.model_dump(by_alias=True), headers=dict(headers)), InboundLadderRejection
         ):
             return None
+        hidden: Final = hidden_prefix(scope, sent.method)
+        operation: Final = (
+            sent
+            if hidden is None or isinstance(sent, ReadResourceRequest)
+            else sent.model_copy(
+                update={"params": sent.params.model_copy(update={"name": hidden.add_to(sent.params.name)})}
+            )
+        )
         try:
             state: Final = await operations.validate_continuation(operation, context)
         except MCPError as error:
@@ -2660,6 +2675,32 @@ if MCP_AVAILABLE:
         )
         return mcp_servers[0] if reauthorizes else None
 
+    def _forwarded_token_call(
+        mcp_servers: Sequence[str] | None, scoped_server_endpoint: bool, body: bytes, client_ip: str | None
+    ) -> tuple[str | None, float | None]:
+        """The server a tool call addressed alone with the client's own token, and how long to hold its response."""
+        from litellm.proxy.mcp_server.upstream import checks_forwarded_token
+        from litellm.types.mcp import has_header
+
+        no_challenge: Final = (None, None)
+        if not scoped_server_endpoint or mcp_servers is None or len(mcp_servers) != 1:
+            return no_challenge
+        # A body cut off before its method may still be a tool call, and only a tool call raises the challenge.
+        peek_cut: Final = len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES
+        if not is_tool_call_request(body) and not (
+            peek_cut and _jsonrpc_text_method(body.decode("utf-8", errors="replace")) in (None, "tools/call")
+        ):
+            return no_challenge
+        server: Final = operations.global_mcp_server_manager.get_mcp_server_by_identifier(
+            mcp_servers[0], client_ip=client_ip
+        )
+        # A configured Authorization header replaces the client's token, so signing in again cannot help.
+        if server is None or not server.is_client_forwarded_token or has_header(server.static_headers, "Authorization"):
+            return no_challenge
+        # Claim checks already held a response until the upstream answered, except for OpenAPI-backed servers.
+        waits: Final = checks_forwarded_token(server) and not server.spec_path
+        return mcp_servers[0], None if waits else FORWARDED_TOKEN_HOLD_SECONDS
+
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
         try:
@@ -2698,6 +2739,7 @@ if MCP_AVAILABLE:
                             .split(",")
                             if name.strip()
                         ),
+                        hidden=hidden_prefix(scope, "tools/call"),
                     )
 
                 scope[MCP_PEEKED_BODY_SCOPE_KEY] = admission_auth_body
@@ -2840,12 +2882,17 @@ if MCP_AVAILABLE:
                 return
 
             reauthorize_as: Final = _server_to_reauthorize(mcp_servers, scoped_server_endpoint, body, _client_ip)
+            forwarded_token_server, forwarded_token_hold = _forwarded_token_call(
+                mcp_servers, scoped_server_endpoint, body, _client_ip
+            )
             scope_response: Final = (
                 OAuthScopeResponse(
                     send,
                     get_request_base_url(StarletteRequest(scope)),
                     get_route_relative_request_path(scope),
                     reauthorize_as=reauthorize_as,
+                    forwarded_token_server=forwarded_token_server,
+                    forwarded_token_hold_seconds=forwarded_token_hold,
                 )
                 if is_tool_call_request(body) or len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES or reauthorize_as is not None
                 else None

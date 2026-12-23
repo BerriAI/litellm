@@ -21,6 +21,7 @@ from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUs
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.proxy.common_utils.token_count_settings import resolve_token_count_settings
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CompletionTokensDetailsWrapper,
@@ -162,6 +163,18 @@ def test_azure_audio_snapshot_capabilities_match_declared_modalities(model: str,
     info: Final = litellm.get_model_info(model)
     assert (info["supports_audio_input"], info["supports_audio_output"]) == expected
     assert (litellm.supports_audio_input(model), litellm.supports_audio_output(model)) == expected
+
+
+@pytest.mark.parametrize("region", ("", "us/", "eu/", "apac/"))
+@pytest.mark.parametrize("modality", ("audio", "video"))
+def test_azure_gpt_6_3_astra_media_input_matches_declared_modalities(
+    region: str, modality: str, local_model_cost_map: None, prices: CostMap
+) -> None:
+    model: Final = f"azure/{region}gpt-6.3-astra"
+    input_modalities: Final = prices[model]["supported_modalities"]
+    assert isinstance(input_modalities, list)
+    supports_input: Final = {"audio": litellm.supports_audio_input, "video": litellm.supports_video_input}[modality]
+    assert supports_input(model) == (modality in input_modalities), (model, modality, input_modalities)
 
 
 @pytest.mark.parametrize("model", ("gpt-realtime-2.1", "gpt-realtime-2.1-mini"))
@@ -460,6 +473,34 @@ def test_xai_latest_aliases_carry_the_token_count_framing_of_the_model_they_name
     }
 
 
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+@pytest.mark.parametrize("prefix", ("", "us.", "global."))
+@pytest.mark.parametrize(
+    ("model", "counted_like"),
+    (
+        ("anthropic.claude-opus-5-6", "anthropic.claude-sonnet-5-5"),
+        ("anthropic.claude-sonnet-5-6", "anthropic.claude-sonnet-5-5"),
+        ("anthropic.claude-fable-5-1", "anthropic.claude-fable-5"),
+        ("anthropic.claude-fable-5-2", "anthropic.claude-fable-5"),
+    ),
+)
+def test_bedrock_claude_rows_missing_from_mantle_count_with_the_model_their_predecessor_counts_with(
+    path: Path, prefix: str, model: str, counted_like: str
+) -> None:
+    prices: Final[CostMap] = json.loads(path.read_text())
+    row: Final = prices[f"{prefix}{model}"]
+    count_model: Final = resolve_token_count_settings({}, row, lambda: "us-east-1").count_model
+
+    assert count_model is not None
+    assert (
+        count_model
+        == resolve_token_count_settings({}, prices[f"{prefix}{counted_like}"], lambda: "us-east-1").count_model
+    )
+    provider_config: Final = row["bedrock_provider_config"]
+    assert isinstance(provider_config, Mapping)
+    assert provider_config.get("token_count_model") == row["token_count_model"]
+
+
 def test_github_copilot_rows_resolve_through_get_model_info() -> None:
     loaded: Final = tuple(key for key in _copilot_endpoint_rows(PRICES_PATH) if key in litellm.model_cost)
     assert loaded
@@ -512,6 +553,27 @@ def test_github_copilot_messages_claude_rows_keep_their_anthropic_thinking_capab
         )
         for key in claude_rows
     }
+
+
+def _claude_thinking_capabilities(row: Mapping[str, JsonValue]) -> tuple[bool, ...]:
+    nested: Final = row.get("anthropic_chat_model_config")
+    nested_between_tools: Final = isinstance(nested, dict) and nested.get("supports_between_tools_thinking") is True
+    return (*(row.get(key) is True for key in _THINKING_KEYS), nested_between_tools)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_every_sonnet_5_6_row_thinks_like_the_anthropic_row(path: Path) -> None:
+    prices: Final = TypeAdapter(dict[str, dict[str, JsonValue]]).validate_json(path.read_bytes())
+    sonnet_5_6_rows: Final = {
+        key: row
+        for key, row in prices.items()
+        if key.replace(".", "-").removesuffix("@default").endswith("claude-sonnet-5-6") and key != "claude-sonnet-5-6"
+    }
+    assert sonnet_5_6_rows
+    expected: Final = _claude_thinking_capabilities(prices["claude-sonnet-5-6"])
+    assert {key: _claude_thinking_capabilities(row) for key, row in sonnet_5_6_rows.items()} == dict.fromkeys(
+        sonnet_5_6_rows, expected
+    )
 
 
 def find_duplicate_keys(path: Path) -> list[str]:
