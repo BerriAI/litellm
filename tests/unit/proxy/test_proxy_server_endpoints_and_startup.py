@@ -2784,6 +2784,31 @@ def test_add_team_models_to_all_models():
     assert result == {"gpt-4-model-2": {"team1"}}
 
 
+def test_add_team_models_to_all_models_walks_the_proxy_model_names_once_for_any_number_of_teams():
+    from litellm.proxy._types import LiteLLM_TeamTable
+    from litellm.proxy.proxy_server import _add_team_models_to_all_models
+
+    class _CountsWalks(list):
+        walks = 0
+
+        def __iter__(self):
+            type(self).walks += 1
+            return super().__iter__()
+
+    names = [f"model-{index}" for index in range(20)]
+    llm_router = _make_router_with_access_groups(
+        model_names=_CountsWalks(names),
+        model_access_groups={},
+        deployments=[{"model_name": name, "model_info": {"id": f"{name}-id"}} for name in names],
+    )
+    teams = [LiteLLM_TeamTable(team_id=f"team-{index}", models=[f"model-{index}"]) for index in range(20)]
+
+    result = _add_team_models_to_all_models(team_db_objects_typed=teams, llm_router=llm_router)
+
+    assert result == {f"model-{index}-id": {f"team-{index}"} for index in range(20)}
+    assert _CountsWalks.walks == 1
+
+
 def _make_router_with_access_groups(model_names, model_access_groups, deployments):
     llm_router = route_entry_points_to_stubs(MagicMock())
     llm_router.get_model_names.return_value = model_names

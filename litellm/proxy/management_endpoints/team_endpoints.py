@@ -7701,8 +7701,8 @@ _EVERY_TEAM_ALIAS_SQL: Final = 'SELECT team_id, team_alias FROM "LiteLLM_TeamTab
 
 
 class _TeamAliasRow(TypedDict):
-    team_id: str
-    team_alias: str | None
+    team_id: ReadOnly[str]
+    team_alias: ReadOnly[str | None]
 
 
 _TEAM_ALIAS_ROWS: Final = TypeAdapter(tuple[_TeamAliasRow, ...])
@@ -7768,12 +7768,12 @@ async def resolve_team_daily_activity_scope(
                     )
 
     has_admin_view: Final = user_api_key_has_admin_view(user_api_key_dict)
-    team_aliases: Final = (
-        []
+    team_aliases: Final[Sequence[prisma_models.LiteLLM_TeamTable]] = (
+        ()
         if has_admin_view and not team_ids_list
         else await _teams_named(prisma_client, team_ids_list, tolerate_database_outage=has_admin_view)
     )
-    team_alias_metadata: Final = (
+    team_alias_metadata: Final[dict[str, dict[str, object]]] = (  # mutable-ok: entity_metadata_field shape
         await unless_database_fails(_alias_metadata_of_every_team(prisma_client), {}, "its team aliases")
         if has_admin_view and not team_ids_list
         else {t.team_id: {"team_alias": _as_object(t.team_alias)} for t in team_aliases}
