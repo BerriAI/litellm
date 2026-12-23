@@ -78,6 +78,8 @@ def _as_items(value: object) -> Sequence[object]:
 
 def _text_mentions_json(part: object) -> bool:
     match part:
+        case {"type": "output_text"}:
+            return False
         case (str() as text) | {"text": str() as text}:
             return "json" in text.lower()
         case _:
@@ -86,7 +88,7 @@ def _text_mentions_json(part: object) -> bool:
 
 def _turn_mentions_json(turn: object) -> bool:
     match turn:
-        case {"role": "user" | "developer", "content": object() as content}:
+        case {"role": str(), "content": object() as content}:
             return any(map(_text_mentions_json, _as_items(content)))
         case _:
             return False
