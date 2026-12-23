@@ -3320,15 +3320,7 @@ async def update_team(
                 detail={"error": f"Team doesn't exist. Got={team_row}"},
             )
 
-        if destination_org is not None and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
-            await _auto_add_team_members_to_organization(
-                team=LiteLLM_TeamTable.model_validate(existing_team_row.model_dump()),
-                organization=destination_org,
-                prisma_client=prisma_client,
-            )
-
         verbose_proxy_logger.info("Successfully updated team - %s, info", team_row.team_id)
-        await sync_team_access_group_membership(prisma_client=prisma_client, team_id=team_row.team_id)
         await invalidate_cached_object_permissions(
             object_permission_ids=(existing_team.object_permission_id, team_row.object_permission_id),
             user_api_key_cache=user_api_key_cache,
@@ -3343,6 +3335,13 @@ async def update_team(
                 cache_keys=(AuthObject.team_alias(existing_team.team_alias).key,),
                 user_api_key_cache=user_api_key_cache,
             )
+        if destination_org is not None and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+            await _auto_add_team_members_to_organization(
+                team=LiteLLM_TeamTable.model_validate(existing_team_row.model_dump()),
+                organization=destination_org,
+                prisma_client=prisma_client,
+            )
+        await sync_team_access_group_membership(prisma_client=prisma_client, team_id=team_row.team_id)
 
         if is_audit_logging_enabled():
             await _create_team_update_audit_log(
