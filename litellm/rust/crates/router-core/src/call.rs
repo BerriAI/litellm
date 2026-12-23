@@ -115,6 +115,14 @@ struct FallbackChain {
 }
 
 impl FallbackChain {
+    fn record(&mut self, failed: &Failed) {
+        let reached = failed.reached_a_deployment();
+        self.reached_a_deployment |= reached;
+        self.a_retry_is_due |= reached
+            && !matches!(&*failed.error, Error::Attempt { failure, .. }
+                if failure.status.is_some_and(|status| !should_retry_status(status)));
+    }
+
     fn attempted_targets(&self) -> Vec<FallbackTarget> {
         self.attempted
             .iter()
@@ -531,7 +539,7 @@ impl<H: RouterHost> Call<'_, H> {
         failed: Failed,
     ) -> Result<RouterResponse<H::Response>, Error> {
         let failed_on_a_deployment = failed.reached_a_deployment();
-        level.chain.reached_a_deployment |= failed_on_a_deployment;
+        level.chain.record(&failed);
         let Failed {
             error,
             deployment_id: failed_id,
@@ -540,9 +548,6 @@ impl<H: RouterHost> Call<'_, H> {
             raised_while_picking,
         } = failed;
         let error = *error;
-        level.chain.a_retry_is_due |= failed_on_a_deployment
-            && !matches!(&error, Error::Attempt { failure, .. }
-                if failure.status.is_some_and(|status| !should_retry_status(status)));
         let last_resort = matches!(
             error,
             Error::ContextWindowExceeded {
@@ -1219,7 +1224,7 @@ impl<H: RouterHost> Call<'_, H> {
             Ok(response) => return Ok(response),
             Err(failed) => failed,
         };
-        level.chain.reached_a_deployment |= failed.reached_a_deployment();
+        level.chain.record(&failed);
         level.chain.provider_refused_window |= refused_by_provider(&failed.error);
         self.pick_failed(level, &failed.error);
         // A guardrail's block, a failure no retry can clear and a create the provider may already
@@ -1369,7 +1374,7 @@ impl<H: RouterHost> Call<'_, H> {
             });
             let attempted = self.attempt(level, &inputs, (retry + 1, num_retries)).await;
             if let Err(next) = &attempted {
-                level.chain.reached_a_deployment |= next.reached_a_deployment();
+                level.chain.record(next);
             }
             match attempted {
                 Ok(mut response) => {

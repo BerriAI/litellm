@@ -2172,38 +2172,51 @@ async fn an_order_chain_past_a_filtered_out_tier_raises_by_where_it_ends(
     vec![failure(FailureKind::BadRequest, 400)],
     &["p2", "p3"],
     Some(400),
+    0,
     &["p1"]
 )]
-#[case::a_server_error_gives_way_to_the_empty_tier(vec![server_error()], &["p2", "p3"], None, &["p1"])]
+#[case::a_server_error_gives_way_to_the_empty_tier(vec![server_error()], &["p2", "p3"], None, 0, &["p1"])]
 #[case::a_timeout_gives_way_to_the_empty_tier(
     vec![failure(FailureKind::Timeout, 408)],
     &["p2", "p3"],
     None,
+    0,
     &["p1"]
 )]
 #[case::a_rate_limit_gives_way_to_the_empty_tier(
     vec![failure(FailureKind::RateLimit, 429)],
     &["p2", "p3"],
     None,
+    0,
     &["p1"]
 )]
 #[case::a_later_tiers_server_error_gives_way_to_the_empty_tier(
     vec![failure(FailureKind::Authentication, 401), server_error()],
     &["p3"],
     None,
+    0,
     &["p1", "p2"]
 )]
 #[case::an_earlier_tiers_server_error_gives_way_to_the_empty_tier(
     vec![server_error(), failure(FailureKind::Authentication, 401)],
     &["p3"],
     None,
+    0,
     &["p1", "p2"]
+)]
+#[case::a_server_error_the_retry_followed_gives_way_to_the_empty_tier(
+    vec![server_error(), failure(FailureKind::Authentication, 401)],
+    &["p2", "p3"],
+    None,
+    1,
+    &["p1", "p1"]
 )]
 #[tokio::test]
 async fn an_order_chain_past_a_filtered_out_tier_raises_by_whether_a_retry_is_due(
     #[case] deployment_failures: Vec<AttemptError>,
     #[case] untagged_ids: &'static [&'static str],
     #[case] kept_status: Option<u16>,
+    #[case] num_retries: u32,
     #[case] selected: &[&str],
 ) {
     let host = Arc::new(ScriptedHost {
@@ -2215,7 +2228,7 @@ async fn an_order_chain_past_a_filtered_out_tier_raises_by_whether_a_retry_is_du
         serde_json::from_value(json!({"model_name": "primary", "litellm_params": {"model": "openai/p3", "order": 3}, "model_info": {"id": "p3"}}))
             .unwrap(),
     );
-    let router = router(config, json!({"num_retries": 0}), host.clone());
+    let router = router(config, json!({"num_retries": num_retries}), host.clone());
 
     let refused = router
         .call(
