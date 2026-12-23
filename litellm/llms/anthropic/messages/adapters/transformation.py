@@ -48,6 +48,7 @@ from litellm.llms.anthropic.messages.utils import (
     openai_strict_json_schema,
     prompt_cache_key_from_user_id,
     reasoning_off_level,
+    reject_malformed_anthropic_tool_choice,
     thinking_off_switch,
     unset_reasoning_effort,
 )
@@ -1112,20 +1113,19 @@ class LiteLLMAnthropicMessagesAdapter:
     def translate_anthropic_tool_choice_to_openai(
         self, tool_choice: AnthropicMessagesToolChoice
     ) -> ChatCompletionToolChoiceValues:
-        if tool_choice["type"] == "any":
-            return "required"
-        elif tool_choice["type"] == "auto":
-            return "auto"
-        elif tool_choice["type"] == "tool":
-            # Truncate tool name if it exceeds OpenAI's 64-char limit
-            original_name: Final = tool_choice.get("name", "")
-            truncated_name: Final = truncate_tool_name(original_name)
-            tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
-            return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)
-        elif tool_choice["type"] == "none":
-            return "none"
-        else:
-            raise ValueError(f"Incompatible tool choice param submitted - {tool_choice}")
+        reject_malformed_anthropic_tool_choice(tool_choice)
+        match tool_choice["type"]:
+            case "any":
+                return "required"
+            case "auto":
+                return "auto"
+            case "tool":
+                # Truncate tool name if it exceeds OpenAI's 64-char limit
+                truncated_name: Final = truncate_tool_name(tool_choice.get("name", ""))
+                tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
+                return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)
+            case "none":
+                return "none"
 
     def translate_anthropic_tools_to_openai(
         self, tools: list[AllAnthropicToolsValues], model: str | None = None, keeps_deferral: bool = False

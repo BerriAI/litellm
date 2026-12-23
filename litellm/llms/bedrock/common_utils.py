@@ -1947,8 +1947,12 @@ def bedrock_converse_reads_tool_result_status(model: str, base_model: str | None
     return _is_claude(target) or _is_nova(target)
 
 
+def bedrock_converse_target_unidentified(model: str, base_model: str | None) -> bool:
+    return base_model is None and "." not in get_bedrock_base_model(model)
+
+
 def bedrock_converse_rejects_signed_thinking(model: str, base_model: str | None) -> bool:
-    if base_model is None and "." not in get_bedrock_base_model(model):
+    if bedrock_converse_target_unidentified(model, base_model):
         return False
     return not _is_claude_behind_any_region_prefix(_converse_target_model(model, base_model))
 

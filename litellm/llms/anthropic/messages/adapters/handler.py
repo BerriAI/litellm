@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import (
     ROUTES_WITHOUT_MCP_SERVERS,
+    drop_policy,
     drops_mcp_servers,
     tools_without_mcp_servers,
 )
@@ -64,6 +65,7 @@ from litellm.llms.anthropic.messages.utils import (
     REASONING_EFFORT_OFF,
     RESPONSES_API_PROVIDERS,
     ProxySubCallLoggingKwargs,
+    anthropic_tool_choice_to_send,
     current_messages_key_hash_stamp,
     drops_off_switch,
     is_reasoning_auto_summary_enabled,
@@ -944,8 +946,18 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             request_data["temperature"] = temperature
         if thinking:
             request_data["thinking"] = thinking
-        if tool_choice and (request_tools or not tools):
-            request_data["tool_choice"] = tool_choice
+        sent_tool_choice: Final = (
+            anthropic_tool_choice_to_send(
+                tool_choice,
+                dropped="tool_choice" in drop_policy(provider_kwargs).additional_drop_params,
+                model=model,
+                llm_provider=target_provider,
+            )
+            if request_tools or not tools
+            else None
+        )
+        if sent_tool_choice:
+            request_data["tool_choice"] = sent_tool_choice
         if request_tools:
             request_data["tools"] = request_tools
         if top_k is not None:
@@ -1154,7 +1166,9 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         if not isinstance(model, str):
             return None
         thinking: Final = as_str_mapping(request_options.get("thinking"))
-        tool_choice: Final = as_str_mapping(request_options.get("tool_choice"))
+        tool_choice: Final = anthropic_tool_choice_to_send(
+            as_str_mapping(request_options.get("tool_choice")), dropped=True, model=model, llm_provider=None
+        )
         requested_output_format: Final = as_str_mapping(output_format)
         output_config: Final = request_options.get("output_config")
         try:

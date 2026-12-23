@@ -1247,6 +1247,21 @@ class TestTranslateToolChoiceToResponsesAPI:
         result = _ADAPTER.translate_tool_choice_to_responses_api({"type": "tool", "name": "get_weather"})
         assert result == {"type": "function", "name": "get_weather"}
 
+    @pytest.mark.parametrize(
+        ("tool_choice", "expected_message"),
+        [
+            ({"name": "get_weather"}, "tool_choice.type: Field required"),
+            ({"type": "web_search"}, "Input tag 'web_search' found using 'type'"),
+            ("auto", "tool_choice: Input should be a valid dictionary"),
+        ],
+    )
+    def test_malformed_choice_is_rejected_with_400_instead_of_becoming_auto(self, tool_choice, expected_message):
+        with pytest.raises(litellm.MalformedRequestFieldError) as raised:
+            _ADAPTER.translate_tool_choice_to_responses_api(tool_choice)
+
+        assert raised.value.status_code == 400
+        assert expected_message in raised.value.message
+
 
 # ---------------------------------------------------------------------------
 # translate_thinking_to_reasoning

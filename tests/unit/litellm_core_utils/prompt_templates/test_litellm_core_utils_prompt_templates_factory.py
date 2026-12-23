@@ -2524,7 +2524,9 @@ async def test_bedrock_process_image_async_factory():
     image_url = "data:application/pdf; qs=0.001;base64,JVBERi0xLjQKJcOkw7zDtsOfCjIgMCBvYmoKPDwvTGVuZ3RoIDMgMCBSL0ZpbHRlci9GbGF0ZURlY29kZT4"
 
     content_block = await BedrockImageProcessor.process_image_async(image_url=image_url, format=None)
-    print(f"content_block: {content_block}")
+
+    assert content_block["document"]["format"] == "pdf"
+    assert content_block["document"]["source"] == {"bytes": image_url.partition("base64,")[2]}
 
 
 def test_unpack_defs_resolves_nested_ref_inside_anyof_items():

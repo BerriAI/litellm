@@ -1774,6 +1774,7 @@ async def test_get_tools_for_single_server():
             proxy_logging_obj=ANY,
             record_listing=False,
             use_tool_list_cache=True,
+            register_tool_names=True,
         )
 
         # Verify the result
@@ -2568,7 +2569,7 @@ async def test_mcp_server_manager_with_access_groups_integration(config_only_mcp
         allowed_servers = await test_manager.get_allowed_mcp_servers(user_auth)
 
         # Should only get servers user has access to
-        assert len(allowed_servers) >= 0  # At least verify no errors
+        assert set(allowed_servers) == {"staff-server-id", "ops-server-id"}
         mock_get_allowed.assert_called_once_with(user_auth)
 
 
@@ -2939,6 +2940,23 @@ def _docs_server(auth_type: str, legacy_client_credentials: bool = False) -> MCP
         ("/mcp/docs", "tools/list", "cursor-before-method", ["docs"], _docs_server("oauth_delegate"), "holds"),
         ("/mcp/docs", "tools/call", "cursor-after-method", ["docs"], _docs_server("oauth_delegate"), "holds"),
         ("/mcp/docs", "ping", "duplicate-method", ["docs"], _docs_server("oauth_delegate"), "none"),
+        ("/mcp/docs", "tools/call", "plain", ["docs"], _docs_server("oauth_delegate"), "releases"),
+        (
+            "/mcp/docs",
+            "tools/call",
+            "plain",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"required_scopes": ["read"]}),
+            "waits",
+        ),
+        (
+            "/mcp/docs",
+            "tools/call",
+            "plain",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"required_scopes": ["read"], "spec_path": "/api.json"}),
+            "releases",
+        ),
     ],
 )
 async def test_mcp_routing_holds_a_single_servers_listing_response_for_a_reauth_challenge(
@@ -2957,6 +2975,11 @@ async def test_mcp_routing_holds_a_single_servers_listing_response_for_a_reauth_
     async def gate_kind(gate: object) -> str:
         if not isinstance(gate, OAuthScopeResponse):
             return "none"
+        if expected in ("releases", "waits"):
+            start: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
+            done, _ = await asyncio.wait([start], timeout=0.5)
+            start.cancel()
+            return "releases" if done else "waits"
         gate.deny_reauth()
         if gate.pending:
             return "holds"
@@ -2994,6 +3017,9 @@ async def test_mcp_routing_holds_a_single_servers_listing_response_for_a_reauth_
         held.put(handled_scope.get(SCOPE_RESPONSE_KEY))
 
     with (
+        patch(  # test-quality-ok: the hold is a module constant; shortened so the test need not wait it out
+            "litellm.proxy.mcp_server.server.FORWARDED_TOKEN_HOLD_SECONDS", 0.01
+        ),
         patch(  # test-quality-ok: the ASGI handler reads auth from a module-level helper; the suite's only seam
             "litellm.proxy.mcp_server.server.extract_mcp_auth_context",
             new_callable=AsyncMock,

@@ -28,6 +28,7 @@ _config: Final = MockClientConfig(
     ],
     patch_async_handler=True,
     patch_sync_client=True,
+    patch_http_handler=True,
 )
 
 create_mock_datadog_client, should_use_datadog_mock = create_mock_client_factory(_config)
