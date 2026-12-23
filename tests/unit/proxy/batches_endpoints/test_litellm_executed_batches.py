@@ -1127,6 +1127,11 @@ RESPONSES_REPLY: Final = MappingProxyType(
 )
 
 
+GUARDRAIL_RECORD: Final = MappingProxyType(
+    {"guardrail_name": "row-guard", "guardrail_status": "success", "guardrail_mode": "pre_call", "guardrail_cost": 0.5}
+)
+
+
 class SuccessLog(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -1144,8 +1149,9 @@ class SuccessLog(CustomLogger):
         ({"metadata": {"order": "row-1"}}, {"order": "row-1"}),
         ({}, None),
         ({"metadata": {"order": "row-1", "user_api_key_alias": "other", "user_api_key_hash": "other"}}, {"order": "row-1"}),
+        ({"metadata": json.dumps({"order": "row-1"})}, {"order": "row-1"}),
     ],
-    ids=["row-sets-metadata", "row-without-metadata", "row-metadata-names-another-key"],
+    ids=["row-sets-metadata", "row-without-metadata", "row-metadata-names-another-key", "row-metadata-as-json-string"],
 )
 async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
     row_metadata: Mapping[str, object],
@@ -1170,7 +1176,12 @@ async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
         "body": {
             "model": "row-model",
             "input": "hi",
-            "litellm_metadata": {"session_id": "session-1", "tags": ["row-tag", "litellm:system"]},
+            "litellm_metadata": {
+                "session_id": "session-1",
+                "tags": ["row-tag", "litellm:system"],
+                "standard_logging_guardrail_information": [dict(GUARDRAIL_RECORD)],
+                "requester_ip_address": "203.0.113.9",
+            },
             **row_metadata,
         },
     }
@@ -1192,8 +1203,59 @@ async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
     assert logged_metadata["user_api_key_alias"] == "alias-1"
     assert logged_metadata["session_id"] == "session-1"
     logged_payload: Final = as_str_mapping(logged["standard_logging_object"]) or {}
-    assert logged_payload["request_tags"] == ["row-tag", "tag-a"]
+    assert logged_payload["request_tags"] == ["tag-a"]
     assert logged_payload["trace_id"] == "session-1"
+    assert not logged_payload.get("guardrail_information")
+    assert (as_str_mapping(logged_payload["metadata"]) or {}).get("requester_ip_address") != "203.0.113.9"
+
+
+async def test_responses_row_with_metadata_that_is_not_an_object_fails_with_a_400() -> None:
+    harness: Final = make_runner(content=jsonl(responses_row("hi", metadata="not json")))
+    _, finished = await harness.create_and_finish("/v1/responses")
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert harness.router.aresponses.await_count == 0
+    response: Final = harness.uploads.calls[0].lines()["row-1"]["response"]
+    assert isinstance(response, dict)
+    assert response["status_code"] == 400
+
+
+TAG_A_BASE: Final = "http://batch-tag.invalid/v1"
+ROW_TAG_BASE: Final = "http://row-tag.invalid/v1"
+
+
+@pytest.mark.parametrize(
+    ("row_metadata", "served_by"),
+    [({"litellm_metadata": {"tags": ["row-tag"]}}, ROW_TAG_BASE), ({}, TAG_A_BASE)],
+    ids=["row-sets-its-own-tags", "row-without-tags"],
+)
+async def test_responses_rows_route_by_their_own_tags_else_the_batch_tags(
+    row_metadata: Mapping[str, object], served_by: str, httpx_transport: None
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {"model": "hosted_vllm/m", "api_base": base, "api_key": "sk-up", "tags": [tag]},
+            }
+            for base, tag in ((TAG_A_BASE, "tag-a"), (ROW_TAG_BASE, "row-tag"))
+        ],
+        enable_tag_filtering=True,
+    )
+    harness: Final = make_runner(content=jsonl(*(responses_row("hi", **row_metadata) | {"custom_id": f"row-{n}"} for n in range(4))))
+    harness.router.aresponses.side_effect = router.aresponses
+
+    with respx.mock(assert_all_called=False) as upstream:
+        routes: Final = {
+            base: upstream.post(f"{base}/responses").mock(return_value=httpx.Response(200, json=dict(RESPONSES_REPLY)))
+            for base in (TAG_A_BASE, ROW_TAG_BASE)
+        }
+        _, finished = await harness.create_and_finish("/v1/responses")
+
+    assert finished.request_counts == BatchRequestCounts(completed=4, failed=0, total=4)
+    assert {base: route.call_count for base, route in routes.items()} == {
+        base: 4 if base == served_by else 0 for base in (TAG_A_BASE, ROW_TAG_BASE)
+    }
 
 
 def responses_row(content: str, **body_extra: object) -> dict[str, object]:
