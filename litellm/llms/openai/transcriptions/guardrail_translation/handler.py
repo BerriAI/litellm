@@ -1622,15 +1622,19 @@ def _guardrailed_fields(
     return (*text, *polished_field, *entry_fields)
 
 
-def _bare_words(text: str) -> tuple[str, ...]:
-    return tuple(filter(None, (word.strip(_WORD_END_MARKS) for word in _tokens(text))))
+def _drops_only(copied: str, said: str) -> bool:
+    bare: Final = said.strip(_WORD_END_MARKS)
+    return copied in (said, said.lower(), bare, bare.lower())
 
 
 def _says_the_same(copy: str, scanned: str) -> bool:
     """True when the copy only drops capitals or sentence marks, so a scan of it can find nothing new"""
-    copied: Final = _bare_words(copy)
-    spoken: Final = _bare_words(scanned)
-    return len(copied) == len(spoken) and all(word in (said, said.lower()) for word, said in zip(copied, spoken))
+    copied: Final = _tokens(copy)
+    spoken: Final = _tokens(scanned)
+    if not all(word.strip(_WORD_END_MARKS) for word in copied):
+        return len(copied) == len(spoken) and all(word in (said, said.lower()) for word, said in zip(copied, spoken))
+    worded: Final = tuple(said for said in spoken if said.strip(_WORD_END_MARKS))
+    return len(copied) == len(worded) and all(map(_drops_only, copied, worded))
 
 
 def _carried_texts(

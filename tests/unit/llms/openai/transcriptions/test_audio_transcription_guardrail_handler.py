@@ -5254,7 +5254,7 @@ class _PatternMask(CustomGuardrail):
         self.scans = (*self.scans, texts)
         masked: Final = tuple(
             re.sub(
-                r"\b\d{3}-\d{3}\b|\b\d{6}\b|one two three four five six",
+                r"\b\d{3}-\d{3}\b|\b\d{3}, \d{3}\b|\b\d{6}\b|one two three four five six",
                 "[NUMBER]",
                 re.sub("[Dd]ana", "[PERSON]", text),
             )
@@ -5330,6 +5330,20 @@ class TestCopiesTheGuardrailReturnedNothingFor:
                 {"text": "my code is 123 456 thanks", "segments": ["my code is [NUMBER] thanks"]},
                 2,
                 id="copy_that_differs_only_in_spacing_inside_a_number",
+            ),
+            pytest.param(
+                "first",
+                "my code is 123 456 thanks",
+                "My code is 123, 456. Thanks.",
+                "my code is 123, 456 thanks",
+                None,
+                {
+                    "text": "my code is 123 456 thanks",
+                    "polished_text": "My code is [NUMBER]. Thanks.",
+                    "segments": ["my code is [NUMBER] thanks"],
+                },
+                3,
+                id="copy_that_adds_a_sentence_mark_inside_a_value",
             ),
             pytest.param(
                 "first",
