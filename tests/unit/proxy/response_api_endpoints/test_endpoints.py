@@ -660,8 +660,16 @@ def _answering_fallback_stream() -> httpx.Response:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cut_reports_usage", [False, True])
+@pytest.mark.parametrize(
+    "fixed_margins",
+    [
+        pytest.param(MappingProxyType({}), id="no_fixed_margin"),
+        pytest.param(MappingProxyType({"litellm_proxy": 0.002, "openai": 0.001}), id="cut_pays_the_larger_fee"),
+        pytest.param(MappingProxyType({"litellm_proxy": 0.001, "openai": 0.002}), id="fallback_pays_the_larger_fee"),
+    ],
+)
 async def test_cursor_stream_with_a_post_call_guardrail_bills_a_cut_primary_once_on_fallback(
-    monkeypatch: pytest.MonkeyPatch, cut_reports_usage: bool
+    monkeypatch: pytest.MonkeyPatch, cut_reports_usage: bool, fixed_margins: Mapping[str, float]
 ) -> None:
     import litellm.proxy.proxy_server as ps
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -676,20 +684,26 @@ async def test_cursor_stream_with_a_post_call_guardrail_bills_a_cut_primary_once
             {
                 "model_name": name,
                 "litellm_params": {
-                    "model": f"openai/{name}",
+                    "model": f"{provider}/{name}",
                     "api_base": f"https://{name}.example/v1",
                     "api_key": "fixture-key",
                     "input_cost_per_token": input_price,
                     "output_cost_per_token": output_price,
                 },
             }
-            for name, input_price, output_price in (("cut-primary", 1e-6, 4e-6), ("answering-fallback", 3e-6, 12e-6))
+            for provider, name, input_price, output_price in (
+                ("litellm_proxy", "cut-primary", 1e-6, 4e-6),
+                ("openai", "answering-fallback", 3e-6, 12e-6),
+            )
         ],
         fallbacks=[{"cut-primary": ["answering-fallback"]}],
         num_retries=0,
     )
     monkeypatch.setattr(ps, "llm_router", router)
     monkeypatch.setattr(litellm, "callbacks", [guardrail, success_only, hears_failure])
+    monkeypatch.setattr(
+        litellm, "cost_margin_config", {provider: {"fixed_amount": fee} for provider, fee in fixed_margins.items()}
+    )
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _auth_override)
     ProxyLogging._callback_capabilities_cache.clear()
@@ -716,11 +730,13 @@ async def test_cursor_stream_with_a_post_call_guardrail_bills_a_cut_primary_once
     (cut,) = hears_failure.failures
     (fallback_alone,) = hears_failure.rows
     (billed,) = success_only.rows
+    raw_cut_cost: Final = cut.prompt_tokens * 1e-6 + cut.completion_tokens * 4e-6
+    raw_fallback_cost: Final = 40 * 3e-6 + 5 * 12e-6
+    charged: Final = raw_cut_cost + raw_fallback_cost + max(fixed_margins.values(), default=0.0)
     assert cut.completion_tokens > 0
     assert (fallback_alone.prompt_tokens, fallback_alone.completion_tokens) == (40, 5)
-    assert fallback_alone.cost == pytest.approx(40 * 3e-6 + 5 * 12e-6)
     assert (billed.prompt_tokens, billed.completion_tokens) == (cut.prompt_tokens + 40, cut.completion_tokens + 5)
-    assert billed.cost == pytest.approx(cut.cost + fallback_alone.cost)
+    assert (cut.cost + fallback_alone.cost, billed.cost) == (pytest.approx(charged), pytest.approx(charged))
 
 
 @pytest.mark.asyncio

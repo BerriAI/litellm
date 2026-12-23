@@ -19,6 +19,7 @@ from collections.abc import (
     Sequence,
     Sized,
 )
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
@@ -2870,14 +2871,18 @@ class CustomStreamWrapper:
         except Exception as e:
             return self._builder_failure_response(e)
 
+    def _pricing_left_to_inner_stream(self) -> AbstractContextManager[None]:
+        return self.logging_obj.pricing_left_unrecorded() if self.inner_stream_logs_success else nullcontext()
+
     async def _async_build_complete_streaming_response(self) -> _CompleteStreamingResponse:
         try:
-            return await asyncify(litellm.stream_chunk_builder)(
-                chunks=self.chunks,
-                messages=self.messages,
-                logging_obj=self.logging_obj,
-                count_prompt_tokens=self.count_prompt_tokens,
-            )
+            with self._pricing_left_to_inner_stream():
+                return await asyncify(litellm.stream_chunk_builder)(
+                    chunks=self.chunks,
+                    messages=self.messages,
+                    logging_obj=self.logging_obj,
+                    count_prompt_tokens=self.count_prompt_tokens,
+                )
         except Exception as e:
             return self._builder_failure_response(e)
 
