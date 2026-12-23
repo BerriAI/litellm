@@ -10,10 +10,6 @@ NON_SDK_SOURCE_DIRS: Final = frozenset(
 IGNORE_FUNCTIONS = [
     "_with_turns_before_missed_lookups",  # DEFAULT_MAX_RECURSE_DEPTH bound, and each call grows the path it has read.
     "_with_original_numbers",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values keep the guardrail's decoded JSON.
-    "_with_secrets_masked",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, deeper settings are masked whole.
-    "_restored",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, where masking stops.
-    "_has_masked_value",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, where masking stops.
-    "_adds_masked_value",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, where masking stops.
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
     "_with_setting",  # depth is len(path), a literal tuple of at most four keys in zoom_ai's _ZOOM_SETTINGS.
     "check_opaque_inference_controls",  # DEFAULT_MAX_RECURSE_DEPTH bound, rejects unchecked nesting with HTTP 403.
@@ -88,6 +84,10 @@ IGNORE_FUNCTIONS = [
     "get_masked_values",  # max depth set (default 20) to prevent infinite recursion while masking nested sensitive config dicts.
     "_redact_sensitive_litellm_params",  # max depth set (default 10).
     "_redact_secret_values_in_obj",  # max depth set (default 10, _REDACT_SECRET_MAX_DEPTH); fails closed by returning "REDACTED" at the cap.
+    "_with_secrets_masked",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, deeper settings are masked whole.
+    "_restored",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, where masking stops.
+    "_has_masked_value",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, where masking stops.
+    "_adds_masked_value",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, where masking stops.
     "_resolve",  # OCI: $ref resolver bounded by `resolving_stack` cycle guard.
     "resolve_oci_schema_anyof",  # OCI: bounded by JSON-schema tree depth (no cycles possible in well-formed input).
     "sanitize_oci_schema",  # OCI: bounded by JSON-schema tree depth.
