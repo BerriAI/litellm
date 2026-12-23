@@ -9,10 +9,11 @@ from pydantic import TypeAdapter
 
 from litellm.redis.stores.auth_cache import AuthObject
 import litellm
-from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
+from litellm.constants import SENT_SESSION_ID_METADATA_KEY, SESSION_ID_GENERATED_METADATA_KEY
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import inherit_message_logging_privacy
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.proxy import common_request_processing, proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
@@ -148,12 +149,18 @@ async def test_real_proxy_child_auth_privacy_and_body_policy(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("protocol", ("chat", "messages"))
 @pytest.mark.parametrize(
-    ("parent_metadata", "counted_session"),
+    ("parent_metadata", "counted_session", "sent_session"),
     (
         pytest.param(
-            {SESSION_ID_GENERATED_METADATA_KEY: True}, None, id="minted-by-the-proxy"
+            {SESSION_ID_GENERATED_METADATA_KEY: True}, None, None, id="minted-by-the-proxy"
         ),
-        pytest.param({"session_id": "parent-session"}, "parent-session", id="sent-by-the-caller"),
+        pytest.param({"session_id": "parent-session"}, "parent-session", "parent-session", id="sent-by-the-caller"),
+        pytest.param(
+            {SENT_SESSION_ID_METADATA_KEY: ""}, "parent-session", None, id="only-a-trace-id-from-the-caller"
+        ),
+        pytest.param(
+            {SENT_SESSION_ID_METADATA_KEY: "own"}, "parent-session", "own", id="own-session-beside-a-trace-id"
+        ),
     ),
 )
 async def test_real_proxy_child_counts_the_parents_session_as_the_callers_only_when_the_caller_sent_it(
@@ -161,6 +168,7 @@ async def test_real_proxy_child_counts_the_parents_session_as_the_callers_only_w
     protocol: Literal["chat", "messages"],
     parent_metadata: Mapping[str, object],
     counted_session: str | None,
+    sent_session: str | None,
 ) -> None:
     cache: Final = UserApiKeyCache()
     token: Final = proxy_server.hash_token(_CHILD_KEY)
@@ -199,6 +207,7 @@ async def test_real_proxy_child_counts_the_parents_session_as_the_callers_only_w
     assert caller_session_for_accounting(MappingProxyType({"litellm_params": MappingProxyType({
         "litellm_session_id": data["litellm_session_id"], metadata_key: data[metadata_key],
     })})) == counted_session
+    assert get_sent_session_id(data) == sent_session
 
 
 @pytest.mark.asyncio

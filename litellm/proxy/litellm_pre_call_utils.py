@@ -435,12 +435,13 @@ def _child_tier_session_metadata(
 
 
 def _drop_client_session_metadata(request_body: Mapping[str, object]) -> None:
+    sent_by_proxy: Final = is_native_compaction_call()
     for metadata_key in ("metadata", "litellm_metadata"):
         if isinstance(metadata := request_body.get(metadata_key), dict):
             for key in (
                 CALLER_SESSION_ID_METADATA_KEY,
-                SENT_SESSION_ID_METADATA_KEY,
                 COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
+                *(() if sent_by_proxy else (SENT_SESSION_ID_METADATA_KEY,)),
             ):
                 cast(dict[str, object], metadata).pop(key, None)  # cast-ok: request metadata is a str-keyed JSON object
 
@@ -508,6 +509,7 @@ from litellm.proxy.pricing_currency import (
     usd_request_prices,
 )
 from litellm.router import Router
+from litellm.router_strategy.complexity_router.context_compaction import is_native_compaction_call
 from litellm.secret_managers.main import get_secret_bool, str_to_bool
 from litellm.types.litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
