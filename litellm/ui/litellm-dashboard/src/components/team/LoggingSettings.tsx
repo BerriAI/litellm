@@ -11,7 +11,12 @@ import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { CogIcon, BanIcon } from "@heroicons/react/outline";
 import { Eye, EyeOff, Info, Plus, Trash2 } from "lucide-react";
-import { callbackInfo, callback_map, mapDisplayToInternalNames } from "../callback_info_helpers";
+import {
+  callbackCatalogs,
+  mapDisplayToInternalNames,
+  ORGANIZATION_S3_CALLBACK,
+  type LoggingLevel,
+} from "../callback_info_helpers";
 import { Logo } from "@/components/molecules/logo/Logo";
 import NumericalInput from "../shared/numerical_input";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
@@ -22,22 +27,41 @@ const CALLBACK_TYPE_ITEMS: readonly { value: string; labelKey: ParseKeys }[] = [
   { value: "success_and_failure", labelKey: "teams.loggingSettings.callbackTypes.successAndFailure" },
 ];
 
+const LEVEL_COPY = {
+  key_team: {
+    title: "teams.loggingSettings.integrations.title",
+    tooltip: "teams.loggingSettings.integrations.tooltip",
+    add: "teams.loggingSettings.integrations.add",
+    emptyTitle: "teams.loggingSettings.empty.title",
+    emptyDescription: "teams.loggingSettings.empty.description",
+  },
+  organization: {
+    title: "teams.loggingSettings.organization.title",
+    tooltip: "teams.loggingSettings.organization.tooltip",
+    add: "teams.loggingSettings.organization.add",
+    emptyTitle: "teams.loggingSettings.organization.emptyTitle",
+    emptyDescription: "teams.loggingSettings.organization.emptyDescription",
+  },
+} as const satisfies Record<LoggingLevel, Record<string, ParseKeys>>;
+
 const CallbackVarInput: React.FC<{
+  id: string;
   sensitive: boolean;
   placeholder: string;
   value: string;
   onValueChange: (value: string) => void;
-}> = ({ sensitive, placeholder, value, onValueChange }) => {
+}> = ({ id, sensitive, placeholder, value, onValueChange }) => {
   const { t } = useTranslation();
   const [revealed, setRevealed] = React.useState(false);
 
   if (!sensitive) {
-    return <Input placeholder={placeholder} value={value} onChange={(e) => onValueChange(e.target.value)} />;
+    return <Input id={id} placeholder={placeholder} value={value} onChange={(e) => onValueChange(e.target.value)} />;
   }
 
   return (
     <InputGroup>
       <InputGroupInput
+        id={id}
         type={revealed ? "text" : "password"}
         placeholder={placeholder}
         value={value}
@@ -63,6 +87,7 @@ interface LoggingConfig {
 }
 
 interface LoggingSettingsProps {
+  level?: LoggingLevel;
   value?: LoggingConfig[];
   onChange?: (value: LoggingConfig[]) => void;
   disabledCallbacks?: string[];
@@ -70,12 +95,18 @@ interface LoggingSettingsProps {
 }
 
 const LoggingSettings: React.FC<LoggingSettingsProps> = ({
+  level = "key_team",
   value = [],
   onChange,
   disabledCallbacks = [],
   onDisabledCallbacksChange,
 }) => {
   const { t } = useTranslation();
+  const idPrefix = React.useId();
+  const { callbackInfo, callback_map } = callbackCatalogs[level];
+  const copy = LEVEL_COPY[level];
+  const isOrganization = level === "organization";
+  const canAdd = !isOrganization || !value.some((config) => config.callback_name === ORGANIZATION_S3_CALLBACK);
   const callbackTypeItems = CALLBACK_TYPE_ITEMS.map((item) => ({ value: item.value, label: t(item.labelKey) }));
   // Get callbacks that support team and key logging
   const supportedCallbacks = Object.entries(callbackInfo)
@@ -97,7 +128,7 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
 
   const addLoggingConfig = () => {
     const newConfig: LoggingConfig = {
-      callback_name: "",
+      callback_name: isOrganization ? ORGANIZATION_S3_CALLBACK : "",
       callback_type: "success",
       callback_vars: {},
     };
@@ -155,6 +186,16 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
     handleChange(updatedConfigs);
   };
 
+  const catalogEntry = (config: LoggingConfig) =>
+    Object.values(callbackInfo).find((info) => info.id === config.callback_name);
+
+  const paramLabel = (config: LoggingConfig, paramName: string) => {
+    const labelKey = catalogEntry(config)?.dynamic_param_labels?.[paramName];
+    return labelKey ? t(labelKey) : paramName.replace(/_/g, " ");
+  };
+
+  const paramInputId = (configIndex: number, paramName: string) => `${idPrefix}-${configIndex}-${paramName}`;
+
   const renderParamControl = (
     config: LoggingConfig,
     configIndex: number,
@@ -162,7 +203,10 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
     param: { type: string; options: readonly string[] },
   ) => {
     const { type: paramType, options } = param;
-    const label = paramName.replace(/_/g, " ");
+    const id = paramInputId(configIndex, paramName);
+    const label = paramLabel(config, paramName);
+    const placeholder =
+      catalogEntry(config)?.dynamic_param_placeholders?.[paramName] ?? codeSamples.teams.callbackEnvVar(paramName);
     if (options.length > 0) {
       return (
         <Select
@@ -170,7 +214,7 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
           value={config.callback_vars[paramName] || null}
           onValueChange={(selected: string | null) => updateCallbackVar(configIndex, paramName, selected ?? "")}
         >
-          <SelectTrigger aria-label={label} className="w-full">
+          <SelectTrigger id={id} aria-label={label} className="w-full">
             <SelectValue placeholder={t("teams.loggingSettings.selectParam", { label })} />
           </SelectTrigger>
           <SelectContent>
@@ -186,9 +230,10 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
     if (paramType === "number") {
       return (
         <NumericalInput
+          id={id}
           step={0.01}
           width={400}
-          placeholder={codeSamples.teams.callbackEnvVar(paramName)}
+          placeholder={placeholder}
           value={config.callback_vars[paramName] || ""}
           onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
             updateCallbackVar(configIndex, paramName, e.target.value)
@@ -198,8 +243,9 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
     }
     return (
       <CallbackVarInput
+        id={id}
         sensitive={paramType === "password"}
-        placeholder={codeSamples.teams.callbackEnvVar(paramName)}
+        placeholder={placeholder}
         value={config.callback_vars[paramName] || ""}
         onValueChange={(newValue) => updateCallbackVar(configIndex, paramName, newValue)}
       />
@@ -238,8 +284,11 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
             .filter(([paramName]) => !successOnlyParams.has(paramName))
             .map(([paramName, paramType]) => (
               <div key={paramName} className="space-y-2">
-                <label className="text-sm font-medium text-foreground capitalize flex items-center space-x-1">
-                  <span>{paramName.replace(/_/g, " ")}</span>
+                <label
+                  htmlFor={paramInputId(configIndex, paramName)}
+                  className="text-sm font-medium text-foreground capitalize flex items-center space-x-1"
+                >
+                  <span>{paramLabel(config, paramName)}</span>
                   {paramType === "password" && (
                     <Badge variant="secondary">{t("teams.loggingSettings.badges.sensitive")}</Badge>
                   )}
@@ -325,17 +374,17 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
       <div className="flex justify-between items-center">
         <div className="flex items-center space-x-2">
           <CogIcon className="w-5 h-5 text-foreground" />
-          <span className="text-base font-semibold text-foreground">
-            {t("teams.loggingSettings.integrations.title")}
-          </span>
-          <SimpleTooltip content={t("teams.loggingSettings.integrations.tooltip")}>
+          <span className="text-base font-semibold text-foreground">{t(copy.title)}</span>
+          <SimpleTooltip content={t(copy.tooltip)}>
             <Info className="size-4 text-muted-foreground cursor-help" />
           </SimpleTooltip>
         </div>
-        <Button variant="secondary" onClick={addLoggingConfig} size="sm" type="button">
-          <Plus />
-          {t("teams.loggingSettings.integrations.add")}
-        </Button>
+        {canAdd && (
+          <Button variant="secondary" onClick={addLoggingConfig} size="sm" type="button">
+            <Plus />
+            {t(copy.add)}
+          </Button>
+        )}
       </div>
 
       <div className="space-y-4">
@@ -343,6 +392,7 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
           const callbackDisplayName = config.callback_name
             ? Object.entries(callback_map).find(([_, value]) => value === config.callback_name)?.[0]
             : undefined;
+          const isUnsupported = isOrganization && !callbackDisplayName;
 
           return (
             <Card
@@ -360,7 +410,9 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
                   )}
                   <span className="text-sm font-medium">
                     {t("teams.loggingSettings.card.title", {
-                      name: callbackDisplayName || t("teams.loggingSettings.card.newIntegration"),
+                      name:
+                        callbackDisplayName ||
+                        (isUnsupported ? config.callback_name : t("teams.loggingSettings.card.newIntegration")),
                     })}
                   </span>
                 </div>
@@ -376,66 +428,71 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
                 </Button>
               </div>
               <div className="space-y-4">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="space-y-2">
-                    <label className="text-sm font-medium text-foreground">
-                      {t("teams.loggingSettings.card.integrationType")}
-                    </label>
-                    <Select
-                      value={callbackDisplayName ?? null}
-                      onValueChange={(value: string | null) =>
-                        value && updateLoggingConfig(index, "callback_name", value)
-                      }
-                    >
-                      <SelectTrigger className="w-full">
-                        <SelectValue placeholder={t("teams.loggingSettings.card.integrationTypePlaceholder")} />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {supportedCallbacks.map((callbackName) => {
-                          const descriptionKey = callbackInfo[callbackName]?.descriptionKey;
-                          return (
-                            <SelectItem key={callbackName} value={callbackName}>
-                              <SimpleTooltip content={descriptionKey ? t(descriptionKey) : undefined} side="right">
-                                <div className="flex items-center space-x-2">
-                                  <Logo
-                                    src={callbackInfo[callbackName]?.logo}
-                                    label={callbackName}
-                                    className="w-4 h-4 object-contain"
-                                  />
-                                  <span>{callbackName}</span>
-                                </div>
-                              </SimpleTooltip>
-                            </SelectItem>
-                          );
-                        })}
-                      </SelectContent>
-                    </Select>
-                  </div>
+                {isUnsupported && (
+                  <p className="text-sm text-muted-foreground">{t("teams.loggingSettings.organization.unsupported")}</p>
+                )}
+                {!isOrganization && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="space-y-2">
+                      <label className="text-sm font-medium text-foreground">
+                        {t("teams.loggingSettings.card.integrationType")}
+                      </label>
+                      <Select
+                        value={callbackDisplayName ?? null}
+                        onValueChange={(value: string | null) =>
+                          value && updateLoggingConfig(index, "callback_name", value)
+                        }
+                      >
+                        <SelectTrigger className="w-full">
+                          <SelectValue placeholder={t("teams.loggingSettings.card.integrationTypePlaceholder")} />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {supportedCallbacks.map((callbackName) => {
+                            const descriptionKey = callbackInfo[callbackName]?.descriptionKey;
+                            return (
+                              <SelectItem key={callbackName} value={callbackName}>
+                                <SimpleTooltip content={descriptionKey ? t(descriptionKey) : undefined} side="right">
+                                  <div className="flex items-center space-x-2">
+                                    <Logo
+                                      src={callbackInfo[callbackName]?.logo}
+                                      label={callbackName}
+                                      className="w-4 h-4 object-contain"
+                                    />
+                                    <span>{callbackName}</span>
+                                  </div>
+                                </SimpleTooltip>
+                              </SelectItem>
+                            );
+                          })}
+                        </SelectContent>
+                      </Select>
+                    </div>
 
-                  <div className="space-y-2">
-                    <label className="text-sm font-medium text-foreground">
-                      {t("teams.loggingSettings.card.eventType")}
-                    </label>
-                    <Select
-                      items={callbackTypeItems}
-                      value={config.callback_type}
-                      onValueChange={(value: string | null) =>
-                        value && updateLoggingConfig(index, "callback_type", value)
-                      }
-                    >
-                      <SelectTrigger aria-label={t("teams.loggingSettings.card.eventType")} className="w-full">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {callbackTypeItems.map((item) => (
-                          <SelectItem key={item.value} value={item.value}>
-                            {item.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
+                    <div className="space-y-2">
+                      <label className="text-sm font-medium text-foreground">
+                        {t("teams.loggingSettings.card.eventType")}
+                      </label>
+                      <Select
+                        items={callbackTypeItems}
+                        value={config.callback_type}
+                        onValueChange={(value: string | null) =>
+                          value && updateLoggingConfig(index, "callback_type", value)
+                        }
+                      >
+                        <SelectTrigger aria-label={t("teams.loggingSettings.card.eventType")} className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {callbackTypeItems.map((item) => (
+                            <SelectItem key={item.value} value={item.value}>
+                              {item.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
                   </div>
-                </div>
+                )}
 
                 {renderDynamicParams(config, index)}
               </div>
@@ -447,8 +504,8 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
       {value.length === 0 && (
         <div className="text-center py-12 text-muted-foreground border-2 border-dashed border-border rounded-lg bg-muted/30">
           <CogIcon className="w-12 h-12 text-muted-foreground mb-3 mx-auto" />
-          <div className="text-base font-medium mb-1">{t("teams.loggingSettings.empty.title")}</div>
-          <div className="text-sm text-muted-foreground">{t("teams.loggingSettings.empty.description")}</div>
+          <div className="text-base font-medium mb-1">{t(copy.emptyTitle)}</div>
+          <div className="text-sm text-muted-foreground">{t(copy.emptyDescription)}</div>
         </div>
       )}
     </div>

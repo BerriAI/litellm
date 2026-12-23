@@ -4060,6 +4060,13 @@
     "empty": "未找到透传路由"
   },
   "callbackInfo": {
+    "s3Params": {
+      "bucket": "存储桶",
+      "region": "区域",
+      "prefix": "前缀",
+      "roleArn": "角色 ARN",
+      "sessionName": "会话名称"
+    },
     "descriptions": {
       "arize": "Arize 日志集成",
       "braintrust": "Braintrust 日志集成",
@@ -17597,6 +17604,11 @@
         "roleColumn": "组织角色",
         "empty": "未找到成员"
       },
+      "s3Logging": {
+        "title": "S3 日志",
+        "description": "此组织的请求日志会写入此存储桶，而不是代理级 S3 存储桶。留空的字段使用代理自身的 S3 设置。",
+        "editButton": "编辑 S3 日志"
+      },
       "settings": {
         "title": "组织设置",
         "editButton": "编辑设置",
@@ -17717,6 +17729,8 @@
         "monthly": "每月"
       },
       "errors": {
+        "bucketRequired": "请输入存储桶名称，或移除该 S3 存储桶",
+        "loggingInMetadata": "请在“S3 日志”部分设置日志，而不是在元数据中设置",
         "wholeNumber": "必须为非负整数",
         "nonNegativeNumber": "请输入非负数",
         "nameRequired": "请输入组织名称",
@@ -18789,6 +18803,14 @@
       }
     },
     "loggingSettings": {
+      "organization": {
+        "title": "S3 存储桶",
+        "tooltip": "此组织的请求日志写入的存储桶。",
+        "add": "添加 S3 存储桶",
+        "emptyTitle": "未配置 S3 存储桶",
+        "emptyDescription": "此组织的请求使用代理级日志设置",
+        "unsupported": "组织在此仅支持 S3 存储桶。请先移除此条目再保存。"
+      },
       "callbackTypes": {
         "success": "仅成功",
         "failure": "仅失败",

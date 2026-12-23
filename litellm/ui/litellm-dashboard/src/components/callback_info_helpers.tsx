@@ -14,6 +14,7 @@ import otelLogo from "../../public/assets/logos/otel.png";
 import pointfiveLogo from "../../public/assets/logos/pointfive.png";
 import signozLogo from "../../public/assets/logos/signoz.svg";
 import databricksLogo from "../../public/assets/logos/databricks.svg";
+import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
 interface CallbackConfig {
   id: string;
@@ -22,6 +23,8 @@ interface CallbackConfig {
   supports_key_team_logging: boolean;
   dynamic_params: Record<string, "text" | "password" | "select" | "upload" | "number">;
   dynamic_param_options?: Record<string, readonly string[]>;
+  dynamic_param_labels?: Record<string, ParseKeys>;
+  dynamic_param_placeholders?: Record<string, string>;
   success_event_params?: string[];
   descriptionKey: ParseKeys;
 }
@@ -256,6 +259,31 @@ export const CALLBACK_CONFIGS: CallbackConfig[] = [
   },
 ];
 
+export const ORGANIZATION_S3_CALLBACK = "s3_v2";
+
+const ORGANIZATION_S3_CONFIG: CallbackConfig = {
+  id: ORGANIZATION_S3_CALLBACK,
+  displayName: "Amazon S3",
+  logo: awsLogo.src,
+  supports_key_team_logging: false,
+  dynamic_params: {
+    s3_bucket_name: "text",
+    s3_region_name: "text",
+    s3_path: "text",
+    s3_aws_role_name: "text",
+    s3_aws_session_name: "text",
+  },
+  dynamic_param_labels: {
+    s3_bucket_name: "callbackInfo.s3Params.bucket",
+    s3_region_name: "callbackInfo.s3Params.region",
+    s3_path: "callbackInfo.s3Params.prefix",
+    s3_aws_role_name: "callbackInfo.s3Params.roleArn",
+    s3_aws_session_name: "callbackInfo.s3Params.sessionName",
+  },
+  dynamic_param_placeholders: codeSamples.organizations.s3Logging,
+  descriptionKey: "callbackInfo.descriptions.s3",
+};
+
 // Create callbackInfo object mapping display names to config objects
 export const callbackInfo: Record<string, CallbackConfig> = CALLBACK_CONFIGS.reduce(
   (acc, config) => {
@@ -273,6 +301,19 @@ export const callback_map: Record<string, string> = CALLBACK_CONFIGS.reduce(
   },
   {} as Record<string, string>,
 );
+
+export type LoggingLevel = "key_team" | "organization";
+
+export const callbackCatalogs: Record<
+  LoggingLevel,
+  { callbackInfo: Record<string, CallbackConfig>; callback_map: Record<string, string> }
+> = {
+  key_team: { callbackInfo, callback_map },
+  organization: {
+    callbackInfo: { [ORGANIZATION_S3_CONFIG.displayName]: ORGANIZATION_S3_CONFIG },
+    callback_map: { [ORGANIZATION_S3_CONFIG.displayName]: ORGANIZATION_S3_CONFIG.id },
+  },
+};
 
 // create reverse_callback_map to map internal IDs to display names
 export const reverse_callback_map: Record<string, string> = CALLBACK_CONFIGS.reduce(

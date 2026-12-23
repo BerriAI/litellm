@@ -237,4 +237,37 @@ describe("OrgSettingsForm", () => {
 
     await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
   });
+
+  describe("with a stored S3 logging destination", () => {
+    const s3 = { callback_name: "s3_v2", callback_type: "success", callback_vars: { s3_bucket_name: "org-logs" } };
+    const orgWithS3: Organization = { ...org, metadata: { cost_center: "eng", logging: [s3] } };
+
+    it("leaves the destination out of the metadata box and keeps it when metadata is saved", async () => {
+      const user = userEvent.setup();
+      const { patchOrganization } = renderForm({ org: orgWithS3 });
+
+      const metadata = screen.getByLabelText<HTMLTextAreaElement>("Metadata");
+      expect(JSON.parse(metadata.value)).toEqual({ cost_center: "eng" });
+      fireEvent.change(metadata, { target: { value: '{"cost_center": "ops"}' } });
+      await user.click(screen.getByRole("button", { name: "Save Changes" }));
+
+      await waitFor(() => expect(patchOrganization).toHaveBeenCalledTimes(1));
+      expect(patchOrganization).toHaveBeenCalledWith("org-1", { metadata: { cost_center: "ops", logging: [s3] } });
+    });
+
+    it("rejects logging typed into the metadata box", async () => {
+      const user = userEvent.setup();
+      const { patchOrganization } = renderForm({ org: orgWithS3 });
+
+      fireEvent.change(screen.getByLabelText("Metadata"), {
+        target: { value: JSON.stringify({ logging: [{ ...s3, callback_vars: { s3_bucket_name: "other" } }] }) },
+      });
+      await user.click(screen.getByRole("button", { name: "Save Changes" }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Set logging in the S3 Logging section, not in metadata",
+      );
+      expect(patchOrganization).not.toHaveBeenCalled();
+    });
+  });
 });

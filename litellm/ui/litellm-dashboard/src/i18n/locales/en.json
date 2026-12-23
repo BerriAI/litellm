@@ -4356,6 +4356,13 @@
     "empty": "No pass-through routes found"
   },
   "callbackInfo": {
+    "s3Params": {
+      "bucket": "Bucket",
+      "region": "Region",
+      "prefix": "Prefix",
+      "roleArn": "Role ARN",
+      "sessionName": "Session Name"
+    },
     "descriptions": {
       "arize": "Arize Logging Integration",
       "braintrust": "Braintrust Logging Integration",
@@ -17999,6 +18006,11 @@
         "roleColumn": "Organization Role",
         "empty": "No members found"
       },
+      "s3Logging": {
+        "title": "S3 Logging",
+        "description": "This organization's request logs go to this bucket instead of the proxy-wide S3 bucket. Blank fields use the proxy's own S3 settings.",
+        "editButton": "Edit S3 Logging"
+      },
       "settings": {
         "title": "Organization Settings",
         "editButton": "Edit Settings",
@@ -18119,6 +18131,8 @@
         "monthly": "monthly"
       },
       "errors": {
+        "bucketRequired": "Enter a bucket name, or remove the S3 bucket",
+        "loggingInMetadata": "Set logging in the S3 Logging section, not in metadata",
         "wholeNumber": "Must be a non-negative whole number",
         "nonNegativeNumber": "Must be a non-negative number",
         "nameRequired": "Please input an organization name",
@@ -19194,6 +19208,14 @@
       }
     },
     "loggingSettings": {
+      "organization": {
+        "title": "S3 Bucket",
+        "tooltip": "The bucket this organization's request logs are written to.",
+        "add": "Add S3 Bucket",
+        "emptyTitle": "No S3 bucket configured",
+        "emptyDescription": "This organization's requests use the proxy-wide logging settings",
+        "unsupported": "Organizations only support an S3 bucket here. Remove this entry before you save."
+      },
       "callbackTypes": {
         "success": "Success Only",
         "failure": "Failure Only",

@@ -2,7 +2,7 @@ import React from "react";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
 import { CogIcon, BanIcon } from "@heroicons/react/outline";
-import { callbackInfo, callback_map, reverse_callback_map } from "./callback_info_helpers";
+import { callbackCatalogs, callbackInfo, reverse_callback_map, type LoggingLevel } from "./callback_info_helpers";
 import { Logo } from "@/components/molecules/logo/Logo";
 
 interface LoggingConfig {
@@ -18,13 +18,14 @@ interface LoggingSettingsViewProps {
   className?: string;
 }
 
-export function LoggingSettingsView({
-  loggingConfigs = [],
-  disabledCallbacks,
-  variant = "card",
-  className = "",
-}: LoggingSettingsViewProps) {
+interface LoggingIntegrationListProps {
+  loggingConfigs: LoggingConfig[];
+  level?: LoggingLevel;
+}
+
+export function LoggingIntegrationList({ loggingConfigs, level = "key_team" }: LoggingIntegrationListProps) {
   const { t } = useTranslation();
+  const { callbackInfo, callback_map } = callbackCatalogs[level];
   const getLoggingDisplayName = (callbackName: string) => {
     // Find the display name for the callback
     const callbackDisplayName = Object.entries(callback_map).find(([_, value]) => value === callbackName)?.[0];
@@ -57,6 +58,68 @@ export function LoggingSettingsView({
     }
   };
 
+  return loggingConfigs.length > 0 ? (
+    <div className="space-y-3">
+      {loggingConfigs.map((config, index) => {
+        const displayName = getLoggingDisplayName(config.callback_name);
+        const paramLabels = callbackInfo[displayName]?.dynamic_param_labels;
+
+        return (
+          <div
+            key={index}
+            className="flex items-center justify-between p-3 rounded-lg bg-info/10 border border-info/20"
+          >
+            <div className="flex items-center gap-3">
+              <Logo src={callbackInfo[displayName]?.logo} label={displayName} className="w-5 h-5 object-contain" />
+              <div>
+                <span className="block font-medium text-info">{displayName}</span>
+                {paramLabels ? (
+                  <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 text-xs text-foreground">
+                    {Object.entries(paramLabels)
+                      .filter(([paramName]) => config.callback_vars[paramName])
+                      .map(([paramName, labelKey]) => (
+                        <React.Fragment key={paramName}>
+                          <dt className="text-muted-foreground">{t(labelKey)}</dt>
+                          <dd className="font-mono break-all">{config.callback_vars[paramName]}</dd>
+                        </React.Fragment>
+                      ))}
+                  </dl>
+                ) : (
+                  <span className="block text-xs text-info">
+                    {t("loggingSettingsView.parametersConfigured", {
+                      count: Object.keys(config.callback_vars).length,
+                    })}
+                  </span>
+                )}
+              </div>
+            </div>
+            <Badge variant={getEventTypeVariant(config.callback_type)}>{getEventTypeLabel(config.callback_type)}</Badge>
+          </div>
+        );
+      })}
+    </div>
+  ) : (
+    <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-muted border border-border">
+      <CogIcon className="h-4 w-4 text-muted-foreground" />
+      <span className="text-muted-foreground text-sm">
+        {t(
+          level === "organization"
+            ? "teams.loggingSettings.organization.emptyTitle"
+            : "loggingSettingsView.noLoggingIntegrations",
+        )}
+      </span>
+    </div>
+  );
+}
+
+export function LoggingSettingsView({
+  loggingConfigs = [],
+  disabledCallbacks,
+  variant = "card",
+  className = "",
+}: LoggingSettingsViewProps) {
+  const { t } = useTranslation();
+
   const content = (
     <div className="space-y-6">
       {/* Logging Integrations Section */}
@@ -67,44 +130,7 @@ export function LoggingSettingsView({
           <Badge variant="secondary">{loggingConfigs.length}</Badge>
         </div>
 
-        {loggingConfigs.length > 0 ? (
-          <div className="space-y-3">
-            {loggingConfigs.map((config, index) => {
-              const displayName = getLoggingDisplayName(config.callback_name);
-
-              return (
-                <div
-                  key={index}
-                  className="flex items-center justify-between p-3 rounded-lg bg-info/10 border border-info/20"
-                >
-                  <div className="flex items-center gap-3">
-                    <Logo
-                      src={callbackInfo[displayName]?.logo}
-                      label={displayName}
-                      className="w-5 h-5 object-contain"
-                    />
-                    <div>
-                      <span className="block font-medium text-info">{displayName}</span>
-                      <span className="block text-xs text-info">
-                        {t("loggingSettingsView.parametersConfigured", {
-                          count: Object.keys(config.callback_vars).length,
-                        })}
-                      </span>
-                    </div>
-                  </div>
-                  <Badge variant={getEventTypeVariant(config.callback_type)}>
-                    {getEventTypeLabel(config.callback_type)}
-                  </Badge>
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-muted border border-border">
-            <CogIcon className="h-4 w-4 text-muted-foreground" />
-            <span className="text-muted-foreground text-sm">{t("loggingSettingsView.noLoggingIntegrations")}</span>
-          </div>
-        )}
+        <LoggingIntegrationList loggingConfigs={loggingConfigs} />
       </div>
 
       {disabledCallbacks !== undefined && (

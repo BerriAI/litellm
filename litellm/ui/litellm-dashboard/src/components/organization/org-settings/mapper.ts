@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Organization } from "@/components/networking";
 import type { components } from "@/lib/http/schema";
 
+import { withoutLogging } from "./s3Logging";
 import type { OrgSettingsFormValues } from "./schema";
 
 export type OrgPatchBody = components["schemas"]["OrganizationUpdateRequestV2"];
@@ -17,6 +18,7 @@ const budgetSliceSchema = z.object({
 const metadataRecordSchema = z.record(z.string(), z.unknown());
 
 export const orgToForm = (org: Organization): OrgSettingsFormValues => {
+  const metadata = withoutLogging(org.metadata);
   const budget = budgetSliceSchema.parse(org.litellm_budget_table ?? {});
   return {
     organization_alias: org.organization_alias ?? "",
@@ -31,7 +33,7 @@ export const orgToForm = (org: Organization): OrgSettingsFormValues => {
       accessGroups: org.object_permission?.mcp_access_groups ?? [],
       toolsets: org.object_permission?.mcp_toolsets ?? [],
     },
-    metadata: org.metadata && Object.keys(org.metadata).length > 0 ? JSON.stringify(org.metadata, null, 2) : "",
+    metadata: Object.keys(metadata).length > 0 ? JSON.stringify(metadata, null, 2) : "",
   };
 };
 
@@ -39,6 +41,11 @@ const numberOrNull = (raw: string): number | null => (raw.trim() === "" ? null :
 
 const metadataOrNull = (raw: string): OrgPatchBody["metadata"] =>
   raw.trim() === "" ? null : metadataRecordSchema.parse(JSON.parse(raw));
+
+const metadataKeepingLogging = (raw: string, stored?: Organization["metadata"] | null): OrgPatchBody["metadata"] => {
+  const edited = metadataOrNull(raw);
+  return stored && "logging" in stored ? { ...edited, logging: stored.logging } : edited;
+};
 
 const objectPermissionFromDirty = (
   dirty: Partial<OrgSettingsFormValues>,
@@ -56,7 +63,10 @@ const objectPermissionFromDirty = (
   };
 };
 
-export const buildOrgPatch = (dirty: Partial<OrgSettingsFormValues>): OrgPatchBody => {
+export const buildOrgPatch = (
+  dirty: Partial<OrgSettingsFormValues>,
+  storedMetadata?: Organization["metadata"] | null,
+): OrgPatchBody => {
   const objectPermission = objectPermissionFromDirty(dirty);
   return {
     ...(dirty.organization_alias !== undefined && { organization_alias: dirty.organization_alias }),
@@ -67,7 +77,9 @@ export const buildOrgPatch = (dirty: Partial<OrgSettingsFormValues>): OrgPatchBo
     ...(dirty.budget_duration !== undefined && {
       budget_duration: dirty.budget_duration === "" ? null : dirty.budget_duration,
     }),
-    ...(dirty.metadata !== undefined && { metadata: metadataOrNull(dirty.metadata) }),
+    ...(dirty.metadata !== undefined && {
+      metadata: metadataKeepingLogging(dirty.metadata, storedMetadata),
+    }),
     ...(objectPermission !== undefined && { object_permission: objectPermission }),
   };
 };

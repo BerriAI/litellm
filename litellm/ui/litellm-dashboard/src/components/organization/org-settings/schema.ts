@@ -48,4 +48,17 @@ const buildOrgSettingsShape = (t: TFunction) => ({
 
 export const buildOrgSettingsSchema = (t: TFunction) => z.object(buildOrgSettingsShape(t));
 
+const hasLogging = (value: string): boolean => isJsonObject(value) && "logging" in JSON.parse(value);
+
+export const buildOrgEditSchema = (t: TFunction) => {
+  const shape = buildOrgSettingsShape(t);
+  return z.object({
+    ...shape,
+    metadata: shape.metadata.refine(
+      (value) => !hasLogging(value),
+      t("organizations.settingsForm.errors.loggingInMetadata"),
+    ),
+  });
+};
+
 export type OrgSettingsFormValues = z.output<ReturnType<typeof buildOrgSettingsSchema>>;
