@@ -10,6 +10,11 @@ from pydantic import BaseModel, TypeAdapter
 import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
+from litellm.constants import (
+    RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
+    RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS,
+    RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS,
+)
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, FailedLookup, VersionCached, published
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
@@ -21,6 +26,9 @@ _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
 _THINK_OFF_REASON: Final = "Ollama takes think only as on or off, and litellm maps this level to off."
 _DECODED_JSON: Final = TypeAdapter(object)
+_MODEL_INFO_LOOKUP_TIMEOUT: Final = httpx.Timeout(
+    RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS, connect=RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS
+)
 
 
 _SERVER_REPORTED_FIELDS: Final = (
@@ -166,6 +174,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
             "/api/show",
             "/api/tags",
             "/v1/systemone",
+            "/v1",
         ):
             if api_base.endswith(suffix):
                 return api_base[: -len(suffix)]
@@ -251,6 +260,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
         if self.is_in_loaded_cost_map(model):
             return {}
+        if not self._is_static_ollama_model(model):  # get_model_info asks the server about a model with no row
+            return {}
         looked_up: Final = self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
         if isinstance(looked_up, FailedLookup):
             return FailedLookup({})
@@ -303,6 +314,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
                 url=join_api_base(api_base, "api/show"),
                 json={"name": model},
                 headers=headers,
+                timeout=_MODEL_INFO_LOOKUP_TIMEOUT,
             )
             response.raise_for_status()
         except Exception:
@@ -381,11 +393,15 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return model
 
 
-@VersionCached
-def server_reported_model_info(
+def _look_up_server_reported_model_info(
     model: str, api_base: str | None, api_key: str | None
 ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
     return OllamaModelInfo().look_up_server_reported_model_info(model, api_base, api_key)
+
+
+server_reported_model_info: Final = VersionCached(
+    _look_up_server_reported_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE
+)
 
 
 def ollama_think(model: str, reasoning_effort: object) -> object:
