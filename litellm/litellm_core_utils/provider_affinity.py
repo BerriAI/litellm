@@ -36,6 +36,10 @@ _FORBIDDEN_AFFINITY_HEADERS: Final = frozenset(
 )
 
 
+_VENDOR_SESSION_HEADER_PATTERN: Final = re.compile(r"^x-.+-session-id$")
+_SESSION_ID_VALUE_PATTERN: Final = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
+
+
 def validate_provider_affinity_header_name(header: str) -> str:
     if not _HTTP_HEADER_NAME_PATTERN.fullmatch(header):
         raise ValueError("provider_affinity_header must be a valid HTTP header name")
@@ -104,9 +108,18 @@ def get_stable_session_id(litellm_params: object | None) -> str | None:
     return _non_generated_litellm_session_id(litellm_params) or _metadata_session_id(litellm_params)
 
 
-def _trace_id_header(source: object) -> object | None:
-    headers: Final = as_str_mapping(_get_value(source, "headers")) or {}
-    return next((value for key, value in headers.items() if key.lower() == "x-litellm-trace-id"), None)
+def _request_headers(source: object) -> Mapping[str, object]:
+    return {key.lower(): value for key, value in (as_str_mapping(_get_value(source, "headers")) or {}).items()}
+
+
+def _session_id_header(headers: Mapping[str, object]) -> str | None:
+    """The session header, by the proxy's rules: LiteLLM's own, then ``x-<vendor>-session-id``, then ``x-session-id``."""
+    explicit: Final = headers.get("x-litellm-session-id")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    names: Final = (*filter(_VENDOR_SESSION_HEADER_PATTERN.match, headers), "x-session-id")
+    values: Final = (value for name in names if isinstance(value := headers.get(name), str))
+    return next(filter(_SESSION_ID_VALUE_PATTERN.match, values), None)
 
 
 def get_caller_session_id(litellm_params: object | None) -> str | None:
@@ -132,9 +145,10 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
     if isinstance(direct_session, str) and direct_session:
         return direct_session
 
-    trace_headers: Final = tuple(
-        _trace_id_header(source) for source in (_get_value(litellm_params, "proxy_server_request"), *metadata_values)
+    request_headers: Final = tuple(
+        map(_request_headers, (_get_value(litellm_params, "proxy_server_request"), *metadata_values))
     )
+    trace_headers: Final = tuple(headers.get("x-litellm-trace-id") for headers in request_headers)
     candidates: Final = (
         get_caller_litellm_session_id(litellm_params),
         *(
@@ -143,9 +157,8 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
             if not _get_value(metadata, SESSION_ID_GENERATED_METADATA_KEY)
         ),
     )
-    return next(
-        (value for value in candidates if isinstance(value, str) and value and value not in trace_headers), None
-    )
+    resolved: Final = (value for value in candidates if isinstance(value, str) and value not in trace_headers)
+    return next(filter(None, (*resolved, *map(_session_id_header, request_headers))), None)
 
 
 ANTHROPIC_MESSAGES_PROTOCOL_HEADERS: Final = frozenset({"anthropic-beta", "anthropic-version"})

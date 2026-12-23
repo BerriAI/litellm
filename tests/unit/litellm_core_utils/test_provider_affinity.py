@@ -50,6 +50,24 @@ def test_a_call_made_for_a_request_does_not_take_its_trace_id_header_as_the_sess
 
 
 @pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"X-LiteLLM-Session-Id": "s1", "x-claude-code-session-id": "vendor-session"}, "s1"),
+        ({"x-session-id": "plain-session", "X-Claude-Code-Session-Id": "vendor-session"}, "vendor-session"),
+        ({"x-session-id": "plain-session"}, "plain-session"),
+        ({"x-litellm-trace-id": "trace-id-1", "x-session-id": "plain-session"}, "plain-session"),
+        ({"x-litellm-trace-id": "trace-id-1", "x-claude-code-session-id": "not an id"}, None),
+        ({"x-litellm-trace-id": "trace-id-1"}, None),
+    ],
+    ids=["litellm-first", "vendor-before-plain", "plain", "beside-a-trace-id", "not-an-id", "trace-id-only"],
+)
+def test_a_call_logged_with_only_a_trace_id_takes_its_session_from_the_request_headers(
+    headers: dict[str, str], expected: str | None
+) -> None:
+    assert get_caller_session_id({"litellm_trace_id": "trace-id-1", "metadata": {"headers": headers}}) == expected
+
+
+@pytest.mark.parametrize(
     ("previous_ids", "request_session", "preserved", "expected"),
     [
         (["resp-1"], None, "first-turn", None),
