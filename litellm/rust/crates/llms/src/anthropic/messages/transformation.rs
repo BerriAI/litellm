@@ -562,6 +562,25 @@ fn on_provider(betas: BetaSet, provider: BetaProvider) -> BetaSet {
     betas.iter().filter_map(|beta| beta.on(provider)).collect()
 }
 
+/// Python's `supports_resumption` drop: `resumption` and `server_timeout_minutes` need the
+/// resumption beta, so a host whose beta map has no cell for it would reject them as extra inputs.
+pub(crate) fn without_unserved_resumption(
+    request: MessagesRequest,
+    provider: BetaProvider,
+) -> MessagesRequest {
+    if AnthropicBeta::Resumption20261008.on(provider).is_some() {
+        return request;
+    }
+    MessagesRequest {
+        params: MessagesOptionalParams {
+            resumption: None,
+            server_timeout_minutes: None,
+            ..request.params
+        },
+        ..request
+    }
+}
+
 fn mapped_host_betas(params: &MessagesOptionalParams) -> BetaSet {
     [
         carries_safeguards(params).then_some(AnthropicBeta::DangerousToolUse20260903),
@@ -2413,6 +2432,30 @@ mod tests {
         assert_eq!(
             provider_feature_betas(&request(fields), provider),
             betas(expected)
+        );
+    }
+
+    #[rstest]
+    #[case::anthropic(
+        BetaProvider::Anthropic,
+        json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})
+    )]
+    #[case::vertex_ai(BetaProvider::VertexAi, json!({"resumption": null, "server_timeout_minutes": null}))]
+    #[case::azure_ai(BetaProvider::AzureAi, json!({"resumption": null, "server_timeout_minutes": null}))]
+    fn resumption_fields_stay_only_where_the_beta_map_has_a_cell(
+        #[case] provider: BetaProvider,
+        #[case] expected: Value,
+    ) {
+        let kept = without_unserved_resumption(
+            request(json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})),
+            provider,
+        );
+        assert_eq!(
+            json!({
+                "resumption": kept.params.resumption,
+                "server_timeout_minutes": kept.params.server_timeout_minutes,
+            }),
+            expected
         );
     }
 

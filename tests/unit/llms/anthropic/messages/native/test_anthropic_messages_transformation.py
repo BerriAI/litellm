@@ -739,6 +739,28 @@ def test_messages_request_forwards_the_resumption_fields_to_anthropic(fields: di
     assert {key: request[key] for key in fields} == fields  # pyright: ignore[reportUnknownVariableType]  # bare-dict result
 
 
+@pytest.mark.parametrize(
+    "config",
+    (VertexAIPartnerModelsAnthropicMessagesConfig(), AzureAnthropicMessagesConfig(), DeepSeekAnthropicMessagesConfig()),  # pyright: ignore[reportUnknownArgumentType]  # the Vertex config module is untyped
+    ids=("vertex_ai", "azure_ai", "deepseek"),
+)
+def test_messages_request_drops_the_resumption_fields_where_the_beta_map_has_no_cell(
+    config: AnthropicMessagesConfig,
+) -> None:
+    request: Final = config.transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # bare-dict signature
+        model="claude-opus-4-8",
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 64,
+            "resumption": {"type": "enabled"},
+            "server_timeout_minutes": 30,
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    assert {"resumption", "server_timeout_minutes"}.isdisjoint(request)
+
+
 def test_messages_request_params_keep_the_resumption_fields_from_the_body() -> None:
     requested: Final = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
         {"max_tokens": 64, "resumption": {"type": "enabled"}, "server_timeout_minutes": 30, "not_a_param": 1}

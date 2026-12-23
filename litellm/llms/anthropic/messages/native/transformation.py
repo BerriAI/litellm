@@ -219,6 +219,15 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value, self._beta_headers_provider
         )
 
+    def supports_resumption(self) -> bool:
+        """
+        Whether the upstream platform takes ``resumption`` and ``server_timeout_minutes``. Both need
+        the resumption beta, so a platform whose beta map has no cell for it rejects them as extra inputs.
+        """
+        return is_beta_header_supported_by_bundled_config(
+            ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value, self._beta_headers_provider
+        )
+
     def supports_safeguards(self) -> bool:
         """
         Whether the upstream platform answers the ``safeguards`` body field itself. A platform
@@ -851,6 +860,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             litellm_params.drop_params is True,
         ):
             anthropic_messages_optional_request_params.pop("safeguards")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
+
+        if not self.supports_resumption():
+            anthropic_messages_optional_request_params.pop("resumption", None)  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
+            anthropic_messages_optional_request_params.pop("server_timeout_minutes", None)  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
 
         output_format: Final[object] = anthropic_messages_optional_request_params.get("output_format")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the request params arrive as a bare dict
         if (
