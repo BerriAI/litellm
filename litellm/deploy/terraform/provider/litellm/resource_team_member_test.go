@@ -300,31 +300,59 @@ func TestTeamMemberReadLeavesUnconfiguredBudgetUnset(t *testing.T) {
 	}
 }
 
-func TestTeamMemberReadRefreshesAnExplicitZeroBudget(t *testing.T) {
-	srv := newTeamInfoServer(t, "team 1", http.StatusOK, `{"team_info":{"members_with_roles":[
-		{"user_id":"user-1","user_email":"user@example.com","role":"user"}
-	]},"team_memberships":[{"user_id":"user-1","litellm_budget_table":{"max_budget":5}}]}`)
+func readTeamMemberFromState(t *testing.T, body string, attributes map[string]string) *schema.ResourceData {
+	t.Helper()
+	srv := newTeamInfoServer(t, "team 1", http.StatusOK, body)
 	defer srv.Close()
 
-	d := resourceLiteLLMTeamMember().Data(&terraform.InstanceState{
-		ID: "team 1:user-1",
-		Attributes: map[string]string{
-			"team_id": "team 1", "user_id": "user-1", "user_email": "user@example.com", "role": "user", "max_budget_in_team": "0",
-		},
-		RawState: cty.ObjectVal(map[string]cty.Value{
-			"id":                 cty.StringVal("team 1:user-1"),
-			"team_id":            cty.StringVal("team 1"),
-			"user_id":            cty.StringVal("user-1"),
-			"user_email":         cty.StringVal("user@example.com"),
-			"role":               cty.StringVal("user"),
-			"max_budget_in_team": cty.NumberIntVal(0),
-		}),
-	})
+	state := map[string]string{"team_id": "team 1", "user_id": "user-1", "user_email": "user@example.com", "role": "user"}
+	for k, v := range attributes {
+		state[k] = v
+	}
+	d := resourceLiteLLMTeamMember().Data(&terraform.InstanceState{ID: "team 1:user-1", Attributes: state})
 	if err := resourceLiteLLMTeamMemberRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
 		t.Fatalf("read failed: %v", err)
 	}
+	return d
+}
+
+func teamInfoWithBudget(budget string) string {
+	return `{"team_info":{"members_with_roles":[
+		{"user_id":"user-1","user_email":"user@example.com","role":"user"}
+	]},"team_memberships":[{"user_id":"user-1","litellm_budget_table":{"max_budget":` + budget + `}}]}`
+}
+
+func TestTeamMemberReadRefreshesAnExplicitZeroBudget(t *testing.T) {
+	d := readTeamMemberFromState(t, teamInfoWithBudget("5"), map[string]string{
+		"max_budget_in_team": "0", memberBudgetConfiguredAttr: "true",
+	})
 	if got := d.Get("max_budget_in_team"); got != 5.0 {
 		t.Fatalf("max_budget_in_team after read = %v, want the proxy budget of 5 because the configuration sets an explicit 0", got)
+	}
+}
+
+func TestTeamMemberReadLeavesABudgetRemovedFromConfigAlone(t *testing.T) {
+	d := readTeamMemberFromState(t, teamInfoWithBudget("33"), map[string]string{
+		"max_budget_in_team": "0", memberBudgetConfiguredAttr: "false",
+	})
+	if got := d.Get("max_budget_in_team"); got != 0.0 {
+		t.Fatalf("max_budget_in_team after read = %v, want 0 because the configuration no longer sets a budget", got)
+	}
+}
+
+func TestTeamMemberReadFlagsABudgetClearedOnTheProxy(t *testing.T) {
+	for _, stateBudget := range []string{"0", "10"} {
+		t.Run("configured budget "+stateBudget, func(t *testing.T) {
+			d := readTeamMemberFromState(t, teamInfoWithBudget("null"), map[string]string{
+				"max_budget_in_team": stateBudget, memberBudgetConfiguredAttr: "true",
+			})
+			if got := d.Get("max_budget_in_team"); got != 0.0 {
+				t.Errorf("max_budget_in_team after read = %v, want 0", got)
+			}
+			if d.Get(memberBudgetConfiguredAttr).(bool) {
+				t.Errorf("%s stayed true, want false so the next plan sets the cleared budget again", memberBudgetConfiguredAttr)
+			}
+		})
 	}
 }
 

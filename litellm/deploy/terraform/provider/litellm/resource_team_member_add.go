@@ -267,8 +267,9 @@ func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) err
 		}
 		return values
 	}
+	stateBudget := d.Get("max_budget_in_team").(float64)
 	stateValues := managedValues(teamMemberSettings{
-		MaxBudget:      d.Get("max_budget_in_team").(float64),
+		MaxBudget:      &stateBudget,
 		TPMLimit:       d.Get("tpm_limit").(int),
 		RPMLimit:       d.Get("rpm_limit").(int),
 		BudgetDuration: d.Get("budget_duration").(string),
@@ -302,6 +303,12 @@ func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) err
 		return err
 	}
 	for key, value := range refreshed {
+		if key == "max_budget_in_team" {
+			if err := setMemberBudget(d, value.(*float64)); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := d.Set(key, value); err != nil {
 			return err
 		}

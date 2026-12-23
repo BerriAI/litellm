@@ -122,20 +122,31 @@ func resourceLiteLLMTeamMemberRead(d *schema.ResourceData, m interface{}) error 
 	if !isManagedSetting(d, "max_budget_in_team") {
 		return nil
 	}
-	return d.Set("max_budget_in_team", roster.settingsFor(member).MaxBudget)
+	return setMemberBudget(d, roster.settingsFor(member).MaxBudget)
 }
 
-// An omitted optional setting and an explicit zero read the same through GetOk,
-// and only the raw state tells them apart.
+// A setting is refreshed only while the configuration sets it. A budget of 0 is
+// a real setting that GetOk reports as unset, so the budget goes by its
+// configured flag, which state written before that flag existed does not have.
 func isManagedSetting(d *schema.ResourceData, key string) bool {
-	if _, ok := d.GetOk(key); ok {
+	if key == "max_budget_in_team" && d.Get(memberBudgetConfiguredAttr).(bool) {
 		return true
 	}
-	raw := d.GetRawState()
-	if raw.IsNull() || !raw.IsKnown() || !raw.Type().IsObjectType() || !raw.Type().HasAttribute(key) {
-		return false
+	_, ok := d.GetOk(key)
+	return ok
+}
+
+// A member whose budget was cleared on the proxy has no cap, which a stored 0
+// cannot say, so the configured flag is dropped and the next plan sets the
+// budget again.
+func setMemberBudget(d *schema.ResourceData, budget *float64) error {
+	if budget != nil {
+		return d.Set("max_budget_in_team", *budget)
 	}
-	return !raw.GetAttr(key).IsNull()
+	if err := d.Set("max_budget_in_team", 0); err != nil {
+		return err
+	}
+	return d.Set(memberBudgetConfiguredAttr, false)
 }
 
 type teamRosterMember struct {
@@ -145,7 +156,7 @@ type teamRosterMember struct {
 }
 
 type teamMemberSettings struct {
-	MaxBudget      float64  `json:"max_budget"`
+	MaxBudget      *float64 `json:"max_budget"`
 	TPMLimit       int      `json:"tpm_limit"`
 	RPMLimit       int      `json:"rpm_limit"`
 	BudgetDuration string   `json:"budget_duration"`
