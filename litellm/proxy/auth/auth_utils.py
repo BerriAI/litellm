@@ -471,16 +471,19 @@ def _names_no_credential(credential_name: object) -> bool:
     return credential_name is None or (isinstance(credential_name, str) and not credential_name.strip())
 
 
+def _pinned_credential(litellm_params: LiteLLMParamsTypedDict) -> str | None:
+    match litellm_params:
+        case {"litellm_credential_name": str(pinned)}:
+            return pinned
+        case _:
+            return None
+
+
 def _names_the_deployments_own_credential(
     param: str, request_body_value: object, litellm_params: LiteLLMParamsTypedDict
 ) -> bool:
-    if param != STORED_CREDENTIAL_PARAM:
-        return False
-    match litellm_params:
-        case {"litellm_credential_name": str(pinned)}:
-            return request_body_value == pinned
-        case _:
-            return False
+    pinned: Final = _pinned_credential(litellm_params)
+    return param == STORED_CREDENTIAL_PARAM and pinned is not None and request_body_value == pinned
 
 
 # Config dicts whose entries are spread as ``**dict`` into outbound LLM
@@ -871,10 +874,14 @@ def _opt_in_key(litellm_params: LiteLLMParamsTypedDict) -> _OptInKey:
 
 def _same_answer_key(
     model_group: str, llm_router: Router, team_id: str | None
-) -> frozenset[tuple[str | None, _OptInKey]] | str:
+) -> frozenset[tuple[str | None, _OptInKey, str | None]] | str:
     deployments: Final = _model_group_deployments(model_group, llm_router, team_id)
     key: Final = frozenset(
-        (_deployment_provider(deployment["litellm_params"]), _opt_in_key(deployment["litellm_params"]))
+        (
+            _deployment_provider(deployment["litellm_params"]),
+            _opt_in_key(deployment["litellm_params"]),
+            _pinned_credential(deployment["litellm_params"]),
+        )
         for deployment in deployments
     )
     return key or model_group

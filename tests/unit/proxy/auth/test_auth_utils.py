@@ -691,6 +691,8 @@ def _credential_router(*groups: tuple[str, Mapping[str, object]]) -> Router:
         {"model": "pinned", "litellm_credential_name": "team-c-key"},
         {"model": "pinned", "litellm_credential_name": "team-b-key", "fallbacks": ["unpinned"]},
         {"model": "mixed", "litellm_credential_name": "team-b-key"},
+        {"model": "a-unpinned", "litellm_credential_name": "team-b-key", "fallbacks": ["z-pinned"]},
+        {"model": "a-pinned-to-c", "litellm_credential_name": "team-b-key", "fallbacks": ["z-pinned"]},
     ],
     ids=[
         "top_level",
@@ -700,6 +702,8 @@ def _credential_router(*groups: tuple[str, Mapping[str, object]]) -> Router:
         "other_than_the_deployments",
         "carried_to_an_unpinned_fallback",
         "one_deployment_of_the_group_unpinned",
+        "unpinned_primary_sorting_before_a_pinned_fallback",
+        "differently_pinned_primary_sorting_before_a_pinned_fallback",
     ],
 )
 @pytest.mark.parametrize("route", [None, "/v1/chat/completions", "/v1/files", "/model/info", "/vector_store/list"])
@@ -712,6 +716,9 @@ def test_a_request_body_cannot_run_a_call_on_a_stored_credential_it_picks(body: 
         ("pinned", {"litellm_credential_name": "team-b-key"}),
         ("mixed", {"litellm_credential_name": "team-b-key"}),
         ("mixed", {}),
+        ("a-unpinned", {}),
+        ("a-pinned-to-c", {"litellm_credential_name": "team-c-key"}),
+        ("z-pinned", {"litellm_credential_name": "team-b-key"}),
     )
 
     with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
