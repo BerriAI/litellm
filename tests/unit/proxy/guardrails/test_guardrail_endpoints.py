@@ -687,6 +687,31 @@ async def test_get_guardrail_info_tolerates_invalid_stored_stream_scope(mocker, 
     assert response.litellm_params.stream_scope is None
 
 
+@pytest.mark.asyncio
+async def test_get_guardrail_info_masks_header_secrets_but_not_user_chosen_names(mocker, mock_prisma_client):
+    authorization = "-".join(("bearer", "header", "value", "one"))
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    mock_prisma_client.db.litellm_guardrailstable.find_unique = AsyncMock(
+        return_value={
+            **MOCK_DB_GUARDRAIL,
+            "litellm_params": {
+                **MOCK_DB_GUARDRAIL["litellm_params"],
+                "mode": {"tags": {"secret-project": "pre_call", "team-a": "post_call"}, "default": "pre_call"},
+                "headers": {"Authorization": authorization, "X-Trace": "visible"},
+                "custom_headers": {"X-Api-Token": authorization},
+                "pii_entities_config": {"API_KEY": "BLOCK", "EMAIL_ADDRESS": "MASK"},
+            },
+        }
+    )
+
+    params = (await get_guardrail_info("test-db-guardrail")).litellm_params.model_dump(mode="json")
+
+    assert params["headers"] == {"Authorization": "be****ne", "X-Trace": "visible"}
+    assert params["custom_headers"] == {"X-Api-Token": "be****ne"}
+    assert params["mode"]["tags"] == {"secret-project": "pre_call", "team-a": "post_call"}
+    assert params["pii_entities_config"] == {"API_KEY": "BLOCK", "EMAIL_ADDRESS": "MASK"}
+
+
 async def test_get_guardrail_info_normalizes_invalid_scope_from_db(
     mocker, mock_guardrail_registry, mock_in_memory_handler
 ):
@@ -1803,6 +1828,83 @@ async def test_patch_guardrail_with_blank_value_clears_the_stored_value(mocker, 
 
         persisted_guardrail = mock_guardrail_registry.update_guardrail_in_db.call_args.kwargs["guardrail"]
         assert persisted_guardrail["litellm_params"].api_base is None
+    finally:
+        handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
+
+
+async def _patch_params(guardrail_id: str, params: dict[str, object]) -> None:
+    await patch_guardrail(
+        guardrail_id,
+        PatchGuardrailRequest.model_validate({"litellm_params": params}),
+        user_api_key_dict=MOCK_ADMIN_USER,
+    )
+
+
+async def _put_params(guardrail_id: str, params: dict[str, object]) -> None:
+    guardrail = {"guardrail_name": "Patch scope test", "litellm_params": {"guardrail": "masked_values_test", **params}}
+    await update_guardrail(
+        guardrail_id, UpdateGuardrailRequest.model_validate({"guardrail": guardrail}), user_api_key_dict=MOCK_ADMIN_USER
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send", (_patch_params, _put_params), ids=("patch", "put"))
+async def test_guardrail_update_keeps_stored_values_the_reads_showed_masked(
+    mocker, monkeypatch, mock_guardrail_registry, send
+):
+    api_key = "-".join(("api", "key", "top", "level"))
+    authorization = "-".join(("bearer", "header", "value", "one"))
+    header_key = "-".join(("api", "key", "header", "value"))
+    client_secret = "-".join(("deep", "client", "secret", "value"))
+    rotated_token = "-".join(("rotated", "token", "value"))
+    handler, stored_guardrail = _setup_patch_scope_guardrail(
+        mocker,
+        monkeypatch,
+        mock_guardrail_registry,
+        _PatchScopeSupportedGuardrail,
+        "masked_values_test",
+        {
+            "mode": "pre_call",
+            "api_key": api_key,
+            "headers": {
+                "Authorization": authorization,
+                "X-API-Key": header_key,
+                "X-Upstream-Token": rotated_token,
+                "X-Trace": "old",
+            },
+            "service_credentials": {"oauth_token": {"client_secret": client_secret, "region": "us"}},
+        },
+    )
+
+    try:
+        await send(
+            stored_guardrail["guardrail_id"],
+            {
+                "mode": "pre_call",
+                "api_key": "ap****el",
+                "headers": {
+                    "Authorization": "be****ne",
+                    "X-API-Key": "replaced-key",
+                    "X-Upstream-Token": "or****en",
+                    "X-Trace": "tr****ce",
+                    "X-Added": "x",
+                },
+                "service_credentials": {"oauth_token": {"client_secret": "de****ue", "region": "eu"}},
+            },
+        )
+
+        persisted = mock_guardrail_registry.update_guardrail_in_db.call_args.kwargs["guardrail"]["litellm_params"]
+        assert {name: persisted.model_dump()[name] for name in ("api_key", "headers", "service_credentials")} == {
+            "api_key": api_key,
+            "headers": {
+                "Authorization": authorization,
+                "X-API-Key": "replaced-key",
+                "X-Upstream-Token": rotated_token,
+                "X-Trace": "tr****ce",
+                "X-Added": "x",
+            },
+            "service_credentials": {"oauth_token": {"client_secret": client_secret, "region": "eu"}},
+        }
     finally:
         handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
 
@@ -4386,9 +4488,7 @@ async def test_guardrail_success_delivers_sync_callback_once_with_overlapping_wo
 
 
 _GUARDRAIL_RECORDS: Final = "standard_logging_guardrail_information"
-_PNG_BASE64: Final = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-)
+_PNG_BASE64: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 _PNG: Final = f"data:image/png;base64,{_PNG_BASE64}"
 _BEDROCK_TEXT_ALLOWED: Final = {"action": "NONE", "outputs": [], "assessments": []}
 _BEDROCK_IMAGE_ALLOWED: Final = {**_BEDROCK_TEXT_ALLOWED, "guardrailCoverage": {"images": {"guarded": 1, "total": 1}}}
@@ -4647,11 +4747,16 @@ async def test_apply_guardrail_never_logs_a_verdict_the_caller_supplied(mocker: 
             MappingProxyType({}),
             id="callback-sets-message-logging-false",
         ),
-        pytest.param(_CapturingLogger, MappingProxyType({"litellm-enable-message-redaction": "true"}), id="request-header"),
+        pytest.param(
+            _CapturingLogger, MappingProxyType({"litellm-enable-message-redaction": "true"}), id="request-header"
+        ),
     ],
 )
 async def test_apply_guardrail_keeps_the_prompt_out_of_the_verdict_a_redacting_callback_receives(
-    mocker: MockerFixture, bedrock_action: str, capture_logger: Callable[[], _CapturingLogger], headers: Mapping[str, str]
+    mocker: MockerFixture,
+    bedrock_action: str,
+    capture_logger: Callable[[], _CapturingLogger],
+    headers: Mapping[str, str],
 ) -> None:
     answer: Final = {
         "action": "GUARDRAIL_INTERVENED",
@@ -4676,7 +4781,9 @@ async def test_apply_guardrail_keeps_the_prompt_out_of_the_verdict_a_redacting_c
     )
 
     assert [name for name, _ in _logged_verdicts(call)] == ["bedrock-guard"]
-    redacted_fields: Final = str({field: call.logged[field] for field in ("messages", "response", "guardrail_information")})
+    redacted_fields: Final = str(
+        {field: call.logged[field] for field in ("messages", "response", "guardrail_information")}
+    )
     assert "please bill my card" not in redacted_fields
     assert "4111111111111111" not in redacted_fields
 
@@ -4691,7 +4798,9 @@ async def test_one_callback_opting_out_of_message_logging_leaves_the_guardrail_d
         "assessments": [
             {
                 "sensitiveInformationPolicy": {
-                    "piiEntities": [{"type": "CREDIT_DEBIT_CARD_NUMBER", "match": "4111111111111111", "action": "ANONYMIZED"}]
+                    "piiEntities": [
+                        {"type": "CREDIT_DEBIT_CARD_NUMBER", "match": "4111111111111111", "action": "ANONYMIZED"}
+                    ]
                 }
             }
         ],
@@ -4859,7 +4968,9 @@ async def _sync(mocker: MockerFixture, handler: InMemoryGuardrailHandler) -> Non
 
 async def _admin_create(mocker: MockerFixture, handler: InMemoryGuardrailHandler) -> None:
     registry: Final = mocker.Mock(
-        add_guardrail_to_db=AsyncMock(side_effect=lambda guardrail, prisma_client, activated_mounted_class: {**guardrail, "guardrail_id": "g-1"})
+        add_guardrail_to_db=AsyncMock(
+            side_effect=lambda guardrail, prisma_client, activated_mounted_class: {**guardrail, "guardrail_id": "g-1"}
+        )
     )
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mocker.Mock())  # test-quality-ok: reused pattern
     mocker.patch(  # test-quality-ok: reused pattern

@@ -27,6 +27,7 @@ from litellm.integrations.custom_guardrail import (
     _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # share the guardrail logging bridge, which takes a bare dict
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.litellm_logging import get_masked_values, is_masked_value
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.url_utils import SSRFError, async_validate_outbound_url
 from litellm.proxy._types import AUDIT_ACTIONS, LitellmTableNames, LitellmUserRoles, UserAPIKeyAuth
@@ -124,6 +125,40 @@ _DECODED_YAML: Final = TypeAdapter(object)
 
 def _as_str_object_mapping(mapping: Mapping[str, object]) -> Mapping[str, object]:
     return mapping
+
+
+_HEADER_PARAMS: Final = frozenset({"headers", "custom_headers"})
+
+
+def _masked_headers(value: object) -> object:
+    headers: Final = as_str_mapping(value)
+    return value if headers is None else get_masked_values(headers, unmasked_length=4, number_of_asterisks=4)
+
+
+def _masked_guardrail_params(params: Mapping[str, object]) -> Mapping[str, object]:
+    masked: Final = get_masked_values(params, unmasked_length=4, number_of_asterisks=4)
+    return {key: _masked_headers(value) if key in _HEADER_PARAMS else value for key, value in masked.items()}
+
+
+def _stored_unless_changed(requested: object, stored: object, shown: object, depth: int = 0) -> object:
+    if shown != stored and is_masked_value(requested):
+        return stored
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return requested
+    requested_fields: Final = as_str_mapping(requested)
+    stored_fields: Final = as_str_mapping(stored)
+    shown_fields: Final = as_str_mapping(shown)
+    if requested_fields is None or stored_fields is None or shown_fields is None:
+        return requested
+    return {
+        key: _stored_unless_changed(value, stored_fields.get(key), shown_fields.get(key), depth + 1)
+        for key, value in requested_fields.items()
+    }
+
+
+def _with_stored_masked_values(requested: Mapping[str, object], stored: Mapping[str, object]) -> Mapping[str, object]:
+    shown: Final = _masked_guardrail_params(stored)
+    return {key: _stored_unless_changed(value, stored.get(key), shown.get(key)) for key, value in requested.items()}
 
 
 def _reject_encrypted_litellm_params(litellm_params: object) -> None:
@@ -243,16 +278,10 @@ def _get_guardrails_list_response(
     """
     Helper function to get the guardrails list response
     """
-    from litellm.litellm_core_utils.litellm_logging import get_masked_values
-
     guardrail_configs: Final[list[GuardrailInfoResponse]] = []
     for guardrail in guardrails_config:
         litellm_params = guardrail.get("litellm_params") or {}
-        masked_params = get_masked_values(
-            litellm_params,
-            unmasked_length=4,
-            number_of_asterisks=4,
-        )
+        masked_params = _masked_guardrail_params(litellm_params)
         guardrail_info_response = GuardrailInfoResponse(
             guardrail_id=guardrail.get("guardrail_id"),
             guardrail_name=guardrail.get("guardrail_name"),
@@ -360,7 +389,6 @@ async def list_guardrails_v2(
     }
     ```
     """
-    from litellm.litellm_core_utils.litellm_logging import get_masked_values
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
     from litellm.proxy.proxy_server import prisma_client
 
@@ -396,11 +424,7 @@ async def list_guardrails_v2(
                 if isinstance(litellm_params, LitellmParams)
                 else litellm_params
             ) or {}
-            masked_litellm_params_dict = get_masked_values(
-                litellm_params_dict,
-                unmasked_length=4,
-                number_of_asterisks=4,
-            )
+            masked_litellm_params_dict = _masked_guardrail_params(litellm_params_dict)
             masked_litellm_params = (
                 parse_tolerant_litellm_params(
                     with_tolerated_stream_scope(masked_litellm_params_dict),
@@ -443,11 +467,7 @@ async def list_guardrails_v2(
                 if isinstance(in_memory_litellm_params_raw, LitellmParams)
                 else in_memory_litellm_params_raw
             ) or {}
-            masked_in_memory_litellm_params = get_masked_values(
-                in_memory_litellm_params_dict,
-                unmasked_length=4,
-                number_of_asterisks=4,
-            )
+            masked_in_memory_litellm_params = _masked_guardrail_params(in_memory_litellm_params_dict)
             masked_in_memory_litellm_params_typed = (
                 parse_tolerant_litellm_params(
                     with_tolerated_stream_scope(masked_in_memory_litellm_params),
@@ -718,10 +738,19 @@ async def update_guardrail(
         if existing_guardrail is None:
             raise HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
 
+        requested_guardrail: Final[Guardrail] = {
+            **request.guardrail,
+            "litellm_params": LitellmParams(
+                **_with_stored_masked_values(
+                    request.guardrail["litellm_params"].model_dump(exclude_unset=True),
+                    as_str_mapping(_as_str_object_mapping(existing_guardrail).get("litellm_params")) or {},
+                )
+            ),
+        }
         result: Final = _as_str_object_mapping(
             await _save_admin_guardrail(
                 guardrail_id=guardrail_id,
-                guardrail=request.guardrail,
+                guardrail=requested_guardrail,
                 prisma_client=prisma_client,
             )
         )
@@ -1082,19 +1111,17 @@ async def _get_user_team_ids(user_api_key_dict: UserAPIKeyAuth) -> list[str]:
 
 
 def _row_to_submission_item(row: "LiteLLM_GuardrailsTable") -> GuardrailSubmissionItem:
-    from litellm.litellm_core_utils.litellm_logging import get_masked_values
-
     guardrail_info: Final = _parse_json_field(row.guardrail_info) or {}
     team_guardrail: Final = row.team_id is not None
     raw_params: Final = decrypt_guardrail_litellm_params(_parse_json_field(row.litellm_params) or {})
-    masked_params: Final = get_masked_values(raw_params, unmasked_length=4, number_of_asterisks=4)
+    masked_params: Final = _masked_guardrail_params(raw_params)
     return GuardrailSubmissionItem(
         guardrail_id=row.guardrail_id,
         guardrail_name=row.guardrail_name,
         status=row.status or "active",
         team_id=row.team_id,
         team_guardrail=team_guardrail,
-        litellm_params=masked_params,
+        litellm_params=dict(masked_params),
         guardrail_info=guardrail_info,
         submitted_by_user_id=guardrail_info.get("submitted_by_user_id"),
         submitted_by_email=guardrail_info.get("submitted_by_email"),
@@ -1477,7 +1504,11 @@ async def patch_guardrail(
             existing_guardrail.get("guardrail_name") or "Unknown",
         )
         requested_litellm_params: Final[Mapping[str, object]] = (
-            MappingProxyType(request.litellm_params.model_dump(exclude_unset=True))
+            MappingProxyType(
+                _with_stored_masked_values(
+                    request.litellm_params.model_dump(exclude_unset=True), existing_litellm_params
+                )
+            )
             if request.litellm_params is not None
             else MappingProxyType({})
         )
@@ -1643,7 +1674,6 @@ async def get_guardrail_info(guardrail_id: str):
     ```
     """
 
-    from litellm.litellm_core_utils.litellm_logging import get_masked_values
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
     from litellm.proxy.proxy_server import prisma_client
     from litellm.types.guardrails import GUARDRAIL_DEFINITION_LOCATION
@@ -1673,11 +1703,7 @@ async def get_guardrail_info(guardrail_id: str):
             if isinstance(litellm_params, LitellmParams)
             else litellm_params
         ) or {}
-        masked_litellm_params_dict: Final = get_masked_values(
-            result_litellm_params_dict,
-            unmasked_length=4,
-            number_of_asterisks=4,
-        )
+        masked_litellm_params_dict: Final = _masked_guardrail_params(result_litellm_params_dict)
         masked_litellm_params = (
             parse_tolerant_litellm_params(
                 with_tolerated_stream_scope(masked_litellm_params_dict),
