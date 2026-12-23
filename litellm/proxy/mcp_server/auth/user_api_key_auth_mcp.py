@@ -433,9 +433,11 @@ def _intersect_tool_ceiling(own: Sequence[str] | None, ceiling: Sequence[str] | 
 
 
 def _user_permissions_are_additive() -> bool:
-    from litellm.proxy.proxy_server import general_settings_view
+    from litellm.proxy.proxy_server import (
+        general_settings,  # pyright: ignore[reportUnknownVariableType]  # legacy global is declared as a bare dict
+    )
 
-    return general_settings_view().get("mcp_user_permissions_mode") == "additive"
+    return _PROXY_SETTINGS_ADAPTER.validate_python(general_settings).get("mcp_user_permissions_mode") == "additive"
 
 
 def is_mcp_admitted_user_subject(user_api_key_auth: UserAPIKeyAuth | None) -> bool:
