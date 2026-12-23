@@ -48,6 +48,24 @@ export default function UserConnectionsPanel() {
     }
   };
 
+  const renderAction = (connection: UserProviderConnection) => {
+    if (connection.connected) {
+      return (
+        <Button variant="outline" size="sm" onClick={() => disconnect(connection.credential_name)}>
+          {t("modelAdd.userConnectionsPanel.disconnect")}
+        </Button>
+      );
+    }
+    if (connection.provider === "anthropic") {
+      return <span>{t("modelAdd.userConnectionsPanel.claudeConnect")}</span>;
+    }
+    return (
+      <Button size="sm" onClick={() => setConnectingCredential(connection.credential_name)}>
+        {t("modelAdd.userConnectionsPanel.connect")}
+      </Button>
+    );
+  };
+
   return (
     <section className="mx-auto flex w-full flex-col gap-3 p-2">
       <div>
@@ -105,19 +123,7 @@ export default function UserConnectionsPanel() {
                   <Badge variant="outline">{t("modelAdd.userConnectionsPanel.notConnected")}</Badge>
                 )}
               </TableCell>
-              <TableCell className="text-right">
-                {connection.connected ? (
-                  <Button variant="outline" size="sm" onClick={() => disconnect(connection.credential_name)}>
-                    {t("modelAdd.userConnectionsPanel.disconnect")}
-                  </Button>
-                ) : connection.provider === "anthropic" ? (
-                  <span>{t("modelAdd.userConnectionsPanel.claudeConnect")}</span>
-                ) : (
-                  <Button size="sm" onClick={() => setConnectingCredential(connection.credential_name)}>
-                    {t("modelAdd.userConnectionsPanel.connect")}
-                  </Button>
-                )}
-              </TableCell>
+              <TableCell className="text-right">{renderAction(connection)}</TableCell>
             </TableRow>
           ))}
         </TableBody>

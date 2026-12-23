@@ -33,7 +33,13 @@ describe("UserConnectionsPanel", () => {
   it("shows the local connection command without offering GitHub sign-in for Claude", async () => {
     vi.mocked(userConnectionsListCall).mockResolvedValue({
       connections: [
-        { credential_name: "personal", provider: "anthropic", connected: false, github_login: null, connected_at: null },
+        {
+          credential_name: "personal",
+          provider: "anthropic",
+          connected: false,
+          github_login: null,
+          connected_at: null,
+        },
         { credential_name: "linked", provider: "anthropic", connected: true, github_login: null, connected_at: null },
       ],
     });
