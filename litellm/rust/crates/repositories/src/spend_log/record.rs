@@ -115,9 +115,11 @@ pub struct SpendLogWrite {
 
 /// What one request writes when the gateway applies its charge itself: its request log, the rows
 /// it is charged to, or both. A log with no charge only records the request, and a charge with
-/// no log charges a request whose log is not kept.
+/// no log charges a request whose log is not kept. `charge_id` is the id the server made for
+/// this charge, which no caller can pick.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChargedWrite<'a> {
     pub log: Option<&'a SpendLogRecord>,
+    pub charge_id: Option<&'a str>,
     pub charge: Vec<litellm_spend_log_row::Contribution>,
 }

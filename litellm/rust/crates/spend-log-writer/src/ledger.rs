@@ -68,6 +68,10 @@ impl LedgerStore for PgLedgerStore {
 fn charged(write: &SpendLogWrite) -> ChargedWrite<'_> {
     ChargedWrite {
         log: write.log.as_ref(),
+        charge_id: write
+            .delivery
+            .as_ref()
+            .map(|delivery| delivery.delivery_id.as_str()),
         charge: write.delivery.as_ref().map_or_else(Vec::new, |delivery| {
             litellm_spend_log_row::project(&Value::Object(delivery.accounting_payload.clone()))
         }),

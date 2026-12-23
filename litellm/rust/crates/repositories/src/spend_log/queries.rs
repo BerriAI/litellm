@@ -54,6 +54,20 @@ pub(super) async fn insert_spend_log_rows(
     .await?)
 }
 
+/// Which of `records` (a JSON array of `LiteLLM_SpendLogs` rows) are the row already stored
+/// under their `request_id`: the same key, times, spend, and tokens, compared as stored.
+pub(super) async fn stored_spend_logs(
+    executor: impl PgExecutor<'_>,
+    records: Json<Box<RawValue>>,
+) -> Result<Vec<String>, Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/select_stored_spend_logs.sql",
+        records as _
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 /// Inserts the deliveries in `payloads` (a JSON array of delivery rows), skipping any
 /// `delivery_id` already stored, and returns the ids it accepted.
 pub(super) async fn insert_spend_log_deliveries(

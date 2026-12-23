@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT stored.\"request_id\" AS \"request_id!\"\nFROM jsonb_populate_recordset(NULL::\"LiteLLM_SpendLogs\", $1::jsonb) AS written\nJOIN \"LiteLLM_SpendLogs\" AS stored ON stored.\"request_id\" = written.\"request_id\"\nWHERE stored.\"api_key\" = written.\"api_key\"\n    AND stored.\"startTime\" = written.\"startTime\"\n    AND stored.\"endTime\" = written.\"endTime\"\n    AND stored.\"spend\" = written.\"spend\"\n    AND stored.\"total_tokens\" = written.\"total_tokens\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "request_id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_SpendLogs\"",
+            "name": "request_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7684e6e68a3eefe2f6bd3b07b3ded730266c7d414c4f8b1328d6d93100bd9fee"
+}

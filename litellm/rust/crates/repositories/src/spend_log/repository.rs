@@ -166,31 +166,26 @@ async fn commit_ledger(
 }
 
 /// Writes the logs of `writes` on `transaction`, then applies the charges of the requests whose
-/// log this call inserted or that keep no log. A request whose log was already stored was
-/// charged by the write that stored it. Returns how many logs and unlogged charges were new.
+/// log this call inserted or that keep no log. A request whose own log was already stored was
+/// charged by the write that stored it. A request whose `request_id` another row holds, which a
+/// caller can arrange since it sees the id, is still charged: its log goes in under its
+/// `charge_id`, so a replay finds it there. Returns how many logs and unlogged charges were new.
 async fn write_charges(
     transaction: &mut impl Connections,
     writes: &[ChargedWrite<'_>],
 ) -> Result<usize, Error> {
     let logs: Vec<&SpendLogRecord> = writes.iter().filter_map(|write| write.log).collect();
-    let mut inserted: BTreeSet<String> = if logs.is_empty() {
-        BTreeSet::new()
-    } else {
-        transaction
-            .with(Side::Writer, async |db| {
-                queries::insert_spend_log_rows(db, json_text(&logs)?).await
-            })
-            .await?
-            .into_iter()
-            .collect()
-    };
+    let mut inserted = insert_logs(transaction, &logs).await?;
     let logged = inserted.len();
-    let charged: Vec<&ChargedWrite<'_>> = writes
-        .iter()
-        .filter(|write| match write.log {
+    let (new, taken): (Vec<&ChargedWrite<'_>>, Vec<&ChargedWrite<'_>>) =
+        writes.iter().partition(|write| match write.log {
             Some(log) => inserted.remove(&log.request_id),
             None => true,
-        })
+        });
+    let renamed = rename_displaced(transaction, &taken).await?;
+    let charged: Vec<&ChargedWrite<'_>> = new
+        .into_iter()
+        .chain(renamed.iter().copied())
         .filter(|write| !write.charge.is_empty())
         .collect();
     let unlogged = charged.iter().filter(|write| write.log.is_none()).count();
@@ -200,7 +195,63 @@ async fn write_charges(
             .flat_map(|write| write.charge.iter().cloned()),
     );
     charges::apply(transaction, &contributions).await?;
-    Ok(logged + unlogged)
+    Ok(logged + renamed.len() + unlogged)
+}
+
+/// Inserts `logs`, skipping any `request_id` already stored, and returns the ids it inserted.
+async fn insert_logs(
+    transaction: &mut impl Connections,
+    logs: &[&SpendLogRecord],
+) -> Result<BTreeSet<String>, Error> {
+    if logs.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let inserted = transaction
+        .with(Side::Writer, async |db| {
+            queries::insert_spend_log_rows(db, json_text(logs)?).await
+        })
+        .await?;
+    Ok(inserted.into_iter().collect())
+}
+
+/// Of `taken`, the writes whose `request_id` was already stored, the ones another request's row
+/// displaced: the stored row is not theirs, and their log was new under their `charge_id`.
+async fn rename_displaced<'a, 'b>(
+    transaction: &mut impl Connections,
+    taken: &[&'a ChargedWrite<'b>],
+) -> Result<Vec<&'a ChargedWrite<'b>>, Error> {
+    let logs: Vec<&SpendLogRecord> = taken.iter().filter_map(|write| write.log).collect();
+    if logs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let own: BTreeSet<String> = transaction
+        .with(Side::Writer, async |db| {
+            queries::stored_spend_logs(db, json_text(&logs)?).await
+        })
+        .await?
+        .into_iter()
+        .collect();
+    let displaced: Vec<(&'a ChargedWrite<'b>, SpendLogRecord)> = taken
+        .iter()
+        .filter_map(|write| {
+            let log = write.log.filter(|log| !own.contains(&log.request_id))?;
+            let request_id = write.charge_id?.to_owned();
+            Some((
+                *write,
+                SpendLogRecord {
+                    request_id,
+                    ..log.clone()
+                },
+            ))
+        })
+        .collect();
+    let renamed: Vec<&SpendLogRecord> = displaced.iter().map(|(_, log)| log).collect();
+    let mut inserted = insert_logs(transaction, &renamed).await?;
+    Ok(displaced
+        .iter()
+        .filter(|(_, log)| inserted.remove(&log.request_id))
+        .map(|(write, _)| *write)
+        .collect())
 }
 
 /// `rows` as the JSON array `jsonb_populate_recordset` and `jsonb_to_recordset` read.
@@ -819,6 +870,7 @@ mod tests {
         let log = row("charged");
         let writes = [ChargedWrite {
             log: Some(&log),
+            charge_id: Some("charge-id"),
             charge: charge("charged"),
         }];
         assert_eq!(
@@ -847,6 +899,7 @@ mod tests {
         let log = row("charged");
         let writes = [ChargedWrite {
             log: logged.then_some(&log),
+            charge_id: Some("charge-id"),
             charge: charge("charged"),
         }];
         write_charges(&mut OneTransaction(&mut tx), &writes).await?;
@@ -872,18 +925,22 @@ mod tests {
         let writes = [
             ChargedWrite {
                 log: Some(&first),
+                charge_id: None,
                 charge: charge("charged"),
             },
             ChargedWrite {
                 log: Some(&second),
+                charge_id: None,
                 charge: charge("charged-too"),
             },
             ChargedWrite {
                 log: Some(&first),
+                charge_id: None,
                 charge: charge("charged"),
             },
             ChargedWrite {
                 log: Some(&second),
+                charge_id: None,
                 charge: Vec::new(),
             },
         ];
@@ -892,6 +949,51 @@ mod tests {
             2
         );
         assert_eq!(stored_number(&mut *tx, KEY_SPEND).await?, Some(1.0));
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    const RENAMED_LOG: &str =
+        r#"SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id = 'charge-id'"#;
+
+    #[rstest]
+    #[case::charged_once_over_a_replay(KEY_SPEND, Some(0.5))]
+    #[case::logged_under_its_charge_id(RENAMED_LOG, Some(0.5))]
+    #[case::the_other_row_is_kept(
+        r#"SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id = 'charged'"#,
+        Some(0.0)
+    )]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_request_whose_id_another_row_holds_is_still_charged_once(
+        #[case] stored: &'static str,
+        #[case] expected: Option<f64>,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_charged_owners(&mut tx).await?;
+        let log = row("charged");
+        let another = SpendLogRecord {
+            spend: 0.0,
+            start_time: log.start_time - chrono::Duration::seconds(1),
+            ..log.clone()
+        };
+        super::insert_logs(&mut OneTransaction(&mut tx), &[&another]).await?;
+        let writes = [ChargedWrite {
+            log: Some(&log),
+            charge_id: Some("charge-id"),
+            charge: charge("charged"),
+        }];
+        assert_eq!(
+            write_charges(&mut OneTransaction(&mut tx), &writes).await?,
+            1
+        );
+        assert_eq!(
+            write_charges(&mut OneTransaction(&mut tx), &writes).await?,
+            0
+        );
+        assert_eq!(stored_number(&mut *tx, stored).await?, expected);
         tx.rollback().await?;
         Ok(())
     }
@@ -921,6 +1023,7 @@ mod tests {
         let log = row("charged");
         let writes = [ChargedWrite {
             log: Some(&log),
+            charge_id: Some("charge-id"),
             charge: charge("charged"),
         }];
         write_charges(&mut OneTransaction(&mut tx), &writes).await?;
@@ -950,6 +1053,7 @@ mod tests {
         let log = row("charged");
         let writes = [ChargedWrite {
             log: logged.then_some(&log),
+            charge_id: Some("charge-id"),
             charge: charge("charged"),
         }];
         write_charges(&mut OneTransaction(&mut tx), &writes).await?;
