@@ -91,10 +91,19 @@ def test_request_without_text_offset_still_sends_thinking_first(use_async: bool)
 
 @pytest.mark.parametrize("use_async", [False, True])
 def test_request_keeps_thinking_after_the_text_of_an_earlier_assistant_message(use_async: bool):
+    """The Responses API sends the turn back this way, with ``text_offset`` kept on the block."""
     content = _assistant_content(
-        {"content": "Answer", "thinking_blocks": [_thinking("t1", "s1")]}, use_async, earlier_text="Plan"
+        {"content": "Answer", "thinking_blocks": [_thinking("t1", "s1", text_offset=0)]}, use_async, earlier_text="Plan"
     )
     assert content == [{"text": "Plan"}, _reasoning("t1", "s1"), {"text": "Answer"}]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_request_sends_thinking_first_when_an_unrelated_assistant_message_comes_before_it(use_async: bool):
+    content = _assistant_content(
+        {"content": "Answer", "thinking_blocks": [_thinking("t0", "s0")]}, use_async, earlier_text="Sure, on it."
+    )
+    assert content == [_reasoning("t0", "s0"), {"text": "Sure, on it."}, {"text": "Answer"}]
 
 
 @pytest.mark.parametrize("use_async", [False, True])

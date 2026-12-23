@@ -6039,10 +6039,20 @@ def _thinking_follows_earlier_text(
     assistant_content: Sequence[BedrockContentBlock], message: Mapping[str, object]
 ) -> bool:
     """
-    A turn that wrote thinking after text can arrive as a text message followed
-    by the message with the thinking, as the Responses API sends it back.
+    The Responses API sends a turn that wrote thinking after text back as a text
+    message followed by the message with the thinking, whose blocks keep
+    ``text_offset`` to say they do not open the turn.
     """
-    return bool(message.get("thinking_blocks")) and any("text" in block for block in assistant_content)
+    thinking_blocks: Final = message.get("thinking_blocks")
+    return (
+        isinstance(thinking_blocks, (list, tuple))
+        and any(
+            "text_offset" in block
+            for block in map(as_str_mapping, cast("Sequence[object]", thinking_blocks))  # cast-ok: isinstance above
+            if block is not None
+        )
+        and any("text" in block for block in assistant_content)
+    )
 
 
 def _sort_bedrock_assistant_content_blocks(
