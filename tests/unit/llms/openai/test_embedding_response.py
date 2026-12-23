@@ -1,4 +1,6 @@
+import importlib
 import json
+import sys
 from typing import Final
 
 import httpx
@@ -8,6 +10,7 @@ from openai._legacy_response import LegacyAPIResponse
 from openai._models import FinalRequestOptions
 from openai.types import CreateEmbeddingResponse
 
+from litellm.llms.openai import embedding_response
 from litellm.llms.openai.embedding_response import embedding_response_dict
 
 
@@ -77,3 +80,14 @@ def test_embedding_response_dict_equals_the_sdk_parse(content: bytes) -> None:
 )
 def test_embedding_response_dict_leaves_other_bodies_to_the_sdk(content: bytes, content_type: str) -> None:
     assert embedding_response_dict(_raw_response(content, content_type)) is None
+
+
+def test_embedding_response_dict_equals_the_sdk_parse_without_meteorjson(monkeypatch: pytest.MonkeyPatch) -> None:
+    content: Final = _body([0.25, -1.5, 3e-7], [1, 2.5], usage={"prompt_tokens": 9, "total_tokens": 9})
+    with monkeypatch.context() as patched:
+        patched.setitem(sys.modules, "meteorjson", None)
+        without_meteorjson: Final = importlib.reload(embedding_response)
+        fast: Final = without_meteorjson.embedding_response_dict(_raw_response(content))
+    importlib.reload(embedding_response)
+
+    assert fast == _raw_response(content).parse().model_dump()
