@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
-from collections import deque
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections import Counter, deque
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain, islice
@@ -13,6 +14,7 @@ from types import EllipsisType, MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, SupportsIndex, SupportsInt, TypedDict, runtime_checkable
 
 import anyio
+import regex
 from anyio import to_process
 from anyio.lowlevel import RunVar
 from pydantic import JsonValue, SecretStr, ValidationError
@@ -37,6 +39,7 @@ from litellm.proxy.common_utils.semantic_text_index import (
     SemanticTextIndex,
     router_embedder,
 )
+from litellm.proxy.mcp_server.mcp_context import MCPProxySearchMode, mcp_proxy_search_mode
 from litellm.proxy.mcp_server.result_conversion import WireCompat, complete_call_tool_result
 from litellm.types.mcp import MCPToolSearchSettings
 
@@ -60,6 +63,9 @@ MCP_PROXY_TOOL_NAMES: Final = frozenset(
 )
 AGENT_SEARCH_TOOL_NAME: Final[str] = "agent_search"
 SKILL_SEARCH_TOOL_NAME: Final[str] = "skill_search"
+
+MCP_PROXY_REGEX_MAX_LENGTH: Final = 200
+_MCP_PROXY_REGEX_TIMEOUT_SECONDS: Final = 0.005
 VIRTUAL_TOOL_NAMES: Final = frozenset(
     (MCP_TOOL_SEARCH_TOOL_NAME, MCP_TOOL_CALL_TOOL_NAME, AGENT_SEARCH_TOOL_NAME, SKILL_SEARCH_TOOL_NAME)
 )
@@ -257,6 +263,29 @@ async def search_settings_for(
     return await _with_checked_override_model(user_api_key_dict, settings)
 
 
+async def proxy_search_settings_for(
+    user_api_key_dict: UserAPIKeyAuth, base_settings: MCPToolSearchSettings, mode: MCPProxySearchMode | None
+) -> MCPToolSearchSettings | SearchSettingsRefused:
+    """Settings for /mcp/proxy. A client that picks a mode in the URL overrides the key and team ranking."""
+    match mode:
+        case None:
+            return await search_settings_for(user_api_key_dict, base_settings)
+        case "keyword" | "bm25" | "regex":
+            return base_settings.model_copy(update={"embedding_model": None})
+        case "embedding":
+            model: Final = _embedding_override(user_api_key_dict) or base_settings.embedding_model
+            if model is None:
+                return SearchSettingsRefused(
+                    f"/mcp/proxy/embedding needs litellm_settings.{MCP_TOOL_SEARCH_SETTINGS_KEY}.embedding_model "
+                    "or an mcp_tool_search_embedding_model on the key or its team"
+                )
+            return await _with_checked_override_model(
+                user_api_key_dict, base_settings.model_copy(update={"embedding_model": model})
+            )
+        case _:
+            assert_never(mode)
+
+
 async def _with_checked_override_model(
     user_api_key_dict: UserAPIKeyAuth, settings: MCPToolSearchSettings
 ) -> MCPToolSearchSettings | SearchSettingsRefused:
@@ -367,16 +396,96 @@ def search_tools(query: str, tools: Sequence[Tool], top_k: int = 5) -> tuple[Too
     return tuple(_tool_result(tool) for _, tool in _top_hits(tools, scores, minimum=1.0, limit=top_k))
 
 
-def _keyword_hits(query: str, tools: Sequence[Tool], minimum: float, size: int) -> tuple[MCPToolSearchHit, ...]:
-    scores: Final = tuple(_keyword_score(query, tool) for tool in tools)
+def _keyword_scores(query: str, tools: Sequence[Tool]) -> tuple[float, ...]:
+    return tuple(_keyword_score(query, tool) for tool in tools)
+
+
+def _bm25_tokens(text: str) -> tuple[str, ...]:
+    return tuple(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _bm25_idf(term: str, docs: Sequence[Mapping[str, int]]) -> float:
+    hits: Final = sum(1 for doc in docs if term in doc)
+    return math.log(1 + (len(docs) - hits + 0.5) / (hits + 0.5))
+
+
+def _bm25_scores(query: str, tools: Sequence[Tool]) -> tuple[float, ...]:
+    """Okapi BM25 (k1=1.2, b=0.75) over each tool's name and description, with names split on underscores."""
+    docs: Final = tuple(Counter(_bm25_tokens(_tool_text(tool))) for tool in tools)
+    if not docs:
+        return ()
+    average_length: Final = sum(doc.total() for doc in docs) / len(docs) or 1.0
+    terms: Final = frozenset(_bm25_tokens(query))
+    idf: Final = MappingProxyType({term: _bm25_idf(term, docs) for term in terms})
+    return tuple(
+        sum(
+            idf[term] * doc[term] * 2.2 / (doc[term] + 1.2 * (0.25 + 0.75 * doc.total() / average_length))
+            for term in terms
+            if doc[term]
+        )
+        for doc in docs
+    )
+
+
+def _regex_match_score(pattern: regex.Pattern[str], tool: Tool) -> float:
+    try:
+        in_name: Final = pattern.search(tool.name, timeout=_MCP_PROXY_REGEX_TIMEOUT_SECONDS) is not None
+        in_text: Final = (
+            in_name or pattern.search(_tool_text(tool), timeout=_MCP_PROXY_REGEX_TIMEOUT_SECONDS) is not None
+        )
+    except TimeoutError:
+        return 0.0
+    return 2.0 if in_name else 1.0 if in_text else 0.0
+
+
+def _regex_scores(pattern: regex.Pattern[str]) -> Callable[[str, Sequence[Tool]], tuple[float, ...]]:
+    return lambda _query, tools: tuple(_regex_match_score(pattern, tool) for tool in tools)
+
+
+@dataclass(frozen=True, slots=True)
+class LexicalRanking:
+    """How /mcp/proxy scores tools when it is not ranking by embeddings, and the score a hit must reach."""
+
+    scores: Callable[[str, Sequence[Tool]], tuple[float, ...]]
+    minimum: float
+
+
+KEYWORD_RANKING: Final = LexicalRanking(_keyword_scores, minimum=1.0)
+BM25_RANKING: Final = LexicalRanking(_bm25_scores, minimum=1e-9)
+
+
+@dataclass(frozen=True, slots=True)
+class RegexRefused:
+    reason: str
+
+
+def regex_ranking(pattern: str) -> LexicalRanking | RegexRefused:
+    if len(pattern) > MCP_PROXY_REGEX_MAX_LENGTH:
+        return RegexRefused(f"search_tools regex is longer than {MCP_PROXY_REGEX_MAX_LENGTH} characters")
+    try:
+        compiled: Final = regex.compile(pattern, regex.IGNORECASE)
+    except regex.error as exc:
+        return RegexRefused(f"search_tools query is not a valid regular expression: {exc}")
+    return LexicalRanking(_regex_scores(compiled), minimum=1.0)
+
+
+def _keyword_hits(
+    query: str, tools: Sequence[Tool], minimum: float, size: int, lexical: LexicalRanking = KEYWORD_RANKING
+) -> tuple[MCPToolSearchHit, ...]:
+    scores: Final = lexical.scores(query, tools)
     return tuple(MCPToolSearchHit(tool) for _, tool in _top_hits(tools, scores, minimum=minimum, limit=size))
 
 
 async def _base_hits(
-    query: str, tools: Sequence[Tool], settings: MCPToolSearchSettings, ranker: SemanticToolRanker | None, size: int
+    query: str,
+    tools: Sequence[Tool],
+    settings: MCPToolSearchSettings,
+    ranker: SemanticToolRanker | None,
+    size: int,
+    lexical: LexicalRanking,
 ) -> tuple[MCPToolSearchHit, ...] | EmbeddingFailed:
     if ranker is None:
-        return _keyword_hits(query, tools, minimum=1.0, size=size)
+        return _keyword_hits(query, tools, minimum=lexical.minimum, size=size, lexical=lexical)
     semantic_scores: Final = await ranker.index.scores(
         query, tuple(_tool_text(tool) for tool in tools), ranker.embed, ranker.embedding_model
     )
@@ -411,6 +520,7 @@ async def rank_mcp_tools(
     settings: MCPToolSearchSettings,
     ranker: SemanticToolRanker | None,
     reranker: Reranker | None = None,
+    lexical: LexicalRanking = KEYWORD_RANKING,
 ) -> tuple[MCPToolSearchHit, ...] | EmbeddingFailed:
     core, rest = _split_core_tools(tools, settings.core_tools)
     core_hits: Final = tuple(MCPToolSearchHit(tool) for tool in core)
@@ -418,12 +528,12 @@ async def rank_mcp_tools(
         return core_hits
     limit: Final = min(top_k, settings.top_k)
     shortlist: Final = await _base_hits(
-        query, rest, settings, ranker, limit if reranker is None else max(limit, RERANK_SHORTLIST_SIZE)
+        query, rest, settings, ranker, limit if reranker is None else max(limit, RERANK_SHORTLIST_SIZE), lexical
     )
     if isinstance(shortlist, EmbeddingFailed):
         return shortlist
     candidates: Final = (
-        _keyword_hits(query, rest, minimum=0.0, size=max(limit, RERANK_SHORTLIST_SIZE))
+        _keyword_hits(query, rest, minimum=0.0, size=max(limit, RERANK_SHORTLIST_SIZE), lexical=lexical)
         if ranker is None and reranker is not None
         else shortlist
     )
@@ -589,6 +699,28 @@ _MCP_PROXY_SEARCH_DEFINITION: Final[VirtualToolDefinition] = {
     },
 }
 
+_MCP_PROXY_REGEX_SEARCH_DEFINITION: Final[VirtualToolDefinition] = {
+    "name": MCP_PROXY_SEARCH_TOOL_NAME,
+    "description": (
+        "Search accessible MCP tools with a regular expression, matched case-insensitively against each tool's "
+        "name and description. The query is a pattern, not a sentence, so join words with .* or alternation. "
+        "Returns opaque tool IDs, name matches first, and an empty list when nothing matches."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": (
+                    f"A Python regular expression of at most {MCP_PROXY_REGEX_MAX_LENGTH} characters, "
+                    "such as github.*issue or slack.*(update|edit).*message"
+                ),
+            }
+        },
+        "required": _json_array("query"),
+    },
+}
+
 _MCP_PROXY_SCHEMA_DEFINITION: Final[VirtualToolDefinition] = {
     "name": MCP_PROXY_SCHEMA_TOOL_NAME,
     "description": "Return the complete schema for an accessible MCP tool ID.",
@@ -617,8 +749,13 @@ def get_virtual_tool_definitions() -> tuple[VirtualToolDefinition, ...]:
     return (_MCP_TOOL_SEARCH_DEFINITION, _MCP_TOOL_CALL_DEFINITION, _AGENT_SEARCH_DEFINITION, _SKILL_SEARCH_DEFINITION)
 
 
-def get_mcp_proxy_tool_definitions() -> tuple[VirtualToolDefinition, ...]:
-    return (_MCP_PROXY_SEARCH_DEFINITION, _MCP_PROXY_SCHEMA_DEFINITION, _MCP_PROXY_CALL_DEFINITION)
+def current_proxy_search_mode() -> MCPProxySearchMode | None:
+    return mcp_proxy_search_mode.get()
+
+
+def get_mcp_proxy_tool_definitions(mode: MCPProxySearchMode | None = None) -> tuple[VirtualToolDefinition, ...]:
+    search: Final = _MCP_PROXY_REGEX_SEARCH_DEFINITION if mode == "regex" else _MCP_PROXY_SEARCH_DEFINITION
+    return (search, _MCP_PROXY_SCHEMA_DEFINITION, _MCP_PROXY_CALL_DEFINITION)
 
 
 def _text_tool_result(text: str, is_error: bool) -> CallToolResult:
@@ -796,7 +933,14 @@ async def handle_mcp_proxy_tool(
         configured: Final = mcp_tool_search_settings()
         if isinstance(configured, ValidationError):
             return _text_tool_result(str(configured), is_error=True)
-        settings: Final = await search_settings_for(user_api_key_dict, configured)
+        mode: Final = current_proxy_search_mode()
+        query: Final = str(arguments.get("query", ""))
+        lexical: Final = (
+            regex_ranking(query) if mode == "regex" else BM25_RANKING if mode == "bm25" else KEYWORD_RANKING
+        )
+        if isinstance(lexical, RegexRefused):
+            return _text_tool_result(lexical.reason, is_error=True)
+        settings: Final = await proxy_search_settings_for(user_api_key_dict, configured, mode)
         if isinstance(settings, SearchSettingsRefused):
             return _text_tool_result(settings.reason, is_error=True)
         missing_router: Final = _setting_missing_router(settings, llm_router)
@@ -812,12 +956,13 @@ async def handle_mcp_proxy_tool(
             else None
         )
         results: Final = await rank_mcp_tools(
-            str(arguments.get("query", "")),
+            query,
             listing.tools,
             5,
             settings,
             ranker,
             _reranker_for(settings, llm_router, user_api_key_dict, proxy_logging_obj, raw_headers),
+            lexical,
         )
         if isinstance(results, EmbeddingFailed):
             return _text_tool_result(results.reason, is_error=True)

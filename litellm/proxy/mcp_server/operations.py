@@ -3988,6 +3988,7 @@ async def _execute_handle_list_tools(
         from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
         from litellm.proxy.mcp_server.memory_tools import memory_definitions
         from litellm.proxy.mcp_server.tool_search import (
+            current_proxy_search_mode,
             get_mcp_proxy_tool_definitions,
             get_virtual_tool_definitions,
         )
@@ -3995,7 +3996,9 @@ async def _execute_handle_list_tools(
         if context.mcp_proxy_mode:
             if params.cursor is not None:
                 raise MCPError(code=INVALID_PARAMS, message="Invalid pagination cursor; start a fresh listing")
-            return ListToolsResult(tools=[Tool.model_validate(d) for d in get_mcp_proxy_tool_definitions()])
+            return ListToolsResult(
+                tools=[Tool.model_validate(d) for d in get_mcp_proxy_tool_definitions(current_proxy_search_mode())]
+            )
         if getattr(
             getattr(user_api_key_auth, "object_permission", None),
             "mcp_tool_search_enabled",

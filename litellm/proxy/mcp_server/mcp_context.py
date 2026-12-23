@@ -6,7 +6,7 @@ mcp_server_manager.py and server.py.
 """
 
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 if TYPE_CHECKING:
     from mcp.server.context import ServerRequestContext
@@ -46,3 +46,9 @@ _mcp_gateway_server_name: Final = mcp_gateway_server_name
 
 # Set server-side by the /mcp/proxy route. Never populated from client-supplied headers.
 _mcp_proxy_mode: Final[ContextVar[bool]] = ContextVar("_mcp_proxy_mode", default=False)
+
+MCPProxySearchMode: TypeAlias = Literal["keyword", "bm25", "regex", "embedding"]
+
+# The search mode a client picked with /mcp/proxy/{mode}, set server-side by that route from the URL path.
+# None means the key, team, or config default.
+mcp_proxy_search_mode: Final[ContextVar[MCPProxySearchMode | None]] = ContextVar("_mcp_proxy_search_mode", default=None)
