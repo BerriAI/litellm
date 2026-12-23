@@ -7,13 +7,15 @@ The price vocabulary (meter, band, channel, `When`, `Billing`) is explained in [
 - `tokens.rs` and `tokens/` port the token path of `completion_cost`: `rule.rs` for what each provider branch of `cost_per_token` adds, `breakdown.rs` for the values main stores beside the total, `custom.rs` for `custom_cost_per_token`
 - `route.rs` ports `cost_route`: which kind prices a call type, with tokens as the fallthrough
 - `metered.rs` is the walk every kind billed by counted units shares. A handler turns one row's quote into charges, and the walk tries the candidates in order, bills each charge at the row's rate, and applies discount and margin. `ocr.rs`, `search.rs`, `rerank.rs`, `speech.rs`, `transcription.rs`, `image.rs`, `video.rs` and `guardrail.rs` are those handlers, each a port of the Python function its file comment names, with its own typed query. `tools.rs` prices A2A and MCP calls from the cost parameters their query carries, with no row
-- Session (realtime), batch line and vector store search queries still answer `NotPorted`, as do the cases each handler's file comment lists
+- `vector_store.rs` prices vector store search. Session (realtime) and batch line queries still answer `NotPorted`, as do the cases each handler's file comment lists
 - `adjust.rs` ports the discount and margin config. Rules keep the order the config wrote them in
 - `candidates/` is completion_cost's candidate walk for the `/v1/messages` Claude providers (`CostProvider`): which names to try in which order, deployment rows by id, which provider to bill as, and when main would price another way (`AfterRows::Deferred` with its `RustRefusal`, so Python keeps pricing it). Rows before a deferral are still tried first, because main tries them first. It reads a catalog only through `CandidateTable` and `PricingTable`, which model-catalog implements, so this crate never depends on model-catalog. `candidates::priced` is the token-call entry point every host calls with a `TokenCall`: it walks the candidates, fetches their rows into `PricingRows` (the `RowSource`) and prices the query. A row the caller passes for one call is lowered by the host and added with `with_per_call`. Its parity tests run in model-catalog (`resolve/tests/candidate_walk.rs`), the only place both are visible
 
 ## Parity fixtures
 
 `fixtures/*.json` were captured once from main's Python with `LITELLM_LOCAL_MODEL_COST_MAP=True`. Each case holds its inputs (the row fields it read, the billed usage, the config) and main's outputs, and the `parity` test module of each kind asserts Rust equals them to the last bit. Never replay Python from a test. When a fixture must change, recapture it from main and say why in the commit
+
+`fixtures/units_parity.json` holds the kinds billed by counted units (OCR, search, rerank, speech, transcription, video, image, guardrail, vector store search, A2A, MCP), and the `parity` module in `engine.rs` prices every case through `price`. A total Python adds with `sum()`, as the guardrail total is, uses `Usd::python_sum`, since CPython compensates for rounding as it adds
 
 ## Copied from main, fix later
 
