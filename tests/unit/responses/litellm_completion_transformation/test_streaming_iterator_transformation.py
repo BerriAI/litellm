@@ -3045,6 +3045,60 @@ async def test_async_bridge_completes_with_a_callbacks_edit_to_the_final_chunk(
     )
 
 
+class _UndoesTheInPlaceEditWithACopy(CustomLogger):
+    async def async_post_call_streaming_deployment_hook(
+        self, request_data: Mapping[str, object], response_chunk: object, call_type: CallTypes | None
+    ) -> object | None:
+        if not isinstance(response_chunk, ModelResponseStream):
+            return None
+        restored: Final = response_chunk.model_copy(deep=True)
+        delta: Final = restored.choices[0].delta
+        delta.content = (delta.content or "").removesuffix(" [checked]") or None
+        return restored
+
+
+@pytest.mark.asyncio
+async def test_async_bridge_completes_with_the_streamed_text_when_a_later_callback_undoes_an_in_place_edit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    monkeypatch.setattr(litellm, "callbacks", [_EditsTheFinalChunkInPlace(), _UndoesTheInPlaceEditWithACopy()])
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-hook-undoes-in-place-edit",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="claude-haiku-4-5", custom_llm_provider="anthropic"
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(
+                model_responses=[_chunk("Thurs"), _chunk("day"), _chunk("", finish_reason="stop")]
+            ),
+            model="claude-haiku-4-5",
+            logging_obj=logging_obj,
+            custom_llm_provider="anthropic",
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    streamed: Final = "".join(event.delta for event in events if isinstance(event, OutputTextDeltaEvent))
+    assert (streamed, completed.response.output_text) == ("Thursday", "Thursday")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync_mode", [True, False])
 async def test_bridge_completes_with_the_model_name_it_streamed(sync_mode: bool) -> None:

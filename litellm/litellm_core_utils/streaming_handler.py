@@ -2455,6 +2455,7 @@ class CustomStreamWrapper:
             except ValueError:
                 typed_call_type = None
 
+            chunk_given_to_hooks: Final = chunk if isinstance(chunk, BaseModel) else None
             chunk_before_hooks: Final = self._retained_chunk_dump(chunk)
             for callback in self._post_streaming_hooks:
                 result = await callback.async_post_call_streaming_deployment_hook(
@@ -2465,7 +2466,10 @@ class CustomStreamWrapper:
                 if result is not None:
                     chunk = result
 
-            if chunk_before_hooks is not None and self._retained_chunk_dump(chunk) != chunk_before_hooks:
+            if chunk_before_hooks is not None and (
+                self._retained_chunk_dump(chunk_given_to_hooks) != chunk_before_hooks
+                or self._retained_chunk_dump(chunk) != chunk_before_hooks
+            ):
                 self._retains_complete_streaming_response = False
             return chunk
         except Exception as e:
