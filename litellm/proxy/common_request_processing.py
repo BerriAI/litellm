@@ -3618,7 +3618,7 @@ def _hold_stream_failures(logging_obj: LiteLLMLoggingObj | None) -> None:
 
 
 @dataclass(slots=True)
-class _DetachedStreamFailureHook:
+class DetachedStreamFailureHook:
     request_fields: Mapping[str, object]
     route_type: str | None
     user_api_key_dict: UserAPIKeyAuth
@@ -3649,7 +3649,7 @@ async def _release_held_stream_failure(
     if logging_obj is None:
         return
     hook: Final = logging_obj.on_detached_stream_failure
-    if isinstance(hook, _DetachedStreamFailureHook):
+    if isinstance(hook, DetachedStreamFailureHook):
         # Hand off the latest request fields before the upstream drain can report on its own.
         hook.refresh_request_fields(request_data)
     held: Final = logging_obj.release_held_stream_failure()
@@ -5465,7 +5465,7 @@ class ProxyBaseLLMRequestProcessing:
         errors so failed spend is still written and budget reservations are released.
         """
         # The hook lives on the logging object and must not hold it in return (#51277).
-        logging_obj.on_detached_stream_failure = _DetachedStreamFailureHook(
+        logging_obj.on_detached_stream_failure = DetachedStreamFailureHook(
             request_fields=without(self._request_fields(), "litellm_logging_obj"),
             route_type=self.route_type,
             user_api_key_dict=user_api_key_dict,

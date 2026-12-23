@@ -88,6 +88,7 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     require_attributes,
     set_item,
+    without,
 )
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import validate_no_callback_env_reference
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
@@ -135,6 +136,7 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import (
     OPENAI_LATE_SSE_FRAMING,
+    DetachedStreamFailureHook,
     LateSseFraming,
     ProxyBaseLLMRequestProcessing,
     log_llm_api_exception,
@@ -1412,6 +1414,14 @@ async def _relay_reporting_failures(
 ) -> AsyncGenerator[bytes, None]:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
+    stream_logging_obj: Final = request_payload.get("litellm_logging_obj")
+    if isinstance(stream_logging_obj, LiteLLMLoggingObj):
+        stream_logging_obj.on_detached_stream_failure = DetachedStreamFailureHook(
+            request_fields=without(request_payload, "litellm_logging_obj"),
+            route_type=None,
+            user_api_key_dict=user_api_key_dict,
+            proxy_logging_obj=proxy_logging_obj,
+        )
     try:
         async with aclosing(stream):
             async for chunk in stream:

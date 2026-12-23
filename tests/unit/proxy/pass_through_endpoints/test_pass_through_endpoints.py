@@ -5431,6 +5431,57 @@ async def test_pass_through_request_streaming_upstream_error_returned_unchanged(
     assert failure_call_kwargs["original_exception"].status_code == 403
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends_on_error_event", (True, False))
+async def test_pass_through_reports_an_anthropic_stream_error_event_to_the_proxy_failure_hook(ends_on_error_event: bool):
+    message_start: Final = (
+        b'event: message_start\ndata: {"type": "message_start", "message": {"id": "msg_1", "type": "message", '
+        b'"role": "assistant", "model": "claude-sonnet-4-5-20250929", "content": [], "stop_reason": null, '
+        b'"stop_sequence": null, "usage": {"input_tokens": 1000, "output_tokens": 1}}}\n\n'
+    )
+    ending: Final = (
+        b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n'
+        if ends_on_error_event
+        else b'event: message_stop\ndata: {"type": "message_stop"}\n\n'
+    )
+    client: Final = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=_UpstreamErrorBodyStream(message_start + ending)
+            )
+        )
+    )
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.method = "POST"
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+
+    with (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client") as mock_get_client,
+    ):
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value=None)
+        mock_get_client.return_value.client = client
+        response: Final = await pass_through_request(
+            request=mock_request,
+            target="https://api.anthropic.com/v1/messages",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            custom_body={"model": "claude-sonnet-4-5-20250929", "max_tokens": 16, "messages": [], "stream": True},
+            stream=True,
+        )
+        relayed: Final = b"".join([chunk async for chunk in response.body_iterator])
+        await GLOBAL_LOGGING_WORKER.flush()
+
+    assert relayed == message_start + ending
+    reported: Final = [
+        str(call.kwargs["original_exception"]) for call in mock_proxy_logging.post_call_failure_hook.await_args_list
+    ]
+    assert ["Overloaded" in failure for failure in reported] == ([True] if ends_on_error_event else [])
+
+
 class _UpstreamErrorBodyStream(httpx.AsyncByteStream):
     def __init__(self, body: bytes) -> None:
         self._body: Final = body

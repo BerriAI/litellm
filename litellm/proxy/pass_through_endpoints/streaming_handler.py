@@ -529,6 +529,7 @@ class PassThroughStreamingHandler:
         from litellm.llms.anthropic.messages.native.streaming_iterator import (
             is_message_stop_chunk,  # pyright: ignore[reportPrivateUsage]  # both native stream paths share terminal-event detection
             is_provider_error_chunk,  # pyright: ignore[reportPrivateUsage]  # provider errors must not become cache evidence
+            parse_anthropic_error_event,
         )
 
         # Transport reads can split event names and JSON payloads. Recognize terminal
@@ -544,7 +545,27 @@ class PassThroughStreamingHandler:
             and is_message_stop_chunk(complete_frames)
             and not is_provider_error_chunk(complete_frames)
         )
+        error_event: Final = parse_anthropic_error_event(complete_frames)
         try:
+            if error_event is not None:
+                error_type, message, status_code = error_event
+                provider_error: Final = anthropic_error_frame_exception(
+                    error_type, message, status_code, str(litellm_logging_obj.model)
+                )
+                await PassThroughStreamingHandler.schedule_stream_failure_logging(
+                    litellm_logging_obj=litellm_logging_obj,
+                    endpoint_type=endpoint_type,
+                    request_body=request_body,
+                    raw_bytes=raw_bytes,
+                    exception=provider_error,
+                    stream_context=PassThroughStreamContext(
+                        passthrough_success_handler_obj=passthrough_success_handler_obj,
+                        url_route=url_route,
+                        start_time=start_time,
+                    ),
+                )
+                await litellm_logging_obj.report_detached_stream_failure(provider_error)
+                return
             # TinyFish billing is owned by the detached poller; the $0 fallback below is only for streams with no run_id
             if endpoint_type == EndpointType.TINYFISH:
                 if sse_poller_spawned(litellm_logging_obj):
