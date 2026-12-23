@@ -2203,6 +2203,63 @@ def supports_bedrock_prompt_cache_ttl(model: str) -> bool:
     )
 
 
+def strip_unsupported_bedrock_invoke_cache_control(request: Mapping[str, object], model: str | None = None) -> None:
+    """
+    Remove the `cache_control` fields Bedrock Invoke rejects with HTTP 400
+    "Extra inputs are not permitted", in place.
+
+    - `scope` (e.g., "global") is always removed
+    - `ttl` is kept only when it is "5m" or "1h" and the model supports
+      extended-TTL caching on Bedrock
+
+    Processes `tools`, `system`, and `messages` content blocks. Used by both
+    the /v1/messages and the /v1/chat/completions Invoke paths.
+    Ref: https://github.com/BerriAI/litellm/issues/34248
+    """
+    supports_ttl = False
+    if model:
+        supports_ttl = supports_bedrock_prompt_cache_ttl(model)
+
+    def _sanitize_cache_control(cache_control: object) -> None:
+        if not isinstance(cache_control, dict):
+            return
+        # Bedrock doesn't support scope (e.g., "global" for cross-request caching)
+        cache_control.pop("scope", None)
+        # Remove ttl for models that don't support it
+        if "ttl" in cache_control:
+            ttl: Final = cache_control["ttl"]
+            if supports_ttl and ttl in ["5m", "1h"]:
+                return
+            cache_control.pop("ttl", None)
+
+    def _process_content_list(content: Sequence[object]) -> None:
+        for item in content:
+            if isinstance(item, dict) and "cache_control" in item:
+                _sanitize_cache_control(item["cache_control"])
+
+    # Process tools
+    tools: Final = request.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if isinstance(tool, dict) and "cache_control" in tool:
+                _sanitize_cache_control(tool["cache_control"])
+
+    # Process system (list of content blocks)
+    if "system" in request:
+        system: Final = request["system"]
+        if isinstance(system, list):
+            _process_content_list(system)
+
+    # Process messages
+    messages: Final = request.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if isinstance(message, dict) and "content" in message:
+                content = message["content"]
+                if isinstance(content, list):
+                    _process_content_list(content)
+
+
 def bedrock_cache_point_ttl_supported(model: str | None, deployment_model: str | None = None) -> bool:
     return any(
         supports_bedrock_prompt_cache_ttl(candidate) for candidate in (model, deployment_model) if candidate is not None

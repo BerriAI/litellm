@@ -48,6 +48,7 @@ from litellm.llms.bedrock.common_utils import (
     normalize_bedrock_opus_output_config_effort,
     normalize_custom_field_on_tools,
     normalize_tool_input_schema_types_for_bedrock_invoke,
+    strip_unsupported_bedrock_invoke_cache_control,
     strip_unsupported_bedrock_invoke_output_config_keys,
     supports_bedrock_prompt_cache_ttl,
     tools_without_eager_input_streaming,
@@ -189,61 +190,8 @@ class AmazonAnthropicClaudeMessagesConfig(
     def _remove_ttl_from_cache_control(
         self, anthropic_messages_request: Mapping[str, object], model: str | None = None
     ) -> None:
-        """
-        Remove unsupported fields from cache_control for Bedrock.
-
-        Bedrock only supports `type` and `ttl` in cache_control. It does NOT support:
-        - `scope` (e.g., "global") - always removed
-        - `ttl` - removed for older models; Claude 4.5+ supports "5m" and "1h"
-
-        Processes `tools`, `system`, and `messages` content blocks.
-
-        Args:
-            anthropic_messages_request: The request dictionary to modify in-place
-            model: The model name to check if it supports ttl
-        """
-        supports_ttl = False
-        if model:
-            supports_ttl = self._supports_prompt_cache_ttl(model)
-
-        def _sanitize_cache_control(cache_control: object) -> None:
-            if not isinstance(cache_control, dict):
-                return
-            # Bedrock doesn't support scope (e.g., "global" for cross-request caching)
-            cache_control.pop("scope", None)
-            # Remove ttl for models that don't support it
-            if "ttl" in cache_control:
-                ttl: Final = cache_control["ttl"]
-                if supports_ttl and ttl in ["5m", "1h"]:
-                    return
-                cache_control.pop("ttl", None)
-
-        def _process_content_list(content: Sequence[object]) -> None:
-            for item in content:
-                if isinstance(item, dict) and "cache_control" in item:
-                    _sanitize_cache_control(item["cache_control"])
-
-        # Process tools
-        tools: Final = anthropic_messages_request.get("tools")
-        if isinstance(tools, list):
-            for tool in tools:
-                if isinstance(tool, dict) and "cache_control" in tool:
-                    _sanitize_cache_control(tool["cache_control"])
-
-        # Process system (list of content blocks)
-        if "system" in anthropic_messages_request:
-            system: Final = anthropic_messages_request["system"]
-            if isinstance(system, list):
-                _process_content_list(system)
-
-        # Process messages
-        messages: Final = anthropic_messages_request.get("messages")
-        if isinstance(messages, list):
-            for message in messages:
-                if isinstance(message, dict) and "content" in message:
-                    content = message["content"]
-                    if isinstance(content, list):
-                        _process_content_list(content)
+        """Remove `cache_control` fields Bedrock rejects. Shared with the chat completions Invoke path."""
+        strip_unsupported_bedrock_invoke_cache_control(anthropic_messages_request, model=model)
 
     def _supports_extended_thinking_on_bedrock(self, model: str) -> bool:
         """

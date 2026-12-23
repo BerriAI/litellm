@@ -1,9 +1,11 @@
-import asyncio, base64, importlib
+import asyncio
+import base64
 import copy
+import importlib
 import json
 import uuid
-from types import MappingProxyType, SimpleNamespace
 from collections.abc import Callable, Mapping
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -19,6 +21,7 @@ from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transform
     AmazonAnthropicClaudeConfig,
 )
 from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
+from litellm.llms.bedrock.common_utils import supports_bedrock_prompt_cache_ttl
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from tests.unit.conftest import NativeStructuredOutputKey, remove_cost_map_field, write_cost_map_field
@@ -2597,3 +2600,104 @@ def test_bedrock_invoke_claude_extra_body_answers_400_for_guarded_keys_without_d
 
     with pytest.raises(litellm.BadRequestError, match="extra_body can't set messages, model, system, tools"):
         _bedrock_invoke_claude_with_extra_body(_GUARDED_EXTRA_BODY, drop_params=False)
+
+
+# Bedrock Invoke rejects cache_control fields it doesn't know with HTTP 400
+# "Extra inputs are not permitted": `scope` always, and `ttl` on models
+# without extended-TTL caching (https://github.com/BerriAI/litellm/issues/34248).
+# The /v1/messages invoke path already strips them. These cover the
+# /v1/chat/completions invoke path.
+
+_NO_EXTENDED_TTL_MODEL: Final = "us.anthropic.claude-3-7-sonnet-20250219-v1:0"
+_EXTENDED_TTL_MODEL: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+
+
+def _cache_control_request(model: str, cache_control: Mapping[str, str]) -> dict[str, object]:
+    """The Invoke body for a request with `cache_control` on a system block, a user block and a tool."""
+    return AmazonAnthropicClaudeConfig().transform_request(
+        model=model,
+        messages=[
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": "You are helpful.", "cache_control": dict(cache_control)}],
+            },
+            {"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": dict(cache_control)}]},
+        ],
+        optional_params={
+            "max_tokens": 100,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Get the weather",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                    "cache_control": dict(cache_control),
+                }
+            ],
+        },
+        litellm_params={},
+        headers={},
+    )
+
+
+def _sent_cache_controls(request: Mapping[str, object]) -> list[object]:
+    """The cache_control of the system block, the user block and the tool, in that order."""
+    system: Final = request["system"]
+    messages: Final = request["messages"]
+    tools: Final = request["tools"]
+    assert isinstance(system, list) and isinstance(messages, list) and isinstance(tools, list), request
+    return [system[0]["cache_control"], messages[0]["content"][0]["cache_control"], tools[0]["cache_control"]]
+
+
+def _require_extended_ttl(model: str, expected: bool) -> None:
+    assert supports_bedrock_prompt_cache_ttl(model) is expected, (
+        f"the cost map no longer says {model} {'supports' if expected else 'lacks'} extended-TTL caching, "
+        "so pick another model for this test"
+    )
+
+
+def test_chat_invoke_strips_ttl_and_scope_on_model_without_extended_ttl() -> None:
+    _require_extended_ttl(_NO_EXTENDED_TTL_MODEL, expected=False)
+
+    request: Final = _cache_control_request(
+        _NO_EXTENDED_TTL_MODEL, {"type": "ephemeral", "ttl": "1h", "scope": "global"}
+    )
+
+    assert _sent_cache_controls(request) == [{"type": "ephemeral"}] * 3, request
+
+
+def test_chat_invoke_keeps_ttl_and_strips_scope_on_extended_ttl_model() -> None:
+    _require_extended_ttl(_EXTENDED_TTL_MODEL, expected=True)
+
+    request: Final = _cache_control_request(_EXTENDED_TTL_MODEL, {"type": "ephemeral", "ttl": "1h", "scope": "global"})
+
+    assert _sent_cache_controls(request) == [{"type": "ephemeral", "ttl": "1h"}] * 3, request
+
+
+def test_chat_invoke_strips_ttl_bedrock_does_not_accept_on_extended_ttl_model() -> None:
+    _require_extended_ttl(_EXTENDED_TTL_MODEL, expected=True)
+
+    request: Final = _cache_control_request(_EXTENDED_TTL_MODEL, {"type": "ephemeral", "ttl": "2h"})
+
+    assert _sent_cache_controls(request) == [{"type": "ephemeral"}] * 3, request
+
+
+def test_mantle_keeps_cache_control_ttl_and_scope() -> None:
+    """Mantle is Bedrock's Messages API endpoint, not Invoke, so the Invoke-only stripping must not reach it."""
+    cache_control: Final = {"type": "ephemeral", "ttl": "1h", "scope": "global"}
+
+    request: Final = AmazonMantleConfig().transform_request(
+        model=f"mantle/{_NO_EXTENDED_TTL_MODEL}",
+        messages=[
+            {"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": dict(cache_control)}]}
+        ],
+        optional_params={"max_tokens": 100},
+        litellm_params={},
+        headers={},
+    )
+
+    messages: Final = request["messages"]
+    assert isinstance(messages, list), request
+    assert messages[0]["content"][0]["cache_control"] == cache_control, request
