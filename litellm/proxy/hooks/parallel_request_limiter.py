@@ -637,7 +637,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             key_metadata: Final = get_litellm_metadata_from_kwargs(
                 kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             )
-            user_api_key: Final = _unless_session_key(key_metadata["user_api_key"], key_metadata)
+            user_api_key: Final = _unless_session_key(key_metadata["user_api_key"], key_metadata)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             user_api_key_user_id: Final = key_metadata.get("user_api_key_user_id", None)
             user_api_key_team_id: Final = key_metadata.get("user_api_key_team_id", None)
             user_api_key_model_max_budget: Final = key_metadata.get("user_api_key_model_max_budget", None)
@@ -836,7 +836,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             key_metadata: Final = get_litellm_metadata_from_kwargs(
                 kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             )
-            user_api_key: Final = _unless_session_key(key_metadata.get("user_api_key"), key_metadata)
+            user_api_key: Final = _unless_session_key(key_metadata.get("user_api_key"), key_metadata)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             self.print_verbose(f"user_api_key: [set={user_api_key is not None}]")
             if user_api_key is None:
                 return
