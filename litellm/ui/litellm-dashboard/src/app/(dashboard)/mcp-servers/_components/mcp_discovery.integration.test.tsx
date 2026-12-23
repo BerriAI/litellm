@@ -43,6 +43,7 @@ const defaultProps = {
   onCustomServer: vi.fn(),
   onInstalled: vi.fn(),
   existing: [],
+  accessGroups: ["support"],
   accessToken: "tok",
   canInstall: true,
 };
@@ -323,7 +324,11 @@ describe("MCPDiscovery", () => {
 
       expect(await screen.findByText("Installed")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Install Notion" })).not.toBeInTheDocument();
-      expect(installMCPServers).toHaveBeenCalledExactlyOnceWith("tok", { servers: ["notion"] });
+      expect(installMCPServers).toHaveBeenCalledExactlyOnceWith("tok", {
+        servers: ["notion"],
+        access_groups: [],
+        allow_all_keys: false,
+      });
       expect(defaultProps.onInstalled).toHaveBeenCalledOnce();
       expect(toast.success).toHaveBeenCalledExactlyOnceWith("Notion installed");
       expect(defaultProps.onClose).not.toHaveBeenCalled();
@@ -332,7 +337,7 @@ describe("MCPDiscovery", () => {
     it("shows a server already on the gateway as installed", async () => {
       render(<MCPDiscovery {...defaultProps} existing={[onGateway("notion")]} />);
 
-      expect(await screen.findByText("Installed")).toBeInTheDocument();
+      expect(await screen.findByText("Installed for admins")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Install Notion" })).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Install Linear" })).toBeEnabled();
     });
@@ -417,7 +422,7 @@ describe("MCPDiscovery", () => {
       expect(defaultProps.onInstalled).toHaveBeenCalledOnce();
 
       rerender(<MCPDiscovery {...defaultProps} existing={[onGateway("notion")]} />);
-      expect(screen.getByText("Installed")).toBeInTheDocument();
+      expect(screen.getByText("Installed for admins")).toBeInTheDocument();
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
 
@@ -479,6 +484,97 @@ describe("MCPDiscovery", () => {
       expect(screen.queryByRole("heading", { name: /One-click install|Needs setup first/ })).not.toBeInTheDocument();
       expect(screen.queryByRole("radio")).not.toBeInTheDocument();
       expect(screen.queryByText(/PROXY_BASE_URL is not set/)).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ["Everyone", { access_groups: [], allow_all_keys: true }],
+      ["Admins only", { access_groups: [], allow_all_keys: false }],
+    ])("installs for %s when that is chosen", async (choice, access) => {
+      vi.mocked(installMCPServers).mockResolvedValue(added("notion"));
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await screen.findByRole("radio", { name: choice }));
+      await userEvent.click(await install("Notion"));
+
+      expect(installMCPServers).toHaveBeenCalledExactlyOnceWith("tok", { servers: ["notion"], ...access });
+    });
+
+    it("puts the choice inside the one-click section", async () => {
+      render(<MCPDiscovery {...defaultProps} />);
+      await install("Notion");
+
+      const ready = within(section("One-click install"));
+      expect(ready.getByRole("radiogroup", { name: "Install for" })).toBeInTheDocument();
+      expect(within(section("Needs setup first")).queryByRole("radio")).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ["everyone", { allow_all_keys: true, mcp_access_groups: ["support"] }, "Installed for everyone"],
+      ["one group", { mcp_access_groups: ["support"] }, "Installed for 1 group"],
+      ["two groups", { mcp_access_groups: ["support", "sales"] }, "Installed for 2 groups"],
+      ["neither", { allow_all_keys: false, mcp_access_groups: [] }, "Installed for admins"],
+    ])("labels a server the gateway has opened to %s", async (_case, saved, label) => {
+      render(<MCPDiscovery {...defaultProps} existing={[onGateway("notion", saved)]} />);
+
+      expect(await screen.findByText(label)).toBeInTheDocument();
+      expect(screen.queryByText(/customer|support|sales/)).not.toBeInTheDocument();
+    });
+
+    it("says only Installed for a server the list does not hold yet", async () => {
+      vi.mocked(installMCPServers).mockResolvedValue(added("notion"));
+      const { rerender } = render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await screen.findByRole("radio", { name: "Everyone" }));
+      await userEvent.click(await install("Notion"));
+      expect(await screen.findByText("Installed")).toBeInTheDocument();
+
+      rerender(<MCPDiscovery {...defaultProps} existing={[onGateway("notion", { allow_all_keys: true })]} />);
+      expect(screen.getByText("Installed for everyone")).toBeInTheDocument();
+    });
+
+    it("leaves Set up usable while access groups are chosen with none named", async () => {
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await screen.findByRole("radio", { name: "MCP access groups" }));
+
+      expect(screen.getByRole("button", { name: "Install Notion" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Set up GitLab" })).toBeEnabled();
+    });
+
+    it("asks for a group before installing for access groups, and takes a typed one", async () => {
+      vi.mocked(installMCPServers).mockResolvedValue(added("notion"));
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await screen.findByRole("radio", { name: "MCP access groups" }));
+      expect(screen.getByRole("button", { name: "Install Notion" })).toBeDisabled();
+      await userEvent.type(screen.getByRole("combobox"), "new-team");
+      await userEvent.click(screen.getByRole("option", { name: /new-team/ }));
+      await userEvent.click(await install("Notion"));
+
+      expect(installMCPServers).toHaveBeenCalledExactlyOnceWith("tok", {
+        servers: ["notion"],
+        access_groups: ["new-team"],
+        allow_all_keys: false,
+      });
+    });
+
+    it("keeps the chosen groups when Escape reaches the closed group field", async () => {
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await screen.findByRole("radio", { name: "MCP access groups" }));
+      await userEvent.click(screen.getByRole("combobox", { name: "Choose or type MCP access groups" }));
+      await userEvent.click(await screen.findByRole("option", { name: "support" }));
+      await userEvent.keyboard("{Escape}");
+      await userEvent.keyboard("{Escape}");
+
+      expect(screen.getByLabelText("support")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Install Notion" })).toBeEnabled();
+    });
+
+    it.each([
+      [true, 0],
+      [false, 1],
+    ])("warns about sign-in only when PROXY_BASE_URL is set: %s", async (configured, warnings) => {
+      serves([notion], { proxy_base_url_configured: configured });
+      render(<MCPDiscovery {...defaultProps} />);
+      await install("Notion");
+
+      expect(screen.queryAllByText(/PROXY_BASE_URL is not set/)).toHaveLength(warnings);
     });
 
     it.each([

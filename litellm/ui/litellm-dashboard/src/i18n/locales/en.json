@@ -15621,7 +15621,15 @@
     "catalogInstall": {
       "adding": "Installing...",
       "requestFailed": "Could not confirm installation of {{servers}}. Check the server list and proxy logs before trying again.",
-      "addedServer": "{{server}} installed"
+      "addedServer": "{{server}} installed",
+      "access": {
+        "label": "Install for",
+        "admins": "Admins only",
+        "everyone": "Everyone",
+        "groups": "MCP access groups",
+        "groupsPlaceholder": "Choose or type MCP access groups"
+      },
+      "proxyUrlWarning": "PROXY_BASE_URL is not set on this proxy, so users may have to sign in again and again, and some vendors refuse sign-in. Set it to the HTTPS URL your users open."
     },
     "catalog": {
       "ready": "One-click install",
@@ -15637,7 +15645,11 @@
         "keys": "Needs keys or connection details",
         "command": "Runs a command on your gateway",
         "localhost": "Sign-in works only on a localhost gateway"
-      }
+      },
+      "addedForEveryone": "Installed for everyone",
+      "addedForAdmins": "Installed for admins",
+      "addedForGroups_one": "Installed for {{count}} group",
+      "addedForGroups_other": "Installed for {{count}} groups"
     }
   },
   "mcpTools": {
