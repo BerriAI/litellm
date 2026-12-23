@@ -1564,7 +1564,7 @@ def set_openrouter_api_key():
     if original_api_key is not None:
         os.environ["OPENROUTER_API_KEY"] = original_api_key
     else:
-        del os.environ["OPENROUTER_API_KEY"]
+        os.environ.pop("OPENROUTER_API_KEY", None)
 
 
 @pytest.mark.asyncio
@@ -3196,9 +3196,7 @@ def persistent_reasoning_routes(
     responses_route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
         content=_BRIDGED_RESPONSE_ANSWER, headers={"content-type": "application/json"}
     )
-    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
-        json=_OPENAI_CHAT_ANSWER
-    )
+    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(json=_OPENAI_CHAT_ANSWER)
     return responses_route, chat_route
 
 
@@ -3211,7 +3209,13 @@ def persistent_reasoning_routes(
         (
             {"tools": [_FUNCTION_TOOL]},
             [
-                {"type": "function", "name": "lookup", "parameters": {"type": "object"}, "strict": None, "description": None},
+                {
+                    "type": "function",
+                    "name": "lookup",
+                    "parameters": {"type": "object"},
+                    "strict": None,
+                    "description": None,
+                },
                 {"type": "clock"},
             ],
         ),
@@ -7121,7 +7125,6 @@ def test_stream_chunk_builder_thinking_blocks():
     assert response.choices[0].message.thinking_blocks is not None
 
 
-
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
 user_message = "Write a short poem about the sky"
@@ -9319,10 +9322,15 @@ def _set_or_clear_env(monkeypatch: pytest.MonkeyPatch, values: dict[str, str | N
     [
         ("hosted-vllm-scoped-key", None, "Bearer hosted-vllm-scoped-key"),
         ("hosted-vllm-scoped-key", "generic-openai-key", "Bearer hosted-vllm-scoped-key"),
-        (None, "generic-openai-key", "Bearer generic-openai-key"),
+        (None, "generic-openai-key", "Bearer fake-api-key"),
         (None, None, "Bearer fake-api-key"),
     ],
-    ids=["provider-key-alone", "provider-key-beats-generic", "generic-key-beats-placeholder", "placeholder-when-unset"],
+    ids=[
+        "provider-key-alone",
+        "provider-key-beats-generic",
+        "placeholder-not-the-openai-key",
+        "placeholder-when-unset",
+    ],
 )
 def test_speech_openai_compatible_sends_the_provider_scoped_key(
     respx_mock: respx.MockRouter,
@@ -9353,14 +9361,14 @@ def test_speech_openai_compatible_sends_the_provider_scoped_key(
         ({"ARK_API_KEY": "ark-value", "OPENAI_API_KEY": "openai-env-value"}, None, None, "Bearer ark-value"),
         ({"ARK_API_KEY": "ark-value", "VOLCENGINE_API_KEY": "volcengine-value"}, None, None, "Bearer volcengine-value"),
         ({"ARK_API_KEY": "ark-value"}, "global-value", None, "Bearer global-value"),
-        ({"ARK_API_KEY": "ark-value"}, None, "global-openai-value", "Bearer global-openai-value"),
+        ({"ARK_API_KEY": "ark-value"}, None, "global-openai-value", "Bearer ark-value"),
     ],
     ids=[
         "ark-key-alone",
         "ark-key-beats-openai-env-key",
         "volcengine-key-beats-ark-key",
         "global-api-key-beats-ark-key",
-        "global-openai-key-beats-ark-key",
+        "ark-key-beats-global-openai-key",
     ],
 )
 def test_volcengine_chat_sends_the_ark_key_validate_environment_accepts(
@@ -9593,7 +9601,7 @@ def test_speech_azure_ai_sends_the_provider_scoped_key_next_to_an_ad_token_tts_n
     assert route.calls.last.request.headers["api-key"] == "azure-ai-scoped-key"
 
 
-def test_speech_docker_model_runner_placeholder_does_not_beat_a_real_key(
+def test_speech_docker_model_runner_sends_its_placeholder_and_not_the_openai_key(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     _clear_global_tts_keys(monkeypatch)
@@ -9606,7 +9614,7 @@ def test_speech_docker_model_runner_placeholder_does_not_beat_a_real_key(
         model="docker_model_runner/tts-1", input="which key goes out", voice="alloy", api_base="https://dmr.internal/v1"
     )
 
-    assert route.calls.last.request.headers["authorization"] == "Bearer generic-openai-key"
+    assert route.calls.last.request.headers["authorization"] == "Bearer dummy-key"
 
 
 def test_speech_keeps_an_explicitly_passed_api_key_over_the_provider_scoped_one(
@@ -17363,3 +17371,571 @@ async def test_async_calls_ignore_the_callers_shared_session_for_providers_that_
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
     assert await _requests_sent_on_the_callers_shared_session(monkeypatch, model) == 0
+
+
+_CHAT_COMPLETION_BODY: Final = {
+    "id": "chatcmpl-own-key",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "some-model",
+    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "pong"}}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+def _clear_provider_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in tuple(os.environ):
+        if any(marker in name for marker in ("KEY", "TOKEN", "SECRET")):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "openai_key", None)
+
+
+@pytest.mark.parametrize("openai_key_source", ["env", "global"])
+@pytest.mark.parametrize(
+    "provider",
+    [
+        "ai21",
+        "ai21_chat",
+        "aiml",
+        "baseten",
+        "cerebras",
+        "clarifai",
+        "clf_ai_gateway",
+        "codestral",
+        "dashscope",
+        "deepinfra",
+        "empower",
+        "featherless_ai",
+        "friendliai",
+        "galadriel",
+        "github",
+        "hyperbolic",
+        "inception",
+        "lambda_ai",
+        "meta_llama",
+        "modelscope",
+        "moonshot",
+        "morph",
+        "nebius",
+        "novita",
+        "nscale",
+        "nvidia_nim",
+        "perplexity",
+        "qwen_ai_platform",
+        "qwencloud",
+        "sambanova",
+        "tencent",
+        "text-completion-inception",
+        "v0",
+        "vercel_ai_gateway",
+        "volcengine",
+        "wandb",
+        "zai",
+    ],
+)
+def test_openai_compatible_provider_without_its_own_key_never_receives_the_openai_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str, openai_key_source: str
+):
+    _clear_provider_credentials(monkeypatch)
+    if openai_key_source == "env":
+        monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    else:
+        monkeypatch.setattr(litellm, "openai_key", "openai-only-value")
+    route: Final = respx_mock.route().mock(return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY))
+
+    with pytest.raises(litellm.AuthenticationError) as raised:
+        litellm.completion(
+            model=f"{provider}/a.b.c",
+            messages=[{"role": "user", "content": "ping"}],
+            api_base="https://provider.internal/v1",
+        )
+
+    assert provider in str(raised.value)
+    assert route.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("provider", "sent_authorization"),
+    [
+        ("openai", "Bearer openai-only-value"),
+        ("custom_openai", "Bearer openai-only-value"),
+        ("litellm_proxy", "Bearer openai-only-value"),
+        ("xinference", "Bearer stub-xinference-key"),
+    ],
+)
+def test_openai_key_fallback_stays_on_openai_routes_and_xinference_keeps_its_stub(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str, sent_authorization: str
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    response: Final = litellm.completion(
+        model=f"{provider}/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+    )
+
+    assert response.choices[0].message.content == "pong"
+    assert route.calls.last.request.headers["authorization"] == sent_authorization
+
+
+def test_openai_compatible_provider_sends_its_own_key_when_the_openai_key_is_also_set(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("CEREBRAS_API_KEY", "cerebras-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model="cerebras/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+    )
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer cerebras-value"
+
+
+@pytest.mark.parametrize("openai_base_variable", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+@pytest.mark.parametrize(
+    "call_xinference",
+    [
+        lambda: litellm.completion(model="xinference/some-model", messages=[{"role": "user", "content": "ping"}]),
+        lambda: litellm.text_completion(model="xinference/some-model", prompt="ping"),
+        lambda: litellm.speech(model="xinference/some-model", input="ping", voice="alloy"),
+        lambda: litellm.transcription(
+            model="xinference/some-model", file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav")
+        ),
+    ],
+    ids=["chat", "text-completion", "speech", "transcription"],
+)
+def test_xinference_without_its_own_base_or_key_still_follows_the_openai_base_without_the_openai_key(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    call_xinference: Callable[[], object],
+    openai_base_variable: str,
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv(openai_base_variable, "https://shared-gateway.internal/v1")
+    route: Final = respx_mock.route(host="shared-gateway.internal").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    call_xinference()
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer stub-xinference-key"]]
+
+
+@pytest.mark.parametrize("key_source", ["api_key", "litellm.api_key", "XINFERENCE_API_KEY"])
+@pytest.mark.parametrize(
+    "call_xinference",
+    [
+        lambda **kwargs: litellm.completion(
+            model="xinference/some-model", messages=[{"role": "user", "content": "ping"}], **kwargs
+        ),
+        lambda **kwargs: litellm.text_completion(model="xinference/some-model", prompt="ping", **kwargs),
+        lambda **kwargs: litellm.speech(model="xinference/some-model", input="ping", voice="alloy", **kwargs),
+        lambda **kwargs: litellm.transcription(
+            model="xinference/some-model", file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav"), **kwargs
+        ),
+    ],
+    ids=["chat", "text-completion", "speech", "transcription"],
+)
+def test_xinference_key_from_any_source_never_follows_the_openai_base(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    call_xinference: Callable[..., object],
+    key_source: str,
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://shared-gateway.internal/v1")
+    if key_source == "litellm.api_key":
+        monkeypatch.setattr(litellm, "api_key", "xinference-only-value")
+    elif key_source == "XINFERENCE_API_KEY":
+        monkeypatch.setenv("XINFERENCE_API_KEY", "xinference-only-value")
+    openai_base_route: Final = respx_mock.route(host="shared-gateway.internal").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+    xinference_route: Final = respx_mock.route(host="127.0.0.1").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    call_xinference(**({"api_key": "xinference-only-value"} if key_source == "api_key" else {}))
+
+    assert openai_base_route.call_count == 0
+    assert [call.request.headers.get_list("authorization") for call in xinference_route.calls] == [
+        ["Bearer xinference-only-value"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("provider", "sent"),
+    [
+        ("nvidia_nim", ["Bearer first-caller-value", "Bearer second-caller-value"]),
+        ("publicai", ["Bearer second-caller-value"]),
+    ],
+)
+@pytest.mark.parametrize("second_spelling", ["Authorization", "AUTHORIZATION"])
+def test_two_spellings_of_the_caller_authorization_header_both_reach_a_provider_without_a_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str, sent: list[str], second_spelling: str
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model=f"{provider}/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+        extra_headers={"authorization": "Bearer first-caller-value", second_spelling: "Bearer second-caller-value"},
+    )
+
+    assert [sorted(call.request.headers.get_list("authorization")) for call in route.calls] == [sent]
+
+
+def test_xinference_key_goes_to_the_xinference_base_not_the_openai_one(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("XINFERENCE_API_KEY", "xinference-value")
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://openai.internal/v1")
+    openai_route: Final = respx_mock.route(host="openai.internal").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+    xinference_route: Final = respx_mock.post("https://xinference.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(model="xinference/some-model", messages=[{"role": "user", "content": "ping"}])
+
+    assert openai_route.call_count == 0
+    assert xinference_route.calls.last.request.headers["authorization"] == "Bearer xinference-value"
+
+
+@pytest.mark.parametrize("header_param", ["headers", "extra_headers"])
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_caller_authorization_header_replaces_the_openai_key_for_another_provider(
+    header_param: str, header_name: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model="cerebras/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+        **{header_param: {header_name: "Bearer caller-value"}},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+def test_lowercase_caller_authorization_header_still_replaces_the_own_key_of_a_json_provider(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("PUBLICAI_API_KEY", "publicai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model="publicai/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+        extra_headers={"authorization": "Bearer caller-value"},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+def test_text_completion_keeps_sending_the_provider_key_next_to_a_lowercase_caller_authorization_header(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("TOGETHERAI_API_KEY", "together-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "pong", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.text_completion(
+        model="together_ai/some-model",
+        prompt="ping",
+        api_base="https://provider.internal/v1",
+        headers={"authorization": "Bearer caller-value"},
+    )
+
+    assert [sorted(call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ["Bearer caller-value", "Bearer together-only-value"]
+    ]
+
+
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_caller_authorization_header_replaces_the_openai_key_for_another_provider_text_completion(
+    header_name: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "pong", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.text_completion(
+        model="together_ai/some-model",
+        prompt="ping",
+        api_base="https://provider.internal/v1",
+        headers={header_name: "Bearer caller-value"},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+def test_inception_fim_with_only_a_caller_authorization_header_never_receives_the_openai_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.route().mock(return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY))
+
+    with pytest.raises(litellm.AuthenticationError):
+        litellm.completion(
+            model="text-completion-inception/some-model",
+            messages=[{"role": "user", "content": "ping"}],
+            api_base="https://provider.internal/v1",
+            headers={"Authorization": "Bearer caller-value"},
+        )
+
+    assert route.call_count == 0
+
+
+def test_inception_fim_on_a_caller_base_still_sends_the_global_litellm_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setattr(litellm, "api_key", "global-litellm-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/fim/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "pong", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.completion(
+        model="text-completion-inception/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer global-litellm-value"]]
+
+
+def test_xinference_chat_honors_the_global_api_base(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    monkeypatch.setattr(litellm, "api_base", "https://global.internal/v1")
+    route: Final = respx_mock.post("https://global.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(model="xinference/some-model", messages=[{"role": "user", "content": "ping"}])
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer stub-xinference-key"
+
+
+_PROVIDERS_THAT_BORROWED_THE_OPENAI_KEY_OUTSIDE_CHAT: Final = (
+    "cerebras",
+    "fireworks_ai",
+    "nebius",
+    "nvidia_nim",
+    "sambanova",
+    "together_ai",
+    "wandb",
+)
+
+
+def _embed(model: str) -> object:
+    return litellm.embedding(model=model, input=["ping"], api_base="https://provider.internal/v1")
+
+
+def _speak(model: str) -> object:
+    return litellm.speech(model=model, input="ping", voice="alloy", api_base="https://provider.internal/v1")
+
+
+def _transcribe(model: str) -> object:
+    return litellm.transcription(
+        model=model,
+        file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav"),
+        api_base="https://provider.internal/v1",
+    )
+
+
+_NON_CHAT_CALLS: Final = {"embedding": _embed, "speech": _speak, "transcription": _transcribe}
+_NON_CHAT_RESPONSES: Final = {
+    "embedding": httpx.Response(
+        200,
+        json={
+            "object": "list",
+            "model": "some-model",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        },
+    ),
+    "speech": httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/mpeg"}),
+    "transcription": httpx.Response(200, json={"text": "pong"}),
+}
+_NON_CHAT_PROVIDERS: Final = {
+    "embedding": ("azure_ai", "fireworks_ai", "mistral", "nebius", "nvidia_nim", "together_ai", "wandb"),
+    "speech": (*_PROVIDERS_THAT_BORROWED_THE_OPENAI_KEY_OUTSIDE_CHAT, "groq", "deepseek", "xai", "volcengine"),
+    "transcription": (*_PROVIDERS_THAT_BORROWED_THE_OPENAI_KEY_OUTSIDE_CHAT, "groq", "deepseek", "dashscope"),
+}
+
+
+def _endpoint_provider_pairs() -> Iterator[tuple[str, str]]:
+    for endpoint, providers in _NON_CHAT_PROVIDERS.items():
+        yield from ((endpoint, provider) for provider in providers)
+
+
+def _endpoint_route_authorizations() -> Iterator[tuple[str, str, str]]:
+    for endpoint in _NON_CHAT_PROVIDERS:
+        yield (endpoint, "openai", "Bearer openai-only-value")
+        yield (endpoint, "litellm_proxy", "Bearer openai-only-value")
+        yield (endpoint, "xinference", "Bearer stub-xinference-key")
+
+
+@pytest.mark.parametrize("openai_key_source", ["env", "global"])
+@pytest.mark.parametrize(
+    ("endpoint", "provider"),
+    list(_endpoint_provider_pairs()),
+)
+def test_provider_without_its_own_key_never_receives_the_openai_key_outside_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, endpoint: str, provider: str, openai_key_source: str
+):
+    _clear_provider_credentials(monkeypatch)
+    if openai_key_source == "env":
+        monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    else:
+        monkeypatch.setattr(litellm, "openai_key", "openai-only-value")
+    route: Final = respx_mock.route().mock(return_value=_NON_CHAT_RESPONSES[endpoint])
+
+    with pytest.raises(litellm.AuthenticationError) as raised:
+        _NON_CHAT_CALLS[endpoint](f"{provider}/a.b.c")
+
+    assert provider in str(raised.value)
+    assert route.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "provider", "sent_authorization"),
+    list(_endpoint_route_authorizations()),
+)
+def test_openai_routes_keep_the_openai_key_and_xinference_keeps_its_stub_outside_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, endpoint: str, provider: str, sent_authorization: str
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=_NON_CHAT_RESPONSES[endpoint])
+
+    _NON_CHAT_CALLS[endpoint](f"{provider}/some-model")
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [[sent_authorization]]
+
+
+@pytest.mark.parametrize(
+    "call_xinference",
+    [
+        lambda: litellm.embedding(model="xinference/some-model", input=["ping"]),
+        lambda: litellm.speech(model="xinference/some-model", input="ping", voice="alloy"),
+        lambda: litellm.transcription(
+            model="xinference/some-model", file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav")
+        ),
+    ],
+    ids=["embedding", "speech", "transcription"],
+)
+def test_xinference_key_only_goes_to_the_xinference_base_outside_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, call_xinference: Callable[[], object], request
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("XINFERENCE_API_KEY", "xinference-only-value")
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    route: Final = respx_mock.route().mock(return_value=_NON_CHAT_RESPONSES[request.node.callspec.id])
+
+    call_xinference()
+
+    assert [(call.request.url.host, call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ("xinference.internal", ["Bearer xinference-only-value"])
+    ]
+
+
+@pytest.mark.parametrize("endpoint", ["embedding", "speech", "transcription"])
+def test_provider_sends_its_own_key_outside_chat_when_the_openai_key_is_also_set(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, endpoint: str
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-only-value")
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=_NON_CHAT_RESPONSES[endpoint])
+
+    _NON_CHAT_CALLS[endpoint]("fireworks_ai/some-model")
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer fireworks-only-value"]]
+
+
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_caller_authorization_header_replaces_the_openai_key_on_another_provider_embedding(
+    header_name: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=_NON_CHAT_RESPONSES["embedding"])
+
+    litellm.embedding(
+        model="together_ai/some-model",
+        input=["ping"],
+        api_base="https://provider.internal/v1",
+        headers={header_name: "Bearer caller-value"},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]

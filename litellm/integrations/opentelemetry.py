@@ -14,6 +14,7 @@ from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm._internal_context import nested_failure_spares_request_span
 from litellm._logging import verbose_logger
 from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, KUBERNETES_POD_ROUTING_KEY
 from litellm.integrations._types.open_inference import (
@@ -35,8 +36,9 @@ from litellm.integrations.otel.mappers.utils import MessageToolCall, drop_none
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.db_endpoint import db_span_attributes
 from litellm.integrations.otel.model.metadata import flatten_metadata
-from litellm.integrations.otel.model.semconv import LiteLLM, Metric
+from litellm.integrations.otel.model.semconv import LiteLLM, Metric, MetricBuckets
 from litellm.integrations.otel.model.utils import as_str
+from litellm.integrations.otel.plumbing.histograms import create_histogram
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
 from litellm.integrations.otel.routing import routed_model_name, routing_decision_attributes
 from litellm.litellm_core_utils.batch_utils import defers_batch_cost
@@ -870,35 +872,47 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         meter: Final = require_attributes(meter_provider, _MeterSource, "get_meter").get_meter(__name__)
 
-        self._operation_duration_histogram = meter.create_histogram(
+        self._operation_duration_histogram = create_histogram(
+            meter,
             name=Metric.OPERATION_DURATION,
             description="GenAI operation duration",
             unit="s",
+            boundaries=MetricBuckets.OPERATION_DURATION,
         )
-        self._token_usage_histogram = meter.create_histogram(
+        self._token_usage_histogram = create_histogram(
+            meter,
             name=Metric.TOKEN_USAGE,
             description="GenAI token usage",
             unit="{token}",
+            boundaries=MetricBuckets.TOKEN_USAGE,
         )
-        self._cost_histogram = meter.create_histogram(
+        self._cost_histogram = create_histogram(
+            meter,
             name=Metric.TOKEN_COST,
             description="GenAI request cost",
             unit="USD",
+            boundaries=MetricBuckets.TOKEN_COST,
         )
-        self._time_to_first_token_histogram = meter.create_histogram(
+        self._time_to_first_token_histogram = create_histogram(
+            meter,
             name=Metric.TIME_TO_FIRST_TOKEN,
             description="Time to first token for streaming requests",
             unit="s",
+            boundaries=MetricBuckets.TIME_TO_FIRST_TOKEN,
         )
-        self._time_per_output_token_histogram = meter.create_histogram(
+        self._time_per_output_token_histogram = create_histogram(
+            meter,
             name=Metric.TIME_PER_OUTPUT_TOKEN,
             description="Average time per output token (generation time / completion tokens)",
             unit="s",
+            boundaries=MetricBuckets.TIME_PER_OUTPUT_TOKEN,
         )
-        self._response_duration_histogram = meter.create_histogram(
+        self._response_duration_histogram = create_histogram(
+            meter,
             name=Metric.RESPONSE_DURATION,
             description="Total LLM API generation time (excludes LiteLLM overhead)",
             unit="s",
+            boundaries=MetricBuckets.RESPONSE_DURATION,
         )
 
     def _init_logs(self, logger_provider: object) -> None:
@@ -1116,7 +1130,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         from opentelemetry.trace import Status, StatusCode
 
         parent_otel_span: Final = user_api_key_dict.parent_otel_span
-        if parent_otel_span is not None:
+        if parent_otel_span is not None and not nested_failure_spares_request_span():
             # Stamp team attributes onto the SERVER (root) span too, so the
             # trace root is team-filterable on the failure path like the
             # child exception span below.
@@ -2465,15 +2479,18 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             # Note: parent_otel_span is guaranteed to be not None here
             if parent_otel_span is not None and parent_otel_span.is_recording():
                 self.set_attributes(parent_otel_span, kwargs, response_obj)
-                self._set_failure_usage_attributes(parent_otel_span, failure_kwargs)
-                parent_error_message: Final = self._record_exception_on_span(span=parent_otel_span, kwargs=kwargs)
-                parent_otel_span.set_status(Status(StatusCode.ERROR, parent_error_message))
+                if not nested_failure_spares_request_span():
+                    self._set_failure_usage_attributes(parent_otel_span, failure_kwargs)
+                    parent_error_message: Final = self._record_exception_on_span(span=parent_otel_span, kwargs=kwargs)
+                    parent_otel_span.set_status(Status(StatusCode.ERROR, parent_error_message))
 
         # Create span for guardrail information — ensure proper parenting (Issue #5)
         guardrail_ctx: Final = self._resolve_guardrail_context(
             span=span, parent_span=parent_otel_span, fallback_ctx=_parent_context
         )
         self._create_guardrail_span(kwargs=kwargs, context=guardrail_ctx)
+        if nested_failure_spares_request_span():
+            return
 
         # Do NOT end parent span - it should be managed by its creator
         # External spans (from Langfuse, user code, HTTP headers, global context) must not be closed by LiteLLM
@@ -2690,7 +2707,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     LangfuseOtelLogger,
                 )
 
-                LangfuseOtelLogger.set_langfuse_otel_attributes(span, kwargs, response_obj)
+                LangfuseOtelLogger.set_langfuse_otel_attributes(
+                    span, kwargs, response_obj, capture_decision_answers=self._capture_in_span()
+                )
                 return
             elif self.callback_name == "weave_otel":
                 from litellm.integrations.weave.weave_otel import (

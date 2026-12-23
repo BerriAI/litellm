@@ -215,6 +215,13 @@ _BUILD: Final = {"id": "build", "auth_type": "basic", "auth_value": "token-1"}
 _OTHER: Final = {"id": "other", "auth_type": "basic", "auth_value": "token-2"}
 
 
+@pytest.mark.parametrize("field", ["client_id", "client_secret"])
+def test_whitespace_is_preserved_by_shared_credential_validation(field: str) -> None:
+    profiles: Final = parse_auth_profiles("tickets", [{**_OAUTH, field: " "}])
+    assert isinstance(profiles, tuple)
+    assert profile_credentials_error("tickets", profiles) is None
+
+
 @pytest.mark.parametrize(
     "changed",
     (

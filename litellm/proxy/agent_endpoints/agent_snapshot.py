@@ -96,6 +96,7 @@ class AgentSnapshot:
     """An agent's configuration, deeply immutable and compared by canonical JSON. It prints no values, since some are credentials.
 
     Permissions, access groups and identity are left out on purpose: restoring an old version must not bring back access that was taken away.
+    A new field records every agent once more at its next save, unless ``normalized`` makes its empty value equal to none.
     """
 
     agent_name: str
@@ -172,13 +173,13 @@ def same_configuration(left: AgentSnapshot, right: AgentSnapshot) -> bool:
     return canonical_json_bytes(left.normalized()) == canonical_json_bytes(right.normalized())
 
 
-def configured_history_key() -> str | None:
+def _configured_history_key() -> str | None:
     key: Final = getenv("LITELLM_SALT_KEY") if fips_mode_active() else _enc.get_salt_key()
     return key if isinstance(key, str) and key.strip() else None
 
 
 def _usable_key(signing_key: str | None) -> str:
-    key: Final = configured_history_key() if signing_key is None else signing_key
+    key: Final = _configured_history_key() if signing_key is None else signing_key
     if not isinstance(key, str) or not key.strip():
         raise HistoryKeyUnavailable("Encryption key is unavailable.")
     return key

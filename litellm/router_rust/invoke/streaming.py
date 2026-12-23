@@ -947,8 +947,17 @@ def _first_choice_delta(chunk: object) -> object:
     return getattr(choices[0], "delta", None)  # pyright: ignore[reportUnknownArgumentType]  # a chunk choice
 
 
+def _chunk_choices(chunk: object) -> Sequence[object]:
+    choices: Final[object] = getattr(chunk, "choices", None)
+    return choices if isinstance(choices, Sequence) else ()  # pyright: ignore[reportUnknownVariableType]  # a chunk's choices
+
+
+def _choice_shows_output(choice: object) -> bool:
+    return _delta_has_content(getattr(choice, "delta", None)) or bool(getattr(choice, "finish_reason", None))
+
+
 def _stream_chunks_have_generated_content(chunks: Sequence[object]) -> bool:
-    return any(_delta_has_content(_first_choice_delta(chunk)) for chunk in chunks)
+    return any(_choice_shows_output(choice) for choice in itertools.chain.from_iterable(map(_chunk_choices, chunks)))
 
 
 def _raise_original_mid_stream_error(e: MidStreamFallbackError) -> NoReturn:
