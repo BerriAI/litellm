@@ -838,7 +838,8 @@ class TestCopilotModelSync:
 
     @staticmethod
     def _providers_file(home):
-        return json.loads((home / "litellm-providers.json").read_text())
+        (path,) = home.glob("litellm-providers-*.json")
+        return json.loads(path.read_text())
 
     def test_the_picker_file_lists_the_chat_models_and_the_launch_starts_on_the_first(self, tmp_path):
         captured = {}
@@ -850,12 +851,9 @@ class TestCopilotModelSync:
             os_name="posix",
         )
 
+        (path,) = tmp_path.glob("litellm-providers-*.json")
         assert result == ModelSyncLaunch(
-            {
-                "COPILOT_PROVIDERS_CONFIG": str(tmp_path / "litellm-providers.json"),
-                "COPILOT_MODEL": "litellm/first-chat",
-            },
-            (),
+            {"COPILOT_PROVIDERS_CONFIG": str(path), "COPILOT_MODEL": "litellm/first-chat"}, ()
         )
         assert self._providers_file(tmp_path) == {
             "providers": [
@@ -885,7 +883,26 @@ class TestCopilotModelSync:
         )
 
         assert isinstance(result, ModelSyncLaunch)
-        assert key not in (tmp_path / "litellm-providers.json").read_text()
+        assert key not in Path(result.env["COPILOT_PROVIDERS_CONFIG"]).read_text()
+
+    def test_a_launch_against_another_proxy_leaves_the_first_sessions_file_alone(self, tmp_path):
+        first, second = (
+            copilot_model_sync_env(
+                {"COPILOT_HOME": str(tmp_path)},
+                base_url,
+                "<API_KEY>",
+                get=lambda *a, **k: _FakeResponse(200, self._CHAT_LISTING),
+                os_name="posix",
+            )
+            for base_url in ("http://proxy-one:4000", "http://proxy-two:4000")
+        )
+
+        assert isinstance(first, ModelSyncLaunch) and isinstance(second, ModelSyncLaunch)
+        read_by_session = [
+            json.loads(Path(launch.env["COPILOT_PROVIDERS_CONFIG"]).read_text())["providers"][0]["baseUrl"]
+            for launch in (first, second)
+        ]
+        assert read_by_session == ["http://proxy-one:4000/v1", "http://proxy-two:4000/v1"]
 
     def test_the_picker_file_defaults_to_the_copilot_folder_in_the_home_directory(self, tmp_path):
         result = copilot_model_sync_env(
@@ -898,8 +915,9 @@ class TestCopilotModelSync:
         )
 
         assert isinstance(result, ModelSyncLaunch)
-        assert result.env["COPILOT_PROVIDERS_CONFIG"] == str(tmp_path / ".copilot" / "litellm-providers.json")
-        assert (tmp_path / ".copilot" / "litellm-providers.json").is_file()
+        path = Path(result.env["COPILOT_PROVIDERS_CONFIG"])
+        assert path.parent == tmp_path / ".copilot"
+        assert path.is_file()
 
     def test_the_unrestricted_access_label_is_never_the_starting_model(self, tmp_path):
         listing = self._listing(
@@ -984,7 +1002,13 @@ class TestCopilotModelSync:
         result = self._sync(tmp_path, self._CHAT_LISTING, env=env, args=("--model", "second-chat"), os_name=os_name)
 
         assert result == {"COPILOT_MODEL": "first-chat"}
-        assert not (tmp_path / "litellm-providers.json").exists()
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_key_command_the_launch_discards_does_not_cost_the_picker(self, tmp_path):
+        result = self._sync(tmp_path, self._CHAT_LISTING, env={"COPILOT_PROVIDER_API_KEY_COMMAND": "print-my-key"})
+
+        assert isinstance(result, ModelSyncLaunch)
+        assert result.env["COPILOT_MODEL"] == "litellm/first-chat"
 
     def test_an_exported_model_on_the_environment_provider_is_kept_without_asking_the_proxy(self):
         def boom(*a, **k):
@@ -993,13 +1017,21 @@ class TestCopilotModelSync:
         env = {"COPILOT_MODEL": "mine", "COPILOT_PROVIDER_WIRE_API": "responses"}
         assert copilot_model_sync_env(env, "http://localhost:4000", "<API_KEY>", get=boom, os_name="posix") == {}
 
-    def test_a_picker_file_that_cannot_be_written_is_reported_not_raised(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("env", "starting_model"),
+        [({}, "first-chat"), ({"COPILOT_MODEL": "second-chat"}, "second-chat")],
+        ids=["first_listed", "exported"],
+    )
+    def test_a_picker_file_that_cannot_be_written_still_starts_on_the_proxys_own_model_name(
+        self, tmp_path, env, starting_model
+    ):
         blocker = tmp_path / "not-a-folder"
         blocker.write_text("")
-        result = self._sync(blocker, self._CHAT_LISTING)
+        result = self._sync(blocker, self._CHAT_LISTING, env=env)
 
         assert isinstance(result, ModelSyncSkipped)
         assert "could not write" in result.reason
+        assert result.env == {"COPILOT_MODEL": starting_model}
 
     def test_a_key_with_no_chat_model_is_reported(self, tmp_path):
         result = self._sync(tmp_path, self._listing({"id": "embed", "object": "model", "mode": "embedding"}))
@@ -1976,7 +2008,7 @@ class TestRunAgent:
                 "COPILOT_PROVIDER_BASE_URL": "http://localhost:4000/v1",
                 "COPILOT_PROVIDER_API_KEY": "<API_KEY>",
                 "COPILOT_PROVIDER_BEARER_TOKEN": "<API_KEY>",
-                "COPILOT_PROVIDERS_CONFIG": str(tmp_path / "litellm-providers.json"),
+                "COPILOT_PROVIDERS_CONFIG": str(next(tmp_path.glob("litellm-providers-*.json"))),
                 "COPILOT_MODEL": "litellm/proxy-model",
             },
         }
@@ -2069,6 +2101,22 @@ class TestRunAgent:
         assert calls["env"]["OPENAI_BASE_URL"] == "http://localhost:4000/v1"
         assert "OPENCODE_CONFIG_CONTENT" not in calls["env"]
         assert "proxy said no" in calls["warned"]
+
+    def test_a_skipped_sync_still_hands_over_the_starting_model_it_found(self):
+        calls = {}
+        run_agent(
+            "http://localhost:4000",
+            "<API_KEY>",
+            ["copilot"],
+            base_env={},
+            sync_models=lambda *a: ModelSyncSkipped("could not write", {"COPILOT_MODEL": "first-chat"}),
+            warn=lambda message: calls.setdefault("warned", message),
+            which=lambda name: "/usr/local/bin/copilot",
+            verify=lambda *a: None,
+            launcher=lambda p, a, e: calls.update(env=dict(e)),
+        )
+        assert calls["env"]["COPILOT_MODEL"] == "first-chat"
+        assert "could not write" in calls["warned"]
 
     def test_non_opencode_agent_is_not_warned_about_model_sync(self):
         warnings = []

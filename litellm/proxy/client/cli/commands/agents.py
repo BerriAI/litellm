@@ -8,7 +8,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -91,7 +91,7 @@ COPILOT_HOME_ENV: Final = "COPILOT_HOME"
 COPILOT_PROVIDERS_CONFIG_ENV: Final = "COPILOT_PROVIDERS_CONFIG"
 COPILOT_PROVIDER_ENV_PREFIX: Final = "COPILOT_PROVIDER_"
 COPILOT_PROVIDER_NAME: Final = "litellm"
-COPILOT_PROVIDERS_FILENAME: Final = "litellm-providers.json"
+COPILOT_PROVIDERS_FILE_PREFIX: Final = "litellm-providers-"
 COPILOT_MODEL_FLAG: Final = "--model"
 COPILOT_PROVIDER_ANTHROPIC: Final = "anthropic"
 COPILOT_PROVIDER_OPENAI: Final = "openai"
@@ -578,7 +578,10 @@ _NO_EXTRA_ENV: Final[Mapping[str, str]] = MappingProxyType({})
 
 @dataclass(frozen=True, slots=True)
 class ModelSyncSkipped:
+    """Why the model list was not synced, plus any env the launch still needs without it."""
+
     reason: str
+    env: Mapping[str, str] = field(default_factory=lambda: _NO_EXTRA_ENV)
 
 
 @dataclass(frozen=True, slots=True)
@@ -960,10 +963,11 @@ _COPILOT_MODEL_PREFIX: Final = COPILOT_PROVIDER_NAME + "/"
 _COPILOT_MODEL_FLAG_WITH_VALUE: Final = COPILOT_MODEL_FLAG + "="
 
 
-def copilot_providers_path(env: Mapping[str, str], *, home: Callable[[], Path] = Path.home) -> Path:
+def copilot_providers_path(env: Mapping[str, str], config: str, *, home: Callable[[], Path] = Path.home) -> Path:
+    """Named from its contents, so a launch against another proxy or key never rewrites a file a session reads."""
     override: Final = env.get(COPILOT_HOME_ENV)
     root: Final = Path(override) if override else home() / ".copilot"
-    return root / COPILOT_PROVIDERS_FILENAME
+    return root / f"{COPILOT_PROVIDERS_FILE_PREFIX}{hashlib.sha256(config.encode()).hexdigest()[:16]}.json"
 
 
 def copilot_providers_config(base_url: str, models: Sequence[ListedModel]) -> str:
@@ -1044,7 +1048,10 @@ def copilot_model_sync_env(
     is set, unless COPILOT_MODEL already names one.
     """
     pinned: Final = base_env.get(COPILOT_MODEL_ENV)
-    tuned_by_env: Final = any(name.startswith(COPILOT_PROVIDER_ENV_PREFIX) for name in base_env)
+    tuned_by_env: Final = any(
+        name.startswith(COPILOT_PROVIDER_ENV_PREFIX) and name not in _COPILOT_SETTINGS_THAT_OUTRANK_THE_PROXY
+        for name in base_env
+    )
     on_env_provider: Final = os_name == "nt" or tuned_by_env
     if on_env_provider and pinned is not None:
         return _NO_EXTRA_ENV
@@ -1062,13 +1069,14 @@ def copilot_model_sync_env(
         _copilot_provider_model(name, listed).removeprefix(_COPILOT_MODEL_PREFIX) for name in named
     )
     unlisted: Final = tuple(ListedModel(id=model_id) for model_id in named_ids if model_id not in listed)
-    path: Final = copilot_providers_path(base_env, home=home)
+    starting_model: Final = pinned if pinned is not None else chat_models[0].id
+    config: Final = copilot_providers_config(base_url, (*chat_models, *unlisted))
+    path: Final = copilot_providers_path(base_env, config, home=home)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        _replace_file(path, copilot_providers_config(base_url, (*chat_models, *unlisted)))
+        _replace_file(path, config)
     except OSError as e:
-        return ModelSyncSkipped(f"could not write {path}: {e}")
-    starting_model: Final = pinned if pinned is not None else chat_models[0].id
+        return ModelSyncSkipped(f"could not write {path}: {e}", MappingProxyType({COPILOT_MODEL_ENV: starting_model}))
     return ModelSyncLaunch(
         MappingProxyType(
             {
@@ -1460,7 +1468,7 @@ def _restore_controlling_terminal() -> None:
 
 
 def _synced_env(synced: ModelSyncResult) -> Mapping[str, str]:
-    if isinstance(synced, ModelSyncLaunch):
+    if isinstance(synced, ModelSyncLaunch | ModelSyncSkipped):
         return synced.env
     return synced if isinstance(synced, Mapping) else _NO_EXTRA_ENV
 
