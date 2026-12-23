@@ -657,25 +657,13 @@ class GuardrailRegistry:
                 "litellm_params": litellm_params,
                 "guardrail_info": guardrail_info,
             }
-            not_found: Final = f"Guardrail not found, passed guardrail_id={guardrail_id}"
-            if expected_updated_at is not None:
-                writer: Final = _guardrail_table(prisma_client, use_writer=True)
-                updated_guardrail = await writer.update(
-                    where={"guardrail_id": guardrail_id, "updated_at": expected_updated_at},
-                    data={**fields, "updated_at": _version_after(expected_updated_at)},
-                )
-                if updated_guardrail is None:
-                    if await writer.find_unique(where={"guardrail_id": guardrail_id}) is None:
-                        raise GuardrailNotFoundError(f"Error updating guardrail in DB: {not_found}")
-                    raise GuardrailChangedMeanwhileError
-            else:
-                saved_at: Final = _version_now()
-                updated_guardrail = await _guardrail_table(prisma_client).update(
-                    where={"guardrail_id": guardrail_id, "updated_at": {"lt": saved_at}},
-                    data={**fields, "updated_at": saved_at},
-                ) or await self._save_over_same_millisecond(guardrail_id, fields, prisma_client)
-                if updated_guardrail is None:
-                    raise ValueError(not_found)
+            updated_guardrail: Final = await (
+                self._save_over_version_read(guardrail_id, fields, prisma_client, expected_updated_at)
+                if expected_updated_at is not None
+                else self._save_over_any_version(guardrail_id, fields, prisma_client)
+            )
+            if updated_guardrail is None:
+                raise ValueError(f"Guardrail not found, passed guardrail_id={guardrail_id}")
             return guardrail_from_db_row(updated_guardrail)
         except (GuardrailChangedMeanwhileError, GuardrailNotFoundError):
             raise
@@ -683,21 +671,45 @@ class GuardrailRegistry:
             raise Exception(f"Error updating guardrail in DB: {e}")
 
     @staticmethod
-    async def _save_over_same_millisecond(
+    async def _save_over_version_read(
+        guardrail_id: str, fields: Mapping[str, object], prisma_client: PrismaClient, read_at: object
+    ) -> "prisma_models.LiteLLM_GuardrailsTable":
+        table: Final = _guardrail_table(prisma_client, use_writer=True)
+        saved: Final = await table.update(
+            where={"guardrail_id": guardrail_id, "updated_at": read_at},
+            data={**fields, "updated_at": _version_after(read_at)},
+        )
+        if saved is not None:
+            return saved
+        if await table.find_unique(where={"guardrail_id": guardrail_id}) is None:
+            raise GuardrailNotFoundError(
+                f"Error updating guardrail in DB: Guardrail not found, passed guardrail_id={guardrail_id}"
+            )
+        raise GuardrailChangedMeanwhileError
+
+    @staticmethod
+    async def _save_over_any_version(
         guardrail_id: str, fields: Mapping[str, object], prisma_client: PrismaClient
     ) -> "prisma_models.LiteLLM_GuardrailsTable | None":
-        """Saves a row whose stored version is not behind this clock, one step after it. None when it is gone."""
+        """Saves whatever is stored at a version later than it, so a version read before this save stops matching."""
+        saved_at: Final = _version_now()
+        saved: Final = await _guardrail_table(prisma_client).update(
+            where={"guardrail_id": guardrail_id, "updated_at": {"lt": saved_at}},
+            data={**fields, "updated_at": saved_at},
+        )
+        if saved is not None:
+            return saved
         table: Final = _guardrail_table(prisma_client, use_writer=True)
         for _ in range(_SAME_MILLISECOND_ATTEMPTS):
             stored = await table.find_unique(where={"guardrail_id": guardrail_id})
             if stored is None:
                 return None
-            saved = await table.update(
+            moved_on = await table.update(
                 where={"guardrail_id": guardrail_id, "updated_at": stored.updated_at},
                 data={**fields, "updated_at": _version_after(stored.updated_at)},
             )
-            if saved is not None:
-                return saved
+            if moved_on is not None:
+                return moved_on
         return await table.update(where={"guardrail_id": guardrail_id}, data={**fields, "updated_at": _version_now()})
 
     @staticmethod

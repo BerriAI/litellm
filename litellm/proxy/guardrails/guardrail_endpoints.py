@@ -1585,6 +1585,16 @@ async def reject_guardrail_submission(
         raise HTTPException(status_code=500, detail=_reason(e, user_api_key_dict))
 
 
+def _refused_conditional_save(
+    refusal: GuardrailChangedMeanwhileError | GuardrailNotFoundError, guardrail_id: str
+) -> HTTPException:
+    if isinstance(refusal, GuardrailNotFoundError):
+        return HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
+    return HTTPException(
+        status_code=409, detail="This guardrail changed while you were editing it. Reload it and try again."
+    )
+
+
 @router.patch(
     "/guardrails/{guardrail_id}",
     tags=["Guardrails"],
@@ -1829,12 +1839,8 @@ async def patch_guardrail(
             after=result,
         )
         return _written_guardrail(result, user_api_key_dict)
-    except GuardrailChangedMeanwhileError:
-        raise HTTPException(
-            status_code=409, detail="This guardrail changed while you were editing it. Reload it and try again."
-        )
-    except GuardrailNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
+    except (GuardrailChangedMeanwhileError, GuardrailNotFoundError) as exc:
+        raise _refused_conditional_save(exc, guardrail_id)
     except MountedGuardrailError as exc:
         raise HTTPException(
             status_code=422,
