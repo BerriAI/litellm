@@ -1774,6 +1774,7 @@ async def test_get_tools_for_single_server():
             proxy_logging_obj=ANY,
             record_listing=False,
             use_tool_list_cache=True,
+            register_tool_names=True,
         )
 
         # Verify the result

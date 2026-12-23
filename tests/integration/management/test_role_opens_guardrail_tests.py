@@ -9,6 +9,7 @@ import yaml
 from integration._support.client import Gateway, Scenario, object_value
 from integration._support.database import write_rows
 from integration._support.process import OwnedState, owned_proxy
+from integration._support.sign_in import signed_in
 from integration._support.wire import Reply, wire_server
 from pydantic import JsonValue
 
@@ -97,7 +98,7 @@ def test_guardrail_test_opens_the_two_test_routes_until_the_role_is_removed(
     with wire_server(lambda _: Reply(body=b'{"action": "NONE"}')) as vendor:
         guardrail: Final = _team_guardrail(scenario, first, vendor.url)
         user_id: Final = scenario.user(user_role=user_role)
-        key: Final = scenario.key(user_id=user_id)
+        key: Final = signed_in(first, scenario, user_id)
         limited: Final = tuple(
             scenario.key(user_id=user_id, allowed_routes=routes)
             for routes in (["llm_api_routes"], ["/guardrails/apply_guardrail"])

@@ -7128,6 +7128,10 @@ def test_completion_cost_logs_cache_and_reasoning_breakdown_for_custom_pricing()
     assert logging_obj.cost_breakdown["cache_read_cost"] == pytest.approx(800 * 1e-7)
     assert logging_obj.cost_breakdown["cache_creation_cost"] == pytest.approx(100 * 1.25e-6)
     assert logging_obj.cost_breakdown["reasoning_cost"] == pytest.approx(200 * 2e-6)
+    assert logging_obj.cost_breakdown["input_cost"] == pytest.approx(100 * 1e-6 + 800 * 1e-7 + 100 * 1.25e-6), (
+        "input_cost carries the cache read and cache write costs, so adding them to it double counts"
+    )
+    assert logging_obj.cost_breakdown["input_cost"] + logging_obj.cost_breakdown["output_cost"] == pytest.approx(total)
     assert total == pytest.approx(100 * 1e-6 + 800 * 1e-7 + 100 * 1.25e-6 + 500 * 2e-6)
 
 

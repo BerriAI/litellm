@@ -1,4 +1,4 @@
-import { isAdminRole, isProxyAdminTierRole } from "@/utils/roles";
+import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { PageContent } from "@/components/shared/Page";
@@ -160,6 +160,10 @@ const roleAccess = (role: string | null) => ({
   isAdmin: role !== null && isAdminRole(role),
   canViewLiveConnections: role !== null && isProxyAdminTierRole(role),
 });
+
+// The routes that add or change servers refuse everyone else, so nobody else is offered their controls
+const canWriteServers = (userRole: string | null, isViewOnly: boolean) =>
+  isProxyAdminRole(userRole ?? "") && !isViewOnly;
 
 const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, isViewOnly = false }) => {
   const { t } = useTranslation();
@@ -534,6 +538,9 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
             setModalVisible(true);
           }}
           accessToken={accessToken}
+          onInstalled={refetch}
+          canInstall={canWriteServers(userRole, isViewOnly)}
+          existing={mcpServers ?? []}
         />
         <Tabs
           value={controlPlane && tab !== "toolsets" ? "servers" : tab}

@@ -140,6 +140,7 @@ import type {
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
 import { controlPlaneProxyOrigin, proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import {
+  ApiError,
   createApiClient,
   deriveErrorMessage,
   extractProxyErrorMessage,
@@ -383,12 +384,20 @@ export interface ProviderCredentialFieldMetadata {
 }
 
 export interface ProviderCreateInfo {
+  logo?: string | null;
   provider: string;
   provider_display_name: string;
   litellm_provider: string;
   default_model_placeholder?: string | null;
   credential_fields: ProviderCredentialFieldMetadata[];
 }
+
+export interface PluginProviderInfo extends ProviderCreateInfo {
+  models: string[];
+}
+
+export const getProviderPlugins = (accessToken: string) =>
+  gatewayApiClient.get<PluginProviderInfo[]>("/model/provider_plugins", { accessToken });
 
 export interface AgentCredentialFieldMetadata {
   key: string;
@@ -4651,6 +4660,24 @@ export const importMCPServers = async (accessToken: string, payload: Record<stri
   } catch (error) {
     console.error("Failed to import MCP servers:", error);
     throw error;
+  }
+};
+
+export const installMCPServers = async (
+  accessToken: string,
+  payload: { servers: string[] },
+): Promise<components["schemas"]["MCPConnectorImportResponse"] | null> => {
+  try {
+    return await apiClient.post(`/v1/mcp/server/install`, { accessToken, body: payload });
+  } catch (error) {
+    if (error instanceof ApiError && [400, 401, 403, 422].includes(error.status)) {
+      return {
+        imported: [],
+        skipped: [],
+        errors: payload.servers.map((name) => ({ name, error: error.message })),
+      };
+    }
+    return null;
   }
 };
 
