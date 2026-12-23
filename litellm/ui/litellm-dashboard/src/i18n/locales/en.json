@@ -14180,6 +14180,9 @@
     },
     "serverEdit": {
       "toasts": {
+        "conflict": "Someone changed a setting you edited. Reopen the server to review the latest settings before saving.",
+        "hiddenValue": "The value of {{names}} is hidden, so this edit cannot keep it. Type the value again before saving.",
+        "noChanges": "Nothing to save",
         "browserTokenHeld": "Token held for this browser session. Tools can now be loaded and configured; the token is not saved to LiteLLM.",
         "oauthAuthorized": "OAuth authorization successful! Please click 'Update MCP Server' to save the credentials.",
         "persistTokenFailed": "MCP Server updated, but failed to persist OAuth token",
@@ -14188,6 +14191,7 @@
         "updateFailed": "Failed to update MCP Server",
         "updateFailedWithReason": "Failed to update MCP Server: {{reason}}"
       },
+      "authorizeElsewhere": "Someone who sees the whole server can authorize it.",
       "tools": {
         "incompleteSettings": "Complete the URL, authentication, and header settings to load tools.",
         "loadFailed": "Failed to load tools",

@@ -13874,6 +13874,9 @@
     },
     "serverEdit": {
       "toasts": {
+        "conflict": "你编辑的设置已被其他人更改。请重新打开服务器，查看最新设置后再保存。",
+        "hiddenValue": "{{names}} 的值已隐藏，此次编辑无法保留该值。请重新输入后再保存。",
+        "noChanges": "没有需要保存的更改",
         "browserTokenHeld": "令牌仅保留在当前浏览器会话中，现可加载和配置工具，不会保存到 LiteLLM。",
         "oauthAuthorized": "OAuth 授权成功！请点击“更新 MCP 服务器”以保存凭据。",
         "persistTokenFailed": "MCP 服务器已更新，但未能保存 OAuth 令牌",
@@ -13882,6 +13885,7 @@
         "updateFailed": "更新 MCP 服务器失败",
         "updateFailedWithReason": "更新 MCP 服务器失败：{{reason}}"
       },
+      "authorizeElsewhere": "能看到完整服务器配置的用户可以为其授权。",
       "tools": {
         "incompleteSettings": "请填写完整的 URL、认证和请求头设置以加载工具。",
         "loadFailed": "工具加载失败",
