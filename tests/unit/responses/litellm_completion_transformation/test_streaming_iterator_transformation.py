@@ -2881,3 +2881,47 @@ async def test_thinking_streamed_after_text_opens_a_new_reasoning_item_after_the
         ("response.output_item.added", 3),
         ("response.output_item.done", 3),
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_sent_all_thinking_before_the_text_completes_with_the_items_it_streamed() -> None:
+    plan: Final = "I will check Linz first. "
+    iterator: Final = _build_iterator(
+        [
+            _thinking_chunk("Which warehouse first?", "sig-over-nothing", None),
+            _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(plan)),
+            _chunk(plan),
+            _chunk("Checking Linz now.", finish_reason="stop"),
+        ]
+    )
+
+    events: Final = [event async for event in iterator]
+
+    done_items: Final = [event.item for event in events if event.type == "response.output_item.done"]
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert [(item.id, item.type) for item in completed] == [(item.id, item.type) for item in done_items]
+    assert [item.type for item in completed] == ["reasoning", "message"]
+    assert completed[1].content[0].text == plan + "Checking Linz now."
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_after_thinking_written_after_text_completes_with_the_items_it_streamed() -> None:
+    plan: Final = "I will check Linz first. "
+    iterator: Final = _build_iterator(
+        [
+            _thinking_chunk("Which warehouse first?", "sig-over-nothing", None),
+            _chunk(plan),
+            _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(plan)),
+            _chunk("Checking Linz now."),
+            _refusal_chunk("I can't help."),
+            _chunk("", finish_reason="stop"),
+        ]
+    )
+
+    events: Final = [event async for event in iterator]
+
+    done_items: Final = [event.item for event in events if event.type == "response.output_item.done"]
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert [(item.id, item.type) for item in completed] == [(item.id, item.type) for item in done_items]
+    assert [item.type for item in completed] == ["reasoning", "message", "reasoning", "message"]
+    assert [part.type for part in completed[3].content] == ["output_text", "refusal"]

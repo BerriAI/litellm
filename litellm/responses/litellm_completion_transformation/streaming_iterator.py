@@ -97,16 +97,21 @@ from litellm.types.llms.openai import (
     WebSearchCallSearchingEvent,
 )
 from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation, with_requested_web_search_action
-from litellm.types.utils import Delta as ChatCompletionDelta
 from litellm.types.utils import (
+    Choices,
     ModelResponse,
     ModelResponseStream,
     StreamingChoices,
     TextCompletionResponse,
     Usage,
 )
+from litellm.types.utils import Delta as ChatCompletionDelta
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
+
+
+def _int_or_zero(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 class _CopiesWithUpdate(Protocol):
@@ -283,6 +288,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._accumulated_reasoning_content_parts: list[str] = []
         self._open_message_text_parts: list[str] = []  # mutable-ok: text streamed into the open message item
         self._closed_message_text_length: int = 0
+        self._closed_message_text_lengths: tuple[int, ...] = ()
         self._reasoning_first_chunk: int = 0
         self._closed_message_ids: tuple[str, ...] = ()
         self._closed_reasoning_ids: tuple[str, ...] = ()
@@ -1230,6 +1236,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._closed_message_ids = (*self._closed_message_ids, item_id)
         self._closed_reasoning_ids = (*self._closed_reasoning_ids, *closed_reasoning)
         self._closed_message_text_length += len(text)
+        self._closed_message_text_lengths = (*self._closed_message_text_lengths, self._closed_message_text_length)
         self._open_message_text_parts = []
         self._cached_item_id = None
         self._message_output_index = None
@@ -1242,6 +1249,40 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._accumulated_reasoning_content_parts = []
         self._reasoning_first_chunk = len(self.collected_chat_completion_chunks)
         self.sent_output_item_added_event = False
+
+    def _split_where_the_stream_split(self, response: ModelResponse) -> ModelResponse:
+        """
+        The terminal output splits a message at each thinking block's ``text_offset``.
+        Moves every offset to where this stream closed a message, and drops it when
+        the stream closed none there, so the terminal items are the items streamed.
+        """
+        choice: Final = response.choices[0] if response.choices else None
+        blocks: Final = tuple(
+            filter(None, map(as_str_mapping, attribute_items(getattr(choice, "message", None), "thinking_blocks")))
+        )
+        if not isinstance(choice, Choices) or not any("text_offset" in block for block in blocks):
+            return response
+        streamed: Final = tuple(
+            max(
+                (cut for cut in self._closed_message_text_lengths if cut <= _int_or_zero(block.get("text_offset"))),
+                default=0,
+            )
+            for block in blocks
+        )
+        message: Final = choice.message.model_copy(
+            update={
+                "thinking_blocks": [
+                    {
+                        **{key: value for key, value in block.items() if key != "text_offset"},
+                        **({"text_offset": cut} if cut else {}),
+                    }
+                    for block, cut in zip(blocks, streamed)
+                ]
+            }
+        )
+        return response.model_copy(
+            update={"choices": [choice.model_copy(update={"message": message}), *response.choices[1:]]}
+        )
 
     def create_output_text_done_event(self, litellm_complete_object: ModelResponse) -> OutputTextDoneEvent:
         if self._cached_item_id is None:
@@ -1960,7 +2001,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         responses_api_response: Final = (
             LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(  # pyright: ignore[reportUnknownMemberType]  # the transformer's signature is partially untyped
                 request_input=self.request_input,
-                chat_completion_response=self._with_usage_of_every_streamed_chunk(built, messages),
+                chat_completion_response=self._split_where_the_stream_split(
+                    self._with_usage_of_every_streamed_chunk(built, messages)
+                ),
                 responses_api_request=self.responses_api_request,
                 earlier_searches=self.earlier_searches,
             )
@@ -1985,7 +2028,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             responses_api_response: Final = (
                 LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
                     request_input=self.request_input,
-                    chat_completion_response=litellm_model_response,
+                    chat_completion_response=self._split_where_the_stream_split(litellm_model_response),
                     responses_api_request=self.responses_api_request,
                     earlier_searches=self.earlier_searches,
                 )

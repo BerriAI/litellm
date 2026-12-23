@@ -4509,7 +4509,9 @@ class LiteLLMCompletionResponsesConfig:
         returns every block to its place. ``None`` when no thinking follows text.
         """
         match reasoning_items, message_items:
-            case [reasoning], [GenericResponseOutputItem(content=[OutputText() as output_text]) as message]:
+            case [reasoning], [
+                GenericResponseOutputItem(content=[OutputText() as output_text, *other_parts]) as message
+            ]:
                 pass
             case _:
                 return None
@@ -4554,7 +4556,8 @@ class LiteLLMCompletionResponsesConfig:
                             type="output_text",
                             text=text,
                             annotations=output_text.annotations if index == len(texts) - 1 else [],
-                        )
+                        ),
+                        *(other_parts if index == len(texts) - 1 else ()),
                     ],
                 }
             )
