@@ -127,7 +127,7 @@ describe("alert presentation", () => {
     expect(presentation.sessionsHref).toBeUndefined();
   });
 
-  it("links user reliability alerts to sessions with user, exact window, and failure status", () => {
+  it("links user reliability alerts to sessions with user, inclusive window end, and failure status", () => {
     const userReliability: SavedAlert = {
       ...saved,
       type: "reliability",
@@ -136,7 +136,7 @@ describe("alert presentation", () => {
       evidence: { value: 0.45, baseline: 0.05, unit: "ratio", sample_size: 500 },
     };
     expect(sessionsLink(userReliability)).toBe(
-      "/ui/logs?user_id=user-alice&start_time=2026-01-08T00%3A00%3A00Z&end_time=2026-01-09T00%3A00%3A00Z&status=failure",
+      "/ui/logs?user_id=user-alice&start_time=2026-01-08T00%3A00%3A00Z&end_time=2026-01-08T23%3A59%3A59Z&status=failure",
     );
     const presentation = presentAlert({ source: "performance", alert: userReliability });
     expect(presentation.sessionsHref).toBe(sessionsLink(userReliability));
@@ -149,7 +149,7 @@ describe("alert presentation", () => {
   it("omits status filter for non-reliability user alerts and omits sessions link for non-user or sentinel alerts", () => {
     const userSpend: SavedAlert = { ...saved, type: "spend", resource_type: "user", resource_id: "user-alice" };
     expect(sessionsLink(userSpend)).toBe(
-      "/ui/logs?user_id=user-alice&start_time=2026-01-08T00%3A00%3A00Z&end_time=2026-01-09T00%3A00%3A00Z",
+      "/ui/logs?user_id=user-alice&start_time=2026-01-08T00%3A00%3A00Z&end_time=2026-01-08T23%3A59%3A59Z",
     );
     expect(sessionsLink(saved)).toBeUndefined();
     expect(sessionsLink({ ...userSpend, resource_id: DEFAULT_PROXY_ADMIN_USER_ID })).toBeUndefined();

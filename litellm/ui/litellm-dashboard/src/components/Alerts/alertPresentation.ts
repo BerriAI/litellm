@@ -93,12 +93,22 @@ export function activityLink(alert: SavedAlert): string | undefined {
   return `${href}${href.includes("?") ? "&" : "?"}${query}`;
 }
 
+function inclusiveLogEndTime(windowStart: string, windowEnd: string): string {
+  const startMs = Date.parse(windowStart);
+  const endMs = Date.parse(windowEnd);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    return windowEnd;
+  }
+  const inclusiveEndMs = Math.max(startMs, endMs - 1000);
+  return new Date(inclusiveEndMs).toISOString().replace(/\.000Z$/, "Z");
+}
+
 export function sessionsLink(alert: SavedAlert): string | undefined {
   if (alert.resource_type !== "user" || alert.resource_id === DEFAULT_PROXY_ADMIN_USER_ID) return undefined;
   const params = {
     userId: alert.resource_id,
     startTime: alert.window_start,
-    endTime: alert.window_end,
+    endTime: inclusiveLogEndTime(alert.window_start, alert.window_end),
     status: alert.type === "reliability" ? ("failure" as const) : undefined,
   };
   return logsSessionsHref(params);

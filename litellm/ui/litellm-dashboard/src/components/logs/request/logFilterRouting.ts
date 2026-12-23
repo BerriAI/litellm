@@ -49,6 +49,8 @@ export interface ParsedLogFilterUrlState {
   initialFilters: ColumnFiltersState;
   initialTimeRange: LogsTimeRange | null;
   hasCustomUrlWindow: boolean;
+  syncUrlFilters: (filters: ColumnFiltersState) => void;
+  syncUrlTimeRange: (range: LogsTimeRange) => void;
   clearUrlFilters: () => void;
 }
 
@@ -63,7 +65,7 @@ export function useLogFilterUrlState(): ParsedLogFilterUrlState {
   const hasValidWindow =
     params.start_time !== null &&
     params.end_time !== null &&
-    Date.parse(params.start_time) < Date.parse(params.end_time);
+    Date.parse(params.start_time) <= Date.parse(params.end_time);
 
   const initialTimeRange: LogsTimeRange | null = hasValidWindow
     ? {
@@ -74,6 +76,33 @@ export function useLogFilterUrlState(): ParsedLogFilterUrlState {
       }
     : null;
 
+  const syncUrlFilters = useCallback(
+    (filters: ColumnFiltersState) => {
+      const userEntry = filters.find((filter) => filter.id === LOG_FILTER_IDS.USER_ID);
+      const statusEntry = filters.find((filter) => filter.id === LOG_FILTER_IDS.STATUS);
+      const nextUserId =
+        typeof userEntry?.value === "string" && userEntry.value.trim() !== "" ? userEntry.value.trim() : null;
+      const nextStatus =
+        typeof statusEntry?.value === "string" &&
+        (LOG_STATUS_FILTER_VALUES as readonly string[]).includes(statusEntry.value)
+          ? (statusEntry.value as LogStatusFilterValue)
+          : null;
+      const nextParams = { user_id: nextUserId, status: nextStatus };
+      void setParams(nextParams);
+    },
+    [setParams],
+  );
+
+  const syncUrlTimeRange = useCallback(
+    (range: LogsTimeRange) => {
+      const nextParams = range.isCustomDate
+        ? { start_time: range.startTime, end_time: range.endTime }
+        : { start_time: null, end_time: null };
+      void setParams(nextParams);
+    },
+    [setParams],
+  );
+
   const clearUrlFilters = useCallback(() => {
     const clearedParams = { user_id: null, status: null, start_time: null, end_time: null };
     void setParams(clearedParams);
@@ -83,6 +112,8 @@ export function useLogFilterUrlState(): ParsedLogFilterUrlState {
     initialFilters,
     initialTimeRange,
     hasCustomUrlWindow: hasValidWindow,
+    syncUrlFilters,
+    syncUrlTimeRange,
     clearUrlFilters,
   };
 }

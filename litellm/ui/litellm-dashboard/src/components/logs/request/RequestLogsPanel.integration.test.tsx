@@ -937,13 +937,13 @@ describe("RequestLogsPanel", () => {
       sessionStorage.setItem("isLiveTail", "true");
       respondWith([]);
       renderPanel(
-        "?user_id=user-tech1-alice&start_time=2026-12-20T00%3A00%3A00Z&end_time=2026-12-21T00%3A00%3A00Z&status=failure",
+        "?user_id=user-tech1-alice&start_time=2026-12-20T00%3A00%3A00Z&end_time=2026-12-20T23%3A59%3A59Z&status=failure",
       );
 
       await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalled());
       const call = lastCall();
       expect(call?.start_date).toBe("2026-12-20 00:00:00");
-      expect(call?.end_date).toBe("2026-12-21 00:00:00");
+      expect(call?.end_date).toBe("2026-12-20 23:59:59");
       expect(call?.params?.user_id).toBe("user-tech1-alice");
       expect(call?.params?.status_filter).toBe("failure");
       expect(call?.params?.group_by_session).toBe(true);
@@ -964,6 +964,25 @@ describe("RequestLogsPanel", () => {
         expect(resetCall?.params?.user_id).toBeUndefined();
         expect(resetCall?.params?.status_filter).toBeUndefined();
       });
+    });
+
+    it("removes cleared filter chips from the URL so reload does not restore them", async () => {
+      const user = userEvent.setup();
+      respondWith([]);
+      renderPanel(
+        "?user_id=user-tech1-alice&start_time=2026-12-20T00%3A00%3A00Z&end_time=2026-12-20T23%3A59%3A59Z&status=failure",
+      );
+
+      await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalled());
+      const statusChip = screen.getByTestId("filter-chip-status");
+      await user.click(within(statusChip).getByRole("button"));
+
+      await waitFor(() => {
+        expect(urlParams().get("status")).toBeNull();
+      });
+      expect(urlParams().get("user_id")).toBe("user-tech1-alice");
+      expect(urlParams().get("start_time")).toBe("2026-12-20T00:00:00Z");
+      expect(urlParams().get("end_time")).toBe("2026-12-20T23:59:59Z");
     });
 
     it("ignores invalid status and reversed time window params", async () => {

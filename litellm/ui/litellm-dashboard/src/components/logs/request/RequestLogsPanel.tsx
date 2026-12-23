@@ -58,7 +58,8 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   const { t } = useTranslation();
   const [isExporting, setIsExporting] = useState(false);
   const resetDetailState = useResetDetailState();
-  const { initialFilters, initialTimeRange, hasCustomUrlWindow, clearUrlFilters } = useLogFilterUrlState();
+  const { initialFilters, initialTimeRange, hasCustomUrlWindow, syncUrlFilters, syncUrlTimeRange, clearUrlFilters } =
+    useLogFilterUrlState();
   const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: PAGE_SIZE });
   const [sorting, setSorting] = useState<SortingState>(DEFAULT_LOGS_SORTING);
   const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>(() => initialFilters);
@@ -208,11 +209,16 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
     setPagination((previous) => ({ ...previous, pageIndex: 0 }));
   }, []);
 
-  const handleColumnFiltersChange = useCallback<OnChangeFn<ColumnFiltersState>>((updaterOrValue) => {
-    setColumnFilters(updaterOrValue);
-    setSessionCursors({});
-    setPagination((previous) => ({ ...previous, pageIndex: 0 }));
-  }, []);
+  const handleColumnFiltersChange = useCallback<OnChangeFn<ColumnFiltersState>>(
+    (updaterOrValue) => {
+      const next = typeof updaterOrValue === "function" ? updaterOrValue(columnFilters) : updaterOrValue;
+      setColumnFilters(next);
+      syncUrlFilters(next);
+      setSessionCursors({});
+      setPagination((previous) => ({ ...previous, pageIndex: 0 }));
+    },
+    [columnFilters, syncUrlFilters],
+  );
 
   const resetToFirstPage = useCallback(() => {
     setSessionCursors({});
@@ -254,9 +260,10 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   const handleTimeRangeChange = useCallback(
     (value: LogsTimeRange) => {
       setTimeRange(value);
+      syncUrlTimeRange(value);
       resetToFirstPage();
     },
-    [resetToFirstPage],
+    [resetToFirstPage, syncUrlTimeRange],
   );
 
   const handleResetFilters = useCallback(() => {

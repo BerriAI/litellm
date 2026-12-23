@@ -670,7 +670,7 @@ describe("Alerts", () => {
     const sessionsAnchor = await screen.findByRole("link", { name: "View sessions" });
     expect(sessionsAnchor).toHaveAttribute(
       "href",
-      "/ui/logs?user_id=user-alice&start_time=2026-01-08T00%3A00%3A00Z&end_time=2026-01-09T00%3A00%3A00Z&status=failure",
+      "/ui/logs?user_id=user-alice&start_time=2026-01-08T00%3A00%3A00Z&end_time=2026-01-08T23%3A59%3A59Z&status=failure",
     );
     expect(screen.getByRole("link", { name: "View user activity" })).toHaveAttribute(
       "href",
