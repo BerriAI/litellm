@@ -1053,11 +1053,13 @@ class TestAnthropicBatchPassthroughCostTracking:
                 "user_api_key": "hashed-key-a",
                 "user_api_key_user_id": "alice",
                 "user_api_key_team_id": "team-alpha",
+                "user_api_key_project_id": "project-1",
                 "user_api_key_auth_metadata": {"tags": ["env:prod", 7, "team:ml"]},
             },
         )
 
         assert call_kwargs["user_api_key_dict"].api_key == "hashed-key-a"
+        assert call_kwargs["user_api_key_dict"].project_id == "project-1"
         assert call_kwargs["request_tags"] == ("env:prod", "team:ml")
         assert call_kwargs["persist_attribution"] is True
 
