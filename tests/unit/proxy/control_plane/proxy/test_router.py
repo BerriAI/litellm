@@ -17,6 +17,7 @@ from litellm.proxy.control_plane.container import build_container
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, RetryPolicy
 from litellm.proxy.control_plane.dataplanes.credentials import Caller
 from litellm.proxy.control_plane.dataplanes.dependencies import get_dataplane_client
+from litellm.proxy.control_plane.proxy.allowlist import NOT_SERVED
 from litellm.proxy.control_plane.proxy.router import _forward
 from litellm.proxy.control_plane.settings import ControlPlaneSettings
 from tests.unit.proxy.control_plane.support import (
@@ -120,6 +121,20 @@ def test_dashboard_management_does_not_enable_other_operations(method: str, path
     client, transport, minter = rig({})
     result: Final = client.request(method, f"/api/v1/dataplanes/eu/proxy{path}", headers=minter.headers("eu"))
     assert result.status_code == 403
+    assert not transport.calls
+
+
+def test_the_hidden_catalog_install_route_is_refused_like_a_route_no_dataplane_serves() -> None:
+    client, transport, minter = rig({})
+
+    result: Final = client.post(
+        "/api/v1/dataplanes/eu/proxy/v1/mcp/server/install",
+        headers=minter.headers("eu", role=EDITOR_ROLE),
+        json={"servers": ["deepwiki"]},
+    )
+
+    assert result.status_code == 403
+    assert NOT_SERVED in result.text
     assert not transport.calls
 
 

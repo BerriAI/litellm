@@ -93,16 +93,20 @@ def test_transform_request_passes_remote_url_through_untouched():
     assert body["image_url"] == "https://example.com/depth.png"
 
 
-def test_transform_request_rejects_two_images():
-    with pytest.raises(ValueError, match="exactly one control image"):
-        FalAIFluxLoraDepthEditConfig().transform_image_edit_request(
-            model=MODEL,
-            prompt="follow the depth map",
-            image=["https://example.com/a.png", "https://example.com/b.png"],
-            image_edit_optional_request_params={},
-            litellm_params=GenericLiteLLMParams(),
-            headers={},
-        )
+@pytest.mark.parametrize(
+    ("image", "message"),
+    [
+        (None, "input image"),
+        ([], "input image"),
+        (["https://example.com/a.png", "https://example.com/b.png"], "exactly one control image"),
+    ],
+)
+def test_image_edit_without_exactly_one_image_is_a_bad_request(image, message, monkeypatch):
+    monkeypatch.setenv("FAL_AI_API_KEY", "unused")
+    with pytest.raises(litellm.BadRequestError, match=message) as exc_info:
+        litellm.image_edit(model=f"fal_ai/{MODEL}", prompt="follow the depth map", image=image)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.llm_provider == "fal_ai"
 
 
 def test_image_edit_cost_uses_flat_output_cost_per_image():

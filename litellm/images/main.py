@@ -50,7 +50,12 @@ from openai.types.audio.transcription_create_params import FileTypes
 from litellm.llms.black_forest_labs.image_edit.handler import bfl_image_edit
 from litellm.llms.black_forest_labs.image_generation.handler import bfl_image_generation
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
-from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
+from litellm.llms.openai_like.common_utils import (
+    accepts_openai_key,
+    missing_json_provider_key_error,
+    missing_openai_compatible_provider_key_error,
+    with_canonical_authorization,
+)
 from litellm.main import (
     azure_chat_completions,
     base_llm_aiohttp_handler,
@@ -91,6 +96,14 @@ _ASYNC_IMAGE_HANDLER_PROVIDERS: Final = frozenset({LlmProviders.REPLICATE.value,
 _UNSET_IMAGE_GENERATION_TIMEOUT: Final = 600.0
 _TimeoutT = TypeVar("_TimeoutT")
 _UnsetT = TypeVar("_UnsetT")
+
+
+def _own_key_fallback(custom_llm_provider: str | None) -> str | None:
+    if accepts_openai_key(custom_llm_provider):
+        return None
+    if custom_llm_provider == "xinference":
+        return litellm.api_key or get_secret_str("XINFERENCE_API_KEY") or "stub-xinference-key"
+    return litellm.api_key
 
 
 def _seconds_or(timeout: _TimeoutT | str, unset: _UnsetT) -> _TimeoutT | float | _UnsetT:
@@ -678,9 +691,25 @@ def image_generation(
                 )
             ) is not None:
                 raise missing_key_error
+            image_api_key: Final = api_key or dynamic_api_key or _own_key_fallback(custom_llm_provider)
+            if (
+                chatgpt_params is None
+                and (
+                    no_image_key_error := missing_openai_compatible_provider_key_error(
+                        custom_llm_provider,
+                        model,
+                        image_api_key,
+                        isinstance(client, openai.OpenAI | openai.AsyncOpenAI),
+                        _OBJECT_DICT_ADAPTER.validate_python(headers),
+                        _OPTIONAL_OBJECT_DICT_ADAPTER.validate_python(extra_headers),
+                    )
+                )
+                is not None
+            ):
+                raise no_image_key_error
             if extra_headers is not None and chatgpt_params is None:
                 optional_params["extra_headers"] = with_canonical_authorization(
-                    custom_llm_provider, require_attributes(extra_headers, dict[str, object], "items")
+                    custom_llm_provider, image_api_key, require_attributes(extra_headers, dict[str, object], "items")
                 )
             # Forward OpenAI organization if present (set by proxy pre-call utils)
             organization: Final = str_param(kwargs, "organization")
@@ -689,8 +718,12 @@ def image_generation(
                 model=model,
                 prompt=prompt,
                 timeout=timeout_limit,
-                api_key=api_key or dynamic_api_key,
-                api_base=api_base,
+                api_key=image_api_key,
+                api_base=(
+                    api_base or litellm.api_base or get_secret_str("XINFERENCE_API_BASE") or "http://127.0.0.1:9997/v1"
+                    if custom_llm_provider == "xinference"
+                    else api_base
+                ),
                 logging_obj=litellm_logging_obj,
                 optional_params=(
                     optional_params if sdk_max_retries is None else {**optional_params, "max_retries": sdk_max_retries}
@@ -708,7 +741,7 @@ def image_generation(
                         )
                     )
                     if chatgpt_params is not None
-                    else with_canonical_authorization(custom_llm_provider, headers)
+                    else with_canonical_authorization(custom_llm_provider, image_api_key, headers)
                 ),
                 litellm_params=litellm_params_dict,
             )
@@ -1068,17 +1101,32 @@ def image_edit(
                 raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
 
             model_response: Final = ImageResponse()
+            openai_edit_params: Final[Mapping[str, object]] = {
+                "n": n,
+                "quality": quality,
+                "response_format": response_format,
+                "size": size,
+                "user": user,
+            }
             custom_optional_params: Final = _custom_handler_edit_params(
                 _OBJECT_DICT_ADAPTER.validate_python(kwargs),
-                {
-                    "markup": markup,
-                    "mask": mask,
-                    "n": n,
-                    "quality": quality,
-                    "response_format": response_format,
-                    "size": size,
-                    "user": user,
+                {"markup": markup, "mask": mask, **openai_edit_params},
+            )
+            litellm_logging_obj.update_from_kwargs(
+                kwargs=kwargs,
+                model=model,
+                user=user,
+                optional_params={
+                    key: value for key, value in custom_optional_params.items() if key in openai_edit_params
                 },
+                litellm_params={
+                    **litellm_params.model_dump(
+                        include=set(CustomPricingLiteLLMParams.model_fields), exclude_none=True
+                    ),
+                    "litellm_call_id": litellm_call_id,
+                    "model_info": model_info,
+                },
+                custom_llm_provider=custom_llm_provider,
             )
 
             if _is_async:

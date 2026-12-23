@@ -1449,6 +1449,47 @@ async def test_transcription_client_secret_sends_the_deployment_model_as_the_ses
     assert gateway.session["audio"] == {"input": {"transcription": {"model": "gpt-live-transcribe"}}}
 
 
+class _GatewayThatRecordsTheTraceHeader:
+    trace: str | None = None
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.trace = request.headers.get("x-caller-trace")
+        return httpx.Response(200, json={"value": "ek_test", "client_secret": {"value": "ek_test"}})
+
+
+@pytest.mark.asyncio
+async def test_client_secret_forwards_caller_extra_headers_upstream() -> None:
+    gateway: Final = _GatewayThatRecordsTheTraceHeader()
+
+    await realtime_main.acreate_realtime_client_secret.__wrapped__(
+        model="gpt-realtime",
+        api_key="fake-key",
+        api_base="https://upstream.example",
+        extra_headers={"x-caller-trace": "trace-1"},
+        litellm_logging_obj=_realtime_http_logging("client_secrets"),
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(gateway)),
+    )
+
+    assert gateway.trace == "trace-1"
+
+
+@pytest.mark.asyncio
+async def test_transcription_session_forwards_caller_extra_headers_upstream() -> None:
+    gateway: Final = _GatewayThatRecordsTheTraceHeader()
+
+    await realtime_main.acreate_realtime_transcription_session.__wrapped__(
+        model="openai/gpt-transcribe",
+        transcription_session={"input_audio_format": "pcm16"},
+        api_base="https://realtime-gateway.example/v1",
+        api_key="fake-key",
+        extra_headers={"x-caller-trace": "trace-1"},
+        litellm_logging_obj=FakeLogging(),
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(gateway)),
+    )
+
+    assert gateway.trace == "trace-1"
+
+
 class _ClientWebSocketWithHeaders:
     def __init__(self, headers: tuple[tuple[bytes, bytes], ...]) -> None:
         self.scope: Final = {"headers": headers}
@@ -1956,7 +1997,6 @@ async def test_vertex_health_check_keeps_tls_for_the_multi_region_host(monkeypat
         "wss://aiplatform.us.rep.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
     )
     assert connect.kwargs["ssl"] is not None
-
 
 
 _VERTEX_LIVE_NOT_FOUND: Final = (

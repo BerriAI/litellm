@@ -846,3 +846,167 @@ def test_dropped_choice_leaves_schema_tool_selection_intact(bedrock_responses_ro
         )
     omitted, explicitly_dropped = (json.loads(call.request.content) for call in bedrock_responses_route.calls)
     assert explicitly_dropped["tool_choice"] == omitted["tool_choice"]
+
+
+def _pinned_responses_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "pinned",
+                "litellm_params": {
+                    "model": "bedrock/us.moonshotai.kimi-k3.1",
+                    "aws_region_name": "us-east-1",
+                    "api_key": "synthetic-bedrock-token",
+                },
+                "model_info": {"mode": "responses", "supported_endpoints": ["/v1/responses"]},
+            }
+        ],
+        num_retries=0,
+    )
+
+
+@pytest.mark.parametrize("token_limit_param", ["max_tokens", "max_completion_tokens"])
+def test_chat_sampling_params_reach_a_pinned_responses_deployment_of_a_converse_model(
+    bedrock_responses_route: respx.Route, token_limit_param: str
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        tools=[{"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object"}}}],
+        top_p=0.95,
+        service_tier="flex",
+        parallel_tool_calls=False,
+        **{token_limit_param: 64},
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    sent: Final = {
+        key: request.get(key) for key in ("max_output_tokens", "top_p", "service_tier", "parallel_tool_calls")
+    }
+    assert sent == {"max_output_tokens": 64, "top_p": 0.95, "service_tier": "flex", "parallel_tool_calls": False}
+
+
+@pytest.mark.parametrize(("general", "converse", "sends_temperature"), [(None, False, True), (False, None, False)])
+def test_only_the_converse_sampling_flag_leaves_temperature_on_a_pinned_responses_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    bedrock_responses_route: respx.Route,
+    general: bool | None,
+    converse: bool | None,
+    sends_temperature: bool,
+) -> None:
+    flags: Final = {"supports_sampling_params": general, "bedrock_converse_supports_sampling_params": converse}
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "split-sampling-responses-model",
+        {"litellm_provider": "bedrock_converse", "mode": "chat", **{k: v for k, v in flags.items() if v is not None}},
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "pinned",
+                "litellm_params": {
+                    "model": "bedrock/split-sampling-responses-model",
+                    "aws_region_name": "us-east-1",
+                    "api_key": "synthetic-bedrock-token",
+                    "drop_params": True,
+                },
+                "model_info": {"mode": "responses", "supported_endpoints": ["/v1/responses"]},
+            }
+        ],
+        num_retries=0,
+    )
+
+    router.completion(
+        model="pinned", messages=[{"role": "user", "content": "Look up blue."}], temperature=0.3, max_tokens=64
+    )
+
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert (request.get("temperature") == 0.3) is sends_temperature, request
+
+
+def test_chat_param_named_in_additional_drop_params_stays_off_a_pinned_responses_deployment(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        top_p=0.5,
+        additional_drop_params=["top_p"],
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert (request.get("max_output_tokens"), "top_p" in request) == (64, False)
+
+
+def test_dropped_token_limit_does_not_override_the_kept_one_on_a_pinned_responses_deployment(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        max_completion_tokens=4096,
+        additional_drop_params=["max_completion_tokens"],
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert request.get("max_output_tokens") == 64
+
+
+def test_service_tier_bedrock_does_not_serve_stays_dropped_on_a_pinned_responses_deployment(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        service_tier="not-a-bedrock-tier",
+        drop_params=True,
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert (request.get("max_output_tokens"), "service_tier" in request) == (64, False)
+
+
+@pytest.mark.parametrize(("requested_tier", "bedrock_tier"), [("standard", "default"), ("FLEX", "flex")])
+def test_service_tier_reaches_a_pinned_responses_deployment_under_its_bedrock_name(
+    bedrock_responses_route: respx.Route, requested_tier: str, bedrock_tier: str
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        service_tier=requested_tier,
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert request.get("service_tier") == bedrock_tier
+
+
+def test_top_p_kimi_k3_rejects_fails_a_pinned_responses_call_before_any_request(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="top_p"):
+        _pinned_responses_router().completion(
+            model="pinned",
+            messages=[{"role": "user", "content": "Look up blue."}],
+            max_tokens=64,
+            top_p=0.5,
+        )
+    assert bedrock_responses_route.call_count == 0
+
+
+def test_drop_params_keeps_top_p_kimi_k3_rejects_off_a_pinned_responses_deployment(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        top_p=0.5,
+        drop_params=True,
+    )
+    requests: Final = [json.loads(call.request.content) for call in bedrock_responses_route.calls]
+    assert [(request.get("max_output_tokens"), "top_p" in request) for request in requests] == [(64, False)]
+
+
+def test_top_p_reaches_a_bedrock_responses_model_other_than_kimi_k3() -> None:
+    mapped: Final = BedrockOpenAIResponsesConfig().map_openai_params(
+        response_api_optional_params={"top_p": 0.5}, model="us.deepseek.v3.2", drop_params=False
+    )
+    assert mapped == {"top_p": 0.5}
