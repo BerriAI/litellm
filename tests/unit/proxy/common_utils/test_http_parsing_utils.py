@@ -189,6 +189,29 @@ async def test_json_body_nested_past_the_limit_in_a_non_utf8_encoding_is_rejecte
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("over_the_limit", [False, True], ids=["at-the-repair-limit", "one-code-unit-over"])
+async def test_deep_protobuf_labelled_body_is_checked_up_to_the_repair_limit_with_route_like_parsing_off(
+    over_the_limit: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Above the repair limit the body reads as empty unchecked, as on main, since parsing a large body costs seconds
+    before the key check."""
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"parse_request_body_like_route": False})
+    limit_mb: Final = 0.25
+    monkeypatch.setattr(http_parsing_utils, "MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB", limit_mb)
+    deep: Final = _json_body_nested(http_parsing_utils.MAX_JSON_NESTING + 1).decode().encode("utf-16")
+    padding_units: Final = (int(limit_mb * 1024 * 1024) - len(deep)) // 2 + over_the_limit
+    request: Final = _starlette_request(deep + " ".encode("utf-16-le") * padding_units, "application/x-protobuf")
+    if over_the_limit:
+        assert await read_request_body(request) == {}
+        return
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(request)
+    assert exc_info.value.message == (
+        f"Invalid JSON payload: nested deeper than {http_parsing_utils.MAX_JSON_NESTING} levels"
+    )
+
+
+@pytest.mark.asyncio
 async def test_form_data_metadata_holding_a_number_python_cannot_convert_is_rejected() -> None:
     mock_request = MagicMock()
     mock_request.form = AsyncMock(return_value=FormData({"model": "whisper-1", "metadata": "[" + "7" * 5000 + "]"}))
