@@ -1076,7 +1076,7 @@ _REDACTED_RERANK_REQUEST_FIELDS: Final = (
     "task",
 )
 _SYSTEMONE_CALL_TYPES: Final = frozenset({CallTypes.systemone.value, CallTypes.asystemone.value})
-_REDACTED_SYSTEMONE_REQUEST_FIELDS: Final = ("state", "input", "assets", "audio", "videos")
+_REDACTED_SYSTEMONE_REQUEST_FIELDS: Final = ("state", "input", "assets", "audio", "videos", "documents")
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
 
 

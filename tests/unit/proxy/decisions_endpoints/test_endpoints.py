@@ -3709,17 +3709,28 @@ class _LoggedKwargsRecorder(CustomLogger):
         )
 
 
-_PROMPT_SECRET: Final = "order 7731 for jane.doe@example.com arrived cracked"
+_PROMPT_SECRET: Final = "order-7731-for-jane.doe@example.com-arrived-cracked"
 _DECISIONS_PROMPT_REQUESTS: Final = pytest.mark.parametrize(
-    ("endpoint", "request_body"),
+    ("endpoint", "request_body", "upstream"),
     (
         (
             "/v1beta/decisions",
             {"model": "decider", "input": [{"type": "text", "text": _PROMPT_SECRET}], "questions": _GOOGLE_QUESTIONS},
+            "gemini",
         ),
-        ("/v1/systemone", {**_REQUEST, "state": _PROMPT_SECRET}),
+        ("/v1/systemone", {**_REQUEST, "state": _PROMPT_SECRET}, "perplexity"),
+        (
+            "/v1/systemone",
+            {
+                "model": "decider",
+                "state": "Is the item in this delivery note damaged?",
+                "questions": {"damaged": {"type": "noul", "instructions": "Is the item damaged?"}},
+                "documents": [f"https://files.example.com/{_PROMPT_SECRET}.pdf"],
+            },
+            "gemini",
+        ),
     ),
-    ids=("google", "systemone"),
+    ids=("google", "systemone", "systemone_document"),
 )
 
 
@@ -3729,12 +3740,13 @@ def _logged_decisions_call(
     monkeypatch: pytest.MonkeyPatch,
     endpoint: str,
     request_body: Mapping[str, object],
+    upstream: str,
     opt_out: str,
 ) -> Mapping[str, str]:
     recorder: Final = _LoggedKwargsRecorder(opt_out)
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     monkeypatch.setattr(litellm, "turn_off_message_logging", opt_out == "proxy")
-    if endpoint == "/v1beta/decisions":
+    if upstream == "gemini":
         _route_decider_to_gemini(monkeypatch)
         respx_mock.post(_GEMINI_DECISIONS_URL).respond(json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE})
     else:
@@ -3755,9 +3767,10 @@ def test_a_callback_with_message_logging_off_never_receives_the_decisions_input(
     monkeypatch: pytest.MonkeyPatch,
     endpoint: str,
     request_body: Mapping[str, object],
+    upstream: str,
     opt_out: str,
 ) -> None:
-    logged: Final = _logged_decisions_call(client, respx_mock, monkeypatch, endpoint, request_body, opt_out)
+    logged: Final = _logged_decisions_call(client, respx_mock, monkeypatch, endpoint, request_body, upstream, opt_out)
 
     assert _PROMPT_SECRET not in logged["kwargs"]
 
@@ -3769,9 +3782,10 @@ def test_a_callback_that_turns_off_message_logging_gets_redacted_decisions_param
     monkeypatch: pytest.MonkeyPatch,
     endpoint: str,
     request_body: Mapping[str, object],
+    upstream: str,
 ) -> None:
     logged: Final = _logged_decisions_call(
-        client, respx_mock, monkeypatch, endpoint, request_body, "turn_off_message_logging"
+        client, respx_mock, monkeypatch, endpoint, request_body, upstream, "turn_off_message_logging"
     )
 
     assert _PROMPT_SECRET not in logged["litellm_params"]
