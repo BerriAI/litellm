@@ -349,6 +349,12 @@ def _json_fingerprint(body: object) -> bytes | None:
         return None
 
 
+def _unchanged_logged_body(received_text: str, received_fingerprint: bytes | None, body: object) -> str | None:
+    if received_fingerprint is not None and received_fingerprint == _json_fingerprint(body):
+        return received_text
+    return None
+
+
 def get_response_body(response: httpx.Response) -> dict | None:
     try:
         return response.json()
@@ -2077,7 +2083,7 @@ async def pass_through_request(
         )
         litellm_trace_id: Final[str | None] = get_chain_id_from_headers(dict(request.headers))
         received_body_for_logging: Final = safe_dumps(await truncate_base64_in_messages_async(_parsed_body))
-        received_body_fingerprint: Final = _json_fingerprint(_parsed_body)
+        received_body_fingerprint: Final = _json_fingerprint(_DECODED_JSON.validate_python(_parsed_body))
         logging_obj = Logging(
             model=passthrough_model,
             messages=[{"role": "user", "content": received_body_for_logging}],
@@ -2344,11 +2350,9 @@ async def pass_through_request(
             ),
             _METADATA_ADAPTER.validate_python(kwargs["litellm_params"]),
         )
-        hooked_body_for_logging: Final = (
-            received_body_for_logging
-            if received_body_fingerprint is not None and received_body_fingerprint == _json_fingerprint(_parsed_body)
-            else safe_dumps(await truncate_base64_in_messages_async(_parsed_body))
-        )
+        hooked_body_for_logging: Final = _unchanged_logged_body(
+            received_body_for_logging, received_body_fingerprint, _DECODED_JSON.validate_python(_parsed_body)
+        ) or safe_dumps(await truncate_base64_in_messages_async(_parsed_body))
         logging_obj.pre_call(
             input=[{"role": "user", "content": hooked_body_for_logging}],
             api_key="",
