@@ -6,7 +6,7 @@ from typing import Final, cast
 
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.constants import CONTROL_OPTIONS_KEY, SESSION_ID_FROM_TRACE_ID_PARAM_KEY
+from litellm.constants import CONTROL_OPTIONS_KEY, SENT_SESSION_ID_PARAM_KEY, SESSION_ID_FROM_TRACE_ID_PARAM_KEY
 from litellm.litellm_core_utils.core_helpers import SupportsGet, normalize_drop_params, require_get
 from litellm.llms.openai.data_residency import infer_openai_data_residency
 from litellm.types.litellm_params import MAX_CONTROL_INT_DIGITS, ControlOptions
@@ -106,6 +106,7 @@ OPTIONAL_KWARGS_KEYS: Final = (
             "responses_api_version",
             "allowed_openai_params",
             PROVIDER_AFFINITY_HEADER_KWARG_KEY,
+            SENT_SESSION_ID_PARAM_KEY,
         }
     )
     | AWS_CREDENTIAL_KWARGS_KEYS

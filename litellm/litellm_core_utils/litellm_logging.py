@@ -213,6 +213,7 @@ from litellm.litellm_core_utils.logging_utils import (
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.per_call_pricing import without_request_price_mark
+from litellm.litellm_core_utils.provider_affinity import with_private_sent_session_id
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
@@ -10565,7 +10566,7 @@ def scrub_sensitive_keys_in_metadata(litellm_params: dict | None):
             litellm_params["_langfuse_masking_function"] = masking_fn
         litellm_params["metadata"] = metadata
 
-    return dict(without_request_price_mark(litellm_params))
+    return dict(with_private_sent_session_id(without_request_price_mark(litellm_params)))
 
 
 @lru_cache(maxsize=16)

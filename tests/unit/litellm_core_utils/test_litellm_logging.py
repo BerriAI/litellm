@@ -18211,6 +18211,32 @@ def test_masking_function_isolated_from_other_loggers():
     assert result["metadata"]["other_key"] == "other_value"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize("sent", ["conversation", ""])
+async def test_the_sent_session_id_reaches_loggers_outside_the_metadata(metadata_key: str, sent: str) -> None:
+    from litellm.constants import SENT_SESSION_ID_METADATA_KEY
+    from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
+
+    metadata = {SENT_SESSION_ID_METADATA_KEY: sent, "session_id": "first-turn", "team": "search"}
+    logging_obj = LitellmLogging(
+        model="gpt-5.4-mini",
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="sent-session",
+        function_id="sent-session",
+    )
+    logging_obj.update_from_kwargs(kwargs={metadata_key: metadata}, litellm_params={})
+    logged = logging_obj.model_call_details["litellm_params"]
+
+    assert get_sent_session_id(logged) == (sent or None)
+    exported = [logged[key] for key in ("metadata", "litellm_metadata") if logged.get(key)]
+    assert exported and all(entry == {"session_id": "first-turn", "team": "search"} for entry in exported)
+    assert metadata[SENT_SESSION_ID_METADATA_KEY] == sent
+
+
 def test_masking_function_not_in_metadata_when_not_provided():
     from litellm.litellm_core_utils.litellm_logging import (
         scrub_sensitive_keys_in_metadata,

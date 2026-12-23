@@ -132,8 +132,9 @@ def test_llm_obs_spans_carry_the_callers_session_id_and_only_that(
         ({"x-claude-code-session-id": "{sent}"}, "{sent}"),
         ({"x-litellm-trace-id": "{sent}"}, "absent"),
         ({"x-litellm-trace-id": "{sent}", "x-session-id": "conversation-{sent}"}, "conversation-{sent}"),
+        ({"baggage": "session.id={sent}"}, "{sent}"),
     ],
-    ids=["session", "trace", "another-session-header-beside-a-trace"],
+    ids=["session", "trace", "another-session-header-beside-a-trace", "baggage"],
 )
 def test_an_mcp_tool_call_span_carries_the_callers_session_id_and_never_a_trace_id(
     proxy: Gateway, intake: Wire, entry: EntryPoint, headers: Mapping[str, str], expected: str

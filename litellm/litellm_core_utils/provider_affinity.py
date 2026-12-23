@@ -5,6 +5,7 @@ from typing import Final
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     SENT_SESSION_ID_METADATA_KEY,
+    SENT_SESSION_ID_PARAM_KEY,
     SESSION_ID_FROM_TRACE_ID_PARAM_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
@@ -104,14 +105,25 @@ def get_stable_session_id(litellm_params: object | None) -> str | None:
     return _non_generated_litellm_session_id(litellm_params) or _metadata_session_id(litellm_params)
 
 
+_VENDOR_SESSION_HEADER_PATTERN: Final = re.compile(r"^x-(.+-)?session-id$", re.IGNORECASE)
+_SESSION_ID_VALUE_PATTERN: Final = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
+
+
 def _header(source: object, name: str) -> str | None:
     headers: Final = as_str_mapping(_get_value(source, "headers")) or {}
     value: Final = next((value for key, value in headers.items() if key.lower() == name), None)
     return value if isinstance(value, str) and value else None
 
 
+def _is_bare_session_header(name: str) -> bool:
+    return name.lower() == "x-session-id"
+
+
 def _session_header(source: object) -> str | None:
-    return _header(source, "x-litellm-session-id") or _header(source, "x-claude-code-session-id")
+    headers: Final = as_str_mapping(_get_value(source, "headers")) or {}
+    vendor_headers: Final = sorted(filter(_VENDOR_SESSION_HEADER_PATTERN.match, headers), key=_is_bare_session_header)
+    vendor_values: Final = (value for name in vendor_headers if isinstance(value := headers[name], str))
+    return _header(source, "x-litellm-session-id") or next(filter(_SESSION_ID_VALUE_PATTERN.match, vendor_values), None)
 
 
 def get_caller_session_id(litellm_params: object | None) -> str | None:
@@ -148,19 +160,33 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
     )
 
 
+def _kept_sent_session_id(litellm_params: Mapping[str, object]) -> object | None:
+    sources: Final = (
+        litellm_params.get(SENT_SESSION_ID_PARAM_KEY),
+        *(_get_value(metadata, SENT_SESSION_ID_METADATA_KEY) for metadata in _metadata_values(litellm_params)),
+    )
+    return next((value for value in sources if value is not None), None)
+
+
+def with_private_sent_session_id(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    """Move the sent session id out of the metadata, which other loggers export as it is."""
+    kept: Final = _kept_sent_session_id(litellm_params)
+    if kept is None:
+        return litellm_params
+    cleaned: Final = {
+        name: {key: value for key, value in metadata.items() if key != SENT_SESSION_ID_METADATA_KEY}
+        for name in ("metadata", "litellm_metadata")
+        if isinstance(metadata := litellm_params.get(name), Mapping) and SENT_SESSION_ID_METADATA_KEY in metadata
+    }
+    return {**litellm_params, **cleaned, SENT_SESSION_ID_PARAM_KEY: kept}
+
+
 def get_sent_session_id(litellm_params: Mapping[str, object]) -> str | None:
     """The session id the caller sent with this request. A call that LiteLLM starts from a request, or that continues an
     earlier response, carries it under its own key, because its other session fields can hold a trace id or the first
     turn's session."""
     metadata_values: Final = _metadata_values(litellm_params)
-    kept: Final = next(
-        (
-            sent
-            for metadata in metadata_values
-            if (sent := _get_value(metadata, SENT_SESSION_ID_METADATA_KEY)) is not None
-        ),
-        None,
-    )
+    kept: Final = _kept_sent_session_id(litellm_params)
     if isinstance(kept, str):
         return kept or None
     sources: Final = (_get_value(litellm_params, "proxy_server_request"), *metadata_values)

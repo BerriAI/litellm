@@ -58,7 +58,7 @@ from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
     MCP_SPEND_LOG_MODEL_PREFIX,
     MCP_TOOL_LISTING_TIMEOUT,
-    SENT_SESSION_ID_METADATA_KEY,
+    SENT_SESSION_ID_PARAM_KEY,
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
@@ -4056,6 +4056,13 @@ async def _discover_tools_listing(
         return ListToolsResult(tools=[])
 
 
+def _sent_session_param(raw_headers: Mapping[str, str] | None, chain_id: str | None) -> Mapping[str, str]:
+    sent_session: Final = get_chain_id_from_headers(
+        {key: value for key, value in (raw_headers or {}).items() if key.lower() != "x-litellm-trace-id"}
+    )
+    return {} if sent_session == chain_id else {SENT_SESSION_ID_PARAM_KEY: sent_session or ""}
+
+
 async def _execute_mcp_server_tool_call(
     context: OperationContext, params: CallToolRequestParams, host_progress_callback: ProgressCallback | None = None
 ) -> CallToolResult | InputRequiredResult:
@@ -4154,10 +4161,7 @@ async def _execute_mcp_server_tool_call(
                 user_api_key_dict=guardrail_auth,
                 proxy_config=proxy_config,
             )
-            sent_session: Final = get_chain_id_from_headers(
-                {key: value for key, value in (raw_headers or {}).items() if key.lower() != "x-litellm-trace-id"}
-            )
-            data.setdefault("metadata", {})[SENT_SESSION_ID_METADATA_KEY] = sent_session or ""
+            data.update(_sent_session_param(raw_headers, chain_id))
         else:
             data = body_data
 

@@ -56,7 +56,10 @@ def test_a_sub_call_does_not_take_its_parents_trace_header_for_a_session(
     ("sent", "expected"),
     [
         ({"X-LiteLLM-Session-Id": "session"}, "session"),
-        ({"x-claude-code-session-id": "session"}, "session"),
+        ({"x-claude-code-session-id": "conversation"}, "conversation"),
+        ({"X-Session-Id": "bare-session", "x-opencode-session-id": "conversation"}, "conversation"),
+        ({"X-Session-Id": "bare-session"}, "bare-session"),
+        ({"x-session-id": "not a session id"}, None),
         ({}, None),
     ],
 )
@@ -172,11 +175,8 @@ def test_add_provider_affinity_header_does_nothing_without_config_or_session():
 
 
 def test_add_provider_affinity_header_leaves_a_provider_owned_header_to_the_provider():
-    assert (
-        add_provider_affinity_header(
-            headers={"x-trace": "t-1"},
-            litellm_params={"litellm_session_id": "s-1", "provider_affinity_header": "Anthropic-Version"},
-            provider_owned_headers=frozenset({"anthropic-version"}),
-        )
-        == {"x-trace": "t-1"}
-    )
+    assert add_provider_affinity_header(
+        headers={"x-trace": "t-1"},
+        litellm_params={"litellm_session_id": "s-1", "provider_affinity_header": "Anthropic-Version"},
+        provider_owned_headers=frozenset({"anthropic-version"}),
+    ) == {"x-trace": "t-1"}
