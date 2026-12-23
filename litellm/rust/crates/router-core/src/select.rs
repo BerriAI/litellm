@@ -127,7 +127,7 @@ pub(crate) struct SelectInputs {
     /// Every deployment an attempt of this request failed on, whatever the status: the callback
     /// filters read it as `_retry_skipped_deployment_ids`, so an affinity pin can leave one.
     pub failed_ids: Vec<String>,
-    /// A weighted failover hop's `_excluded_deployment_ids`: never picked.
+    /// An ordered or weighted hop's exclusions, fixed for the lifetime of the hop.
     pub excluded_ids: Arc<[String]>,
     pub refused_ids: Vec<String>,
     /// Stop before the plugins, order and skip filters: the group less cooldowns and blocked
@@ -774,6 +774,8 @@ impl<H: RouterHost> Call<'_, H> {
             healthy = without_deployments_that_cannot_batch(request, &all, healthy);
         }
 
+        healthy.retain(|d| !inputs.excluded_ids.contains(&d.id));
+
         if let Some(pinned) = [
             request.pinned_deployment_id.as_deref(),
             preferred.as_deref(),
@@ -794,9 +796,7 @@ impl<H: RouterHost> Call<'_, H> {
         }
 
         healthy.retain(|d| {
-            !request.excluded_ids.contains(&d.id)
-                && !inputs.excluded_ids.contains(&d.id)
-                && !inputs.refused_ids.contains(&d.id)
+            !request.excluded_ids.contains(&d.id) && !inputs.refused_ids.contains(&d.id)
         });
 
         if !inputs.skipped_ids.is_empty() || !request.retry_skipped_ids.is_empty() {

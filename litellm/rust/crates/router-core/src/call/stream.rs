@@ -11,9 +11,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{
-    Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried, context_window_refusal,
-    counting, ends_call, fallback_lookup, group_members, refused_by_provider,
-    retry_deployment_count,
+    Failed, FailedDeployments, FallbackChain, FallbackHop, Level, Lists, Target, Tried,
+    context_window_refusal, counting, ends_call, fallback_lookup, group_members,
+    refused_by_provider, retry_deployment_count,
 };
 use crate::{
     Call, Router, RouterStateSnapshot,
@@ -33,6 +33,7 @@ use crate::{
 #[serde(from = "Document")]
 pub struct StreamOrigin {
     target: Target,
+    failed_ids: FailedDeployments,
     /// `fallback_depth` of the attempt.
     depth: u32,
     level: u32,
@@ -81,6 +82,7 @@ impl From<Document> for StreamOrigin {
                 routed: document.routed,
                 ..Target::default()
             },
+            failed_ids: None,
             depth: document.depth,
             level: document.level,
             deployment_id: document.deployment_id,
@@ -124,6 +126,7 @@ pub struct TakeOver<'a> {
 /// group committed to, which the fallback that answers next reports as `x-litellm-max-retries`
 /// (`record_retry_attempt`).
 struct Spent {
+    failed_ids: FailedDeployments,
     failed: Failed,
     committed_budget: Option<u32>,
     provider_refused_window: bool,
@@ -139,9 +142,21 @@ pub struct NoResponse<F> {
 
 impl StreamOrigin {
     /// The origin of the response `attempt` of `target` returned.
-    pub(super) fn of(target: Target, deployment_id: Option<String>, attempt: &Attempt) -> Self {
+    pub(super) fn of(
+        target: Target,
+        deployment_id: Option<String>,
+        attempt: &Attempt,
+        level: &Level<'_>,
+    ) -> Self {
         Self {
             target,
+            failed_ids: if level.snapshot.settings.enable_weighted_failover
+                || attempt.deployment.order().is_some()
+            {
+                level.chain.failed_ids.clone()
+            } else {
+                None
+            },
             depth: attempt.fallback_depth,
             level: attempt.fallback_level,
             deployment_id,
@@ -371,6 +386,7 @@ impl<H: RouterHost> Call<'_, H> {
     ) -> Result<super::RouterResponse<H::Response>, Error> {
         // A prompt too long for a model stays too long for it, so the walk goes on from what the
         // chain tried. Any other failure may have cleared, so the walk starts over.
+        let at = origin.at();
         let window_refused = refused_by_provider(&failed.error);
         let mut chain = FallbackChain {
             attempted: if window_refused {
@@ -378,6 +394,7 @@ impl<H: RouterHost> Call<'_, H> {
             } else {
                 Vec::new()
             },
+            failed_ids: origin.failed_ids,
             provider_refused_window: provider_refused_window
                 || origin.provider_refused_window
                 || window_refused,
@@ -391,7 +408,7 @@ impl<H: RouterHost> Call<'_, H> {
             snapshot,
             op,
             request,
-            at: origin.at(),
+            at,
             target: origin.target,
             chain: &mut chain,
         };
@@ -410,6 +427,7 @@ impl<H: RouterHost> Call<'_, H> {
         failure: AttemptError,
     ) -> Result<super::RouterResponse<H::Response>, Spent> {
         let mut chain = FallbackChain {
+            failed_ids: origin.failed_ids.clone(),
             attempted: origin.tried_targets(),
             provider_refused_window: origin.provider_refused_window
                 || failure.is_a("ContextWindowExceededError"),
@@ -441,7 +459,12 @@ impl<H: RouterHost> Call<'_, H> {
             excluded_ids: target.excluded.clone(),
             requested: Some(target.group.clone()),
             fallback_hop: level.at.level > 0,
-            failed_ids: origin.deployment_id.iter().cloned().collect(),
+            failed_ids: target
+                .excluded
+                .iter()
+                .chain(&origin.deployment_id)
+                .cloned()
+                .collect(),
             refused_ids: origin.refused_ids.clone(),
             refuse_uncertain: level.refuses_uncertain(),
             ..SelectInputs::default()
@@ -463,6 +486,7 @@ impl<H: RouterHost> Call<'_, H> {
         };
         let lookup = origin.lookup(snapshot, request);
         let mut newest = origin.to_failed(failure);
+        level.chain.record(&target.group, &newest);
         let mut committed_budget = origin.committed_budget;
         for attempt in origin.attempted_retries.. {
             let Some(last) = newest.error.attempt() else {
@@ -500,8 +524,10 @@ impl<H: RouterHost> Call<'_, H> {
                 }
                 Err(failed) => failed,
             };
+            level.chain.record(&target.group, &failed);
             if ends_call(&failed.error) {
                 return Err(Spent {
+                    failed_ids: level.chain.failed_ids.take(),
                     failed,
                     committed_budget,
                     provider_refused_window: level.chain.provider_refused_window,
@@ -539,6 +565,7 @@ impl<H: RouterHost> Call<'_, H> {
             }
         }
         Err(Spent {
+            failed_ids: level.chain.failed_ids.take(),
             failed: self.refused_or(level.at.level, refusal, newest),
             committed_budget,
             provider_refused_window: level.chain.provider_refused_window,
@@ -566,6 +593,7 @@ impl TakeOver<'_> {
         let snapshot = router.core.snapshot.load_full();
         let request = Arc::new(request);
         let Spent {
+            failed_ids,
             failed,
             committed_budget,
             provider_refused_window,
@@ -580,7 +608,10 @@ impl TakeOver<'_> {
             &snapshot,
             &op,
             &request,
-            origin,
+            StreamOrigin {
+                failed_ids,
+                ..origin
+            },
             failed,
             provider_refused_window,
         )
@@ -734,7 +765,9 @@ fn has_higher_order_level(
         .collect();
     orders.sort_unstable();
     orders.dedup();
-    let current = origin.target.order.or(orders.first().copied());
+    let current = super::deployment_order(&members, origin.deployment_id.as_deref())
+        .or(origin.target.order)
+        .or(orders.first().copied());
     orders.len() > 1 && orders.iter().any(|order| Some(*order) > current)
 }
 

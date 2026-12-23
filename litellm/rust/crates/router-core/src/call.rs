@@ -4,7 +4,7 @@
 //! `should_retry_this_error` and `_time_to_sleep_before_retry` in `litellm/router.py`, and
 //! `run_async_fallback` in `router_utils/fallback_event_handlers.py`.
 
-use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 use serde_json::{Map, Value};
 
@@ -98,10 +98,14 @@ struct FallbackHop {
     scope: u32,
 }
 
+/// One request's failed IDs by routed group. Stream origins share a snapshot until the next failure.
+type FailedDeployments = Option<Arc<BTreeMap<String, Vec<String>>>>;
+
 /// What the whole chain shares: the attempts made (`attempted_targets`) and the scopes handed out.
 #[derive(Debug, Default)]
 struct FallbackChain {
     attempted: Vec<Tried>,
+    failed_ids: FailedDeployments,
     scopes: u32,
     provider_refused_window: bool,
     reached_a_deployment: bool,
@@ -115,12 +119,27 @@ struct FallbackChain {
 }
 
 impl FallbackChain {
-    fn record(&mut self, failed: &Failed) {
+    fn record(&mut self, group: &str, failed: &Failed) {
         let reached = failed.reached_a_deployment();
         self.reached_a_deployment |= reached;
         self.a_retry_is_due |= reached
             && !matches!(&*failed.error, Error::Attempt { failure, .. }
                 if failure.status.is_some_and(|status| !should_retry_status(status)));
+        if let Some(id) = &failed.deployment_id {
+            let group = failed.routed.as_deref().unwrap_or(group);
+            let groups = Arc::make_mut(self.failed_ids.get_or_insert_default());
+            let ids = groups.entry(group.to_owned()).or_default();
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+    }
+
+    fn failed_in(&self, group: &str) -> &[String] {
+        self.failed_ids
+            .as_ref()
+            .and_then(|groups| groups.get(group))
+            .map_or(&[], Vec::as_slice)
     }
 
     fn attempted_targets(&self) -> Vec<FallbackTarget> {
@@ -141,11 +160,8 @@ struct Target {
     group: String,
     order: Option<i64>,
     params: Option<Arc<Map<String, Value>>>,
-    /// `_excluded_deployment_ids` a weighted failover hop put on the request: never picked.
+    /// Failed deployments excluded for this ordered or weighted hop, including its retries.
     excluded: Arc<[String]>,
-    /// `_failover_excluded_ids` in the level's metadata: the deployments weighted failover
-    /// already excluded on the way here.
-    failover_excluded: Arc<[String]>,
     /// The group a pre-routing hook selected for the level's failed attempt, if it rewrote it.
     routed: Option<String>,
     last_resort: bool,
@@ -282,6 +298,11 @@ fn context_window_fallback_resolves(level: &Level<'_>) -> bool {
                     identity => !chain.attempted.contains(&Tried::Target(identity)),
                 })
         })
+}
+
+fn deployment_order(members: &[Arc<Deployment>], id: Option<&str>) -> Option<i64> {
+    let id = id?;
+    members.iter().find(|d| d.id == id)?.order()
 }
 
 /// The deployments `_core_get_model_list(model_name=group, team_id=team_id)` lists: the name's own
@@ -489,7 +510,6 @@ impl<H: RouterHost> Call<'_, H> {
             order: None,
             params: None,
             excluded: Arc::from([]),
-            failover_excluded: Arc::from([]),
             routed: None,
             last_resort: false,
         };
@@ -539,7 +559,7 @@ impl<H: RouterHost> Call<'_, H> {
         failed: Failed,
     ) -> Result<RouterResponse<H::Response>, Error> {
         let failed_on_a_deployment = failed.reached_a_deployment();
-        level.chain.record(&failed);
+        level.chain.record(&level.target.group, &failed);
         let Failed {
             error,
             deployment_id: failed_id,
@@ -575,8 +595,13 @@ impl<H: RouterHost> Call<'_, H> {
             self.level_failed(&level, &raised, true);
             return Err(raised);
         }
-        let (targets, order_path) =
-            self.fallback_targets(&level, routed.as_deref(), served_as.as_deref(), &error);
+        let (targets, order_path) = self.fallback_targets(
+            &level,
+            routed.as_deref(),
+            served_as.as_deref(),
+            failed_id.as_deref(),
+            &error,
+        );
         if !order_path {
             self.host.observe(&RouterEvent::FallingBack {
                 level: at.level,
@@ -602,11 +627,6 @@ impl<H: RouterHost> Call<'_, H> {
             }
         };
         if let Some(failover) = failover {
-            let excluded = match &failover {
-                Next::Failover(_, excluded) => excluded.clone(),
-                _ => Arc::from([]),
-            };
-            level.target.failover_excluded = excluded;
             match self.run_fallbacks(&mut level, vec![failover]).await {
                 Ok(response) => return Ok(response),
                 Err(Some(raised))
@@ -886,14 +906,15 @@ impl<H: RouterHost> Call<'_, H> {
                 };
                 let excluded = match &next {
                     Next::Failover(_, excluded) => excluded.clone(),
-                    _ => target.excluded.clone(),
+                    Next::Order(group, _) => Arc::from(chain.failed_in(group)),
+                    Next::Fallback(..) if group == target.group => target.excluded.clone(),
+                    Next::Fallback(..) => Arc::from([]),
                 };
                 let next = Target {
                     group: group.clone(),
                     order,
                     params: params.clone(),
                     excluded,
-                    failover_excluded: target.failover_excluded.clone(),
                     routed: None,
                     last_resort: false,
                 };
@@ -992,13 +1013,11 @@ impl<H: RouterHost> Call<'_, H> {
         if strategy != litellm_router_types::RoutingStrategy::SimpleShuffle {
             return Ok(None);
         }
-        let Some(failed_id) = failed_id else {
+        if failed_id.is_none() {
             return Ok(None);
-        };
-        let mut excluded: Vec<String> = target.failover_excluded.to_vec();
-        if !excluded.iter().any(|id| id == failed_id) {
-            excluded.push(failed_id.to_owned());
         }
+        let group = target.routed.as_deref().unwrap_or(&target.group);
+        let excluded = level.chain.failed_in(group);
         let listing_team = request.listing_team_id.as_deref();
         let members: Vec<_> = group_members(snapshot, &target.group, listing_team)
             .into_iter()
@@ -1015,9 +1034,11 @@ impl<H: RouterHost> Call<'_, H> {
             .cooling(&ids, !skip_batch_only)
             .await
             .unwrap_or_default();
-        let remaining = ids
-            .iter()
-            .any(|id| !excluded.contains(id) && !cooling.iter().any(|(cooled, _)| cooled == id));
+        let remaining = ids.iter().any(|id| {
+            !excluded.contains(id)
+                && !request.excluded_ids.contains(id)
+                && !cooling.iter().any(|(cooled, _)| cooled == id)
+        });
         Ok(remaining.then(|| Next::Failover(target.group.clone(), excluded.into())))
     }
 
@@ -1054,6 +1075,7 @@ impl<H: RouterHost> Call<'_, H> {
         level: &Level<'_>,
         routed: Option<&str>,
         served_as: Option<&str>,
+        failed_id: Option<&str>,
         error: &Error,
     ) -> (Option<Vec<Next>>, bool) {
         let Level {
@@ -1115,23 +1137,34 @@ impl<H: RouterHost> Call<'_, H> {
             let batch_levels_only =
                 request.batch_create && members.iter().any(|d| d.is_batch_capable());
             let skips_batch_only = skips_batch_only(request, &members);
-            let mut orders: Vec<i64> = members
+            let failed = level.chain.failed_in(order_group);
+            let mut orders = BTreeMap::new();
+            for d in members
                 .iter()
                 .filter(|d| !batch_levels_only || !d.cannot_run_batches())
                 .filter(|d| !skips_batch_only || !d.serves_only_batches())
-                .filter_map(|d| d.order())
-                .collect();
-            orders.sort_unstable();
-            orders.dedup();
-            if orders.len() > 1 {
-                let current = target
-                    .order
-                    .filter(|_| routed.is_none())
-                    .unwrap_or(orders[0]);
+            {
+                if let Some(order) = d.order() {
+                    *orders.entry(order).or_insert(false) |=
+                        !failed.contains(&d.id) && !request.excluded_ids.contains(&d.id);
+                }
+            }
+            if orders.len() > 1
+                && let Some((&first, _)) = orders.first_key_value()
+            {
+                let current = deployment_order(&members, failed_id)
+                    .or(target.order.filter(|_| routed.is_none()))
+                    .unwrap_or(first);
                 let mut targets: Vec<Next> = orders
                     .into_iter()
-                    .filter(|order| *order > current)
-                    .map(|order| Next::Order(order_group.to_owned(), order))
+                    .filter(|(order, available)| *order > current && *available)
+                    .filter(|(order, _)| {
+                        !level
+                            .chain
+                            .attempted
+                            .contains(&Tried::Order(order_group.to_owned(), *order))
+                    })
+                    .map(|(order, _)| Next::Order(order_group.to_owned(), order))
                     .collect();
                 if let Some(list) = lists.fallbacks {
                     targets.extend(fallbacks_of(
@@ -1207,6 +1240,7 @@ impl<H: RouterHost> Call<'_, H> {
         let mut inputs = SelectInputs {
             target_order: target.order,
             excluded_ids: target.excluded.clone(),
+            failed_ids: target.excluded.to_vec(),
             requested: Some(target.group.clone()),
             fallback_hop: at.level > 0,
             refuse_uncertain: level.refuses_uncertain(),
@@ -1224,7 +1258,7 @@ impl<H: RouterHost> Call<'_, H> {
             Ok(response) => return Ok(response),
             Err(failed) => failed,
         };
-        level.chain.record(&failed);
+        level.chain.record(&level.target.group, &failed);
         level.chain.provider_refused_window |= refused_by_provider(&failed.error);
         self.pick_failed(level, &failed.error);
         // A guardrail's block, a failure no retry can clear and a create the provider may already
@@ -1374,7 +1408,7 @@ impl<H: RouterHost> Call<'_, H> {
             });
             let attempted = self.attempt(level, &inputs, (retry + 1, num_retries)).await;
             if let Err(next) = &attempted {
-                level.chain.record(next);
+                level.chain.record(&target.group, next);
             }
             match attempted {
                 Ok(mut response) => {
@@ -1746,6 +1780,7 @@ impl<H: RouterHost> Call<'_, H> {
                         },
                         Some(deployment.id.clone()),
                         &attempt,
+                        level,
                     ),
                 })
             }
@@ -1942,6 +1977,7 @@ impl<H: RouterHost> Call<'_, H> {
                     },
                     None,
                     &attempt,
+                    level,
                 ),
             }),
             Err(failure) => Err(self.record_attempt_failure(failure, None).into()),
