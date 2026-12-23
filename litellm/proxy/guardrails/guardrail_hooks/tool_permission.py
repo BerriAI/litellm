@@ -93,6 +93,8 @@ _DIRECT_CALLER: Final = "direct"
 _ANTHROPIC_RUN_TOOL_STEMS: Final = frozenset(
     {ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value, ANTHROPIC_HOSTED_TOOLS.WEB_FETCH.value}
 )
+_CODE_CALLED_WEB_TOOLS_SINCE: Final = "20260209"
+_WEB_TOOL_DEFAULT_CALLER: Final = "code_execution_20260120"
 _GEMINI_TYPED_HOSTED_TOOLS: Final = ("computer_use", "web_search", "web_search_preview")
 _NAMED_CHOICE_TYPES: Final = frozenset({"tool", "function", "custom", "allowed_tools", "any", "auto", "none"})
 _DECODED_ARGUMENTS: Final = TypeAdapter(object)
@@ -276,10 +278,16 @@ def _callers_holder(fields: Mapping[str, object]) -> Mapping[str, object] | None
     return function if _declared_callers(function) is not None else None
 
 
+def _effective_callers(fields: Mapping[str, object]) -> Sequence[object]:
+    holder: Final = _callers_holder(fields)
+    if holder is not None:
+        return _declared_callers(holder) or ()
+    return (_WEB_TOOL_DEFAULT_CALLER,) if _defaults_to_code_execution(fields) else ()
+
+
 def _code_execution_callers(tool: object) -> tuple[str, ...]:
     fields: Final = _object_mapping(tool)
-    holder: Final = _callers_holder(fields) if fields is not None else None
-    callers: Final = _declared_callers(holder) or ()
+    callers: Final = _effective_callers(fields) if fields is not None else ()
     return tuple(caller for caller in callers if isinstance(caller, str) and _is_code_execution_type(caller))
 
 
@@ -296,6 +304,12 @@ def _caller_tools(tool: object) -> Sequence[object]:
 def _runs_on_anthropic(fields: Mapping[str, object]) -> bool:
     tool_type: Final = _non_empty_string(fields.get("type"))
     return tool_type is not None and _TYPE_VERSION_SUFFIX.sub("", tool_type) in _ANTHROPIC_RUN_TOOL_STEMS
+
+
+def _defaults_to_code_execution(fields: Mapping[str, object]) -> bool:
+    tool_type: Final = _non_empty_string(fields.get("type"))
+    version: Final = _TYPE_VERSION_SUFFIX.search(tool_type) if tool_type is not None else None
+    return version is not None and _runs_on_anthropic(fields) and version.group()[1:] >= _CODE_CALLED_WEB_TOOLS_SINCE
 
 
 def _implied_code_execution_tools(sent_tools: Sequence[object]) -> tuple[Mapping[str, object], ...]:
@@ -330,10 +344,10 @@ def _without_denied_callers(tool: object, denied_callers: frozenset[str]) -> tup
     members: Final = _listed_members(tool)
     if members is not None:
         return _namespace_without_callers(fields, members, denied_callers)
-    holder: Final = _callers_holder(fields)
-    callers: Final = _declared_callers(holder) or ()
+    holder: Final = _callers_holder(fields) or fields
+    callers: Final = _effective_callers(fields)
     kept: Final = [caller for caller in callers if caller not in denied_callers]
-    if holder is None or len(kept) == len(callers):
+    if len(kept) == len(callers):
         return (tool,)
     if not kept and not _runs_on_anthropic(fields):
         return ()

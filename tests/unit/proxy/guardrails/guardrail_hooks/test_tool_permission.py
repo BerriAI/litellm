@@ -2760,6 +2760,44 @@ class TestToolPermissionGuardrailAnthropicMessages:
 
         assert result["tools"] == [{**web_tool, "allowed_callers": ["direct"]}]
 
+    def _web_tool_request(self, tool_type: str) -> tuple[dict[str, object], dict[str, object]]:
+        web_tool = {"type": tool_type, "name": tool_type.rsplit("_", 1)[0]}
+        return web_tool, {"model": "claude-opus-5-6", "messages": [{"role": "user", "content": "Find it."}], "tools": [web_tool]}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_type", ["web_search_20260209", "web_search_20260318", "web_fetch_20260209"])
+    @pytest.mark.parametrize("call_type", ["acompletion", "anthropic_messages"])
+    async def test_pre_call_rewrite_turns_off_the_code_execution_a_web_tool_calls_by_default(
+        self, tool_type: str, call_type: CallTypesLiteral
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "rewrite")
+        web_tool, data = self._web_tool_request(tool_type)
+
+        result = await self._run_pre_call(guardrail, data, call_type)
+
+        assert result["tools"] == [{**web_tool, "allowed_callers": ["direct"]}]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_type", ["web_search_20260209", "web_search_20260318", "web_fetch_20260209"])
+    async def test_pre_call_block_rejects_a_web_tool_that_calls_code_execution_by_default(self, tool_type: str) -> None:
+        guardrail = self._pre_call([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "block")
+        _, data = self._web_tool_request(tool_type)
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert excinfo.value.detail["detection_message"] == "Tool 'code_execution' denied by rule 'deny_code'"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_type", ["web_search_20250305", "web_fetch_20250910"])
+    async def test_pre_call_keeps_a_web_tool_that_claude_calls_directly_by_default(self, tool_type: str) -> None:
+        guardrail = self._pre_call([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "block")
+        _, data = self._web_tool_request(tool_type)
+
+        result = await self._run_pre_call(guardrail, copy.deepcopy(data), "anthropic_messages")
+
+        assert result["tools"] == data["tools"]
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("shape", ["chat", "chat_function", "messages", "responses", "responses_namespace"])
     @pytest.mark.parametrize(
