@@ -74,13 +74,6 @@ WHERE u.user_id = moved.entity_id
 """
 
 
-OWN_USER_SPEND_SQL: Final[LiteralString] = """
-SELECT entity_id, spend
-FROM "LiteLLM_AppliedBudget"
-WHERE entity_type = 'user' AND entity_id = ANY($1::text[]) AND budget_id = 'applied-own:user:' || entity_id
-"""
-
-
 # One statement, so a spend move between the two tables is never seen half done.
 USER_PERIOD_SPEND_SQL: Final[LiteralString] = """
 SELECT u.user_id AS entity_id, u.spend + COALESCE(a.spend, 0) AS spend
@@ -131,14 +124,6 @@ async def record_user_total_spend(database: SpendDatabase) -> int:
     while moved := await database.execute_raw(RECORD_USER_TOTAL_SPEND_SQL, TOTAL_SPEND_BATCH_SIZE):
         recorded += moved
     return recorded
-
-
-async def own_user_spend(database: SpendReader, user_ids: Sequence[str]) -> Mapping[str, float]:
-    """The period spend each user's own applied budget holds, which a reset closes together with the user row's."""
-    if not user_ids or not flush_decides_destination():
-        return {}
-    rows: Final = _ENTITY_SPEND.validate_python(await database.query_raw(OWN_USER_SPEND_SQL, list(user_ids)))
-    return {row.entity_id: row.spend for row in rows}
 
 
 async def user_period_spend(database: SpendReader, user_ids: Sequence[str]) -> Mapping[str, float]:

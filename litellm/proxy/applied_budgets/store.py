@@ -54,7 +54,7 @@ class _StateRow(BaseModel):
     run: int
 
 
-class _WorkerCount(BaseModel):
+class WorkerCount(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     behind: int
@@ -62,7 +62,7 @@ class _WorkerCount(BaseModel):
 
 
 _STATE_ROWS: Final[TypeAdapter[Sequence[_StateRow]]] = TypeAdapter(Sequence[_StateRow])
-_WORKER_COUNTS: Final[TypeAdapter[Sequence[_WorkerCount]]] = TypeAdapter(Sequence[_WorkerCount])
+_WORKER_COUNTS: Final[TypeAdapter[Sequence[WorkerCount]]] = TypeAdapter(Sequence[WorkerCount])
 
 
 def reported_state(state: MigrationState) -> str:
@@ -116,9 +116,13 @@ async def report_state(database: StateDatabase, worker_id: str, state: Migration
     return await database.execute_raw(REPORT_STATE_SQL, worker_id, reported_state(state)) == 1
 
 
+async def worker_counts(database: StateDatabase, state: MigrationState) -> WorkerCount:
+    return _WORKER_COUNTS.validate_python(
+        await database.query_raw(WORKERS_BEHIND_SQL, reported_state(state), PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
+    )[0]
+
+
 async def every_worker_follows(database: StateDatabase, state: MigrationState) -> bool:
     """Whether every live worker acts on ``state``. A worker on a release without this column never does."""
-    counts: Final = _WORKER_COUNTS.validate_python(
-        await database.query_raw(WORKERS_BEHIND_SQL, reported_state(state), PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
-    )
-    return counts[0].live > 0 and counts[0].behind == 0
+    counts: Final = await worker_counts(database, state)
+    return counts.live > 0 and counts.behind == 0

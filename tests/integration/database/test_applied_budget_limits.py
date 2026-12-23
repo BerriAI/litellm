@@ -1,17 +1,20 @@
 import os
+from contextlib import asynccontextmanager
 import re
 from datetime import datetime
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 import psycopg
 import pytest
 from psycopg.rows import dict_row
 
+from litellm.proxy.applied_budgets.job import run_migration, run_step
 from litellm.proxy.applied_budgets.limits import apply_user_limits, delete_applied_budgets
 from litellm.proxy.applied_budgets.spend import USER_SPEND_SQL, record_user_total_spend, user_period_spend
-from litellm.proxy.applied_budgets.store import follow_state
+from litellm.proxy.applied_budgets.state import MigrationState, request_mode
+from litellm.proxy.applied_budgets.store import follow_state, load_state, reported_state, save_state
 from litellm.repositories.unit_of_work import UserSpendResetWrites
 
 OWN_BUDGET: Final = """
@@ -42,6 +45,11 @@ class Database:
         cursor: Final = await self.connection.execute(_psycopg(query), _named(args))  # pyright: ignore[reportArgumentType]  # the product SQL is a constant
         return cursor.rowcount
 
+    @asynccontextmanager
+    async def tx(self) -> AsyncIterator["Database"]:
+        async with self.connection.transaction():
+            yield self
+
     async def rows(self, query: str, *args: object) -> list[dict[str, object]]:
         cursor: Final = await self.connection.execute(query, args)  # pyright: ignore[reportArgumentType]  # test SQL
         return await cursor.fetchall()
@@ -61,6 +69,15 @@ class Database:
             f'INSERT INTO "LiteLLM_UserTable" (user_id{names}) VALUES (%s{", %s" * len(columns)})',  # noqa: S608  # pyright: ignore[reportArgumentType]  # column names are test literals
             (user_id, *columns.values()),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class CrashesAfterTheMove(Database):
+    async def execute_raw(self, query: str, *args: object) -> int:
+        changed: Final = await Database.execute_raw(self, query, *args)
+        if "LiteLLM_AppliedBudgetMigration" in query:
+            raise RuntimeError("lost connection")
+        return changed
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,3 +364,107 @@ async def test_a_worker_that_follows_off_asks_nothing_about_applied_spend(databa
     _ = await follow_state(database)
 
     assert await user_period_spend(database, ("both-c",)) == {}
+
+
+USER_MONEY: Final = """
+SELECT u.user_id, u.spend AS legacy, a.spend AS applied, u.total_spend + COALESCE(a.unrecorded_total_spend, 0) AS total
+FROM "LiteLLM_UserTable" AS u
+LEFT JOIN "LiteLLM_AppliedBudget" AS a ON a.entity_type = 'user' AND a.entity_id = u.user_id
+WHERE u.user_id LIKE %s ORDER BY u.user_id
+"""
+
+
+async def _switch(database: Database, mode: Literal["on", "rolled_back"]) -> None:
+    stored: Final = await load_state(database)
+    requested: Final = request_mode(stored, mode)
+    assert isinstance(requested, MigrationState), requested
+    assert await save_state(database, expected=stored, new=requested)
+
+
+async def _worker_reports(database: Database, worker_id: str, report: str | None) -> None:
+    _ = await database.connection.execute(
+        'INSERT INTO "LiteLLM_ProxyWorkerHeartbeat" (worker_id, hostname, last_heartbeat_at, applied_budgets_state) '
+        "VALUES (%s, 'test', NOW(), %s) ON CONFLICT (worker_id) DO UPDATE SET "
+        "applied_budgets_state = EXCLUDED.applied_budgets_state, last_heartbeat_at = NOW()",
+        (worker_id, report),
+    )
+
+
+async def _run_phase(database: Database) -> None:
+    await _worker_reports(database, "job-worker", reported_state(await load_state(database)))
+    assert await run_migration(database) == "phase_done"
+
+
+async def test_the_full_cycle_keeps_every_cost_exactly_once(database: Database) -> None:
+    _ = await database.connection.execute('DELETE FROM "LiteLLM_ProxyWorkerHeartbeat"')
+    await database.user("cycle-a", max_budget=10.0, spend=3.0, total_spend=30.0)
+    await database.user("cycle-b", spend=5.0, total_spend=50.0)
+
+    await _switch(database, "on")
+    await _run_phase(database)
+    _ = await database.execute_raw(USER_SPEND_SQL, ["cycle-a", "cycle-b"], [1.0, 1.0])
+    copied: Final = await database.rows(USER_MONEY, "cycle-%")
+    await _run_phase(database)
+    _ = await database.execute_raw(USER_SPEND_SQL, ["cycle-a", "cycle-b"], [1.0, 1.0])
+    moved: Final = await database.rows(USER_MONEY, "cycle-%")
+    await _switch(database, "rolled_back")
+    _ = await database.execute_raw(USER_SPEND_SQL, ["cycle-a", "cycle-b"], [1.0, 1.0])
+    await _run_phase(database)
+    returned: Final = await database.rows(USER_MONEY, "cycle-%")
+    await _switch(database, "on")
+    await _run_phase(database)
+    await _run_phase(database)
+    _ = await database.execute_raw(USER_SPEND_SQL, ["cycle-a", "cycle-b"], [1.0, 1.0])
+
+    assert (copied, moved, returned, await database.rows(USER_MONEY, "cycle-%"), await load_state(database)) == (
+        [
+            {"user_id": "cycle-a", "legacy": 3.0, "applied": 1.0, "total": 31.0},
+            {"user_id": "cycle-b", "legacy": 6.0, "applied": None, "total": 51.0},
+        ],
+        [
+            {"user_id": "cycle-a", "legacy": 0.0, "applied": 5.0, "total": 32.0},
+            {"user_id": "cycle-b", "legacy": 7.0, "applied": None, "total": 52.0},
+        ],
+        [
+            {"user_id": "cycle-a", "legacy": 6.0, "applied": 0.0, "total": 33.0},
+            {"user_id": "cycle-b", "legacy": 8.0, "applied": None, "total": 53.0},
+        ],
+        [
+            {"user_id": "cycle-a", "legacy": 0.0, "applied": 7.0, "total": 34.0},
+            {"user_id": "cycle-b", "legacy": 9.0, "applied": None, "total": 54.0},
+        ],
+        MigrationState(mode="on", phase="done", cursor=None, run=3),
+    )
+
+
+@pytest.mark.parametrize("report", [None, "1:off:done"], ids=["older release", "has not seen the switch"])
+async def test_the_job_waits_for_a_live_worker_that_does_not_report_the_stored_state(
+    database: Database, report: str | None
+) -> None:
+    _ = await database.connection.execute('DELETE FROM "LiteLLM_ProxyWorkerHeartbeat"')
+    await database.user("wait-a", max_budget=10.0, spend=3.0)
+    await _switch(database, "on")
+    await _worker_reports(database, "caught-up", reported_state(await load_state(database)))
+    await _worker_reports(database, "behind", report)
+
+    assert (await run_step(database), await database.rows(USER_MONEY, "wait-%")) == (
+        "waiting_for_workers",
+        [{"user_id": "wait-a", "legacy": 3.0, "applied": None, "total": 0.0}],
+    )
+
+
+async def test_a_batch_that_fails_midway_leaves_the_spend_and_the_cursor_where_they_were(database: Database) -> None:
+    _ = await database.connection.execute('DELETE FROM "LiteLLM_ProxyWorkerHeartbeat"')
+    await database.user("crash-a", max_budget=10.0, spend=3.0)
+    await _switch(database, "on")
+    await _run_phase(database)
+    before: Final = await load_state(database)
+    await _worker_reports(database, "job-worker", reported_state(before))
+
+    with pytest.raises(RuntimeError, match="lost connection"):
+        _ = await run_step(CrashesAfterTheMove(database.connection))
+
+    assert (await database.rows(USER_MONEY, "crash-%"), await load_state(database)) == (
+        [{"user_id": "crash-a", "legacy": 3.0, "applied": 0.0, "total": 0.0}],
+        before,
+    )

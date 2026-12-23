@@ -502,6 +502,8 @@ from litellm.proxy.analytics_endpoints.analytics_endpoints import (
     router as analytics_router,
 )
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload
+from litellm.proxy.applied_budgets.endpoints import router as applied_budgets_router
+from litellm.proxy.applied_budgets.job import JOB_INTERVAL_SECONDS, run_migration
 from litellm.proxy.applied_budgets.spend import TOTAL_SPEND_INTERVAL_SECONDS, record_user_total_spend
 from litellm.proxy.applied_budgets.store import FOLLOW_INTERVAL_SECONDS, follow_and_report
 from litellm.proxy.artifacts.endpoints import router as artifacts_router
@@ -11784,6 +11786,18 @@ class ProxyStartupEvent:
             "interval",
             seconds=TOTAL_SPEND_INTERVAL_SECONDS,
             id="applied_budgets_total_spend_job",
+            replace_existing=True,
+            misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+        )
+
+        async def migrate_applied_budgets() -> None:
+            _ = await run_migration(prisma_client.db)  # pyright: ignore[reportArgumentType]  # the Prisma client's raw calls are untyped
+
+        scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
+            traced_background_job("applied_budgets_migration", migrate_applied_budgets),
+            "interval",
+            seconds=JOB_INTERVAL_SECONDS,
+            id="applied_budgets_migration_job",
             replace_existing=True,
             misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
         )
@@ -23489,6 +23503,7 @@ include_router(app, latest_release_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, reference_rates_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, team_callback_router, RouteCategory.MANAGEMENT)
 include_router(app, budget_management_router, RouteCategory.MANAGEMENT)
+include_router(app, applied_budgets_router, RouteCategory.MANAGEMENT)
 include_router(app, model_management_router, RouteCategory.MANAGEMENT)
 include_router(app, model_access_group_management_router, RouteCategory.MANAGEMENT)
 include_router(app, auto_router_management_router, RouteCategory.MANAGEMENT)
