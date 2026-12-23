@@ -452,6 +452,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         if batch_limiter is not None:
             stash.call_type = call_type
             stash.native_state = state
+            stash.native_limiter = self.bridge
             prepared: Final = None if auth is None else await _prepared_batch(batch_limiter, data, auth)  # pyright: ignore[reportArgumentType]  # only the batch limiter is keyed by call type
             if isinstance(prepared, Abort):
                 return prepared
@@ -469,6 +470,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         lookups, ceiling = await _lookups(limiter, view, data, ctx)
         stash.call_type = call_type
         stash.native_state = state
+        stash.native_limiter = self.bridge
         try:
             return await self._hosted(
                 reads,
