@@ -326,7 +326,10 @@ def _stored_response_request_headers(
         headers=dict(extra_headers or {}), model=model, litellm_params=litellm_params
     )
     validated_by_provider: Final = responses_api_provider_config.custom_llm_provider == litellm.LlmProviders.CHATGPT
-    return _merge_headers_case_insensitive(provider_headers, None if validated_by_provider else extra_headers)
+    return responses_api_provider_config.pin_provider_owned_headers(
+        _merge_headers_case_insensitive(provider_headers, None if validated_by_provider else extra_headers),
+        litellm_params,
+    )
 
 
 def _stored_response_signed_headers(
@@ -1694,6 +1697,7 @@ class BaseLLMHTTPHandler:
                 json_mode=json_mode,
                 optional_params=_OPTIONAL_PARAMS.validate_python(optional_params),
                 logging_obj=logging_obj,
+                litellm_params=litellm_params,
             )
             if isinstance(completion_stream, BaseModelResponseIterator):
                 completion_stream.http_response = response
@@ -1837,6 +1841,7 @@ class BaseLLMHTTPHandler:
                 json_mode=json_mode,
                 optional_params=_OPTIONAL_PARAMS.validate_python(optional_params),
                 logging_obj=logging_obj,
+                litellm_params=litellm_params,
             )
             if isinstance(completion_stream, BaseModelResponseIterator):
                 completion_stream.http_response = response
@@ -2963,13 +2968,13 @@ class BaseLLMHTTPHandler:
         if native_output_rebuild:
             return "native_output_rebuild"
         from litellm.llms.anthropic.common_utils import (
-            is_anthropic_invalid_thinking_block_error,
             is_anthropic_missing_leading_thinking_error,
+            is_anthropic_thinking_strip_error,
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
         )
 
-        strips_thinking: Final = is_anthropic_invalid_thinking_block_error(
+        strips_thinking: Final = is_anthropic_thinking_strip_error(
             error_text
         ) or is_anthropic_missing_leading_thinking_error(error_text)
         triggers: Final = tuple(
@@ -3734,8 +3739,11 @@ class BaseLLMHTTPHandler:
                 litellm_params=litellm_params,
             )
         )
-        headers = _merge_headers_case_insensitive(  # rebind-ok: validation replaces the method's incoming headers
-            provider_headers, extra_headers if custom_llm_provider != "chatgpt" else None
+        headers = responses_api_provider_config.pin_provider_owned_headers(  # rebind-ok: validation replaces the method's incoming headers
+            _merge_headers_case_insensitive(
+                provider_headers, extra_headers if custom_llm_provider != "chatgpt" else None
+            ),
+            litellm_params,
         )
 
         # Check if streaming is requested
@@ -3984,8 +3992,11 @@ class BaseLLMHTTPHandler:
                 litellm_params=litellm_params,
             )
         )
-        validated_headers: Final = _merge_headers_case_insensitive(
-            provider_headers, extra_headers if custom_llm_provider != "chatgpt" else None
+        validated_headers: Final = responses_api_provider_config.pin_provider_owned_headers(
+            _merge_headers_case_insensitive(
+                provider_headers, extra_headers if custom_llm_provider != "chatgpt" else None
+            ),
+            litellm_params,
         )
 
         # Check if streaming is requested
