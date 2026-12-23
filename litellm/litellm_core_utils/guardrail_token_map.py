@@ -139,11 +139,12 @@ def restored_text(text: str, token_map: TokenMap, *, as_json: bool = False) -> R
 class GuardrailTokenMaps:
     """One request's token maps by guardrail name, None for a guardrail that may still return one."""
 
-    __slots__ = ("_returned", "restoring")
+    __slots__ = ("_returned", "restoring", "serves_a_stream")
 
     def __init__(self) -> None:
         self._returned: Mapping[str | None, Mapping[str, str] | None] = MappingProxyType({})
         self.restoring: TokenMap = _NOTHING_TO_RESTORE
+        self.serves_a_stream: bool = False
 
     def __deepcopy__(self, memo: object) -> GuardrailTokenMaps:
         return self
@@ -186,6 +187,11 @@ class GuardrailTokenMaps:
             {name: None if token_map is None else MappingProxyType({}) for name, token_map in self._returned.items()}
         )
         self.restoring = _NOTHING_TO_RESTORE
+
+    def drop_after_failure(self) -> None:
+        """A stream still holds text to restore while its own failure is reported, and drops the map when it ends."""
+        if not self.serves_a_stream:
+            self.drop()
 
     def restores_reply(self) -> bool:
         return bool(self.restoring.values)

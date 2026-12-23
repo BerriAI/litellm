@@ -503,6 +503,8 @@ class UnifiedLLMGuardrails(CustomLogger):
         request_data: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth,
     ) -> AsyncGenerator[object, None]:
+        token_maps: Final = token_maps_of(request_data.get("litellm_logging_obj"))
+        token_maps.serves_a_stream = True
         cut_short_by: Final[list[str | bytes | Exception]] = []  # mutable-ok: another guardrail's block or a failure
 
         async def chunks() -> AsyncGenerator[object, None]:
@@ -537,7 +539,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                     raise ending
                 yield ending
         finally:
-            token_maps_of(request_data.get("litellm_logging_obj")).drop()
+            token_maps.drop()
             await stream.aclose()
 
     async def async_moderation_hook(

@@ -4245,6 +4245,7 @@ class TestTokenMapReplies:
     @pytest.mark.parametrize("raises", [True, False], ids=["the_model_fails", "another_guardrail_blocks"])
     async def test_a_stream_that_is_cut_short_still_serves_the_text_that_came_before(self, raises: bool) -> None:
         log, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
         served: Final[list[object]] = []  # mutable-ok: what the client had read when the stream failed
 
         async def cut_short() -> AsyncGenerator[object, None]:
@@ -4256,6 +4257,9 @@ class TestTokenMapReplies:
             if raises:
                 raise ConnectionError("the model went away")
             yield "data: blocked\n\n"
+            await proxy_logging.post_call_failure_hook(
+                request_data=request, original_exception=ValueError("blocked"), user_api_key_dict=CHAT_KEY
+            )
 
         async def read() -> None:
             async for item in UnifiedLLMGuardrails().restored_stream(cut_short(), request, CHAT_KEY):
