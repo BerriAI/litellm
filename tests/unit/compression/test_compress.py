@@ -560,3 +560,32 @@ def test_bound_thinking_stays_when_nothing_in_the_history_can_be_compressed(monk
 
     assert result["messages"] == messages
     assert result["compression_skipped_reason"] == "replayed_thinking"
+
+
+def test_chat_completions_tool_call_turn_whose_only_content_was_thinking_keeps_its_tool_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    tool_calls: Final = [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}]
+    model_turn: Final = {
+        "role": "assistant",
+        "content": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}],
+        "tool_calls": tool_calls,
+    }
+
+    result: Final = compress(
+        [
+            {"role": "user", "content": "Gardening notes: tomatoes need sun. " * 30},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": "Is it raining in Paris?"},
+            model_turn,
+            {"role": "tool", "tool_call_id": "call_1", "content": "Rainy all week in Paris. " * 400},
+        ],
+        model="gpt-4o",
+        compression_trigger=2000,
+        compression_target=1000,
+    )
+
+    assert result["cache"]
+    assert not _replays_any_thinking(result["messages"])
+    assert {"role": "assistant", "content": None, "tool_calls": tool_calls} in result["messages"]

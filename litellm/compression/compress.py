@@ -282,11 +282,23 @@ def _cache_marker_after(messages: Sequence[Mapping[str, object]], index: int) ->
     return any(_message_has_cache_control(message) for message in messages[index:])
 
 
-def _without_replayed_thinking(messages: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
-    from litellm.llms.anthropic.common_utils import strip_thinking_blocks_from_anthropic_messages
+def _without_thinking(message: Mapping[str, object]) -> Mapping[str, object] | None:
+    without_field: Final = {key: value for key, value in message.items() if key != "thinking_blocks"}
+    content: Final = message.get("content")
+    if not isinstance(content, list):
+        return without_field
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return without_field
+    kept_blocks: Final = [block for block in blocks if block.get("type") not in _THINKING_BLOCK_TYPES]
+    if kept_blocks:
+        return {**without_field, "content": kept_blocks}
+    return {**without_field, "content": None} if without_field.get("tool_calls") else None
 
-    without_blocks: Final = _MAPPING_LIST.validate_python(strip_thinking_blocks_from_anthropic_messages(messages))
-    return [{key: value for key, value in message.items() if key != "thinking_blocks"} for message in without_blocks]
+
+def _without_replayed_thinking(messages: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    return [stripped for stripped in map(_without_thinking, messages) if stripped is not None]
 
 
 def _keep_replayed_thinking_turns(
