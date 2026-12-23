@@ -170,3 +170,60 @@ impl LimiterState {
             .clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    fn state_holding_a_slot() -> LimiterState {
+        let state = LimiterState::default();
+        state.stash().parallel_slot = Some(SlotAcquisition {
+            slot_id: "slot".to_owned(),
+            gauges: Vec::new(),
+        });
+        state
+    }
+
+    #[rstest]
+    #[case::one_borrower(1)]
+    #[case::three_borrowers(3)]
+    fn a_lent_slot_is_released_only_when_its_last_borrower_returns(#[case] borrowers: usize) {
+        let state = state_holding_a_slot();
+        let lent: Vec<bool> = (0..borrowers).map(|_| state.lend_slot()).collect();
+        let deferred = state.defers_release_to_borrowers();
+        let returns: Vec<bool> = (0..borrowers)
+            .map(|_| state.last_borrower_returns_released_slot())
+            .collect();
+
+        let mut last_only = vec![false; borrowers];
+        last_only[borrowers - 1] = true;
+        assert_eq!(
+            (lent, deferred, returns, state.defers_release_to_borrowers()),
+            (vec![true; borrowers], true, last_only, false)
+        );
+    }
+
+    #[test]
+    fn a_borrower_that_returns_before_the_owner_lets_go_leaves_the_release_to_the_owner() {
+        let state = state_holding_a_slot();
+        let lent = state.lend_slot();
+        let due_on_return = state.last_borrower_returns_released_slot();
+
+        assert_eq!(
+            (lent, due_on_return, state.defers_release_to_borrowers()),
+            (true, false, false)
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_slot_lends_nothing() {
+        let state = LimiterState::default();
+
+        assert_eq!(
+            (state.lend_slot(), state.defers_release_to_borrowers()),
+            (false, false)
+        );
+    }
+}
