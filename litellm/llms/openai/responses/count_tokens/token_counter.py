@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from types import MappingProxyType
-from typing import Final, cast
+from typing import Final
 
 import httpx
 import openai
@@ -328,7 +328,9 @@ def _bridged_chat_request_parts(
 
     if any(message["role"] not in _BRIDGED_CHAT_ROLES for message in messages):
         return _lenient_chat_request_parts(messages, system, tools)
-    sent_messages: Final = [cast(AllMessageValues, cleanup_none_field_in_message(message)) for message in messages]
+    sent_messages: Final = (
+        structured_messages_from_response([cleanup_none_field_in_message(message) for message in messages]) or messages
+    )
     try:
         input_items, instructions = (
             LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
