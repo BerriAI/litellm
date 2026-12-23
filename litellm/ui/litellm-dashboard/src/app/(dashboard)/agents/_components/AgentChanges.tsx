@@ -52,7 +52,7 @@ export default function AgentChanges({ admin, userId, agents, teams, onDeployed 
   const sent = (id: string) => void update({ changes: "queue", changeId: id });
   const listTitle = admin ? t("queue") : t("mine");
   const listHint = admin ? t("queueHint") : t("mineHint");
-  const list = { focusId: returnTo, onSelect: open };
+  const list = { admin, userId, focusId: returnTo, onSelect: open };
   return (
     <>
       <Button variant="outline" onClick={() => show("queue")}>
@@ -83,6 +83,7 @@ export default function AgentChanges({ admin, userId, agents, teams, onDeployed 
                 key={changeId}
                 id={changeId}
                 admin={admin}
+                userId={userId}
                 agents={agents}
                 teams={teams}
                 onOpen={open}

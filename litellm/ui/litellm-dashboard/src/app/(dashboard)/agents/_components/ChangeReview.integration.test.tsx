@@ -41,7 +41,8 @@ const sent = () =>
 /** Answers reads with `row` and each write with the next of `writes`. */
 function proxy(row: object, ...writes: (() => Response | Promise<Response>)[]) {
   const queue = writes[Symbol.iterator]();
-  network.mockImplementation(async (_, init) => {
+  network.mockImplementation(async (input, init) => {
+    if (String(input).includes("/user/list")) return Response.json({ users: [] });
     if (init?.method !== "POST") return Response.json(row);
     return (queue.next().value ?? (() => Response.error()))();
   });
@@ -52,6 +53,7 @@ const show = (admin = true, onAgentChanged = vi.fn()) =>
     <ChangeReview
       id="p1"
       admin={admin}
+      userId="alex"
       agents={agents}
       onAgentChanged={onAgentChanged}
       onOpen={vi.fn()}
@@ -105,6 +107,7 @@ describe("ChangeReview", () => {
       <ChangeReview
         id="p1"
         admin
+        userId="alex"
         agents={agents}
         teams={teams}
         onAgentChanged={vi.fn()}
@@ -139,6 +142,29 @@ describe("ChangeReview", () => {
     show();
 
     expect(await screen.findByText(/^Applied · sam/)).toBeInTheDocument();
+  });
+
+  it("shows an admin who wrote and who decided a change, by email", async () => {
+    const users = [
+      { user_id: "sam", user_email: "sam@example.com" },
+      { user_id: "kim", user_email: "kim@example.com" },
+    ];
+    const row = change({ status: "rejected", decided_by: "kim", actions: [] });
+    network.mockImplementation(async (input) => Response.json(String(input).includes("/user/list") ? { users } : row));
+    show();
+
+    expect(await screen.findByText("Decided by kim@example.com")).toBeInTheDocument();
+    expect(screen.getByText(/· sam@example.com,/)).toBeInTheDocument();
+  });
+
+  it("tells a member an admin decided, without saying who", async () => {
+    const mine = { status: "rejected", created_by: "alex", decided_by: "kim", diff: null, actions: [] };
+    proxy(change(mine));
+    show(false);
+
+    expect(await screen.findByText("Decided by an admin")).toBeInTheDocument();
+    expect(screen.getByText(/· You,/)).toBeInTheDocument();
+    expect(network.mock.calls.map(([input]) => String(input)).join()).not.toContain("/user/list");
   });
 
   it("rejects only with a reason", async () => {
@@ -265,7 +291,8 @@ describe("ChangeReview", () => {
       () => second.promise,
       () => Response.json(change({ current_version: 3 })),
     ][Symbol.iterator]();
-    network.mockImplementation(async (_, init) => {
+    network.mockImplementation(async (input, init) => {
+      if (String(input).includes("/user/list")) return Response.json({ users: [] });
       if (init?.method === "POST") return refusal(409, "stale_version");
       return (reads.next().value ?? (() => Response.error()))();
     });
