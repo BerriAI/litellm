@@ -489,13 +489,20 @@ def test_personal_claude_fails_closed(monkeypatch, cli_runner, connected, frames
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Tests a Unix npm executable")
-def test_personal_claude_preserves_node(monkeypatch, tmp_path):
+def test_personal_claude_preserves_node_and_relative_config(monkeypatch, tmp_path):
     from litellm.proxy.client.cli.commands import claude_connection
 
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "profile").mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "profile")
     node_dir: Final = tmp_path / "node-bin"
     node_dir.mkdir()
     node: Final = node_dir / "node"
-    node.write_text("#!/bin/sh\n[ -z \"$ANTHROPIC_API_KEY\" ] && printf 'node found'\n")
+    node.write_text(
+        "#!/bin/sh\n"
+        '[ -d "$CLAUDE_CONFIG_DIR" ] || exit 1\n'
+        "[ -z \"$ANTHROPIC_API_KEY\" ] && printf 'node found'\n"
+    )
     node.chmod(0o700)
     claude: Final = tmp_path / "claude"
     claude.write_text("#!/usr/bin/env node\n")

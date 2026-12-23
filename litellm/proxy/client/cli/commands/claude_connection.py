@@ -41,13 +41,15 @@ def _invoke(args: tuple[str, ...], prompt: str = "") -> bytes:
         raise click.ClickException("Install Claude Code and sign in with claude auth login.")
     # npm launchers use /usr/bin/env node. Add only the selected interpreter's directory.
     node: Final = shutil.which("node")
+    config_dir: Final = os.environ.get("CLAUDE_CONFIG_DIR")
     env: Final = {
         "HOME": str(Path.home()),
         "PATH": os.pathsep.join((str(Path(node).absolute().parent), os.defpath)) if node else os.defpath,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
         "DISABLE_AUTOUPDATER": "1",
-        **{key: os.environ[key] for key in ("CLAUDE_CONFIG_DIR", "USERPROFILE", "SYSTEMROOT") if key in os.environ},
+        **{key: os.environ[key] for key in ("USERPROFILE", "SYSTEMROOT") if key in os.environ},
+        **({"CLAUDE_CONFIG_DIR": str(Path(config_dir).absolute())} if config_dir else {}),
     }
     with tempfile.TemporaryDirectory() as cwd:
         try:

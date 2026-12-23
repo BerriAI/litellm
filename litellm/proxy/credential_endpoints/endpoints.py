@@ -1214,16 +1214,17 @@ async def update_credential(
         new_decrypted_values: Final = _CREDENTIAL_DICT_ADAPTER.validate_python(
             decrypted_credential(merged_credential).credential_values
         )
-        still_per_user: Final = (
-            new_decrypted_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+        same_copilot_mode: Final = (
+            decrypted_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+            and new_decrypted_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
         )
         old_host: Final = normalized_github_host(decrypted_values.get(GITHUB_COPILOT_HOST_KEY))
         new_host: Final = normalized_github_host(new_decrypted_values.get(GITHUB_COPILOT_HOST_KEY))
         host_changed: Final = old_host is None or old_host != new_host
-        same_claude_mode: Final = decrypted_values.get(
-            "anthropic_auth_type"
-        ) == "claude_code_per_user" and _is_claude_code_connection(decrypted_credential(merged_credential))
-        if not same_claude_mode and (not still_per_user or host_changed):
+        same_claude_mode: Final = _is_claude_code_connection(
+            decrypted_stored_credential
+        ) and _is_claude_code_connection(decrypted_credential(merged_credential))
+        if not same_claude_mode and (not same_copilot_mode or host_changed):
             await _purge_user_connections_for_credential(credential_name)
 
         return {"success": True, "message": "Credential updated successfully"}

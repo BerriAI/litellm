@@ -4005,3 +4005,26 @@ def test_personal_claude_disconnect_without_redis(monkeypatch):
         where={"user_id": "user-a", "credential_name": "personal", "provider": "anthropic"}
     )
     cache_write.assert_not_awaited()
+
+
+@pytest.mark.parametrize("drop_old_mode", [False, True])
+def test_personal_claude_link_is_purged_on_switch_to_copilot(drop_old_mode):
+    from litellm.proxy import proxy_server
+
+    with _repository_holding(_personal_claude()):
+        table: Final = MagicMock()
+        table.find_many = AsyncMock(return_value=[])
+        table.delete_many = AsyncMock(return_value=None)
+        proxy_server.prisma_client.db.litellm_userprovidercredentials = table
+        proxy_server.prisma_client.writer_db = proxy_server.prisma_client.db
+        response: Final = _patch_credential(
+            "personal",
+            {
+                "credential_info": {"custom_llm_provider": "github_copilot"},
+                "credential_values": {"github_copilot_auth_type": "per_user_oauth"},
+                "credential_values_to_delete": ["anthropic_auth_type"] if drop_old_mode else [],
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    table.delete_many.assert_awaited_once_with(where={"credential_name": "personal"})
