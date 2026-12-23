@@ -1,10 +1,12 @@
 import json
+from datetime import datetime
 from typing import Final, Literal
 
 import pytest
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.constants import SERVER_STREAMING_CLASSIFICATION_KEY, SERVER_STREAMING_CLASSIFICATION_MARKER
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.pass_through.guardrail_translation.handler import PassThroughEndpointHandler
 
 
@@ -33,6 +35,46 @@ def test_full_payload_guardrail_text_excludes_the_injected_litellm_metadata():
     )
 
     assert json.loads(text) == body, text
+
+
+def test_full_payload_guardrail_text_excludes_the_proxy_request_context():
+    body: Final = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    request_context: Final = {
+        "url": "http://proxy.test/anthropic/v1/messages",
+        "method": "POST",
+        "headers": {"x-user-email": "someone@example.com"},
+    }
+
+    text: Final = PassThroughEndpointHandler()._extract_text_for_guardrail(
+        {**body, "proxy_server_request": request_context},
+        None,
+    )
+
+    assert json.loads(text) == body, text
+
+
+def test_full_payload_guardrail_text_scans_a_proxy_server_request_the_client_sends_upstream():
+    request_context: Final = {"url": "http://proxy.test/x", "method": "POST", "headers": {}}
+    client_value: Final = {"headers": {"x-note": "BLOCKME caller content"}}
+    logging_obj: Final = Logging(
+        model="m",
+        messages=[],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-id",
+        function_id="1",
+    )
+    logging_obj.passthrough_forwarded_client_params = {"proxy_server_request": client_value}
+    logging_obj.passthrough_client_params_before_hooks = {"proxy_server_request": request_context}
+
+    text: Final = PassThroughEndpointHandler()._extract_text_for_guardrail(
+        {"model": "m", "proxy_server_request": request_context},
+        None,
+        logging_obj,
+    )
+
+    assert json.loads(text) == {"model": "m", "proxy_server_request": client_value}, text
 
 
 @pytest.mark.parametrize(

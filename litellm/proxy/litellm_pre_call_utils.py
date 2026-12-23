@@ -2757,7 +2757,7 @@ class LiteLLMProxyRequestSetup:
 
     @staticmethod
     def add_litellm_metadata_from_request_headers(
-        headers: dict,
+        headers: Mapping[str, str],
         data: dict,
         _metadata_variable_name: str,
     ) -> dict:
@@ -2781,9 +2781,7 @@ class LiteLLMProxyRequestSetup:
         # Finally update the requests metadata with the `metadata_from_headers`
         #########################################################################################
 
-        normalized_headers: Final = MappingProxyType(
-            {k.lower(): v for k, v in headers.items() if isinstance(k, str) and isinstance(v, str)}
-        )
+        normalized_headers: Final = MappingProxyType({k.lower(): v for k, v in headers.items()})
         agent_id_from_header: Final = headers.get("x-litellm-agent-id")
         # Explicit litellm headers take precedence; fall back to any x-*-session-id header.
         chain_id: Final = get_chain_id_from_headers(dict(headers))
@@ -3670,6 +3668,25 @@ def _cleaned_request_headers(
     return headers
 
 
+async def _client_request_headers(
+    request: Request,
+    general_settings: Mapping[str, object] | None,
+    *,
+    allow_client_message_redaction_opt_out: bool,
+    iap_authenticated: bool,
+) -> Mapping[str, str]:
+    return await filter_iap_provider_headers(
+        request,
+        _cleaned_request_headers(
+            request,
+            general_settings,
+            allow_client_message_redaction_opt_out=allow_client_message_redaction_opt_out,
+            iap_authenticated=iap_authenticated,
+        ),
+        general_settings or {},
+    )
+
+
 def _logging_safe_headers_from(headers: Mapping[str, str]) -> Mapping[str, str]:
     from litellm.proxy.mcp_server.utils import upstream_credential_headers
 
@@ -3694,6 +3711,38 @@ def logging_safe_request_headers(
             ),
         )
     )
+
+
+class GuardrailRequestContext(TypedDict):
+    url: ReadOnly[str]
+    method: ReadOnly[str]
+    headers: ReadOnly[Mapping[str, str]]
+
+
+def _url_with_redacted_query_key(request: Request) -> str:
+    return str(
+        request.url.include_query_params(key=REDACTED_HEADER_VALUE) if "key" in request.query_params else request.url
+    )
+
+
+async def guardrail_request_context(
+    request: Request,
+    general_settings: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> GuardrailRequestContext:
+    from litellm.proxy.auth.user_api_key_auth import is_iap_authenticated
+
+    headers: Final = await _client_request_headers(
+        request,
+        general_settings,
+        allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict),
+        iap_authenticated=is_iap_authenticated(request),
+    )
+    return {
+        "url": _url_with_redacted_query_key(request),
+        "method": request.method,
+        "headers": _logging_safe_headers_from(headers),
+    }
 
 
 async def add_litellm_data_to_request(
@@ -3766,15 +3815,11 @@ async def add_litellm_data_to_request(
         await _reject_iap_proxy_credentials_in_body(request, data, general_settings_view or {})
     _raw_headers: Final = RedactedDict(safe_get_request_headers(request))
     forward_llm_auth: Final = _forwards_llm_provider_auth_headers(general_settings)
-    _headers: Final = await filter_iap_provider_headers(
+    _headers: Final = await _client_request_headers(
         request,
-        _cleaned_request_headers(
-            request,
-            general_settings,
-            allow_client_message_redaction_opt_out=_allow_client_message_redaction_opt_out,
-            iap_authenticated=iap_authenticated,
-        ),
-        general_settings_view or {},
+        general_settings_view,
+        allow_client_message_redaction_opt_out=_allow_client_message_redaction_opt_out,
+        iap_authenticated=iap_authenticated,
     )
     _logging_safe_headers: Final = _logging_safe_headers_from(_headers)
     verbose_proxy_logger.debug("Request Headers: %s", _logging_safe_headers)

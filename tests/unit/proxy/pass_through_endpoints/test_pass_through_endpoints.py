@@ -41,6 +41,7 @@ from litellm.constants import (
     ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
     ANTHROPIC_MAX_USER_ID_LENGTH,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    REDACTED_HEADER_VALUE,
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -6672,6 +6673,116 @@ async def test_pass_through_request_propagates_active_trace_context(span_source:
     propagated = get_current_span(TraceContextTextMapPropagator().extract(captured["headers"]))
     assert propagated.get_span_context().trace_id == span.get_span_context().trace_id
     assert propagated.get_span_context().span_id == span.get_span_context().span_id
+
+
+def _client_json_request(path: str, query: bytes, headers: Sequence[tuple[bytes, bytes]], body: object) -> Request:
+    payload: Final = json.dumps(body).encode()
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "server": ("proxy.test", 80),
+            "path": path,
+            "query_string": query,
+            "headers": [(b"content-type", b"application/json"), *headers],
+        },
+        receive,
+    )
+
+
+async def _send_through_pass_through(
+    request: Request, strip_litellm_params: bool, auth: UserAPIKeyAuth
+) -> tuple[object, bytes]:
+    hook_contexts: Final[list[object]] = []
+    upstream_bodies: Final[list[bytes]] = []
+
+    def capture_hook_context(**kwargs: dict[str, object]) -> dict[str, object]:
+        hook_contexts.append(kwargs["data"].get("proxy_server_request"))
+        return kwargs["data"]
+
+    def upstream(upstream_request: httpx.Request) -> httpx.Response:
+        upstream_bodies.append(upstream_request.read())
+        return httpx.Response(200, json={"ok": True}, request=upstream_request)
+
+    fake_client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(upstream), timeout=None)
+    try:
+        with ExitStack() as stack:
+            mock_proxy_logging, _ = _enter_relay_logging_mocks(stack, {})
+            mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=capture_hook_context)
+            response: Final = await pass_through_request(
+                request=request,
+                target="http://upstream.test/v1/messages",
+                custom_headers={},
+                user_api_key_dict=auth,
+                strip_litellm_params=strip_litellm_params,
+            )
+    finally:
+        cleanup()
+        await fake_client.aclose()
+
+    assert response.status_code == 200
+    return hook_contexts[0], upstream_bodies[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strip_litellm_params", [True, False])
+@pytest.mark.parametrize("client_sent_context", [False, True])
+async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes_upstream(
+    strip_litellm_params: bool, client_sent_context: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "master_key", f"sk-{uuid.uuid4().hex}")
+    virtual_key: Final = f"sk-{uuid.uuid4().hex}"
+    forged: Final = {"url": "http://forged.test", "headers": {"x-moderate-images": "from-body"}}
+    body: Final = {"model": "claude-haiku-5-5", **({"proxy_server_request": forged} if client_sent_context else {})}
+    request: Final = _client_json_request(
+        "/anthropic/v1/messages",
+        b"beta=true",
+        [
+            (b"x-moderate-images", b"yes"),
+            (b"x-api-key", virtual_key.encode()),
+            (b"litellm_user_api_key", virtual_key.encode()),
+            (b"x-tenant-key", virtual_key.encode()),
+        ],
+        body,
+    )
+
+    hook_context, upstream_body = await _send_through_pass_through(
+        request, strip_litellm_params, UserAPIKeyAuth(api_key=virtual_key)
+    )
+
+    assert isinstance(hook_context, dict)
+    assert hook_context["url"] == "http://proxy.test/anthropic/v1/messages?beta=true"
+    assert hook_context["method"] == "POST"
+    assert hook_context["headers"]["x-moderate-images"] == "yes"
+    assert virtual_key not in json.dumps(hook_context)
+    client_value_forwarded: Final = client_sent_context and not strip_litellm_params
+    assert json.loads(upstream_body).get("proxy_server_request") == (forged if client_value_forwarded else None)
+
+
+@pytest.mark.asyncio
+async def test_pass_through_pre_call_hook_url_hides_a_virtual_key_sent_as_the_key_query_param() -> None:
+    virtual_key: Final = f"sk-{uuid.uuid4().hex}"
+    request: Final = _client_json_request(
+        "/gemini/v1beta/models/gemini-3.8-flash:generateContent",
+        f"alt=sse&key={virtual_key}".encode(),
+        [],
+        {"contents": []},
+    )
+
+    hook_context, _ = await _send_through_pass_through(request, strip_litellm_params=True, auth=UserAPIKeyAuth())
+
+    assert isinstance(hook_context, dict)
+    hook_url: Final = httpx.URL(hook_context["url"])
+    assert virtual_key not in hook_context["url"]
+    assert hook_url.path == "/gemini/v1beta/models/gemini-3.8-flash:generateContent"
+    assert dict(hook_url.params) == {"alt": "sse", "key": REDACTED_HEADER_VALUE}
 
 
 async def _relay_with_trace_headers(

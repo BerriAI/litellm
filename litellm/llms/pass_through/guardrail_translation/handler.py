@@ -105,7 +105,8 @@ class PassThroughEndpointHandler(BaseTranslation):
             **{
                 k: v
                 for k, v in without_server_streaming_classification(data).items()
-                if not k.startswith("_") and k not in ("metadata", "litellm_metadata", "litellm_logging_obj")
+                if not k.startswith("_")
+                and k not in ("metadata", "litellm_metadata", "litellm_logging_obj", "proxy_server_request")
             },
             **forwarded_client_params,
         }

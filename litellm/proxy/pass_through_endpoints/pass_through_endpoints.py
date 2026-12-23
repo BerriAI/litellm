@@ -176,6 +176,7 @@ from litellm.proxy.common_utils.switched_route import SwitchedRoute
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ResponsesWebSocketClose
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
     ROUTER_RESERVED_METADATA_FIELDS,
+    GuardrailRequestContext,
     LiteLLMProxyRequestSetup,
     _get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _key_or_team_allows_client_pricing_override,  # pyright: ignore[reportPrivateUsage]  # reuse the proxy's pricing trust policy
@@ -185,6 +186,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     filter_iap_provider_headers,
     filter_iap_provider_query,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
+    guardrail_request_context,
     matches_proxy_key_header,
     passthrough_request_headers,
     prepare_custom_guardrail_billing,
@@ -1877,6 +1879,18 @@ def _prepare_passthrough_billing(
         prepare_custom_guardrail_billing(body)
 
 
+async def _guardrail_request_context(request: Request, auth: UserAPIKeyAuth) -> GuardrailRequestContext:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import redact_caller_secrets
+    from litellm.proxy.proxy_server import general_settings_view
+
+    context: Final = await guardrail_request_context(request, general_settings_view(), auth)
+    return {
+        "url": context["url"],
+        "method": context["method"],
+        "headers": redact_caller_secrets(context["headers"], auth),
+    }
+
+
 async def pass_through_request(
     request: Request,
     target: str,
@@ -2029,7 +2043,7 @@ async def pass_through_request(
         )
 
         # Add guardrails to metadata if any should run
-        if guardrails_to_run and len(guardrails_to_run) > 0:
+        if guardrails_to_run:
             if "metadata" not in _parsed_body:
                 _parsed_body["metadata"] = {}
             _parsed_body["metadata"]["guardrails"] = guardrails_to_run
@@ -2067,6 +2081,7 @@ async def pass_through_request(
 
         # Store logging_obj in data so guardrails can access it
         _parsed_body["litellm_logging_obj"] = logging_obj
+        _parsed_body["proxy_server_request"] = await _guardrail_request_context(request, user_api_key_dict)
 
         typed_body: Final = cast(dict[str, object], _parsed_body)  # cast-ok: JSON request after client field filtering
         _prepare_passthrough_billing(typed_body, general_settings_view())

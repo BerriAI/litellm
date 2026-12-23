@@ -53,6 +53,7 @@ from litellm.constants import (
     AZURE_SPEECH_SUBSCRIPTION_KEY_HEADER,
     BEDROCK_AGENT_RUNTIME_PASS_THROUGH_ROUTES,
     PASS_THROUGH_HEADER_PREFIX,
+    REDACTED_HEADER_VALUE,
 )
 from litellm.cost.image.providers.fal_ai import (
     fal_ai_passthrough_bills_from_result,
@@ -3683,6 +3684,20 @@ def _is_authenticated_caller_secret(value: str, user_api_key_dict: UserAPIKeyAut
     )
 
 
+def _caller_key_header_names() -> frozenset[str]:
+    return frozenset((_MAPPED_ROUTE_CALLER_KEY_HEADER, *_operator_configured_caller_key_header_names()))
+
+
+def redact_caller_secrets(headers: Mapping[str, str], user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
+    key_headers: Final = _caller_key_header_names()
+    return {
+        name: REDACTED_HEADER_VALUE
+        if name.lower() in key_headers or _is_authenticated_caller_secret(value, user_api_key_dict)
+        else value
+        for name, value in headers.items()
+    }
+
+
 async def caller_headers_without_litellm_secrets(
     request: Request, user_api_key_dict: UserAPIKeyAuth, never_forwarded: frozenset[str]
 ) -> Mapping[str, str]:
@@ -3690,9 +3705,7 @@ async def caller_headers_without_litellm_secrets(
     from litellm.proxy.proxy_server import general_settings_view
 
     incoming: Final = safe_get_request_headers(request)
-    dropped_by_name: Final = never_forwarded.union(
-        (_MAPPED_ROUTE_CALLER_KEY_HEADER, *_operator_configured_caller_key_header_names())
-    )
+    dropped_by_name: Final = never_forwarded | _caller_key_header_names()
     caller_headers: Final = {
         name: value
         for name, value in incoming.items()
