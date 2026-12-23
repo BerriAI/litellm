@@ -1465,7 +1465,7 @@ def _collect_response_file_search_vector_store_ids(data: Mapping[str, object]) -
                 detail={"error": "file_search.vector_store_ids must be a list of strings"},
             )
         for vector_store_id in ids:
-            if not isinstance(vector_store_id, str) or not vector_store_id:
+            if not isinstance(vector_store_id, str) or not vector_store_id or "\x00" in vector_store_id:
                 raise HTTPException(
                     status_code=400,
                     detail={"error": "file_search.vector_store_ids must be a list of strings"},
@@ -1484,12 +1484,13 @@ async def _authorize_response_file_search_vector_stores(
         return
 
     from litellm.proxy.vector_store_endpoints.utils import (
-        assert_user_can_access_vector_store_id,
+        assert_user_can_access_vector_store,
+        get_litellm_managed_vector_stores,
     )
 
-    for vector_store_id in sorted(vector_store_ids):
-        await assert_user_can_access_vector_store_id(
-            vector_store_id=vector_store_id,
+    for vector_store in await get_litellm_managed_vector_stores(sorted(vector_store_ids)):
+        await assert_user_can_access_vector_store(
+            vector_store=vector_store,
             user_api_key_dict=user_api_key_dict,
         )
 
