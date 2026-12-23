@@ -1248,6 +1248,32 @@ class TestTranslateToolChoiceToResponsesAPI:
         assert result == {"type": "function", "name": "get_weather"}
 
     @pytest.mark.parametrize(
+        ("tool", "expected"),
+        [
+            pytest.param(
+                {"type": "web_search_20250305", "name": "web_search"},
+                {"type": "web_search_preview"},
+                id="web-search-preview",
+            ),
+            pytest.param(
+                {
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                    "allowed_domains": ["docs.python.org"],
+                },
+                {"type": "web_search"},
+                id="web-search-with-filters",
+            ),
+        ],
+    )
+    def test_specific_builtin_tool_uses_its_responses_type(self, tool, expected):
+        result = _ADAPTER.translate_tool_choice_to_responses_api(
+            {"type": "tool", "name": tool["name"]},
+            tools=[tool],
+        )
+        assert result == expected
+
+    @pytest.mark.parametrize(
         ("tool_choice", "expected_message"),
         [
             ({"name": "get_weather"}, "tool_choice.type: Field required"),
@@ -1706,6 +1732,15 @@ class TestTranslateRequestBroaderCoverage:
         )
         kwargs = _ADAPTER.translate_request(req)
         assert kwargs["tool_choice"] == {"type": "function", "name": "do_thing"}
+
+    def test_builtin_tool_choice_matches_translated_tool_type(self):
+        req = _make_request(
+            tools=[{"type": "web_search_20250305", "name": "web_search"}],
+            tool_choice={"type": "tool", "name": "web_search"},
+        )
+        kwargs = _ADAPTER.translate_request(req)
+        assert kwargs["tools"] == [{"type": "web_search_preview"}]
+        assert kwargs["tool_choice"] == {"type": "web_search_preview"}
 
     def test_thinking_translated_to_reasoning(self):
         req = _make_request(thinking={"type": "enabled", "budget_tokens": 12000})
