@@ -37,24 +37,29 @@ from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
 from litellm.proxy.mcp_server.tool_search import (
     AGENT_SEARCH_TOOL_NAME,
+    BM25_RANKING,
     MCP_PROXY_SEARCH_TOOL_NAME,
     MCP_TOOL_CALL_TOOL_NAME,
     MCP_TOOL_SEARCH_TOOL_NAME,
     SKILL_SEARCH_TOOL_NAME,
+    RegexRefused,
     SearchSettingsRefused,
     SemanticToolRanker,
     ToolSearchResult,
     coerce_top_k,
+    get_mcp_proxy_tool_definitions,
     get_virtual_tool_definitions,
     handle_mcp_proxy_tool,
     handle_mcp_tool_search,
+    proxy_search_settings_for,
     rank_mcp_tools,
+    regex_ranking,
     resolved_mcp_tool_search_settings,
     search_mcp_tools,
     search_tools,
     with_mcp_proxy_identity,
 )
-from litellm.types.mcp import MCPToolSearchSettings, MCPTransport
+from litellm.types.mcp import MCPProxySearchMode, MCPToolSearchSettings, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
@@ -193,12 +198,11 @@ FAKE_VECTORS: dict[str, Vector] = {
 }
 
 
-
-
 def _paged_params():
     from mcp.types import PaginatedRequestParams
 
     return PaginatedRequestParams()
+
 
 class RecordingEmbedder:
     def __init__(self) -> None:
@@ -1484,7 +1488,8 @@ class TestDispatchVirtualMcpTool:
         sentinel_logging_obj = object()
         with (
             patch.object(
-                mcp_operations, "_build_virtual_call_logging_obj",
+                mcp_operations,
+                "_build_virtual_call_logging_obj",
                 new_callable=AsyncMock,
                 return_value=sentinel_logging_obj,
             ) as mock_build,
@@ -1617,7 +1622,9 @@ class TestCaptureHostProgressCallback:
     @pytest.mark.parametrize("token", ["tok12345", 12345, 0])
     @pytest.mark.parametrize("message", [None, "halfway"])
     @pytest.mark.parametrize("delivery_error", [None, RuntimeError("request stream closed")])
-    async def test_forwards_progress_on_originating_request(self, _mcp_request_ctx, token, message, delivery_error) -> None:
+    async def test_forwards_progress_on_originating_request(
+        self, _mcp_request_ctx, token, message, delivery_error
+    ) -> None:
         from mcp.server.connection import Connection
         from mcp.server.session import ServerSession
         from mcp.shared.dispatcher import DispatchContext
@@ -1830,7 +1837,9 @@ def _caller(
             _PROXY_KEYWORD, _ranking("keyword"), _ranking("embedding", "team-emb"), None, id="key_keyword_beats_team"
         ),
         pytest.param(_PROXY_KEYWORD, _ranking(model="key-emb"), None, None, id="model_alone_keeps_keyword"),
-        pytest.param(_PROXY_EMBEDDING, _ranking(model="key-emb"), None, "key-emb", id="key_model_under_proxy_embedding"),
+        pytest.param(
+            _PROXY_EMBEDDING, _ranking(model="key-emb"), None, "key-emb", id="key_model_under_proxy_embedding"
+        ),
         pytest.param(
             _PROXY_KEYWORD,
             _ranking(model="key-emb"),
@@ -1880,13 +1889,17 @@ async def _native_search(caller: UserAPIKeyAuth, query: str) -> CallToolResult:
     return await handle_mcp_tool_search(query=query, top_k=5, user_api_key_dict=caller)
 
 
-async def _proxy_search(caller: UserAPIKeyAuth, query: str) -> CallToolResult:
+async def _proxy_search(
+    caller: UserAPIKeyAuth, query: str, search_mode: MCPProxySearchMode | None = None
+) -> CallToolResult:
     return await handle_mcp_proxy_tool(
-        name=MCP_PROXY_SEARCH_TOOL_NAME, arguments={"query": query}, user_api_key_dict=caller
+        name=MCP_PROXY_SEARCH_TOOL_NAME, arguments={"query": query}, user_api_key_dict=caller, search_mode=search_mode
     )
 
 
-def _catalog_for(**kwargs: object) -> AggregateToolListing:  # kwargs-ok: stands in for _list_mcp_tools, which both routes call with many keywords
+def _catalog_for(
+    **kwargs: object,
+) -> AggregateToolListing:  # kwargs-ok: stands in for _list_mcp_tools, which both routes call with many keywords
     tools: Final = (
         [with_mcp_proxy_identity(tool, "treasury") for tool in CATALOG] if kwargs.get("mcp_proxy_mode") else CATALOG
     )
@@ -1975,6 +1988,7 @@ async def test_a_key_embedding_model_the_router_refuses_is_a_tool_error_on_eithe
     search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "mcp_tool_search", {})
+
     async def refuse(model: str, input: Sequence[str], metadata: Mapping[str, object]) -> None:
         raise litellm.BadRequestError(message=f"no healthy deployments for {model}", model=model, llm_provider="openai")
 
@@ -2196,10 +2210,15 @@ async def test_only_a_key_or_team_embedding_model_is_checked_against_the_key_mod
         None
         if agent_models is None
         else AgentResponse(
-            agent_id="agent-1", agent_name="agent", agent_card_params={}, object_permission={"models": list(agent_models)}
+            agent_id="agent-1",
+            agent_name="agent",
+            agent_card_params={},
+            object_permission={"models": list(agent_models)},
         )
     )
-    caller: Final = key if agent is None else key.model_copy(update={"agent_id": "agent-1", "managed_agent_policy": agent})
+    caller: Final = (
+        key if agent is None else key.model_copy(update={"agent_id": "agent-1", "managed_agent_policy": agent})
+    )
     with (
         patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
             "litellm.proxy.proxy_server.llm_router", router
@@ -2256,3 +2275,109 @@ async def test_an_unresolvable_ranking_is_a_tool_error_on_either_search_route(
         "mcp_tool_search_ranking is embedding but no mcp_tool_search_embedding_model is set "
         "on the key, its team or litellm_settings.mcp_tool_search",
     )
+
+
+class TestProxySearchModes:
+    @pytest.mark.asyncio
+    async def test_bm25_matches_words_inside_snake_case_tool_names(self) -> None:
+        hits: Final = await rank_mcp_tools(
+            "slack channels", SAMPLE_TOOLS, 5, MCPToolSearchSettings(), None, None, BM25_RANKING
+        )
+        assert [hit.tool.name for hit in hits] == ["slack-list_channels", "slack-send_message"]
+
+    @pytest.mark.asyncio
+    async def test_bm25_returns_nothing_when_no_query_word_appears(self) -> None:
+        assert await rank_mcp_tools("payroll", SAMPLE_TOOLS, 5, MCPToolSearchSettings(), None, None, BM25_RANKING) == ()
+
+    @pytest.mark.asyncio
+    async def test_regex_ranks_name_matches_before_description_matches(self) -> None:
+        ranking: Final = regex_ranking("repositor|create_issue")
+        assert not isinstance(ranking, RegexRefused)
+        hits: Final = await rank_mcp_tools("unused", SAMPLE_TOOLS, 5, MCPToolSearchSettings(), None, None, ranking)
+        assert [hit.tool.name for hit in hits] == ["github-create_issue", "github-list_repos"]
+
+    @pytest.mark.parametrize(
+        ("pattern", "reason"),
+        [
+            pytest.param("slack(", "search_tools query is not a valid regular expression", id="invalid"),
+            pytest.param("a" * 201, "search_tools regex is longer than 200 characters", id="too_long"),
+        ],
+    )
+    def test_regex_refuses_bad_patterns(self, pattern: str, reason: str) -> None:
+        refused: Final = regex_ranking(pattern)
+        assert isinstance(refused, RegexRefused)
+        assert refused.reason.startswith(reason)
+
+    @pytest.mark.asyncio
+    async def test_a_catastrophic_regex_times_out_as_no_match_instead_of_hanging(self) -> None:
+        ranking: Final = regex_ranking("(a+)+$")
+        assert not isinstance(ranking, RegexRefused)
+        slow: Final = _make_tools([("x-slow", "a" * 64 + "b")])
+        assert await rank_mcp_tools("unused", slow, 5, MCPToolSearchSettings(), None, None, ranking) == ()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["keyword", "bm25", "regex"])
+    async def test_lexical_modes_never_embed_even_when_the_proxy_has_an_embedding_model(
+        self, mode: MCPProxySearchMode
+    ) -> None:
+        settings: Final = await proxy_search_settings_for(_caller(), MCPToolSearchSettings(embedding_model="emb"), mode)
+        assert isinstance(settings, MCPToolSearchSettings)
+        assert settings.embedding_model is None
+
+    @pytest.mark.asyncio
+    async def test_embedding_mode_without_a_model_is_refused(self) -> None:
+        refused: Final = await proxy_search_settings_for(_caller(), MCPToolSearchSettings(), "embedding")
+        assert isinstance(refused, SearchSettingsRefused)
+        assert refused.reason.startswith("/mcp/proxy/embedding needs")
+
+    @pytest.mark.asyncio
+    async def test_embedding_mode_uses_the_proxy_embedding_model(self) -> None:
+        settings: Final = await proxy_search_settings_for(
+            _caller(), MCPToolSearchSettings(embedding_model="emb"), "embedding"
+        )
+        assert isinstance(settings, MCPToolSearchSettings)
+        assert settings.embedding_model == "emb"
+
+    def test_regex_mode_tells_the_agent_its_query_is_a_regular_expression(self) -> None:
+        default_search, *_ = get_mcp_proxy_tool_definitions()
+        regex_search, *_ = get_mcp_proxy_tool_definitions("regex")
+        assert (default_search["name"], regex_search["name"]) == (
+            MCP_PROXY_SEARCH_TOOL_NAME,
+            MCP_PROXY_SEARCH_TOOL_NAME,
+        )
+        assert "regular expression" not in default_search["description"]
+        assert "regular expression" in regex_search["description"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mode", "query", "expected"),
+        [
+            pytest.param("bm25", "foreign exchange", (False, [FX_TOOL.name]), id="bm25"),
+            pytest.param("regex", "weather|calendar", (False, [WEATHER_TOOL.name, CALENDAR_TOOL.name]), id="regex"),
+            pytest.param(
+                "regex", "weather(", (True, "search_tools query is not a valid regular expression"), id="bad_regex"
+            ),
+        ],
+    )
+    async def test_the_url_mode_picks_how_search_tools_ranks(
+        self, mode: MCPProxySearchMode, query: str, expected: tuple[bool, object], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "mcp_tool_search", {"embedding_model": "proxy-emb"})
+        router: Final = MagicMock()
+        router.aembedding = AsyncMock()
+        with (
+            patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+                "litellm.proxy.proxy_server.llm_router", router
+            ),
+            patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+                "litellm.proxy.mcp_server.operations._list_mcp_tools",
+                new_callable=AsyncMock,
+                side_effect=_catalog_for,
+            ),
+        ):
+            result: Final = await _proxy_search(_caller(), query, mode)
+
+        router.aembedding.assert_not_awaited()
+        text: Final = result.content[0].text
+        got: Final = text[: len(str(expected[1]))] if result.is_error else [hit["name"] for hit in json.loads(text)]
+        assert (result.is_error, got) == expected

@@ -1012,6 +1012,7 @@ from litellm.redis.stores.spend_counters import (
 )
 from litellm.router import router_arguments
 from litellm.router_config import build_router_config
+from litellm.types.mcp import MCPProxySearchMode
 
 try:
     from litellm.proxy.enterprise_billing.billing_metrics import (
@@ -23606,15 +23607,60 @@ async def _stream_mcp_asgi_response(
 ########################################################
 
 
-@app.api_route(
-    "/mcp/proxy",
-    openapi_extra=route_category(RouteCategory.INFERENCE),
-    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
-)
-async def proxy_mcp_route(request: Request) -> Response:
-    """Serve the fixed three-tool MCP proxy surface."""
+def _mcp_proxy_openapi() -> dict[str, object]:  # mutable-ok: FastAPI's openapi_extra is a dict
+    """OpenAPI for the /mcp/proxy routes, which read a JSON-RPC message with ``request.body()``."""
+    return {
+        **route_category(RouteCategory.INFERENCE),
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["jsonrpc", "method"],
+                        "properties": {
+                            "jsonrpc": {"type": "string", "enum": ["2.0"]},
+                            "id": {"type": ["string", "integer"]},
+                            "method": {"type": "string"},
+                            "params": {"type": "object"},
+                        },
+                    },
+                    "example": {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "search_tools", "arguments": {"query": "create a github issue"}},
+                    },
+                }
+            },
+        },
+        "responses": {
+            "200": {
+                "description": "A JSON-RPC response, or a stream of them as server-sent events",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["jsonrpc"],
+                            "properties": {
+                                "jsonrpc": {"type": "string", "enum": ["2.0"]},
+                                "id": {"type": ["string", "integer"]},
+                                "result": {"type": "object"},
+                                "error": {"type": "object"},
+                            },
+                        }
+                    },
+                    "text/event-stream": {"schema": {"type": "string"}},
+                },
+            }
+        },
+    }
+
+
+async def _serve_mcp_proxy(request: Request, search_mode: MCPProxySearchMode | None) -> Response:
     from litellm.proxy.mcp_server.mcp_context import (  # pyright: ignore[reportPrivateUsage]  # route-owned mode
         _mcp_proxy_mode,  # pyright: ignore[reportPrivateUsage]  # route-owned mode
+        mcp_proxy_search_mode,
     )
     from litellm.proxy.mcp_server.server import handle_streamable_http_mcp
     from litellm.proxy.mcp_server.utils import is_mcp_available
@@ -23623,13 +23669,35 @@ async def proxy_mcp_route(request: Request) -> Response:
         raise HTTPException(status_code=404, detail="Not Found")
 
     token: Final = _mcp_proxy_mode.set(True)
+    search_token: Final = mcp_proxy_search_mode.set(search_mode)
     try:
         scope: Final = dict(request.scope)
         scope["_original_path"] = scope.get("path", "")
         scope["path"] = BASE_MCP_ROUTE
         return await _stream_mcp_asgi_response(handle_streamable_http_mcp, scope, request.receive)
     finally:
+        mcp_proxy_search_mode.reset(search_token)
         _mcp_proxy_mode.reset(token)
+
+
+@app.api_route(
+    "/mcp/proxy",
+    openapi_extra=_mcp_proxy_openapi(),
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
+)
+async def proxy_mcp_route(request: Request) -> Response:
+    """Serve the fixed three-tool MCP proxy surface."""
+    return await _serve_mcp_proxy(request, None)
+
+
+@app.api_route(
+    "/mcp/proxy/{search_mode}",
+    openapi_extra=_mcp_proxy_openapi(),
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
+)
+async def proxy_mcp_search_mode_route(request: Request, search_mode: MCPProxySearchMode) -> Response:
+    """Serve the three-tool MCP proxy surface with the search mode the client picked in the URL."""
+    return await _serve_mcp_proxy(request, search_mode)
 
 
 @app.api_route(
