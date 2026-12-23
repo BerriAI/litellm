@@ -53,10 +53,11 @@ from litellm.llms.bedrock.common_utils import (
     is_bedrock_application_inference_profile_arn,
     strip_bedrock_routing_prefix,
 )
-from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
+from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary, is_openai_compatible_backend
 from litellm.responses.utils import auto_reasoning_summary
 
-PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND: Final = frozenset({"litellm_proxy", "custom_openai"})
+PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND: Final = frozenset({"litellm_proxy"})
+PROVIDERS_SPEAKING_OPENAIS_API_AT_ANY_HOST: Final = frozenset({"openai", "custom_openai"})
 PROVIDERS_SERVED_BY_THE_MISTRAL_CHAT_CONFIG: Final = frozenset({"mistral", "codestral"})
 _COMPACTION_BLOCK: Final = TypeAdapter(dict[str, JsonValue])
 
@@ -1226,6 +1227,10 @@ class LiteLLMAnthropicMessagesAdapter:
         if not model or not custom_llm_provider:
             return False
         if custom_llm_provider in PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND:
+            return False
+        if custom_llm_provider in PROVIDERS_SPEAKING_OPENAIS_API_AT_ANY_HOST and is_openai_compatible_backend(
+            "openai", api_base
+        ):
             return False
         supported_params: Final = litellm.get_supported_openai_params(
             model=model, custom_llm_provider=custom_llm_provider

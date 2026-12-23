@@ -35,7 +35,15 @@ if TYPE_CHECKING:
 
 GROQ_COMPOUND_MODELS: Final = frozenset({"compound", "compound-mini"})
 _OPENAI_PARAMS_GROQ_REJECTS: Final = frozenset(
-    {"prompt_cache_key", "prompt_cache_retention", "safety_identifier", "modalities", "audio", "prediction"}
+    {
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "safety_identifier",
+        "modalities",
+        "audio",
+        "prediction",
+        "top_logprobs",
+    }
 )
 
 

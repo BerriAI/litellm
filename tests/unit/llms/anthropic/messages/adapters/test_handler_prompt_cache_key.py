@@ -64,10 +64,22 @@ def test_prepare_completion_kwargs_skips_prompt_cache_key_for_chained_litellm_pr
     assert "prompt_cache_key" not in completion_kwargs
 
 
-def test_prepare_completion_kwargs_skips_prompt_cache_key_for_custom_openai_endpoint():
-    completion_kwargs = _prepare("custom_openai/openai/gpt-oss-120b", {"custom_llm_provider": "custom_openai"})
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai"])
+def test_prepare_completion_kwargs_skips_prompt_cache_key_for_openai_shape_at_another_host(custom_llm_provider: str):
+    completion_kwargs = _prepare(
+        f"{custom_llm_provider}/openai/gpt-oss-120b",
+        {"custom_llm_provider": custom_llm_provider, "api_base": "https://api.groq.com/openai/v1"},
+    )
     assert completion_kwargs["user"] == CLAUDE_CODE_USER_ID
     assert "prompt_cache_key" not in completion_kwargs
+
+
+def test_prepare_completion_kwargs_keeps_prompt_cache_key_for_custom_openai_at_openais_host():
+    completion_kwargs = _prepare(
+        "custom_openai/gpt-5.6-luna",
+        {"custom_llm_provider": "custom_openai", "api_base": "https://api.openai.com/v1"},
+    )
+    assert completion_kwargs["prompt_cache_key"] == "session-abc"
 
 
 def test_prepare_completion_kwargs_keeps_prompt_cache_key_through_responses_reroute():

@@ -34,6 +34,7 @@ PARAMS_GROQ_REJECTS: Final = (
     ("modalities", ["text"]),
     ("audio", {"voice": "alloy", "format": "wav"}),
     ("prediction", {"type": "content", "content": "hi"}),
+    ("top_logprobs", 0),
 )
 
 

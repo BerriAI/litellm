@@ -1551,7 +1551,9 @@ def _claude_code_user_id(session_id: str) -> str:
 CLAUDE_CODE_USER_ID: Final = _claude_code_user_id("session-abc")
 
 
-def _translate_with_metadata(model: str, metadata: dict[str, str], custom_llm_provider: str | None) -> dict[str, Any]:
+def _translate_with_metadata(
+    model: str, metadata: dict[str, str], custom_llm_provider: str | None, api_base: str | None = None
+) -> dict[str, Any]:
     openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
         anthropic_message_request={
             "model": model,
@@ -1560,6 +1562,7 @@ def _translate_with_metadata(model: str, metadata: dict[str, str], custom_llm_pr
             "messages": [{"role": "user", "content": "hi"}],
         },
         custom_llm_provider=custom_llm_provider,
+        api_base=api_base,
     )
     return cast(dict[str, Any], openai_request)
 
@@ -1654,15 +1657,33 @@ def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_chained_litell
     assert "prompt_cache_key" not in openai_request
 
 
-def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_custom_openai_endpoint():
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai"])
+@pytest.mark.parametrize(
+    "api_base",
+    ["https://api.groq.com/openai/v1", "https://generativelanguage.googleapis.com/v1beta/openai/"],
+)
+def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_openai_shape_at_another_host(
+    custom_llm_provider: str, api_base: str
+):
     assert "prompt_cache_key" in litellm.get_supported_openai_params(
-        model="openai/gpt-oss-120b", custom_llm_provider="custom_openai"
+        model="gpt-oss-120b", custom_llm_provider=custom_llm_provider
     )
     openai_request = _translate_with_metadata(
-        "custom_openai/openai/gpt-oss-120b", {"user_id": CLAUDE_CODE_USER_ID}, "custom_openai"
+        f"{custom_llm_provider}/gpt-oss-120b", {"user_id": CLAUDE_CODE_USER_ID}, custom_llm_provider, api_base
     )
     assert openai_request["user"] == CLAUDE_CODE_USER_ID
     assert "prompt_cache_key" not in openai_request
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai"])
+@pytest.mark.parametrize("api_base", ["https://api.openai.com/v1", "https://eu.api.openai.com/v1"])
+def test_translate_anthropic_to_openai_keeps_prompt_cache_key_for_openai_shape_at_openais_host(
+    custom_llm_provider: str, api_base: str
+):
+    openai_request = _translate_with_metadata(
+        f"{custom_llm_provider}/gpt-5.6-luna", {"user_id": CLAUDE_CODE_USER_ID}, custom_llm_provider, api_base
+    )
+    assert openai_request["prompt_cache_key"] == "session-abc"
 
 
 def test_translate_anthropic_to_openai_skips_prompt_cache_key_without_provider():
