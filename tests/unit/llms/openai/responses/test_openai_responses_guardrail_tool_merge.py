@@ -559,6 +559,14 @@ def test_text_appended_after_the_grammar_block_lands_on_the_member_without_the_b
 _GRAMMAR: Final = {"type": "grammar", "syntax": "lark", "definition": "start: X"}
 
 
+def _with_function_fields(tool: Mapping[str, object], fields: Mapping[str, object]) -> dict[str, object]:
+    return {**tool, "function": {**tool["function"], **fields}}
+
+
+def _with_description_edit(tool: Mapping[str, object], old: str, new: str) -> dict[str, object]:
+    return _with_function_fields(tool, {"description": tool["function"]["description"].replace(old, new)})
+
+
 @pytest.mark.parametrize(
     "fields",
     (
@@ -572,8 +580,8 @@ def test_top_level_custom_tool_stays_custom_when_the_guardrail_edits_its_descrip
     custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", **fields}
     original: Final = [_function("read", "Read"), custom, _function("write", "Write")]
     groups: Final = _groups(original)
-    edited: Final = copy.deepcopy(_flat(groups))
-    edited[1]["function"]["description"] = edited[1]["function"]["description"].replace("shell", "SHELL")
+    read, flattened, write = _flat(groups)
+    edited: Final = [read, _with_description_edit(flattened, "shell", "SHELL"), write]
 
     merged: Final = merge_guardrailed_tools(original, groups, edited)
 
@@ -590,8 +598,7 @@ def test_a_guardrail_edit_to_a_custom_tools_generated_schema_still_reaches_the_p
 ) -> None:
     custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", "format": _GRAMMAR}
     groups: Final = _groups([custom])
-    edited: Final = copy.deepcopy(_flat(groups))
-    edited[0]["function"].update(schema_edit)
+    edited: Final = [_with_function_fields(_flat(groups)[0], schema_edit)]
 
     merged: Final = merge_guardrailed_tools([custom], groups, edited)
 
@@ -602,9 +609,8 @@ def test_a_guardrail_edit_to_a_custom_tools_generated_schema_still_reaches_the_p
 def test_fields_the_provider_does_not_know_are_not_copied_from_the_guardrail_onto_a_custom_tool() -> None:
     custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", "format": _GRAMMAR}
     groups: Final = _groups([custom])
-    edited: Final = copy.deepcopy(_flat(groups))
-    edited[0]["guardrail_note"] = "checked"
-    edited[0]["function"]["guardrail_note"] = "checked"
+    note: Final = {"guardrail_note": "checked"}
+    edited: Final = [{**_with_function_fields(_flat(groups)[0], note), **note}]
 
     merged: Final = merge_guardrailed_tools([custom], groups, edited)
 
@@ -632,8 +638,7 @@ def test_text_the_guardrail_masks_inside_a_custom_tools_grammar_is_not_sent_in_i
     grammar: Final = {"type": "grammar", "syntax": "lark", "definition": 'start: "hunter2"'}
     original: Final = [{"type": "custom", "name": "exec", "description": "Run a command", "format": grammar}]
     groups: Final = _groups(original)
-    edited: Final = copy.deepcopy(_flat(groups))
-    edited[0]["function"]["description"] = edited[0]["function"]["description"].replace("hunter2", "****")
+    edited: Final = [_with_description_edit(_flat(groups)[0], "hunter2", "****")]
 
     merged: Final = merge_guardrailed_tools(original, groups, edited)
 

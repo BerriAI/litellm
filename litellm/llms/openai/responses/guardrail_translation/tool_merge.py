@@ -431,10 +431,12 @@ def _rebuilt_namespace(
 
 def _rebuilt_custom_tool(original: Tool, flattened: Tool, guardrailed: Tool, converted: Tool) -> Tool | None:
     function: Final = _function_fields(guardrailed)
-    edits_schema: Final = function.get("parameters") not in (None, _function_fields(flattened).get("parameters"))
+    edits_schema: Final = bool(function.get("strict")) or (
+        function.get("parameters") not in (None, _function_fields(flattened).get("parameters"))
+    )
     suffix: Final = custom_tool_grammar_suffix(original.get("format"))
     description: Final = str(converted.get("description") or "")
-    if original.get("type") != "custom" or edits_schema or function.get("strict") or suffix not in description:
+    if original.get("type") != "custom" or edits_schema or suffix not in description:
         return None
     return {
         **{key: value for key, value in original.items() if key not in flattened},
