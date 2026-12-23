@@ -90,12 +90,10 @@ export function useLogFilterUrlState(): ParsedLogFilterUrlState {
   const filterUrlKey = `${urlUserId ?? ""}|${urlStatus ?? ""}`;
   const windowUrlKey = hasValidWindow ? `${params.start_time}|${params.end_time}` : "|";
 
-  const hasUrlFilterParams = params.user_id !== null || params.status !== null;
   const hasUrlWindowParams = params.start_time !== null || params.end_time !== null;
 
   const syncUrlFilters = useCallback(
     (filters: ColumnFiltersState): string => {
-      if (!hasUrlFilterParams) return filterUrlKey;
       const userEntry = filters.find((filter) => filter.id === LOG_FILTER_IDS.USER_ID);
       const statusEntry = filters.find((filter) => filter.id === LOG_FILTER_IDS.STATUS);
       const nextUserId =
@@ -105,11 +103,13 @@ export function useLogFilterUrlState(): ParsedLogFilterUrlState {
         (LOG_STATUS_FILTER_VALUES as readonly string[]).includes(statusEntry.value)
           ? (statusEntry.value as LogStatusFilterValue)
           : null;
+      const nextKey = `${nextUserId ?? ""}|${nextStatus ?? ""}`;
+      if (nextKey === filterUrlKey) return filterUrlKey;
       const nextParams = { user_id: nextUserId, status: nextStatus };
       void setParams(nextParams);
-      return `${nextUserId ?? ""}|${nextStatus ?? ""}`;
+      return nextKey;
     },
-    [filterUrlKey, hasUrlFilterParams, setParams],
+    [filterUrlKey, setParams],
   );
 
   const syncUrlTimeRange = useCallback(
