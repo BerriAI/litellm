@@ -135,16 +135,31 @@ describe("a guardrail with optional_params", () => {
   );
 
   describe("saved while someone else changed optional_params", () => {
+    const field = (type: string) => ({ description: "", required: false, type });
+    const guardrailProviderSpecificParams = {
+      zscaler_ai_guard: {
+        timeout: field("number"),
+        optional_params: {
+          ...field("nested"),
+          fields: { rate: field("number"), other: field("number"), rules: field("array") },
+        },
+      },
+    };
+    const guardrailData = {
+      guardrail_name: "open-in-two-tabs",
+      litellm_params: {
+        guardrail: "zscaler_ai_guard",
+        timeout: 30,
+        rate: 7,
+        optional_params: { rate: 2, other: 3 } as Record<string, unknown>,
+      },
+    };
     const merge = (edits: Record<string, unknown>, saved: Record<string, unknown>, latest: Record<string, unknown>) => {
-      const guardrailData = {
-        guardrail_name: "open-in-two-tabs",
-        litellm_params: { guardrail: "zscaler_ai_guard", rate: 7, optional_params: { rate: 2, other: 3 } },
-      };
       const shown = guardrailInfoToFormValues(guardrailData);
-      const values = { ...shown, optional_params: { ...(shown.optional_params as object), ...edits } };
+      const values = { ...shown, timeout: 30, optional_params: { ...(shown.optional_params as object), ...edits } };
+      const form = { values, guardrailData, guardrailProviderSpecificParams };
       const updateData = { litellm_params: { optional_params: saved } };
-      const latestGuardrail = { litellm_params: { optional_params: latest } };
-      return withLatestOptionalParams({ values, guardrailData }, updateData, latestGuardrail).litellm_params
+      return withLatestOptionalParams(form, updateData, { litellm_params: { optional_params: latest } }).litellm_params
         .optional_params;
     };
 
@@ -153,6 +168,16 @@ describe("a guardrail with optional_params", () => {
         rate: 4,
         other: 5,
         added: 1,
+      });
+    });
+
+    it("keeps their change to a setting this form never writes to optional_params", () => {
+      const latest = { rate: 2, other: 3, timeout: 20, rules: ["new"] };
+      expect(merge({ other: 5, rules: "" }, { rate: 7, other: 5 }, latest)).toEqual({
+        rate: 7,
+        other: 5,
+        timeout: 20,
+        rules: ["new"],
       });
     });
 

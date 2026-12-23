@@ -96,6 +96,21 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
   return { ...values, ...Object.fromEntries(providerValues), optional_params: running };
 };
 
+interface GuardrailParamsHolder {
+  litellm_params?: Record<string, unknown>;
+}
+
+const syncedOptionalNames = (
+  guardrailData: GuardrailParamsHolder,
+  providerParams: GuardrailProviderParamsMap | null,
+): readonly string[] => {
+  const fields =
+    providerParams?.[asText(guardrailData.litellm_params?.guardrail).toLowerCase()]?.optional_params?.fields;
+  return Object.entries(fields ?? {})
+    .filter(([name, field]) => !SAVED_ELSEWHERE.has(name) && !isObjectInTextBox(field))
+    .map(([name]) => name);
+};
+
 interface BuildGuardrailUpdateParams {
   values: GuardrailFormValues;
   guardrailData: any;
@@ -250,12 +265,10 @@ export const buildGuardrailUpdatePayload = ({
     const formValue = (paramName: string): unknown =>
       blankToNull(values[paramName]) ??
       (paramName in optionalFields ? readRecord(values.optional_params, paramName) : undefined);
-    const syncedNames: ReadonlySet<string> = new Set([
-      ...Object.keys(optionalFields).filter(
-        (paramName) => !SAVED_ELSEWHERE.has(paramName) && !isObjectInTextBox(optionalFields[paramName]),
-      ),
+    const syncedNames = [
+      ...syncedOptionalNames(guardrailData, guardrailProviderSpecificParams),
       ...nestedFirstProviderFields(guardrailData.litellm_params),
-    ]);
+    ];
 
     allowedParams.forEach((paramName) => {
       if (SAVED_ELSEWHERE.has(paramName)) {
@@ -276,7 +289,7 @@ export const buildGuardrailUpdatePayload = ({
 
     const storedNested = Object.entries(guardrailData.litellm_params?.optional_params ?? {});
     const nextNested = storedNested
-      .map(([name, stored]) => [name, syncedNames.has(name) ? blankToNull(formValue(name)) : stored, stored])
+      .map(([name, stored]) => [name, syncedNames.includes(name) ? blankToNull(formValue(name)) : stored, stored])
       .filter(([, next, stored]) => next !== null || blankToNull(stored) === null)
       .map(([name, next, stored]) => [name, next ?? stored]);
 
@@ -296,22 +309,32 @@ export const buildGuardrailUpdatePayload = ({
   return updateData;
 };
 
-export const withLatestOptionalParams = (
-  { values, guardrailData }: Pick<BuildGuardrailUpdateParams, "values" | "guardrailData">,
-  updateData: Record<string, any>,
-  latestGuardrail: any,
-): Record<string, any> => {
-  const opened = guardrailData.litellm_params.optional_params;
-  const saved = updateData.litellm_params.optional_params;
-  const latest = latestGuardrail.litellm_params?.optional_params ?? {};
+interface OpenedGuardrailForm {
+  values: GuardrailFormValues;
+  guardrailData: GuardrailParamsHolder;
+  guardrailProviderSpecificParams: GuardrailProviderParamsMap | null;
+}
+
+export const withLatestOptionalParams = <T extends GuardrailParamsHolder>(
+  { values, guardrailData, guardrailProviderSpecificParams }: OpenedGuardrailForm,
+  updateData: T,
+  latestGuardrail: GuardrailParamsHolder,
+): T => {
+  const saved = updateData.litellm_params?.optional_params;
+  const latest = latestGuardrail.litellm_params?.optional_params;
   const shown = guardrailInfoToFormValues(guardrailData);
   const differs = (a: unknown, b: unknown): boolean =>
     JSON.stringify(blankToNull(a)) !== JSON.stringify(blankToNull(b));
-  const isEdited = (name: string): boolean =>
-    differs(values[name], shown[name]) ||
-    differs(readRecord(values.optional_params, name), readRecord(shown.optional_params, name));
-  const merged = Object.keys({ ...latest, ...saved })
-    .map((name) => [name, !isEdited(name) && differs(latest[name], opened[name]) ? latest[name] : saved[name]])
+  const editedNames = [
+    ...syncedOptionalNames(guardrailData, guardrailProviderSpecificParams).filter((name) =>
+      differs(readRecord(values.optional_params, name), readRecord(shown.optional_params, name)),
+    ),
+    ...nestedFirstProviderFields(guardrailData.litellm_params).filter((name) => differs(values[name], shown[name])),
+  ];
+  const changedElsewhere = (name: string): boolean =>
+    differs(readRecord(latest, name), readRecord(guardrailData.litellm_params?.optional_params, name));
+  const merged = Object.keys({ ...(latest ?? {}), ...(saved ?? {}) })
+    .map((name) => [name, readRecord(!editedNames.includes(name) && changedElsewhere(name) ? latest : saved, name)])
     .filter(([, value]) => value !== undefined);
   return {
     ...updateData,
