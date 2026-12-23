@@ -7,8 +7,8 @@ import pytest
 import litellm
 from litellm.proxy.mcp_server.mcp_catalog import (
     CatalogPreset,
-    _read_catalog,
     auth_method_for_new_client,
+    load_mcp_catalog,
     mcp_url_key,
     missing_client_detail,
     one_click_refusal,
@@ -21,13 +21,8 @@ GITHUB_URL: Final = "https://api.githubcopilot.com/mcp/"
 LOGO_PREFIX: Final = "/ui/assets/logos/"
 LOGO_DIRECTORY: Final = Path(litellm.__file__).parent / "ui/litellm-dashboard/public/assets/logos"
 HOSTED: Final = tuple(
-    preset for preset in _read_catalog(True)["servers"] if preset.get("url") and not preset.get("self_hosted")
+    preset for preset in load_mcp_catalog()["servers"] if preset.get("url") and not preset.get("self_hosted")
 )
-
-
-@pytest.fixture(autouse=True)
-def _catalog_switch_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", "true")
 
 
 def _server(**overrides: object) -> MCPServer:

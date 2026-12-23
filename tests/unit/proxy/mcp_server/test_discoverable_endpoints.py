@@ -17784,10 +17784,9 @@ class TestVendorClientMissing:
     CALLBACK: Final = "http://127.0.0.1:60108/callback"
 
     @pytest.fixture(autouse=True)
-    def _catalog_switch_on(self, monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    def _fresh_catalog_urls(self) -> Generator[None, None, None]:
         from litellm.proxy.mcp_server.mcp_catalog import _client_entry_by_url
 
-        monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", "true")
         _client_entry_by_url.cache_clear()
         yield
         _client_entry_by_url.cache_clear()
