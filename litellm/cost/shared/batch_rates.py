@@ -64,6 +64,13 @@ def _rate(row: Mapping[str, object], field: str) -> float | None:
     return get_cost_per_unit(row, field, None)  # pyright: ignore[reportArgumentType]  # reads a row by key
 
 
+def carries_half_of_its_real_time_rate(row: Mapping[str, object], batch_field: str) -> bool:
+    """Whether the flat batch rate ``row`` carries for the token kind of ``batch_field`` is only the discount of its
+    real-time rate, zero when it has none, so a price set over that real-time rate discounts the same way"""
+    real_time_field: Final = batch_field.removesuffix(_SUFFIX).partition("_above_")[0]
+    return _rate(row, f"{real_time_field}{_SUFFIX}") == (_rate(row, real_time_field) or 0.0) * BATCH_DISCOUNT
+
+
 def _discounted(row: Mapping[str, object], fields: tuple[str, ...]) -> Mapping[str, DerivedRate]:
     return {
         f"{field}{_SUFFIX}": DerivedRate(rate * BATCH_DISCOUNT, field)
