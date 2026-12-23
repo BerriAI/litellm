@@ -439,7 +439,8 @@ impl SecretRedactor {
     pub fn new(minimum_custom_key_length: usize) -> Self {
         let patterns = Patterns::new(secret_patterns(minimum_custom_key_length));
         let internal_pattern = Regex::new(concat!(
-            r#"(?i)(?:(?<![\w.-])|(?<=\\[nrt]))/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+|"#,
+            r#"(?i)(?:(?<![\w./-])|(?<=\\[nrt])|(?<=file://))(?:\.\.?)?/(?:[^\s'"\)\]}>,/]+/)*"#,
+            r#"(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+|"#,
             r#"[A-Za-z]:\\[^\s'"\)\]}>,]+|"#,
             r"\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|",
             r"192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b|",
@@ -567,6 +568,13 @@ mod tests {
 
     #[rstest::rstest]
     #[case::server_path("error at /etc/secrets/config", "error at REDACTED")]
+    #[case::nested_system_folder("open failed at /app/tmp/cache/key.json", "open failed at REDACTED")]
+    #[case::relative_paths("cannot read ./var/lib/x and ../tmp/y", "cannot read REDACTED and REDACTED")]
+    #[case::file_url_path("loaded file:///tmp/model.bin", "loaded file://REDACTED")]
+    #[case::url_path_with_system_folder_is_kept(
+        "image https://example.com/app/tmp/cat.png returned 404",
+        "image https://example.com/app/tmp/cat.png returned 404"
+    )]
     #[case::quoted_server_path(r#"File "/srv/app/main.py", line 3"#, r#"File "REDACTED", line 3"#)]
     #[case::url_path_is_kept(
         "image https://example.com/home/cat.png returned 404",

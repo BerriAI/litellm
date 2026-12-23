@@ -226,6 +226,16 @@ def test_diagnostic_redaction_policy_matches_across_backends(monkeypatch: pytest
         ),
         pytest.param("failed at /home/app/keys.json", "failed at REDACTED", id="server_path_redacted"),
         pytest.param(
+            "open failed at /app/tmp/cache/key.json", "open failed at REDACTED", id="nested_system_folder_redacted"
+        ),
+        pytest.param("cannot read ./var/lib/x and ../tmp/y", "cannot read REDACTED and REDACTED", id="relative_redacted"),
+        pytest.param("loaded file:///tmp/model.bin", "loaded file://REDACTED", id="file_url_path_redacted"),
+        pytest.param(
+            "image https://example.com/app/tmp/cat.png returned 404",
+            "image https://example.com/app/tmp/cat.png returned 404",
+            id="url_path_with_system_folder_kept",
+        ),
+        pytest.param(
             r"engine crashed\n\t/usr/local/lib/python3.12/site-packages/vllm/engine/core.py:512 RuntimeError",
             r"engine crashed\n\tREDACTED RuntimeError",
             id="server_path_after_escaped_tab_redacted",

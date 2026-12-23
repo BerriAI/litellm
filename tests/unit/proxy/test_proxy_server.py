@@ -929,6 +929,83 @@ def bedrock_rerank_client(client_no_auth: TestClient, monkeypatch: pytest.Monkey
     return client_no_auth
 
 
+@pytest.fixture
+def real_provider_routes_client(
+    client_no_auth: TestClient, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> TestClient:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "openai-model", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "<API_KEY>"}},
+            {
+                "model_name": "claude-model",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"},
+            },
+            {"model_name": "gemini-model", "litellm_params": {"model": "gemini/gemini-3.8-flash", "api_key": "<API_KEY>"}},
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    return client_no_auth
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "named"),
+    [
+        pytest.param(
+            "/v1/chat/completions",
+            {
+                "model": "openai-model",
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "file", "file": "not-a-file"}]}
+                ],
+            },
+            "messages[0].content[1].file",
+            id="openai-string-file",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {
+                "model": "claude-model",
+                "messages": list(_USER_HI),
+                "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": "not-a-schema"}},
+            },
+            "response_format.json_schema.schema",
+            id="claude-string-schema",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {"model": "gemini-model", "messages": list(_USER_HI), "thinking": "high"},
+            "thinking",
+            id="gemini-string-thinking",
+        ),
+        pytest.param(
+            "/v1/responses",
+            {"model": "gemini-model", "input": "hi", "thinking": "high"},
+            "thinking",
+            id="responses-gemini-string-thinking",
+        ),
+        pytest.param(
+            "/v1/responses",
+            {"model": "claude-model", "input": "hi", "tools": [{"type": "web_search_preview", "user_location": "Paris"}]},
+            "tools[0].user_location",
+            id="responses-claude-string-user-location",
+        ),
+    ],
+)
+def test_a_string_where_a_provider_needs_an_object_is_a_400_naming_the_field(
+    real_provider_routes_client: TestClient, route: str, body: Mapping[str, object], named: str
+) -> None:
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*").mock(return_value=httpx.Response(200, json={}))
+        response: Final = real_provider_routes_client.post(route, json=body)
+
+    assert response.status_code == 400, response.text
+    assert f"Invalid type for '{named}': expected an object, got str" in response.json()["error"]["message"]
+    assert "x-should-retry" not in response.headers
+    assert not [leaked for leaked in _LEAKED_INTERNALS if leaked in response.text], response.text
+    assert not upstream.called
+
+
 def test_rerank_error_raised_inside_litellm_answers_without_the_traceback(
     bedrock_rerank_client: TestClient,
 ) -> None:

@@ -4810,6 +4810,66 @@ def _attribute_error_reading(value: object) -> AttributeError:
     raise AssertionError(f"{value!r} unexpectedly has a get attribute")
 
 
+_USER_HI_AND_FILE: Final = (
+    {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "file", "file": "not-a-file"}]},
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "request_fields", "named"),
+    [
+        pytest.param(
+            "gemini/gemini-3.8-flash",
+            {"messages": list(_USER_HI_AND_FILE)},
+            "messages[0].content[1].file",
+            id="gemini-string-file",
+        ),
+        pytest.param(
+            "anthropic/claude-haiku-5-5",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": "not-a-schema"}},
+            },
+            "response_format.json_schema.schema",
+            id="anthropic-string-schema",
+        ),
+        pytest.param(
+            "gemini/gemini-3.8-flash",
+            {"messages": [{"role": "user", "content": "hi"}], "thinking": "high"},
+            "thinking",
+            id="gemini-string-thinking",
+        ),
+    ],
+)
+def test_a_non_object_value_in_an_object_only_field_answers_400_naming_it(
+    model: str, request_fields: Mapping[str, object], named: str
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.completion(model=model, api_key="fake", **request_fields)
+
+    assert raised.value.status_code == 400
+    assert f"Invalid type for '{named}': expected an object, got str" in raised.value.message
+
+
+@pytest.mark.parametrize("thinking", [None, True], ids=["unset-thinking", "flag-thinking"])
+def test_an_attribute_error_on_an_unset_field_or_a_thinking_flag_stays_a_server_error(thinking: object) -> None:
+    with pytest.raises(litellm.APIConnectionError) as raised:
+        raise exception_type(
+            model="mistral-large-latest",
+            original_exception=_attribute_error_reading(thinking),
+            custom_llm_provider="mistral",
+            completion_kwargs={
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": thinking,
+                "functions": None,
+                "response_format": None,
+                "tools": None,
+            },
+        )
+
+    assert raised.value.status_code == 500
+
+
 def test_an_attribute_error_on_anything_but_a_content_item_stays_a_server_error() -> None:
     with pytest.raises(litellm.APIConnectionError) as raised:
         raise exception_type(

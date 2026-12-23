@@ -23,7 +23,7 @@ from litellm.constants import (
 from litellm.exceptions import LITELLM_EXCEPTION_TYPES, BadRequestError, MidStreamFallbackError
 from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import error_status_code
-from litellm.litellm_core_utils.exception_mapping_utils import non_object_content_item_error
+from litellm.litellm_core_utils.exception_mapping_utils import malformed_request_field_error
 from litellm.litellm_core_utils.provider_error_fields import (
     redacted_provider_specific_fields as _redacted_provider_specific_fields,
 )
@@ -464,13 +464,13 @@ def _answered_status(exc: BaseException) -> int:
     return error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-def caller_content_item_error(exc: BaseException, request: Mapping[str, object]) -> BadRequestError | None:
+def caller_malformed_field_error(exc: BaseException, request: Mapping[str, object]) -> BadRequestError | None:
     if _answered_status(exc) < status.HTTP_500_INTERNAL_SERVER_ERROR:
         return None
     requested_model: Final = request.get("model")
     model: Final = requested_model if isinstance(requested_model, str) else None
     found: Final = (
-        non_object_content_item_error(link, request, model, None)
+        malformed_request_field_error(link, request, model, None)
         for link in exception_chain(exc)
         if isinstance(link, AttributeError)
     )

@@ -2,7 +2,7 @@ import inspect
 import json
 import re
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
@@ -2998,21 +2998,57 @@ def provider_origin_status(error: BaseException) -> int | None:
     return status if isinstance(status, int) and not isinstance(status, bool) else None
 
 
-def non_object_content_item_error(
+def _file_part_values(content_items: Iterable[tuple[str, object]]) -> Iterator[tuple[str, object]]:
+    parts: Final = ((path, as_str_mapping(item) or _NO_LITELLM_PARAMS) for path, item in content_items)
+    return ((f"{path}.file", part.get("file")) for path, part in parts if part.get("type") == "file")
+
+
+def _function_values(request: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    return ((f"functions[{index}]", function) for index, function in enumerate(parts_of(request.get("functions"))))
+
+
+def _tool_location_values(request: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    tools: Final = (
+        (index, as_str_mapping(tool) or _NO_LITELLM_PARAMS) for index, tool in enumerate(parts_of(request.get("tools")))
+    )
+    return ((f"tools[{index}].user_location", tool.get("user_location")) for index, tool in tools)
+
+
+def _json_schema_value(request: Mapping[str, object]) -> tuple[str, object]:
+    response_format: Final = as_str_mapping(request.get("response_format")) or _NO_LITELLM_PARAMS
+    json_schema: Final = as_str_mapping(response_format.get("json_schema")) or _NO_LITELLM_PARAMS
+    return "response_format.json_schema.schema", json_schema.get("schema")
+
+
+def _is_object(value: object) -> bool:
+    return isinstance(value, (Mapping, BaseModel))
+
+
+def _non_object_values(request: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    content_items: Final = tuple(
+        chain.from_iterable(
+            content_items_of(index, message) for index, message in enumerate(parts_of(request.get("messages")))
+        )
+    )
+    thinking: Final = request.get("thinking")
+    object_fields: Final = chain(
+        _file_part_values(content_items),
+        _function_values(request),
+        _tool_location_values(request),
+        (_json_schema_value(request),),
+        () if isinstance(thinking, bool) else (("thinking", thinking),),
+    )
+    return chain(
+        ((path, item) for path, item in content_items if not _is_object(item)),
+        ((path, value) for path, value in object_fields if value is not None and not _is_object(value)),
+    )
+
+
+def malformed_request_field_error(
     error: AttributeError, completion_kwargs: object, model: str | None, custom_llm_provider: str | None
 ) -> BadRequestError | None:
     request: Final = as_str_mapping(completion_kwargs) or _NO_LITELLM_PARAMS
-    content_items: Final = chain.from_iterable(
-        content_items_of(index, message) for index, message in enumerate(parts_of(request.get("messages")))
-    )
-    culprit: Final = next(
-        (
-            (path, item)
-            for path, item in content_items
-            if item is error.obj and not isinstance(item, (Mapping, BaseModel))
-        ),
-        None,
-    )
+    culprit: Final = next(((path, value) for path, value in _non_object_values(request) if value is error.obj), None)
     if culprit is None:
         return None
     return BadRequestError(
@@ -3042,7 +3078,7 @@ def exception_type(
         BadRequestError(message=str(original_exception), model=caller_model, llm_provider=caller_provider)
         if isinstance(original_exception, (SubschemaNotAnObjectError, DefsRefTargetNotASchemaError))
         else (
-            non_object_content_item_error(original_exception, completion_kwargs, caller_model, caller_provider)
+            malformed_request_field_error(original_exception, completion_kwargs, caller_model, caller_provider)
             if isinstance(original_exception, AttributeError)
             else None
         )

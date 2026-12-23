@@ -217,7 +217,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     OverloadedProxyException,
     ProxyHeadersHTTPException,
     attribute_of,
-    caller_content_item_error,
+    caller_malformed_field_error,
     detail_error_param,
     error_status_code,
     is_error_kind,
@@ -6147,7 +6147,7 @@ class ProxyBaseLLMRequestProcessing:
         failure: Final = (
             transformed_exception
             if transformed_exception is not None
-            else caller_content_item_error(answered, request_fields) or answered
+            else caller_malformed_field_error(answered, request_fields) or answered
         )
         litellm_debug_info: Final = getattr(failure, "litellm_debug_info", "")
         verbose_proxy_logger.debug(

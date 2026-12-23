@@ -175,7 +175,8 @@ def redact_tokens(value: str, replacement: str = REDACTED) -> str:
 
 
 _UNIX_SYSTEM_PATH: Final = (
-    r"(?:(?<![\w.-])|(?<=\\[nrt]))/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'\"\)\]}>,]+"
+    r"(?:(?<![\w./-])|(?<=\\[nrt])|(?<=file://))(?:\.\.?)?/(?:[^\s'\"\)\]}>,/]+/)*"
+    r"(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'\"\)\]}>,]+"
 )
 _WINDOWS_DRIVE_PATH: Final = r"[A-Za-z]:\\[^\s'\"\)\]}>,]+"
 _PRIVATE_OR_LOOPBACK_IPV4: Final = (
