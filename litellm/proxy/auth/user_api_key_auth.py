@@ -140,6 +140,7 @@ from litellm.proxy.auth.auth_utils import (
     pass_through_request_is_open,
     pass_through_serving_entries,
     pre_db_read_auth_checks,
+    query_fields_for_body_check,
     refusals_fail_authentication,
     request_dispatched_to_pass_through_endpoint,
     request_dispatched_to_provider_pass_through,
@@ -3058,15 +3059,16 @@ async def run_centralized_common_checks(
 
     if not sub_call and getattr(request.state, "deferred_model_body_check", False) is True:
         body_model: Final = request_data.get("model")
-        is_request_body_safe(
-            request_body=request_fields_for_body_check(request, request_data),
-            general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings),
-            llm_router=llm_router,
-            model=body_model if isinstance(body_model, str) else "",
-            route=route,
-            team_id=user_api_key_auth_obj.team_id,
-            defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
-        )
+        for fields in (request_fields_for_body_check(request, request_data), query_fields_for_body_check(request)):
+            is_request_body_safe(
+                request_body=fields,
+                general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings),
+                llm_router=llm_router,
+                model=body_model if isinstance(body_model, str) else "",
+                route=route,
+                team_id=user_api_key_auth_obj.team_id,
+                defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+            )
 
     # Public routes (e.g. /health/liveness) are exempt from
     # auth in the builder — the wrapper must not retroactively apply

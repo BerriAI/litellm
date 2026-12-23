@@ -590,12 +590,12 @@ _TRANSCRIPTION_SESSION_ROUTES: Final[frozenset[str]] = frozenset(
 )
 _TRANSCRIPTION_SESSION_FIELDS: Final[frozenset[str]] = frozenset(("client_secret",))
 _TOKEN_INTROSPECTION_ROUTE: Final = "/introspect"
+STORED_CREDENTIAL_PARAM: Final = "litellm_credential_name"
 _BANNED_PARAMS_ALLOWED_IN_METADATA: Final[frozenset[str]] = VERTEX_TARGET_PARAMS | frozenset(
-    _AZURE_ENTRA_CREDENTIAL_PARAMS
+    (*_AZURE_ENTRA_CREDENTIAL_PARAMS, STORED_CREDENTIAL_PARAM)
 )
 
 
-STORED_CREDENTIAL_PARAM: Final = "litellm_credential_name"
 _VECTOR_STORE_REGISTRATION_ROUTES: Final[frozenset[str]] = frozenset(("/vector_store/new", "/vector_store/update"))
 
 
@@ -1332,7 +1332,7 @@ def is_request_body_safe(
     for user_config_params in _iter_user_config_litellm_params(request_body.get("user_config")):
         _reject_client_chosen_federation(user_config_params, manages_deployments=manages_deployments)
         _check_banned_params(
-            user_config_params,
+            _stored_credential_name_only(user_config_params),
             general_settings,
             llm_router,
             manages_deployments=manages_deployments,
@@ -1364,6 +1364,10 @@ def is_request_body_safe(
 
 def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in extra_body.items() if key == "fallbacks"})
+
+
+def _stored_credential_name_only(params: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in params.items() if key == STORED_CREDENTIAL_PARAM})
 
 
 def _reject_user_config_secret_references(litellm_params: Mapping[str, object]) -> None:
@@ -1490,6 +1494,14 @@ def enforce_team_s3_bucket_allowlist(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"Authentication Error, {rejection}")
 
 
+def query_fields_for_body_check(request: Request) -> Mapping[str, object]:
+    """The merged request data keeps the body's value where the query string repeats a field, while a handler that
+    copies its query string over its data uses the query's, so the query string is checked on its own too."""
+    if request_dispatched_to_pass_through_endpoint(request) or "query_string" not in request.scope:
+        return MappingProxyType({})
+    return MappingProxyType(dict(request.query_params))
+
+
 def request_fields_for_body_check(request: Request, request_data: Mapping[str, object]) -> Mapping[str, object]:
     """A user-defined pass-through forwards its query string verbatim to the admin-set target, so query-only
     fields there are not client-side overrides. Without the parsed-body cache, provenance is unknown."""
@@ -1532,15 +1544,16 @@ async def pre_db_read_auth_checks(
         defer_team_checks and llm_router is not None and bool(llm_router.registry().index("team_model"))
     )
     request.state.deferred_model_body_check = defer_model_checks  # rebind-ok: hand state to auth
-    is_request_body_safe(
-        request_body=request_fields_for_body_check(request, request_data),
-        general_settings=general_settings,
-        llm_router=llm_router,
-        model=request_data.get("model") or _model_from_route_path(route) or "",
-        route=route,
-        defer_model_checks=defer_model_checks,
-        defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
-    )
+    for fields in (request_fields_for_body_check(request, request_data), query_fields_for_body_check(request)):
+        is_request_body_safe(
+            request_body=fields,
+            general_settings=general_settings,
+            llm_router=llm_router,
+            model=request_data.get("model") or _model_from_route_path(route) or "",
+            route=route,
+            defer_model_checks=defer_model_checks,
+            defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+        )
 
     # Check 3. Check if IP address is allowed
     is_valid_ip, passed_in_ip = _check_valid_ip(

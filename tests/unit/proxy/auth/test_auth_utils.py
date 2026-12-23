@@ -760,6 +760,71 @@ def test_an_admin_opt_in_lets_a_request_body_name_any_stored_credential(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body_credential, model",
+    [(None, None), ("", None), ("team-b-key", "pinned")],
+    ids=["null_body", "empty_body", "body_names_the_deployments_own"],
+)
+async def test_a_query_string_credential_name_is_checked_even_when_the_body_repeats_the_field(
+    monkeypatch, body_credential: str | None, model: str | None
+) -> None:
+    """Some handlers copy the query string over their data, so a body value that passes must not
+    stand in for a different value in the query string."""
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router", _credential_router(("pinned", {"litellm_credential_name": "team-b-key"}))
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    route: Final = "/v1/vector_stores/vs-1/files"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": route,
+            "headers": [],
+            "query_string": b"litellm_credential_name=team-c-key&custom_llm_provider=openai",
+        }
+    )
+    body: Final = {"litellm_credential_name": body_credential, **({"model": model} if model else {})}
+
+    with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
+        await pre_db_read_auth_checks(
+            request=request, request_data={**body, "custom_llm_provider": "openai"}, route=route
+        )
+
+
+@pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))
+def test_a_credential_name_in_request_metadata_is_only_a_tag(metadata_key: str) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "unpinned", metadata_key: {"litellm_credential_name": "team-b-key"}},
+            general_settings={},
+            llm_router=_credential_router(("unpinned", {})),
+            model="unpinned",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
+def test_checking_a_client_router_configs_credential_name_leaves_its_other_fields_to_their_own_checks() -> None:
+    user_config: Final = _client_router_config(
+        "model_list", {"model": "openai/gpt-5.4-nano", "api_key": json.dumps({"type": "service_account"})}
+    )
+    assert (
+        is_request_body_safe(
+            request_body={"model": "user-config-opted-in", "user_config": user_config},
+            general_settings={},
+            llm_router=_credential_router(
+                ("user-config-opted-in", {"configurable_clientside_auth_params": ["user_config"]})
+            ),
+            model="user-config-opted-in",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
 @pytest.mark.parametrize("placement", ["model_list", "default_litellm_params"])
 def test_opting_in_a_client_router_config_does_not_opt_in_naming_a_stored_credential(placement: str) -> None:
     user_config: Final = _client_router_config(

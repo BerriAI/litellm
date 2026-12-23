@@ -308,6 +308,7 @@ def config(directory: Path, upstream: Wire) -> Path:
                 "model": f"openai/{HEALTHY}",
                 "api_base": api_base,
                 "litellm_credential_name": f"deployment-key-{RUN}",
+                "configurable_clientside_auth_params": ["litellm_credential_name"],
             },
             "model_info": {"id": identity("caller-credential-name")},
         },
