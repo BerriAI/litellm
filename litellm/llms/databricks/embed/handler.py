@@ -17,7 +17,7 @@ class DatabricksEmbeddingHandler(OpenAILikeEmbeddingHandler, DatabricksBase):
         self,
         model: str,
         input: list,
-        timeout: float,
+        timeout: float | None,
         logging_obj,
         api_key: str | None,
         api_base: str | None,
