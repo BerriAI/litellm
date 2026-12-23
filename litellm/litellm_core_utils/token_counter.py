@@ -11,6 +11,7 @@ import threading
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cached_property, partial
@@ -287,9 +288,9 @@ def get_image_dimensions(
     return _image_dimensions_from_bytes(base64.b64decode(payload if separator else data))
 
 
-_image_sizes_this_call: Final[contextvars.ContextVar[dict[str, tuple[int, int]] | None]] = (  # mutable-ok: call-scoped
-    contextvars.ContextVar("image_sizes_this_call", default=None)
-)
+_image_sizes_this_call: Final[  # mutable-ok: call-scoped
+    contextvars.ContextVar[dict[str, Future[tuple[int, int]]] | None]
+] = contextvars.ContextVar("image_sizes_this_call", default=None)
 
 
 @contextlib.contextmanager
@@ -304,12 +305,19 @@ def image_urls_sized_once_per_call() -> Generator[None]:
 
 def _url_image_dimensions(url: str) -> tuple[int, int]:
     sizes: Final = _image_sizes_this_call.get()
-    known: Final = None if sizes is None else sizes.get(url)
-    if known is not None:
-        return known
-    dimensions: Final = _image_dimensions_from_bytes(_downloaded_image(url))
-    if sizes is not None:
-        sizes[url] = dimensions
+    if sizes is None:
+        return _image_dimensions_from_bytes(_downloaded_image(url))
+    claim: Final[Future[tuple[int, int]]] = Future()
+    sizing: Final = sizes.setdefault(url, claim)
+    if sizing is not claim:
+        return sizing.result()
+    try:
+        dimensions: Final = _image_dimensions_from_bytes(_downloaded_image(url))
+    except BaseException as error:
+        del sizes[url]
+        claim.set_exception(error)
+        raise
+    claim.set_result(dimensions)
     return dimensions
 
 

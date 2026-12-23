@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import contextlib
+import contextvars
 import copy
 import importlib
 import io
@@ -4616,6 +4617,43 @@ def test_an_image_url_whose_download_failed_is_downloaded_again_in_the_same_call
 
     assert retried == (512, 384)
     assert downloads.urls == [url, url]
+
+
+def _size_in_thread(url: str) -> Future[tuple[int, int]]:
+    outcome: Final[Future[tuple[int, int]]] = Future()
+    context: Final = contextvars.copy_context()
+
+    def _run() -> None:
+        try:
+            outcome.set_result(context.run(get_image_dimensions, url))
+        except BaseException as error:
+            outcome.set_exception(error)
+
+    threading.Thread(target=_run, daemon=True).start()
+    return outcome
+
+
+def test_a_sizing_waiting_on_the_same_calls_failed_download_fails_with_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    download_started: Final = threading.Event()
+    release_download: Final = threading.Event()
+
+    def _unreachable(_client: object, _url: str, **_kwargs: object) -> MagicMock:
+        download_started.set()
+        release_download.wait(5)
+        raise httpx.ConnectError("unreachable")
+
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", _unreachable)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        first: Final = _size_in_thread(url)
+        download_started.wait(5)
+        waiting: Final = _size_in_thread(url)
+        time.sleep(0.2)
+        release_download.set()
+        errors: Final = (first.exception(timeout=5), waiting.exception(timeout=5))
+
+    assert all(isinstance(error, ValueError) for error in errors)
 
 
 def _jpeg_640(exif: bytes = b"", icc_profile: bytes = b"") -> bytes:

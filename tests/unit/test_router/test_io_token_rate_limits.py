@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextvars
 import random
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -2147,13 +2148,18 @@ async def test_an_embedding_its_provider_reports_as_0_tokens_keeps_its_itpm_rese
 
 
 @pytest.mark.asyncio
-async def test_an_embedding_counts_the_image_tokens_its_provider_bills_beside_its_text_toward_itpm() -> None:
+async def test_an_embedding_counts_the_image_tokens_its_provider_bills_beside_its_text_toward_itpm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "litellm.router_utils.pre_call_checks.io_token_rate_limit_check.get_utc_datetime", lambda: _TURN_AT
+    )
     usage: Final = _memory_usage()
     itpm_key: Final = _io(
         "io-image-token-embedding",
         "jina_ai/jina-embeddings-v5-omni-nano",
         "itpm",
-        get_utc_datetime().strftime("%H-%M"),
+        _TURN_AT.strftime("%H-%M"),
     )
     usage.increment_local(CounterIncrement(itpm_key, 256, 60))
     kwargs: Final = {
@@ -2847,6 +2853,39 @@ async def test_a_remote_image_is_downloaded_once_per_request_by_every_check_that
 
     assert (first_request, image.call_count) == (1, 2)
 
+
+
+@pytest.mark.asyncio
+async def test_a_remote_image_two_limited_models_size_at_once_is_downloaded_once_per_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": model, "api_key": "<API_KEY>", "itpm": 1_000_000, "tpm": 1_000_000},
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            }
+            for model in (UNMAPPED_MODEL, f"{UNMAPPED_MODEL}-second")
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        enable_pre_call_checks=True,
+        routing_strategy="usage-based-routing-v2",
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    def _slow_image(_request: httpx.Request) -> httpx.Response:
+        time.sleep(0.5)
+        return httpx.Response(200, content=image_bytes)
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(side_effect=_slow_image)
+        await _acompletion_with(router, messages)
+
+    assert image.call_count == 1
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call", [_aembedding, _embedding], ids=lambda call: call.__name__)
