@@ -320,7 +320,7 @@ mod tests {
 
     use super::*;
 
-    #[test]
+    #[rstest]
     fn debug_output_hides_the_params_of_a_dict_target() {
         let target = json!({"model": "b", "api_key": "credential-value"});
         let debug = format!("{:?}", FallbackTarget::of(&target).unwrap());

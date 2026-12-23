@@ -820,6 +820,25 @@ async def test_streams_that_all_overflow_try_each_context_window_target_once(
     assert host.deployments_called() == called
 
 
+async def test_a_fallback_after_an_overflowed_dict_target_sends_the_params_that_target_set(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a")))
+    host.answer("openai/b", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("b")))
+    core: Final = make_core(
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+        context_window_fallbacks=[{"a": [{"model": "b", "max_tokens": 4}, "c"]}],
+        num_retries=0,
+    )
+    host.answer("openai/c", fallback_ok())
+    await collect_bytes(await open_stream(core))
+    assert [(call.deployment_id, call.kwargs["max_tokens"] == 4) for call in host.calls_to()] == [
+        ("a", False),
+        ("b", True),
+        ("c", True),
+    ]
+
+
 async def test_a_stream_awaits_its_fallback_only_while_the_fallback_opens(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

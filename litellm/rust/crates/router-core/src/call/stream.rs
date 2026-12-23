@@ -48,8 +48,8 @@ pub struct StreamOrigin {
     attempted_targets: Vec<FallbackTarget>,
 }
 
-/// A [`StreamOrigin`] as the Python host hands it back. It names the level without the params
-/// and the exclusions the level carried, so a stream that host recovers starts without them.
+/// A [`StreamOrigin`] as the Python host hands it back. It names the level without the
+/// exclusions the level carried, so a stream that host recovers starts without them.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Document {
@@ -57,6 +57,8 @@ struct Document {
     group: String,
     /// The `order` level an order fallback targeted.
     order: Option<i64>,
+    /// The params the dict targets on the way to the attempt merged.
+    params: Option<Map<String, Value>>,
     depth: u32,
     level: u32,
     deployment_id: Option<String>,
@@ -75,6 +77,7 @@ impl From<Document> for StreamOrigin {
             target: Target {
                 group: document.group,
                 order: document.order,
+                params: document.params.map(Arc::new),
                 routed: document.routed,
                 ..Target::default()
             },
@@ -169,25 +172,6 @@ impl StreamOrigin {
             .cloned()
             .map(Tried::Target)
             .collect()
-    }
-
-    /// The level's target with the params the tried dict targets merged, which the Python host
-    /// does not hand back.
-    fn target_after_tried(&self) -> Target {
-        let merged: Map<String, Value> = self
-            .attempted_targets
-            .iter()
-            .filter_map(FallbackTarget::params)
-            .flat_map(|params| params.clone())
-            .collect();
-        Target {
-            params: self
-                .target
-                .params
-                .clone()
-                .or_else(|| (!merged.is_empty()).then(|| Arc::new(merged))),
-            ..self.target.clone()
-        }
     }
 
     /// The stream's failure as its level's, on the deployment the stream ran on.
@@ -408,11 +392,7 @@ impl<H: RouterHost> Call<'_, H> {
             op,
             request,
             at: origin.at(),
-            target: if window_refused {
-                origin.target_after_tried()
-            } else {
-                origin.target
-            },
+            target: origin.target,
             chain: &mut chain,
         };
         self.fall_back(level, failed).await

@@ -3819,9 +3819,13 @@ async fn streams_that_all_overflow_try_each_target_of_the_chain_once(
 }
 
 #[rstest]
+#[case::the_params_the_stream_was_served_with(json!({"max_tokens": 16}), Some(json!({"max_tokens": 16})))]
+#[case::no_params_of_a_dict_target_tried_on_another_branch(json!(null), None)]
 #[tokio::test]
-async fn a_fallback_after_an_overflowed_dict_target_keeps_the_params_it_merged(
+async fn a_fallback_after_an_overflowed_stream_sends(
     config: RouterConfig,
+    #[case] served_with: serde_json::Value,
+    #[case] expected: Option<serde_json::Value>,
 ) {
     let host = Arc::new(ScriptedHost::default());
     let settings = json!({"context_window_fallbacks": [
@@ -3829,16 +3833,14 @@ async fn a_fallback_after_an_overflowed_dict_target_keeps_the_params_it_merged(
     ]});
     let hosted = router(with_other_group(config), settings, host.clone());
     let hop = origin(json!({
-        "group": "backup", "depth": 1, "level": 1,
+        "group": "backup", "depth": 1, "level": 1, "params": served_with,
         "attempted_targets": ["primary", {"model": "backup", "max_tokens": 16}]
     }));
 
     let served = overflow_until_nothing_takes_over(&hosted, &host, hop, Vec::new()).await;
 
     assert_eq!(served, ["other"]);
-    let sent = host.params_sent.lock().clone();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].as_ref().unwrap()["max_tokens"], 16);
+    assert_eq!(*host.params_sent.lock(), [expected]);
 }
 
 fn with_other_group(config: RouterConfig) -> RouterConfig {

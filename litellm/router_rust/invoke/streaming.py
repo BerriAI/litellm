@@ -185,6 +185,8 @@ class StreamAttempt:
     provider_refused_window: bool = False
     # The fallback targets tried on the way to this stream. A dict target can carry an api key.
     attempted_targets: tuple[object, ...] = dataclasses.field(default=(), repr=False)
+    # The params the dict targets on the way to this stream merged into the request.
+    params: Mapping[str, object] | None = dataclasses.field(default=None, repr=False)
     slot: contextlib.ExitStack | None = None
     explain_failure: "Callable[[BaseException], tuple[str, str] | None] | None" = None
     # Set by the wrapper that reports the stream's outcome when it ends; the attempt's answer is then
@@ -245,6 +247,7 @@ class StreamAttempt:
             "refused_ids": list(self.refused_ids),
             "provider_refused_window": self.provider_refused_window,
             "attempted_targets": list(self.attempted_targets),
+            "params": self.params,
         }
 
     def policy(self, trigger: BaseException | None = None) -> Mapping[str, object]:
