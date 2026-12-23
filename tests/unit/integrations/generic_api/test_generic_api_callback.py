@@ -510,9 +510,7 @@ async def test_generic_api_callback_tokenize_sends_successful_and_failed_calls_w
     monkeypatch.setattr(litellm, "callbacks", [generic_logger])
     messages: Final = [{"role": "user", "content": "Tokenize test"}]
 
-    await _await_with_spawned_tasks(
-        litellm.acompletion(model="gpt-5.5", messages=messages, mock_response="response")
-    )
+    await _await_with_spawned_tasks(litellm.acompletion(model="gpt-5.5", messages=messages, mock_response="response"))
     with pytest.raises(litellm.InternalServerError):
         await litellm.acompletion(
             model="gpt-5.5",
