@@ -246,6 +246,7 @@ from litellm.proxy.management_helpers.team_metadata_validation import (
     validate_team_metadata_if_configured,
 )
 from litellm.proxy.management_helpers.utils import (
+    MAX_MEMBERS_SHARING_A_BUDGET,
     MemberWriteTx,
     add_new_member,
     add_new_members_sharing_a_budget,
@@ -3618,7 +3619,11 @@ async def _process_team_members(
     no_budget_of_their_own: Final = (
         data.max_budget_in_team is None and member_allowed_models is None and data.budget_duration is None
     )
-    if no_budget_of_their_own and len(new_members) > 1 and len(new_user_ids) == len(new_members):
+    if (
+        no_budget_of_their_own
+        and 1 < len(new_members) <= MAX_MEMBERS_SHARING_A_BUDGET
+        and len(new_user_ids) == len(new_members)
+    ):
         users, memberships = await add_new_members_sharing_a_budget(
             user_ids=new_user_ids,
             prisma_client=prisma_client,
@@ -4023,10 +4028,7 @@ async def _emails_of_members_named_by_user_id(
     user_ids: Final = sorted({m.user_id for m in members if m.user_id is not None and m.user_email is None})
     if not user_ids:
         return {}
-    return {
-        row.user_id: row.user_email
-        for row in await _user_db(prisma_client).find_many(where={"user_id": {"in": user_ids}})
-    }
+    return {row.user_id: row.user_email for row in await find_many_in(_user_db(prisma_client), "user_id", user_ids)}
 
 
 async def _email_of_user(user_id: str, prisma_client: PrismaClient) -> Mapping[str, str | None]:
@@ -4128,7 +4130,6 @@ async def _validate_and_populate_member_user_info(
         known_emails: Final = (
             emails_by_user_id if emails_by_user_id is not None else await _email_of_user(member.user_id, prisma_client)
         )
-        # A user id with no row yet keeps a null email and is created later from the id alone.
         if member.user_id in known_emails:
             member.user_email = known_emails[member.user_id]
 

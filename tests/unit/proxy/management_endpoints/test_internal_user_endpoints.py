@@ -6354,34 +6354,57 @@ async def test_bulk_update_screens_shared_password_with_single_lookup(_admin_pri
     assert lookup_count == 1
 
 
-@pytest.mark.asyncio
-async def test_bulk_update_reads_the_listed_users_with_one_query_and_rereads_a_user_listed_twice(_admin_prisma, mocker):
+def _bulk_update_user_store(_admin_prisma: MagicMock, mocker: MockerFixture) -> tuple[MagicMock, MagicMock]:
     from litellm.proxy._types import LiteLLM_UserTable
-    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_update_processed_users
 
-    stored = {
+    stored: Final = {
         user_id: LiteLLM_UserTable(user_id=user_id, user_email=f"{user_id}@example.com", user_alias="old")
         for user_id in ("user-a", "user-b")
     }
 
-    async def find_first(where):
+    async def find_first(where: Mapping[str, str]) -> LiteLLM_UserTable:
+        if "user_email" in where:
+            return next(row for row in stored.values() if row.user_email == where["user_email"])
         return stored[where["user_id"]]
 
-    async def update_data(user_id, data, table_name):
-        stored[user_id] = stored[user_id].model_copy(update={"user_alias": data["user_alias"]})
-        return {"user_id": user_id, "data": stored[user_id]}
+    async def update_data(
+        user_id: str | None = None, data: Mapping[str, object] | None = None, **_: object
+    ) -> Mapping[str, object]:
+        row_id: Final = str(user_id or (data or {})["user_id"])
+        stored[row_id] = stored[row_id].model_copy(update={"user_alias": (data or {})["user_alias"]})
+        return {"user_id": row_id, "data": stored[row_id]}
 
-    users_table = _admin_prisma.db.litellm_usertable
-    users_table.find_many = mocker.AsyncMock(return_value=list(stored.values()))
+    users_table: Final = _admin_prisma.db.litellm_usertable
+    users_table.find_many = mocker.AsyncMock(side_effect=lambda **_: list(stored.values()))
     users_table.find_first = mocker.AsyncMock(side_effect=find_first)
     _admin_prisma.update_data = mocker.AsyncMock(side_effect=update_data)
+    _admin_prisma.get_data = mocker.AsyncMock(
+        side_effect=lambda key_val, **_: [row for row in stored.values() if row.user_email == key_val["user_email"]]
+    )
     _admin_prisma.jsonify_object = mocker.MagicMock(side_effect=lambda x: x)
-    audit_log = mocker.patch(  # test-quality-ok: the audit hook is a classmethod the handler calls directly, no injection seam
+    audit_log: Final = mocker.patch(  # test-quality-ok: the audit hook is a classmethod the handler calls directly, no injection seam
         "litellm.proxy.management_endpoints.internal_user_endpoints.UserManagementEventHooks.create_internal_user_audit_log",
         new_callable=mocker.AsyncMock,
     )
+    return users_table, audit_log
 
-    response = await bulk_update_processed_users(
+
+def _audited_aliases(audit_log: MagicMock) -> list[tuple[str, str]]:
+    return [
+        (json.loads(call.kwargs["before_value"])["user_alias"], json.loads(call.kwargs["after_value"])["user_alias"])
+        for call in audit_log.call_args_list
+    ]
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_reads_the_listed_users_with_one_query_and_rereads_a_user_listed_twice(
+    _admin_prisma: MagicMock, mocker: MockerFixture
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_update_processed_users
+
+    users_table, audit_log = _bulk_update_user_store(_admin_prisma, mocker)
+
+    response: Final = await bulk_update_processed_users(
         users_to_update=[
             UpdateUserRequest(user_id="user-a", user_alias="first"),
             UpdateUserRequest(user_id="user-b", user_alias="second"),
@@ -6394,10 +6417,28 @@ async def test_bulk_update_reads_the_listed_users_with_one_query_and_rereads_a_u
     assert response.successful_updates == 3
     assert users_table.find_many.await_args.kwargs["where"] == {"user_id": {"in": ["user-a", "user-b"]}}
     assert [call.kwargs["where"] for call in users_table.find_first.await_args_list] == [{"user_id": "user-a"}]
-    assert [
-        (json.loads(call.kwargs["before_value"])["user_alias"], json.loads(call.kwargs["after_value"])["user_alias"])
-        for call in audit_log.call_args_list
-    ] == [("old", "first"), ("old", "second"), ("first", "third")]
+    assert _audited_aliases(audit_log) == [("old", "first"), ("old", "second"), ("first", "third")]
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_rereads_a_user_listed_by_id_after_an_update_that_named_them_by_email(
+    _admin_prisma: MagicMock, mocker: MockerFixture
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_update_processed_users
+
+    _, audit_log = _bulk_update_user_store(_admin_prisma, mocker)
+
+    response: Final = await bulk_update_processed_users(
+        users_to_update=[
+            UpdateUserRequest(user_email="user-a@example.com", user_alias="first"),
+            UpdateUserRequest(user_id="user-a", user_alias="second"),
+        ],
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+    await asyncio.sleep(0)
+
+    assert response.successful_updates == 2
+    assert _audited_aliases(audit_log) == [("old", "first"), ("first", "second")]
 
 
 @pytest.mark.asyncio

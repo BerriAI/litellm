@@ -8176,14 +8176,14 @@ async def test_bulk_update_keys_reads_the_listed_keys_with_one_query_and_their_s
                 {"keys": [{"key": token, "tags": ["bulk"]} for token in (*tokens, tokens[0])]}
             ),
             user_api_key_dict=UserAPIKeyAuth(
-                user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin", user_id="admin-user"
+                user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-user"
             ),
             litellm_changed_by=None,
         )
         await bulk_update_keys(
             data=BulkUpdateKeyRequest.model_validate({"keys": [{"key": tokens[1], "tags": ["again"]}]}),
             user_api_key_dict=UserAPIKeyAuth(
-                user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin", user_id="admin-user"
+                user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-user"
             ),
             litellm_changed_by=None,
         )

@@ -697,6 +697,9 @@ async def add_new_member(
     return returned_user, returned_team_membership
 
 
+MAX_MEMBERS_SHARING_A_BUDGET: Final = 5_000
+
+
 async def add_new_members_sharing_a_budget(
     user_ids: Sequence[str],
     prisma_client: PrismaClient,
@@ -717,9 +720,11 @@ async def add_new_members_sharing_a_budget(
     )
     users: Final = {
         row.user_id: LiteLLM_UserTable.model_validate(row.model_dump())
+        # bounded-ok: callers pass at most MAX_MEMBERS_SHARING_A_BUDGET user ids
         for row in await user_table.find_many(where={"user_id": {"in": unique_ids}})
     }
     await user_table.update_many(
+        # bounded-ok: callers pass at most MAX_MEMBERS_SHARING_A_BUDGET user ids
         where={"user_id": {"in": unique_ids}, "NOT": {"teams": {"has": team_id}}},
         data={"teams": {"push": [team_id]}},
     )
@@ -735,7 +740,9 @@ async def add_new_members_sharing_a_budget(
         for membership in (
             LiteLLM_TeamMembership.model_validate(row.model_dump())
             for row in await membership_table.find_many(
-                where={"team_id": team_id, "user_id": {"in": unique_ids}}, include={"litellm_budget_table": True}
+                # bounded-ok: callers pass at most MAX_MEMBERS_SHARING_A_BUDGET user ids
+                where={"team_id": team_id, "user_id": {"in": unique_ids}},
+                include={"litellm_budget_table": True},
             )
         )
     }

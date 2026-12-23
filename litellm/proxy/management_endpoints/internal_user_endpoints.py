@@ -2203,6 +2203,8 @@ async def bulk_update_processed_users(
                         password_prevalidated=True,
                         prefetched_user_row=prefetched_user_rows.pop(user_request.user_id or "", None),
                     )
+                    if user_request.user_id is None:
+                        _ = prefetched_user_rows.pop(str(response.get("user_id")), None)
                     # Record success
                     results.append(
                         UserUpdateResult.model_validate(

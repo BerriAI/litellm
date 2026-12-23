@@ -19,7 +19,7 @@ import re
 import secrets
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -4268,16 +4268,21 @@ _BulkTeamRows: TypeAlias = dict[str, LiteLLM_TeamTableCachedObj]
 _bulk_update_team_rows: Final[ContextVar[_BulkTeamRows | None]] = ContextVar("_bulk_update_team_rows", default=None)
 
 
-class _batched_key_updates(batched_audit_logs):
+class _batched_key_updates:
     """Read each team once and write the audit logs with one insert for the key updates inside the block."""
+
+    def __init__(self) -> None:
+        self._audit_logs: Final = batched_audit_logs()
+        self._team_rows_token: Token[_BulkTeamRows | None] | None = None
 
     async def __aenter__(self) -> None:
         self._team_rows_token = _bulk_update_team_rows.set({})
-        await super().__aenter__()
+        await self._audit_logs.__aenter__()
 
     async def __aexit__(self, *_: object) -> None:
-        _bulk_update_team_rows.reset(self._team_rows_token)
-        await super().__aexit__()
+        if self._team_rows_token is not None:
+            _bulk_update_team_rows.reset(self._team_rows_token)
+        await self._audit_logs.__aexit__()
 
 
 async def _team_object_from_db(
@@ -5278,6 +5283,7 @@ async def bulk_update_keys(
     prefetched_key_rows: Final = {
         row.token: row
         for row in await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
+            # bounded-ok: data.keys is capped at MAX_BATCH_SIZE above
             where={"token": {"in": sorted({hash_token_if_needed(item.key) for item in data.keys})}},
             include={"object_permission": True},
         )
