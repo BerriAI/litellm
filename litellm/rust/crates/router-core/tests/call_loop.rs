@@ -2165,6 +2165,45 @@ async fn an_order_chain_past_a_filtered_out_tier_raises_by_where_it_ends(
     }));
 }
 
+/// Order 2 of `primary` is ruled out by the request's tags: the deployment's own answer stays
+/// only when no retry is due for its status.
+#[rstest]
+#[case::a_bad_request_stays(failure(FailureKind::BadRequest, 400), Some(400))]
+#[case::a_server_error_gives_way_to_the_empty_tier(server_error(), None)]
+#[case::a_timeout_gives_way_to_the_empty_tier(failure(FailureKind::Timeout, 408), None)]
+#[case::a_rate_limit_gives_way_to_the_empty_tier(failure(FailureKind::RateLimit, 429), None)]
+#[tokio::test]
+async fn an_order_chain_past_a_filtered_out_tier_raises_by_whether_a_retry_is_due(
+    #[case] deployment_failure: AttemptError,
+    #[case] kept_status: Option<u16>,
+) {
+    let host = Arc::new(ScriptedHost {
+        untagged_ids: &["p2"],
+        ..ScriptedHost::failing("primary", vec![deployment_failure])
+    });
+    let router = router(tiers(true), json!({"num_retries": 0}), host.clone());
+
+    let refused = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                filter_tags: true,
+                ..request()
+            },
+        )
+        .await;
+
+    let raised_status = match &refused {
+        Err(Error::Attempt {
+            failure: failed, ..
+        }) => failed.status,
+        Err(Error::NoHealthyDeployments { .. }) => None,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(raised_status, kept_status, "{refused:?}");
+    assert_eq!(host.selected(), ["p1"]);
+}
+
 /// The health checks last failed order 2 of `primary`: a wait helps only while that failure is
 /// fresh enough to still keep the deployment out.
 #[rstest]
@@ -5480,15 +5519,8 @@ async fn a_failed_level_lists_its_order_levels_for_the_metadata_team(
         ..request()
     };
     let raised = router.call(Op::from("acompletion"), request).await;
-    assert!(
-        matches!(&raised, Err(Error::Attempt { failure, .. }) if failure.status == Some(500)),
-        "{raised:?}"
-    );
     assert_eq!(
-        host.events.lock().contains(&RouterEvent::OrderChainFailed {
-            level: 0,
-            last_hop: false
-        }),
+        matches!(raised, Err(Error::NoHealthyDeployments { .. })),
         walks_the_order_chain
     );
     assert_eq!(host.selected(), ["p1"]);

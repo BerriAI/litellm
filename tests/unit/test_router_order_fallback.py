@@ -466,7 +466,7 @@ async def test_router_order_fallback_does_not_reselect_order_1_when_order_2_is_f
     )
     litellm.callbacks.append(drop_order_2)
     try:
-        with pytest.raises(litellm.RateLimitError) as exc_info:
+        with pytest.raises(RouterRateLimitError, match="No deployments available") as exc_info:
             await router.acompletion(
                 model="test-model",
                 messages=[{"role": "user", "content": "hi"}],
@@ -553,8 +553,8 @@ def _capacity_refusal() -> Exception:
                 ("second", "provider:first", "litellm.InternalServerError"),
                 ("third", "provider:third", "never reached"),
             ],
-            (litellm.InternalServerError, 500, None, None),
-            id="a refusal gives way to the failure of a deployment a later order called",
+            (RouterRateLimitError, 429, None, None),
+            id="a refusal gives way once a later order called a deployment that failed",
         ),
         pytest.param(
             _capacity_refusal,
