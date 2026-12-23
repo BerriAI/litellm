@@ -433,8 +433,10 @@ ORDER BY 1
 def _sum_spend_by(
     rows: Sequence[Mapping[str, object]], column: Literal["api_key", "user", "model"]
 ) -> Mapping[object, float]:
-    keys: Final = frozenset(row[column] for row in rows)
-    return {key: sum(float_of(row["spend"]) for row in rows if row[column] == key) for key in keys}
+    spends: Final[dict[object, list[float]]] = {}
+    for row in rows:
+        spends.setdefault(row[column], []).append(float_of(row["spend"]))
+    return {key: sum(values) for key, values in spends.items()}
 
 
 def _daily_summary_item(summary_date: date, rows: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
