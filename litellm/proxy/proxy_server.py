@@ -648,7 +648,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
 from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
-from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse, plain_endpoint, rendered_route
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
     CallerAliases,
@@ -13495,6 +13495,7 @@ async def _stream_text_completion_passthrough_block(
     )
 
 
+@plain_endpoint
 @router.post(
     "/v1/chat/completions",
     dependencies=[Depends(user_api_key_auth)],
@@ -13516,6 +13517,7 @@ async def _stream_text_completion_passthrough_block(
     tags=["chat/completions"],
     responses={200: {"description": "Successful response"}, **ERROR_RESPONSES},
 )  # azure compatible endpoint
+@rendered_route
 @dispatches_url_model("model", "completion", group_alias="applied")
 async def chat_completion(
     request: Request,

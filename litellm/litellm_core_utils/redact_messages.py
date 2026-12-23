@@ -10,7 +10,6 @@
 import asyncio
 import copy
 import inspect
-import json
 import pickle
 from collections import deque
 from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
@@ -584,14 +583,14 @@ def _logprobs_key(logprobs: object) -> tuple[object, ...]:
     return values if values or logprobs in (None, []) else (logprobs,)
 
 
-def _comparable_key(part: tuple[object, ...]) -> str:
-    return json.dumps(to_jsonable_python(part, serialize_unknown=True)) if part else ""
+def _comparable_key(part: tuple[object, ...]) -> bytes:
+    return to_json(part, serialize_unknown=True) if part else b""
 
 
 @dataclass(frozen=True, slots=True)
 class _TokenData:
-    token_ids: frozenset[str]
-    logprobs: str
+    token_ids: frozenset[bytes]
+    logprobs: bytes
 
     def pairs_with(self, served: "_TokenData") -> bool:
         if served.token_ids:
@@ -638,10 +637,12 @@ def _keeps_every_field(original: tuple[object, ...], served: tuple[object, ...])
 
 
 def _hides_original_output(holder: object, outputs_before: tuple[_TokenDataOutput, ...]) -> bool:
-    token_data: Final = _token_data(holder)
     output: Final = _holder_output(holder)
-    originals: Final = tuple(before.output for before in outputs_before if before.token_data.pairs_with(token_data))
-    return bool(originals) and not all(_keeps_every_field(original, output) for original in originals)
+    rewritten: Final = tuple(before for before in outputs_before if not _keeps_every_field(before.output, output))
+    if not rewritten:
+        return False
+    token_data: Final = _token_data(holder)
+    return any(before.token_data.pairs_with(token_data) for before in rewritten)
 
 
 def _drop_token_data_of_rewritten_outputs(response: object, outputs_before: tuple[_TokenDataOutput, ...]) -> None:

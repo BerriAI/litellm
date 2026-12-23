@@ -99,6 +99,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     read_request_body,
     safe_set_request_parsed_body,
 )
+from litellm.proxy.common_utils.meteorjson_response import plain_endpoint, rendered_route
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
     error_status_code,
@@ -383,6 +384,7 @@ async def _resolve_cursor_model_variant_before_auth(request: Request) -> None:
         safe_set_request_parsed_body(request=request, parsed_body=resolved)
 
 
+@plain_endpoint
 @router.post(
     "/v1/responses",
     dependencies=[Depends(user_api_key_auth)],
@@ -401,6 +403,7 @@ async def _resolve_cursor_model_variant_before_auth(request: Request) -> None:
     tags=["responses"],
     responses=RESPONSES_API_RESPONSE_SCHEMAS,
 )
+@rendered_route
 async def responses_api(
     request: Request,
     fastapi_response: Response,

@@ -43,6 +43,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     read_request_body,
 )
+from litellm.proxy.common_utils.meteorjson_response import plain_endpoint, rendered_route
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
     error_status_code,
@@ -158,11 +159,13 @@ async def _stream_passthrough_block(
     return await create_response(generator=_blocked_stream(), media_type="text/event-stream", headers=headers)
 
 
+@plain_endpoint
 @router.post(
     "/v1/messages",
     tags=["Anthropic `/v1/messages`"],
     dependencies=[Depends(user_api_key_auth)],
 )
+@rendered_route
 async def anthropic_response(
     fastapi_response: Response,
     request: Request,
