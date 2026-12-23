@@ -20,7 +20,7 @@ use litellm_redis_store::{
     Number, Remote,
     rate_limits::{Counter, Entry, Increment, Kind, Local, RateLimits, Scope},
 };
-use litellm_redis_testing::RedisServer;
+use litellm_redis_testing::{RedisServer, eventually};
 use litellm_secret_value::SecretValue;
 use rstest::rstest;
 use serde_json::json;
@@ -1181,6 +1181,51 @@ async fn a_worker_admits_at_the_limit_once_another_workers_call_ends() {
     assert_eq!(first.pre_call(&next, call(), None).await, None);
 
     let over = second
+        .pre_call(&LimiterState::default(), call(), None)
+        .await;
+    assert_eq!(over.map(|abort| abort.status), Some(429));
+}
+
+#[rstest]
+#[tokio::test]
+async fn calls_admitted_while_redis_was_down_still_count_once_it_is_back() {
+    let server = RedisServer::start().await.unwrap();
+    let remote = Remote {
+        client: client_of(&server),
+        default_ttl: Duration::from_secs(60),
+    };
+    let worker = limiter_over(true, |_| RateLimits::new(Some(remote), None)).0;
+    let call = || {
+        facts(
+            descriptors(
+                json!([{"key": "api_key", "value": "k", "rate_limit": {"max_parallel_requests": 2}}]),
+            ),
+            None,
+        )
+    };
+    server.stop().await.unwrap();
+    let held: [LimiterState; 2] = Default::default();
+    assert_eq!(worker.pre_call(&held[0], call(), None).await, None);
+    assert_eq!(worker.pre_call(&held[1], call(), None).await, None);
+
+    server.resume().await.unwrap();
+    let probe = || {
+        facts(
+            descriptors(
+                json!([{"key": "api_key", "value": "probe", "rate_limit": {"max_parallel_requests": 1000}}]),
+            ),
+            None,
+        )
+    };
+    eventually(async || {
+        worker
+            .pre_call(&LimiterState::default(), probe(), None)
+            .await;
+        let keys = server.cli(&["KEYS", "*"]).await.unwrap();
+        (!keys.trim().is_empty()).then_some(())
+    })
+    .await;
+    let over = worker
         .pre_call(&LimiterState::default(), call(), None)
         .await;
     assert_eq!(over.map(|abort| abort.status), Some(429));
