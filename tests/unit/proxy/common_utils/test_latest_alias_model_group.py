@@ -1083,20 +1083,24 @@ def test_a_latest_name_served_by_a_hosts_copy_counts_against_the_model_it_copies
 def _path_alias_and_lookalike() -> tuple[str, str, str]:
     for name in litellm.model_cost:
         expanded = expand_model_latest_alias(name)
-        if len(expanded) != 2 or expanded[1].count("/") < 3:
+        if len(expanded) != 2 or expanded[1].count("/") < 3 or "-latest/" not in name:
             continue
         provider, last = expanded[1].split("/", 1)[0], expanded[1].rsplit("/", 1)[1]
         lookalike = next(
             (
                 other
                 for other in litellm.model_cost
-                if other.startswith(f"{provider}/") and other.endswith(f"/{last}") and other != expanded[1]
+                if other.startswith(f"{provider}/")
+                and other.endswith(f"/{last}")
+                and other.count("/") >= 2
+                and len(expand_model_latest_alias(other)) == 1
+                and other != expanded[1]
             ),
             None,
         )
-        if lookalike is not None and len(expand_model_latest_alias(lookalike)) == 1:
+        if lookalike is not None:
             return name, expanded[1], lookalike
-    pytest.skip("the cost map has no path-style latest alias with a lookalike model")
+    pytest.skip("the cost map has no latest alias with an action segment and a lookalike model")
 
 
 @pytest.mark.parametrize("served", ["versioned", "lookalike"])
@@ -1113,3 +1117,28 @@ def test_a_path_style_latest_name_counts_only_the_model_its_whole_path_names(ser
     assert latest_alias_counted_models(alias, router, None) == (
         (alias, versioned) if served == "versioned" else (alias,)
     )
+
+
+def _deep_path_alias() -> tuple[str, str]:
+    for name in litellm.model_cost:
+        expanded = expand_model_latest_alias(name)
+        last = expanded[-1].rsplit("/", 1)[-1]
+        if len(expanded) == 2 and expanded[1].count("/") >= 2 and name.endswith("-latest") and any(map(str.isdigit, last)):
+            return name, expanded[1]
+    pytest.skip("the cost map has no latest alias whose model id is a path")
+
+
+@pytest.mark.parametrize("spelling", ["short id", "region in the path", "org handle"])
+def test_a_latest_name_served_by_another_spelling_of_its_path_style_model_counts_against_it(spelling: str) -> None:
+    alias, versioned = _deep_path_alias()
+    provider, *segments = versioned.split("/")
+    served: Final = {
+        "short id": f"{provider}/{segments[-1]}",
+        "region in the path": "/".join((provider, *segments[:-1], "us", segments[-1])),
+        "org handle": f"{provider}/@org/{segments[-1]}",
+    }[spelling]
+    litellm.register_model(
+        {served: {"litellm_provider": provider, "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}}
+    )
+    router: Final = litellm.Router(model_list=[{"model_name": alias, "litellm_params": {"model": served, "api_key": "k"}}])
+    assert latest_alias_counted_models(alias, router, None) == (alias, versioned)

@@ -102,32 +102,72 @@ def _cost_map_model(model: str, provider: str | None) -> str | None:
     info: Final = lookup_catalog_model_info(expand_model_latest_alias(model)[-1], provider)
     if isinstance(info, ModelInfoLookupMiss) or info["key"] not in catalog_with_runtime_registrations():
         return None
-    return _model_stem(get_bedrock_base_model(_without_providers(info["key"])))
+    return get_bedrock_base_model(_without_providers(info["key"]))
 
 
-def _model_stem(identity: str) -> str:
-    return DATED_SNAPSHOT_SUFFIX.sub("", identity.split("@", 1)[0])
+_REGION_SEGMENTS: Final = frozenset({"us", "eu", "apac", "au", "jp", "ca", "in", "global", "us-gov"})
 
 
-def _names_the_model(identity: str, target: str) -> bool:
-    return identity == target or identity.endswith((f"/{target}", f".{target}", f"-{target}"))
+def _model_segments(identity: str) -> tuple[str, ...]:
+    segments: Final = tuple(
+        segment
+        for segment in identity.lower().split("/")
+        if segment and not segment.startswith("@") and segment not in _REGION_SEGMENTS
+    )
+    if not segments:
+        return ()
+    return (*segments[:-1], DATED_SNAPSHOT_SUFFIX.sub("", segments[-1].split("@", 1)[0]))
 
 
-def _names_any(identity: str, targets: frozenset[str]) -> bool:
+def _shared_tail(first: tuple[str, ...], second: tuple[str, ...]) -> int:
+    shortest: Final = min(len(first), len(second))
+    return next((n for n in range(shortest) if first[len(first) - 1 - n] != second[len(second) - 1 - n]), shortest)
+
+
+def _hosts_the_name(name: str, other: str) -> bool:
+    return name == other or name.endswith((f".{other}", f"-{other}"))
+
+
+@dataclass(frozen=True, slots=True)
+class _TargetModel:
+    segments: tuple[str, ...]
+    action_segments: int
+
+
+def _names_the_model(identity: tuple[str, ...], target: _TargetModel) -> bool:
+    actions: Final = target.action_segments
+    if len(identity) <= actions or len(target.segments) <= actions:
+        return False
+    if identity[len(identity) - actions :] != target.segments[len(target.segments) - actions :]:
+        return False
+    served: Final = identity[-actions - 1]
+    model: Final = target.segments[-actions - 1]
+    return _hosts_the_name(served, model) or _hosts_the_name(model, served)
+
+
+def _names_any(identity: tuple[str, ...], targets: frozenset[_TargetModel]) -> bool:
     return any(_names_the_model(identity, target) for target in targets)
+
+
+def _target_model(alias: tuple[str, ...], target: str) -> _TargetModel:
+    segments: Final = _model_segments(target)
+    return _TargetModel(segments, min(_shared_tail(alias, segments), max(len(segments) - 1, 0)))
 
 
 def _serves_latest_alias_target(serving: _ServingModel, model: str) -> bool:
     providers: Final = tuple(_provider_of(name, serving.custom_llm_provider) for name in serving.names)
     identified: Final = frozenset(
-        identity
+        _model_segments(identity)
         for name, provider in zip(serving.names, providers, strict=True)
         if (identity := _cost_map_model(name, provider)) is not None
     )
     if not identified:
         return True
+    alias: Final = _model_segments(_without_providers(model))
     hosted: Final = (f"{provider}/{_without_providers(model)}" for provider in providers if provider is not None)
-    targets: Final = frozenset(target for name in (model, *hosted) if (target := _cost_map_model(name, None)))
+    targets: Final = frozenset(
+        _target_model(alias, target) for name in (model, *hosted) if (target := _cost_map_model(name, None))
+    )
     return any(_names_any(identity, targets) for identity in identified)
 
 
@@ -138,9 +178,10 @@ def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, t
     other models through the router's ``model_group_alias``, a routing group, or the deployments named after it, the
     caller's team model included. Limits are checked before the router picks a deployment, so a mapping with any
     deployment that serves the versioned model counts every call against it. A deployment serves the versioned
-    model when its ``base_model`` or model resolves through the cost map to it, to a dated snapshot of it or to a
-    host's copy of it under a region path, a version tag or a host prefix, a host's own latest alias row included,
-    and when the cost map cannot identify it
+    model when its ``base_model`` or model resolves through the cost map to the same model id, read path segment by
+    path segment from the end without region segments, case, a version tag or a dated snapshot suffix, the shorter id
+    matching the end of the longer and its model segment allowed a host prefix, a host's own latest alias row
+    included, and when the cost map cannot identify it
     """
     expanded: Final = expand_model_latest_alias(model)
     if llm_router is None or len(expanded) == 1:
