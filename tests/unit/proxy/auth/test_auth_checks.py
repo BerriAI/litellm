@@ -1797,7 +1797,7 @@ def _router_with_one_shared_name_per_team_tag() -> litellm.Router:
 
 @pytest.mark.parametrize("model", ["dup-name", "dup-alias"])
 @pytest.mark.asyncio
-async def test_can_team_access_model_denies_alias_when_only_another_teams_deployment_has_the_tag(model):
+async def test_can_team_access_model_denies_alias_when_only_another_teams_deployment_has_the_tag(model: str) -> None:
     team_object: Final = LiteLLM_TeamTable(team_id="team-x", models=["my-tag"])
 
     with pytest.raises(ProxyException) as denied:
@@ -1812,7 +1812,7 @@ async def test_can_team_access_model_denies_alias_when_only_another_teams_deploy
 
 @pytest.mark.parametrize("model", ["dup-name", "dup-alias"])
 @pytest.mark.asyncio
-async def test_can_team_access_model_allows_alias_when_the_teams_own_deployment_has_the_tag(model):
+async def test_can_team_access_model_allows_alias_when_the_teams_own_deployment_has_the_tag(model: str) -> None:
     team_object: Final = LiteLLM_TeamTable(team_id="team-y", models=["my-tag"])
 
     assert (
