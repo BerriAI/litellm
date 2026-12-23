@@ -211,6 +211,12 @@ tests:
     asserts:
       - notExists:
           path: spec.rules[0].http.paths[95]
+      # 5 ui + 3 gateway exact + 83 deduplicated gateway prefixes + the backend catch-all.
+      # A dropped or doubled render of any prefix changes this count, so update it only
+      # together with $gatewayPrefixGroups or $appgwStemPatterns.
+      - lengthEqual:
+          path: spec.rules[0].http.paths
+          count: 92
 
   - it: collapses gateway prefixes sharing a stem into one appgw path, which Application Gateway serves as the string pattern stem*
     set:
