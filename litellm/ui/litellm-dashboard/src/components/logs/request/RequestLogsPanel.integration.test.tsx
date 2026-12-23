@@ -996,6 +996,9 @@ describe("RequestLogsPanel", () => {
 
       const startInput = screen.getByLabelText(/Start Time/i);
       const endInput = screen.getByLabelText(/End Time/i);
+      fireEvent.change(startInput, { target: { value: "2026-12-22T09:00" } });
+      expect(screen.getByLabelText(/Start Time/i)).toBeInTheDocument();
+      expect(screen.getByLabelText(/End Time/i)).toBeInTheDocument();
       fireEvent.change(startInput, { target: { value: "2026-12-20T09:00" } });
       fireEvent.change(endInput, { target: { value: "2026-12-20T17:30" } });
 

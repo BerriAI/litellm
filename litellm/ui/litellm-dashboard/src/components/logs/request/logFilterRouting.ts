@@ -122,10 +122,12 @@ export function useLogFilterUrlState(): ParsedLogFilterUrlState {
       }
       const startIso = toIsoInstant(range.startTime);
       const endIso = toIsoInstant(range.endTime);
-      const nextParams =
-        startIso && endIso ? { start_time: startIso, end_time: endIso } : { start_time: null, end_time: null };
+      if (!startIso || !endIso || Date.parse(startIso) > Date.parse(endIso)) {
+        return windowUrlKey;
+      }
+      const nextParams = { start_time: startIso, end_time: endIso };
       void setParams(nextParams);
-      return startIso && endIso ? `${startIso}|${endIso}` : "|";
+      return `${startIso}|${endIso}`;
     },
     [hasUrlWindowParams, setParams, windowUrlKey],
   );
