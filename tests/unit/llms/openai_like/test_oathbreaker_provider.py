@@ -270,15 +270,22 @@ async def test_an_anthropic_messages_request_goes_to_oathbreaker_messages_with_s
     assert response["content"][0]["text"] == "pong"
 
 
-@pytest.mark.parametrize("effort", ["low", "high", "max"])
+@pytest.mark.parametrize("model", ["oathbreaker-qwen4-35b-a3b", "oathbreaker-model-the-map-has-not-listed"])
+@pytest.mark.parametrize(
+    "thinking_params",
+    [
+        {"thinking": {"type": "adaptive", "display": "omitted"}, "output_config": {"effort": "low"}},
+        {"thinking": {"type": "adaptive", "display": "omitted"}, "output_config": {"effort": "max"}},
+        {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+    ],
+)
 @pytest.mark.asyncio
-async def test_claude_code_style_adaptive_thinking_reaches_oathbreaker_messages_unchanged(
-    monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, effort: str
+async def test_a_callers_thinking_and_effort_reach_oathbreaker_messages_unchanged(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, model: str, thinking_params: dict[str, object]
 ) -> None:
     monkeypatch.setenv("OATHBREAKER_API_KEY", "fake-environment-key")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
-    model: Final = "oathbreaker-qwen4-35b-a3b"
     with respx.mock() as upstream:
         route: Final = upstream.post("https://oathbreaker.ai/v1/messages").respond(
             200,
@@ -297,9 +304,8 @@ async def test_claude_code_style_adaptive_thinking_reaches_oathbreaker_messages_
             model=f"oathbreaker/{model}",
             messages=[{"role": "user", "content": "ping"}],
             max_tokens=4096,
-            thinking={"type": "adaptive", "display": "omitted"},
-            output_config={"effort": effort},
+            **thinking_params,
         )
     body: Final = json.loads(route.calls.last.request.content)
-    assert body["thinking"] == {"type": "adaptive", "display": "omitted"}
-    assert body["output_config"] == {"effort": effort}
+    assert {key: body.get(key) for key in thinking_params} == thinking_params
+    assert ("output_config" in body) == ("output_config" in thinking_params)
