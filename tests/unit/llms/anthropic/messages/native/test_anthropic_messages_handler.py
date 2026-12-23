@@ -20,6 +20,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.anthropic_interface import messages
+from litellm.constants import DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, on
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -83,6 +84,204 @@ async def test_openai_messages_forwards_stop_sequences_to_chat_completions(
         body: Final = json.loads(chat.calls.last.request.content)
         assert body["stop"] == ["STOPPROBE", "ENDPROBE"]
         assert "stop_sequences" not in body
+
+
+CHAT_COMPLETION: Final = {
+    "id": "chatcmpl-background",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-4o-mini",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drop_setting",
+    [{"drop_params": True}, {"additional_drop_params": ["background"]}],
+    ids=["drop_params", "additional_drop_params"],
+)
+@pytest.mark.parametrize(
+    "background_request",
+    [
+        {"background": True, "background_options": {"completion_window": "8h"}},
+        {"extra_body": {"background": True, "background_options": {"completion_window": "8h"}}},
+    ],
+    ids=["top-level", "extra-body"],
+)
+@pytest.mark.parametrize("chat_route", ["stop-sequences", "chat-completions-url-flag"])
+async def test_openai_messages_on_the_chat_route_drops_background_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+    chat_route: str,
+    background_request: Mapping[str, object],
+    drop_setting: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm, "use_chat_completions_url_for_anthropic_messages", chat_route == "chat-completions-url-flag"
+    )
+    route_fields: Final = {"stop_sequences": ["STOPPROBE"]} if chat_route == "stop-sequences" else {}
+    with respx.mock as upstream:
+        chat: Final = upstream.post("https://api.openai.com/v1/chat/completions").respond(200, json=CHAT_COMPLETION)
+        result: Final = await litellm.anthropic.messages.acreate(
+            model="openai/gpt-4o-mini",
+            max_tokens=80,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="test-api-key",
+            **route_fields,
+            **background_request,
+            **drop_setting,
+        )
+
+    assert result["content"] == [{"type": "text", "text": "done"}]
+    assert {"background", "background_options"}.isdisjoint(json.loads(chat.calls.last.request.content))
+
+
+WEATHER_TOOL: Final = {
+    "name": "get_weather",
+    "description": "weather",
+    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize(
+    ("deployment", "chat_completions_url"),
+    [
+        pytest.param(
+            {
+                "model": "azure/gpt-6-sol",
+                "api_base": "https://example.invalid",
+                "api_version": "2025-04-01-preview",
+                "tools": [WEATHER_TOOL],
+            },
+            False,
+            id="azure-with-tools",
+        ),
+        pytest.param(
+            {"model": "bedrock_mantle/openai.gpt-5.6-terra", "aws_region_name": "us-east-1"}, False, id="mantle"
+        ),
+        pytest.param({"model": "openai/gpt-5.3-codex"}, True, id="chat-completions-url-flag"),
+        pytest.param(
+            {"model": "openai/gpt-5.3-codex", "api_base": "https://gateway.example/v1"},
+            True,
+            id="chat-completions-url-flag-other-host",
+        ),
+        pytest.param({"model": "openai/gpt-4o-mini", "stop_sequences": ["STOPPROBE"]}, False, id="stop-sequences"),
+        pytest.param(
+            {"model": "openai/gpt-4o-mini", "api_base": "https://gateway.example/v1"},
+            True,
+            id="chat-completions-url-flag-plain-chat-other-host",
+        ),
+        pytest.param(
+            {"model": "bedrock_mantle/openai.gpt-oss-120b", "aws_region_name": "us-east-1"}, False, id="mantle-chat-model"
+        ),
+        pytest.param({"model": "gemini/gemini-2.5-flash"}, False, id="gemini"),
+    ],
+)
+async def test_background_on_the_chat_route_answers_400_before_any_upstream_call(
+    monkeypatch: pytest.MonkeyPatch, deployment: Mapping[str, object], chat_completions_url: bool, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", chat_completions_url)
+    with respx.mock(assert_all_called=False) as upstream:
+        any_call: Final = upstream.route().respond(500)
+        with pytest.raises(litellm.UnsupportedParamsError) as rejected:
+            await litellm.anthropic.messages.acreate(
+                max_tokens=40,
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="test-api-key",
+                background=True,
+                stream=stream,
+                **deployment,
+            )
+
+    assert rejected.value.status_code == 400
+    assert "/v1/messages does not support parameters: ['background']" in rejected.value.message
+    assert any_call.call_count == 0
+
+
+def test_sync_background_on_the_chat_route_answers_400_before_any_upstream_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=False) as upstream:
+        any_call: Final = upstream.route().respond(500)
+        with pytest.raises(litellm.UnsupportedParamsError) as rejected:
+            litellm.anthropic.messages.create(
+                model="openai/gpt-4o-mini",
+                max_tokens=40,
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="test-api-key",
+                stop_sequences=["STOPPROBE"],
+                background=True,
+            )
+
+    assert rejected.value.status_code == 400
+    assert any_call.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_background_answers_400_before_compaction_calls_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"context_management_summary_model": "azure/gpt-6-sol"}
+    )
+    monkeypatch.setenv("AZURE_API_BASE", "https://example.invalid")
+    monkeypatch.setenv("AZURE_API_KEY", "test-api-key")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    with respx.mock(assert_all_called=False) as upstream:
+        any_call: Final = upstream.route().respond(500)
+        with pytest.raises(litellm.UnsupportedParamsError) as rejected:
+            await litellm.anthropic.messages.acreate(
+                model="azure/gpt-6-sol",
+                api_base="https://example.invalid",
+                api_version="2025-04-01-preview",
+                tools=[WEATHER_TOOL],
+                max_tokens=40,
+                messages=[{"role": "user", "content": "word " * 60000}],
+                api_key="test-api-key",
+                background=True,
+                context_management={
+                    "edits": [{"type": "compact_20260112", "trigger": {"type": "input_tokens", "value": 50000}}]
+                },
+            )
+
+    assert rejected.value.status_code == 400
+    assert any_call.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "background_request",
+    [
+        pytest.param({"background_options": {"completion_window": "8h"}}, id="options-alone"),
+        pytest.param({"background": False, "background_options": {"completion_window": "8h"}}, id="beside-false"),
+        pytest.param({"background": False}, id="false-alone"),
+    ],
+)
+async def test_drop_params_on_the_chat_route_drops_background_fields_without_a_background_run(
+    monkeypatch: pytest.MonkeyPatch, background_request: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock as upstream:
+        chat: Final = upstream.post("https://api.openai.com/v1/chat/completions").respond(200, json=CHAT_COMPLETION)
+        await litellm.anthropic.messages.acreate(
+            model="openai/gpt-4o-mini",
+            max_tokens=40,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="test-api-key",
+            stop_sequences=["STOPPROBE"],
+            drop_params=True,
+            **background_request,
+        )
+
+    body: Final = json.loads(chat.calls.last.request.content)
+    assert "background_options" not in body
+    assert "background" not in body
 
 
 CONTAINER_RESPONSE: Final = {
@@ -1863,6 +2062,109 @@ async def test_messages_passthrough_keeps_clear_thinking_edits_for_an_always_on_
         expected_thinking,
         context_management if keeps_edit else None,
     )
+
+
+_CLAUDE_CODE_EFFORT_REQUEST: Final = {
+    "thinking": {"type": "adaptive"},
+    "output_config": {"effort": "low"},
+    "temperature": 0.2,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declared_flags", "called_group", "request_fields", "expected"),
+    [
+        pytest.param(
+            {"supports_adaptive_thinking": True},
+            "declared",
+            _CLAUDE_CODE_EFFORT_REQUEST,
+            ({"type": "adaptive"}, {"effort": "low"}, 0.2),
+            id="adaptive-forwards-effort-and-temperature",
+        ),
+        pytest.param(
+            {"supports_adaptive_thinking": True},
+            "declared",
+            {"reasoning_effort": "high", "temperature": 0},
+            ({"type": "enabled", "budget_tokens": min(DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET, 4095)}, None, None),
+            id="adaptive-drops-temperature-under-legacy-thinking-from-reasoning-effort",
+        ),
+        pytest.param(
+            {"supports_reasoning": True},
+            "declared",
+            _CLAUDE_CODE_EFFORT_REQUEST,
+            (None, None, 0.2),
+            id="reasoning-only-strips-like-base",
+        ),
+        pytest.param(
+            {"supports_reasoning": True},
+            "declared",
+            {"thinking": {"type": "adaptive"}, "temperature": 0.2},
+            (None, None, 0.2),
+            id="reasoning-only-drops-effortless-adaptive-thinking-like-base",
+        ),
+        pytest.param(
+            {"supports_adaptive_thinking": True},
+            "undeclared-twin",
+            _CLAUDE_CODE_EFFORT_REQUEST,
+            (None, None, 0.2),
+            id="undeclared-twin-strips",
+        ),
+        pytest.param(
+            {"supports_adaptive_thinking": False},
+            "declared",
+            _CLAUDE_CODE_EFFORT_REQUEST,
+            (None, None, 0.2),
+            id="explicitly-unsupported-strips",
+        ),
+    ],
+)
+async def test_messages_passthrough_reads_reasoning_flags_from_the_called_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    declared_flags: dict[str, bool],
+    called_group: str,
+    request_fields: dict[str, object],
+    expected: tuple[object, object, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    wire_model: Final = f"vllm-reasoning-{uuid.uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": f"hosted_vllm/{wire_model}",
+                    "api_base": f"https://{group}.example.invalid/v1",
+                    "api_key": "test-api-key",
+                },
+                "model_info": {"supported_endpoints": ["/v1/messages"], **flags},
+            }
+            for group, flags in (("declared", declared_flags), ("undeclared-twin", {}))
+        ],
+    )
+    with respx.mock(assert_all_called=True) as upstream:
+        endpoint: Final = upstream.post(f"https://{called_group}.example.invalid/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_reasoning_flags",
+                "type": "message",
+                "role": "assistant",
+                "model": wire_model,
+                "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+        await router.aanthropic_messages(
+            model=called_group,
+            max_tokens=4096,
+            messages=[{"role": "user", "content": "hello"}],
+            **request_fields,
+        )
+
+    sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
+    assert (sent.get("thinking"), sent.get("output_config"), sent.get("temperature")) == expected
 
 
 def test_first_party_claude_4_8_plus_cost_map_entries_carry_mid_conversation_system_flag():
@@ -4884,3 +5186,56 @@ async def test_bridged_messages_with_drop_params_still_answer_400_for_a_message_
     assert rejected.status_code == 400
     assert rejected.message == f"litellm.BadRequestError: {error}"
     assert provider_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_messages_passthrough_keeps_dropping_disabled_thinking_when_only_between_tools_is_declared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    always_on_model: Final = f"always-on-thinking-{uuid.uuid4().hex}"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            always_on_model: {"litellm_provider": "anthropic", "mode": "chat", "thinking_always_on": True},
+        },
+    )
+    publish(litellm.model_cost)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "between-tools-only",
+                "litellm_params": {
+                    "model": f"openai/{always_on_model}",
+                    "api_base": "https://between-tools-only.example.invalid/v1",
+                    "api_key": "test-api-key",
+                },
+                "model_info": {"supported_endpoints": ["/v1/messages"], "supports_between_tools_thinking": True},
+            },
+        ],
+    )
+    with respx.mock(assert_all_called=True) as upstream:
+        endpoint: Final = upstream.post("https://between-tools-only.example.invalid/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_between_tools_only",
+                "type": "message",
+                "role": "assistant",
+                "model": always_on_model,
+                "content": [{"type": "text", "text": "hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+        await router.aanthropic_messages(
+            model="between-tools-only",
+            max_tokens=2048,
+            messages=[{"role": "user", "content": "hello"}],
+            thinking={"type": "disabled"},
+        )
+
+    sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
+    assert "thinking" not in sent, sent

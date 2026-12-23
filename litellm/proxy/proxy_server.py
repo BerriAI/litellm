@@ -101,7 +101,7 @@ from litellm.constants import (
     SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS,
     VLLM_CHOICE_FIELDS,
 )
-from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.model_resolution import base_model_for_pricing, provider_base_model_key
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     get_fallback_errors_from_headers,
@@ -128,6 +128,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
 from litellm.litellm_core_utils.routing_common_utils import (
     deployments_the_caller_may_use,
     resolve_model_group_alias,
+    without_model_capability_flags,
 )
 from litellm.litellm_core_utils.routing_groups import parse_routing_groups
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -146,6 +147,7 @@ from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     kimi_k3_template_tokens,
     kimi_k3_tokens,
 )
+from litellm.llms.bedrock_mantle.common_utils import is_bedrock_mantle_deployment
 from litellm.proxy._types import (
     UI_TEAM_ID,
     AwsErrorTypeProxyException,
@@ -251,6 +253,7 @@ from litellm.utils import (
     HuggingFaceTokenizerKind,
     acredential_updates,
     cost_map_omits_token_price,
+    model_cost_registration_batch,
     native_structured_output_support,
     with_named_credential,
 )
@@ -485,12 +488,14 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler as JwksHTTPHandler
 from litellm.llms.openai.live import parse_live_session_start
 from litellm.llms.openai.live.handler import LiveAttach, LiveProviderFrameGate
+from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.messages.dispatch import messages_target
 from litellm.proxy._lazy_features import attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import *
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
+from litellm.proxy.agent_endpoints.change_request_routes import router as change_request_router
 from litellm.proxy.alerting_endpoints.alerts import router as alerts_router
 from litellm.proxy.alerting_endpoints.model_deprecation_alerts import (
     router as model_deprecation_alerts_router,
@@ -543,6 +548,8 @@ from litellm.proxy.auth.model_checks import (
     GLOBAL_ALIASES_ONLY,
     OtherDeploymentsBill,
     RoutedElsewhere,
+    deployment_model_info,
+    enrich_model_info_rows,
     expand_wildcard_deployments_for_model_info,
     get_all_fallbacks,
     get_complete_model_list,
@@ -606,7 +613,7 @@ from litellm.proxy.common_utils.codex_catalog_source import codex_catalog_source
 from litellm.proxy.common_utils.codex_model_catalog import CodexCatalogRow, codex_catalog_rows, codex_model_list_body
 from litellm.proxy.common_utils.config_includes import resolve_include_file_path, resolve_includes
 from litellm.proxy.common_utils.config_sync_pubsub import ConfigSyncSubscriber
-from litellm.proxy.common_utils.credential_hydration import decrypted_or_stored
+from litellm.proxy.common_utils.credential_hydration import decrypted_or_stored, resolved_credentials
 from litellm.proxy.common_utils.custom_openapi_spec import JsonObject
 from litellm.proxy.common_utils.debug_utils import init_verbose_loggers
 from litellm.proxy.common_utils.debug_utils import router as debugging_endpoints_router
@@ -630,7 +637,7 @@ from litellm.proxy.common_utils.hook_cache import HookCache
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF100  # legacy module exports
     check_file_size_under_limit,
-    decode_form_fallbacks,
+    decode_form_routing_fields,
     dispatches_url_model,
     get_form_data,
     parse_json_route_body,
@@ -642,7 +649,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
-from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
+from litellm.proxy.common_utils.load_config_utils import BucketReadErrorLog, get_config_from_bucket
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
@@ -673,6 +680,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     proxy_exception_for,
     relayable_headers,
+    relayable_raised_headers,
     route_failure_proxy_exception,
     sendable_headers,
     under_caller_headers,
@@ -793,6 +801,8 @@ from litellm.proxy.fine_tuning_endpoints.endpoints import router as fine_tuning_
 from litellm.proxy.fine_tuning_endpoints.endpoints import set_fine_tuning_config
 from litellm.proxy.google_endpoints.endpoints import google_token_count_request
 from litellm.proxy.google_endpoints.endpoints import router as google_router
+from litellm.proxy.granian_respawn import report_worker_failed, report_worker_started
+from litellm.proxy.guardrails.guardrail_helpers import listed_guardrail_names, loaded_guardrail_names
 from litellm.proxy.guardrails.init_guardrails import (
     init_guardrails_v2,
     initialize_guardrails,
@@ -830,6 +840,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     SCHEDULER_PRIORITY_HEADER,
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
+    drop_client_set_user_api_key_fields,
     parse_litellm_settings_drop_params,
     request_routing_metadata,
     request_served_model,
@@ -965,6 +976,7 @@ from litellm.proxy.mcp_server.byok_credential_cache import byok_credential_cache
 from litellm.proxy.mcp_server.catalog import public_catalog_operation
 from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_ENABLED_ENV_VAR, is_mcp_stdio_flag_key
 from litellm.proxy.memory.memory_endpoints import router as memory_router
+from litellm.proxy.memory.memory_endpoints import settings_router as memory_settings_router
 from litellm.proxy.middleware.billable_request_metrics_middleware import (
     BillableRequestMetricsMiddleware,
     BillingRecorder,
@@ -1172,6 +1184,7 @@ from litellm.router import (
     Deployment,
     LiteLLM_Params,
     ModelGroupInfo,
+    model_info_is_active_for_environment,
 )
 from litellm.router_api import ChangeSet, RoutingContext, deployment_id, router_init_args
 from litellm.router_strategy.tag_based_routing import (
@@ -1801,7 +1814,13 @@ def _forget_prisma_client() -> None:
 @asynccontextmanager
 async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState, None]:
     with GracefulShutdownManager.capture_sigterm():
-        async with AsyncExitStack() as resources, _proxy_lifespan(app, resources) as state:
+        async with AsyncExitStack() as resources:
+            try:
+                state: Final = await resources.enter_async_context(_proxy_lifespan(app, resources))
+            except (Exception, SystemExit):
+                await report_worker_failed()
+                raise
+            report_worker_started()
             yield state
 
 
@@ -2282,6 +2301,15 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         if scheduler is not None
         else AsyncIOScheduler(timezone=timezone.utc)
     )
+    bucket_config_scheduler: Final = (
+        AsyncIOScheduler() if prisma_client is None and ProxyStartupEvent.bucket_config_reload_enabled() else None
+    )
+    if bucket_config_scheduler is not None:
+        ProxyStartupEvent.schedule_bucket_config_reload(
+            bucket_config_scheduler, seconds=ProxyStartupEvent.config_reload_interval_seconds()
+        )
+        bucket_config_scheduler.start()
+
     if model_info_scheduler is not None:
         model_info_scheduler.add_job(
             traced_background_job("model_info_refresh", ProxyStartupEvent.refresh_model_info),
@@ -2338,6 +2366,8 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                     verbose_proxy_logger.warning("gc.freeze pinned %d startup objects", gc.get_freeze_count())
                     yield state
                 finally:
+                    if bucket_config_scheduler is not None and bucket_config_scheduler.running:
+                        bucket_config_scheduler.shutdown(wait=False)
                     if model_info_scheduler is not None and model_info_scheduler.running:
                         model_info_scheduler.remove_job("refresh_model_info")
                         if model_info_scheduler is not scheduler:
@@ -3222,11 +3252,14 @@ class _ResponseBackgroundSettings(BaseModel):
     ttl: int = 3600
 
 
+def _background_response_settings(value: SettingsJsonValue) -> _ResponseBackgroundSettings:
+    return _ResponseBackgroundSettings.model_validate(_as_settings_mapping(value).get("background_mode") or {})
+
+
 def _apply_background_response_settings(value: SettingsJsonValue) -> None:
     global polling_via_cache_enabled, native_background_mode, polling_cache_ttl
 
-    responses: Final = _as_settings_mapping(value)
-    settings: Final = _ResponseBackgroundSettings.model_validate(responses.get("background_mode") or {})
+    settings: Final = _background_response_settings(value)
     polling: Final = settings.polling_via_cache
     polling_via_cache_enabled, native_background_mode, polling_cache_ttl = (  # rebind-ok: Refresh runtime config.
         list(polling) if isinstance(polling, tuple) else polling,
@@ -4858,6 +4891,39 @@ def _is_remote_module_url(value: object) -> bool:
     return isinstance(value, str) and (value.startswith("s3://") or value.startswith("gcs://"))
 
 
+def _restricted_provider_handler(value: object) -> bool:
+    return _is_remote_module_url(value) or (isinstance(value, str) and value.startswith("plugin:"))
+
+
+class _ProviderEntry(TypedDict):
+    provider: ReadOnly[str]
+    custom_handler: ReadOnly[str]
+
+
+def _load_provider_map(value: object, config_file_path: str | None) -> tuple[litellm.CustomLLMItem, ...]:
+    from collections import Counter
+
+    from litellm.provider_plugins import load_provider_plugin
+
+    entries: Final = TypeAdapter(tuple[_ProviderEntry, ...]).validate_python(value)
+    counts: Final = Counter(entry["provider"] for entry in entries)
+    for entry in entries:
+        if entry["custom_handler"].startswith("plugin:") and counts[entry["provider"]] > 1:
+            raise ValueError(f"Duplicate plugin provider {entry['provider']!r}")
+    return tuple(
+        {
+            "provider": item["provider"],
+            "is_plugin": item["custom_handler"].startswith("plugin:"),
+            "custom_handler": (
+                load_provider_plugin(item["provider"], item["custom_handler"].removeprefix("plugin:"))
+                if item["custom_handler"].startswith("plugin:")
+                else get_instance_fn(value=item["custom_handler"], config_file_path=config_file_path)
+            ),
+        }
+        for item in entries
+    )
+
+
 def sentry_is_configured(general_settings: Mapping[str, object]) -> bool:
     alerting: Final = general_settings.get("alerting")
     return (
@@ -4932,9 +4998,9 @@ def _scrub_db_overlay_remote_module_loads(section: str, db_value: object) -> obj
         cpm: Final = sanitized.get("custom_provider_map")
         if isinstance(cpm, list):
             for item in cpm:
-                if isinstance(item, dict) and _is_remote_module_url(item.get("custom_handler")):
+                if isinstance(item, dict) and _restricted_provider_handler(item.get("custom_handler")):
                     verbose_proxy_logger.warning(
-                        "Refused remote-URL custom_handler from DB-overlay litellm_settings.custom_provider_map: %r",
+                        "Refused remote or plugin custom_handler from DB-overlay litellm_settings.custom_provider_map: %r",
                         item.get("custom_handler"),
                     )
                     item["custom_handler"] = None
@@ -5445,6 +5511,473 @@ def pin_complexity_router_model_id(model: dict) -> None:  # mutable-ok: out-para
         )
 
 
+def resolve_config_model_env_refs(model: dict[str, object]) -> None:  # mutable-ok: out-param, resolved in place
+    litellm_params: Final = _str_keyed(model.get("litellm_params"))
+    if litellm_params is None:
+        return
+    model["litellm_params"] = {  # rebind-ok: out-param, resolved in place
+        key: (
+            get_secret(value)
+            if isinstance(value, str) and value.startswith("os.environ/") and not holds_secret_pointer(key)
+            else value
+        )
+        for key, value in litellm_params.items()
+    }
+
+
+def prepare_config_models(
+    model_list: Sequence[dict[str, object]],  # mutable-ok: out-param, each entry is prepared in place
+    *,
+    capability_limit: int | None,
+) -> None:
+    validate_auto_router_capability_limits(model_list, limit=capability_limit)
+    for model in model_list:
+        resolve_config_model_env_refs(model)
+        validate_deployment_max_agentic_loops(model)
+        validate_deployment_complexity_router_placement(model)
+        validate_deployment_access_windows(model)
+        pin_complexity_router_model_id(model)
+
+
+def resolve_config_model_plugins(
+    model: dict[str, object],  # mutable-ok: out-param, plugin paths are swapped for instances in place
+    *,
+    config_file_path: str | None,
+) -> None:
+    complexity_router_config: Final = (_str_keyed(model.get("litellm_params")) or {}).get("complexity_router_config")
+    if isinstance(complexity_router_config, dict):
+        resolve_complexity_router_plugins(
+            model_name=str(model.get("model_name", "")),
+            complexity_router_config=complexity_router_config,
+            config_file_path=config_file_path,
+        )
+
+
+def config_model_id(model: Mapping[str, object]) -> str:
+    explicit_id: Final = (_str_keyed(model.get("model_info")) or {}).get("id")
+    if explicit_id is not None:
+        return str(explicit_id)
+    return deployment_id(
+        model_group=str(model.get("model_name", "")),
+        litellm_params=_LITELLM_PARAMS_COPY.validate_python(model.get("litellm_params")),
+    )
+
+
+def config_model_is_active_for_environment(model: Mapping[str, object]) -> bool:
+    try:
+        return model_info_is_active_for_environment(_str_keyed(model.get("model_info")))
+    except ValueError as e:
+        verbose_proxy_logger.warning("Leaving out config model %s: %s", model.get("model_name"), e)
+        return False
+
+
+def config_models_by_id(model_list: Iterable[Mapping[str, object]]) -> Mapping[str, Mapping[str, object]]:
+    return MappingProxyType(
+        {
+            config_model_id(model): copy.deepcopy(model)
+            for model in model_list
+            if config_model_is_active_for_environment(model)
+        }
+    )
+
+
+_CONFIG_MODEL_FIELDS: Final = frozenset({"model_name", "litellm_params", "model_info"})
+_CONFIG_MODEL_LIST: Final = TypeAdapter(list[dict[str, object]])
+
+
+def config_model_deployment(model_id: str, model: Mapping[str, object], *, config_file_path: str | None) -> Deployment:
+    served: Final = copy.deepcopy(dict(model))
+    resolve_config_model_plugins(served, config_file_path=config_file_path)
+    return Deployment(
+        model_name=str(served["model_name"]),
+        litellm_params=LiteLLM_Params.model_validate(served["litellm_params"]),
+        model_info={**(_str_keyed(served.get("model_info")) or {}), "id": model_id},
+        **{key: value for key, value in served.items() if key not in _CONFIG_MODEL_FIELDS},
+    )
+
+
+def _config_model_names(models: Mapping[str, Mapping[str, object]], model_ids: Iterable[str]) -> frozenset[str]:
+    return frozenset(str(models[model_id].get("model_name", "")) for model_id in model_ids)
+
+
+def _router_serves(router: Router, deployment: Deployment) -> bool:
+    on_router: Final = router.registry().deployment(str(deployment.model_info.id))
+    served: Final = without_model_capability_flags(deployment)
+    return (
+        on_router is not None
+        and on_router.model_name == served.model_name
+        and on_router.litellm_params == served.litellm_params
+    )
+
+
+_RELOADED_BUCKET_SECTIONS: Final = frozenset(
+    {
+        "model_list",
+        "credential_list",
+        "router_settings",
+        "litellm_settings",
+        "general_settings",
+        "environment_variables",
+    }
+)
+_RELOADED_ROUTER_SETTINGS: Final = RUNTIME_UPDATABLE_ROUTER_SETTINGS - {"content_policy_fallbacks"}
+_LITELLM_SETTINGS_READ_AT_LOGGER_INIT: Final = frozenset(
+    {
+        "aws_sqs_callback_params",
+        "datadog_llm_observability_params",
+        "datadog_params",
+        "newrelic_params",
+        "pointfive_params",
+    }
+)
+_LIVE_LITELLM_DB_OVERRIDES: Final = (
+    frozenset(LITELLM_SETTINGS_SAFE_DB_OVERRIDES) - _LITELLM_SETTINGS_READ_AT_LOGGER_INIT
+)
+_RELOADED_LITELLM_SETTINGS: Final = _LIVE_LITELLM_DB_OVERRIDES | {"responses"}
+_GENERAL_SETTINGS_READ_AT_STARTUP: Final = frozenset(
+    {
+        "alert_to_webhook_url",
+        "alert_type_config",
+        "alert_types",
+        "alerting",
+        "alerting_args",
+        "alerting_threshold",
+        "background_health_check_model_groups",
+        "background_health_checks",
+        "coordination_redis",
+        "custom_auth",
+        "custom_auth_settings",
+        "custom_key_generate",
+        "custom_key_policy",
+        "custom_key_update",
+        "custom_sso",
+        "custom_team_metadata_validate",
+        "custom_ui_sso_sign_in_handler",
+        "database_connect_timeout",
+        "database_connection_pool_limit",
+        "database_connection_pool_timeout",
+        "database_connection_timeout",
+        "database_disable_prepared_statements",
+        "database_extra_connection_params",
+        "database_idle_in_transaction_session_timeout",
+        "database_lock_timeout",
+        "database_max_idle_connection_lifetime",
+        "database_socket_timeout",
+        "database_statement_timeout",
+        "database_url",
+        "disable_model_info_refresh",
+        "disable_prisma_schema_update",
+        "disable_reset_budget",
+        "enable_health_check_routing",
+        "fail_startup_on_invalid_guardrail",
+        "health_check_concurrency",
+        "health_check_details",
+        "health_check_ignore_transient_errors",
+        "health_check_interval",
+        "health_check_staleness_threshold",
+        "key_management_settings",
+        "key_management_system",
+        "ldap_sync",
+        "litellm_jwtauth",
+        "litellm_license",
+        "master_key",
+        "max_in_flight_requests_per_worker",
+        "pass_through_endpoints",
+        "plugins",
+        "prompt_cache_alerts",
+        "provider_url_destination_allowed_hosts",
+        "proxy_batch_polling_interval",
+        "proxy_batch_write_at",
+        "proxy_budget_rescheduler_max_time",
+        "proxy_budget_rescheduler_min_time",
+        "proxy_config_reload_interval_seconds",
+        "scheduled_job_stagger",
+        "spend_report_frequency",
+        "store_model_in_db",
+        "team_metadata_schema",
+        "tracing",
+        "track_unmanaged_batch_cost",
+        "use_azure_key_vault",
+        "use_google_kms",
+        "use_redis_transaction_buffer",
+        "use_shared_health_check",
+        "use_spend_logs_ledger",
+        "user_api_key_cache_max_size",
+        "user_api_key_cache_ttl",
+        "user_url_allowed_hosts",
+        "user_url_validation",
+    }
+)
+_UNREADABLE_BUCKET_CONFIG: Final = "Bucket config reload: could not read %s, keeping the last good config: %s"
+_INVALID_BUCKET_SETTINGS: Final = (
+    "Bucket config reload: %s has an invalid credential_list, router_settings, litellm_settings, general_settings, "
+    "or environment_variables, keeping the last good config: %s"
+)
+_CONFIG_ENTRIES: Final = TypeAdapter(tuple[object, ...])
+_ENVIRONMENT_SECTION: Final = TypeAdapter(Mapping[object, object])
+_RESOLVED_CONFIG: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_SECRET_REFERENCE_PREFIX: Final = "os.environ/"
+
+
+def _serves_one_deployment_per_organization(model: Mapping[str, object]) -> bool:
+    return isinstance((_str_keyed(model.get("litellm_params")) or {}).get("organization"), list)
+
+
+def _changed_keys(previous: Mapping[str, object], current: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(key for key in (*previous, *current) if previous.get(key) != current.get(key))
+
+
+def _setting_reloads(section: str, key: str) -> bool:
+    match section:
+        case "router_settings":
+            return key in _RELOADED_ROUTER_SETTINGS
+        case "litellm_settings":
+            return key in _RELOADED_LITELLM_SETTINGS
+        case "general_settings":
+            return key not in _GENERAL_SETTINGS_READ_AT_STARTUP
+        case "environment_variables":
+            return True
+        case _:
+            return False
+
+
+def _db_sync_registers_callback_change(previous: object, current: object) -> bool:
+    if not isinstance(previous, list | None) or not isinstance(current, list | None):
+        return False
+    previous_entries: Final = _CONFIG_ENTRIES.validate_python(previous or ())
+    current_entries: Final = _CONFIG_ENTRIES.validate_python(current or ())
+    return all(entry in current_entries for entry in previous_entries) and all(
+        isinstance(entry, str) for entry in current_entries if entry not in previous_entries
+    )
+
+
+def _change_applies_live(section: str, key: str, previous: object, current: object, *, callbacks_synced: bool) -> bool:
+    if _setting_reloads(section, key):
+        return True
+    return (
+        callbacks_synced
+        and section == "litellm_settings"
+        and key in _DB_CONFIG_CALLBACK_EVENT_TYPES
+        and _db_sync_registers_callback_change(previous, current)
+    )
+
+
+def _changed_setting_names(
+    section: str, previous: object, current: object, *, callbacks_synced: bool
+) -> tuple[str, ...]:
+    previous_settings: Final = _str_keyed({} if previous is None else previous)
+    current_settings: Final = _str_keyed({} if current is None else current)
+    if previous_settings is None or current_settings is None:
+        return (section,)
+    return tuple(
+        f"{section}.{key}"
+        for key in _changed_keys(previous_settings, current_settings)
+        if not _change_applies_live(
+            section,
+            key,
+            previous_settings.get(key),
+            current_settings.get(key),
+            callbacks_synced=callbacks_synced,
+        )
+    )
+
+
+def _secret_references(key: str, raw: object, resolved: object, depth: int = 0) -> frozenset[tuple[str, bool]]:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return frozenset()
+    raw_mapping: Final = _str_keyed(raw)
+    resolved_mapping: Final = _str_keyed(resolved)
+    if raw_mapping is not None and resolved_mapping is not None:
+        return frozenset[tuple[str, bool]]().union(
+            *(
+                _secret_references(child, value, resolved_mapping.get(child), depth + 1)
+                for child, value in raw_mapping.items()
+            )
+        )
+    if isinstance(raw, list) and isinstance(resolved, list):
+        return frozenset[tuple[str, bool]]().union(
+            *(
+                _secret_references(key, item, resolved_item, depth + 1)
+                for item, resolved_item in zip(
+                    _CONFIG_ENTRIES.validate_python(raw), _CONFIG_ENTRIES.validate_python(resolved), strict=False
+                )
+            )
+        )
+    if isinstance(raw, str) and raw.startswith(_SECRET_REFERENCE_PREFIX) and not holds_secret_pointer(key):
+        return frozenset({(raw.removeprefix(_SECRET_REFERENCE_PREFIX), resolved is not None)})
+    return frozenset()
+
+
+def _unresolved_secret_names(raw: Mapping[str, object], resolved: Mapping[str, object]) -> frozenset[str]:
+    reloaded: Final = MappingProxyType({section: raw.get(section) for section in _RELOADED_BUCKET_SECTIONS})
+    return frozenset(name for name, is_set in _secret_references("", reloaded, resolved) if not is_set)
+
+
+def _config_entries(config: Mapping[str, object], section: str) -> tuple[Mapping[str, object], ...]:
+    value: Final = config.get(section)
+    entries: Final = (
+        _str_keyed(entry) for entry in (_CONFIG_ENTRIES.validate_python(value) if isinstance(value, list) else ())
+    )
+    return tuple(entry for entry in entries if entry is not None)
+
+
+def _environment_keys(config: Mapping[str, object]) -> frozenset[str]:
+    section: Final = _ENVIRONMENT_SECTION.validate_python(config.get("environment_variables") or {})
+    return frozenset(key for key in section if isinstance(key, str))
+
+
+def _organization_list_models(config: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    return tuple(
+        model for model in _config_entries(config, "model_list") if _serves_one_deployment_per_organization(model)
+    )
+
+
+def bucket_config_keys_needing_restart(
+    previous: Mapping[str, object], current: Mapping[str, object], *, callbacks_synced: bool
+) -> tuple[str, ...]:
+    sections: Final = _changed_keys(previous, current) - {"model_list", "credential_list"}
+    previous_organization_models: Final = _organization_list_models(previous)
+    current_organization_models: Final = _organization_list_models(current)
+    changed_organization_models: Final = (
+        *(model for model in current_organization_models if model not in previous_organization_models),
+        *(model for model in previous_organization_models if model not in current_organization_models),
+    )
+    return tuple(
+        sorted(
+            {
+                *chain.from_iterable(
+                    _changed_setting_names(
+                        section, previous.get(section), current.get(section), callbacks_synced=callbacks_synced
+                    )
+                    for section in sections
+                ),
+                *(f"model_list.{model.get('model_name')}" for model in changed_organization_models),
+            }
+        )
+    )
+
+
+def _credential_names_in(config: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(
+        str(entry["credential_name"])
+        for entry in _config_entries(config, "credential_list")
+        if "credential_name" in entry
+    )
+
+
+def _credential_names_used_by(router: Router) -> frozenset[str]:
+    names: Final = (
+        (_str_keyed(deployment["litellm_params"]) or {}).get("litellm_credential_name")
+        for deployment in router.registry().deployments() or ()
+    )
+    return frozenset(str(name) for name in names if name is not None)
+
+
+@dataclass(frozen=True, slots=True)
+class _BucketConfigUpload:
+    location: str
+    content: Mapping[str, object]
+    models: Mapping[str, Mapping[str, object]]
+    deployments: Mapping[str, Deployment]
+    credentials: tuple[CredentialItem, ...]
+    settings: Mapping[Section, Mapping[str, SettingsJsonValue]]
+    unresolved: frozenset[str]
+
+
+@dataclass(slots=True)
+class _BucketReadErrors:
+    messages: tuple[str, ...] = ()
+
+    def __call__(self, msg: str, /, *args: object) -> None:
+        self.messages = (*self.messages, msg % args)
+
+
+def _litellm_attribute(name: str) -> object:
+    value: Final[object] = getattr(litellm, name, None)
+    return copy.deepcopy(value)
+
+
+def _remove_deployments_outside(router: Router, served_ids: frozenset[str]) -> frozenset[str]:
+    for model_id in router.registry().names(kind="ids"):
+        if model_id not in served_ids:
+            router.apply(ChangeSet(delete=[model_id]))
+    return served_ids
+
+
+def _deployments_served_before(router: Router, model_ids: Iterable[str]) -> Mapping[str, Deployment]:
+    served: Final = ((model_id, router.registry().deployment(model_id)) for model_id in model_ids)
+    return MappingProxyType({model_id: deployment for model_id, deployment in served if deployment is not None})
+
+
+def _router_refusal(
+    router: Router, upload: _BucketConfigUpload, upsert_ids: tuple[str, ...]
+) -> tuple[tuple[str, ...], str] | None:
+    try:
+        if upsert_ids:
+            router.apply(ChangeSet(upsert=[upload.deployments[model_id] for model_id in upsert_ids]))
+    except Exception as e:  # noqa: BLE001  # a router refusing the upload must keep the last good config
+        return upsert_ids, str(e)
+    refused: Final = tuple(
+        model_id for model_id in upsert_ids if not _router_serves(router, upload.deployments[model_id])
+    )
+    return (refused, "it did not serve them") if refused else None
+
+
+def _model_guardrail_names(model: Mapping[str, object] | None) -> frozenset[str]:
+    return listed_guardrail_names(None if model is None else model.get("litellm_params"))
+
+
+def _guardrails_named_before(
+    previous: Mapping[str, Mapping[str, object]], models: Mapping[str, Mapping[str, object]], model_id: str
+) -> frozenset[str]:
+    if model_id in previous:
+        return _model_guardrail_names(previous[model_id])
+    same_name: Final = tuple(
+        earlier_id
+        for earlier_id, earlier in previous.items()
+        if earlier.get("model_name") == models[model_id].get("model_name")
+    )
+    replaced: Final = tuple(earlier_id for earlier_id in same_name if earlier_id not in models)
+    named: Final = tuple(_model_guardrail_names(previous[earlier_id]) for earlier_id in replaced or same_name)
+    return named[0].intersection(*named[1:]) if named else frozenset()
+
+
+def _unloaded_guardrails_by_model(
+    previous: Mapping[str, Mapping[str, object]], models: Mapping[str, Mapping[str, object]]
+) -> Mapping[str, frozenset[str]]:
+    loaded: Final = loaded_guardrail_names()
+    added: Final = (
+        (model_id, _model_guardrail_names(model) - _guardrails_named_before(previous, models, model_id) - loaded)
+        for model_id, model in models.items()
+        if not _serves_one_deployment_per_organization(model)
+    )
+    return MappingProxyType({model_id: names for model_id, names in added if names})
+
+
+class BucketConfigReader(Protocol):
+    async def __call__(
+        self,
+        *,
+        bucket_type: str | None,
+        bucket_name: str,
+        object_key: str,
+        log_error: BucketReadErrorLog | None = None,
+    ) -> Mapping[str, object] | None: ...
+
+
+class IntervalJobScheduler(Protocol):
+    def add_job(
+        self,
+        func: Callable[[], Awaitable[None]],
+        trigger: str,
+        *,
+        seconds: int,
+        id: str,
+        replace_existing: bool,
+        misfire_grace_time: int,
+    ) -> object: ...
+
+
 def resolve_classifier_plugin(
     plugin_path: str,
     config_file_path: str | None,
@@ -5675,9 +6208,18 @@ def _with_config_file_pass_through_endpoints(
     )
 
 
-def _reload_settings_store(section: Section, store: SettingsStore, section_config: object) -> None:
+def _reload_settings_store(
+    section: Section,
+    store: SettingsStore,
+    section_config: object,
+    runtime_values: Mapping[str, SettingsJsonValue] | None = None,
+) -> None:
     serving_pass_throughs: Final = store.get("pass_through_endpoints")
     store.load_yaml(_as_settings_mapping(section_config))
+    if runtime_values is not None:
+        store.apply_runtime_values(
+            {key: value for key, value in runtime_values.items() if not is_resource_list(section, key)}
+        )
     if is_resource_list(section, "pass_through_endpoints") and serving_pass_throughs is not None:
         store["pass_through_endpoints"] = serving_pass_throughs
 
@@ -5714,6 +6256,21 @@ def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
             raise HTTPException(
                 status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
             )
+
+
+def _yaml_only_general_settings(
+    yaml_settings: Mapping[str, object],
+) -> tuple[ClaudeCodeGatewaySettings, frozenset[str], object]:
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
+
+    if REQUIRED_CUSTOMER_HEADERS_SETTING in yaml_settings:
+        REQUIRED_CUSTOMER_HEADERS_ADAPTER.validate_python(yaml_settings[REQUIRED_CUSTOMER_HEADERS_SETTING])
+    claude_gateway: Final = yaml_settings.get(CLAUDE_CODE_GATEWAY_SETTING)
+    return (
+        ClaudeCodeGatewaySettings.model_validate({} if claude_gateway is None else claude_gateway),
+        validate_runtime_arns(yaml_settings.get("agentcore_caller_token_runtime_arns", [])),
+        yaml_settings.get("skill_hub_refresh_tokens"),
+    )
 
 
 def _bind_general_settings_store(settings: SettingsStore) -> None:
@@ -5886,7 +6443,20 @@ class ProxyConfig:
     Abstraction class on top of config loading/updating logic. Gives us one place to control all config updating logic.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, read_bucket_config: BucketConfigReader = get_config_from_bucket) -> None:
+        self._read_bucket_config: Final = read_bucket_config
+        self._config_models_on_router: Mapping[str, Mapping[str, object]] = MappingProxyType({})
+        self._config_models_file_path: str | None = None
+        self._bucket_config_read: Mapping[str, object] = MappingProxyType({})
+        self._bucket_config_accepted: Mapping[str, object] = MappingProxyType({})
+        self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
+        self._bucket_config_unreadable_reason: str | None = None
+        self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
+        self._bucket_config_at_start: Mapping[str, object] | None = None
+        self._bucket_config_unresolved: frozenset[str] = frozenset()
+        self._litellm_setting_defaults: Final = MappingProxyType(
+            {key: _litellm_attribute(key) for key in _LIVE_LITELLM_DB_OVERRIDES}
+        )
         self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
         self.skill_hub_refresh_tokens: object = None
         self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
@@ -5919,11 +6489,13 @@ class ProxyConfig:
         self.router_settings: Final[SettingsStore] = SettingsStore("router_settings")
         self.litellm_settings: Final[SettingsStore] = SettingsStore("litellm_settings")
         self.environment_variables: Final[SettingsStore] = SettingsStore("environment_variables")
+        self._environment_before_config: Mapping[str, str] | None = None
         self._environment_before_db: Mapping[str, str] | None = None
         self._db_environment_revision: int | None = None
         self._environment_read_numbers: Final = itertools.count(1)
         self._latest_applied_environment_read: int = 0
         self._db_environment_keys: frozenset[str] = frozenset()
+        self._db_environment_values_the_bucket_file_overrides: Mapping[str, str] = MappingProxyType({})
         self._sso_environment_removals: frozenset[str] = frozenset()
         self._warned_shadowed_keys: frozenset[tuple[Section, str]] = frozenset()
         self._warned_unmanaged_keys: frozenset[str] = frozenset()
@@ -5939,20 +6511,11 @@ class ProxyConfig:
         )
 
     def _load_yaml_settings_stores(self, config: Mapping[str, object]) -> None:
-        yaml_settings: Final = as_str_mapping(config.get("general_settings"))
-        if yaml_settings is not None and REQUIRED_CUSTOMER_HEADERS_SETTING in yaml_settings:
-            REQUIRED_CUSTOMER_HEADERS_ADAPTER.validate_python(yaml_settings[REQUIRED_CUSTOMER_HEADERS_SETTING])
-        claude_gateway: Final = (yaml_settings or {}).get(CLAUDE_CODE_GATEWAY_SETTING)
-        self.claude_code_gateway = ClaudeCodeGatewaySettings.model_validate(
-            {} if claude_gateway is None else claude_gateway
-        )
-        from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
-
-        self.agentcore_caller_token_runtime_arns = validate_runtime_arns(
-            (yaml_settings or {}).get("agentcore_caller_token_runtime_arns", [])
-        )
-        self.skill_hub_refresh_tokens = (yaml_settings or {}).get("skill_hub_refresh_tokens")
-
+        (
+            self.claude_code_gateway,
+            self.agentcore_caller_token_runtime_arns,
+            self.skill_hub_refresh_tokens,
+        ) = _yaml_only_general_settings(as_str_mapping(config.get("general_settings")) or {})
         for section, store in self._settings_stores.items():
             _reload_settings_store(section, store, config.get(section))
 
@@ -6553,7 +7116,7 @@ class ProxyConfig:
             llm_router.apply(ChangeSet(assign={"cache_responses": True}))
             verbose_proxy_logger.debug("Set router.cache_responses=True after initializing cache")
 
-    async def get_config(self, config_file_path: str | None = None) -> dict:
+    async def get_config(self, config_file_path: str | None = None, *, environment_first: bool = False) -> dict:
         """
         Load config file
         Supports reading from:
@@ -6564,6 +7127,7 @@ class ProxyConfig:
 
         Args:
             config_file_path (str): path to the config file
+            environment_first (bool): set the bucket file's environment_variables before resolving os.environ/ refs
         Returns:
             dict: config
 
@@ -6579,14 +7143,20 @@ class ProxyConfig:
             if object_key is None:
                 raise Exception("LITELLM_CONFIG_BUCKET_OBJECT_KEY must be set to load the config from a bucket.")
 
-            config = await get_config_from_bucket(
-                bucket_type=bucket_type,
-                bucket_name=bucket_name,
-                object_key=object_key,
+            bucket_config: Final = (
+                copy.deepcopy(dict(self._bucket_config_accepted))
+                if self._bucket_config_accepted and ProxyStartupEvent.bucket_config_reload_enabled()
+                else await self._read_bucket_config(
+                    bucket_type=bucket_type,
+                    bucket_name=bucket_name,
+                    object_key=object_key,
+                )
             )
 
-            if config is None:
+            if bucket_config is None:
                 raise Exception("Unable to load config from given source.")
+            self._bucket_config_read = MappingProxyType(copy.deepcopy(dict(bucket_config)))
+            config = dict(self._with_general_settings_in_use(bucket_config))
         else:
             # default to file
 
@@ -6622,6 +7192,8 @@ class ProxyConfig:
             compute_sigv4_hmac_in_fips_provider(True)
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
+        if environment_first:
+            self._reload_bucket_environment(self._bucket_config_read)
 
         config = dict(
             keeping_refreshed_redis_passwords(
@@ -6732,6 +7304,7 @@ class ProxyConfig:
     }
 
     def _load_environment_variables(self, config: dict):
+        _ = self._captured_environment_before_config()
         ## ENVIRONMENT VARIABLES
         environment_variables: Final = config.get("environment_variables", None)
         if environment_variables:
@@ -6834,7 +7407,11 @@ class ProxyConfig:
             proxy_config_reload_interval_seconds, \
             config_passthrough_endpoints
 
-        config: Final[dict] = await self.get_config(config_file_path=config_file_path)
+        config: Final[dict] = await self.get_config(
+            config_file_path=config_file_path,
+            environment_first=not self._bucket_config_accepted and ProxyStartupEvent.bucket_config_reload_enabled(),
+        )
+        self._bucket_config_unresolved = _unresolved_secret_names(self._bucket_config_read, config)
 
         self._warn_on_misplaced_jwt_keys(config=config)
 
@@ -7035,17 +7612,7 @@ class ProxyConfig:
                 elif key == "custom_provider_map":
                     from litellm.utils import custom_llm_setup
 
-                    litellm.custom_provider_map = [
-                        {
-                            "provider": item["provider"],
-                            "custom_handler": get_instance_fn(
-                                value=item["custom_handler"],
-                                config_file_path=config_file_path,
-                            ),
-                        }
-                        for item in value
-                    ]
-
+                    litellm.custom_provider_map = list(_load_provider_map(value, config_file_path))
                     custom_llm_setup()
                 elif key == "success_callback":
                     litellm.success_callback = []
@@ -7520,24 +8087,16 @@ class ProxyConfig:
         model_list: Final = config.get("model_list", None)
         if model_list:
             router_params["model_list"] = model_list
-            validate_auto_router_capability_limits(model_list, limit=_license_check.auto_router_capability_limit())
+            prepare_config_models(model_list, capability_limit=_license_check.auto_router_capability_limit())
+        config_models: Final[Mapping[str, Mapping[str, object]]] = (
+            config_models_by_id(model_list or ())
+            if ProxyStartupEvent.bucket_config_reload_enabled()
+            else MappingProxyType({})
+        )
+        if model_list:
             print_startup_message("\033[32mLiteLLM: Proxy initialized with Config, Set models:\033[0m")
             for model in model_list:
-                ### LOAD FROM os.environ/ ###
-                for k, v in model["litellm_params"].items():
-                    if isinstance(v, str) and v.startswith("os.environ/") and not holds_secret_pointer(k):
-                        model["litellm_params"][k] = get_secret(v)
-                validate_deployment_max_agentic_loops(model)
-                validate_deployment_complexity_router_placement(model)
-                validate_deployment_access_windows(model)
-                pin_complexity_router_model_id(model)
-                complexity_router_config = model["litellm_params"].get("complexity_router_config")
-                if isinstance(complexity_router_config, dict):
-                    resolve_complexity_router_plugins(
-                        model_name=model.get("model_name", ""),
-                        complexity_router_config=complexity_router_config,
-                        config_file_path=config_file_path,
-                    )
+                resolve_config_model_plugins(model, config_file_path=config_file_path)
                 print_startup_message(f"\033[32m    {model.get('model_name', '')}\033[0m")
                 litellm_model_name = model["litellm_params"]["model"]
                 litellm_model_api_base = model["litellm_params"].get("api_base", None)
@@ -7672,6 +8231,12 @@ class ProxyConfig:
         await self._init_non_llm_configs(config=config, config_file_path=config_file_path)
 
         _bind_general_settings_store(self.settings)
+        self._config_models_on_router = MappingProxyType(
+            {model_id: model for model_id, model in config_models.items() if router.registry().has_deployment(model_id)}
+        )
+        self._config_models_file_path = config_file_path
+        self._bucket_config_accepted = self._bucket_config_read
+        self._bucket_config_at_start = self._bucket_config_read
         return router, router.registry().deployments(), self.settings
 
     async def _init_non_llm_configs(self, config: dict, config_file_path: str | None = None):
@@ -7938,6 +8503,10 @@ class ProxyConfig:
                 combined_id_list.append(model_info.id)
 
         ## CONFIG MODELS ##
+        if ProxyStartupEvent.bucket_config_reload_enabled():
+            return _remove_deployments_outside(
+                llm_router, frozenset(combined_id_list) | frozenset(self._config_models_on_router)
+            )
         try:
             config: Final = await self.get_config(config_file_path=user_config_file_path)
         except Exception as e:
@@ -7950,26 +8519,11 @@ class ProxyConfig:
         model_list: Final = config.get("model_list", None)
         if model_list:
             for model in model_list:
-                ### LOAD FROM os.environ/ ###
-                for k, v in model["litellm_params"].items():
-                    if isinstance(v, str) and v.startswith("os.environ/") and not holds_secret_pointer(k):
-                        model["litellm_params"][k] = get_secret(v)
-
-                ## check if they have model-id's ##
-                model_id = model.get("model_info", {}).get("id", None)
-                if model_id is None:
-                    ## else - generate stable id's ##
-                    model_id = deployment_id(
-                        model_group=model["model_name"],
-                        litellm_params=model["litellm_params"],
-                    )
-                else:
-                    model_id = str(model_id)
-                combined_id_list.append(model_id)  # ADD CONFIG MODEL TO COMBINED LIST
+                resolve_config_model_env_refs(model)
+                combined_id_list.append(config_model_id(model))
 
         registry: Final = llm_router.registry()
         router_model_ids: Final = registry.names(kind="ids")
-        # Check for model IDs in llm_router not present in combined_id_list and delete them
 
         kept_config_ids: Final[frozenset[str]] = (
             frozenset(
@@ -7987,10 +8541,7 @@ class ProxyConfig:
                 len(kept_config_ids),
             )
 
-        for model_id in router_model_ids:
-            if model_id not in combined_id_list and model_id not in kept_config_ids:
-                llm_router.apply(ChangeSet(delete=[model_id]))
-        return frozenset(combined_id_list) | kept_config_ids
+        return _remove_deployments_outside(llm_router, frozenset(combined_id_list) | kept_config_ids)
 
     def _resolve_db_litellm_param(self, key: str, value: object) -> object:
         if not isinstance(value, str):
@@ -8020,35 +8571,36 @@ class ProxyConfig:
 
         added_models = 0
         ## ADD MODEL LOGIC
-        for m in db_models:
-            _litellm_params = m.litellm_params
-            if isinstance(_litellm_params, dict):
-                # decrypt values
-                for k, v in _litellm_params.items():
-                    _litellm_params[k] = self._resolve_db_litellm_param(key=k, value=v)
-                _litellm_params = LiteLLM_Params.model_validate(_litellm_params)
+        with model_cost_registration_batch():
+            for m in db_models:
+                _litellm_params = m.litellm_params
+                if isinstance(_litellm_params, dict):
+                    # decrypt values
+                    for k, v in _litellm_params.items():
+                        _litellm_params[k] = self._resolve_db_litellm_param(key=k, value=v)
+                    _litellm_params = LiteLLM_Params.model_validate(_litellm_params)
 
-            else:
-                verbose_proxy_logger.error(
-                    "Invalid model added to proxy db. Invalid litellm params. litellm_params=%s", _litellm_params
-                )
-                continue  # skip to next model
-            _model_info = self.get_model_info_with_id(model=m, db_model=True)  ## 👈 FLAG = True for db_models
+                else:
+                    verbose_proxy_logger.error(
+                        "Invalid model added to proxy db. Invalid litellm params. litellm_params=%s", _litellm_params
+                    )
+                    continue  # skip to next model
+                _model_info = self.get_model_info_with_id(model=m, db_model=True)  ## 👈 FLAG = True for db_models
 
-            added = llm_router.apply(
-                ChangeSet(
-                    upsert=[
-                        Deployment(
-                            model_name=m.model_name,
-                            litellm_params=_litellm_params,
-                            model_info=_model_info,
-                        )
-                    ]
-                )
-            ).upserted[0]
+                added = llm_router.apply(
+                    ChangeSet(
+                        upsert=[
+                            Deployment(
+                                model_name=m.model_name,
+                                litellm_params=_litellm_params,
+                                model_info=_model_info,
+                            )
+                        ]
+                    )
+                ).upserted[0]
 
-            if added is not None:
-                added_models += 1
+                if added is not None:
+                    added_models += 1
         return added_models
 
     def add_deployments_and_refresh_model_info(self, db_models: Sequence[_ProxyModelRow]) -> int:
@@ -8242,7 +8794,10 @@ class ProxyConfig:
     _encrypt_env_variables = encrypt_env_variables
 
     def decrypt_and_set_db_env_variables(
-        self, environment_variables: dict, return_original_value: bool = False
+        self,
+        environment_variables: dict,
+        return_original_value: bool = False,
+        leave_unset: frozenset[str] = frozenset(),
     ) -> dict[str, object]:
         """
         Decrypts a dictionary of environment variables and then sets them in the environment
@@ -8250,6 +8805,8 @@ class ProxyConfig:
         Args:
             environment_variables: dict - dictionary of environment variables to decrypt and set
             eg. `{"LANGFUSE_PUBLIC_KEY": "kFiKa1VZukMmD8RB6WXB9F......."}`
+            return_original_value: bool - return a value that fails to decrypt as stored instead of dropping it
+            leave_unset: frozenset[str] - keys to decrypt and return without setting them in the environment
         """
         decrypted_env_vars: Final = {}
         for k, v in environment_variables.items():
@@ -8263,9 +8820,11 @@ class ProxyConfig:
                 continue
             try:
                 decrypted_value = decrypt_value_helper(value=v, key=k, return_original_value=return_original_value)
-                if decrypted_value is not None:
+                if decrypted_value is None:
+                    continue
+                if k not in leave_unset:
                     os.environ[k] = decrypted_value
-                    decrypted_env_vars[k] = decrypted_value
+                decrypted_env_vars[k] = decrypted_value
             except Exception as e:
                 verbose_proxy_logger.error("Error setting env variable: %s - %s", k, str(e))
         return decrypted_env_vars
@@ -8407,7 +8966,15 @@ class ProxyConfig:
         )
         previous_content_policy_rules: Final = self.router_settings.resolved().get("content_policy_fallbacks")
         self.router_settings.apply_db_row("router_settings", db_values)
-        combined_router_settings: Final = self.router_settings.resolved()
+        self._apply_router_settings_store(llm_router, previous_content_policy_rules)
+
+    def _apply_router_settings_store(
+        self,
+        llm_router: Router,
+        previous_content_policy_rules: object,
+        reset: Mapping[str, object] = _EMPTY_SETTINGS_MAPPING,
+    ) -> None:
+        combined_router_settings: Final = {**reset, **self.router_settings.resolved()}
         if combined_router_settings:
             self._apply_router_settings(
                 llm_router,
@@ -8794,10 +9361,24 @@ class ProxyConfig:
         self._latest_applied_environment_read = read
         applied_revision: Final = self._db_environment_revision
         row: Final = _as_settings_mapping(value)
-        decrypted: Final = _ENVIRONMENT_VALUES.validate_python(
-            self.decrypt_and_set_db_env_variables(dict(row), return_original_value=True)
+        owned_by_bucket_file: Final = self._environment_variables_owned_by_bucket_file(
+            frozenset((*row, *(key.upper() for key in row)))
         )
-        applied: Final = {**decrypted, **{key.upper(): decrypted_value for key, decrypted_value in decrypted.items()}}
+        decrypted: Final = _ENVIRONMENT_VALUES.validate_python(
+            self.decrypt_and_set_db_env_variables(
+                dict(row), return_original_value=True, leave_unset=owned_by_bucket_file
+            )
+        )
+        stored_values: Final = {
+            **decrypted,
+            **{key.upper(): decrypted_value for key, decrypted_value in decrypted.items()},
+        }
+        applied: Final = {
+            key: decrypted_value for key, decrypted_value in stored_values.items() if key not in owned_by_bucket_file
+        }
+        self._db_environment_values_the_bucket_file_overrides = MappingProxyType(
+            {key: decrypted_value for key, decrypted_value in stored_values.items() if key in owned_by_bucket_file}
+        )
         os.environ.update(applied)
         previous_keys: Final = self._db_environment_keys
         if revision is None or revision == applied_revision:
@@ -8812,8 +9393,13 @@ class ProxyConfig:
             ) - still_stored
             self._db_environment_keys = (self._db_environment_keys & still_stored) | frozenset(applied)
             self._db_environment_revision = revision
-        self.environment_variables.apply_db_row("environment_variables", _as_settings_mapping(applied))
+        self.environment_variables.apply_db_row("environment_variables", _as_settings_mapping(stored_values))
         self._apply_otel_background_service_spans(applied, previous_keys - self._db_environment_keys)
+
+    def _environment_variables_owned_by_bucket_file(self, keys: frozenset[str]) -> frozenset[str]:
+        if not ProxyStartupEvent.bucket_config_reload_enabled():
+            return frozenset()
+        return frozenset(key for key in keys if self.environment_variables.owned_by_config(key))
 
     @staticmethod
     def _apply_otel_background_service_spans(environment: Mapping[str, str], removed: frozenset[str]) -> None:
@@ -8848,6 +9434,11 @@ class ProxyConfig:
         if self._environment_before_db is None:
             self._environment_before_db = MappingProxyType(dict(os.environ))
         return self._environment_before_db
+
+    def _captured_environment_before_config(self) -> Mapping[str, str]:
+        if self._environment_before_config is None:
+            self._environment_before_config = MappingProxyType(dict(os.environ))
+        return self._environment_before_config
 
     def _apply_litellm_settings_db_values(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         self.litellm_settings.apply_db_row("litellm_settings", db_values)
@@ -8894,6 +9485,528 @@ class ProxyConfig:
             return None
 
     _get_models_from_db = get_models_from_db
+
+    async def reload_bucket_config_models(self) -> None:
+        bucket_name: Final = os.environ.get("LITELLM_CONFIG_BUCKET_NAME")
+        object_key: Final = os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
+        if bucket_name is None or object_key is None:
+            return
+        location: Final = f"{bucket_name}/{object_key}"
+        read_errors: Final = _BucketReadErrors()
+        try:
+            content: Final = await self._read_bucket_config(
+                bucket_type=os.environ.get("LITELLM_CONFIG_BUCKET_TYPE"),
+                bucket_name=bucket_name,
+                object_key=object_key,
+                log_error=read_errors,
+            )
+        except Exception as e:  # noqa: BLE001  # any bucket read failure must keep the last good config
+            self._warn_once_about_unreadable_bucket_config(location, "; ".join((*read_errors.messages, str(e))))
+            return
+        if content is None:
+            self._warn_once_about_unreadable_bucket_config(
+                location, "; ".join(read_errors.messages) or "it is missing, empty, or not valid YAML"
+            )
+            return
+        if self._bucket_config_unreadable_reason is not None:
+            self._bucket_config_unreadable_reason = None
+            self._bucket_config_refusal_logged = None
+            verbose_proxy_logger.info("Bucket config reload: %s is readable again", location)
+        if all(
+            content.get(section) == self._bucket_config_accepted.get(section) for section in _RELOADED_BUCKET_SECTIONS
+        ):
+            async with DB_RECONCILE_LOCK:
+                self._restore_config_models_missing_from_router()
+                self._accept_bucket_config(content, location=location)
+            return
+        async with DB_RECONCILE_LOCK:
+            environment_before: Final = MappingProxyType(dict(os.environ))
+            environment_before_db: Final = self._environment_before_db
+            db_environment_keys: Final = self._db_environment_keys
+            license_before: Final = (_license_check.license_str, _license_check.airgapped_license_data)
+            premium_before: Final = premium_user
+            upload: Final = self._prepared_bucket_config(content, location=location)
+            if upload is not None and await self._apply_bucket_config(upload):
+                return
+            _restore_environment(_changed_keys(environment_before, os.environ), environment_before)
+            self._environment_before_db = environment_before_db
+            self._db_environment_keys = db_environment_keys
+            _license_check.license_str, _license_check.airgapped_license_data = license_before
+            _set_premium_user(premium_before)
+
+    def _with_general_settings_in_use(self, content: Mapping[str, object]) -> Mapping[str, object]:
+        at_start: Final = self._bucket_config_at_start
+        if at_start is None or not ProxyStartupEvent.bucket_config_reload_enabled():
+            return content
+        uploaded: Final = _str_keyed(content.get("general_settings")) or {}
+        running: Final = _str_keyed(at_start.get("general_settings")) or {}
+        in_use: Final = {
+            **{key: value for key, value in uploaded.items() if _setting_reloads("general_settings", key)},
+            **{key: value for key, value in running.items() if not _setting_reloads("general_settings", key)},
+        }
+        return {**content, "general_settings": in_use} if in_use or "general_settings" in content else content
+
+    def _warn_once_about_unreadable_bucket_config(self, location: str, reason: str) -> None:
+        if reason == self._bucket_config_unreadable_reason:
+            return
+        self._bucket_config_unreadable_reason = reason
+        verbose_proxy_logger.warning(_UNREADABLE_BUCKET_CONFIG, location, reason)
+
+    def _log_refused_bucket_config_once(
+        self, content: Mapping[str, object], level: int, message: str, *args: object
+    ) -> None:
+        refusal: Final = (MappingProxyType(copy.deepcopy(dict(content))), message % args)
+        if refusal == self._bucket_config_refusal_logged:
+            return
+        self._bucket_config_refusal_logged = refusal
+        verbose_proxy_logger.log(level, message, *args)
+
+    def _prepared_bucket_config(self, content: Mapping[str, object], *, location: str) -> _BucketConfigUpload | None:
+        db_values: Final = self._db_environment_values()
+        _restore_environment(self._db_environment_keys, self._environment_before_db or MappingProxyType({}))
+        upload: Final = self._prepared_bucket_config_without_db_environment(content, location=location)
+        if upload is None:
+            return None
+        set_by_the_file: Final = _environment_keys(upload.content)
+        reapplied: Final = {key: value for key, value in db_values.items() if key not in set_by_the_file}
+        os.environ.update(reapplied)
+        self._db_environment_keys = self._db_environment_keys | frozenset(reapplied)
+        return upload
+
+    def _db_environment_values(self) -> Mapping[str, str]:
+        applied: Final = self._db_environment_keys - _environment_keys(self._bucket_config_accepted)
+        return MappingProxyType(
+            {
+                **{key: os.environ[key] for key in applied if key in os.environ},
+                **self._db_environment_values_the_bucket_file_overrides,
+            }
+        )
+
+    def _prepared_bucket_config_without_db_environment(
+        self, content: Mapping[str, object], *, location: str
+    ) -> _BucketConfigUpload | None:
+        if content.get("model_list") is not None and not isinstance(content.get("model_list"), list):
+            self._log_refused_bucket_config_once(
+                content,
+                logging.WARNING,
+                "Bucket config reload: %s has no valid model_list, keeping the last good config",
+                location,
+            )
+            return None
+        not_mappings: Final = sorted(
+            section
+            for section in self._settings_stores
+            if content.get(section) is not None and not isinstance(content.get(section), Mapping)
+        )
+        if not_mappings:
+            self._log_refused_bucket_config_once(
+                content,
+                logging.WARNING,
+                "Bucket config reload: %s has %s that is not a mapping, keeping the last good config",
+                location,
+                ", ".join(not_mappings),
+            )
+            return None
+        try:
+            self._reload_bucket_environment(content)
+        except Exception as e:  # noqa: BLE001  # unusable environment_variables must keep the last good config
+            self._log_refused_bucket_config_once(content, logging.WARNING, _INVALID_BUCKET_SETTINGS, location, e)
+            return None
+        in_use: Final = self._with_general_settings_in_use(content)
+        raw: Final = MappingProxyType({section: in_use.get(section) for section in _RELOADED_BUCKET_SECTIONS})
+        try:
+            resolved: Final = _RESOLVED_CONFIG.validate_python(self._check_for_os_environ_vars(config=dict(raw)))
+            model_list: Final = _CONFIG_MODEL_LIST.validate_python(resolved.get("model_list") or [])
+            prepare_config_models(model_list, capability_limit=_license_check.auto_router_capability_limit())
+            models: Final = config_models_by_id(model_list)
+            deployments: Final = MappingProxyType(
+                {
+                    model_id: config_model_deployment(model_id, model, config_file_path=self._config_models_file_path)
+                    for model_id, model in models.items()
+                    if not _serves_one_deployment_per_organization(model)
+                }
+            )
+        except Exception as e:  # noqa: BLE001  # an unusable model_list must keep the last good config
+            self._log_refused_bucket_config_once(
+                content,
+                logging.WARNING,
+                "Bucket config reload: %s has no valid model_list, keeping the last good config: %s",
+                location,
+                e,
+            )
+            return None
+        try:
+            settings: Final[Mapping[Section, Mapping[str, SettingsJsonValue]]] = MappingProxyType(
+                {section: _as_settings_mapping(resolved.get(section)) for section in self._settings_stores}
+            )
+            credentials: Final = tuple(self.load_credential_list(config=dict(resolved)))
+            self._validate_bucket_settings(content, settings)
+        except Exception as e:  # noqa: BLE001  # unusable settings must keep the last good config
+            self._log_refused_bucket_config_once(content, logging.WARNING, _INVALID_BUCKET_SETTINGS, location, e)
+            return None
+        unresolved: Final = _unresolved_secret_names(raw, resolved)
+        if unresolved - self._bucket_config_unresolved:
+            self._log_refused_bucket_config_once(
+                content,
+                logging.WARNING,
+                "Bucket config reload: %s references %s, which are not set on this worker, keeping the last good "
+                "config until it restarts with them",
+                location,
+                sorted(unresolved - self._bucket_config_unresolved),
+            )
+            return None
+        return _BucketConfigUpload(
+            location=location,
+            content=MappingProxyType(copy.deepcopy(dict(content))),
+            models=models,
+            deployments=deployments,
+            credentials=credentials,
+            settings=settings,
+            unresolved=unresolved,
+        )
+
+    def _reload_bucket_environment(self, content: Mapping[str, object]) -> None:
+        if content.get("environment_variables") == self._bucket_config_accepted.get("environment_variables"):
+            return
+        set_by_files: Final = _environment_keys(self._bucket_config_accepted) | _environment_keys(content)
+        _restore_environment(set_by_files, self._captured_environment_before_config())
+        self._load_environment_variables(config={"environment_variables": content.get("environment_variables")})
+        if self._environment_before_db is not None:
+            self._environment_before_db = MappingProxyType(
+                {
+                    **{key: value for key, value in self._environment_before_db.items() if key not in set_by_files},
+                    **{key: os.environ[key] for key in set_by_files if key in os.environ},
+                }
+            )
+        if "LITELLM_LICENSE" in set_by_files - _environment_keys(content):
+            _license_check.license_str = os.getenv("LITELLM_LICENSE")
+            _set_premium_user(_license_check.is_premium())
+
+    def _validate_bucket_settings(
+        self, content: Mapping[str, object], settings: Mapping[Section, Mapping[str, SettingsJsonValue]]
+    ) -> None:
+        _ = _background_response_settings(settings["litellm_settings"].get("responses", {}))
+        Router().apply(
+            ChangeSet(
+                settings={
+                    key: value
+                    for key, value in settings["router_settings"].items()
+                    if key not in ("routing_groups", "content_policy_fallbacks")
+                }
+            )
+        )
+        general: Final = settings["general_settings"]
+        _ = _yaml_only_general_settings(_str_keyed(content.get("general_settings")) or {})
+        changed_general: Final = (
+            _changed_keys(
+                _str_keyed(self._bucket_config_accepted.get("general_settings")) or {},
+                _str_keyed(content.get("general_settings")) or {},
+            )
+            | _changed_keys(self.settings.resolved(), general)
+        ) & frozenset(ConfigGeneralSettings.model_fields)
+        _ = ConfigGeneralSettings.model_validate(
+            MappingProxyType(
+                {
+                    key: general[key]
+                    for key in changed_general
+                    if key in general and _setting_reloads("general_settings", key)
+                }
+            )
+        )
+
+    def _restore_config_models_missing_from_router(self) -> None:
+        global llm_model_list  # noqa: PLW0603  # other modules import this global at call time to see the models
+        if llm_router is None:
+            return
+        missing: Final = tuple(
+            config_model_deployment(model_id, model, config_file_path=self._config_models_file_path)
+            for model_id, model in self._config_models_on_router.items()
+            if not llm_router.registry().has_deployment(model_id) and not _serves_one_deployment_per_organization(model)
+        )
+        if not missing:
+            return
+        llm_router.apply(ChangeSet(upsert=missing))
+        llm_model_list = llm_router.registry().deployments()
+
+    def _accept_bucket_config(self, content: Mapping[str, object], *, location: str) -> None:
+        callbacks_synced: Final = (
+            prisma_client is not None and store_model_in_db is True and self._should_load_db_object("models")
+        )
+        changed_since_accepted: Final = frozenset(
+            bucket_config_keys_needing_restart(self._bucket_config_accepted, content, callbacks_synced=callbacks_synced)
+        )
+        needing_restart: Final = changed_since_accepted.intersection(
+            bucket_config_keys_needing_restart(
+                self._bucket_config_at_start or MappingProxyType({}), content, callbacks_synced=callbacks_synced
+            )
+        )
+        if needing_restart:
+            verbose_proxy_logger.warning(
+                "Bucket config reload: %s changed %s, which only apply after a proxy restart",
+                location,
+                sorted(needing_restart),
+            )
+        self._bucket_config_accepted = MappingProxyType(copy.deepcopy(dict(content)))
+        self._bucket_config_refusal_logged = None
+
+    async def _apply_bucket_config(self, upload: _BucketConfigUpload) -> bool:
+        global llm_model_list  # noqa: PLW0603  # other modules import this global at call time to see the models
+        if llm_router is None:
+            return False
+        previous: Final = self._config_models_on_router
+        unloaded_guardrails: Final = _unloaded_guardrails_by_model(previous, upload.models)
+        if unloaded_guardrails:
+            self._log_refused_bucket_config_once(
+                upload.content,
+                logging.WARNING,
+                "Bucket config reload: %s gives %s guardrails %s that this worker has not loaded, keeping the last "
+                "good config. Guardrails defined in the file load only at a restart",
+                upload.location,
+                sorted(_config_model_names(upload.models, unloaded_guardrails)),
+                sorted(frozenset[str]().union(*unloaded_guardrails.values())),
+            )
+            return False
+        credentials_before: Final = tuple(litellm.credential_list)
+        live_credentials: Final = MappingProxyType(
+            {credential.credential_name: credential for credential in credentials_before}
+        )
+        changed_credentials: Final = tuple(
+            credential
+            for credential in upload.credentials
+            if live_credentials.get(credential.credential_name) != credential
+        )
+        if changed_credentials:
+            CredentialAccessor.upsert_credentials(list(changed_credentials))
+        live_credential_values: Final = MappingProxyType(
+            {name: credential.credential_values for name, credential in live_credentials.items()}
+        )
+        moved_credentials: Final = frozenset(
+            credential.credential_name
+            for credential in changed_credentials
+            if live_credential_values.get(credential.credential_name) != credential.credential_values
+        )
+        credential_moved_ids: Final = tuple(
+            model_id
+            for model_id, model in upload.models.items()
+            if (_str_keyed(model.get("litellm_params")) or {}).get("litellm_credential_name") in moved_credentials
+        )
+        restart_only_ids: Final = frozenset(
+            model_id
+            for model_id, model in (*previous.items(), *upload.models.items())
+            if _serves_one_deployment_per_organization(model)
+        )
+        upsert_ids: Final = tuple(
+            model_id
+            for model_id, model in upload.models.items()
+            if model_id not in restart_only_ids
+            and (previous.get(model_id) != model or not llm_router.registry().has_deployment(model_id))
+        )
+        delete_ids: Final = tuple(
+            model_id for model_id in previous if model_id not in upload.models and model_id not in restart_only_ids
+        )
+        served_before: Final = _deployments_served_before(
+            llm_router, (model_id for model_id in upsert_ids if model_id not in previous)
+        )
+        refusal: Final = _router_refusal(llm_router, upload, upsert_ids)
+        if refusal is not None:
+            litellm.credential_list[:] = credentials_before
+            rollback_failure: Final = self._roll_back_bucket_models(
+                llm_router, previous, upload, upsert_ids, served_before
+            )
+            refused_names: Final = sorted(_config_model_names(upload.models, refusal[0]))
+            if rollback_failure is None:
+                self._log_refused_bucket_config_once(
+                    upload.content,
+                    logging.WARNING,
+                    "Bucket config reload: the router rejected %s from %s, keeping the last good config: %s",
+                    refused_names,
+                    upload.location,
+                    refusal[1],
+                )
+            else:
+                self._log_refused_bucket_config_once(
+                    upload.content,
+                    logging.ERROR,
+                    "Bucket config reload: the router rejected %s from %s (%s) and could not restore %s: %s",
+                    refused_names,
+                    upload.location,
+                    refusal[1],
+                    *rollback_failure,
+                )
+            return False
+        if delete_ids:
+            llm_router.apply(ChangeSet(delete=delete_ids))
+        self._config_models_on_router = MappingProxyType(
+            {
+                **{model_id: model for model_id, model in upload.models.items() if model_id not in restart_only_ids},
+                **{model_id: model for model_id, model in previous.items() if model_id in restart_only_ids},
+            }
+        )
+        llm_model_list = llm_router.registry().deployments()
+        if upsert_ids:
+            ProxyStartupEvent.schedule_model_info_refresh()
+        self._remove_credentials_dropped_by(upload, llm_router)
+        await self._reload_bucket_settings(upload, llm_router)
+        self._accept_bucket_config(upload.content, location=upload.location)
+        self._bucket_config_unresolved = upload.unresolved
+        if upsert_ids or delete_ids or credential_moved_ids:
+            previous_names: Final = _config_model_names(previous, previous)
+            wanted_names: Final = _config_model_names(upload.models, upload.models)
+            touched_names: Final = _config_model_names(
+                upload.models, (*upsert_ids, *credential_moved_ids)
+            ) | _config_model_names(previous, delete_ids)
+            verbose_proxy_logger.info(
+                "Bucket config reload: added=%s changed=%s removed=%s",
+                sorted(wanted_names - previous_names),
+                sorted(touched_names & previous_names & wanted_names),
+                sorted(previous_names - wanted_names),
+            )
+        return True
+
+    def _roll_back_bucket_models(
+        self,
+        router: Router,
+        previous: Mapping[str, Mapping[str, object]],
+        upload: _BucketConfigUpload,
+        upsert_ids: tuple[str, ...],
+        served_before: Mapping[str, Deployment],
+    ) -> tuple[Sequence[str], str] | None:
+        restored: Final = tuple(model_id for model_id in upsert_ids if model_id in previous)
+        added: Final = tuple(
+            model_id
+            for model_id in upsert_ids
+            if model_id not in previous and model_id not in served_before and router.registry().has_deployment(model_id)
+        )
+        if not restored and not added and not served_before:
+            return None
+        try:
+            router.apply(
+                ChangeSet(
+                    upsert=(
+                        *(
+                            config_model_deployment(
+                                model_id, previous[model_id], config_file_path=self._config_models_file_path
+                            )
+                            for model_id in restored
+                        ),
+                        *served_before.values(),
+                    ),
+                    delete=added,
+                )
+            )
+        except Exception as e:  # noqa: BLE001  # a failed rollback must still restore the environment
+            return sorted(
+                _config_model_names(previous, restored) | _config_model_names(upload.models, (*added, *served_before))
+            ), str(e)
+        return None
+
+    def _remove_credentials_dropped_by(self, upload: _BucketConfigUpload, router: Router) -> None:
+        dropped: Final = (
+            _credential_names_in(self._bucket_config_accepted) | self._bucket_credentials_kept_in_use
+        ) - frozenset(credential.credential_name for credential in upload.credentials)
+        still_used: Final = (dropped & _credential_names_used_by(router)) if dropped else frozenset[str]()
+        self._bucket_credentials_kept_in_use = still_used
+        if not dropped:
+            return
+        litellm.credential_list[:] = tuple(
+            credential
+            for credential in litellm.credential_list
+            if credential.credential_name not in dropped - still_used
+        )
+        if still_used:
+            verbose_proxy_logger.warning(
+                "Bucket config reload: %s dropped credentials %s, but models still use them, so they stay",
+                upload.location,
+                sorted(still_used),
+            )
+
+    async def _reload_bucket_settings(self, upload: _BucketConfigUpload, llm_router: Router) -> None:
+        environment_changed: Final = upload.content.get("environment_variables") != self._bucket_config_accepted.get(
+            "environment_variables"
+        )
+        changed: Final = frozenset(
+            section
+            for section in self._settings_stores
+            if environment_changed or upload.content.get(section) != self._bucket_config_accepted.get(section)
+        )
+        if "litellm_settings" in changed:
+            self._reload_litellm_settings(upload)
+        if "router_settings" in changed:
+            self._reload_router_settings(upload, llm_router)
+        if "general_settings" in changed:
+            await self._reload_general_settings(upload)
+        if "environment_variables" in changed:
+            _ = self._reload_bucket_section("environment_variables", upload)
+        if environment_changed:
+            verbose_proxy_logger.warning(
+                "Bucket config reload: %s changed environment_variables %s. Any of them the proxy reads only at "
+                "startup apply after a restart",
+                upload.location,
+                sorted(
+                    _changed_keys(
+                        _str_keyed(self._bucket_config_accepted.get("environment_variables")) or {},
+                        _str_keyed(upload.content.get("environment_variables")) or {},
+                    )
+                ),
+            )
+
+    def _reload_bucket_section(
+        self, section: Section, upload: _BucketConfigUpload
+    ) -> tuple[Mapping[str, SettingsJsonValue], Mapping[str, SettingsJsonValue]]:
+        store: Final = self._settings_stores[section]
+        previous: Final = store.resolved()
+        _reload_settings_store(
+            section,
+            store,
+            self._with_general_settings_in_use(upload.content).get(section),
+            runtime_values=upload.settings[section],
+        )
+        return previous, store.resolved()
+
+    def _reload_litellm_settings(self, upload: _BucketConfigUpload) -> None:
+        previous, current = self._reload_bucket_section("litellm_settings", upload)
+        if current.get("responses") != previous.get("responses"):
+            _apply_background_response_settings(current.get("responses", {}))
+        applied: Final = MappingProxyType(
+            {
+                key: copy.deepcopy(self._litellm_setting_defaults[key]) if current.get(key) is None else current[key]
+                for key in _changed_keys(previous, current) & frozenset(self._litellm_setting_defaults)
+            }
+        )
+        for key, value in applied.items():
+            setattr(litellm, key, value)
+
+    def _reload_router_settings(self, upload: _BucketConfigUpload, llm_router: Router) -> None:
+        previous, current = self._reload_bucket_section("router_settings", upload)
+        removed: Final = (frozenset(previous) - frozenset(current)) & _RELOADED_ROUTER_SETTINGS
+        defaults: Final = Router().settings().as_dict() if removed else _EMPTY_SETTINGS_MAPPING
+        self._apply_router_settings_store(
+            llm_router,
+            previous.get("content_policy_fallbacks"),
+            reset=MappingProxyType({key: defaults.get(key) for key in removed}),
+        )
+
+    async def _reload_general_settings(self, upload: _BucketConfigUpload) -> None:
+        cache_size_was_db: Final = self.settings.source("user_api_key_cache_max_size") == "db"
+        previous_cleanup_schedule: Final = self._resolved_cleanup_schedule()
+        previous, current = self._reload_bucket_section("general_settings", upload)
+        (
+            self.claude_code_gateway,
+            self.agentcore_caller_token_runtime_arns,
+            self.skill_hub_refresh_tokens,
+        ) = _yaml_only_general_settings(_str_keyed(upload.content.get("general_settings")) or {})
+        _bind_general_settings_store(self.settings)
+        await self._apply_general_settings_side_effects(
+            MappingProxyType(
+                {
+                    key: current[key]
+                    for key in _changed_keys(previous, current)
+                    if key in current and _setting_reloads("general_settings", key)
+                }
+            ),
+            cache_size_was_db,
+            previous_cleanup_schedule,
+        )
 
     async def add_deployment(
         self,
@@ -9976,19 +11089,27 @@ class ProxyConfig:
         Delete any from litellm.credential_list that are not in the all-up list
         """
         ## CONFIG credentials ##
-        config: Final = await self.get_config(config_file_path=user_config_file_path)
+        config: Final = (
+            dict(self._bucket_config_accepted)
+            if ProxyStartupEvent.bucket_config_reload_enabled()
+            else await self.get_config(config_file_path=user_config_file_path)
+        )
         credential_list: Final = self.load_credential_list(config=config)
 
-        names_to_keep: Final = frozenset(cred.credential_name for cred in db_credentials + credential_list)
+        names_to_keep: Final = (
+            frozenset(cred.credential_name for cred in db_credentials + credential_list)
+            | self._bucket_credentials_kept_in_use
+        )
         litellm.credential_list[:] = tuple(
             cred for cred in litellm.credential_list if cred.credential_name in names_to_keep
         )
 
     async def get_credentials(self, prisma_client: PrismaClient):
         try:
-            credentials = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
-            credentials = [self.decrypt_credentials(cred) for cred in credentials]
-            await self.delete_credentials(credentials)  # delete credentials that are not in the all-up list
+            stored: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
+            decrypted: Final = [self.decrypt_credentials(cred) for cred in stored]
+            await self.delete_credentials(decrypted)  # delete credentials that are not in the all-up list
+            credentials: Final = list(await asyncio.to_thread(resolved_credentials, decrypted))
             CredentialAccessor.upsert_credentials(credentials)  # upsert credentials that are in the all-up list
         except Exception as e:
             verbose_proxy_logger.exception(
@@ -10847,7 +11968,7 @@ async def async_data_generator(
     )
     stream_source: AsyncIterator[object] | None = None  # rebind-ok: bound once the keepalive policy resolves
     stream_started: bool = False  # rebind-ok: set once a ping or a hook-cleared chunk is sent, then errors go in-band
-    provider_answered = False  # rebind-ok: set once the provider's first chunk arrives
+    provider_output_taken = False  # rebind-ok: set once the consumer took a provider chunk
     try:
         error_message: str | None = None
         requested_model_from_client: Final = _get_client_requested_model_for_streaming(request_data=request_data)
@@ -10912,7 +12033,6 @@ async def async_data_generator(
                 yield ": ping\n\n"
                 continue
             chunk = item
-            provider_answered = True
             chunk_received_at = time.perf_counter()
             if needs_per_chunk_hook:
                 ### CALL HOOKS ### - modify outgoing data
@@ -11022,6 +12142,10 @@ async def async_data_generator(
                     return_raw_model_name=return_raw_model_name,
                 )
                 fallback_metadata_event_sent = True
+            # Getting past this chunk's yields means the consumer took it. A router that read the first
+            # chunk itself (stream_ttft_timeout) hands it over after the caller may have left, and then
+            # the stream is closed at the yield.
+            provider_output_taken = True
 
         stream_completed = True
         if not needs_iterator_wrap:
@@ -11075,6 +12199,10 @@ async def async_data_generator(
 
         if error_state is not None:
             stream_completed = True
+            if isinstance(e, ModifyResponseException) and replacement is None and not error_state.started:
+                for block_chunk in OpenAIResponsesHandler().build_block_sse_chunks(e):
+                    yield block_chunk.decode()
+                return
             error_frame: Final = (
                 error_state.format_error(sse_error_payload(client_error)[1])
                 if error_state.terminal_emitted and isinstance(client_error, HTTPException)
@@ -11117,7 +12245,7 @@ async def async_data_generator(
             release_reservation_if_unbilled=client_disconnected
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
             left_before_provider_output=client_disconnected
-            and not provider_answered
+            and not provider_output_taken
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
         )
 
@@ -11150,15 +12278,22 @@ def _pricing_override_stamps(model_info: Mapping[str, object], litellm_params: _
     return MappingProxyType({**own_pricing, PRICING_OVERRIDES_KEY: pricing_override_fields(model_info, own_pricing)})
 
 
-def get_litellm_model_info(model: dict = {}) -> Mapping[str, object]:
-    model_info: Final = model.get("model_info", {})
-    priced_base_model: Final = base_model_for_pricing(model_info.get("base_model"))
-    model_to_lookup = model.get("litellm_params", {}).get("model", None)
+def get_litellm_model_info(model: Mapping[str, object] = MappingProxyType({})) -> Mapping[str, object]:
+    litellm_params: Final = as_str_mapping(model.get("litellm_params")) or {}
+    own_model: Final = litellm_params.get("model")
+    if not isinstance(own_model, str):
+        return {}
+    priced_base_model: Final = base_model_for_pricing((as_str_mapping(model.get("model_info")) or {}).get("base_model"))
+    model_to_lookup: Final = (
+        provider_base_model_key(priced_base_model, own_model, litellm_params.get("custom_llm_provider"))
+        or priced_base_model
+        if "azure" in own_model or priced_base_model
+        else own_model
+    )
+    if model_to_lookup is None:
+        return {}
     try:
-        if "azure" in model_to_lookup or priced_base_model:
-            model_to_lookup = priced_base_model
-        litellm_model_info: Final = litellm.get_model_info(model_to_lookup)
-        return litellm_model_info
+        return deployment_model_info(model_to_lookup, litellm_params)
     except Exception:
         # this should not block returning on /model/info
         # if litellm does not have info on the model it should return {}
@@ -11208,6 +12343,36 @@ class ProxyStartupEvent:
     def schedule_model_info_refresh() -> None:
         if not ProxyStartupEvent.model_info_refresh_disabled():
             asyncio.create_task(ProxyStartupEvent.refresh_model_info())
+
+    @staticmethod
+    def config_reload_interval_seconds() -> int:
+        if isinstance(proxy_config_reload_interval_seconds, int) and proxy_config_reload_interval_seconds > 0:
+            return proxy_config_reload_interval_seconds
+        verbose_proxy_logger.warning(
+            "proxy_config_reload_interval_seconds=%s must be a positive integer; falling back to 30s",
+            proxy_config_reload_interval_seconds,
+        )
+        return 30
+
+    @staticmethod
+    def bucket_config_reload_enabled() -> bool:
+        return (
+            os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is not None
+            and str_to_bool(os.environ.get("LITELLM_CONFIG_BUCKET_RELOAD", "true")) is not False
+        )
+
+    @staticmethod
+    def schedule_bucket_config_reload(job_scheduler: IntervalJobScheduler, *, seconds: int) -> None:
+        if not ProxyStartupEvent.bucket_config_reload_enabled():
+            return
+        job_scheduler.add_job(
+            traced_background_job("bucket_config_reload", proxy_config.reload_bucket_config_models),
+            "interval",
+            seconds=seconds,
+            id="bucket_config_reload_job",
+            replace_existing=True,
+            misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+        )
 
     @staticmethod
     def warn_budget_without_db(max_budget: float | None, prisma_client: PrismaClient | None) -> None:
@@ -11827,13 +12992,7 @@ class ProxyStartupEvent:
             except Exception as e:
                 verbose_proxy_logger.debug("Failed to check DB for store_model_in_db: %s", str(e))
 
-        config_reload_interval_seconds = proxy_config_reload_interval_seconds
-        if not isinstance(config_reload_interval_seconds, int) or config_reload_interval_seconds <= 0:
-            verbose_proxy_logger.warning(
-                "proxy_config_reload_interval_seconds=%s must be a positive integer; falling back to 30s",
-                config_reload_interval_seconds,
-            )
-            config_reload_interval_seconds = 30
+        config_reload_interval_seconds: Final = cls.config_reload_interval_seconds()
 
         ### PERIODIC RELOADS (model cost map, anthropic beta headers) ###
         scheduler.add_job(
@@ -11884,6 +13043,8 @@ class ProxyStartupEvent:
                 proxy_logging_obj=proxy_logging_obj,
                 redis_cache=redis_usage_cache,
             )
+
+        cls.schedule_bucket_config_reload(scheduler, seconds=config_reload_interval_seconds)
 
         if store_model_in_db is not True:
             await proxy_config.init_mcp_servers_from_db()
@@ -13396,10 +14557,14 @@ async def _record_passthrough_block(
 
 
 async def _stream_chat_passthrough_block(
-    e: ModifyResponseException, user_api_key_dict: UserAPIKeyAuth, request: Request
+    e: ModifyResponseException,
+    user_api_key_dict: UserAPIKeyAuth,
+    request: Request,
+    processor: ProxyBaseLLMRequestProcessing,
 ) -> StreamingResponse:
+    data: Final = cast("Mapping[str, object]", processor.data)  # cast-ok: the request body is an untyped JSON dict
     # Read before post_call_failure_hook, which pops it from the request data.
-    logging_obj: Final = e.request_data.get("litellm_logging_obj")
+    logging_obj: Final = e.request_data.get("litellm_logging_obj") or data.get("litellm_logging_obj")
     # The stream wrapper below logs this reply as a success event once it has been sent.
     await _record_passthrough_block(e, user_api_key_dict, reply_logs_success=True)
     streaming_response: Final = litellm.CustomStreamWrapper(
@@ -13534,7 +14699,9 @@ async def chat_completion(
             user_max_tokens=user_max_tokens,
             user_api_base=user_api_base,
             version=version,
-            on_passthrough_block=lambda block: _stream_chat_passthrough_block(block, user_api_key_dict, request),
+            on_passthrough_block=lambda block: _stream_chat_passthrough_block(
+                block, user_api_key_dict, request, base_llm_response_processor
+            ),
         )
         if isinstance(result, BaseModel):
             return model_dump_with_preserved_fields(result, exclude_unset=True)
@@ -13542,7 +14709,7 @@ async def chat_completion(
             return result
     except ModifyResponseException as e:
         if data.get("stream") is True:
-            return await _stream_chat_passthrough_block(e, user_api_key_dict, request)
+            return await _stream_chat_passthrough_block(e, user_api_key_dict, request, base_llm_response_processor)
         await _record_passthrough_block(e, user_api_key_dict)
         return _passthrough_block_response(e)
     except RejectedRequestError as e:
@@ -14266,7 +15433,7 @@ async def audio_transcriptions(
         # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         form_data: Final = await get_form_data(request)
         requested_response_format: Final = form_data.get("response_format")
-        data = {**decode_form_fallbacks(_form_fields_without_file(form_data)), **data}
+        data = {**decode_form_routing_fields(_form_fields_without_file(form_data)), **data}
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -14971,7 +16138,7 @@ def _get_provider_token_counter(
 ) -> tuple[BaseTokenCounter | None, str | None, str | None]:
     """
     Auto-route to the correct provider's token counter based on model/deployment.
-    Uses the existing get_provider_model_info infrastructure with switch-case pattern.
+    Uses ProviderConfigManager.get_provider_token_counter_model_info with switch-case pattern.
     """
     if deployment is None:
         return None
@@ -14991,7 +16158,7 @@ def _get_provider_token_counter(
             api_key=deployment.get("litellm_params", {}).get("api_key"),
         )
 
-        # Switch case pattern using existing get_provider_model_info
+        # Switch case pattern using get_provider_token_counter_model_info
         from litellm.utils import ProviderConfigManager
 
         # Convert string provider to LlmProviders enum
@@ -15001,7 +16168,7 @@ def _get_provider_token_counter(
         if llm_provider_enum == LlmProviders.ANTHROPIC_GOOGLE_CLOUD:
             return anthropic_google_cloud_token_counter(), model, custom_llm_provider
         if llm_provider_enum not in _PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO:
-            provider_model_info: Final = ProviderConfigManager.get_provider_model_info(
+            provider_model_info: Final = ProviderConfigManager.get_provider_token_counter_model_info(
                 model=full_model, provider=llm_provider_enum
             )
             if provider_model_info is not None:
@@ -15077,6 +16244,14 @@ def _count_options_with_defaults(
         {name: defaults[name] for name in COUNT_TOKEN_OPTION_NAMES if defaults.get(name) is not None}
     )
     return MappingProxyType(without_dropped_paths({**default_options, **count_options}, additional_drop_params))
+
+
+def _cleared_reasoning_effort(request: TokenCountRequest) -> Mapping[str, JsonValue]:
+    return (
+        {"reasoning_effort": None}
+        if request.reasoning_effort is None and "reasoning_effort" in request.model_fields_set
+        else {}
+    )
 
 
 def _deployment_with_request_drop_settings(
@@ -15232,6 +16407,7 @@ async def _provider_token_count(
     added_framing: int = 0,
     forwards_request_fields: bool = False,
     estimates_on_any_failure: bool = False,
+    falls_back_to_estimate: bool = False,
 ) -> Union["TokenCountResponse", ProviderCountFailure, None]:
     """Count with the provider, using the token_count_model in its region when one is set.
 
@@ -15264,12 +16440,16 @@ async def _provider_token_count(
         "If that region is not enabled for the AWS account, enable it or set token_count_model in model_info"
     )
     failure: Final = counted if region_hint is None else counted.with_hint(region_hint)
-    framing_can_stand_in: Final = (count_model is None or not count_model.configured) and (
+    count_model_unconfigured: Final = count_model is None or not count_model.configured
+    framing_can_stand_in: Final = count_model_unconfigured and (
         failure.cannot_count_model
         or (estimates_on_any_failure and not failure.rejected_before_provider_call)
         or (pinned_count_model is not None and failure.denied_in_region)
     )
-    if not (framing_can_stand_in and settings.frames_counts and local_estimate_allowed):
+    estimate_stands_in: Final = local_estimate_allowed and (
+        (framing_can_stand_in and settings.frames_counts) or falls_back_to_estimate
+    )
+    if not estimate_stands_in:
         raise failure.to_proxy_exception()
     if pinned_count_model is not None:
         verbose_proxy_logger.warning(
@@ -16149,13 +17329,17 @@ async def token_counter(
                     call_endpoint=call_endpoint,
                     request_litellm_params=MappingProxyType(
                         {
-                            name: value
-                            for name, value in (
-                                ("drop_params", counted_request.drop_params),
-                                ("additional_drop_params", counted_request.additional_drop_params),
-                                ("instructions", counted_request.instructions),
-                            )
-                            if value is not None
+                            **{
+                                name: value
+                                for name, value in (
+                                    ("drop_params", counted_request.drop_params),
+                                    ("additional_drop_params", counted_request.additional_drop_params),
+                                    ("instructions", counted_request.instructions),
+                                    ("extra_body", counted_request.extra_body),
+                                )
+                                if value is not None
+                            },
+                            **_cleared_reasoning_effort(counted_request),
                         }
                     ),
                     litellm_call_id=call_id,
@@ -16385,6 +17569,7 @@ async def _count_request_tokens(
         configured=deployment_view.get("model_info", {}),
         default=cost_map_row,
         deployment_region=partial(_deployment_aws_region, deployment_view),
+        counts_in_deployment_region=is_bedrock_mantle_deployment(deployment_view.get("litellm_params", {})),
     )
 
     # Try provider-specific token counting first - only for non-direct requests (from provider endpoints)
@@ -16600,6 +17785,7 @@ async def _count_request_tokens(
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
+            falls_back_to_estimate=is_bedrock_mantle_deployment(count_litellm_params),
         )
     )
     if isinstance(ladder, TokenCountResponse):
@@ -17797,11 +18983,23 @@ def _sort_models(
         elif sort_by == "costs":
             input_cost: Final = model_info.get("input_cost_per_token", 0) or 0
             output_cost: Final = model_info.get("output_cost_per_token", 0) or 0
-            total_cost: Final = sum_of(input_cost, output_cost)
-            # Put 0 or None costs at the end for asc, at the start for desc
-            if total_cost == 0:
-                return float("inf") if not reverse else float("-inf")
-            return total_cost
+            token_cost: Final = sum_of(input_cost, output_cost)
+            output_per_second: Final = model_info.get("output_cost_per_second", 0) or 0
+            shows_only_output_rate: Final = output_per_second and model_info.get("mode") in (
+                None,
+                "audio_transcription",
+            )
+            per_second_cost: Final = (
+                output_per_second
+                if shows_only_output_rate
+                else sum_of(model_info.get("input_cost_per_second", 0) or 0, output_per_second)
+            )
+            # Token-priced models sort ahead of per-second-priced ones, and unpriced models stay last in both orders
+            if token_cost:
+                return (2 if reverse else 0, token_cost)
+            if per_second_cost:
+                return (1, per_second_cost)
+            return (0 if reverse else 2, 0)
 
         elif sort_by == "status":
             # False (config) comes before True (db) for asc
@@ -18368,12 +19566,14 @@ async def model_info_v2(
 
     # Fill in model info based on config.yaml and litellm model_prices_and_context_window.json
     # This must happen before teamId filtering so that direct_access and access_via_team_ids are populated
-    for i, _model in enumerate(all_models):
-        all_models[i] = _enrich_model_info_with_litellm_data(
-            model=_model,
+    all_models = await enrich_model_info_rows(
+        all_models,
+        partial(
+            _enrich_model_info_with_litellm_data,
             debug=debug if debug is not None else False,
             llm_router=llm_router,
-        )
+        ),
+    )
 
     # Apply teamId filter if provided
     if teamId is not None and teamId.strip():
@@ -19141,11 +20341,10 @@ async def model_info_v1(
                 status_code=400,
                 detail={"error": f"Model id = {litellm_model_id} not found on litellm proxy"},
             )
-        _deployment_info_dict = _get_proxy_model_info(
-            model=deployment_info.model_dump(exclude_none=True),
-            caller_aliases=await request_caller_aliases(user_api_key_dict),
+        single_model_list: list[dict] = await enrich_model_info_rows(
+            (deployment_info.model_dump(exclude_none=True),),
+            partial(_get_proxy_model_info, caller_aliases=await request_caller_aliases(user_api_key_dict)),
         )
-        single_model_list: list[dict] = [_deployment_info_dict]
         if prisma_client is not None:
             single_model_list = await _populate_team_access_on_models(
                 user_api_key_dict=user_api_key_dict,
@@ -19222,12 +20421,7 @@ async def model_info_v1(
         all_models = _filter_models_to_user_accessible(all_models)
 
     caller_aliases: Final = await request_caller_aliases(user_api_key_dict)
-    all_models = [
-        _translate_model_name_for_response(
-            _enrich_model_info_with_litellm_data(model=model, llm_router=llm_router, caller_aliases=caller_aliases)
-        )
-        for model in all_models
-    ]
+    all_models = await enrich_model_info_rows(all_models, partial(_get_proxy_model_info, caller_aliases=caller_aliases))
 
     if teamId is not None and teamId.strip():
         all_models = await _filter_models_by_team_id(
@@ -19904,6 +21098,7 @@ async def async_queue_request(
         str_keyed_body: Final = as_str_mapping(queued_body)
         data: Final = str_keyed_body if isinstance(str_keyed_body, dict) else {**unpackable_mapping(queued_body)}
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
+        drop_client_set_user_api_key_fields(data)
         await refuse_s3_media_the_key_may_not_read(
             data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
         )
@@ -20044,7 +21239,11 @@ async def async_queue_request(
 def _queued_call_failure(e: Exception) -> ProxyException:
     if isinstance(e, litellm.BadRequestError):
         return ProxyException(
-            message=e.message, type="invalid_request_error", param=getattr(e, "param", None), code=e.status_code
+            message=e.message,
+            type="invalid_request_error",
+            param=getattr(e, "param", None),
+            code=e.status_code,
+            headers=relayable_raised_headers(e),
         )
     return proxy_exception_for(e, default_status_code=status.HTTP_400_BAD_REQUEST)
 
@@ -21433,6 +22632,8 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "mcp_internal_ip_ranges": "List",
         "mcp_allowed_clients": "TypedDictionary",
         "mcp_client_id_header": "String",
+        "safeguards_classifier_model": "String",
+        "safeguards_classifier_threshold": "Float",
         "mcp_trusted_proxy_ranges": "List",
         "mcp_xff_num_trusted_hops": "Integer",
         "mcp_prefer_client_id_metadata_document": "Boolean",
@@ -21894,6 +23095,13 @@ _GENERAL_SETTINGS_UI_LITELLM_FIELDS: Final[dict[str, GeneralSettingsUILiteLLMFie
         "description": (
             "Carry spend beyond max_budget into the next window when budgets reset, instead of "
             "forgiving it. Applies to key, user, team, team member, org, tag and end-user budgets."
+        ),
+    },
+    "strip_base64_files_from_logs": {
+        "type": "Boolean",
+        "description": (
+            "Drops file, image, audio, and video parts from the request messages that logging callbacks receive, "
+            "keeping the text parts. The request sent to the provider is unchanged."
         ),
     },
     "personal_key_model_access_from_teams": {
@@ -22561,6 +23769,8 @@ async def get_config(
 
         _data_to_return = _apply_callback_role_gate(_data_to_return, is_full_admin)
 
+        from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+
         # Check if slack alerting is on
         _alerting: Final = _general_settings.get("alerting", [])
         alerting_data: Final = []
@@ -22570,7 +23780,7 @@ async def get_config(
             )
             _slack_env_vars: Final = _apply_alerting_env_role_gate(_slack_values, is_full_admin)
 
-            _alerting_types: Final = proxy_logging_obj.slack_alerting_instance.alert_types
+            _alerting_types: Final = proxy_logging_obj.slack_alerting_instance.selected_alert_types()
             _all_alert_types: Final = proxy_logging_obj.slack_alerting_instance._all_possible_alert_types()
             _alerts_to_webhook: Final = _apply_webhook_role_gate(
                 proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url, is_full_admin
@@ -22615,6 +23825,7 @@ async def get_config(
             "callbacks": _data_to_return,
             "alerts": alerting_data,
             "active_alerting_destinations": tuple(_alerting),
+            **({"agent_change_alerts": True} if change_requests_enabled() else {}),
             "router_settings": _router_settings,
             "available_callbacks": all_available_callbacks,
         }
@@ -22698,6 +23909,14 @@ async def reload_model_cost_map(
         current_time = utc_now()
         proxy_config.model_cost_map_loaded_at = current_time
         provenance: Final = get_model_cost_map_provenance()
+        is_env_forced: Final = reload_result.source == "local"
+        reload_message: Final = (
+            f"Reinstalled the bundled price data ({models_count} models). No remote price data was fetched "
+            "because this proxy serves the bundled model cost map only "
+            "(LITELLM_LOCAL_MODEL_COST_MAP=True or LITELLM_OFFLINE_MODE=true)."
+            if is_env_forced
+            else f"Price data reloaded successfully! {models_count} models updated."
+        )
 
         # Publish a new revision so every other pod reloads on its next poll; this pod has
         # already served it, so adopt it here rather than reloading again a tick later
@@ -22721,13 +23940,15 @@ async def reload_model_cost_map(
             )
             raise _logged_db_failure("Failed to reload model cost map", reload_detail, e) from e
 
-        verbose_proxy_logger.info("Model cost map reloaded successfully in current pod. Models count: %s", models_count)
+        verbose_proxy_logger.info("Model cost map reload in current pod: %s", reload_message)
 
         return {
-            "message": f"Price data reloaded successfully! {models_count} models updated.",
+            "message": reload_message,
             "status": "success",
             "models_count": models_count,
             "timestamp": current_time.isoformat(),
+            "source": reload_result.source,
+            "is_env_forced": is_env_forced,
             **provenance,
         }
     except HTTPException:
@@ -23272,9 +24493,12 @@ async def get_routes():
     Get a list of available routes in the FastAPI application.
     """
     from litellm.proxy.common_utils.get_routes import GetRoutes
+    from litellm.proxy.common_utils.switched_route import SwitchedRoute
 
     routes: Final = []
     for route in app.routes:
+        if isinstance(route, SwitchedRoute) and not route.listed:
+            continue
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:
             routes.extend(
@@ -23340,6 +24564,7 @@ include_router(app, pass_through_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, health_router, RouteCategory.HEALTH_PROBE)
 include_router(app, deployment_warning_router, RouteCategory.HEALTH_PROBE)
 include_router(app, key_management_router, RouteCategory.MANAGEMENT)
+include_router(app, change_request_router, RouteCategory.MANAGEMENT)
 include_router(app, internal_user_router, RouteCategory.MANAGEMENT)
 include_router(app, daily_activity_router, RouteCategory.MANAGEMENT)
 include_router(app, password_management_router, RouteCategory.MANAGEMENT)
@@ -23368,6 +24593,7 @@ include_router(app, auto_router_management_router, RouteCategory.MANAGEMENT)
 include_router(app, tag_management_router, RouteCategory.MANAGEMENT)
 include_router(app, workflow_management_router, RouteCategory.INFERENCE)
 include_router(app, memory_router, RouteCategory.INFERENCE)
+include_router(app, memory_settings_router, RouteCategory.MANAGEMENT)
 include_router(app, artifacts_router, RouteCategory.MANAGEMENT)
 include_router(app, lens_collection_router, RouteCategory.LENS)
 include_router(app, lens_privacy_router, RouteCategory.LENS)

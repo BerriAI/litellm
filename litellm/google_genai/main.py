@@ -24,7 +24,7 @@ from litellm.google_genai.adapters.transformation import (
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, has_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.base_llm.google_genai.transformation import (
     GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS,
@@ -233,7 +233,8 @@ class GenerateContentHelper:
                     custom_llm_provider=custom_llm_provider,
                 )
                 litellm_logging_obj.set_per_call_pricing(  # pyright: ignore[reportUnknownMemberType]  # ModelInfo has untyped fields
-                    per_call_model_info(model, custom_llm_provider, request_kwargs, "chat")
+                    per_call_model_info(model, custom_llm_provider, request_kwargs, "chat"),
+                    request_set_prices(request_kwargs),
                 )
             return GenerateContentSetupResult(
                 model=model,

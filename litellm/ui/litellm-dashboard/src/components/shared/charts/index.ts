@@ -1,4 +1,5 @@
 export { AreaChart, type AreaChartProps } from "./area_chart";
+export { BarLineChart, type BarLineChartProps, type BarLineSeries } from "./BarLineChart";
 export { BarChart, type BarChartProps } from "./bar_chart";
 export { CustomLegend } from "./chart_legend";
 export {

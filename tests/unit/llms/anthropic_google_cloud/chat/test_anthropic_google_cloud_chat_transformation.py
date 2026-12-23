@@ -109,6 +109,42 @@ async def test_a_tool_call_round_trips_through_the_route() -> None:
     assert json.loads(tool_call.function.arguments) == {"city": "Paris"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_beta_headers_config")
+async def test_a_hosted_mcp_tool_keeps_the_legacy_mcp_request_when_the_caller_names_a_newer_mcp_beta() -> None:
+    gateway: Final = Gateway(reply=message({"input_tokens": 40, "output_tokens": 9}, ({"type": "text", "text": "ok"},)))
+
+    await litellm.acompletion(
+        model=MODEL,
+        messages=HELLO,
+        tools=[
+            {
+                "type": "mcp",
+                "server_label": "deepwiki",
+                "server_url": "https://mcp.deepwiki.com/mcp",
+                "allowed_tools": ["read_wiki_structure"],
+            }
+        ],
+        headers={"anthropic-beta": "mcp-client-2026-11-21"},
+        api_key=GOOGLE_TOKEN,
+        vertex_project=PROJECT,
+        workspace_id=WORKSPACE,
+        client=gateway.async_client(),
+    )
+
+    (sent,) = gateway.sent
+    assert sorted(sent.headers["anthropic-beta"].split(",")) == ["mcp-client-2025-04-04", "mcp-client-2026-11-21"]
+    assert sent.body["mcp_servers"] == [
+        {
+            "type": "url",
+            "url": "https://mcp.deepwiki.com/mcp",
+            "name": "deepwiki",
+            "tool_configuration": {"allowed_tools": ["read_wiki_structure"]},
+        }
+    ]
+    assert sent.body.get("tools") == []
+
+
 def _tool_call_deltas(chunks: Iterable[litellm.ModelResponseStream]) -> Iterator[ChatCompletionDeltaToolCall]:
     for chunk in chunks:
         yield from chunk.choices[0].delta.tool_calls or ()

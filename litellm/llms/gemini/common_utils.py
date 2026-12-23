@@ -13,6 +13,8 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 
 import litellm
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.cost.row_configs import with_row_configs
+from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -38,6 +40,7 @@ _GEMINI_1K_ONLY_IMAGE_SIZE_MODEL: Final = "gemini-3.1-flash-lite-image"
 _GEMINI_IMAGE_SIZE_1K_THRESHOLD: Final = (512 + 1024) // 2
 _GEMINI_IMAGE_SIZE_2K_THRESHOLD: Final = (1024 + 2048) // 2
 _GEMINI_IMAGE_SIZE_4K_THRESHOLD: Final = (2048 + 4096) // 2
+_GEMINI_IMAGE_SIZE_8K_THRESHOLD: Final = (4096 + 8192) // 2
 
 GEMINI_IMAGE_ASPECT_RATIOS: Final[dict[str, float]] = {
     "1:1": 1 / 1,
@@ -368,7 +371,30 @@ def _map_dimensions_to_gemini_image_size(width: int, height: int, model: str) ->
         return "1K"
     if effective_square_side < _GEMINI_IMAGE_SIZE_4K_THRESHOLD:
         return "2K"
-    return "4K"
+    if effective_square_side < _GEMINI_IMAGE_SIZE_8K_THRESHOLD or _gemini_max_image_size(model) != "8K":
+        return "4K"
+    return "8K"
+
+
+def _registered_fields(row: Mapping[str, object]) -> frozenset[str]:
+    return row.registered_fields if isinstance(row, model_cost_table.AliasedCostEntry) else frozenset()
+
+
+def _gemini_max_image_size(model: str) -> object:
+    name: Final = model.rsplit("/", 1)[-1]
+    catalog: Final = cast(  # cast-ok: the published catalog contains model rows
+        Mapping[str, Mapping[str, object]], model_cost_table.published()
+    )
+    return next(
+        (
+            size
+            for candidate in (model, f"gemini/{name}", f"vertex_ai/{name}", name)
+            if (row := catalog.get(candidate)) is not None
+            and (size := with_row_configs(row, registered=_registered_fields(row)).get("gemini_max_image_size"))
+            is not None
+        ),
+        None,
+    )
 
 
 class GeminiError(BaseLLMException):

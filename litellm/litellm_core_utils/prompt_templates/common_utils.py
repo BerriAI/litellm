@@ -1823,6 +1823,30 @@ def strip_litellm_internal_message_fields(message: AllMessageValues) -> AllMessa
     return _message_without_fields(message, LITELLM_INTERNAL_MESSAGE_FIELDS)
 
 
+_REPLAYED_TOOL_CALL_RESPONSE_ONLY_FIELDS: Final = frozenset({"index", "caller"})
+
+
+def _tool_call_without_response_only_fields(tool_call: object) -> object:
+    fields: Final = as_str_mapping(tool_call)
+    if fields is None or _REPLAYED_TOOL_CALL_RESPONSE_ONLY_FIELDS.isdisjoint(fields):
+        return tool_call
+    return {key: value for key, value in fields.items() if key not in _REPLAYED_TOOL_CALL_RESPONSE_ONLY_FIELDS}
+
+
+def _tool_calls_of(message: Mapping[str, object]) -> Sequence[object] | None:
+    return as_object_list(message.get("tool_calls"))
+
+
+def strip_replayed_tool_call_response_only_fields(message: AllMessageValues) -> AllMessageValues:
+    tool_calls: Final = _tool_calls_of(message)
+    if tool_calls is None:
+        return message
+    return cast(  # cast-ok: same message with each tool call minus its streaming index and Anthropic caller
+        AllMessageValues,
+        {**message, "tool_calls": [_tool_call_without_response_only_fields(tool_call) for tool_call in tool_calls]},
+    )
+
+
 def strip_prefill_prefix_field(message: AllMessageValues) -> AllMessageValues:
     """Drop the ``prefix`` flag Mistral and DeepSeek read off a prefill, for endpoints that reject unknown keys."""
     return _message_without_fields(message, frozenset({"prefix"}))
