@@ -1,3 +1,4 @@
+import sys
 from typing import Final
 from unittest.mock import patch
 
@@ -69,3 +70,19 @@ def test_python_tokenizer_preserves_unrelated_import_failure() -> None:
         with pytest.raises(ModuleNotFoundError) as error:
             tokenizer._python_tokenizer()
     assert error.value is failure
+
+
+def test_python_encoding_loads_only_the_requested_vocabulary() -> None:
+    real_get_encoding: Final = tiktoken.get_encoding
+    loaded: Final[list[str]] = []
+
+    def recording_get_encoding(name: str) -> tiktoken.Encoding:
+        loaded.append(name)
+        return real_get_encoding(name)
+
+    unloaded_default: Final = {"litellm.litellm_core_utils.default_encoding": None}
+    with patch.dict("sys.modules", unloaded_default), patch("tiktoken.get_encoding", recording_get_encoding):
+        del sys.modules["litellm.litellm_core_utils.default_encoding"]
+        encoding: Final = tokenizer._python_encoding("o200k_base")
+
+    assert (encoding.name, loaded) == ("o200k_base", ["o200k_base"])
