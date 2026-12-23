@@ -1,5 +1,7 @@
 """Model identity survives Claude Code presentation, filtering and configured alias precedence."""
 
+from typing import Final
+
 import pytest
 
 import litellm
@@ -12,6 +14,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     caller_alias_maps,
     claude_code_requested_group,
     claude_code_view_ids,
+    configured_descriptions,
 )
 
 
@@ -240,3 +243,26 @@ def test_team_public_name_uses_the_same_scope_at_list_and_request():
     )["shared"]
     assert claude_code_requested_group(shown, router, "team-a") == "shared"
     assert claude_code_requested_group(shown, router, "team-b") is None
+
+
+def test_a_wildcard_routes_description_is_not_repeated_on_the_names_it_expands_to() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*"},
+                "model_info": {"description": "Any OpenAI model through the gateway"},
+            },
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"description": "Fast default for code review"},
+            },
+        ]
+    )
+
+    assert dict(
+        configured_descriptions(
+        (("openai/gpt-5.4-nano", "openai/gpt-5.4-nano"), ("in-house-coder", "in-house-coder")), router, team_id=None
+        )
+    ) == {"in-house-coder": "Fast default for code review"}

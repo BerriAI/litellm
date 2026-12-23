@@ -567,6 +567,25 @@ def test_merged_catalog_leaves_out_configured_descriptions_before_any_added_mode
     assert _descriptions(unlimited)[1:] == [f"About {row.id}" for row in plain_rows]
 
 
+
+def test_merged_catalog_keeps_descriptions_when_leaving_them_out_keeps_no_more_models() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    described_rows: Final = tuple(_row(f"model-{index}", description=f"About model-{index}") for index in range(4))
+    limit: Final = (
+        len(
+            merged_codex_catalog(upstream, described_rows[:2], stock=_STOCK, instructions=_PROMPT, byte_limit=None)
+            .encode()
+        )
+        + 100
+    )
+
+    capped: Final = merged_codex_catalog(upstream, described_rows, stock=_STOCK, instructions=_PROMPT, byte_limit=limit)
+
+    assert [(entry["slug"], entry.get("description")) for entry in json.loads(capped)["models"][1:]] == [
+        ("model-0", "About model-0"),
+        ("model-1", "About model-1"),
+    ]
+
 def test_priority_is_listing_order():
     entries = _models(_row("gpt-6-sol"), _row("mystery"), _row("gpt-5.5"))
 

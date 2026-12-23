@@ -26,6 +26,7 @@ from litellm.rust_bridge import _rust
 
 if TYPE_CHECKING:
     from litellm.router import Router
+    from litellm.router_api import RouterRegistry
     from litellm.types.proxy.model_listing import ModelInfoResponse
 
 _ALIAS_ENTRIES: Final = TypeAdapter(Mapping[object, object])
@@ -65,24 +66,41 @@ def configured_descriptions(
     include_all_teams: bool = False,
 ) -> Mapping[str, str]:
     """response_id -> the first non-empty `model_info.description` among the deployments a request from
-    `team_id` routes to for the entry's lookup id: a team's own copy of a shared name, a team-only model
-    under its public name, or a wildcard route for a name it expands to. Entries with none are omitted."""
+    `team_id` routes to for the entry's lookup id: a team's own copy of a shared name, or a team-only model
+    under its public name. A wildcard route's description describes the route, so the names it expands to
+    do not repeat it. Entries with none are omitted."""
     if llm_router is None:
         return MappingProxyType({})
     registry: Final = llm_router.registry()
     descriptions: Final = (
-        (
-            response_id,
-            _first_description(
-                deployment
-                for deployment in registry.deployments(lookup_id, source="group", team_id=team_id) or ()
-                if include_all_teams or registry.includes(deployment, team_id=team_id)
-            ),
-        )
+        (response_id, _first_description(_described_deployments(registry, lookup_id, team_id, include_all_teams)))
         for response_id, lookup_id in entries
     )
     return MappingProxyType(
         {response_id: description for response_id, description in descriptions if description is not None}
+    )
+
+
+def _deployment_id(deployment: Mapping[str, object]) -> object:
+    model_info: Final = deployment.get("model_info")
+    if not isinstance(model_info, Mapping):
+        return None
+    return cast(Mapping[object, object], model_info).get("id")  # cast-ok: dict field
+
+
+def _described_deployments(
+    registry: RouterRegistry, lookup_id: str, team_id: str | None, include_all_teams: bool
+) -> tuple[Mapping[str, object], ...]:
+    wildcard_ids: Final = frozenset(
+        _deployment_id(deployment) for deployment in registry.deployments(lookup_id, source="wildcard") or ()
+    )
+    routed: Final = tuple(
+        deployment
+        for deployment in registry.deployments(lookup_id, source="group", team_id=team_id) or ()
+        if _deployment_id(deployment) not in wildcard_ids
+    )
+    return tuple(
+        deployment for deployment in routed if include_all_teams or registry.includes(deployment, team_id=team_id)
     )
 
 
