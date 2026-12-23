@@ -22,11 +22,13 @@ from litellm._logging import verbose_logger
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import with_sanitized_schema_at
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock_mantle.common_utils import (
     BEDROCK_MANTLE_DEFAULT_REGION,
     BedrockMantleAuthMixin,
     drop_schema_keywords_gemma_4_rejects,
+    mantle_chat_call_target,
     mantle_supports_all_json_schema_keywords,
     mantle_url_region,
     resolve_mantle_region,
@@ -315,3 +317,6 @@ class BedrockMantleChatConfig(BedrockMantleAuthMixin, OpenAILikeChatConfig):
             sync_stream=sync_stream,
             json_mode=json_mode,
         )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return mantle_chat_call_target(target, type(self).get_config())

@@ -9,6 +9,8 @@ must be cleared rather than left at its stored value.
 """
 
 import json
+from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -52,6 +54,22 @@ async def _run_update(data: UpdateMCPServerRequest, fields_set=None) -> dict:
     mock_prisma = _mock_prisma()
     await update_mcp_server(mock_prisma, data, "test-user", fields_set=fields_set)
     return mock_prisma.db.litellm_mcpservertable.update.call_args[1]["data"]
+
+
+@pytest.mark.asyncio
+async def test_conditional_write_cannot_commit_without_the_saved_server() -> None:
+    prisma: Final = _mock_prisma()
+    table: Final = prisma.db.litellm_mcpservertable
+    table.update_many.return_value = 1
+    table.find_unique.return_value = None
+    with pytest.raises(RuntimeError, match="read back"):
+        await update_mcp_server(
+            prisma,
+            UpdateMCPServerRequest(server_id="test-server", rpm=42),
+            "operator",
+            expected_updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+    assert prisma.db.tx.return_value.__aexit__.await_args.args[0] is RuntimeError
 
 
 @pytest.mark.asyncio
@@ -331,6 +349,23 @@ async def test_repointing_mcp_server_preserves_only_explicit_oauth_settings_when
     assert data_dict["authorization_url"] is None
     assert json.loads(data_dict["credentials"]) == {}
     assert "preserve_explicit_oauth_settings" not in data_dict
+
+
+@pytest.mark.asyncio
+async def test_a_conditional_update_merges_credentials_into_the_writers_row():
+    mock_prisma = _mock_prisma()
+    table = mock_prisma.db.litellm_mcpservertable
+    table.find_unique = AsyncMock(return_value=_existing_row("api_key", credentials={"auth_value": "replaced"}))
+    table.update_many = AsyncMock(return_value=0)
+    current = _existing_row("api_key", credentials={"auth_value": "current"})
+    mock_prisma.writer_db.litellm_mcpservertable = AsyncMock(find_unique=AsyncMock(return_value=current))
+
+    update = UpdateMCPServerRequest(server_id="my-test-server", credentials={"scopes": ["read"]})
+    read_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    await update_mcp_server(mock_prisma, update, "test-user", expected_updated_at=read_at)
+
+    written = json.loads(table.update_many.call_args[1]["data"]["credentials"])
+    assert written == {"auth_value": "current", "scopes": ["read"]}
 
 
 @pytest.mark.asyncio
@@ -905,6 +940,46 @@ def _mock_toolset_prisma():
     mock_prisma.db.litellm_mcptoolsettable = AsyncMock()
     mock_prisma.db.litellm_mcptoolsettable.update = AsyncMock(return_value=updated_row)
     return mock_prisma
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["lock", "read", "write", "commit"])
+async def test_toolset_audit_falls_back_only_after_a_failed_snapshot(
+    failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from typing import Final
+
+    from litellm.proxy.mcp_server.toolset_db import update_mcp_toolset
+    from litellm.types.mcp_server.mcp_toolset import UpdateMCPToolsetRequest
+
+    client: Final = _mock_toolset_prisma()
+    fallback: Final = client.db.litellm_mcptoolsettable.update
+    transaction: Final = client.tx.return_value
+    tx: Final = transaction.__aenter__.return_value
+    tx.execute_raw = AsyncMock()
+    table: Final = tx.litellm_mcptoolsettable
+    table.find_unique = AsyncMock(return_value=None)
+    table.update = AsyncMock(return_value=fallback.return_value)
+    point: Final = {
+        "lock": tx.execute_raw,
+        "read": table.find_unique,
+        "write": table.update,
+        "commit": transaction.__aexit__,
+    }
+    point[failure].side_effect = RuntimeError(failure)
+    request: Final = UpdateMCPToolsetRequest(toolset_id="ts-1", description="updated")
+    if failure in ("lock", "read"):
+        saved: Final = await update_mcp_toolset(client, request, "user", snapshot_before=lambda _: None)
+        assert saved is not None
+        assert transaction.__aexit__.await_args.args[0] is RuntimeError
+        table.update.assert_not_awaited()
+        fallback.assert_awaited_once()
+        assert "Cannot snapshot MCP toolset ts-1 for audit: RuntimeError" in caplog.messages
+    else:
+        with pytest.raises(RuntimeError, match=failure):
+            await update_mcp_toolset(client, request, "user", snapshot_before=lambda _: None)
+        table.update.assert_awaited_once()
+        fallback.assert_not_awaited()
 
 
 async def _run_toolset_update(payload: dict) -> dict:

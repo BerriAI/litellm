@@ -32,13 +32,21 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     prompt_cache_breakpoint_with_readable_mode,
     with_prompt_cache_breakpoint,
 )
-from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    persistent_reasoning_over_effort,
+    reasoning_effort_level,
+    requests_persistent_reasoning,
+    with_persistent_reasoning_requirements,
+    without_dropped_reasoning_fields,
+    without_persistent_reasoning_items,
+)
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
+from litellm.llms.anthropic.chat.transformation import openai_service_tier
 from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.instructions_length import with_long_instructions_in_input
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
-from litellm.responses.utils import auto_reasoning_summary
+from litellm.responses.utils import auto_reasoning_summary, ignores_persistent_reasoning
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
 from litellm.types.llms.anthropic import (
     AllAnthropicMessageValues,
@@ -476,6 +484,29 @@ def _reasoning_for_target(
     return reasoning if normalized == effort else {**reasoning_params, "effort": normalized}
 
 
+def _without_dropped_persistent_effort(forwarded_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    if not requests_persistent_reasoning(forwarded_kwargs.get("reasoning_effort")):
+        return forwarded_kwargs
+    return without_dropped_reasoning_fields(
+        forwarded_kwargs, drop_policy(forwarded_kwargs).additional_drop_params, key="reasoning_effort"
+    )
+
+
+def _forwarded_reasoning(forwarded_kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+    return as_str_mapping(forwarded_kwargs.get("reasoning")) or as_str_mapping(forwarded_kwargs.get("reasoning_effort"))
+
+
+def _reasoning_to_send(
+    target_reasoning: object, forwarded_kwargs: Mapping[str, object], *, ignores_persistent: bool
+) -> object:
+    forwarded: Final = _forwarded_reasoning(forwarded_kwargs)
+    if target_reasoning is ClientEffort.DROPPED:
+        return forwarded if not ignores_persistent and requests_persistent_reasoning(forwarded) else None
+    if target_reasoning is None or ignores_persistent:
+        return target_reasoning
+    return persistent_reasoning_over_effort(target_reasoning, forwarded)
+
+
 def _falls_back_to_budget(requested_reasoning: object, thinking: object) -> bool:
     thinking_params: Final = as_str_mapping(thinking)
     return (
@@ -652,7 +683,9 @@ def _build_responses_kwargs(
     """
     from litellm.responses.bridge_check import drop_refused_forwarded_reasoning
 
-    forwarded_kwargs: Final = drop_refused_forwarded_reasoning(_forwarded_kwargs(extra_kwargs), model=model)
+    forwarded_kwargs: Final = _without_dropped_persistent_effort(
+        drop_refused_forwarded_reasoning(_forwarded_kwargs(extra_kwargs), model=model)
+    )
     target_provider: Final = forwarded_kwargs.get("custom_llm_provider")
     unsupported_param_error: Final = previous_response_id_error(forwarded_kwargs)
     if unsupported_param_error is not None:
@@ -803,14 +836,8 @@ def _build_responses_kwargs(
     takes_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.takes_deployment_effort(
         anthropic_request, deployment_effort
     )
-    searchable_reasoning: Final = (
-        None
-        if target_reasoning is None or client_effort_dropped
-        else _reasoning_web_search_accepts(target_reasoning, responses_kwargs)
-    )
-    refuses_deployment_reasoning: Final = (
-        takes_deployment_effort and searchable_reasoning is not None and searchable_reasoning != target_reasoning
-    )
+    searchable_reasoning: Final = _reasoning_web_search_accepts(target_reasoning, responses_kwargs)
+    refuses_deployment_reasoning: Final = takes_deployment_effort and searchable_reasoning != target_reasoning
     refuses_deployment_effort: Final = (
         target_reasoning is None
         and deployment_effort == "minimal"
@@ -825,12 +852,16 @@ def _build_responses_kwargs(
     drops_deployment_effort: Final = drop_params and (refuses_deployment_reasoning or refuses_deployment_effort)
     if drops_deployment_effort:
         _warn_dropping_deployment_effort(model)
-    sent_reasoning: Final = (
+    web_search_reasoning: Final = (
         _without_effort(target_reasoning)
         if drops_deployment_effort
         else target_reasoning
         if refuses_deployment_reasoning
         else searchable_reasoning
+    )
+    ignores_persistent: Final = ignores_persistent_reasoning(model, provider)
+    sent_reasoning: Final = _reasoning_to_send(
+        web_search_reasoning, forwarded_kwargs, ignores_persistent=ignores_persistent
     )
     if sent_reasoning is not None:
         responses_kwargs["reasoning"] = sent_reasoning
@@ -879,7 +910,11 @@ def _build_responses_kwargs(
 
     explicit_service_tier: Final = forwarded_kwargs.get("service_tier")
     if explicit_service_tier not in (None, "auto"):
-        responses_kwargs["service_tier"] = explicit_service_tier
+        responses_kwargs["service_tier"] = (
+            openai_service_tier(explicit_service_tier)
+            if isinstance(explicit_service_tier, str)
+            else explicit_service_tier
+        )
 
     deployment_include: Final = forwarded_kwargs.get("include")
     bridge_include: Final = responses_kwargs.get("include")
@@ -889,7 +924,13 @@ def _build_responses_kwargs(
             *(item for item in deployment_include if item not in bridge_include),
         ]
 
-    return dict(with_long_instructions_in_input(responses_kwargs))
+    return dict(
+        with_long_instructions_in_input(
+            without_persistent_reasoning_items(responses_kwargs)
+            if ignores_persistent
+            else with_persistent_reasoning_requirements(responses_kwargs)
+        )
+    )
 
 
 _ResponsesKwargsFor: TypeAlias = Callable[[AnthropicRequestMessages], Mapping[str, object]]

@@ -35,6 +35,7 @@ from litellm.constants import (
     MCP_PEEKED_BODY_SCOPE_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.url_utils import SSRFError, redirect_keeps_origin
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -82,9 +83,11 @@ from litellm.proxy.mcp_server.oauth_utils import (
     get_passthrough_www_authenticate,
     get_route_relative_request_path,
     redact_mcp_resource_url,
+    should_follow_mcp_oauth_redirects,
     well_known_root_suffix,
 )
 from litellm.proxy.mcp_server.scope_challenge import (
+    FORWARDED_TOKEN_HOLD_SECONDS,
     LISTING_METHODS,
     SCOPE_RESPONSE_KEY,
     OAuthScopeResponse,
@@ -92,6 +95,7 @@ from litellm.proxy.mcp_server.scope_challenge import (
     is_listing_request,
     is_tool_call_request,
 )
+from litellm.proxy.mcp_server.single_server_names import HiddenPrefix, hidden_prefix, hide_server_prefix
 from litellm.proxy.mcp_server.ui_session_utils import (
     ActingUser,
     GrantedToolsetIds,
@@ -739,6 +743,7 @@ if MCP_AVAILABLE:
                 verbose_logger.warning("Failed to log MCP SDK rejection")
             raise
 
+    server.middleware.insert(0, hide_server_prefix)
     server.middleware.extend((finish_scope_response, GatewayVersionPolicy(), _log_sdk_rejection))
     server.create_initialization_options = types.MethodType(_gateway_create_initialization_options, server)
     sse: Final[SseServerTransport] = SseServerTransport("/sse/messages")
@@ -1333,9 +1338,12 @@ if MCP_AVAILABLE:
             # return_exceptions=True: a per-server probe failure (incl. CancelledError
             # bubbled from anyio task group teardown on connection refused) must not
             # cancel sibling probes or 500 the gateway initialize request.
+            caller: Final = operations.prepare_context(*get_auth_context()) if is_initialize else None
             await asyncio.gather(
                 *[
-                    operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(s)
+                    operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(
+                        s, caller=caller, scope_servers=allowed
+                    )
                     for s in allowed
                     if s is not None and not s.uses_auth_profile
                 ],
@@ -1559,7 +1567,7 @@ if MCP_AVAILABLE:
             return f"ip:{hashlib.sha256(client_ip.encode('utf-8')).hexdigest()}"
         return "anonymous"
 
-    def _admission_auth_body(body: bytes, scoped_to: Sequence[str] = ()) -> bytes:
+    def _admission_auth_body(body: bytes, scoped_to: Sequence[str] = (), hidden: HiddenPrefix | None = None) -> bytes:
         """Return only the JSON-RPC method, and the tool name and server scope of a tools/call, for admission auth."""
         try:
             data: Final = TypeAdapter(dict[str, object]).validate_json(body)
@@ -1575,7 +1583,8 @@ if MCP_AVAILABLE:
         tool_name: Final = string_field(data.get("params"), "name") if method == "tools/call" else None
         if tool_name is None:
             return json.dumps({"method": method}).encode()
-        return json.dumps({"method": method, "params": {"name": tool_name}, "mcp_servers": list(scoped_to)}).encode()
+        gateway_name: Final = tool_name if hidden is None else hidden.add_to(tool_name)
+        return json.dumps({"method": method, "params": {"name": gateway_name}, "mcp_servers": list(scoped_to)}).encode()
 
     def _initialize_envelope(body: bytes) -> Mapping[str, object] | None:
         if not body:
@@ -2297,6 +2306,17 @@ if MCP_AVAILABLE:
             return None
         return _get_authorization_header_from_scope(scope)
 
+    _probe_start_url: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("_probe_start_url", default="")
+
+    async def _keep_probe_on_its_origin(request: httpx.Request) -> None:
+        if not redirect_keeps_origin(_probe_start_url.get(), str(request.url)):
+            raise SSRFError("MCP auth probe redirects must stay on the server's origin")
+
+    def _probe_result(response: httpx.Response) -> tuple[int, str | None]:
+        if response.is_redirect:
+            return response.status_code, None
+        return response.status_code, response.headers.get("www-authenticate")
+
     async def _probe_upstream_auth(
         url: str,
         auth_header: str,
@@ -2313,9 +2333,14 @@ if MCP_AVAILABLE:
         ``httpx.HTTPStatusError`` separately so the 401/403 we want to surface
         is not swallowed by the broad fail-open ``except Exception`` below.
         """
+        # With URL checks on, redirects are followed only while they stay on the server's origin;
+        # a refused hop falls through to the fail-open path below.
+        origin_guard: Final = (
+            {} if should_follow_mcp_oauth_redirects() else {"event_hooks": {"request": [_keep_probe_on_its_origin]}}
+        )
         client: Final = get_async_httpx_client(
             llm_provider=httpxSpecialProvider.MCP,
-            params={"timeout": timeout},
+            params={"timeout": timeout, **origin_guard},
         )
         probe_payload: Final = {
             "jsonrpc": "2.0",
@@ -2334,6 +2359,7 @@ if MCP_AVAILABLE:
             "Accept": "application/json, text/event-stream",
             **({"Authorization": auth_header} if auth_header else {}),
         }
+        start_token: Final = _probe_start_url.set(url)
         try:
             resp: Final = await client.post(
                 url=url,
@@ -2341,15 +2367,17 @@ if MCP_AVAILABLE:
                 json=probe_payload,
                 timeout=timeout,
             )
-            return resp.status_code, resp.headers.get("www-authenticate")
+            return _probe_result(resp)
         except httpx.HTTPStatusError as exc:
             # AsyncHTTPHandler.post() calls raise_for_status(); a 401/403 from
             # upstream lands here. Return its status so the caller can map it
             # to the appropriate response.
-            return exc.response.status_code, exc.response.headers.get("www-authenticate")
+            return _probe_result(exc.response)
         except Exception as exc:
             verbose_logger.debug("_probe_upstream_auth: probe to %s failed (%s), allowing request through", url, exc)
             return 200, None
+        finally:
+            _probe_start_url.reset(start_token)
 
     async def _check_passthrough_upstream_auth(
         scope: Scope,
@@ -2481,7 +2509,7 @@ if MCP_AVAILABLE:
     ) -> JSONResponse | None:
         try:
             envelope: Final = JSONRPCRequest.model_validate_json(body)
-            operation: Final = _INTERACTION_REQUEST.validate_json(body)
+            sent: Final = _INTERACTION_REQUEST.validate_json(body)
         except ValidationError:
             return None
         headers: Final = StarletteRequest(scope).headers
@@ -2489,6 +2517,14 @@ if MCP_AVAILABLE:
             classify_inbound_request(envelope.model_dump(by_alias=True), headers=dict(headers)), InboundLadderRejection
         ):
             return None
+        hidden: Final = hidden_prefix(scope, sent.method)
+        operation: Final = (
+            sent
+            if hidden is None or isinstance(sent, ReadResourceRequest)
+            else sent.model_copy(
+                update={"params": sent.params.model_copy(update={"name": hidden.add_to(sent.params.name)})}
+            )
+        )
         try:
             state: Final = await operations.validate_continuation(operation, context)
         except MCPError as error:
@@ -2639,6 +2675,32 @@ if MCP_AVAILABLE:
         )
         return mcp_servers[0] if reauthorizes else None
 
+    def _forwarded_token_call(
+        mcp_servers: Sequence[str] | None, scoped_server_endpoint: bool, body: bytes, client_ip: str | None
+    ) -> tuple[str | None, float | None]:
+        """The server a tool call addressed alone with the client's own token, and how long to hold its response."""
+        from litellm.proxy.mcp_server.upstream import checks_forwarded_token
+        from litellm.types.mcp import has_header
+
+        no_challenge: Final = (None, None)
+        if not scoped_server_endpoint or mcp_servers is None or len(mcp_servers) != 1:
+            return no_challenge
+        # A body cut off before its method may still be a tool call, and only a tool call raises the challenge.
+        peek_cut: Final = len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES
+        if not is_tool_call_request(body) and not (
+            peek_cut and _jsonrpc_text_method(body.decode("utf-8", errors="replace")) in (None, "tools/call")
+        ):
+            return no_challenge
+        server: Final = operations.global_mcp_server_manager.get_mcp_server_by_identifier(
+            mcp_servers[0], client_ip=client_ip
+        )
+        # A configured Authorization header replaces the client's token, so signing in again cannot help.
+        if server is None or not server.is_client_forwarded_token or has_header(server.static_headers, "Authorization"):
+            return no_challenge
+        # Claim checks already held a response until the upstream answered, except for OpenAPI-backed servers.
+        waits: Final = checks_forwarded_token(server) and not server.spec_path
+        return mcp_servers[0], None if waits else FORWARDED_TOKEN_HOLD_SECONDS
+
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
         try:
@@ -2677,6 +2739,7 @@ if MCP_AVAILABLE:
                             .split(",")
                             if name.strip()
                         ),
+                        hidden=hidden_prefix(scope, "tools/call"),
                     )
 
                 scope[MCP_PEEKED_BODY_SCOPE_KEY] = admission_auth_body
@@ -2819,12 +2882,17 @@ if MCP_AVAILABLE:
                 return
 
             reauthorize_as: Final = _server_to_reauthorize(mcp_servers, scoped_server_endpoint, body, _client_ip)
+            forwarded_token_server, forwarded_token_hold = _forwarded_token_call(
+                mcp_servers, scoped_server_endpoint, body, _client_ip
+            )
             scope_response: Final = (
                 OAuthScopeResponse(
                     send,
                     get_request_base_url(StarletteRequest(scope)),
                     get_route_relative_request_path(scope),
                     reauthorize_as=reauthorize_as,
+                    forwarded_token_server=forwarded_token_server,
+                    forwarded_token_hold_seconds=forwarded_token_hold,
                 )
                 if is_tool_call_request(body) or len(body) >= _MCP_ROUTING_PEEK_MAX_BYTES or reauthorize_as is not None
                 else None
