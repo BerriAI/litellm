@@ -116,6 +116,33 @@ def redact_aws_sigv4_echoes_in_body(body: bytes) -> bytes:
     return _redact_aws_sigv4_echoes_in_body(body)
 
 
+_ECHO_FIELDS: Final = TypeAdapter(dict[object, object])
+_ECHO_ITEMS: Final = TypeAdapter(list[object])
+
+
+def _without_aws_sigv4_echoes(value: object, depth: int = 0) -> object:
+    if isinstance(value, str):
+        return _redact_aws_sigv4_echoes(value)
+    if isinstance(value, (dict, list, tuple)) and depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return REDACTED
+    if isinstance(value, dict):
+        return {
+            key: _without_aws_sigv4_echoes(child, depth + 1)
+            for key, child in _ECHO_FIELDS.validate_python(value).items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_without_aws_sigv4_echoes(child, depth + 1) for child in _ECHO_ITEMS.validate_python(value)]
+    return value
+
+
+def redact_aws_sigv4_echoes_in_fields(
+    fields: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: error replies carry their provider_specific_fields as a dict
+    if not _ENABLE_SECRET_REDACTION:
+        return dict(fields)
+    return {key: _without_aws_sigv4_echoes(value) for key, value in fields.items()}
+
+
 _redact_string = redact_string
 
 

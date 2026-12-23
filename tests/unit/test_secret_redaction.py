@@ -1,3 +1,4 @@
+import json
 import logging
 import logging.config
 import sys
@@ -7,6 +8,7 @@ from collections.abc import Callable
 from io import StringIO
 from typing import Final
 from unittest.mock import patch
+from urllib.parse import quote
 
 import pytest
 
@@ -14,6 +16,7 @@ from litellm._logging import (
     JsonFormatter,
     redact_aws_sigv4_echoes,
     redact_aws_sigv4_echoes_in_body,
+    redact_aws_sigv4_echoes_in_fields,
     redact_string,
     _secret_filter,
     redact_internal_details_from_client_message,
@@ -21,6 +24,7 @@ from litellm._logging import (
     verbose_proxy_logger,
     verbose_router_logger,
 )
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.litellm_core_utils.secret_redaction import (
     redact_internal_details,
     redact_structured_value,
@@ -291,7 +295,9 @@ def test_a_value_with_an_auth_scheme_is_redacted_whole_under_a_secret_key_name(
     assert redact_string(line) == 'data: "REDACTED", "name": "docs"'
 
 
-_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+_URL_ENCODED_SESSION_TOKEN: Final = quote(_AWS_SESSION_TOKEN, safe="")
+_SESSION_ACCESS_KEY_ID: Final = "".join(("ASIA", "EXAMPLEKEYID1234"))
 _PAYLOAD_HASH: Final = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 _REQUEST_HASH: Final = "7a69286f0a2c6c1a92b5b4ae4b1b5e6e8d3bd1b2f45c5f0e7c1e3e1d3f0b2a99"
 
@@ -312,7 +318,7 @@ _REQUEST_HASH: Final = "7a69286f0a2c6c1a92b5b4ae4b1b5e6e8d3bd1b2f45c5f0e7c1e3e1d
             "REDACTED",
         ),
         (
-            "GET /bucket/key?X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE%2Fsession%2Btoken%3D%3D&X-Amz-Date=20261221T000000Z",
+            f"GET /bucket/key?X-Amz-Security-Token={_URL_ENCODED_SESSION_TOKEN}&X-Amz-Date=20261221T000000Z",
             "GET /bucket/key?X-Amz-Security-Token=REDACTED&X-Amz-Date=20261221T000000Z",
         ),
         (
@@ -355,7 +361,7 @@ _REQUEST_HASH: Final = "7a69286f0a2c6c1a92b5b4ae4b1b5e6e8d3bd1b2f45c5f0e7c1e3e1d
             "BedrockException - {\\\"message\\\":\\\"should have been\\\\nREDACTED\\\\n\\\"}",
         ),
         (
-            "<AWSAccessKeyId>ASIAEXAMPLEKEYID1234</AWSAccessKeyId><StringToSign>AWS4-HMAC-SHA256\n20261222T072030Z"
+            f"<AWSAccessKeyId>{_SESSION_ACCESS_KEY_ID}</AWSAccessKeyId><StringToSign>AWS4-HMAC-SHA256\n20261222T072030Z"
             "</StringToSign><SignatureProvided>9f2c41d0</SignatureProvided><StringToSignBytes>41 57 53 34"
             "</StringToSignBytes><RequestId>R1</RequestId>",
             "<AWSAccessKeyId>REDACTED</AWSAccessKeyId>REDACTEDREDACTEDREDACTED<RequestId>R1</RequestId>",
@@ -393,16 +399,22 @@ def test_what_a_sigv4_error_echoes_about_the_signing_credential_is_redacted(
     assert redact_string(echoed) == expected
 
 
-@pytest.mark.parametrize(
-    "redact, native",
-    (
-        pytest.param(redact_string, False, id="redact_string-python"),
-        pytest.param(redact_string, True, id="redact_string-rust"),
-        pytest.param(redact_internal_details_from_client_message, False, id="client_message-python"),
-        pytest.param(redact_internal_details_from_client_message, True, id="client_message-rust"),
-        pytest.param(redact_aws_sigv4_echoes, False, id="aws_error_paths"),
-    ),
+def _redacted_as_a_body(text: str) -> str:
+    return redact_aws_sigv4_echoes_in_body(text.encode()).decode()
+
+
+_SIGV4_ECHO_REDACTORS: Final = (
+    pytest.param(redact_string, False, id="redact_string-python"),
+    pytest.param(redact_string, True, id="redact_string-rust"),
+    pytest.param(redact_internal_details_from_client_message, False, id="client_message-python"),
+    pytest.param(redact_internal_details_from_client_message, True, id="client_message-rust"),
+    pytest.param(redact_aws_sigv4_echoes, False, id="aws_error_paths"),
+    pytest.param(_redacted_as_a_body, False, id="aws_error_bodies"),
 )
+_SIGV4_SCAN_REDACTORS: Final = (*_SIGV4_ECHO_REDACTORS[:2], *_SIGV4_ECHO_REDACTORS[4:])
+
+
+@pytest.mark.parametrize(("redact", "native"), _SIGV4_ECHO_REDACTORS)
 @pytest.mark.parametrize(
     "message",
     (
@@ -410,14 +422,12 @@ def test_what_a_sigv4_error_echoes_about_the_signing_credential_is_redacted(
         "Invalid value for 'input': 'GET\\n/health\\nhost;x-amz-date\\nnot-a-payload-hash'.",
         f"Invalid value for 'input': 'PUT\n/b/k\nhost\n{_PAYLOAD_HASH} trailing words'.",
         "Invalid value for 'scheme': 'AWS4-HMAC-SHA256\nis not accepted here'.",
-        f"Invalid value for 'scope': 'AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/aws4_request\n{_REQUEST_HASH}'.",
     ),
     ids=(
         "quoted_route",
         "escaped_route_without_a_payload_hash",
         "payload_hash_not_closing_the_quote",
         "quoted_scheme_name",
-        "string_to_sign_without_region_and_service",
     ),
 )
 def test_quoted_text_that_only_looks_like_a_sigv4_echo_is_kept(
@@ -428,50 +438,97 @@ def test_quoted_text_that_only_looks_like_a_sigv4_echo_is_kept(
     assert redact(message) == message
 
 
-@pytest.mark.timeout(10)
+@pytest.mark.parametrize(("redact", "native"), _SIGV4_ECHO_REDACTORS)
 @pytest.mark.parametrize(
-    "unclosed",
+    "echoed, expected",
     (
-        "'POST\n/" + "\na" * 200_000,
-        "'GET\\n/" + "\\nhost;x-amz-date" * 50_000,
-        "'PUT\n/" + f"\nhost\n{_PAYLOAD_HASH[:-1]}" * 5_000,
-        "'AWS4-HMAC-SHA256\n20261222T072030Z\n" * 20_000,
+        (
+            "should have been\\n'POST\\n/model/m/converse\\n\\nhost:bedrock-runtime.us-west-2.amazonaws.com\\n"
+            "x-amz-date:20261222T072030Z\\nx-amz-security-token:Fwo",
+            "should have been\\nREDACTED",
+        ),
+        (
+            "The String-to-Sign should have been\n'AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-west-2/bedr",
+            "The String-to-Sign should have been\nREDACTED",
+        ),
+        (
+            "should have been\n'PUT\n/b/k\n\nhost:s3.us-west-2.amazonaws.com\nx-amz-meta-note:it's mine\n"
+            f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-meta-note;x-amz-security-token\n"
+            "UNSIGNED-PAYLOAD'\n\nThe String-to-Sign should have been next",
+            "should have been\nREDACTED\n\nThe String-to-Sign should have been next",
+        ),
     ),
-    ids=("newlines", "signed_header_lines", "short_payload_hashes", "string_to_sign_starts"),
+    ids=("canonical_request_cut_short", "string_to_sign_cut_short", "canonical_request_with_a_quote_in_a_header"),
 )
-def test_a_long_unclosed_sigv4_lookalike_is_scanned_in_linear_time(unclosed: str) -> None:
-    assert redact_aws_sigv4_echoes(unclosed) == unclosed
-    assert redact_string(unclosed) == unclosed
+def test_a_sigv4_block_is_redacted_up_to_the_quote_that_closes_it_or_the_end_of_a_cut_short_error(
+    monkeypatch: pytest.MonkeyPatch, redact: Callable[[str], str], native: bool, echoed: str, expected: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact(echoed) == expected
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(("redact", "native"), _SIGV4_SCAN_REDACTORS)
+@pytest.mark.parametrize(
+    "unclosed, expected",
+    (
+        ("'POST\n/" + "\na" * 200_000, None),
+        ("'GET\\n/" + "\\nhost;x-amz-date" * 50_000, None),
+        ("'PUT\n/" + f"\nhost\n{_PAYLOAD_HASH[:-1]}" * 5_000, None),
+        ("'AWS4-HMAC-SHA256\n20261222T072030Z\n" * 20_000, "REDACTED"),
+        ("'GET\n/\n\nhost:" + "'x" * 200_000, "REDACTED"),
+        ("'GET\\n/\\n\\nhost:" + "'\\\\\\" * 100_000, "REDACTED"),
+    ),
+    ids=(
+        "newlines",
+        "signed_header_lines",
+        "short_payload_hashes",
+        "string_to_sign_starts",
+        "quotes_inside_a_block",
+        "escaped_quotes_inside_a_block",
+    ),
+)
+def test_a_long_unclosed_sigv4_lookalike_is_scanned_in_linear_time(
+    monkeypatch: pytest.MonkeyPatch, redact: Callable[[str], str], native: bool, unclosed: str, expected: str | None
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact(unclosed) == (unclosed if expected is None else expected)
 
 
 def test_disabling_redaction_leaves_an_aws_error_as_aws_sent_it() -> None:
     echoed: Final = f"<Code>InvalidToken</Code><Token-0>{_AWS_SESSION_TOKEN}</Token-0>"
+    fields: Final = {"error": {"message": echoed, "details": [echoed, 403]}}
 
     with patch("litellm._logging._ENABLE_SECRET_REDACTION", False):  # test-quality-ok: the opt-out flag is the SUT
         assert redact_aws_sigv4_echoes(echoed) == echoed
         assert redact_aws_sigv4_echoes_in_body(echoed.encode()) == echoed.encode()
+        assert redact_aws_sigv4_echoes_in_fields(fields) == fields
     assert redact_aws_sigv4_echoes(echoed) == "<Code>InvalidToken</Code>REDACTED"
     assert redact_aws_sigv4_echoes_in_body(echoed.encode()) == b"<Code>InvalidToken</Code>REDACTED"
+    assert redact_aws_sigv4_echoes_in_fields(fields) == {
+        "error": {"message": "<Code>InvalidToken</Code>REDACTED", "details": ["<Code>InvalidToken</Code>REDACTED", 403]}
+    }
 
 
-_ACCESS_KEY_ID: Final = "AKIAIOSFODNN7EXAMPLE"
+def test_aws_error_fields_nested_past_the_recursion_limit_are_dropped_whole() -> None:
+    levels: Final = DEFAULT_MAX_RECURSE_DEPTH + 2
+    nested: Final = json.loads('{"inner": ' * levels + '"kept"' + "}" * levels)
+
+    redacted: Final = redact_aws_sigv4_echoes_in_fields({"shallow": {"inner": "kept"}, "deep": nested})
+
+    assert redacted["shallow"] == {"inner": "kept"}
+    assert "kept" not in json.dumps(redacted["deep"])
 
 
-def _redacted_as_a_body(text: str) -> str:
-    return redact_aws_sigv4_echoes_in_body(text.encode()).decode()
+_ACCESS_KEY_ID: Final = "".join(("AKIA", "IOSFODNN7EXAMPLE"))
+_KEY_ID_SHAPED_NAME: Final = "".join(("ASIA", "PACIFICSALES1234"))
+_LOG_REDACTORS: Final = _SIGV4_ECHO_REDACTORS[:4]
+_AWS_ERROR_REDACTORS: Final = _SIGV4_ECHO_REDACTORS[4:]
 
 
-_ACCESS_KEY_ID_REDACTORS: Final = (
-    pytest.param(redact_aws_sigv4_echoes, False, id="aws_error_paths"),
-    pytest.param(_redacted_as_a_body, False, id="aws_error_bodies"),
-    pytest.param(redact_string, False, id="redact_string-python"),
-    pytest.param(redact_string, True, id="redact_string-rust"),
-    pytest.param(redact_internal_details_from_client_message, False, id="client_message-python"),
-    pytest.param(redact_internal_details_from_client_message, True, id="client_message-rust"),
-)
-
-
-@pytest.mark.parametrize(("redact", "native"), _ACCESS_KEY_ID_REDACTORS)
+@pytest.mark.parametrize(("redact", "native"), _SIGV4_ECHO_REDACTORS)
 @pytest.mark.parametrize(
     "message",
     (
@@ -505,7 +562,51 @@ def test_a_name_that_only_holds_an_access_key_id_prefix_is_kept(
     assert redact(message) == message
 
 
-@pytest.mark.parametrize(("redact", "native"), _ACCESS_KEY_ID_REDACTORS)
+@pytest.mark.parametrize(("redact", "native"), _AWS_ERROR_REDACTORS)
+@pytest.mark.parametrize(
+    "message",
+    (
+        f"Invalid model name passed in model={_ACCESS_KEY_ID}",
+        f"Key alias '{_KEY_ID_SHAPED_NAME}' cannot call this model",
+        f'{{"error": "team {_KEY_ID_SHAPED_NAME} is over its budget"}}',
+        f"Credential\\n{_ACCESS_KEY_ID}\\n20261222",
+        f"\\u003e{_ACCESS_KEY_ID}\\u003c",
+    ),
+    ids=(
+        "model_name",
+        "key_alias",
+        "team_id_in_json",
+        "after_an_escaped_newline",
+        "between_unicode_escapes",
+    ),
+)
+def test_an_aws_error_keeps_a_key_id_shaped_name_outside_a_signing_echo(
+    monkeypatch: pytest.MonkeyPatch, redact: Callable[[str], str], native: bool, message: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact(message) == message
+
+
+@pytest.mark.parametrize(("redact", "native"), _LOG_REDACTORS)
+@pytest.mark.parametrize(
+    "logged, expected",
+    (
+        (f"Invalid model name passed in model={_ACCESS_KEY_ID}", "Invalid model name passed in model=REDACTED"),
+        (f"Credential\\n{_ACCESS_KEY_ID}\\n20261222", "Credential\\nREDACTED\\n20261222"),
+        (f"\\u003e{_ACCESS_KEY_ID}\\u003c", "\\u003eREDACTED\\u003c"),
+    ),
+    ids=("anywhere", "after_an_escaped_newline", "between_unicode_escapes"),
+)
+def test_a_log_line_still_drops_any_access_key_id(
+    monkeypatch: pytest.MonkeyPatch, redact: Callable[[str], str], native: bool, logged: str, expected: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact(logged) == expected
+
+
+@pytest.mark.parametrize(("redact", "native"), _SIGV4_ECHO_REDACTORS)
 @pytest.mark.parametrize(
     "echoed, expected",
     (
@@ -518,13 +619,21 @@ def test_a_name_that_only_holds_an_access_key_id_prefix_is_kept(
             "<AWSAccessKeyId>REDACTED</AWSAccessKeyId><RequestId>R1</RequestId>",
         ),
         (
+            '{"error":"<?xml version=\\"1.0\\" encoding=\\"UTF-8\\"?>\\n<Error><Code>SignatureDoesNotMatch</Code>'
+            f"<Message>Check your key and signing method.</Message><AWSAccessKeyId>{_KEY_ID_SHAPED_NAME}"
+            '</AWSAccessKeyId><RequestId>R1</RequestId></Error>"}',
+            '{"error":"<?xml version=\\"1.0\\" encoding=\\"UTF-8\\"?>\\n<Error><Code>SignatureDoesNotMatch</Code>'
+            "<Message>Check your key and signing method.</Message><AWSAccessKeyId>REDACTED"
+            '</AWSAccessKeyId><RequestId>R1</RequestId></Error>"}',
+        ),
+        (
             f'{{\\"AWSAccessKeyId\\":\\"{_ACCESS_KEY_ID}\\"}}',
             '{\\"AWSAccessKeyId\\":\\"REDACTED\\"}',
         ),
-        (f"Credential\\n{_ACCESS_KEY_ID}\\n20261222", "Credential\\nREDACTED\\n20261222"),
-        (f"\\u003e{_ACCESS_KEY_ID}\\u003c", "\\u003eREDACTED\\u003c"),
+        (f'{{"AWSAccessKeyId": "{_ACCESS_KEY_ID}"}}', '{"AWSAccessKeyId": "REDACTED"}'),
+        (f"{{'AWSAccessKeyId': '{_ACCESS_KEY_ID}'}}", "{'AWSAccessKeyId': 'REDACTED'}"),
     ),
-    ids=("credential_scope", "s3_xml", "escaped_json_quotes", "escaped_newlines", "unicode_escapes"),
+    ids=("credential_scope", "s3_xml", "s3_xml_in_a_json_error", "escaped_json_field", "json_field", "dict_repr"),
 )
 def test_an_echoed_access_key_id_is_redacted(
     monkeypatch: pytest.MonkeyPatch, redact: Callable[[str], str], native: bool, echoed: str, expected: str

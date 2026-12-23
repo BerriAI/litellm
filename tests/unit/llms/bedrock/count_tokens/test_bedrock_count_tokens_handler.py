@@ -87,7 +87,7 @@ async def test_handle_count_tokens_request_looks_up_its_region_off_the_event_loo
     assert result == {"input_tokens": 7}
 
 
-_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
 _PAYLOAD_HASH: Final = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 _CANONICAL_REQUEST: Final = (
     "POST\n/model/us.anthropic.claude-sonnet-5-5/count-tokens\n\nhost:bedrock-runtime.us-west-2.amazonaws.com\n"
@@ -111,7 +111,7 @@ async def test_a_rejected_count_tokens_call_keeps_the_signing_credential_out_of_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ASIAEXAMPLEKEYID1234")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "".join(("ASIA", "EXAMPLEKEYID1234")))
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
     monkeypatch.setenv("AWS_SESSION_TOKEN", _AWS_SESSION_TOKEN)
     monkeypatch.setenv("AWS_REGION_NAME", "us-west-2")

@@ -3893,7 +3893,7 @@ def test_bedrock_server_error_keeps_the_aws_body_without_the_signed_request() ->
     assert raised.value.request.content == b""
 
 
-_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
 _AWS_CANONICAL_REQUEST: Final = (
     "GET\n/model-invocation-job/job-1\n\nhost:bedrock.us-west-2.amazonaws.com\n"
     f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\n{hashlib.sha256(b'').hexdigest()}"

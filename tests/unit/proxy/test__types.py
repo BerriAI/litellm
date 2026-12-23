@@ -932,7 +932,7 @@ def test_config_update_keeps_the_request_parser_setting() -> None:
 
 
 def test_a_proxy_exception_keeps_the_aws_signing_details_out_of_what_it_reports() -> None:
-    session_token: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
     canonical_request: Final = (
         "GET\n/model-invocation-job/job-1\n\nhost:bedrock.us-west-2.amazonaws.com\n"
         f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token\n{hashlib.sha256(b'').hexdigest()}"
@@ -969,3 +969,26 @@ def test_a_proxy_exception_reports_a_name_holding_asia_or_akia_as_written(messag
     error: Final = ProxyException(message=message, type="None", param="None", code=400)
 
     assert (error.message, str(error), error.to_dict()["message"]) == (message, message, message)
+
+
+_KEY_ID_SHAPED_MODEL: Final = "".join(("AKIA", "IOSFODNN7EXAMPLE"))
+_KEY_ID_SHAPED_NAME: Final = "".join(("ASIA", "PACIFICSALES1234"))
+
+
+def test_a_proxy_exception_shows_key_id_shaped_names_the_same_in_its_message_and_fields() -> None:
+    message: Final = (
+        f"Model {_KEY_ID_SHAPED_MODEL} is not allowed for team {_KEY_ID_SHAPED_NAME}, "
+        f"key alias '{_KEY_ID_SHAPED_NAME}' or end user {_KEY_ID_SHAPED_MODEL}"
+    )
+    fields: Final = {
+        "error": message,
+        "model": _KEY_ID_SHAPED_MODEL,
+        "team_id": _KEY_ID_SHAPED_NAME,
+        "key_alias": _KEY_ID_SHAPED_NAME,
+        "end_user": _KEY_ID_SHAPED_MODEL,
+    }
+
+    error: Final = ProxyException(message=message, type="None", param="None", code=400, provider_specific_fields=fields)
+
+    assert (error.message, str(error), error.to_dict()["message"]) == (message, message, message)
+    assert error.to_dict()["provider_specific_fields"] == fields

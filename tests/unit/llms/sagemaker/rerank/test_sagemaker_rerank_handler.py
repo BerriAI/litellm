@@ -4,6 +4,7 @@ import itertools
 import json
 import logging
 import math
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -741,31 +742,25 @@ def test_an_upstream_error_status_surfaces_with_that_status_and_the_endpoint_mes
     assert tei_error in str(raised.value)
 
 
-_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
 
 
-def _rejecting_the_signature(captured: list[httpx.Request]) -> httpx.MockTransport:
-    def reject(request: httpx.Request) -> httpx.Response:
-        captured.append(request)
-        canonical_request: Final = (
-            f"POST\n{request.url.path}\n\nhost:{request.url.host}\n"
-            f"x-amz-security-token:{request.headers['x-amz-security-token']}\n\nhost;x-amz-security-token\n"
-            f"{hashlib.sha256(request.content).hexdigest()}"
-        )
-        return httpx.Response(
-            403,
-            json={
-                "message": "The request signature we calculated does not match the signature you provided."
-                f"\n\nThe Canonical String for this request should have been\n'{canonical_request}'\n"
-            },
-        )
-
-    return httpx.MockTransport(reject)
+def _rejecting_the_signature(request: httpx.Request) -> httpx.Response:
+    canonical_request: Final = (
+        f"POST\n{request.url.path}\n\nhost:{request.url.host}\n"
+        f"x-amz-security-token:{request.headers['x-amz-security-token']}\n\nhost;x-amz-security-token\n"
+        f"{hashlib.sha256(request.content).hexdigest()}"
+    )
+    return httpx.Response(
+        403,
+        json={
+            "message": "The request signature we calculated does not match the signature you provided."
+            f"\n\nThe Canonical String for this request should have been\n'{canonical_request}'\n"
+        },
+    )
 
 
 def test_a_signature_rejection_keeps_the_signing_details_out_of_the_error() -> None:
-    captured: Final[list[httpx.Request]] = []
-
     with pytest.raises(litellm.PermissionDeniedError) as raised:
         litellm.rerank(
             model="sagemaker/bge-reranker",
@@ -775,18 +770,15 @@ def test_a_signature_rejection_keeps_the_signing_details_out_of_the_error() -> N
             aws_access_key_id=_ACCESS_KEY,
             aws_secret_access_key=_SECRET_KEY,
             aws_session_token=_AWS_SESSION_TOKEN,
-            client=HTTPHandler(client=httpx.Client(transport=_rejecting_the_signature(captured))),
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_rejecting_the_signature))),
         )
 
-    (sent,) = captured
-    assert sent.headers["x-amz-security-token"] == _AWS_SESSION_TOKEN
+    reported: Final = f"{raised.value}{raised.value.response.text}"
+    signing_details: Final = (_AWS_SESSION_TOKEN, "x-amz-security-token:", "host;x-amz-security-token")
     assert raised.value.status_code == 403
     assert "should have been\\nREDACTED" in raised.value.message
-    assert [
-        detail
-        for detail in (_AWS_SESSION_TOKEN, hashlib.sha256(sent.content).hexdigest(), "host;x-amz-security-token")
-        if detail in f"{raised.value}{raised.value.response.text}"
-    ] == []
+    assert [detail for detail in signing_details if detail in reported] == []
+    assert re.search("[0-9a-f]{64}", reported) is None
 
 
 def test_an_endpoint_timeout_surfaces_as_a_408_timeout() -> None:

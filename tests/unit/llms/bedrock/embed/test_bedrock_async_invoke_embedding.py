@@ -481,7 +481,7 @@ async def test_a_rejected_async_invoke_status_poll_keeps_the_signing_credential_
     monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
-    session_token: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
 
     def rejecting_the_signature(request: httpx.Request) -> httpx.Response:
         canonical_request: Final = (

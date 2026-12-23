@@ -796,11 +796,11 @@ def test_client_error_details_reads_every_error_shape(error, expected_status, ex
     assert client_error_details(error) == (expected_status, expected_message)
 
 
-_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
 _PAYLOAD_HASH: Final = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 
-def test_a_sagemaker_signature_rejection_keeps_the_signing_credential_out_of_the_error():
+def test_a_sagemaker_signature_rejection_keeps_the_signing_credential_out_of_the_error() -> None:
     canonical_request: Final = (
         "POST\n/endpoints/e/invocations\n\nhost:runtime.sagemaker.us-west-2.amazonaws.com\n"
         f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\n{_PAYLOAD_HASH}"

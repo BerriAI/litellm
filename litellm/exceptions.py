@@ -150,15 +150,27 @@ def _upstream_elapsed(upstream: object) -> datetime.timedelta | None:
         return None
 
 
+def _headers_describing(body: bytes, upstream: httpx.Headers) -> httpx.Headers:
+    length: Final = str(len(body)).encode()
+    return httpx.Headers(
+        [(name, length if name.lower() == b"content-length" else value) for name, value in upstream.raw],
+        encoding=upstream.encoding,
+    )
+
+
 def error_response_without_credentials(status_code: int, upstream: object, fallback_url: str) -> httpx.Response:
+    upstream_body: Final = _upstream_body(upstream)
+    body: Final = redact_aws_sigv4_echoes_in_body(upstream_body)
     response: Final = httpx.Response(
         status_code=status_code,
-        stream=httpx.ByteStream(redact_aws_sigv4_echoes_in_body(_upstream_body(upstream))),
+        stream=httpx.ByteStream(body),
         request=_request_without_credentials(upstream, fallback_url),
     )
     _ = response.read()
     if isinstance(upstream, httpx.Response):
-        response.headers = httpx.Headers(upstream.headers)
+        response.headers = (
+            httpx.Headers(upstream.headers) if body == upstream_body else _headers_describing(body, upstream.headers)
+        )
         response.encoding = upstream.encoding or "utf-8"
     elapsed: Final = _upstream_elapsed(upstream)
     if elapsed is not None:

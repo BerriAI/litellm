@@ -37,7 +37,7 @@ from typing_extensions import (
     TypedDict,
 )
 
-from litellm._logging import redact_aws_sigv4_echoes
+from litellm._logging import redact_aws_sigv4_echoes, redact_aws_sigv4_echoes_in_fields
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_STAGGER_WINDOW_SECONDS, KEY_EXPIRY_ALERT_MAX_DAYS, MCP_STDIO_ALLOWED_COMMANDS
 from litellm.exceptions import CONTEXT_LENGTH_EXCEEDED_CODE
@@ -4412,7 +4412,9 @@ class ProxyException(Exception):
                 if not isinstance(v, str):
                     headers[k] = str(v)
         self.headers = headers or {}
-        self.provider_specific_fields = provider_specific_fields
+        self.provider_specific_fields = (
+            None if provider_specific_fields is None else redact_aws_sigv4_echoes_in_fields(provider_specific_fields)
+        )
         self.code = self.code if keep_status else proxy_exception_status_code(self.message, self.code)
 
     def to_dict(self) -> dict:

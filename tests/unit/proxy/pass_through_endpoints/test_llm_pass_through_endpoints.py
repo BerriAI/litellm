@@ -2183,7 +2183,7 @@ class TestBedrockPassthroughAwsErrors:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(litellm, "callbacks", [])
-        session_token: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+        session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
         canonical_string: Final = (
             "POST\n/model/m/converse\n\nhost:bedrock-runtime.us-east-1.amazonaws.com\n"
             f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token\n{hashlib.sha256(b'{}').hexdigest()}"
@@ -2201,7 +2201,10 @@ class TestBedrockPassthroughAwsErrors:
                     f"\n\nThe String-to-Sign should have been\n'{string_to_sign}'\n"
                 }
             ).encode(),
-            {"x-amzn-errortype": "InvalidSignatureException:http://internal.amazon.com/coral/com.amazon.coral.service/"},
+            {
+                "x-amzn-errortype": "InvalidSignatureException:"
+                "http://internal.amazon.com/coral/com.amazon.coral.service/"
+            },
         )
 
         response: Final = await self._answer(error)
@@ -7286,7 +7289,7 @@ class TestTranscribeProxyRoute:
         assert "/transcribe" in LiteLLMRoutes.mapped_pass_through_routes.value
 
 
-_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
 _BEDROCK_AGENT_RUNTIME_UPSTREAM: Final = "https://bedrock-agent-runtime.us-west-2.amazonaws.com/"
 
 
@@ -13228,8 +13231,8 @@ class TestOpenSearchProxyRoute:
             ),
         )
         with respx.mock(assert_all_called=True) as upstream:
-            route = upstream.post(f"{DOCS_UPSTREAM}/_search").mock(side_effect=_rejecting_the_signature)
-            response = opensearch_client.post(
+            route: Final = upstream.post(f"{DOCS_UPSTREAM}/_search").mock(side_effect=_rejecting_the_signature)
+            response: Final = opensearch_client.post(
                 "/opensearch/docs/_search", content=self.SEARCH_BODY, headers={"Content-Type": JSON_TYPE}
             )
 

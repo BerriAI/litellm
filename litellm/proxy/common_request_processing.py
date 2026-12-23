@@ -51,7 +51,12 @@ from starlette.types import Receive, Scope, Send
 from typing_extensions import Never
 
 import litellm
-from litellm._logging import redact_internal_details_from_client_message, verbose_proxy_logger
+from litellm._logging import (
+    redact_aws_sigv4_echoes,
+    redact_aws_sigv4_echoes_in_fields,
+    redact_internal_details_from_client_message,
+    verbose_proxy_logger,
+)
 from litellm._uuid import uuid
 from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthropic_error_sse_frame
 from litellm.constants import (
@@ -1288,7 +1293,7 @@ def _logging_obj_model_id(logging_obj: object) -> object:
 
 def serialize_http_exception_detail(
     detail: object,
-) -> tuple[str, dict | None]:
+) -> tuple[str, dict[str, object] | None]:
     """
     Convert an HTTPException.detail value into (message, structured_fields)
     for ProxyException / SSE error frames.
@@ -2034,18 +2039,18 @@ def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
     raw_detail: Final = attribute_of(exc, "detail", "Error processing stream start")
     message, structured_fields = serialize_http_exception_detail(raw_detail)
 
-    existing_fields: Final = getattr(exc, "provider_specific_fields", None) or {}
+    existing_fields: Final[Mapping[str, object]] = getattr(exc, "provider_specific_fields", None) or {}
     merged_fields: Final = {**existing_fields, **structured_fields} if structured_fields else (existing_fields or None)
 
     error_obj: Final = {
-        "message": message,
+        "message": redact_aws_sigv4_echoes(message),
         "type": openai_error_type(exc, error_status),
         "param": openai_error_param(exc) or detail_error_param(raw_detail),
         "code": openai_error_body_code(getattr(exc, "code", None), str(error_status)),
     }
     if not merged_fields:
         return error_status, error_obj
-    return error_status, {**error_obj, "provider_specific_fields": merged_fields}
+    return error_status, {**error_obj, "provider_specific_fields": redact_aws_sigv4_echoes_in_fields(merged_fields)}
 
 
 def _sse_error_frames(error_obj: Mapping[str, object]) -> tuple[str, str]:

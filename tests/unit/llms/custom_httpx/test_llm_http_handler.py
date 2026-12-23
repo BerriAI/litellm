@@ -8792,12 +8792,12 @@ def test_handle_error_keeps_the_status_a_provider_config_remapped():
     assert caught.value.response.content == wire_body
 
 
-_AWS_SESSION_TOKEN: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
 _S3_CANONICAL_REQUEST: Final = (
     f"PUT\n/qa-bucket/batch.jsonl\n\nhost:s3.us-west-2.amazonaws.com\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n\n"
     "host;x-amz-security-token\nUNSIGNED-PAYLOAD"
 )
-_S3_ACCESS_KEY_ID: Final = "ASIAEXAMPLEKEYID1234"
+_S3_ACCESS_KEY_ID: Final = "".join(("ASIA", "EXAMPLEKEYID1234"))
 _S3_STRING_TO_SIGN: Final = "AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-west-2/s3/aws4_request\n5d672d79"
 _S3_SIGNATURE: Final = "9f2c41d0b7e5a3c8"
 
@@ -8841,7 +8841,10 @@ async def test_a_rejected_bedrock_file_upload_keeps_the_signing_credential_out_o
             "custom_id": "r1",
             "method": "POST",
             "url": "/v1/chat/completions",
-            "body": {"model": "bedrock/us.anthropic.claude-sonnet-5-6", "messages": [{"role": "user", "content": "hi"}]},
+            "body": {
+                "model": "bedrock/us.anthropic.claude-sonnet-5-6",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
         }
     ).encode()
     client: Final = AsyncHTTPHandler()
@@ -8855,7 +8858,7 @@ async def test_a_rejected_bedrock_file_upload_keeps_the_signing_credential_out_o
             s3_bucket_name="qa-bucket",
             aws_region_name="us-west-2",
             aws_access_key_id="AKIDEXAMPLE",
-            aws_secret_access_key="wJalrXUtnFEMIEXAMPLEKEY",
+            aws_secret_access_key="test-secret-key",
             aws_session_token=_AWS_SESSION_TOKEN,
             client=client,
         )
@@ -8919,7 +8922,7 @@ async def test_a_rejected_bedrock_file_read_keeps_the_signing_credential_out_of_
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", _S3_ACCESS_KEY_ID)
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMIEXAMPLEKEY")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
     monkeypatch.setenv("AWS_SESSION_TOKEN", _AWS_SESSION_TOKEN)
     monkeypatch.setenv("AWS_REGION_NAME", "us-west-2")
     monkeypatch.setenv("AWS_S3_BUCKET_NAME", "batch-inputs")

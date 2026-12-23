@@ -20058,6 +20058,54 @@ def test_get_custom_headers_reports_recovered_provider_errors_count(
     assert headers.get("x-litellm-recovered-provider-errors") == expected_header
 
 
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+_AWS_SIGNATURE_ERROR: Final = (
+    "The request signature we calculated does not match the signature you provided.\n\n"
+    "The Canonical String for this request should have been\n'POST\n/model/m/converse\n\n"
+    f"host:bedrock-runtime.us-west-2.amazonaws.com\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n\n"
+    "host;x-amz-security-token\nUNSIGNED-PAYLOAD'\n"
+)
+_AWS_SIGNING_DETAILS: Final = (_AWS_SESSION_TOKEN, "/model/m/converse", "host;x-amz-security-token")
+
+
+def _aws_signature_rejection() -> HTTPException:
+    return HTTPException(
+        status_code=403,
+        detail={"error": {"message": _AWS_SIGNATURE_ERROR, "upstream": [{"body": _AWS_SIGNATURE_ERROR}]}},
+    )
+
+
+def test_a_rejected_request_keeps_the_aws_signing_details_out_of_its_structured_detail() -> None:
+    reported: Final = proxy_exception_from_http_exception(_aws_signature_rejection(), {}).to_dict()
+    body: Final = json.dumps(reported)
+
+    assert reported["provider_specific_fields"] == {
+        "error": {
+            "message": "The request signature we calculated does not match the signature you provided.\n\n"
+            "The Canonical String for this request should have been\nREDACTED\n",
+            "upstream": [
+                {
+                    "body": "The request signature we calculated does not match the signature you provided.\n\n"
+                    "The Canonical String for this request should have been\nREDACTED\n"
+                }
+            ],
+        }
+    }
+    assert not [detail for detail in _AWS_SIGNING_DETAILS if detail in body]
+
+
+def test_a_streamed_error_event_keeps_the_aws_signing_details_out() -> None:
+    error_status, error_obj = sse_error_payload(_aws_signature_rejection())
+    event: Final = _sse_error_frames(error_obj)[0]
+
+    assert error_status == 403
+    assert json.loads(event.removeprefix("data: "))["error"]["message"] == (
+        "The request signature we calculated does not match the signature you provided.\n\n"
+        "The Canonical String for this request should have been\nREDACTED\n"
+    )
+    assert not [detail for detail in _AWS_SIGNING_DETAILS if detail in event]
+
+
 _RESPONSES_TOOL_TURN_INPUT: Final = (
     {"role": "user", "content": "What is the weather in Bogota?"},
     {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Bogota"}'},

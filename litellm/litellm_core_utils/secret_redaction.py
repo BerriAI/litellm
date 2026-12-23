@@ -23,28 +23,34 @@ _AWS_ACCESS_KEY_ID: Final = (
     r"(?-i:(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\\u[0-9A-Fa-f]{4}))(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9]))"
 )
 _SIGV4_LINE_BREAK: Final = r"(?:\n|\\{1,2}n)"
-_SIGV4_SIGNED_HEADERS: Final = r"[a-z0-9-]+(?:;[a-z0-9-]+)*"
-_SIGV4_HASHED_PAYLOAD: Final = r"(?:[0-9a-f]{64}|UNSIGNED-PAYLOAD|STREAMING-[A-Z0-9-]+)"
 _SIGV4_CREDENTIAL_SCOPE: Final = r"[0-9]{8}/[a-z0-9-]+/[a-z0-9-]+/aws4_request"
+_SIGV4_TO_CLOSING_QUOTE: Final = rf"[^']*(?:'(?!{_SIGV4_LINE_BREAK}|\Z)[^']*)*'?"
+_SIGNING_ACCESS_KEY_ID: Final = r"(?-i:(?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9])"
 
 # What a SigV4 error echoes back about the credential that signed the call: the session token as the value of the
 # signed header or presigned query param (its name stays, as a canonical header line, a query param, a header line,
-# or a quoted dict or JSON key), the quoted canonical request (ending in its signed headers and payload hash) and
-# string to sign in a JSON service's message, and S3's token, canonical request, string to sign and signature
-# elements, hex dumps included
+# or a quoted dict or JSON key), the quoted canonical request and string to sign in a JSON service's message, from
+# their opening line to the quote AWS closes them with (one followed by a line break) or to the end of a cut-short
+# message, and S3's token, canonical request, string to sign and signature elements, hex dumps included
 _AWS_SIGV4_ECHOES: Final = (
     r"(?:(?<=x-amz-security-token[:=])|(?<=x-amz-security-token: )|(?<=x-amz-security-token['\"][:=]['\"])"
     r"|(?<=x-amz-security-token['\"][:=] ['\"]))[A-Za-z0-9+/=%]+",
-    rf"'(?:GET|HEAD|POST|PUT|PATCH|DELETE){_SIGV4_LINE_BREAK}/[^']*{_SIGV4_LINE_BREAK}{_SIGV4_SIGNED_HEADERS}"
-    rf"{_SIGV4_LINE_BREAK}{_SIGV4_HASHED_PAYLOAD}\\{{0,2}}'",
-    rf"'AWS4-HMAC-SHA256{_SIGV4_LINE_BREAK}[0-9]{{8}}T[0-9]{{6}}Z{_SIGV4_LINE_BREAK}{_SIGV4_CREDENTIAL_SCOPE}"
-    rf"{_SIGV4_LINE_BREAK}[0-9a-f]{{64}}\\{{0,2}}'",
+    rf"'(?:GET|HEAD|POST|PUT|PATCH|DELETE){_SIGV4_LINE_BREAK}/[^\s'\\]*{_SIGV4_LINE_BREAK}[^\s'\\]*"
+    rf"{_SIGV4_LINE_BREAK}[a-z0-9-]+:{_SIGV4_TO_CLOSING_QUOTE}",
+    rf"'AWS4-HMAC-SHA256{_SIGV4_LINE_BREAK}[0-9]{{8}}T[0-9]{{6}}Z{_SIGV4_LINE_BREAK}{_SIGV4_TO_CLOSING_QUOTE}",
     r"<Token-\d+>[^<]*</Token-\d+>",
     r"<CanonicalRequest(?:Bytes)?>[^<]*</CanonicalRequest(?:Bytes)?>",
     r"<StringToSign(?:Bytes)?>[^<]*</StringToSign(?:Bytes)?>",
     r"<SignatureProvided>[^<]*</SignatureProvided>",
 )
-_AWS_SIGV4_ECHO_RE: Final = re.compile("|".join((_AWS_ACCESS_KEY_ID, *_AWS_SIGV4_ECHOES)), re.IGNORECASE)
+# An access key id is an echo only in a credential scope or S3's AWSAccessKeyId element or field. Elsewhere in an
+# error a key-id-shaped value is a name the caller chose, such as a model or key alias, and stays
+_AWS_SIGNING_ACCESS_KEY_IDS: Final = (
+    rf"(?<=Credential=){_SIGNING_ACCESS_KEY_ID}(?=/{_SIGV4_CREDENTIAL_SCOPE})",
+    r"(?:(?<=<AWSAccessKeyId>)|(?<=AWSAccessKeyId['\"]:['\"])|(?<=AWSAccessKeyId['\"]: ['\"])"
+    rf"|(?<=AWSAccessKeyId\\\":\\\")|(?<=AWSAccessKeyId\\\": \\\")){_SIGNING_ACCESS_KEY_ID}",
+)
+_AWS_SIGV4_ECHO_RE: Final = re.compile("|".join((*_AWS_SIGNING_ACCESS_KEY_IDS, *_AWS_SIGV4_ECHOES)), re.IGNORECASE)
 _AWS_SIGV4_ECHO_BYTES_RE: Final = re.compile(_AWS_SIGV4_ECHO_RE.pattern.encode(), re.IGNORECASE)
 
 

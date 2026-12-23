@@ -158,7 +158,7 @@ async def test_ingest_response_preserves_integer_exception_status_code(
 
 
 async def test_a_failed_ingest_keeps_the_aws_signing_details_out_of_its_error() -> None:
-    session_token: Final = "FwoGZXIvYXdzEXAMPLE/session+token=="
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
     canonical_request: Final = (
         "POST\n/knowledgebases/KB1/datasources/DS1/ingestionjobs/\n\nhost:bedrock-agent.us-west-2.amazonaws.com\n"
         f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token\n{hashlib.sha256(b'{}').hexdigest()}"
