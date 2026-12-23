@@ -7185,15 +7185,15 @@ async def test_get_user_info_for_proxy_admin_strips_team_callback_config(
 async def test_get_user_key_counts_counts_every_listed_user_in_one_query():
     from litellm.proxy.management_endpoints.internal_user_endpoints import get_user_key_counts
 
-    prisma_client = MagicMock()
+    prisma_client: Final = MagicMock()
     prisma_client.db.litellm_verificationtoken.group_by = AsyncMock(
         return_value=[{"user_id": "has-keys", "_count": {"user_id": 3}}]
     )
 
-    counts = await get_user_key_counts(prisma_client, ["has-keys", "no-keys"])
+    counts: Final = await get_user_key_counts(prisma_client, ["has-keys", "no-keys"])
 
     assert counts == {"has-keys": 3, "no-keys": 0}
     assert prisma_client.db.litellm_verificationtoken.group_by.await_count == 1
-    where = prisma_client.db.litellm_verificationtoken.group_by.await_args.kwargs["where"]
+    where: Final = prisma_client.db.litellm_verificationtoken.group_by.await_args.kwargs["where"]
     assert where["user_id"] == {"in": ["has-keys", "no-keys"]}
     assert where["OR"] == [{"team_id": None}, {"team_id": {"not": "litellm-dashboard"}}]

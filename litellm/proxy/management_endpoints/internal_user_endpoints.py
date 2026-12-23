@@ -2613,6 +2613,7 @@ async def get_user_key_counts(
         await _verification_token_table(prisma_client).group_by(
             by=["user_id"],
             where={
+                # bounded-ok: the only caller passes one /user/list page, capped at 100 by the route
                 "user_id": {"in": user_ids},
                 "OR": [
                     {"team_id": None},
