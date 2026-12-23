@@ -56,6 +56,7 @@ describe("MCPDiscovery", () => {
     const registry = JSON.parse(
       readFileSync(resolve(testDirectory, "../../../../../../../proxy/mcp_registry.json"), "utf8"),
     ) as { servers: DiscoverableMCPServer[] };
+    const served = [...new Map(registry.servers.map((entry) => [entry.name, entry])).values()];
     const expectedLogos = [
       ["exa", "/ui/assets/logos/exa_ai.png"],
       ["tavily", "/ui/assets/logos/tavily.png"],
@@ -71,7 +72,7 @@ describe("MCPDiscovery", () => {
     setServerRootPath(root);
     vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({
       servers: expectedLogos.map(([name]) => {
-        const server = registry.servers.find((entry) => entry.name === name)!;
+        const server = served.find((entry) => entry.name === name)!;
         return server;
       }),
       categories: [],
@@ -80,7 +81,7 @@ describe("MCPDiscovery", () => {
     renderWithProviders(<MCPDiscovery {...defaultProps} />);
 
     for (const [name, source] of expectedLogos) {
-      const server = registry.servers.find((entry) => entry.name === name)!;
+      const server = served.find((entry) => entry.name === name)!;
       if (source.startsWith("/ui/")) {
         expect(existsSync(resolve(testDirectory, "../../../../../public", source.slice(4)))).toBe(true);
       }
@@ -154,6 +155,19 @@ describe("MCPDiscovery", () => {
     render(<MCPDiscovery {...defaultProps} onSelectServer={onSelectServer} />);
 
     await userEvent.click(await screen.findByText("GitHub"));
+
+    expect(onSelectServer).toHaveBeenCalledWith(githubServer);
+  });
+
+  it("lets a keyboard user reach a server row and pick it", async () => {
+    const onSelectServer = vi.fn();
+    const user = userEvent.setup();
+    render(<MCPDiscovery {...defaultProps} onSelectServer={onSelectServer} />);
+    const row = await screen.findByRole("button", { name: "GitHub" });
+
+    for (let presses = 0; presses < 20 && document.activeElement !== row; presses += 1) await user.tab();
+    expect(row).toHaveFocus();
+    await user.keyboard("{Enter}");
 
     expect(onSelectServer).toHaveBeenCalledWith(githubServer);
   });

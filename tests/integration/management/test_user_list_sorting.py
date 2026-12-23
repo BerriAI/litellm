@@ -84,6 +84,51 @@ def test_user_list_sorts_all_pages(field: str, direction: str, gateway: Gateway,
     assert tuple(user["user_id"] for user in chain.from_iterable(page.json()["users"] for page in pages)) == expected
 
 
+@pytest.mark.parametrize("sort", ({}, {"sort_by": "status"}, {"sort_by": "key_count"}))
+def test_user_list_search_matches_user_alias(sort: dict[str, str], gateway: Gateway, scenario: Scenario) -> None:
+    marker: Final = uuid4().hex
+    matched: Final = scenario.user(user_role="internal_user", user_alias=f"Alias {marker.upper()} Person")
+    scenario.user(user_role="internal_user", user_alias="Alias Other Person")
+    response: Final = gateway.get("/user/list", {"search": marker, **sort})
+    assert response["total"] == 1
+    assert [user["user_id"] for user in response["users"]] == [matched]
+
+
+@pytest.mark.parametrize("field", ("spend", "user_role", "user_alias", "user_email", "created_at", None))
+@pytest.mark.parametrize("direction", ("asc", "desc"))
+def test_user_list_pages_tied_sort_values_by_user_id(
+    field: str | None, direction: str, gateway: Gateway, scenario: Scenario
+) -> None:
+    prefix: Final = f"sort-tie-{uuid4().hex}"
+    ids: Final = tuple(
+        scenario.user(user_id=f"{prefix}-{index}", user_role="internal_user", user_alias="Tied Alias")
+        for index in (4, 2, 5, 1, 3, 0)
+    )
+    write_rows(
+        "UPDATE \"LiteLLM_UserTable\" SET created_at = timestamp '2030-01-01', user_email = NULL "
+        "WHERE user_id LIKE %s",
+        (f"{prefix}-%",),
+    )
+    pages: Final = tuple(
+        gateway.request(
+            "GET",
+            "/user/list",
+            params={
+                "search": prefix,
+                **({"sort_by": field} if field is not None else {}),
+                "sort_order": direction,
+                "page_size": "2",
+                "page": str(page),
+            },
+        )
+        for page in (1, 2, 3)
+    )
+    assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
+    assert tuple(user["user_id"] for user in chain.from_iterable(page.json()["users"] for page in pages)) == tuple(
+        sorted(ids)
+    )
+
+
 @pytest.mark.parametrize("field", ("status", "key_count"))
 def test_computed_user_sorts_preserve_filters(field: str, gateway: Gateway, scenario: Scenario) -> None:
     team: Final = scenario.team()

@@ -598,6 +598,7 @@ describe("ModelInfoView", () => {
     render(<ModelInfoView {...DEFAULT_ADMIN_PROPS} />, { wrapper });
 
     await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    await user.click(screen.getByRole("switch", { name: "Custom pricing" }));
     const costInput = screen.getByPlaceholderText("Enter input cost") as HTMLInputElement;
     await user.clear(costInput);
     await user.type(costInput, "5");
@@ -1809,6 +1810,8 @@ describe("ModelInfoView", () => {
       expect(await screen.findByRole("button", { name: /edit settings/i })).toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: /edit settings/i }));
       expect(await screen.findByRole("button", { name: /save changes/i })).toBeInTheDocument();
+      const customPricing = screen.getByRole("switch", { name: "Custom pricing" });
+      if (customPricing.getAttribute("aria-checked") !== "true") await user.click(customPricing);
     };
 
     const openSelect = async (user: ReturnType<typeof userEvent.setup>, triggerText: string) => {
@@ -1993,17 +1996,131 @@ describe("ModelInfoView", () => {
       expect(payload.litellm_params.tags).toEqual(["production_tag"]);
     });
 
-    it("sends the edited model info JSON", async () => {
+    it("saves a price typed into the Model Info box without the keys that mark a /model/info response", async () => {
       const user = userEvent.setup();
       await enterEditMode(user);
 
-      const modelInfo = screen.getByPlaceholderText('{"gpt-4": 100, "claude-v1": 200}');
-      await user.clear(modelInfo);
-      await user.paste('{"id":"123","team_id":"team-7"}');
+      fireEvent.change(screen.getByRole("textbox", { name: "Model Info" }), {
+        target: {
+          value: JSON.stringify({
+            id: "123",
+            key: "gpt-4",
+            pricing_overrides: [],
+            output_cost_per_token: 0.000026,
+          }),
+        },
+      });
+      const payload = await save(user);
+
+      expect(payload.model_info).toMatchObject({ id: "123", output_cost_per_token: 0.000026 });
+      expect(payload.model_info).not.toHaveProperty("key");
+      expect(payload.model_info).not.toHaveProperty("pricing_overrides");
+    });
+
+    it("saves a price typed in the Model Info box together with one set in the pricing boxes", async () => {
+      const user = userEvent.setup();
+      await enterEditMode(user);
+      fireEvent.change(screen.getByPlaceholderText("Enter input cost"), { target: { value: "9" } });
+      fireEvent.change(screen.getByRole("textbox", { name: "Model Info" }), {
+        target: { value: JSON.stringify({ id: "123", output_cost_per_token: 0.000026 }) },
+      });
+      const payload = await save(user);
+
+      expect(payload.litellm_params.input_cost_per_token).toBeCloseTo(0.000009);
+      expect(payload.model_info.output_cost_per_token).toBe(0.000026);
+      expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token");
+    });
+
+    it("removes a custom price from the LiteLLM params when it is deleted from the Model Info box", async () => {
+      const customPriced = {
+        ...defaultModelData,
+        litellm_params: { ...defaultModelData.litellm_params, output_cost_per_token: 0.00003 },
+        model_info: {
+          ...defaultModelData.model_info,
+          output_cost_per_token: 0.00003,
+          pricing_overrides: ["output_cost_per_token"],
+        },
+      };
+      mockUseModelsInfo.mockReturnValue({ data: { data: [customPriced] }, isLoading: false, error: null });
+      const user = userEvent.setup();
+      await enterEditMode(user);
+
+      fireEvent.change(screen.getByRole("textbox", { name: "Model Info" }), {
+        target: { value: JSON.stringify({ id: "123" }) },
+      });
+      const payload = await save(user);
+
+      expect(payload.litellm_params_to_remove).toContain("output_cost_per_token");
+      expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token");
+      expect(payload.model_info).not.toHaveProperty("output_cost_per_token");
+    });
+
+    it("removes the custom prices and sends none when Custom pricing is turned off", async () => {
+      const customPriced = {
+        ...defaultModelData,
+        litellm_params: {
+          ...defaultModelData.litellm_params,
+          input_cost_per_token: 0.000004,
+          output_cost_per_token_above_272k_tokens: 0.00003,
+        },
+        model_info: {
+          ...defaultModelData.model_info,
+          pricing_overrides: ["input_cost_per_token", "output_cost_per_token_above_272k_tokens"],
+        },
+      };
+      mockUseModelsInfo.mockReturnValue({ data: { data: [customPriced] }, isLoading: false, error: null });
+      const user = userEvent.setup();
+      await enterEditMode(user);
+      fireEvent.change(screen.getByPlaceholderText("Enter input cost"), { target: { value: "9" } });
+
+      await user.click(screen.getByRole("switch", { name: "Custom pricing" }));
+      expect(screen.queryByPlaceholderText("Enter input cost")).not.toBeInTheDocument();
+      const payload = await save(user);
+
+      expect([...payload.litellm_params_to_remove].sort()).toEqual([
+        "input_cost_per_token",
+        "output_cost_per_token_above_272k_tokens",
+      ]);
+      expect(payload.litellm_params).not.toHaveProperty("input_cost_per_token");
+      expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token_above_272k_tokens");
+    });
+
+    it("saves with Custom pricing turned off even when a hidden price box held a negative value", async () => {
+      const customPriced = {
+        ...defaultModelData,
+        litellm_params: { ...defaultModelData.litellm_params, input_cost_per_token: 0.000004 },
+        model_info: { ...defaultModelData.model_info, pricing_overrides: ["input_cost_per_token"] },
+      };
+      mockUseModelsInfo.mockReturnValue({ data: { data: [customPriced] }, isLoading: false, error: null });
+      const user = userEvent.setup();
+      await enterEditMode(user);
+      fireEvent.change(screen.getByPlaceholderText("Enter input cost"), { target: { value: "-1" } });
+      await user.click(screen.getByRole("switch", { name: "Custom pricing" }));
+      const payload = await save(user);
+
+      expect(payload.litellm_params_to_remove).toEqual(["input_cost_per_token"]);
+    });
+
+    it("saves an edited long context price under its own LiteLLM param", async () => {
+      const tiered = {
+        ...defaultModelData,
+        model_info: {
+          ...defaultModelData.model_info,
+          input_cost_per_token_above_272k_tokens: 0.000005,
+          output_cost_per_token_above_272k_tokens: 0.0000225,
+        },
+      };
+      mockUseModelsInfo.mockReturnValue({ data: { data: [tiered] }, isLoading: false, error: null });
+      const user = userEvent.setup();
+      await enterEditMode(user);
+      fireEvent.change(screen.getByLabelText("Input Cost above 272k tokens (per 1M tokens)"), {
+        target: { value: "6" },
+      });
 
       const payload = await save(user);
 
-      expect(payload.model_info).toMatchObject({ team_id: "team-7" });
+      expect(payload.litellm_params.input_cost_per_token_above_272k_tokens).toBe(6 / 1_000_000);
+      expect(payload.litellm_params).not.toHaveProperty("output_cost_per_token_above_272k_tokens");
     });
 
     it("sends the team picked in the Team ID selector", async () => {
@@ -2312,7 +2429,7 @@ describe("ModelInfoView", () => {
 
         expect(screen.queryByRole("button", { name: /add injection point/i })).not.toBeInTheDocument();
 
-        await user.click(screen.getByRole("switch"));
+        await user.click(screen.getByRole("switch", { name: /cache control/i }));
 
         expect(await screen.findByRole("button", { name: /add injection point/i })).toBeInTheDocument();
       });
@@ -2331,7 +2448,7 @@ describe("ModelInfoView", () => {
         const user = userEvent.setup();
         await enterEditMode(user);
 
-        await user.click(screen.getByRole("switch"));
+        await user.click(screen.getByRole("switch", { name: /cache control/i }));
         const payload = await save(user);
 
         expect(payload.litellm_params.cache_control_injection_points).toBeNull();
@@ -2412,7 +2529,7 @@ describe("ModelInfoView", () => {
       expect(payload.litellm_params.cache_read_input_token_cost).toBeNull();
     });
 
-    it("keeps a stored cache read cost when only the input cost changes", async () => {
+    it("leaves a stored cache read cost untouched in the patch when only the input cost changes", async () => {
       const withCacheRead = {
         ...defaultModelData,
         litellm_params: { ...defaultModelData.litellm_params, cache_read_input_token_cost: 0.000001 },
@@ -2425,7 +2542,8 @@ describe("ModelInfoView", () => {
       const payload = await save(user);
 
       expect(payload.litellm_params.input_cost_per_token).toBe(0.000002);
-      expect(payload.litellm_params.cache_read_input_token_cost).toBe(0.000001);
+      expect(payload.litellm_params).not.toHaveProperty("cache_read_input_token_cost");
+      expect(payload).not.toHaveProperty("litellm_params_to_remove");
     });
 
     it.fails(

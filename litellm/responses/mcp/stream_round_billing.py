@@ -303,7 +303,7 @@ class StreamedRoundBilling:
 
     def _dispatch(self, row: _RoundRow, billed: _BilledRounds, logger: LiteLLMLoggingObj) -> BilledRoundsDispatch:
         dispatch: Final = self._log_success(_SuccessLog(logger, row, billed.chat_usage))
-        return BilledRoundsDispatch(dispatch, billed.spend)
+        return BilledRoundsDispatch(dispatch, billed.spend, earlier_rounds_only=logger is not self._logging_obj)
 
     @staticmethod
     async def _log_success(success: _SuccessLog) -> None:

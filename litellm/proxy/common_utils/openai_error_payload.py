@@ -2,33 +2,39 @@
 ``type`` is a required string and ``param`` is nullable, neither of which the literal
 string ``"None"`` satisfies."""
 
-import json
 import re
 import sys
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal, Protocol
 
 from fastapi import HTTPException, status
 from pydantic import TypeAdapter
+from typing_extensions import TypeIs  # noqa: TID251  # narrows the .headers a callback set freely
 
-from litellm._logging import (
-    redact_internal_details_from_client_fields,
-    redact_internal_details_from_client_message,
-)
+from litellm._logging import redact_internal_details_from_client_message
 from litellm.constants import (
     CREDENTIAL_HEADER_NAMES,
-    PROVIDER_ERROR_BODY_ATTRIBUTE,
     STRINGIFIED_NONE,
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
-from litellm.litellm_core_utils.core_helpers import error_status_code, http_error_status
+from litellm.exceptions import LITELLM_EXCEPTION_TYPES
+from litellm.litellm_core_utils.attribute_shapes import has_attributes
+from litellm.litellm_core_utils.core_helpers import error_status_code
+from litellm.litellm_core_utils.provider_error_fields import (
+    redacted_provider_specific_fields as _redacted_provider_specific_fields,
+)
+from litellm.litellm_core_utils.provider_error_fields import (
+    relayed_provider_specific_fields,
+)
 from litellm.llms.openai.common_utils import CreatedResource, create_may_already_exist
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, exception_chain
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_has_admin_view
 
 LITELLM_CALL_ID_HEADER: Final = "x-litellm-call-id"
+redacted_provider_specific_fields: Final = _redacted_provider_specific_fields
 SHOULD_RETRY_HEADER: Final = "x-should-retry"
 _SERVER_IS_OVERLOADED_CODE: Final = "server_is_overloaded"
 
@@ -44,8 +50,6 @@ _AUTH_FAILURE_STATUS_CODES: Final = frozenset({status.HTTP_401_UNAUTHORIZED, sta
 
 _ERROR_BODY: Final = TypeAdapter(dict[str, object])
 
-_NO_PROVIDER_SPECIFIC_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
-
 _OPENAI_ERROR_TYPE_SHAPE: Final = re.compile(r"[a-z][a-z0-9_]*")
 
 _HTTP_FIELD_NAME: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -53,10 +57,6 @@ _HTTP_FIELD_NAME: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _HTTP_FIELD_VALUE: Final = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
 
 _UNRELAYABLE_HEADER_NAMES: Final = UNSAFE_PROXY_RESPONSE_HEADERS | CREDENTIAL_HEADER_NAMES
-
-_OPENAI_ERROR_OBJECT_FIELDS: Final = frozenset(
-    {"object", "message", "type", "param", "code", "provider_specific_fields"}
-)
 
 _FAILOVER_SQLSTATES: Final = frozenset({"25006", "57P01", "57P02", "57P03"})
 
@@ -104,9 +104,13 @@ def openai_error_type(exc: object, status_code: int) -> str:
     or a backend's own class name such as vLLM's ``BadRequestError``, falls back to the type its
     status code stands for."""
     carried: Final = _relayable_text(attribute_of(exc, "type"))
-    if _OPENAI_ERROR_TYPE_SHAPE.fullmatch(carried):
+    if is_error_kind(carried):
         return carried
     return openai_error_type_for_status(status_code)
+
+
+def is_error_kind(text: str) -> bool:
+    return _OPENAI_ERROR_TYPE_SHAPE.fullmatch(text) is not None
 
 
 def openai_error_type_for_status(status_code: int) -> str:
@@ -124,65 +128,18 @@ def openai_error_param(exc: object) -> str | None:
     return _relayable_text(attribute_of(exc, "param")) or None
 
 
+def detail_error_param(detail: object) -> str | None:
+    match detail:
+        case {"param": str() as param}:
+            return _relayable_text(param) or None
+        case _:
+            return None
+
+
 def _relayable_text(carried: object) -> str:
     if not isinstance(carried, str) or carried == STRINGIFIED_NONE:
         return ""
     return redact_internal_details_from_client_message(carried).strip()
-
-
-def relayed_provider_specific_fields(
-    exc: object,
-) -> dict[str, object] | None:  # mutable-ok: ProxyException.provider_specific_fields is a dict
-    carried: Final = attribute_of(exc, "provider_specific_fields")
-    relayed: Final = {
-        **_error_body_provider_specific_fields(exc),
-        **(_ERROR_BODY.validate_python(carried) if isinstance(carried, dict) else {}),
-    }
-    return redacted_provider_specific_fields(relayed) if relayed else None
-
-
-def redacted_provider_specific_fields(
-    carried: object,
-) -> dict[str, object] | None:  # mutable-ok: ProxyException.provider_specific_fields is a dict
-    if not isinstance(carried, dict):
-        return None
-    redacted: Final = _ERROR_BODY.validate_python(
-        redact_internal_details_from_client_fields(_ERROR_BODY.validate_python(carried))
-    )
-    return redacted if _is_json_compliant(redacted) else None
-
-
-def _error_body_provider_specific_fields(exc: object) -> Mapping[str, object]:
-    body: Final = attribute_of(exc, "body")
-    carried: Final = body if isinstance(body, dict) else attribute_of(exc, PROVIDER_ERROR_BODY_ATTRIBUTE)
-    if not isinstance(carried, dict):
-        return _NO_PROVIDER_SPECIFIC_FIELDS
-    error_object: Final = _ERROR_BODY.validate_python(carried)
-    declared: Final = error_object.get("provider_specific_fields")
-    if isinstance(declared, dict):
-        return _ERROR_BODY.validate_python(declared)
-    return _openai_error_object_extras(error_object)
-
-
-def _is_json_compliant(fields: Mapping[str, object]) -> bool:
-    try:
-        _ = json.dumps(fields, allow_nan=False)
-    except (TypeError, ValueError, RecursionError):
-        return False
-    return True
-
-
-def _openai_error_object_extras(error_object: Mapping[str, object]) -> Mapping[str, object]:
-    relayable: Final = error_object.keys() if isinstance(error_object.get("message"), str) else {"code"}
-    return MappingProxyType(
-        {key: value for key, value in error_object.items() if key in relayable and _is_provider_specific(key, value)}
-    )
-
-
-def _is_provider_specific(key: str, value: object) -> bool:
-    if key == "code":
-        return value not in (None, "") and http_error_status(value) is None
-    return key not in _OPENAI_ERROR_OBJECT_FIELDS
 
 
 def proxy_exception_for(exc: Exception, default_status_code: int) -> ProxyException:
@@ -257,10 +214,15 @@ def route_failure_proxy_exception(
         type=_route_failure_error_type(exc, raised_status, answered_status),
         param=openai_error_param(exc),
         headers=under_caller_headers(relayable_raised_headers(exc), headers or {}),
-        openai_code=openai_code,
+        openai_code=openai_code if openai_code is not None else _carried_openai_code(exc),
         code=answered_status,
         provider_specific_fields=relayed_provider_specific_fields(exc),
     )
+
+
+def _carried_openai_code(exc: Exception) -> str | None:
+    carried: Final = getattr(exc, "code", None)
+    return carried if isinstance(carried, str) else None
 
 
 def _route_failure_error_type(exc: Exception, raised_status: int, answered_status: int) -> str:
@@ -300,10 +262,34 @@ class ProxyHeadersHTTPException(HTTPException):
     pass
 
 
+_LITELLM_EXCEPTIONS: Final = tuple(LITELLM_EXCEPTION_TYPES)
+
+
+class _CarriesRaisedHeaders(Protocol):
+    @property
+    def headers(self) -> object: ...
+
+
 def relayable_raised_headers(exc: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
-    if not isinstance(exc, HTTPException) or not exc.headers:
+    if isinstance(exc, (HTTPException, ProxyException)):
+        return relayable_headers(exc.headers) if exc.headers else {}
+    if not isinstance(exc, _LITELLM_EXCEPTIONS) or not has_attributes(exc, _CarriesRaisedHeaders, "headers"):
         return {}
-    return relayable_headers(exc.headers)
+    return {
+        name: value
+        for name, value in relayable_headers(_string_named(exc.headers)).items()
+        if name.lower() != LITELLM_CALL_ID_HEADER
+    }
+
+
+def _string_named(headers: object) -> dict[str, object]:  # mutable-ok: fed to relayable_headers
+    if not _is_mapping(headers):
+        return {}
+    return {name: value for name, value in headers.items() if isinstance(name, str)}
+
+
+def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:  # guard-ok: a callback sets .headers freely
+    return isinstance(value, Mapping)
 
 
 def relayable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
@@ -379,14 +365,68 @@ _CREATE_MAY_EXIST_NOTICES: Final[Mapping[CreatedResource, str]] = MappingProxyTy
     }
 )
 
+_UNLISTED_CREATE_NOTICES: Final[Mapping[tuple[Literal["file", "batch"], Literal["user", "admin"]], str]] = (
+    MappingProxyType(
+        {
+            ("file", "user"): (
+                "The provider may already have created this file, but LiteLLM has no record of it, "
+                "so it will not show in your file list. Send it again to get a file id you can use"
+            ),
+            ("batch", "user"): (
+                "The provider may already have created this batch, but LiteLLM has no record of it, "
+                "so it will not show in your batch list and you cannot cancel it here. "
+                "Ask your LiteLLM admin to look for it at the provider before you send it again, "
+                "since a second send may run it twice"
+            ),
+            ("file", "admin"): (
+                "The provider may already have created this file, but LiteLLM has no record of it, "
+                "so your file list here may not show it. Check the provider's own file list before you send it again"
+            ),
+            ("batch", "admin"): (
+                "The provider may already have created this batch, but LiteLLM has no record of it, "
+                "so it will not show in your batch list. Look for it at the provider before you send it again, "
+                "since a second send may run it twice"
+            ),
+        }
+    )
+)
+
+
+def _unlisted_reader(
+    managed_files_hook: object | None, user_api_key_dict: UserAPIKeyAuth
+) -> Literal["user", "admin"] | None:
+    if managed_files_hook is None:
+        return None
+    if user_api_key_has_admin_view(user_api_key_dict):
+        return "admin"
+    return "user"
+
 
 def with_notice_when_the_create_may_exist(
     exc: ProxyException, error: BaseException, created: CreatedResource
 ) -> ProxyException:
+    return _with_create_notice(exc, error, _CREATE_MAY_EXIST_NOTICES[created])
+
+
+def with_notice_when_the_file_or_batch_create_may_exist(
+    exc: ProxyException,
+    error: BaseException,
+    created: Literal["file", "batch"],
+    managed_files_hook: object | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> ProxyException:
+    reader: Final = _unlisted_reader(managed_files_hook, user_api_key_dict)
+    notice: Final = (
+        _CREATE_MAY_EXIST_NOTICES[created] if reader is None else _UNLISTED_CREATE_NOTICES[(created, reader)]
+    )
+    return _with_create_notice(exc, error, notice)
+
+
+def _with_create_notice(exc: ProxyException, error: BaseException, notice: str) -> ProxyException:
     if not create_may_already_exist(error):
         return exc
     return ProxyException(
-        message=f"{exc.message}\n\n{_CREATE_MAY_EXIST_NOTICES[created]}",
+        message=f"{exc.message}\n\n{notice}",
         type=exc.type,
         param=exc.param,
         code=exc.code,
