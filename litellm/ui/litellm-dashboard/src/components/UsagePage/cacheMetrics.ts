@@ -56,35 +56,29 @@ export const aggregateCacheHitRate = (entries: readonly CacheMetricInput[]): num
 };
 
 export const buildDailyCacheHitRateSeries = (dailyData: readonly DailyCacheMetricEntry[]): DailyCacheHitRatePoint[] => {
-  const buckets = dailyData.reduce<
-    Record<string, { cache_read_input_tokens: number; cache_creation_input_tokens: number; prompt_tokens: number }>
-  >((acc, entry) => {
-    const existing = acc[entry.date] ?? {
-      cache_read_input_tokens: 0,
-      cache_creation_input_tokens: 0,
-      prompt_tokens: 0,
-    };
-    return {
-      ...acc,
-      [entry.date]: {
-        cache_read_input_tokens:
-          existing.cache_read_input_tokens + nonNegativeTokens(entry.metrics.cache_read_input_tokens),
-        cache_creation_input_tokens:
-          existing.cache_creation_input_tokens + nonNegativeTokens(entry.metrics.cache_creation_input_tokens),
-        prompt_tokens: existing.prompt_tokens + nonNegativeTokens(entry.metrics.prompt_tokens),
-      },
-    };
-  }, {});
+  const sorted = [...dailyData].sort((a, b) => a.date.localeCompare(b.date));
+  const startIndices = sorted.flatMap((entry, index) =>
+    index === 0 || sorted[index - 1].date !== entry.date ? [index] : [],
+  );
 
-  return Object.entries(buckets)
-    .sort(([dateA], [dateB]) => dateA.localeCompare(dateB))
-    .map(([date, totals]) => ({
-      date,
+  return startIndices.map((start, idx) => {
+    const end = startIndices[idx + 1] ?? sorted.length;
+    const totals = sorted.slice(start, end).reduce(
+      (acc, entry) => ({
+        cache_read_input_tokens: acc.cache_read_input_tokens + nonNegativeTokens(entry.metrics.cache_read_input_tokens),
+        cache_creation_input_tokens:
+          acc.cache_creation_input_tokens + nonNegativeTokens(entry.metrics.cache_creation_input_tokens),
+        prompt_tokens: acc.prompt_tokens + nonNegativeTokens(entry.metrics.prompt_tokens),
+      }),
+      { cache_read_input_tokens: 0, cache_creation_input_tokens: 0, prompt_tokens: 0 },
+    );
+
+    return {
+      date: sorted[start].date,
       cache_hit_rate: calculateCacheHitRate(totals.cache_read_input_tokens, totals.prompt_tokens),
-      cache_read_input_tokens: totals.cache_read_input_tokens,
-      cache_creation_input_tokens: totals.cache_creation_input_tokens,
-      prompt_tokens: totals.prompt_tokens,
-    }));
+      ...totals,
+    };
+  });
 };
 
 export const formatCacheHitRate = (rate: number | null | undefined, noDataLabel = "No data"): string => {

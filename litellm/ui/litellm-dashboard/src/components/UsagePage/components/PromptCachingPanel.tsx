@@ -1,4 +1,4 @@
-import React, { type ReactNode, useState } from "react";
+import React, { type ReactNode, useMemo, useState } from "react";
 import { Database } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
@@ -94,11 +94,14 @@ export const CacheHitRateTooltip = ({ active, payload, label }: ChartTooltipProp
 export const PromptCachingPanel = ({ metrics }: { metrics: ModelActivityData }) => {
   const { t } = useTranslation();
   const [cacheView, setCacheView] = useState<CacheViewMode>("tokens");
-  const dailyHitRateSeries = buildDailyCacheHitRateSeries(metrics.daily_data);
-  const overallHitRate =
-    metrics.daily_data.length > 0
-      ? aggregateCacheHitRate(metrics.daily_data.map((day) => day.metrics))
-      : calculateCacheHitRate(metrics.total_cache_read_input_tokens, metrics.prompt_tokens);
+  const dailyHitRateSeries = useMemo(() => buildDailyCacheHitRateSeries(metrics.daily_data), [metrics.daily_data]);
+  const overallHitRate = useMemo(
+    () =>
+      metrics.daily_data.length > 0
+        ? aggregateCacheHitRate(metrics.daily_data.map((day) => day.metrics))
+        : calculateCacheHitRate(metrics.total_cache_read_input_tokens, metrics.prompt_tokens),
+    [metrics.daily_data, metrics.prompt_tokens, metrics.total_cache_read_input_tokens],
+  );
   const hasHitRateData = dailyHitRateSeries.some((point) => point.cache_hit_rate !== null);
   const noDataLabel = t("activityMetrics.panels.cacheHitRateNoData");
   const viewOptions: readonly { value: CacheViewMode; label: string }[] = [
