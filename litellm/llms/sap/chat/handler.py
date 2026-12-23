@@ -9,7 +9,7 @@ import httpx
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_get, set_item, subscript
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.openai import OpenAIChatCompletionChunk
 
 from ...custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -255,9 +255,4 @@ class AsyncSAPStreamIterator:
 # LLM handler
 # -------------------------------
 class GenAIHubOrchestration(BaseLLMHTTPHandler):
-    def _add_stream_param_to_request_body(self, data: dict, provider_config: BaseConfig, fake_stream: bool):
-        if data.get("config", {}).get("stream", None) is not None:
-            data["config"]["stream"]["enabled"] = True
-        else:
-            data["config"]["stream"] = {"enabled": True}
-        return data
+    pass

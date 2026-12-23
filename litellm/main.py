@@ -435,6 +435,7 @@ openai_audio_transcriptions: Final = OpenAIAudioTranscription()
 nvidia_riva_audio_transcriptions: Final = NvidiaRivaAudioTranscription()
 openai_image_variations = OpenAIImageVariationsHandler()
 groq_chat_completions: Final = GroqChatCompletion()
+# FIXME: unused since chat moved to the shared path, kept importable until the migration's final PR
 sap_gen_ai_hub_chat_completions: Final = GenAIHubOrchestration()
 sap_gen_ai_hub_emb: Final = GenAIHubOrchestration()
 azure_ai_embedding: Final = AzureAIEmbedding()
@@ -462,6 +463,7 @@ vertex_model_garden_chat_completion: Final = VertexAIModelGardenModels()
 # vertex_text_to_speech is now replaced by VertexAITextToSpeechConfig
 gdc_transformation: Final = GDCGeminiConfig()
 sagemaker_llm: Final = SagemakerLLM()
+# FIXME: unused since chat moved to the shared path, kept importable until the migration's final PR
 watsonx_chat_completion: Final = WatsonXChatHandler()
 openai_like_embedding: Final = OpenAILikeEmbeddingHandler()
 openai_like_chat_completion: Final = OpenAILikeChatHandler()
@@ -2147,11 +2149,17 @@ _PROVIDERS_WITHOUT_SHARED_SESSION: Final = frozenset(
         "compactifai",
         "databricks",
         "bytez",
+        "watsonx",
+        "maritalk",
+        "amazon_nova",
     }
 )
 _PROVIDERS_WITHOUT_CALLER_CLIENT: Final = frozenset(
-    {"anthropic_text", "cohere_chat", "triton", "cloudflare", "gradient_ai"}
+    {"anthropic_text", "cohere_chat", "triton", "cloudflare", "gradient_ai", "maritalk", "amazon_nova"}
 )
+# FIXME: these providers' dispatch functions never passed `acompletion` on, so `acompletion()` sends their calls
+# with the sync client and their async streams fail on the first chunk
+_PROVIDERS_CALLED_SYNC_ONLY: Final = frozenset({"maritalk", "amazon_nova"})
 _PROVIDERS_LOGGING_FAILED_CALLS: Final = frozenset(
     {"deepseek", "together_ai", "heroku", "ragflow", "scaledown", "xai", "fireworks_ai", "gigachat", "databricks"}
 )
@@ -2183,7 +2191,7 @@ def _complete_with_provider_config(ctx: CompletionDispatchContext) -> _Completio
             model_response=ctx.model_response,
             api_key=target.api_key,
             api_base=target.api_base,
-            acompletion=ctx.acompletion,
+            acompletion=ctx.acompletion and provider not in _PROVIDERS_CALLED_SYNC_ONLY,
             logging_obj=ctx.logging,
             optional_params=target.optional_params,
             litellm_params=target.litellm_params,
@@ -2464,52 +2472,6 @@ def _complete_text_completion_openai(
             additional_args={"headers": headers},
         )
     return _response  # pyright: ignore[reportReturnType]  # provider SDK return type is broader than the dispatch contract
-
-
-def _complete_sap(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base: Final = ctx.api_base
-    api_key: Final = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    headers = headers or litellm.headers
-    ## LOAD CONFIG - if set
-    config: Final = litellm.GenAIHubOrchestrationConfig.get_config()
-    for k, v in _provider_config_items(config):
-        if (
-            k not in optional_params
-        ):  # completion(top_k=3) > openai_config(top_k=3) <- allows for dynamic variables to be passed in
-            optional_params[k] = v
-
-    return sap_gen_ai_hub_chat_completions.completion(
-        model=model,
-        messages=messages,
-        headers=headers,
-        model_response=model_response,
-        acompletion=acompletion,
-        logging_obj=logging,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        timeout=timeout,
-        shared_session=shared_session,
-        client=client,
-        custom_llm_provider=custom_llm_provider,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        api_base=api_base,
-        stream=stream,
-    )
 
 
 def _complete_aiohttp_openai(
@@ -3099,77 +3061,6 @@ def _complete_aleph_alpha(ctx: CompletionDispatchContext) -> _CompletionDispatch
             logging_obj=logging,
         )
     return model_response  # pyright: ignore[reportReturnType]  # provider SDK return type is broader than the dispatch contract
-
-
-def _complete_maritalk(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    api_base = ctx.api_base
-    api_key: Final = ctx.api_key
-    custom_prompt_dict: Final = ctx.custom_prompt_dict
-    litellm_params: Final = ctx.litellm_params
-    logger_fn: Final = ctx.logger_fn
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    timeout: Final = ctx.timeout
-
-    maritalk_key: Final = api_key or litellm.maritalk_key or get_secret("MARITALK_API_KEY") or litellm.api_key
-
-    api_base = api_base or litellm.api_base or get_secret("MARITALK_API_BASE") or "https://chat.maritaca.ai/api"
-
-    return openai_like_chat_completion.completion(
-        model=model,
-        messages=messages,
-        api_base=api_base,
-        model_response=model_response,
-        print_verbose=print_verbose,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        logger_fn=logger_fn,
-        encoding=_get_encoding(),
-        api_key=maritalk_key,
-        logging_obj=logging,
-        timeout=timeout,
-        custom_llm_provider="maritalk",
-        custom_prompt_dict=custom_prompt_dict,
-    )
-
-
-def _complete_amazon_nova(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    custom_prompt_dict: Final = ctx.custom_prompt_dict
-    litellm_params: Final = ctx.litellm_params
-    logger_fn: Final = ctx.logger_fn
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    timeout: Final = ctx.timeout
-
-    api_key = api_key or litellm.amazon_nova_api_key or get_secret_str("AMAZON_NOVA_API_KEY") or litellm.api_key
-    api_base = (
-        api_base or litellm.api_base or get_secret_str("AMAZON_NOVA_API_BASE") or "https://api.nova.amazon.com/v1"
-    )
-    return openai_like_chat_completion.completion(
-        model=model,
-        messages=messages,
-        api_base=api_base,
-        model_response=model_response,
-        print_verbose=print_verbose,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        logger_fn=logger_fn,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,
-        timeout=timeout,
-        custom_llm_provider=custom_llm_provider,
-        custom_prompt_dict=custom_prompt_dict,
-    )
 
 
 def _complete_oobabooga(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
@@ -4032,43 +3923,6 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
     return response
 
 
-def _complete_watsonx(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base: Final = ctx.api_base
-    api_key: Final = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_prompt_dict: Final = ctx.custom_prompt_dict
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logger_fn: Final = ctx.logger_fn
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    timeout: Final = ctx.timeout
-
-    return watsonx_chat_completion.completion(
-        model=model,
-        messages=messages,
-        headers=headers,
-        model_response=model_response,
-        print_verbose=print_verbose,
-        api_key=api_key,
-        api_base=api_base,
-        acompletion=acompletion,
-        logging_obj=logging,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        logger_fn=logger_fn,
-        timeout=timeout,
-        custom_prompt_dict=custom_prompt_dict,
-        client=client,  # pass AsyncOpenAI, OpenAI client
-        encoding=_get_encoding(),
-        custom_llm_provider="watsonx",
-    )
-
-
 def _complete_vllm(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     custom_prompt_dict = ctx.custom_prompt_dict
     litellm_params: Final = ctx.litellm_params
@@ -4686,7 +4540,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "bedrock_mantle": _complete_with_provider_config,
             "a2a": _complete_with_provider_config,
             "gigachat": _complete_with_provider_config,
-            "sap": _complete_sap,
+            "sap": _complete_with_provider_config,
             "aiohttp_openai": _complete_aiohttp_openai,
             "cometapi": _complete_with_provider_config,
             "minimax": _complete_with_provider_config,
@@ -4711,8 +4565,8 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "aleph_alpha": _complete_aleph_alpha,
             "cohere_chat": _complete_with_provider_config,
             "cohere": _complete_with_provider_config,
-            "maritalk": _complete_maritalk,
-            "amazon_nova": _complete_amazon_nova,
+            "maritalk": _complete_with_provider_config,
+            "amazon_nova": _complete_with_provider_config,
             "huggingface": _complete_with_provider_config,
             "oci": _complete_with_provider_config,
             "compactifai": _complete_with_provider_config,
@@ -4733,7 +4587,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "sagemaker_nova": _complete_with_provider_config,
             "sagemaker": _complete_sagemaker,
             "bedrock": _complete_bedrock,
-            "watsonx": _complete_watsonx,
+            "watsonx": _complete_with_provider_config,
             "watsonx_text": _complete_with_provider_config,
             "vllm": _complete_vllm,
             "ollama": _complete_with_provider_config,

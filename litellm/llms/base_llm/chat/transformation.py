@@ -571,6 +571,26 @@ class BaseConfig(ABC):
         return False
 
     @property
+    def tracks_async_llm_api_timing(self) -> bool:
+        """False while a provider's async non-stream call keeps going untimed, as its own handler left it."""
+        return True
+
+    @property
+    def runs_agentic_chat_completion_hooks(self) -> bool:
+        """False while a provider's async non-stream call keeps skipping the agentic loop hooks, as its own handler did."""
+        return True
+
+    @property
+    def marks_statusless_errors_as_synthesized(self) -> bool:
+        """False while a provider's failures without an HTTP status keep the plain 500 its own handler raised."""
+        return True
+
+    @property
+    def attaches_provider_reply_to_errors(self) -> bool:
+        """False while a provider's errors keep the empty `response` its own handler raised them with."""
+        return True
+
+    @property
     def uses_async_transform_request(self) -> bool:
         return False
 
@@ -582,6 +602,29 @@ class BaseConfig(ABC):
         By default, this is true for almost all providers.
         """
         return True
+
+    def own_sync_client(self, timeout: float | httpx.Timeout) -> HTTPHandler | None:
+        """The client a sync non-stream call uses when the caller gave none. None means the shared cached client."""
+        return None
+
+    def own_async_client(self) -> AsyncHTTPHandler | None:
+        """The client an async non-stream call uses when the caller gave none. None means the shared cached client."""
+        return None
+
+    def streamed_chunk_model(self, model: str, optional_params: Mapping[str, object]) -> str:
+        """The model name streamed chunks report."""
+        return model
+
+    def add_stream_param_to_request_body(
+        self,
+        data: dict[str, object],  # mutable-ok: the http handler sends this dict as the request body
+        fake_stream: bool,
+    ) -> dict[str, object]:  # mutable-ok: the http handler sends this dict as the request body
+        if fake_stream is True:
+            return {name: value for name, value in data.items() if name != "stream"}
+        if self.supports_stream_param_in_request_body is True:
+            data["stream"] = True
+        return data
 
     @property
     def accepts_reasoning_summary_in_reasoning_effort(self) -> bool:

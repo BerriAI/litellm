@@ -1164,7 +1164,7 @@ class BaseLLMHTTPHandler:
                     data=(signed_json_body if signed_json_body is not None else json.dumps(request_data)),
                     timeout=timeout,
                     stream=stream,
-                    logging_obj=logging_obj,
+                    logging_obj=logging_obj if provider_config.tracks_async_llm_api_timing else None,
                 )
             except httpx.HTTPStatusError as e:
                 hit_max_retry = i + 1 == max_retry_on_unprocessable_entity_error
@@ -1321,7 +1321,7 @@ class BaseLLMHTTPHandler:
             verbose_logger.debug(
                 "Creating HTTP client with shared_session: %s", id(shared_session) if shared_session else None
             )
-            async_httpx_client = get_async_httpx_client(
+            async_httpx_client = provider_config.own_async_client() or get_async_httpx_client(
                 llm_provider=litellm.LlmProviders(custom_llm_provider),
                 params=_build_async_client_params(litellm_params),
                 shared_session=shared_session,
@@ -1354,6 +1354,9 @@ class BaseLLMHTTPHandler:
             encoding=encoding,
             json_mode=json_mode,
         )
+
+        if not provider_config.runs_agentic_chat_completion_hooks:
+            return initial_response
 
         # Call agentic chat completion hooks
         final_response: Final = await self._call_agentic_chat_completion_hooks(
@@ -1604,14 +1607,17 @@ class BaseLLMHTTPHandler:
             )
             return CustomStreamWrapper(
                 completion_stream=completion_stream,
-                model=model,
+                model=provider_config.streamed_chunk_model(
+                    model=model,
+                    optional_params=optional_params,  # pyright: ignore[reportUnknownArgumentType]  # `completion` takes an unparameterized dict
+                ),
                 custom_llm_provider=custom_llm_provider,
                 logging_obj=logging_obj,
                 _response_headers=headers,
             )
 
         if client is None or not isinstance(client, HTTPHandler):
-            sync_httpx_client = get_httpx_client(
+            sync_httpx_client = provider_config.own_sync_client(timeout) or get_httpx_client(
                 params={"ssl_verify": litellm_params.get("ssl_verify", None)},
             )
         else:
@@ -1775,7 +1781,7 @@ class BaseLLMHTTPHandler:
         )
         streamwrapper: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
-            model=model,
+            model=provider_config.streamed_chunk_model(model=model, optional_params=optional_params),
             custom_llm_provider=custom_llm_provider,
             logging_obj=logging_obj,
             _response_headers=_response_headers,
@@ -1871,18 +1877,7 @@ class BaseLLMHTTPHandler:
         provider_config: BaseConfig,
         fake_stream: bool,
     ) -> dict[str, object]:
-        """
-        Some providers like Bedrock invoke do not support the stream parameter in the request body, we only pass `stream` in the request body the provider supports it.
-        """
-
-        if fake_stream is True:
-            # remove 'stream' from data
-            new_data: Final = data.copy()
-            new_data.pop("stream", None)
-            return new_data
-        if provider_config.supports_stream_param_in_request_body is True:
-            data["stream"] = True
-        return data
+        return provider_config.add_stream_param_to_request_body(data=data, fake_stream=fake_stream)
 
     def embedding(
         self,
@@ -7385,6 +7380,8 @@ class BaseLLMHTTPHandler:
             )
         except (BaseLLMException, openai.APIError) as raised_by_config:
             raise with_provider_reply(raised_by_config, response)
+        if not getattr(provider_config, "attaches_provider_reply_to_errors", True):
+            raise provider_error
         raise with_provider_reply(provider_error, response)
 
     def _handle_error(
@@ -7454,8 +7451,13 @@ class BaseLLMHTTPHandler:
             )
         except (BaseLLMException, openai.APIError) as raised_by_config:
             raise with_provider_reply(raised_by_config, error_response)
-        if not isinstance(received_status_code, int):
+        if not isinstance(received_status_code, int) and getattr(
+            provider_config, "marks_statusless_errors_as_synthesized", True
+        ):
             provider_error.status_code_is_synthesized = True
+        if not getattr(provider_config, "attaches_provider_reply_to_errors", True):
+            # the provider's own handler raised its error with no cause set
+            raise provider_error
         raise with_provider_reply(provider_error, error_response) from error
 
     def handle_error(

@@ -45,7 +45,8 @@ class WatsonXChatHandler(OpenAILikeChatHandler):
         api_params: Final = get_api_params(params=optional_params, model=model)
 
         ## UPDATE HEADERS
-        headers = watsonx_chat_transformation.validate_environment(
+        # the config's own validate_environment reads the params this handler already popped
+        headers = super(IBMWatsonXChatConfig, watsonx_chat_transformation).validate_environment(
             headers=headers or {},
             model=model,
             messages=messages,
