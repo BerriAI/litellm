@@ -319,7 +319,11 @@ def test_workers_a_reload_replaced_before_they_reported_a_startup_leave_respawn_
         time.sleep(0.5)
         workers[0] = 2_000_000
         time.sleep(0.5)
+        workers[0] = 2_000_001
+        time.sleep(0.5)
         assert not off.is_set()
+        workers[0] = 2_000_002
+        assert off.wait(timeout=10)
 
 
 def test_a_reload_before_respawn_turned_on_starts_no_generation_of_replacements(
