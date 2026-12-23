@@ -1,10 +1,11 @@
 import datetime
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Iterator, Mapping
 from types import MappingProxyType
 from typing import Final
 
 import pytest
 from prometheus_client import REGISTRY
+from prometheus_client.samples import Sample
 
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.internal_call_metadata import (
@@ -68,7 +69,7 @@ async def _log_success(
     call_type: str = "acompletion",
     metadata: Mapping[str, object] = MappingProxyType({}),
 ) -> None:
-    now: Final = datetime.datetime.now()
+    now: Final = datetime.datetime(2026, 1, 1)
     payload: Final = {
         "id": "t",
         "call_type": call_type,
@@ -105,13 +106,13 @@ async def _log_success(
     await PrometheusLogger().async_log_success_event(kwargs, response, now, now)
 
 
+def _samples() -> Iterator[Sample]:
+    for metric in REGISTRY.collect():
+        yield from metric.samples
+
+
 def _counted() -> Mapping[tuple[tuple[str, str], ...], float]:
-    return {
-        tuple(sorted(sample.labels.items())): sample.value
-        for metric in REGISTRY.collect()
-        for sample in metric.samples
-        if sample.name == METRIC
-    }
+    return {tuple(sorted(sample.labels.items())): sample.value for sample in _samples() if sample.name == METRIC}
 
 
 @pytest.mark.asyncio
