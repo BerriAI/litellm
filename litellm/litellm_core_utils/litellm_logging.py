@@ -9,7 +9,6 @@ import itertools
 import json
 import math
 import os
-import pickle
 import re
 import subprocess
 import sys
@@ -75,6 +74,7 @@ from litellm.cost.realtime.calculator import (
     RealtimeAPITokenUsageProcessor,
     ResponsesWebSocketTokenUsageProcessor,
 )
+from litellm.cost.shared.batch_rates import own_batch_rates
 from litellm.cost.shared.finalization import FinalizedCost, PreparedCost
 from litellm.cost.shared.guardrail_cost import (
     bedrock_guardrail_trace,
@@ -87,6 +87,8 @@ from litellm.cost.shared.guardrail_cost import (
     with_guardrail_entry,
 )
 from litellm.cost.shared.model_resolution import (
+    base_model_for_pricing,
+    base_model_pricing_provider,
     bedrock_arn_without_rates,
     declared_cost_map_pricing,
     foreign_deployment_model_info,
@@ -110,6 +112,7 @@ from litellm.cost.shared.zero_cost_diagnostic import (
     zero_cost_warning,
 )
 from litellm.exceptions import (
+    CONTEXT_LENGTH_EXCEEDED_CODE,
     BudgetExceededError,
     logged_class_name,
     validate_rate_limit_category,
@@ -202,13 +205,20 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
 from litellm.litellm_core_utils.logging_utils import (
     content_leaves,
+    logged_call_details,
+    logged_call_input,
+    logged_request_body,
+    logged_request_messages,
+    logs_provider_request,
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
+from litellm.litellm_core_utils.per_call_pricing import without_request_price_mark
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    DEEPCOPY_REFUSALS,
     fully_redacted_response_obj_for_custom_logger,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
@@ -235,8 +245,10 @@ from litellm.litellm_core_utils.tool_fields import (
     full_names_by_sent_name,
     with_renamed_tool_calls,
 )
+from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
+from litellm.llms.custom_httpx.first_output_deadline import outside_first_output_deadline
 from litellm.llms.vertex_ai.request_labels import is_vertex_labels_header
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.agents import LiteLLMSendMessageResponse
@@ -641,7 +653,7 @@ def registered_model_info(model_id: str) -> ModelInfo:
     read as another provider's model name, and the lookup would otherwise infer that provider and miss the row."""
     registered: Final = as_str_mapping(model_cost_table.published().get(model_id))
     provider: Final = registered.get("litellm_provider") if registered is not None else None
-    return litellm.get_model_info(model=model_id, custom_llm_provider=provider if isinstance(provider, str) else None)
+    return litellm.utils.get_model_info_for_call(model_id, provider if isinstance(provider, str) else None, None, None)
 
 
 def deployment_pricing_model_info(model_id: str | None, deployment_model: str | None) -> ModelInfo | None:
@@ -673,8 +685,10 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
     except Exception:  # noqa: BLE001  # get_model_info raises for ids it cannot resolve a provider for
         return None
     published: Final = _published_pricing(deployment_model)
+    own_prices: Final = as_str_mapping(model_cost_table.published().get(model_id)) or {}
+    own_batch: Final = {field: rate.rate for field, rate in own_batch_rates(own_prices, published).items()}
     if published is None:
-        return merged
+        return {**merged, **own_batch}  # pyright: ignore[reportReturnType]  # batch rate fields of ModelInfo
     declares_input: Final = (
         registered.get("input_cost_per_token") is not None or registered.get("input_cost_per_token_batches") is not None
     )
@@ -696,8 +710,49 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
         **merged,
         **carried_input,
         **carried_output,
+        **own_batch,
     }
     return priced
+
+
+def batch_pricing_model_info(
+    model_id: str | None,
+    deployment_model: str | None,
+    base_model: object = None,
+    custom_llm_provider: str | None = None,
+) -> ModelInfo | None:
+    """``deployment_pricing_model_info``, or the cost map row of the ``base_model`` a deployment with no price of its
+    own names, so a batch bills the same model its other calls do. ``base_model`` is the one set in the deployment's
+    ``litellm_params``, which wins over the ``model_info`` one the router registered"""
+    declared: Final = deployment_pricing_model_info(model_id=model_id, deployment_model=deployment_model)
+    if declared is not None or model_id is None:
+        return declared
+    registered: Final = as_str_mapping(model_cost_table.published().get(model_id)) or {}
+    priced_base_model: Final = base_model_for_pricing(base_model) or base_model_for_pricing(
+        registered.get("base_model")
+    )
+    if priced_base_model is None:
+        return None
+    published: Final = _batch_base_model_pricing(priced_base_model, deployment_model, custom_llm_provider)
+    if published is None:
+        return None
+    return {**published, "batch_pricing_from_base_model": True}
+
+
+def _batch_base_model_pricing(
+    priced_base_model: str, deployment_model: str | None, custom_llm_provider: str | None
+) -> ModelInfo | None:
+    try:
+        provider: Final = (
+            litellm.get_llm_provider(model=deployment_model, custom_llm_provider=custom_llm_provider)[1]
+            if deployment_model
+            else custom_llm_provider
+        )
+        return litellm.utils.get_model_info_for_call(
+            priced_base_model, base_model_pricing_provider(priced_base_model, provider) or provider, None, None
+        )
+    except Exception:  # noqa: BLE001  # no row for the base model under the deployment's provider
+        return _published_pricing(priced_base_model)
 
 
 def _published_pricing(deployment_model: str | None) -> ModelInfo | None:
@@ -705,7 +760,7 @@ def _published_pricing(deployment_model: str | None) -> ModelInfo | None:
     if deployment_model is None:
         return None
     try:
-        return litellm.get_model_info(model=deployment_model)
+        return litellm.utils.get_model_info_for_call(deployment_model, None, None, None)
     except Exception:  # noqa: BLE001  # no published entry to layer the declared rates over
         return None
 
@@ -1011,14 +1066,7 @@ def _isolated_copy(value: _Isolated) -> _Isolated:
 def try_deepcopy_for_retry(value: _Isolated) -> _Isolated | None:
     try:
         return copy.deepcopy(value)
-    except (
-        TypeError,
-        copy.Error,
-        pickle.PickleError,
-        AttributeError,
-        RecursionError,
-        NotImplementedError,
-    ) as exc:
+    except DEEPCOPY_REFUSALS as exc:
         verbose_logger.debug("Skipping deep copy before retry for uncopyable request value: %s", exc)
         return None
 
@@ -1475,6 +1523,8 @@ class Logging(LiteLLMLoggingBaseClass):
     custom_cost_per_token: CostPerToken | None = None
     custom_cost_per_second: float | None = None
     custom_model_info: ModelInfo | None = None
+    prices_set_by_request: bool = False
+    per_call_pricing_beats_provider_total: bool = True
     price_region: str | None = None
     a2a_agent_billing: A2AAgentBilling | None = None
     a2a_agent_cost_per_query: object = None
@@ -1487,6 +1537,7 @@ class Logging(LiteLLMLoggingBaseClass):
     bridged_model_response: ModelResponse | None = None
     bridged_provider_headers: Mapping[str, object] | None = None
     success_logged_by_inner_completion: bool = False
+    failed_call_response: object = None
     cached_model_prefix: str | None = None
     _native_messages_logging_override: "tuple[Response, AnthropicConfig] | None" = None
     classifier_input: Mapping[str, JsonValue] | None = None
@@ -1591,6 +1642,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._pending_retried_request_body: Mapping[str, object] | None = None
         self.passthrough_stream: bool | None = None
         self.applied_timeout: float | Timeout | None = None
+        self.service_tier_dropped_before_sending: bool = False
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
         self.recorded_batch_cost: RecordedBatchCost | None = None
@@ -2029,10 +2081,12 @@ class Logging(LiteLLMLoggingBaseClass):
         return next((candidate for candidate in candidates if isinstance(candidate, str) and candidate), None)
 
     def get_router_deployment_model_info(self) -> ModelInfo | None:
-        """See deployment_pricing_model_info; None means fall back to the global cost map."""
-        return deployment_pricing_model_info(
+        """See batch_pricing_model_info; None means fall back to the global cost map."""
+        return batch_pricing_model_info(
             model_id=self.get_router_model_id(),
             deployment_model=self.get_deployment_model_for_cost(),
+            base_model=get_base_model_from_metadata(self.model_call_details),
+            custom_llm_provider=_text(self.model_call_details.get("custom_llm_provider")),
         )
 
     def record_recovered_provider_errors(
@@ -2115,6 +2169,7 @@ class Logging(LiteLLMLoggingBaseClass):
         logged_provider: Final = _text(self.model_call_details.get("custom_llm_provider"))
         params_provider: Final = _text(self._litellm_params_view.get("custom_llm_provider"))
         self.optional_params = optional_params
+        self.service_tier_dropped_before_sending = False
         if model is not None:
             self.model = model
         self.user = user
@@ -2203,6 +2258,9 @@ class Logging(LiteLLMLoggingBaseClass):
             params.pop("service_tier", None)
             params.pop("serviceTier", None)
 
+    def record_service_tier_dropped_before_sending(self) -> None:
+        self.service_tier_dropped_before_sending = True
+
     def record_client_disconnect(self) -> None:
         litellm_params: Final[object] = self.model_call_details.get("litellm_params")
         if not is_str_keyed_dict(litellm_params):
@@ -2234,6 +2292,13 @@ class Logging(LiteLLMLoggingBaseClass):
         so callers don't need to manually plumb them into litellm_params.
         """
         base_litellm_params: Final[dict[str, object]] = {}
+
+        # The proxy creates the logger before routing. Use this attempt's resolved
+        # credential type, clearing any subscription marker on an API-key retry.
+        if additional_params.get("custom_llm_provider") == "anthropic" and (
+            "anthropic_auth_type" in kwargs or "anthropic_auth_type" in self.litellm_params
+        ):
+            base_litellm_params["anthropic_auth_type"] = kwargs.get("anthropic_auth_type")
 
         metadata: Final = kwargs.get("metadata")
         if _is_dict(metadata):
@@ -2679,7 +2744,7 @@ class Logging(LiteLLMLoggingBaseClass):
                         ),
                         error=None,
                     )
-                    if should_redact_message_logging(self.model_call_details):
+                    if should_redact_message_logging(self.model_call_details) or not logs_provider_request():
                         if not has_attributes(_metadata, _MetadataSlot, "__setitem__"):
                             raise TypeError(f"'{type(_metadata).__name__}' object does not support item assignment")
                         _metadata["raw_request"] = REDACTED_BY_LITELLM
@@ -2742,9 +2807,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _breadcrumb_details(self) -> dict[str, object]:  # mutable-ok: the breadcrumb pops message keys from it
         try:
-            return copy.deepcopy(self.model_call_details)
+            return logged_call_details(copy.deepcopy(self.model_call_details))
         except Exception:
-            return self.model_call_details
+            return logged_call_details(self.model_call_details)
 
     def _log_provider_request_sent(self, callback: object, _kwargs: object) -> None:
         try:
@@ -3470,7 +3535,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return 0.0
 
         subscription_usage: Final = claude_subscription_usage(self.model_call_details, result)
-        if claude_subscription_covers_cost(subscription_usage):
+        if claude_subscription_covers_cost(subscription_usage) and not self.custom_pricing_for(result):
             return self._only_additional_response_cost()
 
         if isinstance(result, (OpenAIStream, OpenAIAsyncStream)):
@@ -3599,7 +3664,10 @@ class Logging(LiteLLMLoggingBaseClass):
                     custom_pricing=custom_pricing,
                     custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
                     custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
-                    requested_model_info_override=self.custom_model_info if custom_pricing else None,
+                    requested_model_info_override=self.custom_model_info
+                    if custom_pricing and self.per_call_pricing_beats_provider_total
+                    else None,
+                    request_set_prices=self.prices_set_by_request,
                     router_model_id=router_model_id if isinstance(router_model_id, str) else None,
                     call_type=str(self.call_type),
                 )
@@ -3751,6 +3819,8 @@ class Logging(LiteLLMLoggingBaseClass):
         metadata: Final = StandardLoggingPayloadSetup.merge_litellm_metadata(self.litellm_params)
         if response_cost or is_unbilled_non_inference_call(self.call_type, metadata, result):
             return None
+        if claude_subscription_covers_cost(claude_subscription_usage(self.model_call_details, result)):
+            return None
         usage: Final = get_usage_object(completion_response=result)
         if usage is None:
             return None
@@ -3841,9 +3911,19 @@ class Logging(LiteLLMLoggingBaseClass):
             additional_headers=additional_headers_of(result),
         )
 
-    def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
-        """Price this call from its own full price entry instead of ``litellm.model_cost``."""
+    def set_per_call_pricing(
+        self,
+        custom_model_info: ModelInfo | None,
+        prices_set_by_request: bool,
+        *,
+        beats_provider_total: bool = True,
+    ) -> None:
+        """Price this call from its own full price entry instead of ``litellm.model_cost``. A route that applies request
+        prices also says whether the request sent any, since that price beats the provider's total. An entry that only
+        carries a request's uplift or vector size is passed with ``beats_provider_total`` off."""
         self.custom_model_info = custom_model_info
+        self.prices_set_by_request = prices_set_by_request
+        self.per_call_pricing_beats_provider_total = beats_provider_total
 
     def set_price_region(self, region: str | None) -> None:
         self.price_region = region
@@ -4031,12 +4111,15 @@ class Logging(LiteLLMLoggingBaseClass):
             return True
         if self.model_call_details.get("cache_hit") is True or _served_from_cache_at_no_charge(result):
             return True
-        params: Final = _LITELLM_PARAMS.validate_python(self._model_call_details_view.get("litellm_params") or {})
         if is_unbilled_non_inference_call(
-            payload["call_type"], StandardLoggingPayloadSetup.merge_litellm_metadata(params), result
+            payload["call_type"], StandardLoggingPayloadSetup.merge_litellm_metadata(self._litellm_params_view), result
         ):
             return True
-        if self.custom_cost_per_token is not None or self.custom_cost_per_second is not None:
+        if (
+            self.custom_cost_per_token is not None
+            or self.custom_cost_per_second is not None
+            or self.custom_pricing_for(result)
+        ):
             return True
         passthrough: Final = _LITELLM_PARAMS.validate_python(
             self._model_call_details_view.get("passthrough_logging_payload") or {}
@@ -4057,7 +4140,7 @@ class Logging(LiteLLMLoggingBaseClass):
         recorded_cache_hit: Final[object] = self.model_call_details.get("cache_hit")
         deferred: Final = self.deferred_success_result
         observed_response: Final = _LITELLM_PARAMS.validate_python(
-            _extract_response_obj_and_hidden_params(deferred[0] if deferred else response, None)[0]
+            _response_obj_for_usage(deferred[0] if deferred else response)
         )
         self.model_call_details["_accounting_usage_observed"] = (
             UsageObservation.KNOWN
@@ -4090,7 +4173,7 @@ class Logging(LiteLLMLoggingBaseClass):
             else _systemone_usage(prepared[2])
         )
         usage: Final = StandardLoggingPayloadSetup.get_usage_from_response_obj(
-            _extract_response_obj_and_hidden_params(prepared[2], None)[0],
+            _response_obj_for_usage(prepared[2]),
             combined_usage_object=normalized_usage,
         ).model_copy(deep=True)
         self.prepared_cost = PreparedCost(
@@ -4917,6 +5000,10 @@ class Logging(LiteLLMLoggingBaseClass):
             status="success",
             standard_built_in_tools_params=self.standard_built_in_tools_params,
         )
+        if payload is not None:
+            self.model_call_details["response_price_is_known"] = self._response_price_is_known(
+                init_response_obj, payload["response_cost"], payload
+            )
         self.callback_duration_ms += (time.time() - _start) * 1000
         return payload
 
@@ -5424,8 +5511,8 @@ class Logging(LiteLLMLoggingBaseClass):
             self._restore_correlation_context()
 
     def _litellm_metadata_flag_is_set(self, key: str) -> bool:
-        litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata") or {}
-        return litellm_metadata.get(key, False) is True
+        litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata")
+        return isinstance(litellm_metadata, Mapping) and litellm_metadata.get(key, False) is True
 
     def _attribute_batch_without_a_model(self, batch_models: Sequence[str]) -> None:
         if self.get_deployment_model_for_cost() or not batch_models:
@@ -5784,7 +5871,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if callback == "helicone" and heliconeLogger is not None:
                 print_verbose("reaches helicone for logging!")
                 model = self.model  # rebind-ok: each integration branch binds its own
-                messages = call_details_view["input"]  # rebind-ok: each integration branch binds its own
+                messages = logged_call_input(call_details)  # rebind-ok: each integration branch binds its own
                 kwargs = call_details  # rebind-ok: later callbacks see these kwargs
 
                 # this only logs streaming once, complete_streaming_response exists i.e when stream ends
@@ -6125,9 +6212,11 @@ class Logging(LiteLLMLoggingBaseClass):
                     cost_for_built_in_tools_cost_usd_dollar=0.0,
                 )
 
-        self.truncated_messages_for_logging = await truncate_base64_in_messages_async(
-            StandardLoggingPayloadSetup.append_system_prompt_messages(
-                kwargs=self.model_call_details, messages=self.model_call_details.get("messages")
+        self.truncated_messages_for_logging = logged_request_messages(
+            await truncate_base64_in_messages_async(
+                StandardLoggingPayloadSetup.append_system_prompt_messages(
+                    kwargs=self.model_call_details, messages=self.model_call_details.get("messages")
+                )
             )
         )
         provider_transcription: Final = result if isinstance(result, TranscriptionResponse) else None
@@ -6596,6 +6685,9 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         self.model_call_details["end_time"] = end_time
         self.model_call_details.setdefault("original_response", None)
+        # A failed call that keeps its result also has it as the original response, which redaction never replaces
+        if self.failed_call_response is not None and should_redact_message_logging(self.model_call_details):
+            self.model_call_details["original_response"] = REDACTED_BY_LITELLM
         # A stream interrupted mid-flight still billed the provider for the
         # chunks already delivered; the router stashes that recovered usage as
         # ``combined_usage_object`` and pre-computes its cost, so preserve it
@@ -6629,7 +6721,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         failure_payload: Final = get_standard_logging_object_payload(
             kwargs=self.model_call_details,
-            init_response_obj={},
+            init_response_obj={} if self.failed_call_response is None else self.failed_call_response,
             start_time=start_time,
             end_time=end_time,
             logging_obj=self,
@@ -6644,6 +6736,20 @@ class Logging(LiteLLMLoggingBaseClass):
             else failure_payload
         )
         return start_time, end_time
+
+    def _failure_details_for_custom_logger(
+        self, custom_logger: CustomLogger
+    ) -> dict[str, object]:  # mutable-ok: legacy loggers take the call details as a dict
+        details: Final = redacted_model_call_details_for_custom_logger(
+            custom_logger.redact_standard_logging_payload_from_model_call_details(self.model_call_details),
+            custom_logger,
+        )
+        opted_out: Final = getattr(custom_logger, "turn_off_message_logging", False) or opted_out_of_message_logging(
+            custom_logger
+        )
+        if self.failed_call_response is None or not opted_out:
+            return details
+        return {**details, "original_response": REDACTED_BY_LITELLM}
 
     def _label_prepared_failure_usage_with_served_tier(self) -> None:
         prepared: Final = self.prepared_cost
@@ -6765,7 +6871,12 @@ class Logging(LiteLLMLoggingBaseClass):
         ``for_async_request`` marks the sync run of a failure whose async run also logs it, so a
         CustomLogger that gets ``async_log_failure_event`` from that async run skips its sync hook."""
         try:
-            with outside_mirrored_call(), self._parent_otel_span_anchored(), self._failure_logging_context():
+            with (
+                outside_first_output_deadline(),
+                outside_mirrored_call(),
+                self._parent_otel_span_anchored(),
+                self._failure_logging_context(),
+            ):
                 return self._failure_handler_body(
                     exception=exception,
                     traceback_exception=traceback_exception,
@@ -6866,7 +6977,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
                 model: Final = self.model
 
-                input: Final = self._model_call_details_view["input"]
+                input: Final = logged_call_input(self.model_call_details)
 
                 _type: Final = "embed" if self.call_type == CallTypes.embedding.value else "llm"
 
@@ -6911,7 +7022,10 @@ class Logging(LiteLLMLoggingBaseClass):
                     start_time=start_time,
                     end_time=end_time,
                     response_obj=result,
-                    kwargs=self.model_call_details,
+                    # A failure that carries a response is redacted for this logger, as the async run does it
+                    kwargs=self.model_call_details
+                    if self.failed_call_response is None
+                    else self._failure_details_for_custom_logger(callback),
                 )
             if callback == "langfuse":
                 global langFuseLogger
@@ -7069,12 +7183,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 return
             if isinstance(callback, CustomLogger):  # custom logger class
                 await callback.async_log_failure_event(
-                    kwargs=redacted_model_call_details_for_custom_logger(
-                        model_call_details=callback.redact_standard_logging_payload_from_model_call_details(
-                            model_call_details=self.model_call_details
-                        ),
-                        custom_logger=callback,
-                    ),
+                    kwargs=self._failure_details_for_custom_logger(callback),
                     response_obj=result,
                     start_time=start_time,
                     end_time=end_time,
@@ -7613,7 +7722,12 @@ class Logging(LiteLLMLoggingBaseClass):
 
         if isinstance(
             result,
-            (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent),
+            (
+                FakeAnthropicMessagesStreamIterator,
+                ResponseCompletedEvent,
+                ResponseIncompleteEvent,
+                ResponseFailedEvent,
+            ),
         ):
             result = result.response
         if isinstance(result, ResponsesAPIResponse):
@@ -7799,6 +7913,15 @@ _SENSITIVE_KEYWORDS: Final = (
 def has_sensitive_keyword(key: str) -> bool:
     lowered: Final = key.lower()
     return any(keyword in lowered for keyword in _SENSITIVE_KEYWORDS)
+
+
+def is_masked_value(value: object, unmasked_length: int = 4, number_of_asterisks: int = 4) -> bool:
+    if not isinstance(value, str):
+        return False
+    shown: Final = unmasked_length // 2
+    return value == "*****" or (
+        len(value) == unmasked_length + number_of_asterisks and value[shown:-shown] == "*" * number_of_asterisks
+    )
 
 
 def get_masked_values(
@@ -9717,9 +9840,11 @@ class StandardLoggingPayloadSetup:
 
         # ProxyException uses .code, LiteLLM exceptions use .status_code,
         # httpx.HTTPStatusError exposes status only as .response.status_code.
+        # ContextWindowExceededError's .code is the "context_length_exceeded" clients
+        # read, not a status, so it logs its HTTP status like it did before it had one.
         # Stringified for Prisma JSON compatibility.
         error_code_attr: Final[object] = getattr(original_exception, "code", None)
-        if error_code_attr is not None and str(error_code_attr) not in ("", "None"):
+        if error_code_attr is not None and str(error_code_attr) not in ("", "None", CONTEXT_LENGTH_EXCEEDED_CODE):
             error_status: str = str(error_code_attr)
         else:
             status_code_attr: object = getattr(original_exception, "status_code", None)
@@ -10039,6 +10164,12 @@ def _get_status_fields(
 def _served_from_cache_at_no_charge(result: object) -> bool:
     hidden_params: Final = get_hidden_params(result)
     return served_from_cache(result) and hidden_params is not None and hidden_params.get("response_cost") == 0
+
+
+def _response_obj_for_usage(response: object) -> Mapping[str, object]:
+    if isinstance(response, EmbeddingResponse):
+        return response.model_dump(exclude={"data"})
+    return _LITELLM_PARAMS.validate_python(_extract_response_obj_and_hidden_params(response, None)[0])
 
 
 def _extract_response_obj_and_hidden_params(
@@ -10420,8 +10551,10 @@ def get_standard_logging_object_payload(
                 classifier_audit_fields(
                     MappingProxyType(
                         {
-                            "classifier_input": logging_obj.classifier_input,
-                            "originating_request_masked": proxy_server_request.get("originating_request_masked"),
+                            "classifier_input": logging_obj.classifier_input if logs_provider_request() else None,
+                            "originating_request_masked": logged_request_body(
+                                proxy_server_request.get("originating_request_masked")
+                            ),
                         }
                     )
                 )
@@ -10494,9 +10627,11 @@ def get_standard_logging_object_payload(
             messages=(
                 logging_obj.truncated_messages_for_logging
                 if logging_obj.truncated_messages_for_logging is not None
-                else truncate_base64_in_messages(
-                    StandardLoggingPayloadSetup.append_system_prompt_messages(
-                        kwargs=kwargs, messages=kwargs.get("messages")
+                else logged_request_messages(
+                    truncate_base64_in_messages(
+                        StandardLoggingPayloadSetup.append_system_prompt_messages(
+                            kwargs=kwargs, messages=kwargs.get("messages")
+                        )
                     )
                 )
             ),
@@ -10622,7 +10757,7 @@ def scrub_sensitive_keys_in_metadata(litellm_params: dict | None):
             litellm_params["_langfuse_masking_function"] = masking_fn
         litellm_params["metadata"] = metadata
 
-    return litellm_params
+    return dict(without_request_price_mark(litellm_params))
 
 
 @lru_cache(maxsize=16)

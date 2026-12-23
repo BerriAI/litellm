@@ -125,7 +125,7 @@ async def test_catalog_entitlement_transient_failure_recovers_for_next_caller(
         failed: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
         recovered: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
 
-    assert failed is None
+    assert failed == []
     assert recovered == ["allowed"]
     assert read.await_count == 2
 
@@ -7668,6 +7668,40 @@ class TestMCPDcrBridgeDelegateAdmission:
             "bridge_delegate_server": {"Authorization": "Bearer inner-upstream-access-token"}
         }
 
+    async def test_user_subject_envelope_carries_the_users_parallel_request_cap(self):
+        envelope = self._mint_bridge_envelope(user_id="sso-user-7")
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/bridge_delegate_server",
+            "headers": [(b"authorization", f"Bearer {envelope}".encode("latin-1"))],
+        }
+        with (
+            patch(
+                "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth",
+                new_callable=AsyncMock,
+            ),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager") as mock_mgr,
+            patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
+            self._patch_user_reload(
+                return_value=MagicMock(
+                    user_id="sso-user-7",
+                    organization_id=None,
+                    metadata={"scim_active": True},
+                    user_role=None,
+                    object_permission=None,
+                    object_permission_id=None,
+                    tpm_limit=None,
+                    rpm_limit=None,
+                    max_parallel_requests=3,
+                )
+            ),
+        ):
+            mock_mgr.get_mcp_server_by_name.return_value = self._bridge_delegate_server()
+            (auth_result, _h, _s, _headers, _o, _r) = await MCPRequestHandler.process_mcp_request(scope)
+
+        assert auth_result.user_max_parallel_requests == 3
+
     async def test_user_subject_envelope_carries_the_users_mcp_object_permission(self):
         """The admitted user's own MCP object permission rides on the returned auth so the shared
         get_allowed_mcp_servers grants the user their litellm-granted servers, rather than admitting a
@@ -12672,6 +12706,7 @@ async def test_token_minted_credential_lists_tools_for_every_scope_shape(
         transport=MCPTransport.http,
     )
     database = _session_credential_storage(rust_auth_stores, user)
+    rust_auth_stores.team.rows["team-eng"] = LiteLLM_TeamTable(team_id="team-eng").model_dump()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     tool = Tool(name="eng_server-list_repos", description="list repos", inputSchema={"type": "object"})

@@ -1,3 +1,4 @@
+import hashlib
 import smtplib
 from datetime import datetime, timezone
 from typing import Final, Literal
@@ -81,7 +82,7 @@ async def test_connected_channels_do_not_subscribe_to_performance_summaries(monk
     slack: Final = SlackAlerting(alerting=["slack"], default_webhook_url=WEBHOOK)
     notifier: Final = PerformanceAlertNotifier(ConfigRepository(client, use_writer=True), AlertRepository(client))
     await notifier.run(slack)
-    assert slack.performance_alert_webhooks() == ()
+    assert slack.alert_summary_webhooks() == ()
     client.writer_db.tx.assert_not_called()
 
 
@@ -96,7 +97,7 @@ async def test_slack_summary_reuses_the_configured_connection_and_reports_delive
             default_webhook_url=WEBHOOK,
             async_http_handler=handler,
         )
-        assert slack.performance_alert_webhooks() == (WEBHOOK,)
+        assert slack.alert_summary_webhooks() == (("all", WEBHOOK),)
         message: Final = slack_text((summary(1),), BASE_URL)
         assert await slack.send_performance_alert_summary(WEBHOOK, message)
         request: Final = posted.call_args.args[0]
@@ -114,8 +115,9 @@ async def test_opted_in_summary_reaches_slack_from_the_notification_job(monkeypa
     client: Final = MagicMock()
     client.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
     client.writer_db.query_raw = AsyncMock(return_value=[{"param_name": "receipt"}])
+    client.writer_db.tx.return_value.__aenter__.return_value.execute_raw = AsyncMock(return_value=0)
     client.writer_db.tx.return_value.__aenter__.return_value.query_raw = AsyncMock(
-        side_effect=((), ({"id": 1},), (), (alert.model_dump(mode="json"),))
+        side_effect=(({"id": 1},), (alert.model_dump(mode="json"),))
     )
     posted: Final = MagicMock(return_value=httpx.Response(200, text="ok"))
     handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(posted))
@@ -145,8 +147,9 @@ async def test_unavailable_webhook_does_not_block_other_destinations(
     client: Final = MagicMock()
     client.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
     client.writer_db.query_raw = AsyncMock(return_value=[{"param_name": "receipt"}])
+    client.writer_db.tx.return_value.__aenter__.return_value.execute_raw = AsyncMock(return_value=0)
     client.writer_db.tx.return_value.__aenter__.return_value.query_raw = AsyncMock(
-        side_effect=((), ({"id": 1},), (), (alert.model_dump(mode="json"),)) * 2
+        side_effect=(({"id": 1},), (alert.model_dump(mode="json"),)) * 2
     )
     posted: Final = MagicMock(side_effect=(failure, httpx.Response(200)))
     handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(posted))
@@ -183,21 +186,15 @@ async def test_opted_in_email_reaches_recipients_across_pages(monkeypatch: pytes
         side_effect=(MagicMock(param_value={"email_settings": {"Performance Alerts": True}}), None, None)
     )
     client.writer_db.query_raw = AsyncMock(return_value=[{"param_name": "receipt"}])
+    client.writer_db.tx.return_value.__aenter__.return_value.execute_raw = AsyncMock(return_value=0)
     client.writer_db.tx.return_value.__aenter__.return_value.query_raw = AsyncMock(
         side_effect=(
-            (),
             ({"user_id": "a", "email": "first@example.com"},),
-            (),
             ({"id": 1},),
-            (),
             (alert.model_dump(mode="json"),),
-            (),
             ({"user_id": "b", "email": "second@example.com"},),
-            (),
             ({"id": 1},),
-            (),
             (alert.model_dump(mode="json"),),
-            (),
             (),
         )
     )
@@ -211,3 +208,73 @@ async def test_opted_in_email_reaches_recipients_across_pages(monkeypatch: pytes
         assert f"{BASE_URL}/ui/alerts?alert=1" in message.get_payload(0).get_payload(decode=True).decode()
         assert message["Message-ID"]
     assert sends[0].kwargs["msg"]["Message-ID"] != sends[1].kwargs["msg"]["Message-ID"]
+
+
+def test_each_summary_names_its_group_and_describes_a_prompt_cache_alert() -> None:
+    cache: Final = AlertSummary(
+        id="7",
+        type="prompt_cache",
+        resource_type="deployment",
+        resource_name="example-model",
+        created_at=datetime(2026, 1, 9, tzinfo=timezone.utc),
+        misses=3,
+    )
+    assert slack_text((summary(1),), BASE_URL).startswith("New performance alerts\n")
+    assert slack_text((summary(1),), BASE_URL, "service").startswith("New service alerts\n")
+    spend: Final = slack_text((cache,), BASE_URL, "spend")
+    assert spend.startswith("New spend alerts\n")
+    assert "Prompt cache misses for example-model: 3 requests with no cache read or write" in spend
+
+
+def test_a_webhook_on_all_alerts_is_not_also_sent_the_service_and_spend_summaries() -> None:
+    second: Final = WEBHOOK + "/second"
+    slack: Final = SlackAlerting(
+        alerting=["slack"],
+        alert_types=[AlertType.performance_alerts, AlertType.service_alerts, AlertType.spend_alerts],
+        alert_to_webhook_url={
+            AlertType.performance_alerts: WEBHOOK,
+            AlertType.service_alerts: [WEBHOOK, second],
+            AlertType.spend_alerts: second,
+        },
+    )
+    assert slack.alert_summary_webhooks() == (("all", WEBHOOK), ("service", second), ("spend", second))
+
+
+def test_service_and_spend_summaries_are_off_until_listed() -> None:
+    slack: Final = SlackAlerting(alerting=["slack"], alert_types=[AlertType.spend_alerts], default_webhook_url=WEBHOOK)
+    assert slack.alert_summary_webhooks() == (("spend", WEBHOOK),)
+
+
+@pytest.mark.asyncio
+async def test_service_summary_reads_only_service_alerts_and_keeps_its_own_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PROXY_BASE_URL", BASE_URL)
+    monkeypatch.delenv("SMTP_HOST", raising=False)
+    alert: Final = summary(1).model_copy(update={"type": "traffic"})
+    client: Final = MagicMock()
+    client.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
+    client.writer_db.query_raw = AsyncMock(return_value=[{"param_name": "receipt"}])
+    transaction: Final = client.writer_db.tx.return_value.__aenter__.return_value
+    transaction.query_raw = AsyncMock(side_effect=(({"id": 1},), (alert.model_dump(mode="json"),)))
+    transaction.execute_raw = AsyncMock(return_value=0)
+    posted: Final = MagicMock(return_value=httpx.Response(200, text="ok"))
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(posted))
+    try:
+        slack: Final = SlackAlerting(
+            alerting=["slack"],
+            alert_types=[AlertType.service_alerts],
+            default_webhook_url=WEBHOOK,
+            async_http_handler=handler,
+        )
+        notifier: Final = PerformanceAlertNotifier(ConfigRepository(client, use_writer=True), AlertRepository(client))
+        await notifier.run(slack, now=alert.created_at)
+        assert _TEXT.validate_json(posted.call_args.args[0].content) == {
+            "text": slack_text((alert,), BASE_URL, "service")
+        }
+        assert transaction.query_raw.await_args_list[-1].args[-1] == ["traffic", "latency", "reliability"]
+        all_key: Final = "performance_alert_digest:" + hashlib.sha256(("slack:" + WEBHOOK).encode()).hexdigest()
+        looked_up: Final = client.writer_db.litellm_config.find_unique.await_args_list[0].kwargs["where"]["param_name"]
+        assert looked_up.startswith("performance_alert_digest:") and looked_up != all_key
+    finally:
+        await handler.close()

@@ -30,6 +30,7 @@ use crate::{RowError, SpendLogRowBuilder};
 const MCP_SPEND_LOG_MODEL_PREFIX: &str = "MCP: ";
 const MAX_SPEND_LOG_MODEL_NAME_LENGTH: usize = 256;
 const CLI_SESSION_KEY_PREFIX: &str = "cli-session";
+const JWT_SESSION_KEY_PREFIX: &str = "jwt-session";
 const SPECIAL_USAGE_FIELDS: [&str; 3] = ["completion_tokens", "prompt_tokens", "total_tokens"];
 
 /// Whether the request succeeded, as the row's `status` column stores it.
@@ -113,15 +114,34 @@ pub fn is_sha256_hex(value: &str) -> bool {
     SHA256_HEX.is_match(value)
 }
 
-fn is_non_secret_key_value(value: &str, key_alias: &Value) -> bool {
+/// The key a request from the JWT of `user_id` is logged under when the JWT maps to no virtual
+/// key, as `get_logged_api_key` names it.
+pub fn jwt_session_key(user_id: &str) -> String {
+    format!("{JWT_SESSION_KEY_PREFIX}-{user_id}")
+}
+
+/// Whether `value` is spelled as a JWT user's session key, which no key row is stored under.
+pub fn is_jwt_session_key(value: &str) -> bool {
+    value
+        .strip_prefix(JWT_SESSION_KEY_PREFIX)
+        .is_some_and(|rest| rest.starts_with('-'))
+}
+
+fn is_non_secret_key_value(value: &str, key_alias: &Value, user_id: &str) -> bool {
     NON_SECRET_KEY_ALIASES.contains(&value)
         || is_sha256_hex(value)
         || HASHED_JWT.is_match(value)
         || (value.starts_with(&format!("{CLI_SESSION_KEY_PREFIX}-"))
             && matches!(key_alias, Value::Str(alias) if alias == value))
+        || (!user_id.is_empty() && value == jwt_session_key(user_id))
 }
 
-fn redact_logged_api_key(value: &Value, already_redacted: bool, key_alias: &Value) -> Value {
+fn redact_logged_api_key(
+    value: &Value,
+    already_redacted: bool,
+    key_alias: &Value,
+    user_id: &str,
+) -> Value {
     let Some(raw) = as_str(value).filter(|raw| !raw.is_empty()) else {
         return Value::None;
     };
@@ -129,7 +149,7 @@ fn redact_logged_api_key(value: &Value, already_redacted: bool, key_alias: &Valu
     if stripped.is_empty() {
         return Value::None;
     }
-    if already_redacted && is_non_secret_key_value(stripped, key_alias) {
+    if already_redacted && is_non_secret_key_value(stripped, key_alias, user_id) {
         return text(stripped);
     }
     Value::Str(hash_token(stripped))
@@ -138,7 +158,7 @@ fn redact_logged_api_key(value: &Value, already_redacted: bool, key_alias: &Valu
 fn key_already_redacted(auth: &RowAuthFacts, api_key: &Value) -> bool {
     match &auth.user_api_key_hash {
         Some(hash) => {
-            is_non_secret_key_value(hash, &auth.user_api_key_alias)
+            is_non_secret_key_value(hash, &auth.user_api_key_alias, &auth.user_id)
                 && matches!(api_key, Value::Str(key) if key == hash)
         }
         None => false,
@@ -392,8 +412,12 @@ pub(crate) fn build(
     let auth = &input.auth;
     let api_key_value = auth.user_api_key.clone().unwrap_or_else(|| text(""));
     let already_redacted = key_already_redacted(auth, &api_key_value);
-    let mut api_key =
-        redact_logged_api_key(&api_key_value, already_redacted, &auth.user_api_key_alias);
+    let mut api_key = redact_logged_api_key(
+        &api_key_value,
+        already_redacted,
+        &auth.user_api_key_alias,
+        &auth.user_id,
+    );
     if matches!(api_key, Value::None) {
         api_key = text("");
     }
@@ -404,6 +428,7 @@ pub(crate) fn build(
                 attribution.metadata("user_api_key_hash"),
                 true,
                 attribution.metadata("user_api_key_alias"),
+                as_str(attribution.metadata("user_api_key_user_id")).unwrap_or_default(),
             );
             api_key = if truthy(&from_payload) {
                 from_payload
@@ -591,6 +616,7 @@ pub(crate) fn build(
             &raw_key,
             clean_key_redacted,
             get_or_none(&persisted_metadata, "user_api_key_alias"),
+            &auth.user_id,
         ),
     );
     clean.set(
@@ -709,7 +735,11 @@ pub(crate) fn build(
         Some(found @ Value::Dict(_)) => text_of(get_or_none(found, "namespaced_tool_name")),
         _ => None,
     };
-    let agent_id = first_non_empty(kwargs.agent_id.as_deref(), || auth.agent_id.clone());
+    let agent_id = if truthy(&kwargs.agent_id) {
+        text_of(&kwargs.agent_id)
+    } else {
+        auth.agent_id.clone()
+    };
     let billing_agent_id = clean.get("billing_agent_id").and_then(text_of);
     let requester_ip_address = clean.get("requester_ip_address").and_then(text_of);
     let prompt_tokens = usage_token_count("prompt_tokens");

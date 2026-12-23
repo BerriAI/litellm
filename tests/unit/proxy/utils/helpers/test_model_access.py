@@ -14,6 +14,7 @@ import litellm
 from litellm import ModelResponse, Router
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver
+from litellm.proxy.auth.model_checks import ModelListing
 from litellm.proxy.utils import (
     create_model_info_response,
     get_available_models_for_user,
@@ -308,8 +309,8 @@ async def test_get_available_models_for_user_happy_path_returns_complete_list(
         lambda **_k: ["claude-haiku"],
     )
     monkeypatch.setattr(
-        "litellm.proxy.auth.model_checks.get_complete_model_list",
-        lambda **_k: ["gpt-4o", "claude-haiku", "gemini"],
+        "litellm.proxy.auth.model_checks.get_complete_model_listing",
+        lambda **_k: ModelListing(("gpt-4o", "claude-haiku", "gemini")),
     )
     router = _router_with_models(["gpt-4o", "claude-haiku", "gemini"])
     user_api_key_dict = UserAPIKeyAuth(
@@ -349,8 +350,8 @@ async def test_get_available_models_for_user_with_none_router(monkeypatch):
         lambda **_k: [],
     )
     monkeypatch.setattr(
-        "litellm.proxy.auth.model_checks.get_complete_model_list",
-        lambda **_k: ["user-model"],
+        "litellm.proxy.auth.model_checks.get_complete_model_listing",
+        lambda **_k: ModelListing(("user-model",)),
     )
     user_api_key_dict = UserAPIKeyAuth(
         api_key="sk-test-key",
@@ -394,7 +395,7 @@ async def test_get_available_models_for_user_error_path_complete_list_raises(
     def _boom(**_kwargs):
         raise RuntimeError("downstream failure")
 
-    monkeypatch.setattr("litellm.proxy.auth.model_checks.get_complete_model_list", _boom)
+    monkeypatch.setattr("litellm.proxy.auth.model_checks.get_complete_model_listing", _boom)
     user_api_key_dict = UserAPIKeyAuth(
         api_key="sk-test-key",
         user_id="user-1",
@@ -1001,6 +1002,36 @@ async def test_get_available_models_for_user_lists_a_tagged_team_model_named_lik
     )
 
     assert result == ["same-name"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_id", [None, "agent-1"])
+async def test_team_tag_lists_only_own_models_without_public_names(agent_id: str | None) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": f"model_name_{team_id}_legacy",
+                "litellm_params": {"model": "openai/team", "mock_response": "pong"},
+                "model_info": {"access_groups": ["my-tag"], "team_id": team_id},
+            }
+            for team_id in ("team-1", "team-2")
+        ]
+    )
+
+    result: Final = await _models_listed_for_a_team_key_granted_my_tag(
+        router,
+        UserAPIKeyAuth(
+            api_key=hash_token("test-key"),
+            user_id="user-1",
+            agent_id=agent_id,
+            team_id="team-1",
+            models=[],
+            team_models=["my-tag"],
+        ),
+        resolve_agent_ceiling=_agent_ceiling(frozenset({"my-tag"})),
+    )
+
+    assert result == ["model_name_team-1_legacy"]
 
 
 @pytest.mark.asyncio

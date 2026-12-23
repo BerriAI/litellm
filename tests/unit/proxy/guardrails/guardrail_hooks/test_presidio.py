@@ -5128,16 +5128,19 @@ async def test_output_parse_pii_streaming_responses_events_passthrough(
 
 
 @pytest.mark.asyncio
-async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
-    mock_user_api_key,
+@pytest.mark.parametrize(
+    ("incomplete", "text", "expected"),
+    [
+        (False, "Reach me at <EMAIL_ADDRESS_1> today.", "Reach me at john@example.com today."),
+        (True, "<EMAIL_ADDRESS_1> <EMAIL_ADDRESS_", "john@example.com john@example.com"),
+    ],
+)
+async def test_output_parse_pii_streaming_responses_terminal_event_unmasked(
+    mock_user_api_key, incomplete: bool, text: str, expected: str
 ):
-    """
-    When output_parse_pii=True, a /v1/responses ``response.completed`` event
-    (a Pydantic ResponseCompletedEvent, as produced in production) must have its
-    output text unmasked in-place before being forwarded to the client.
-    """
     from litellm.types.llms.openai import (
         ResponseCompletedEvent,
+        ResponseIncompleteEvent,
         ResponsesAPIResponse,
         ResponsesAPIStreamEvents,
     )
@@ -5148,8 +5151,11 @@ async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
         output_parse_pii=True,
     )
 
-    completed_event = ResponseCompletedEvent(
-        type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+    event_class = ResponseIncompleteEvent if incomplete else ResponseCompletedEvent
+    terminal_event = event_class(
+        type=(
+            ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE if incomplete else ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+        ),
         response=ResponsesAPIResponse(
             id="resp_1",
             created_at=1,
@@ -5157,12 +5163,12 @@ async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
                 GenericResponseOutputItem(
                     type="message",
                     id="msg_1",
-                    status="completed",
+                    status="incomplete" if incomplete else "completed",
                     role="assistant",
                     content=[
                         OutputText(
                             type="output_text",
-                            text="Reach me at <EMAIL_ADDRESS_1> today.",
+                            text=text,
                             annotations=[],
                         )
                     ],
@@ -5175,7 +5181,7 @@ async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
     )
 
     async def mock_stream():
-        yield completed_event
+        yield terminal_event
 
     collected = []
     async for chunk in guardrail.async_post_call_streaming_iterator_hook(
@@ -5184,13 +5190,14 @@ async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
         request_data={
             "metadata": {
                 "pii_tokens": {"<EMAIL_ADDRESS_1>": "john@example.com"},
+                "presidio_reused_tokens": {"<EMAIL_ADDRESS_1>": 2} if incomplete else {},
             }
         },
     ):
         collected.append(chunk)
 
-    assert collected == [completed_event]
-    assert collected[0].response.output[0].content[0].text == "Reach me at john@example.com today."
+    assert collected == [terminal_event]
+    assert collected[0].response.output[0].content[0].text == expected
 
 
 @pytest.mark.asyncio
@@ -5248,6 +5255,54 @@ def _chat_text_chunk(text: str | None, finish_reason: str | None = None, **delta
         created=1,
         choices=[StreamingChoices(index=0, delta=Delta(content=text, **delta), finish_reason=finish_reason)],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "reply", "expected"),
+    [
+        ("Ann Lee Ann Lee", "<PERSON_1> <PERSON", "Ann Lee Ann Lee"),
+        ("Ann Lee\nAnn Lee", "<PERSON_1> <PERSON", "Ann Lee Ann Lee"),
+        ("Ann Lee Bob Ray Ann Lee Ann Lee", "<PERSON_1> <PERSON_2> <PERSON", "Ann Lee Bob Ray Ann Lee"),
+        ("Ann Lee Bob Ray Bob Ray", "<PERSON_1> <PERSON_2> <PERSON", "Ann Lee Bob Ray Bob Ray"),
+        ("Ann Lee Bob Ray Ann Lee", "<PERSON_1> <PERSON", "Ann Lee Bob Ray"),
+        ("Ann Lee Ann Lee", "<PERSON_1> <PERSON_1>", "Ann Lee Ann Lee"),
+        ("Ann Lee Bob Ray Ann Lee Bob Ray", "<PERSON_1> <PERSON_2> <PERSON", "Ann Lee Bob Ray <PERSON"),
+        ("Ann Lee Bob Ray Ann Lee Bob Ray", "<PERSON_1> <PERSON_2> <PERSON_2", "Ann Lee Bob Ray Bob Ray"),
+        (
+            "Ann Lee Bob Ray Ann Lee Bob Ray",
+            "<PERSON_1> <PERSON_2> <PERSON_1> <PERSON",
+            "Ann Lee Bob Ray Ann Lee Bob Ray",
+        ),
+        ("Ann Lee Ann Lee", "<PERSON_1> <PERSON_1> <PERSON", "Ann Lee Ann Lee <PERSON"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cut_off_reused_placeholder_restores_the_repeated_name(
+    names: str, reply: str, expected: str, stream: bool
+) -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    request: Final[dict[str, object]] = {}
+    for message in names.splitlines():
+        guardrail._finalize_presidio_anonymize_numbered_tokens(message, _person_spans(message), request, {})
+    user: Final = UserAPIKeyAuth()
+    if stream:
+
+        async def upstream() -> AsyncIterator[ModelResponseStream]:
+            prefix, _, tail = reply.rpartition(" ")
+            yield _chat_text_chunk(prefix + " ")
+            yield _chat_text_chunk(tail, "length")
+
+        chunks: Final = guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=user, response=upstream(), request_data=request
+        )
+        restored = "".join([chunk.choices[0].delta.content or "" async for chunk in chunks])
+    else:
+        response: Final = ModelResponse(choices=[Choices(message=Message(content=reply), finish_reason="length")])
+        await guardrail.async_post_call_success_hook(data=request, user_api_key_dict=user, response=response)
+        restored = response.choices[0].message.content
+
+    assert restored == expected
 
 
 @pytest.mark.asyncio
