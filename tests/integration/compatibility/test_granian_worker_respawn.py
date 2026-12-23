@@ -178,8 +178,9 @@ def _granian_events(log: Path) -> str:
 def _granian_events_on_failure(log: Path) -> Generator[None, None, None]:
     try:
         yield
-    except AssertionError as failure:
-        raise AssertionError(f"{failure}\nGranian worker events in {log}:\n{_granian_events(log)}") from failure
+    except BaseException:
+        print(f"Granian worker events in {log}:\n{_granian_events(log)}", file=sys.stderr)
+        raise
 
 
 def _serves(port: int, scheme: str = "http") -> bool:
