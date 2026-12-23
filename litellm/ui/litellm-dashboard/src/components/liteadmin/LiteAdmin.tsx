@@ -23,20 +23,17 @@ import { type LiteAdminSession } from "./useLiteAdmin";
 import { LiteAdminContext } from "./LiteAdminContext";
 
 const loadAriaSession = () => lazy(() => import("./AriaSession"));
-const firstAriaLoad = (sessionKey: string | null) => ({
-  Session: loadAriaSession(),
-  attempt: 0,
-  failed: false,
-  sessionKey,
-});
-type AriaLoad = ReturnType<typeof firstAriaLoad>;
-const nextAriaLoad = (load: AriaLoad, sessionKey: string | null) => ({
-  ...firstAriaLoad(sessionKey),
-  attempt: load.attempt + 1,
-});
-const retryFailedAriaLoad = (load: AriaLoad) => (load.failed ? nextAriaLoad(load, load.sessionKey) : load);
+type AriaLoad = {
+  Session: ReturnType<typeof loadAriaSession>;
+  attempt: number;
+  failed: boolean;
+  requestedFor?: string;
+};
+const firstAriaLoad = (): AriaLoad => ({ Session: loadAriaSession(), attempt: 0, failed: false });
+const nextAriaLoad = (load: AriaLoad): AriaLoad => ({ ...firstAriaLoad(), attempt: load.attempt + 1 });
+const retryFailedAriaLoad = (load: AriaLoad) => (load.failed ? nextAriaLoad(load) : load);
 const failAriaLoad = (load: AriaLoad, sessionKey: string | null) =>
-  load.sessionKey === sessionKey ? { ...load, failed: true } : nextAriaLoad(load, sessionKey);
+  load.requestedFor === sessionKey ? { ...load, failed: true } : nextAriaLoad(load);
 
 class AriaLoadBoundary extends Component<
   { fallback: ReactNode; onError: () => void; children: ReactNode },
@@ -122,7 +119,7 @@ export function LiteAdminFrame({ children }: { children: ReactNode }) {
   const router = useRouter();
   const [started, setStarted] = useState(false);
   const [pageContainer, updatePageContainer] = useState<HTMLDivElement | null>(null);
-  const [aria, setAria] = useState(() => firstAriaLoad(sessionKey));
+  const [aria, setAria] = useState(firstAriaLoad);
   const setPageContainer = useCallback((container: HTMLDivElement | null) => {
     updatePageContainer(container);
     if (!container) return;
@@ -131,13 +128,12 @@ export function LiteAdminFrame({ children }: { children: ReactNode }) {
   }, []);
   const [openedSession, setOpenedSession] = useState(sessionKey);
   if (openedSession !== sessionKey) {
-    const requested = openedSession !== null && started;
     setOpenedSession(sessionKey);
     setStarted(Boolean(pageContainer));
-    setAria((load) => {
-      if (load.failed) return nextAriaLoad(load, sessionKey);
-      return requested ? load : { ...load, sessionKey };
-    });
+    setAria(retryFailedAriaLoad);
+  }
+  if (configured && started && aria.requestedFor === undefined) {
+    setAria((load) => ({ ...load, requestedFor: configured.key }));
   }
   useEffect(() => {
     if (sessionKey === null) return;
