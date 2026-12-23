@@ -2065,6 +2065,7 @@ def test_a_sync_router_stream_past_its_first_output_deadline_is_logged_and_count
         ("ttft-primary", litellm.Timeout),
     )
     assert is_stream_ttft_expiry(cast(BaseException, outcome_log.failures[0][1]))  # cast-ok: checked above
+    assert outcome_log.successes == ("ttft-fallback",)
     assert outcome_log.success_exceptions == (None,)
     assert router.health().failures_this_minute("ttft-primary") == 1
     release.set()
