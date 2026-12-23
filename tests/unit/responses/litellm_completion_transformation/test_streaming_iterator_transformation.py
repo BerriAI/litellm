@@ -3220,3 +3220,50 @@ async def test_bridge_completes_with_the_model_name_it_streamed(sync_mode: bool)
     completed: Final = events[-1]
     assert isinstance(completed, ResponseCompletedEvent)
     assert completed.response.model == "custom_openai/my-model"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_bridge_completes_with_the_model_azure_model_router_picked(sync_mode: bool) -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    logging_obj: Final = Logging(
+        model="model-router",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-azure-model-router-name",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="model-router", custom_llm_provider="azure_ai"
+    )
+    picked: Final = "gpt-4.1-nano-2025-04-14"
+    chunks: Final = [
+        _chunk("").model_copy(update={"model": ""}),
+        _chunk("Thurs").model_copy(update={"model": picked}),
+        _chunk("day").model_copy(update={"model": picked}),
+        _chunk("", finish_reason="stop").model_copy(
+            update={"model": picked, "usage": Usage(prompt_tokens=12, completion_tokens=2, total_tokens=14)}
+        ),
+    ]
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="model-router",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(model_responses=chunks),
+            model="model-router",
+            logging_obj=logging_obj,
+            custom_llm_provider="azure_ai",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="azure_ai",
+    )
+
+    events: Final = [event for event in stream] if sync_mode else [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert completed.response.model == picked

@@ -609,7 +609,7 @@ class ChunkProcessor:
         )
 
     @staticmethod
-    def _get_model_from_chunks(chunks: Sequence["_BaseChunk"], first_chunk_model: str) -> str:
+    def get_model_from_chunks(chunks: Sequence[Mapping[str, object]], first_chunk_model: str) -> str:
         """
         Get the actual model from chunks, preferring a model that differs from the first chunk.
 
@@ -617,13 +617,14 @@ class ChunkProcessor:
         while subsequent chunks have the actual model (e.g., 'gpt-4.1-nano-2025-04-14').
         This method finds the actual model for accurate cost calculation.
         """
-        # Look for a model in chunks that differs from the first chunk's model
-        for chunk in chunks:
-            chunk_model = chunk.get("model")
-            if chunk_model and chunk_model != first_chunk_model:
-                return chunk_model
-        # Fall back to first chunk's model if no different model found
-        return first_chunk_model
+        return next(
+            (
+                model
+                for chunk in chunks
+                if isinstance(model := chunk.get("model"), str) and model and model != first_chunk_model
+            ),
+            first_chunk_model,
+        )
 
     @staticmethod
     def _get_service_tier_from_chunks(chunks: Sequence["_BaseChunk"]) -> str | None:
@@ -643,7 +644,7 @@ class ChunkProcessor:
         created: Final = chunk["created"]
         first_chunk_model: Final = chunk["model"]
         # Get the actual model - for Azure Model Router, this finds the real model from later chunks
-        model: Final = ChunkProcessor._get_model_from_chunks(chunks, first_chunk_model)
+        model: Final = ChunkProcessor.get_model_from_chunks(chunks, first_chunk_model)
         system_fingerprint: Final = chunk.get("system_fingerprint", None)
         service_tier: Final = ChunkProcessor._get_service_tier_from_chunks(chunks)
 

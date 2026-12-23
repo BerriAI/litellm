@@ -1070,12 +1070,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._accumulated_provider_specific_fields[key] = val
 
     def _streamed_model(self) -> str | None:
-        models: Final = tuple(
-            model
-            for chunk in self.collected_chat_completion_chunks
-            if isinstance(model := chunk.get("model"), str) and model
-        )
-        return next((model for model in models if model != models[0]), models[0] if models else None)
+        chunks: Final = self.collected_chat_completion_chunks
+        first_chunk_model: Final = chunks[0].get("model") if chunks else None
+        if not isinstance(first_chunk_model, str):
+            return None
+        return ChunkProcessor.get_model_from_chunks(chunks, first_chunk_model) or None
 
     def _with_streamed_model(self, built: ModelResponse) -> ModelResponse:
         streamed_model: Final = self._streamed_model()
