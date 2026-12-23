@@ -3819,6 +3819,10 @@ def _forget_a_team_the_writer_lacked_when_asked(team_id: str, asked_at: int) -> 
         del _teams_seen_on_the_writer[team_id]
 
 
+def _has_a_read_replica(prisma_client: PrismaClient) -> bool:
+    return isinstance(prisma_client.db, RoutingPrismaWrapper)
+
+
 async def _find_team(
     team_id: str, prisma_client: PrismaClient, *, use_writer: bool
 ) -> LiteLLM_TeamTableCachedObj | None:
@@ -3828,13 +3832,13 @@ async def _find_team(
     )
     if stored is not None:
         _remember_the_writer_has_team(team_id)
-    elif use_writer:
+    elif use_writer or not _has_a_read_replica(prisma_client):
         _forget_a_team_the_writer_lacked_when_asked(team_id, asked_at)
     return stored
 
 
 def _the_replica_may_lag_on_a_team_the_writer_had(team_id: str, prisma_client: PrismaClient) -> bool:
-    return team_id in _teams_seen_on_the_writer and isinstance(prisma_client.db, RoutingPrismaWrapper)
+    return team_id in _teams_seen_on_the_writer and _has_a_read_replica(prisma_client)
 
 
 async def _find_team_on_the_writer_when_the_replica_misses_one_it_had(

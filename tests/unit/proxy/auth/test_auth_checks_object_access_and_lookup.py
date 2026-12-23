@@ -2451,6 +2451,36 @@ async def test_a_writer_miss_that_started_before_another_request_created_the_tea
 
 
 @pytest.mark.asyncio
+async def test_a_miss_on_a_single_database_that_started_before_the_team_was_created_does_not_hide_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    team_id: Final = "team-created-during-a-slower-miss"
+    prisma_client: Final = MagicMock()
+
+    async def miss_while_another_request_creates_the_team() -> None:
+        await _create_team_on_upsert(team_id, prisma_client)
+
+    async def miss() -> None:
+        return None
+
+    async def find_the_team() -> str:
+        return _team_json(team_id=team_id)
+
+    answers: Final = iter((miss_while_another_request_creates_the_team, miss, find_the_team))
+
+    async def read(*_args: object, **_kwargs: object) -> str | None:
+        return await next(answers)()
+
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(side_effect=read))
+    with pytest.raises(auth_checks.TeamNotFoundError):
+        await _look_up_team_for_auth(team_id, prisma_client)
+
+    team: Final = await _look_up_team_for_auth(team_id, prisma_client)
+
+    assert team.team_id == team_id
+
+
+@pytest.mark.asyncio
 async def test_a_team_no_database_has_is_looked_up_only_on_the_read_replica(monkeypatch: pytest.MonkeyPatch):
     reader: Final = AsyncMock(return_value=None)
     writer: Final = AsyncMock(return_value=None)
@@ -5483,6 +5513,23 @@ async def test_unknown_teams_are_read_from_the_database_once_per_window(
     team_miss_clock.now += auth_checks.db_cache_expiry
 
     assert await _team_read_outcome("ghost-a") == "found"
+
+
+@pytest.mark.asyncio
+async def test_a_team_deleted_after_it_was_served_is_read_from_a_single_database_once_per_window(
+    rust_auth_stores: RustAuthStores, team_miss_clock: _Clock
+) -> None:
+    rust_auth_stores.team.rows["team-a"] = LiteLLM_TeamTable(team_id="team-a")
+    assert await _team_read_outcome("team-a") == "found"
+    del rust_auth_stores.team.rows["team-a"]
+
+    assert [await _team_read_outcome("team-a") for _ in range(3)] == ["absent"] * 3
+    assert rust_auth_stores.team.lookups == [("team-a", False)] * 2
+
+    team_miss_clock.now += auth_checks.db_cache_expiry
+
+    assert await _team_read_outcome("team-a") == "absent"
+    assert rust_auth_stores.team.lookups == [("team-a", False)] * 3
 
 
 @pytest.mark.asyncio
