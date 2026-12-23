@@ -107,11 +107,52 @@ pub struct LimiterState {
     stash: Mutex<Stash>,
     request: Mutex<Option<RequestRedis>>,
     pub(crate) release: tokio::sync::Mutex<()>,
+    lending: Mutex<Lending>,
+}
+
+/// Calls running on this request's parallel slot, and whether the slot's release waits for them.
+#[derive(Default)]
+struct Lending {
+    borrowers: usize,
+    release_deferred: bool,
 }
 
 impl LimiterState {
     pub fn stash(&self) -> MutexGuard<'_, Stash> {
         self.stash.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lending(&self) -> MutexGuard<'_, Lending> {
+        self.lending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts one more call running on this request's slot, when it holds one.
+    pub fn lend_slot(&self) -> bool {
+        let mut lending = self.lending();
+        let held = self.stash().parallel_slot.is_some();
+        if held {
+            lending.borrowers += 1;
+        }
+        held
+    }
+
+    /// Whether the slot stays held because a borrower is still running on it.
+    pub(crate) fn defers_release_to_borrowers(&self) -> bool {
+        let mut lending = self.lending();
+        let deferred = lending.borrowers > 0 && self.stash().parallel_slot.is_some();
+        lending.release_deferred |= deferred;
+        deferred
+    }
+
+    /// Whether the last borrower just left a slot whose release was waiting for it.
+    pub(crate) fn last_borrower_returns_released_slot(&self) -> bool {
+        let mut lending = self.lending();
+        lending.borrowers = lending.borrowers.saturating_sub(1);
+        let due = lending.borrowers == 0 && lending.release_deferred;
+        if due {
+            lending.release_deferred = false;
+        }
+        due
     }
 
     pub fn snapshot(&self) -> Stash {
