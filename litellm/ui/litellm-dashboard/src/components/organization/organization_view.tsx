@@ -337,7 +337,6 @@ const OrganizationInfoView: React.FC<OrganizationInfoProps> = ({
 
               {isEditing ? (
                 <OrgSettingsForm
-                  organizationId={organizationId}
                   org={orgData}
                   accessToken={accessToken || ""}
                   onCancel={() => setIsEditing(false)}
@@ -402,7 +401,7 @@ const OrganizationInfoView: React.FC<OrganizationInfoProps> = ({
               )}
             </CardContent>
           </Card>
-          <OrgS3LoggingSection org={orgData} canEdit={canEditS3Logging} />
+          <OrgS3LoggingSection key={orgData.organization_id} org={orgData} canEdit={canEditS3Logging} />
         </TabsContent>
       </Tabs>
 

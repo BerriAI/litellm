@@ -3,9 +3,12 @@ import { useTranslation } from "react-i18next";
 
 import { organizationKeys } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import { fetchClient } from "@/lib/http/api";
+import type { Organization } from "@/components/networking";
 import { toast } from "@/lib/toast";
 
 import type { OrgPatchBody } from "./mapper";
+
+type BuildOrgPatch = (storedMetadata: Organization["metadata"]) => OrgPatchBody;
 
 export type PatchOrganization = (organizationId: string, body: OrgPatchBody) => Promise<unknown>;
 
@@ -18,12 +21,12 @@ const defaultPatchOrganization: PatchOrganization = async (organizationId, body)
 };
 
 export const useOrgPatch = ({
-  organizationId,
+  org,
   onSaved,
   onError,
   patchOrganization = defaultPatchOrganization,
 }: {
-  organizationId: string;
+  org: Organization;
   onSaved: () => void;
   onError: (message: string) => void;
   patchOrganization?: PatchOrganization;
@@ -31,10 +34,14 @@ export const useOrgPatch = ({
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (body: OrgPatchBody) => patchOrganization(organizationId, body),
-    onSuccess: () => {
+    scope: { id: `organization-patch-${org.organization_id}` },
+    mutationFn: (buildPatch: BuildOrgPatch) => {
+      const latest = queryClient.getQueryData<Organization>(organizationKeys.detail(org.organization_id)) ?? org;
+      return patchOrganization(org.organization_id, buildPatch(latest.metadata));
+    },
+    onSuccess: async () => {
       toast.success(t("organizations.settingsForm.toasts.updated"));
-      queryClient.invalidateQueries({ queryKey: organizationKeys.all });
+      await queryClient.invalidateQueries({ queryKey: organizationKeys.all });
       onSaved();
     },
     onError: (error: unknown) =>

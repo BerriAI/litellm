@@ -25,14 +25,14 @@ const S3LoggingForm = ({ org, onClose, patchOrganization }: S3LoggingFormProps) 
   const schema = React.useMemo(() => buildS3LoggingSchema(t), [t]);
   const form = useZodForm(schema, { defaultValues: { s3_logging: storedLogging(org.metadata) } });
   const mutation = useOrgPatch({
-    organizationId: org.organization_id,
+    org,
     onSaved: onClose,
     onError: (message) => form.setError("s3_logging", { message }),
     patchOrganization,
   });
 
   const onSubmit = form.handleSubmit(({ s3_logging }) =>
-    mutation.mutate({ metadata: metadataWithLogging(org.metadata, s3_logging) }),
+    mutation.mutate((metadata) => ({ metadata: metadataWithLogging(metadata, s3_logging) })),
   );
 
   return (

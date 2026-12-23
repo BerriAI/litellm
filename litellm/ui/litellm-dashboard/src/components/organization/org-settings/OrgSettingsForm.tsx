@@ -35,7 +35,6 @@ export const budgetDurationItems = (t: TFunction): { value: string; label: strin
   BUDGET_DURATION_OPTIONS.map((option) => ({ value: option.value, label: t(option.labelKey) }));
 
 interface OrgSettingsFormProps {
-  organizationId: string;
   org: Organization;
   accessToken: string;
   onCancel: () => void;
@@ -43,14 +42,7 @@ interface OrgSettingsFormProps {
   patchOrganization?: PatchOrganization;
 }
 
-export const OrgSettingsForm = ({
-  organizationId,
-  org,
-  accessToken,
-  onCancel,
-  onSaved,
-  patchOrganization,
-}: OrgSettingsFormProps) => {
+export const OrgSettingsForm = ({ org, accessToken, onCancel, onSaved, patchOrganization }: OrgSettingsFormProps) => {
   const { t } = useTranslation();
   const schema = React.useMemo(() => buildOrgEditSchema(t), [t]);
   const form = useZodForm(schema, { defaultValues: orgToForm(org) });
@@ -58,14 +50,15 @@ export const OrgSettingsForm = ({
   const { isDirty } = form.formState;
 
   const mutation = useOrgPatch({
-    organizationId,
+    org,
     onSaved,
     onError: (message) => toast.fromError(message),
     patchOrganization,
   });
 
   const onSubmit = form.handleSubmit((values) => {
-    mutation.mutate(buildOrgPatch(pickDirty(values, form.formState.dirtyFields), org.metadata));
+    const dirty = pickDirty(values, form.formState.dirtyFields);
+    mutation.mutate((metadata) => buildOrgPatch(dirty, metadata));
   });
 
   return (

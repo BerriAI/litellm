@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
@@ -39,10 +39,13 @@ vi.mock("@/components/mcp_server_management/MCPServerSelector", () => ({
   ),
 }));
 
+import { organizationKeys } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import type { Organization } from "@/components/networking";
 import { toast } from "@/lib/toast";
 
+import { OrgS3LoggingSection } from "./OrgS3LoggingSection";
 import { OrgSettingsForm } from "./OrgSettingsForm";
+import type { PatchOrganization } from "./useOrgPatch";
 
 const org: Organization = {
   organization_id: "org-1",
@@ -75,7 +78,6 @@ const renderForm = (overrides?: { patchOrganization?: Mock; onSaved?: () => void
   render(
     <QueryClientProvider client={queryClient}>
       <OrgSettingsForm
-        organizationId="org-1"
         org={overrides?.org ?? org}
         accessToken="token"
         onCancel={vi.fn()}
@@ -271,6 +273,71 @@ describe("OrgSettingsForm", () => {
         "Set logging in the S3 Logging section, not in metadata",
       );
       expect(patchOrganization).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("next to the S3 Logging section", () => {
+    const BothEditors = ({
+      loadOrg,
+      patchOrganization,
+    }: {
+      loadOrg: () => Promise<Organization>;
+      patchOrganization: PatchOrganization;
+    }) => {
+      const { data } = useQuery({ queryKey: organizationKeys.detail("org-1"), queryFn: loadOrg });
+      return data ? (
+        <>
+          <OrgSettingsForm
+            org={data}
+            accessToken="token"
+            onCancel={vi.fn()}
+            onSaved={vi.fn()}
+            patchOrganization={patchOrganization}
+          />
+          <OrgS3LoggingSection org={data} canEdit patchOrganization={patchOrganization} />
+        </>
+      ) : null;
+    };
+
+    it.each([
+      ["settings first", [0, 1]],
+      ["S3 first", [1, 0]],
+    ])("keeps both changes when the second save starts before the first one is done: %s", async (_name, order) => {
+      const saved: Organization[] = [{ ...org, metadata: { cost_center: "eng" } }];
+      const latest = () => saved[saved.length - 1];
+      const patchOrganization: PatchOrganization = async (_id, body) => {
+        saved.push({ ...latest(), metadata: body.metadata ?? {} });
+      };
+      const loadOrg = async () => {
+        const current = latest();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return current;
+      };
+      const user = userEvent.setup();
+      render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <BothEditors loadOrg={loadOrg} patchOrganization={patchOrganization} />
+        </QueryClientProvider>,
+      );
+
+      fireEvent.change(await screen.findByLabelText("Metadata"), { target: { value: '{"cost_center": "ops"}' } });
+      await user.click(screen.getByRole("button", { name: "Edit S3 Logging" }));
+      await user.click(screen.getByRole("button", { name: "Add S3 Bucket" }));
+      fireEvent.change(screen.getByLabelText("Bucket"), { target: { value: "org-logs" } });
+      const saveButtons = screen.getAllByRole("button", { name: "Save Changes" });
+      order.forEach((index) => fireEvent.click(saveButtons[index]));
+
+      await waitFor(() => expect(saved).toHaveLength(3));
+      expect(latest().metadata).toEqual({
+        cost_center: "ops",
+        logging: [
+          {
+            callback_name: "s3_v2",
+            callback_type: "success_and_failure",
+            callback_vars: { s3_bucket_name: "org-logs" },
+          },
+        ],
+      });
     });
   });
 });
