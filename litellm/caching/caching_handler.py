@@ -1221,10 +1221,13 @@ class LLMCachingHandler:
         self.request_kwargs = _drop_logging_obj_from_kwargs(new_kwargs)
         if _is_response_cache_excluded(model=model, kwargs=new_kwargs):
             return None
+        is_embedding: Final = call_type == CallTypes.aembedding.value
+        if not is_embedding and litellm.cache.should_use_cache(**new_kwargs) is False:
+            return None
         if new_kwargs.get("stream") is True and "cache_key" not in new_kwargs:
             new_kwargs["cache_key"] = litellm.cache.get_cache_key(**new_kwargs)
         cached_result: object | None = None
-        if call_type == CallTypes.aembedding.value:
+        if is_embedding:
             scoped_controls: Final = (
                 {"cache": new_kwargs["cache"]}
                 if not litellm.cache.is_semantic_cache() and semantic_cache_policy(new_kwargs) is not None

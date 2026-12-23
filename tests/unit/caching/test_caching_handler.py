@@ -3457,6 +3457,9 @@ async def test_response_cache_lookup_and_write_declare_the_llm_response_target(m
         def get_cache_key(self, **kwargs):
             return "k"
 
+        def should_use_cache(self, **kwargs):
+            return True
+
         def supports_async(self):
             return True
 
@@ -3486,6 +3489,27 @@ async def test_response_cache_lookup_and_write_declare_the_llm_response_target(m
 
     assert seen == {"get": "llm_response", "set": "llm_response"}
     assert current_service_target() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("message_count", "builds_key"), [(4, True), (5, False)])
+async def test_lookup_builds_a_cache_key_only_for_requests_within_max_messages(monkeypatch, message_count, builds_key):
+    async def acompletion(**kwargs):
+        return None
+
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL, max_messages=4))
+    handler = LLMCachingHandler(original_function=acompletion, request_kwargs={}, start_time=datetime.now())
+
+    await handler.async_get_cache(
+        model="gpt-3.5-turbo",
+        original_function=acompletion,
+        logging_obj=MagicMock(),
+        start_time=datetime.now(),
+        call_type=CallTypes.acompletion.value,
+        kwargs={"messages": [{"role": "user", "content": f"turn {turn}"} for turn in range(message_count)]},
+    )
+
+    assert (handler.preset_cache_key is not None) is builds_key, handler.preset_cache_key
 
 
 def _completion_logging_obj(call_type: str) -> LiteLLMLogging:
