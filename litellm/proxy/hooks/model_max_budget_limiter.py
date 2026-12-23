@@ -1016,8 +1016,21 @@ def _requested_model_name(
 def _gated_team_public_model_name(metadata: Mapping[str, object]) -> str | None:
     if metadata.get("model_group_alias") is not None:
         return None
+    return _team_public_model_name(metadata)
+
+
+def _team_public_model_name(metadata: Mapping[str, object]) -> str | None:
     name: Final = _metadata_value(metadata.get("model_info"), "team_public_model_name")
     return name if isinstance(name, str) and name and _GLOB_WILDCARD not in name else None
+
+
+def _spend_model_names(requested: str, metadata: Mapping[str, object]) -> tuple[str, ...]:
+    """The names a call's spend counts under: the name it was gated on, and for a team model a router alias reached,
+    the team model's public name too, so budgets on either name see the call."""
+    team_public_model_name: Final = _team_public_model_name(metadata)
+    if team_public_model_name is None or team_public_model_name == requested:
+        return (requested,)
+    return (requested, team_public_model_name)
 
 
 def _metadata_value(metadata: object, key: str) -> object | None:
@@ -1504,7 +1517,13 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
         )
         charges: Final = (
-            ((model,), max(response_cost - sum(cost for _, cost in delegated_costs), 0.0)),
+            (
+                _spend_model_names(
+                    model,
+                    _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+                ),
+                max(response_cost - sum(cost for _, cost in delegated_costs), 0.0),
+            ),
             *((budget_names_of(delegated_model), cost) for delegated_model, cost in delegated_costs),
         )
 

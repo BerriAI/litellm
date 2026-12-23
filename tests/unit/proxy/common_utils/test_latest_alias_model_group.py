@@ -1055,3 +1055,26 @@ async def test_a_latest_name_an_alias_sends_to_a_spent_model_falls_back_like_tha
     request, _ = _chat_request(ALIAS)
     await user_api_key_auth(request=request, api_key="Bearer external-token")
     assert get_model_from_request(await request.json(), "/v1/chat/completions", request=request) == "pinned"
+
+
+HOST_COPIES: Final = (
+    ("azure", "azure/eu/{stem}"),
+    ("vertex_ai", "vertex_ai/{stem}@default"),
+    ("bedrock", "bedrock/claude_platform/{stem}"),
+    ("databricks", "databricks/system.ai.{stem}"),
+)
+
+
+@pytest.mark.parametrize(("provider", "shape"), HOST_COPIES, ids=[shape for _, shape in HOST_COPIES])
+@pytest.mark.parametrize(("copy_of", "counted"), [(VERSIONED, (ALIAS, VERSIONED)), (ELSEWHERE, (ALIAS,))])
+def test_a_latest_name_served_by_a_hosts_copy_counts_against_the_model_it_copies(
+    provider: str, shape: str, copy_of: str, counted: tuple[str, ...]
+) -> None:
+    hosted: Final = shape.format(stem=copy_of.split("/", 1)[1])
+    litellm.register_model(
+        {hosted: {"litellm_provider": provider, "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}}
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": ALIAS, "litellm_params": {"model": hosted, "api_key": "k"}}]
+    )
+    assert latest_alias_counted_models(ALIAS, router, None) == counted

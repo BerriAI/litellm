@@ -102,7 +102,19 @@ def _cost_map_model(model: str, provider: str | None) -> str | None:
     info: Final = lookup_catalog_model_info(expand_model_latest_alias(model)[-1], provider)
     if isinstance(info, ModelInfoLookupMiss) or info["key"] not in catalog_with_runtime_registrations():
         return None
-    return DATED_SNAPSHOT_SUFFIX.sub("", get_bedrock_base_model(_without_providers(info["key"])))
+    return _model_stem(get_bedrock_base_model(_without_providers(info["key"])))
+
+
+def _model_stem(identity: str) -> str:
+    return DATED_SNAPSHOT_SUFFIX.sub("", identity.rsplit("/", 1)[-1].split("@", 1)[0])
+
+
+def _names_the_model(identity: str, target: str) -> bool:
+    return identity == target or identity.endswith((f".{target}", f"-{target}"))
+
+
+def _names_any(identity: str, targets: frozenset[str]) -> bool:
+    return any(_names_the_model(identity, target) for target in targets)
 
 
 def _serves_latest_alias_target(serving: _ServingModel, model: str) -> bool:
@@ -115,7 +127,8 @@ def _serves_latest_alias_target(serving: _ServingModel, model: str) -> bool:
     if not identified:
         return True
     hosted: Final = (f"{provider}/{_without_providers(model)}" for provider in providers if provider is not None)
-    return not identified.isdisjoint(_cost_map_model(name, None) for name in (model, *hosted))
+    targets: Final = frozenset(target for name in (model, *hosted) if (target := _cost_map_model(name, None)))
+    return any(_names_any(identity, targets) for identity in identified)
 
 
 def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, team_id: str | None) -> tuple[str, ...]:
@@ -125,8 +138,9 @@ def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, t
     other models through the router's ``model_group_alias``, a routing group, or the deployments named after it, the
     caller's team model included. Limits are checked before the router picks a deployment, so a mapping with any
     deployment that serves the versioned model counts every call against it. A deployment serves the versioned
-    model when its ``base_model`` or model resolves through the cost map to it or to a dated snapshot of it, a
-    host's own latest alias row included, and when the cost map cannot identify it
+    model when its ``base_model`` or model resolves through the cost map to it, to a dated snapshot of it or to a
+    host's copy of it under a region path, a version tag or a host prefix, a host's own latest alias row included,
+    and when the cost map cannot identify it
     """
     expanded: Final = expand_model_latest_alias(model)
     if llm_router is None or len(expanded) == 1:

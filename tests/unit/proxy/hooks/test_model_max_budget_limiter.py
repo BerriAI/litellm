@@ -1861,3 +1861,39 @@ async def test_a_latest_name_a_group_alias_sends_to_a_team_model_on_its_cost_map
         return
     with pytest.raises(litellm.BudgetExceededError, match="exceeded budget"):
         await admission()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budgeted", ["foo", "team-m"], ids=["router alias name", "team model name"])
+async def test_a_team_model_a_router_alias_reaches_spends_the_budgets_of_both_names(budgeted: str) -> None:
+    team_model_info: Final = {"team_id": TEAM_ID, "team_public_model_name": "team-m"}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(
+        dual_cache=DualCache(),
+        model_access_groups=_model_access_groups({}),
+        shared_windows=_WindowSpendDatabase().replica(),
+        counted_models=lambda model, caller_team_id: (model,),
+    )
+    budget: Final = {budgeted: FAMILY_CAP}
+    key: Final = UserAPIKeyAuth(token=KEY_HASH, team_id=TEAM_ID, model_max_budget=budget)
+    assert await limiter.is_key_within_model_budget(key, budgeted)
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "standard_logging_object": {
+                "model": _ELSEWHERE,
+                "model_group": "foo",
+                "response_cost": CHAT_COST,
+                "metadata": {"user_api_key_hash": KEY_HASH, "user_api_key_team_id": TEAM_ID},
+            },
+            "litellm_params": {
+                "metadata": {
+                    "user_api_key_model_max_budget": budget,
+                    "model_group_alias": "foo",
+                    "model_info": team_model_info,
+                }
+            },
+        },
+    )
+    with pytest.raises(litellm.BudgetExceededError, match="exceeded budget"):
+        await limiter.is_key_within_model_budget(key, budgeted)
