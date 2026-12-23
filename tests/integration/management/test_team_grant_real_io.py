@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import timezone
+from functools import partial
 from itertools import product
 from typing import Final
 
@@ -11,9 +12,16 @@ import pytest
 
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+from litellm.proxy.agent_endpoints.agent_versions import stored_agents
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler
 from litellm.proxy.agent_endpoints.change_refusal import Refused
-from litellm.proxy.agent_endpoints.team_grant import MEMBERSHIP_REQUIRED, TeamIdentity, access_of_author
+from litellm.proxy.agent_endpoints.team_grant import (
+    MEMBERSHIP_REQUIRED,
+    TeamIdentity,
+    access_at_review,
+    access_of_author,
+    editable,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.database import Database
@@ -125,11 +133,7 @@ async def test_a_proposal_is_allowed_only_where_the_call_is(
         outcomes: Final = {case: await outcome(*case) for case in cases}
     allowed: Final = {case for case, (proposes, _) in outcomes.items() if proposes}
     not_callable: Final = {case for case, (proposes, calls) in outcomes.items() if proposes and not calls}
-    open_rows: Final = {
-        ("unrestricted", open_team, plain),
-        ("names_managed", open_team, managed),
-        ("names_plain", open_team, plain),
-    }
+    open_rows: Final = {("unrestricted", open_team, plain), ("names_plain", open_team, plain)}
     assert not_callable == set()
     assert allowed == (set() if default_deny else open_rows) | {
         ("unrestricted", naming_team, managed),
@@ -186,7 +190,7 @@ def _live_key(database: str, token: str, team: str, agent: str) -> UserAPIKeyAut
 async def test_a_managed_agent_needs_a_grant_the_key_still_has(database: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxy_server, "general_settings", {})
     _agent(database, "guarded", managed=True)
-    _team(database, "guarding")
+    _team(database, "guarding", "guarded")
     revoked: Final = _live_key(database, "1" * 64, "guarding", "guarded")
     deleted: Final = _live_key(database, "2" * 64, "guarding", "guarded")
     async with _proxy(database, monkeypatch) as client:
@@ -198,7 +202,7 @@ async def test_a_managed_agent_needs_a_grant_the_key_still_has(database: str, mo
         assert isinstance(await answer(deleted), TeamIdentity)
         with psycopg.connect(database) as db:
             db.execute(
-                """UPDATE "LiteLLM_ObjectPermissionTable" SET agents = '{}' WHERE object_permission_id = %s""",
+                """UPDATE "LiteLLM_ObjectPermissionTable" SET agents = '{another}' WHERE object_permission_id = %s""",
                 ("1" * 64,),
             )
             db.execute('DELETE FROM "LiteLLM_VerificationToken" WHERE token = %s', ("2" * 64,))
@@ -245,3 +249,71 @@ async def test_a_dashboard_login_is_judged_by_the_team_it_picks(
             if isinstance(await access_of_author(client, login, *case, creating=False), TeamIdentity)
         ]
     assert allowed == [(naming, named)]
+
+
+@pytest.mark.parametrize("default_deny", [False, True])
+@pytest.mark.asyncio
+async def test_an_approval_and_a_proposal_agree_on_a_managed_agent(
+    database: str, monkeypatch: pytest.MonkeyPatch, default_deny: bool
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {"agent_access_default_deny": default_deny})
+    states: Final = ("enabled", "disabled", "unbound", "inactive")
+    agents: Final = {state: f"agreed-{state}-{default_deny}" for state in states}
+    for agent in agents.values():
+        _agent(database, agent, managed=True)
+    teams: Final = {grant: f"agreed-{grant}-{default_deny}" for grant in ("named", "unnamed", "unruled")}
+    _team(database, teams["named"], *agents.values())
+    _team(database, teams["unnamed"], "another")
+    _team(database, teams["unruled"])
+    keys: Final = {
+        (team, held): f"{default_deny:d}{index}".ljust(64, "0")
+        for index, (team, held) in enumerate(product(teams.values(), (False, True)))
+    }
+    with psycopg.connect(database) as db:
+        db.execute('UPDATE "LiteLLM_AgentsTable" SET enabled = false WHERE agent_id = %s', (agents["disabled"],))
+        db.execute('DELETE FROM "LiteLLM_AgentIdentity" WHERE agent_id = %s', (agents["unbound"],))
+        db.execute('UPDATE "LiteLLM_AgentIdentity" SET active = false WHERE agent_id = %s', (agents["inactive"],))
+        for (team, held), token in keys.items():
+            if held:
+                db.execute(
+                    'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agents) VALUES (%s, %s)',
+                    (token, list(agents.values())),
+                )
+            db.execute(
+                'INSERT INTO "LiteLLM_VerificationToken" (token, user_id, team_id, object_permission_id) '
+                "VALUES (%s, 'alice', %s, %s)",
+                (token, team, token if held else None),
+            )
+        created: Final = dict(db.execute('SELECT team_id, created_at FROM "LiteLLM_TeamTable"').fetchall())
+    cases: Final = tuple(product(teams, agents, (False, True)))
+    async with _proxy(database, monkeypatch) as client:
+
+        def key(grant: str, held: bool) -> UserAPIKeyAuth:
+            token: Final = keys[teams[grant], held]
+            return _key(teams[grant], *(agents.values() if held else ())).model_copy(
+                update={"api_key": token, "token": token, "object_permission_id": token if held else None}
+            )
+
+        async def outcome(grant: str, state: str, held: bool) -> tuple[bool, bool]:
+            team: Final = teams[grant]
+            auth: Final = key(grant, held)
+            proposal: Final = await access_of_author(client, auth, team, agents[state], creating=False)
+            identity: Final = TeamIdentity(team, created[team].replace(tzinfo=timezone.utc))
+            approval: Final = await access_at_review(client, identity, "alice", agents[state], creating=False)
+            return isinstance(proposal, TeamIdentity), approval is None
+
+        outcomes: Final = {case: await outcome(*case) for case in cases}
+        lists: Final = {
+            (grant, held): await editable(client, key(grant, held), teams[grant], partial(stored_agents, client))
+            for grant, held in product(teams, (False, True))
+        }
+    ids: Final = {
+        key: frozenset(agent.agent_id for agent in found)
+        for key, found in lists.items()
+        if not isinstance(found, Refused)
+    }
+    assert ids.keys() == lists.keys(), lists
+    listed: Final = {(grant, state, held) for grant, state, held in cases if agents[state] in ids[grant, held]}
+    proposing: Final = {case for case, (proposes, _) in outcomes.items() if proposes}
+    approving: Final = {case for case, (_, approves) in outcomes.items() if approves}
+    assert listed == proposing == approving == {("named", "enabled", False), ("named", "enabled", True)}
