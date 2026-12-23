@@ -6855,11 +6855,15 @@ async def list_team_v2(
             {"team_id": "asc"},
         )
         if nullable_sort
+        else {"team_id": sort_direction}
+        if sort_by == "team_id"
         else ({sort_by: sort_direction}, {"team_id": "asc"})
-        if sort_by in ("spend", "updated_at")
+        if sort_by in ("spend", "updated_at") or (where_conditions and sort_by in valid_sort_columns)
         else {sort_by: sort_direction}
         if sort_by in valid_sort_columns
-        else None
+        else ({"created_at": "desc"}, {"team_id": "asc"})
+        if where_conditions
+        else {"created_at": "desc"}
     )
     computed_sort: Final = not use_deleted_table and sort_by in COMPUTED_TEAM_SORTS
     sorted_ids: Final = (
@@ -6885,7 +6889,7 @@ async def list_team_v2(
             where=where_conditions,
             skip=skip,
             take=page_size,
-            order=order_by if order_by else {"created_at": "desc"},  # Default sort
+            order=order_by,
         )
         # Get total count for pagination
         total_count = await _deleted_team_db(prisma_client).count(where=where_conditions)
@@ -6895,7 +6899,7 @@ async def list_team_v2(
             where={"AND": (where_conditions, {"team_id": {"in": sorted_ids}})} if computed_sort else where_conditions,
             skip=0 if computed_sort else skip,
             take=page_size,
-            order=order_by if order_by else {"created_at": "desc"},
+            order=order_by,
             include=_INCLUDE_MODEL_TABLE,
         )
         # Get total count for pagination
@@ -7207,7 +7211,7 @@ async def ui_view_teams(
             where=where_conditions,
             skip=skip,
             take=page_size,
-            order={"created_at": "desc"},
+            order=({"created_at": "desc"}, {"team_id": "asc"}) if where_conditions else {"created_at": "desc"},
         )
 
         if not teams:

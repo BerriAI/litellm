@@ -13,6 +13,7 @@ class VertexAIProviderCostMapConfig(BaseProviderCostMapConfig):
     supported_audio_formats: tuple[Literal["mp3", "wav"], ...] | None = None
     supports_logprobs: StrictBool | None = None
     supports_search_tools_with_functions: StrictBool | None = None
+    supports_speaker_labels_with_custom_vocabulary: StrictBool | None = None
     supports_speech_metadata: StrictBool | None = None
     supports_url_context: StrictBool | None = None
     uses_embed_content: StrictBool | None = None

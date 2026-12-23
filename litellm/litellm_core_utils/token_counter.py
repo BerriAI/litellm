@@ -2631,6 +2631,16 @@ def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCo
     return count_function(tool_name) if tool_name else 0
 
 
+def _count_reasoning_item(item: Mapping[str, object], count_function: TokenCounterFunction) -> int:
+    """Counts what the Responses bridge sends for the item, its ``text`` or else the whole item as a string."""
+    return count_function(str(item.get("text", item)))
+
+
+_TEXT_ONLY_BLOCK_COUNTERS: Final[Mapping[str, Callable[[Mapping[str, object], TokenCounterFunction], int]]] = (
+    MappingProxyType({"tool_reference": _count_tool_reference_block, "reasoning": _count_reasoning_item})
+)
+
+
 def messages_contain_input_audio_content_blocks(messages: object) -> bool:
     return next(_input_audio_blocks(messages), None) is not None
 
@@ -2732,8 +2742,8 @@ def _count_content_list(
                     pdf_pricing,
                     media_models=media_models,
                 )
-            elif c["type"] == "tool_reference":
-                num_tokens += _count_tool_reference_block(c, count_function)
+            elif (count_block := _TEXT_ONLY_BLOCK_COUNTERS.get(c["type"])) is not None:
+                num_tokens += count_block(c, count_function)
             elif (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
                 num_tokens += _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))
             elif c["type"] == "input_audio":

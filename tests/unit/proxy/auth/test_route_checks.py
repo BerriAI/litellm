@@ -5567,6 +5567,7 @@ def test_proxy_admin_viewer_allowed_self_scoped_credential_writes(method: str, r
         ("PUT", "/v1/mcp/server"),
         ("DELETE", "/v1/mcp/server/srv-1"),
         ("POST", "/v1/mcp/server/import"),
+        ("POST", "/v1/mcp/server/install"),
         ("POST", "/v1/mcp/server/srv-1/pin"),
         ("PATCH", "/v1/mcp/server/srv-1/oauth-user-credential"),
         ("PUT", "/v1/mcp/server/srv-1/user-credential"),

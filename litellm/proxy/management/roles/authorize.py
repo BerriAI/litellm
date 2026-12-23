@@ -29,7 +29,9 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
         Permission.MCP_SERVER_HEALTH_RUN,
         Permission.MCP_SUBMISSION_READ,
         Permission.MCP_TOOLSET_READ,
+        Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
+        Permission.GUARDRAIL_APPROVE,
     }
 )
 # The table does not exist, or the gateway's database login was never given it.
@@ -38,6 +40,7 @@ _NOT_SET_UP: Final = frozenset({"42P01", "42501"})
 _STALLS: Final = DBLookupStallTracker()
 # The attribute a marked endpoint carries: the permissions that open it.
 _OPENED_BY: Final = "litellm_opened_by"
+_OPENED_BY_ROLE: Final = "litellm_opened_by_role"
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,9 +154,20 @@ def widened_by_roles(
         try:
             return rule(*args, **kwargs)
         except (HTTPException, ProxyException):
+            request.scope[_OPENED_BY_ROLE] = True
             return True
 
     return rule_then_role
+
+
+def held(caller: UserAPIKeyAuth) -> frozenset[Permission]:
+    """Only what roles gave the caller on this endpoint. Empty for a proxy admin, whose power is not from a role."""
+    return known_permissions(caller.role_permissions)
+
+
+def opened_by_role(request: Request) -> bool:
+    """Whether today's rules refused this request and a role let it in."""
+    return request.scope.get(_OPENED_BY_ROLE) is True
 
 
 def may(caller: UserAPIKeyAuth, permission: Permission) -> bool:
