@@ -37,6 +37,8 @@ from litellm.types.llms.gemini import (
     BidiGenerateContentServerContent,
     BidiGenerateContentServerMessage,
     BidiGenerateContentSetup,
+    EndOfSpeechSensitivityEnum,
+    StartOfSpeechSensitivityEnum,
 )
 from litellm.types.llms.openai import (
     OpenAIRealtimeContentPartDone,
@@ -97,6 +99,18 @@ _NO_COST_MAP_ROW: Final[Mapping[str, object]] = MappingProxyType({})
 _GEMINI_LIVE_RESPONSE_MODALITIES: Final = frozenset({"TEXT", "AUDIO"})
 _GEMINI_LIVE_AVATAR_RESPONSE_MODALITIES: Final = _GEMINI_LIVE_RESPONSE_MODALITIES | {"VIDEO"}
 
+
+# Gemini accepts only its enum spellings; anything else is dropped, not forwarded
+_START_OF_SPEECH_SENSITIVITIES: Final[Mapping[object, StartOfSpeechSensitivityEnum]] = {
+    "START_SENSITIVITY_UNSPECIFIED": "START_SENSITIVITY_UNSPECIFIED",
+    "START_SENSITIVITY_HIGH": "START_SENSITIVITY_HIGH",
+    "START_SENSITIVITY_LOW": "START_SENSITIVITY_LOW",
+}
+_END_OF_SPEECH_SENSITIVITIES: Final[Mapping[object, EndOfSpeechSensitivityEnum]] = {
+    "END_SENSITIVITY_UNSPECIFIED": "END_SENSITIVITY_UNSPECIFIED",
+    "END_SENSITIVITY_HIGH": "END_SENSITIVITY_HIGH",
+    "END_SENSITIVITY_LOW": "END_SENSITIVITY_LOW",
+}
 
 # Per https://docs.cloud.google.com/vertex-ai/generative-ai/docs/live-api/configure-language-voice (2026-10-28)
 GEMINI_LIVE_DOCUMENTED_VOICES: Final[frozenset[str]] = frozenset(
@@ -563,6 +577,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             automatic_activity_dection["prefixPaddingMs"] = value["prefix_padding_ms"]
         if "silence_duration_ms" in value and isinstance(value["silence_duration_ms"], int):
             automatic_activity_dection["silenceDurationMs"] = value["silence_duration_ms"]
+        start_sensitivity: Final = _START_OF_SPEECH_SENSITIVITIES.get(value.get("start_of_speech_sensitivity"))
+        if start_sensitivity is not None:
+            automatic_activity_dection["startOfSpeechSensitivity"] = start_sensitivity
+        end_sensitivity: Final = _END_OF_SPEECH_SENSITIVITIES.get(value.get("end_of_speech_sensitivity"))
+        if end_sensitivity is not None:
+            automatic_activity_dection["endOfSpeechSensitivity"] = end_sensitivity
         return automatic_activity_dection
 
     def get_supported_openai_params(self, model: str) -> list[str]:
