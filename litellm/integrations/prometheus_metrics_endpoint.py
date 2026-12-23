@@ -10,14 +10,15 @@ scrapes that want the same output, and streams the payload back in chunks.
 from __future__ import annotations
 
 import asyncio
-import gzip
-from collections.abc import Callable, Iterator, Mapping
+import zlib
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
 
 from prometheus_client import CollectorRegistry
 from prometheus_client.exposition import choose_encoder, gzip_accepted
+from prometheus_client.openmetrics.exposition import CONTENT_TYPE_LATEST as OPENMETRICS_CONTENT_TYPE
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
@@ -25,37 +26,48 @@ from starlette.routing import Match, Route, get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 from typing_extensions import override
 
+from litellm.integrations.prometheus_fast_exposition import ExpositionFormat, iter_exposition
+
 RESPONSE_CHUNK_SIZE_BYTES: Final = 64 * 1024
 METRICS_PATH: Final = "/metrics"
 
 _GZIP_HEADERS: Final = MappingProxyType({"Content-Encoding": "gzip"})
+_GZIP_WBITS: Final = 31
 
 
 @dataclass(frozen=True, slots=True)
 class ScrapeRequest:
     """What a scrape asks for, normalized so that header spellings sharing an output share a render."""
 
-    encoder: Callable[[CollectorRegistry], bytes]
+    exposition_format: ExpositionFormat
     content_type: str
     gzipped: bool
     metric_names: tuple[str, ...]
 
 
 def parse_scrape_request(accept: str, accept_encoding: str, metric_names: tuple[str, ...]) -> ScrapeRequest:
-    encoder, content_type = choose_encoder(accept)
+    _, content_type = choose_encoder(accept)
     return ScrapeRequest(
-        encoder=encoder,
+        exposition_format="openmetrics" if content_type == OPENMETRICS_CONTENT_TYPE else "text",
         content_type=content_type,
         gzipped=gzip_accepted(accept_encoding),
         metric_names=metric_names,
     )
 
 
+def _gzipped(chunks: Iterator[bytes]) -> Iterator[bytes]:
+    compressor: Final = zlib.compressobj(wbits=_GZIP_WBITS)
+    for chunk in chunks:
+        yield compressor.compress(chunk)
+    yield compressor.flush()
+
+
 def render_scrape(registry: CollectorRegistry, request: ScrapeRequest) -> bytes:
-    rendered: Final = request.encoder(
-        registry.restricted_registry(request.metric_names) if request.metric_names else registry  # pyright: ignore[reportArgumentType]  # RestrictedRegistry is registry-shaped but not a subclass
+    families: Final = iter_exposition(
+        registry.restricted_registry(request.metric_names) if request.metric_names else registry,  # pyright: ignore[reportArgumentType]  # RestrictedRegistry is registry-shaped but not a subclass
+        request.exposition_format,
     )
-    return gzip.compress(rendered) if request.gzipped else rendered
+    return b"".join(_gzipped(families) if request.gzipped else families)
 
 
 class CoalescedScrapeRenderer:
