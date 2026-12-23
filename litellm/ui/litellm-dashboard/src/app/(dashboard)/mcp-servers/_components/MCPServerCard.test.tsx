@@ -171,3 +171,36 @@ describe("MCPServerCard stdio availability", () => {
     expect(screen.queryByText("stdio disabled")).not.toBeInTheDocument();
   });
 });
+
+describe("MCPServerCard missing vendor client", () => {
+  const renderNeeding = (overrides: Partial<MCPServer>, onAddOAuthClient?: () => void) => {
+    const onClick = vi.fn();
+    const server = { ...baseServer, ...overrides } as MCPServer;
+    render(<MCPServerCard server={server} onClick={onClick} onAddOAuthClient={onAddOAuthClient} />);
+    return onClick;
+  };
+
+  it("opens the client setup without opening the server", async () => {
+    const onAdd = vi.fn();
+    const onClick = renderNeeding({ needs_oauth_client: "github" }, onAdd);
+    await userEvent.click(screen.getByRole("button", { name: "Add client ID" }));
+    expect(onAdd).toHaveBeenCalledOnce();
+    expect(onClick).not.toHaveBeenCalled();
+  });
+
+  it("points to config.yaml for a server the dashboard cannot edit", () => {
+    renderNeeding({ needs_oauth_client: "github", is_config: true }, vi.fn());
+    expect(screen.getByText("Set client_id for this server in config.yaml")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add client ID" })).not.toBeInTheDocument();
+  });
+
+  it("offers no button where this admin cannot save one", () => {
+    renderNeeding({ needs_oauth_client: "github" });
+    expect(screen.queryByRole("button", { name: "Add client ID" })).not.toBeInTheDocument();
+  });
+
+  it("says nothing when the server can sign users in", () => {
+    renderNeeding({ needs_oauth_client: null }, vi.fn());
+    expect(screen.queryByText("Client ID needed")).not.toBeInTheDocument();
+  });
+});

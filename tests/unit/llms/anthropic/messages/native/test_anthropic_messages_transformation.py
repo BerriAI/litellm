@@ -1128,6 +1128,18 @@ TEAM_ADVISOR_ROUTER_MODELS: Final = (
         "litellm_params": {"model": "anthropic/claude-opus-4-6"},
         "model_info": {"team_id": "team-b", "team_public_model_name": "both-wild/*"},
     },
+    {"model_name": "advisor-*", "litellm_params": {"model": "openai/*"}},
+    {"model_name": "shadowed-advisor", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+    {
+        "model_name": "model_name_team-a_3",
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"team_id": "team-a", "team_public_model_name": "shadowed-advisor"},
+    },
+    {
+        "model_name": "model_name_team-b_4",
+        "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"},
+        "model_info": {"team_id": "team-b", "team_public_model_name": "shadowed-advisor"},
+    },
 )
 
 
@@ -1151,6 +1163,9 @@ TEAM_ADVISOR_ROUTER_MODELS: Final = (
         (None, "advisor-group", "claude-opus-4-8"),
         ("team-a", "advisor-group", "claude-opus-4-8"),
         ("team-a", "advisor-group-alias", "claude-opus-4-8"),
+        ("team-a", "shadowed-advisor", "claude-opus-4-8"),
+        ("team-b", "shadowed-advisor", "claude-opus-4-8"),
+        ("team-a", "model_name_team-b_1", "model_name_team-b_1"),
     ],
 )
 def test_an_advisor_tool_reaches_anthropic_with_the_model_the_callers_team_serves_under_that_name(
