@@ -834,6 +834,30 @@ async def test_no_frame_reaches_the_client_when_the_fallback_also_overflows_befo
     assert host.deployments_called() == ["a", "b"]
 
 
+async def test_no_frame_reaches_the_client_when_the_context_window_fallback_sends_an_error_frame_before_content(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, error_frame()))
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream = await open_stream(core)
+    with pytest.raises(litellm.InternalServerError, match="Overloaded"):
+        await anext(aiter(stream))
+    assert host.deployments_called() == ["a", "b"]
+
+
+async def test_the_fallback_message_start_still_reaches_the_client_when_an_error_frame_fallback_fails_before_content(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error_frame()))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, error=context_window("b")))
+    core = make_core(model_list=GROUPS_AB, fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream = aiter(await open_stream(core))
+    assert await anext(stream) == RETRY_MESSAGE_START
+    with pytest.raises(litellm.ContextWindowExceededError):
+        await anext(stream)
+
+
 async def test_a_context_window_error_raised_before_content_reaches_the_caller_when_its_chain_has_no_target(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

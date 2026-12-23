@@ -2369,7 +2369,14 @@ async def _anthropic_recover_stream_error(
                 retried if isinstance(retried, Exception) else fallback_error, model, fallback_error.llm_provider
             )
         )
-        async for item in _anthropic_fallback_attempt(attempt, last_error, wrapper, progress.message_start_sent):
+        holds_preamble: Final = (
+            not progress.message_start_sent
+            and not isinstance(stream_error, MidStreamFallbackError)
+            and _stream_fallback_error_for_raised(attempt, stream_error, model, progress.has_generated_content) is None
+        )
+        async for item in _anthropic_fallback_attempt(
+            attempt, last_error, wrapper, progress.message_start_sent, holds_preamble=holds_preamble
+        ):
             yield item
         return
     response, attempted, budget = retried
@@ -2443,11 +2450,22 @@ async def _anthropic_yield_recovered(
             await aclose_if_supported(recovered)
 
 
+def _raise_a_held_error_frame(frame: bytes, model: str) -> None:
+    from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
+    from litellm.llms.anthropic.messages.native.streaming_iterator import parse_anthropic_error_event
+
+    error_event: Final = parse_anthropic_error_event(frame)
+    if error_event is not None:
+        raise anthropic_error_frame_exception(*error_event, model)
+
+
 async def _anthropic_fallback_attempt(
     attempt: StreamAttempt,
     e: MidStreamFallbackError,
     wrapper: FallbackAwareAnthropicMessagesStream,
     message_start_sent: bool,
+    *,
+    holds_preamble: bool,
 ) -> AsyncGenerator[bytes, None]:
     """Re-enters the fallback walk for a ``/v1/messages`` stream error and yields what the fallback produces."""
     trigger: Final = _fallback_trigger(
@@ -2458,15 +2476,19 @@ async def _anthropic_fallback_attempt(
     try:
         fallback_response: Final = await attempt.fallback(trigger)
         held: tuple[bytes, ...] = ()  # rebind-ok: the fallback's frames before content, dropped when it fails
+        holding = holds_preamble  # rebind-ok: cleared once a frame of the fallback reaches the client
         async for fallback_item in _anthropic_yield_recovered(fallback_response, wrapper, message_start_sent):
+            if holding:
+                _raise_a_held_error_frame(fallback_item, e.model)
             content_seen = content_seen or not _is_anthropic_preamble_chunk(fallback_item)
-            if content_seen or message_start_sent or _is_keepalive_frame(fallback_item):
-                for held_item in held:
-                    yield held_item
-                held = ()
-                yield fallback_item
-            else:
+            if holding and not content_seen and not _is_keepalive_frame(fallback_item):
                 held = (*held, fallback_item)
+                continue
+            holding = False
+            for held_item in held:
+                yield held_item
+            held = ()
+            yield fallback_item
         for held_item in held:
             yield held_item
     except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
