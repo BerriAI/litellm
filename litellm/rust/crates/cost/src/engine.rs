@@ -131,6 +131,7 @@ mod parity {
                     .map(|units| RerankBilledUnits {
                         search_units: units.get("search_units").and_then(Value::as_u64),
                         input_tokens: units.get("input_tokens").and_then(Value::as_u64),
+                        total_tokens: units.get("total_tokens").and_then(Value::as_u64),
                     }),
             })),
             "speech" => PriceQuery::Speech(Box::new(SpeechQuery {
@@ -478,6 +479,24 @@ mod parity {
     #[case::rerank_search_units_and_tokens("rerank", "search_units_and_tokens")]
     #[case::rerank_no_billed_units("rerank", "no_billed_units")]
     #[case::rerank_empty_billed_units("rerank", "empty_billed_units")]
+    #[case::rerank_jina_ai_total_tokens("rerank", "jina_ai_total_tokens")]
+    #[case::rerank_jina_ai_no_total_tokens("rerank", "jina_ai_no_total_tokens")]
+    #[case::rerank_voyage_total_tokens("rerank", "voyage_total_tokens")]
+    #[case::rerank_dashscope_total_tokens("rerank", "dashscope_total_tokens")]
+    #[case::rerank_deepinfra_total_tokens("rerank", "deepinfra_total_tokens")]
+    #[case::rerank_deepinfra_search_units_on_a_query_row(
+        "rerank",
+        "deepinfra_search_units_on_a_query_row"
+    )]
+    #[case::rerank_hosted_vllm_total_tokens("rerank", "hosted_vllm_total_tokens")]
+    #[case::rerank_hosted_vllm_no_tokens_bills_search_units(
+        "rerank",
+        "hosted_vllm_no_tokens_bills_search_units"
+    )]
+    #[case::rerank_fireworks_ai_search_units_at_the_query_rate(
+        "rerank",
+        "fireworks_ai_search_units_at_the_query_rate"
+    )]
     #[case::speech_characters("speech", "characters")]
     #[case::speech_no_characters("speech", "no_characters")]
     #[case::speech_text_tokens("speech", "text_tokens")]

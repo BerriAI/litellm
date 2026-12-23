@@ -5364,6 +5364,184 @@
     "completion": 0.0,
     "total": 0.048
    }
+  },
+  {
+   "kind": "rerank",
+   "name": "jina_ai_total_tokens",
+   "row_key": "capture/rerank-jina_ai",
+   "row": {
+    "litellm_provider": "jina_ai",
+    "mode": "rerank",
+    "input_cost_per_token": 1.8e-08
+   },
+   "provider": "jina_ai",
+   "billed_units": {
+    "search_units": 2,
+    "total_tokens": 4321
+   },
+   "expected": {
+    "prompt": 7.7778e-05,
+    "completion": 0.0,
+    "total": 7.7778e-05
+   }
+  },
+  {
+   "kind": "rerank",
+   "name": "jina_ai_no_total_tokens",
+   "row_key": "capture/rerank-jina_ai",
+   "row": {
+    "litellm_provider": "jina_ai",
+    "mode": "rerank",
+    "input_cost_per_token": 1.8e-08
+   },
+   "provider": "jina_ai",
+   "billed_units": {
+    "search_units": 2
+   },
+   "expected": {
+    "prompt": 0.0,
+    "completion": 0.0,
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "rerank",
+   "name": "voyage_total_tokens",
+   "row_key": "capture/rerank-voyage",
+   "row": {
+    "litellm_provider": "voyage",
+    "mode": "rerank",
+    "input_cost_per_token": 5e-08
+   },
+   "provider": "voyage",
+   "billed_units": {
+    "total_tokens": 4321
+   },
+   "expected": {
+    "prompt": 0.00021605,
+    "completion": 0.0,
+    "total": 0.00021605
+   }
+  },
+  {
+   "kind": "rerank",
+   "name": "dashscope_total_tokens",
+   "row_key": "capture/rerank-dashscope",
+   "row": {
+    "litellm_provider": "dashscope",
+    "mode": "rerank",
+    "input_cost_per_token": 1.1e-07
+   },
+   "provider": "dashscope",
+   "billed_units": {
+    "total_tokens": 4321
+   },
+   "expected": {
+    "prompt": 0.00047531,
+    "completion": 0.0,
+    "total": 0.00047531
+   }
+  },
+  {
+   "kind": "rerank",
+   "name": "deepinfra_total_tokens",
+   "row_key": "capture/rerank-deepinfra",
+   "row": {
+    "litellm_provider": "deepinfra",
+    "mode": "rerank",
+    "input_cost_per_token": 2.5e-08
+   },
+   "provider": "deepinfra",
+   "billed_units": {
+    "search_units": 2,
+    "total_tokens": 4321
+   },
+   "expected": {
+    "prompt": 0.000108025,
+    "completion": 0.0,
+    "total": 0.000108025
+   }
+  },
+  {
+   "kind": "rerank",
+   "name": "deepinfra_search_units_on_a_query_row",
+   "row_key": "capture/rerank-deepinfra-query",
+   "row": {
+    "litellm_provider": "deepinfra",
+    "mode": "rerank",
+    "input_cost_per_query": 0.002,
+    "input_cost_per_token": 2.5e-08
+   },
+   "provider": "deepinfra",
+   "billed_units": {
+    "search_units": 2,
+    "total_tokens": 4321
+   },
+   "expected": {
+    "prompt": 0.004,
+    "completion": 0.0,
+    "total": 0.004
+   }
+  },
+  {
+   "kind": "rerank",
+   "name": "hosted_vllm_total_tokens",
+   "row_key": "capture/rerank-hosted_vllm",
+   "row": {
+    "litellm_provider": "hosted_vllm",
+    "mode": "rerank",
+    "input_cost_per_token": 3e-08
+   },
+   "provider": "hosted_vllm",
+   "billed_units": {
+    "search_units": 1,
+    "total_tokens": 4321
+   },
+   "expected": {
+    "prompt": 0.00012963,
+    "completion": 0.0,
+    "total": 0.00012963
+   }
+  },
+  {
+   "kind": "rerank",
+   "name": "hosted_vllm_no_tokens_bills_search_units",
+   "row_key": "capture/rerank-hosted_vllm-query",
+   "row": {
+    "litellm_provider": "hosted_vllm",
+    "mode": "rerank",
+    "input_cost_per_query": 0.002
+   },
+   "provider": "hosted_vllm",
+   "billed_units": {
+    "search_units": 3,
+    "total_tokens": 0
+   },
+   "expected": {
+    "prompt": 0.006,
+    "completion": 0.0,
+    "total": 0.006
+   }
+  },
+  {
+   "kind": "rerank",
+   "name": "fireworks_ai_search_units_at_the_query_rate",
+   "row_key": "capture/rerank-fireworks_ai",
+   "row": {
+    "litellm_provider": "fireworks_ai",
+    "mode": "rerank",
+    "input_cost_per_query": 0.0015,
+    "input_cost_per_token": 1e-07
+   },
+   "provider": "fireworks_ai",
+   "billed_units": {
+    "search_units": 4321
+   },
+   "expected": {
+    "prompt": 6.4815000000000005,
+    "completion": 0.0,
+    "total": 6.4815000000000005
+   }
   }
  ]
 }

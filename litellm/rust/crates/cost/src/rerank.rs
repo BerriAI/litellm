@@ -1,9 +1,12 @@
 //! The `rerank` kind, a port of the rule every rerank provider shares (`calculate_rerank_cost`,
 //! `llms/base_llm/rerank/transformation.py`), which `rerank_cost` (`litellm/cost/rerank/calculator.py`) calls.
 //! Search units bill at the query rate, and a row without one bills the input tokens. A response that reports no
-//! billed units is free
+//! billed units is free. Jina AI, Voyage, and DashScope bill the total tokens instead, DeepInfra and hosted vLLM
+//! pick between the two, and Fireworks AI bills its search units at the query rate or else the token rate. The
+//! Fireworks AI catalog lookup behind a row with no query rate stays in Python
 
 use crate::metered::{self, Billed, Charge};
+use crate::money::Usd;
 use crate::price::{InputUnit, Meter};
 use crate::priced::Quantity;
 use crate::query::{Header, Kind};
@@ -30,21 +33,50 @@ pub struct RerankBilledUnits {
     pub search_units: Option<u64>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub input_tokens: Option<u64>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub total_tokens: Option<u64>,
 }
 
 pub(crate) fn price<S: RowSource>(source: &S, query: &RerankQuery) -> PriceOutcome {
+    let provider = query
+        .header
+        .candidates
+        .first()
+        .map(|candidate| candidate.provider.to_string());
     metered::price(source, &query.header, Kind::Rerank, |_, quote| {
         let Some(units) = query.billed_units else {
             return Billed::Charges(Vec::new());
         };
-        let charge = match (units.search_units, units.input_tokens) {
-            (Some(searches), _) if quote.rate(&QUERY).is_some() => {
+        let priced = |meter: &Meter| quote.rate(meter).is_some();
+        let shared = || match (units.search_units, units.input_tokens) {
+            (Some(searches), _) if priced(&QUERY) => {
                 Some(Charge::prompt(QUERY, Quantity::Count(searches)))
             }
-            (_, Some(tokens)) if quote.rate(&Meter::TEXT_INPUT).is_some() => {
+            (_, Some(tokens)) if priced(&Meter::TEXT_INPUT) => {
                 Some(Charge::prompt(Meter::TEXT_INPUT, Quantity::Count(tokens)))
             }
             _ => None,
+        };
+        let total_tokens = || {
+            let tokens = units.total_tokens.filter(|_| priced(&Meter::TEXT_INPUT))?;
+            Some(Charge::prompt(Meter::TEXT_INPUT, Quantity::Count(tokens)))
+        };
+        let charge = match provider.as_deref() {
+            Some("jina_ai" | "voyage" | "dashscope") => total_tokens(),
+            Some("deepinfra") if priced(&QUERY) && units.search_units.is_some() => shared(),
+            Some("deepinfra") => total_tokens(),
+            Some("hosted_vllm") => total_tokens()
+                .filter(|charge| {
+                    charge.quantity != Quantity::Count(0)
+                        && quote
+                            .rate(&Meter::TEXT_INPUT)
+                            .is_some_and(|rate| rate.unit_price * Quantity::Count(1) > Usd::ZERO)
+                })
+                .or_else(shared),
+            Some("fireworks_ai") => units.search_units.map(|searches| {
+                Charge::prompt(QUERY, Quantity::Count(searches)).or_rate_of(Meter::TEXT_INPUT)
+            }),
+            _ => shared(),
         };
         Billed::Charges(charge.into_iter().collect())
     })
@@ -79,6 +111,7 @@ mod tests {
             billed_units: units.map(|(search_units, input_tokens)| RerankBilledUnits {
                 search_units,
                 input_tokens,
+                total_tokens: None,
             }),
         };
         assert_eq!(total_of(price(&source, &query)), expected);
