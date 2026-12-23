@@ -93,6 +93,8 @@ pub struct PreCallFacts {
     #[serde(default)]
     pub reuses_request_slot: bool,
     #[serde(default)]
+    pub borrows_request_slot: bool,
+    #[serde(default)]
     pub nested_tool_call: bool,
     #[serde(default)]
     pub prior_response: Option<PriorResponse>,
@@ -805,7 +807,7 @@ impl ParallelRequestLimiter {
         {
             let mut stash = state.stash();
             stash.first_pass_admitted = true;
-            if !reuse && !facts.nested_tool_call {
+            if (!reuse || facts.borrows_request_slot) && !facts.nested_tool_call {
                 stash.rate_limit_response = Some(response);
             }
             if let Some(slot_id) = slot_id {
@@ -2106,6 +2108,7 @@ impl ParallelRequestLimiter {
                     requested_model,
                     ptu_ceiling: built.ptu_ceiling.or(inputs.held_ptu_ceiling),
                     reuses_request_slot,
+                    borrows_request_slot: inputs.borrows_request_slot,
                     nested_tool_call,
                     ..base
                 },

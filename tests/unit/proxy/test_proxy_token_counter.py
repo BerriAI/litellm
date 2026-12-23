@@ -2314,6 +2314,30 @@ async def test_an_opted_in_azure_grok_answers_the_xai_error_its_admin_chose_to_c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("xai_status", "error_type"),
+    [(400, "invalid_request_error"), (401, "authentication_error"), (429, "rate_limit_error"), (500, "api_error")],
+)
+async def test_a_bedrock_mantle_grok_answers_the_xai_error_its_admin_chose_to_count_with(
+    monkeypatch: pytest.MonkeyPatch, xai_status: int, error_type: str
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "xai-env-key")
+    deployment: Final = {
+        "model_name": "mantle-grok",
+        "litellm_params": {"model": "bedrock_mantle/xai.grok-4.3", "api_base": "https://unused.invalid"},
+        "model_info": {"token_count_model": {"model": "grok-4.3", "litellm_provider": "xai"}},
+    }
+
+    response, route = await _count_with_xai_mocked(
+        monkeypatch, deployment, token_ids=0, xai_reply=httpx.Response(xai_status, text="xai refused")
+    )
+
+    assert route.call_count == 1
+    assert isinstance(response, JSONResponse) and response.status_code == xai_status, response
+    assert json.loads(bytes(response.body))["error"] == {"type": error_type, "message": "xai refused"}
+
+
+@pytest.mark.asyncio
 async def test_a_token_count_model_no_provider_can_count_tells_the_admin_to_set_its_provider(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

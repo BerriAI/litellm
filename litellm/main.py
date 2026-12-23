@@ -4503,6 +4503,30 @@ def _bridge_params_with_chat_names_for_converse_fields(
     }
 
 
+def _chat_params_refused_after_bridging_to_converse(
+    chat_params: Mapping[str, object],
+    *,
+    model: str,
+    custom_llm_provider: str,
+    api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+) -> frozenset[str]:
+    from litellm.llms.bedrock.responses.transformation import is_kimi_k3
+    from litellm.responses.main import native_responses_dispatch
+
+    if chat_params.get("top_p") is None or not is_kimi_k3(model):
+        return frozenset()
+    dispatch: Final = native_responses_dispatch(
+        f"{custom_llm_provider}/{model}", custom_llm_provider, deployment_model_info, api_base
+    )
+    if dispatch is not None:
+        return frozenset()
+    verbose_logger.warning(
+        "Not sending top_p=%r for Bedrock model=%r because the Converse API refuses it.", chat_params["top_p"], model
+    )
+    return frozenset({"top_p"})
+
+
 def _responses_bridge_optional_params(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     summary_alias: object,
@@ -4522,7 +4546,16 @@ def _responses_bridge_optional_params(
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
     mapped_params = (  # rebind-ok: Converse-named fields go back to the chat names the Responses bridge reads
         _bridge_params_with_chat_names_for_converse_fields(
-            mapped_params, chat_params, drop_policy(routing_kwargs).additional_drop_params
+            mapped_params,
+            chat_params,
+            drop_policy(routing_kwargs).additional_drop_params
+            | _chat_params_refused_after_bridging_to_converse(
+                chat_params,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                api_base=reached_api_base,
+                deployment_model_info=deployment_model_info,
+            ),
         )
         if custom_llm_provider == "bedrock"
         else mapped_params

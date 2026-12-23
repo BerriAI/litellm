@@ -624,6 +624,7 @@ class ChatCompletionThinkingBlock(TypedDict, total=False):
     signature: str | None
     cache_control: dict | ChatCompletionCachedContent | None
     index: ReadOnly[int]
+    text_offset: ReadOnly[int]
 
 
 class ChatCompletionRedactedThinkingBlock(TypedDict, total=False):
@@ -631,6 +632,7 @@ class ChatCompletionRedactedThinkingBlock(TypedDict, total=False):
     data: str
     cache_control: dict | ChatCompletionCachedContent | None
     index: ReadOnly[int]
+    text_offset: ReadOnly[int]
 
 
 class ChatCompletionReasoningSummaryTextBlock(TypedDict, total=False):

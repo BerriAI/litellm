@@ -1149,7 +1149,9 @@
         "filteredTitle": "No matching agents",
         "title": "No agents yet",
         "filteredDescription": "Adjust the search to see more agents.",
-        "description": "Add an agent to make it available in your organization."
+        "description": "Add an agent to make it available in your organization.",
+        "memberTitle": "No agents listed here",
+        "memberDescription": "To see the agents your teams can change, select Propose a change."
       },
       "loading": "Loading agents…",
       "searchPlaceholder": "Search agents by name, ID, or description...",
@@ -3648,7 +3650,8 @@
         "skills": "Skills",
         "skillsNote": "Granted on this key. Grants from access groups are not listed here.",
         "serverTools_one": "{{name}}, {{count}} tool",
-        "serverTools_other": "{{name}}, {{count}} tools"
+        "serverTools_other": "{{name}}, {{count}} tools",
+        "serverNoTools": "{{name}}, no tools allowed"
       },
       "guardrails": {
         "title": "Guardrails",
@@ -4257,6 +4260,7 @@
       "group": "Group",
       "tools_one": "tool",
       "tools_other": "tools",
+      "noToolsAllowed": "0 tools (all denied)",
       "toolset": "Toolset",
       "empty": "No MCP servers, access groups, or toolsets configured"
     },
@@ -16833,7 +16837,8 @@
       "failedRequests": "Failed Requests",
       "avgResponseTimeMs": "Avg Response Time Ms",
       "cacheReadInputTokens": "Cache Read Input Tokens",
-      "cacheCreationInputTokens": "Cache Creation Input Tokens"
+      "cacheCreationInputTokens": "Cache Creation Input Tokens",
+      "cacheHitRate": "Cache Hit Rate"
     },
     "topKeys": {
       "title": "Top Virtual Keys by Spend",
@@ -16863,6 +16868,16 @@
       "promptCaching": "Prompt Caching Metrics",
       "cacheRead": "Cache Read: {{tokens}} tokens",
       "cacheCreation": "Cache Creation: {{tokens}} tokens",
+      "cacheHitRate": "Cache Hit Rate: {{rate}}",
+      "cacheHitRateFormula": "Cache read tokens / total input tokens × 100 (excludes output tokens)",
+      "cacheHitRateNoData": "No data",
+      "cacheViewLabel": "Prompt caching view",
+      "cacheViewTokens": "Tokens",
+      "cacheViewHitRate": "Hit Rate %",
+      "cacheReadLabel": "Cache Read",
+      "cacheCreationLabel": "Cache Creation",
+      "totalInputLabel": "Total Input",
+      "tokensCount": "{{tokens}} tokens",
       "totalTokensOverTime": "Total Tokens Over Time",
       "totalRequestsOverTime": "Total Requests Over Time"
     },

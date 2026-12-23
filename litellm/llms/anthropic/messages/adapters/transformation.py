@@ -506,7 +506,7 @@ class AnthropicAdapter:
         #########################################################
         # Created Typed Request Body
         #########################################################
-        request_body: Final = AnthropicMessagesRequest(model=model, messages=messages, **kwargs)
+        request_body: Final = AnthropicMessagesRequest(model=model, messages=messages, **kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
 
         (
             translated_body,

@@ -2058,8 +2058,9 @@ async def new_team(
         )
 
         # Check if license is over limit
-        total_teams: Final = await _team_db(prisma_client).count()
-        if total_teams and _license_check.is_team_count_over_limit(team_count=total_teams):
+        if _license_check.team_limit() is not None and _license_check.is_team_count_over_limit(
+            team_count=await _team_db(prisma_client).count()
+        ):
             raise HTTPException(
                 status_code=403,
                 detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
@@ -7016,6 +7017,19 @@ async def list_team_v2(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _TeamsWithModelTable:
+    table: "TableActions[_RawTeamRow]"
+
+    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_RawTeamRow]:
+        return await self.table.find_many(where=where, include={"litellm_model_table": True})
+
+
+_TEAM_IDS_WITH_MEMBER_SQL: Final = """SELECT team_id FROM "LiteLLM_TeamTable"
+ WHERE members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $1::text))
+ ORDER BY ctid"""
+
+
 async def _authorize_and_filter_teams(
     user_api_key_dict: UserAPIKeyAuth,
     user_id: str | None,
@@ -7077,16 +7091,25 @@ async def _authorize_and_filter_teams(
             if team.members_with_roles and any(m.get("user_id") == user_id for m in team.members_with_roles)
         ]
 
-    response: Final = await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True})
     if not user_id:
         # Proxy admin: all teams
-        return list(response)
+        return list(await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True}))
 
-    # Prisma can't filter JSON arrays, so membership is filtered in Python
+    member_team_ids: Final = [
+        str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, user_id)
+    ]
+    teams_by_id: Final = {
+        team.team_id: team
+        for team in await find_many_in(
+            _TeamsWithModelTable(_raw_team_db(TeamRepository(prisma_client))), "team_id", member_team_ids
+        )
+    }
     return [
         team
-        for team in response
-        if team.members_with_roles and any(m.get("user_id") == user_id for m in team.members_with_roles)
+        for team in (teams_by_id.get(team_id) for team_id in member_team_ids)
+        if team is not None
+        and team.members_with_roles
+        and any(m.get("user_id") == user_id for m in team.members_with_roles)
     ]
 
 

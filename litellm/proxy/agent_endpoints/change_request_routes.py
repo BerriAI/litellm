@@ -132,7 +132,7 @@ router: Final = APIRouter(route_class=_JsonRoute, tags=["Agent change requests"]
     openapi_extra={"requestBody": {"content": {"application/json": {"schema": Submit.model_json_schema()}}}},
 )
 async def propose_agent_change(request: Request, auth: _Auth) -> AgentChangeDetail:
-    """Propose a change to an agent, for an admin to review."""
+    """Propose a change to an agent, for an admin to review. Answers 404 unless `enable_change_requests` is on."""
     client: Final = await _database(auth)
     try:
         submitted: Final = Submit.model_validate_json(await request.body(), strict=True)
