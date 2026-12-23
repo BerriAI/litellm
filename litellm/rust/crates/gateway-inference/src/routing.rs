@@ -663,7 +663,7 @@ mod tests {
             model_group_size: 1,
             refused_ids: Vec::new(),
             provider_refused_window: false,
-            attempted: Vec::new(),
+            attempted_targets: Vec::new(),
             pending: Vec::new(),
         }
     }

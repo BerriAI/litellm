@@ -9,13 +9,15 @@ while one that raises later fails while the caller iterates.
 """
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from itertools import chain
 from typing import Final, NoReturn
 from unittest.mock import patch
 
 import httpx
 import pytest
 from fastapi import HTTPException
+from openai.types.chat import ChatCompletionChunk
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError
@@ -235,6 +237,76 @@ async def test_a_mid_stream_error_before_content_falls_back_to_the_next_group(
     assert host.deployments_called() == ["a", "b"]
 
 
+def packed_chat_stream(
+    *chunks: Sequence[Mapping[str, object]], error: BaseException | None = None
+) -> Callable[..., CustomStreamWrapper]:
+    async def upstream() -> AsyncIterator[ChatCompletionChunk]:
+        for choices in chunks:
+            yield ChatCompletionChunk.model_validate(
+                {"id": "chatcmpl-packed", "object": "chat.completion.chunk", "created": 1, "model": "d1"}
+                | {"choices": choices}
+            )
+        if error is not None:
+            raise error
+
+    def answer(**_request: object) -> CustomStreamWrapper:  # kwargs-ok: the host passes the request kwargs
+        return CustomStreamWrapper(
+            completion_stream=upstream(), model="d1", custom_llm_provider="openai", logging_obj=request_logging("d1")
+        )
+
+    return answer
+
+
+def two_choice_answer() -> Callable[..., CustomStreamWrapper]:
+    return packed_chat_stream(
+        *([{"index": index, "delta": {"role": "assistant", "content": "B"}}] for index in (0, 1)),
+        *([{"index": index, "delta": {}, "finish_reason": "stop"}] for index in (0, 1)),
+    )
+
+
+async def test_a_mid_stream_fallback_after_a_packed_token_id_chunk_gives_each_choice_its_role_once(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer(
+        "openai/a",
+        packed_chat_stream(
+            [
+                {"index": 0, "delta": {}, "finish_reason": None, "token_ids": [1]},
+                {"index": 1, "delta": {}, "finish_reason": None, "token_ids": [2]},
+            ],
+            error=rate_limit(),
+        ),
+    )
+    host.answer("openai/b", two_choice_answer())
+    stream: Final = await open_stream(build(make_core), n=2)
+
+    served: Final = [chunk async for chunk in stream]  # pyright: ignore[reportGeneralTypeIssues]  # an async stream
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in served))
+    assert sorted(choice.index for choice in choices if choice.delta.role == "assistant") == [0, 1], served
+    assert host.deployments_called() == ["a", "b"]
+
+
+async def test_a_mid_stream_error_after_a_packed_choice_finishes_raises_instead_of_sending_that_finish_again(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer(
+        "openai/a",
+        packed_chat_stream(
+            [{"index": 0, "delta": {}, "token_ids": [1]}, {"index": 1, "delta": {}, "finish_reason": "length"}],
+            error=rate_limit(message="cut after a finish"),
+        ),
+    )
+    host.answer("openai/b", two_choice_answer())
+    stream: Final = await open_stream(build(make_core), n=2)
+
+    received: Final[list[object]] = []
+    with pytest.raises(litellm.RateLimitError, match="cut after a finish"):
+        await drain_into(stream, received)
+    choices: Final = tuple(chain.from_iterable(getattr(chunk, "choices") for chunk in received))
+    assert [choice.finish_reason for choice in choices if choice.index == 1 and choice.finish_reason] == ["length"]
+    assert host.deployments_called() == ["a"]
+
+
 async def test_a_mid_stream_error_before_content_does_not_retry_the_same_group(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
@@ -418,17 +490,6 @@ async def test_a_mid_stream_context_window_error_before_content_uses_the_context
     stream = await open_stream(core)
     assert await collect_texts(stream) == "B"
     assert host.deployments_called() == ["a", "b"]
-
-
-async def test_a_dict_fallback_whose_stream_overflows_too_hands_the_stream_to_the_next_group(
-    make_core: MakeCore, host: ScriptedHost
-) -> None:
-    overflows: Final = chat_stream(error=context_window(), leading_role_chunk=True)
-    host.answer("openai/a", overflows, overflows)
-    host.answer("openai/b", chat_stream("B"))
-    core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_tokens": 24}, "b"]}])
-    assert await collect_texts(await open_stream(core)) == "B"
-    assert host.deployments_called() == ["a", "a", "b"]
 
 
 async def test_a_group_reached_after_a_dict_fallbacks_stream_broke_keeps_the_params_the_dict_merged(

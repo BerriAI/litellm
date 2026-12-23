@@ -47,13 +47,13 @@ pub struct StreamOrigin {
     walked: Box<Walked>,
 }
 
-/// Where the fallback walk stood when a stream's attempt ran.
+/// The fallback walk that led to a stream, boxed so the origin stays small on every response.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Walked {
-    /// What the chain had tried, which a take-over never tries again.
-    attempted: Vec<Tried>,
-    /// The targets the chains above the attempt's level had left, which a take-over runs after
-    /// its own level's.
+    /// The targets the fallback chain tried on the way to the stream, its own included.
+    attempted_targets: Vec<FallbackTarget>,
+    /// The targets the chains above the attempt's level had left, which a take-over runs after its
+    /// own level's.
     pending: Vec<Pending>,
 }
 
@@ -66,7 +66,7 @@ struct Document {
     group: String,
     /// The `order` level an order fallback targeted.
     order: Option<i64>,
-    /// The request params the chain's dict targets merged on the way to the level.
+    /// The params the dict targets on the way to the attempt merged.
     params: Option<Map<String, Value>>,
     depth: u32,
     level: u32,
@@ -77,7 +77,7 @@ struct Document {
     routed: Option<String>,
     refused_ids: Vec<String>,
     provider_refused_window: bool,
-    attempted: Vec<Tried>,
+    attempted_targets: Vec<FallbackTarget>,
     pending: Vec<Pending>,
 }
 
@@ -99,7 +99,7 @@ impl From<Document> for StreamOrigin {
             refused_ids: document.refused_ids,
             provider_refused_window: document.provider_refused_window,
             walked: Box::new(Walked {
-                attempted: document.attempted,
+                attempted_targets: document.attempted_targets,
                 pending: document.pending,
             }),
         }
@@ -163,7 +163,7 @@ impl StreamOrigin {
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
             walked: Box::new(Walked {
-                attempted: attempt.attempted.clone(),
+                attempted_targets: attempt.attempted_targets.clone(),
                 pending: attempt.pending.clone(),
             }),
         }
@@ -180,6 +180,15 @@ impl StreamOrigin {
             level: self.level,
             scope: 0,
         }
+    }
+
+    fn tried_targets(&self) -> Vec<Tried> {
+        self.walked
+            .attempted_targets
+            .iter()
+            .cloned()
+            .map(Tried::Target)
+            .collect()
     }
 
     /// The stream's failure as its level's, on the deployment the stream ran on.
@@ -211,7 +220,7 @@ impl StreamOrigin {
     /// What a take-over never tries again: what the chain had tried when the attempt ran, and
     /// the requested group.
     fn tried(&self, request: &RouterRequest) -> Vec<Tried> {
-        let mut tried = self.walked.attempted.clone();
+        let mut tried = self.tried_targets();
         let requested = Tried::Target(FallbackTarget::Name(request.model.clone()));
         if request.model != self.target.group && !tried.contains(&requested) {
             tried.push(requested);
@@ -399,11 +408,12 @@ impl<H: RouterHost> Call<'_, H> {
         failed: Failed,
         provider_refused_window: bool,
     ) -> Result<super::RouterResponse<H::Response>, Error> {
+        let window_refused = refused_by_provider(&failed.error);
         let mut chain = FallbackChain {
+            attempted: origin.tried(request),
             provider_refused_window: provider_refused_window
                 || origin.provider_refused_window
-                || refused_by_provider(&failed.error),
-            attempted: origin.tried(request),
+                || window_refused,
             pending: origin.walked.pending.clone(),
             resumed: origin.walked.pending.clone(),
             ..FallbackChain::default()
@@ -431,9 +441,9 @@ impl<H: RouterHost> Call<'_, H> {
         failure: AttemptError,
     ) -> Result<super::RouterResponse<H::Response>, Spent> {
         let mut chain = FallbackChain {
+            attempted: origin.tried_targets(),
             provider_refused_window: origin.provider_refused_window
                 || failure.is_a("ContextWindowExceededError"),
-            attempted: origin.walked.attempted.clone(),
             pending: origin.walked.pending.clone(),
             ..FallbackChain::default()
         };

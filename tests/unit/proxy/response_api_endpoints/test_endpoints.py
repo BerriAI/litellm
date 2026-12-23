@@ -2981,6 +2981,10 @@ class TestResponsesWSFirstFrameValidation:
         ws.close.assert_awaited_once_with(code=1011, reason="Internal server error")
 
 
+async def _relay_that_records(released_while_open: list[object], released: Sequence[object]) -> None:
+    released_while_open.extend(released)
+
+
 def _spend_log_row(write: Mapping[str, object]) -> Mapping[str, object]:
     from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
@@ -3744,6 +3748,111 @@ class TestResponsesWSFirstFrameModelAuth:
         refused_logging.pre_call_hook.assert_not_awaited()
         assert "s3://media-bucket/dir/cat.png" in admitted.frame
         admin_logging.pre_call_hook.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [False, True], ids=["top-level", "nested-response"])
+    @pytest.mark.parametrize("placement", ["tools", "add", "replace"])
+    async def test_frame_guard_refuses_a_file_search_store_outside_the_key_allowlist(
+        self, placement: str, nested: bool
+    ):
+        from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+
+        def frame_naming(store_id: str) -> str:
+            file_search: Final = {"type": "file_search", "vector_store_ids": [store_id]}
+            turn: Final = (
+                {"input": "hi", "tools": [file_search]}
+                if placement == "tools"
+                else {
+                    "input": [
+                        {"role": "user", "content": "hi"},
+                        {"type": "configuration_update", "tools": {placement: [{"definition": file_search}]}},
+                    ]
+                }
+            )
+            return json.dumps(
+                {"type": "response.create", "response": turn} if nested else {"type": "response.create", **turn}
+            )
+
+        proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+        proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+        key = UserAPIKeyAuth(
+            api_key="sk-test",
+            object_permission_id="key-permission",
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="key-permission", vector_stores=["vs_granted"]
+            ),
+        )
+        guard = _responses_ws_frame_guard(
+            {"model": "gpt-4o-mini", "litellm_metadata": {}}, key, proxy_logging_obj, MagicMock()
+        )
+
+        with pytest.raises(ResponsesWsFrameRejection) as refused:
+            await guard(frame_naming("vs_other"))
+        proxy_logging_obj.pre_call_hook.assert_not_awaited()
+        granted = await guard(frame_naming("vs_granted"))
+
+        assert refused.value.status_code == 401
+        assert "vs_other" in str(refused.value)
+        assert "vs_granted" in granted.frame
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("placement", ["tools", "add", "replace"])
+    async def test_frame_guard_refuses_a_managed_file_search_store_of_another_team(self, placement: str):
+        import base64
+        from functools import partial
+        from types import SimpleNamespace
+
+        from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
+
+        from litellm.proxy._types import LiteLLM_TeamTable
+        from litellm.proxy.common_request_processing import refuse_response_vector_stores_the_key_may_not_use
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+
+        unified_id: Final = "litellm_proxy:vector_store;unified_id,uuid-owned;resource_id,vs_owned;model_id,m"
+        file_search: Final = {
+            "type": "file_search",
+            "vector_store_ids": [base64.urlsafe_b64encode(unified_id.encode()).decode().rstrip("=")],
+        }
+        turn: Final = (
+            {"input": "hi", "tools": [file_search]}
+            if placement == "tools"
+            else {"input": [{"type": "configuration_update", "tools": {placement: [{"definition": file_search}]}}]}
+        )
+        frame: Final = json.dumps({"type": "response.create", **turn})
+        stored_rows: Final = [SimpleNamespace(vector_store_id="uuid-owned", team_id="team-owner")]
+        hook: Final = PROXY_LiteLLMManagedFiles(internal_usage_cache=MagicMock(), prisma_client=AsyncMock())
+
+        def guard_for(team_id: str):
+            proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+            proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+            return _responses_ws_frame_guard(
+                {"model": "gpt-4o-mini", "litellm_metadata": {}},
+                UserAPIKeyAuth(api_key="sk-test", user_id="caller", team_id=team_id),
+                proxy_logging_obj,
+                MagicMock(),
+                refuse_vector_stores=partial(refuse_response_vector_stores_the_key_may_not_use, managed_files=hook),
+            )
+
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch(
+                "litellm.proxy.auth.auth_checks.get_team_object",
+                AsyncMock(side_effect=lambda team_id, **_: LiteLLM_TeamTable(team_id=team_id)),
+            ),
+            patch(
+                "litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids",
+                AsyncMock(side_effect=lambda uuids, **_: [row for row in stored_rows if row.vector_store_id in uuids]),
+            ),
+        ):
+            with pytest.raises(ResponsesWsFrameRejection) as refused:
+                await guard_for("team-other")(frame)
+            owned = await guard_for("team-owner")(frame)
+
+        assert refused.value.status_code == 403
+        assert json.loads(owned.frame) == json.loads(frame)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("nested", [True, False])
@@ -4762,6 +4871,86 @@ class TestResponsesWSFirstFrameModelAuth:
             return
         assert [write["completion_response"] for write in close_writes] == [crash]
         assert _spend_log_row(close_writes[0])["spend"] == 0.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("first_frame", "released_while_open"),
+        [
+            ({"type": "content_part_buffer.create", "buffer_id": "buf_1"}, True),
+            ({"type": "content_part_buffer.append", "buffer_id": "buf_1", "data": "UklGRg=="}, True),
+            ({"type": "content_part_buffer.delete", "buffer_id": "buf_1"}, True),
+            ({"type": "response.create", "input": []}, False),
+        ],
+    )
+    @pytest.mark.parametrize("model_in_url", [True, False])
+    async def test_a_socket_opened_with_a_buffer_event_gives_its_budget_hold_back_while_it_is_open(
+        self, first_frame: Mapping[str, object], released_while_open: bool, model_in_url: bool
+    ):
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+
+        ws = MagicMock()
+        ws.headers = {}
+        ws.query_params = {}
+        ws.scope = {"headers": []}
+        ws.url = "ws://testserver/v1/responses"
+        ws.accept = AsyncMock()
+        frame_model = {} if model_in_url else {"model": "gpt-audio-group"}
+        ws.receive_text = AsyncMock(return_value=json.dumps({**first_frame, **frame_model}))
+        ws.close = AsyncMock()
+        budget_reservation = {"reserved_cost": 0.5, "entries": []}
+        frame_model_reservation = {"reserved_cost": 0.75, "entries": []}
+
+        async def authorize_frame_model(user_api_key_dict, **kwargs):
+            user_api_key_dict.budget_reservation = frame_model_reservation
+
+        held = budget_reservation if model_in_url else frame_model_reservation
+        user_api_key_dict = UserAPIKeyAuth(
+            api_key="sk-socket", request_route="/v1/responses", budget_reservation=budget_reservation
+        )
+        held_at_admission = []
+        released_before_relay = []
+
+        async def admit(user_api_key_dict, **kwargs):
+            held_at_admission.append(user_api_key_dict.budget_reservation)
+            return {"model": "gpt-audio-group", "litellm_metadata": {}}, MagicMock()
+
+        processor = MagicMock()
+        processor.common_processing_pre_call_logic = AsyncMock(side_effect=admit)
+        proxy_logging_obj = MagicMock()
+        proxy_logging_obj.arelease_responses_websocket_slot = AsyncMock(return_value=None)
+
+        with (
+            patch(  # test-quality-ok: settling the reservation is a Redis write; when the socket asks for it is under test
+                "litellm.proxy.spend_tracking.budget_reservation.release_budget_reservation", new_callable=AsyncMock
+            ) as release,
+            patch(  # test-quality-ok: the pre-call processor needs a live proxy; the hold it is handed is under test
+                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                return_value=processor,
+            ),
+            patch(  # test-quality-ok: routing is the seam where the socket is open with its upstream relay running
+                "litellm.proxy.route_llm_request.route_request",
+                new_callable=AsyncMock,
+                side_effect=lambda **kwargs: _relay_that_records(
+                    released_before_relay, [call.kwargs["budget_reservation"] for call in release.await_args_list]
+                ),
+            ),
+            patch(  # test-quality-ok: the release hook needs the proxy's rate limiter, which has its own tests
+                "litellm.proxy.proxy_server.proxy_logging_obj",
+                proxy_logging_obj,
+            ),
+            patch(  # test-quality-ok: the frame's model is authorized against a live proxy; the hold it takes is under test
+                "litellm.proxy.response_api_endpoints.endpoints._enforce_responses_ws_first_frame_model_auth",
+                new_callable=AsyncMock,
+                side_effect=authorize_frame_model,
+            ),
+        ):
+            await responses_websocket_endpoint(
+                websocket=ws, model="gpt-audio-group" if model_in_url else None, user_api_key_dict=user_api_key_dict
+            )
+
+        assert released_before_relay == ([held] if released_while_open else [])
+        assert held_at_admission == [None if released_while_open else held]
 
     @pytest.mark.asyncio
     async def test_a_refused_turn_row_shares_the_session_id_of_the_turns_the_router_relays(self):

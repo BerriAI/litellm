@@ -111,6 +111,18 @@ struct FallbackChain {
     reached_a_deployment: bool,
 }
 
+impl FallbackChain {
+    fn attempted_targets(&self) -> Vec<FallbackTarget> {
+        self.attempted
+            .iter()
+            .filter_map(|tried| match tried {
+                Tried::Target(target) => Some(target.clone()),
+                Tried::Order(..) | Tried::Failover(..) => None,
+            })
+            .collect()
+    }
+}
+
 /// What one level of the chain serves: a group, or the same group at a later `order`, with the
 /// request params the chain's dict targets merged so far (`kwargs.update(target)`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -166,9 +178,8 @@ pub struct Pending {
 }
 
 /// An attempt the chain already made (`fallback_attempt_key`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Tried {
+#[derive(Clone, Debug, PartialEq)]
+enum Tried {
     Target(FallbackTarget),
     Order(String, i64),
     Failover(String, Vec<String>),
@@ -455,13 +466,14 @@ fn fallback_lookup<'a>(
     )
 }
 
-/// The host refused an attempt, the dynamic queue did, or the request is invalid as sent,
+/// The host refused an attempt, the dynamic queue did, or no deployment can answer the request,
 /// somewhere in the walk: the request ends with that error, whichever level or fallback hop raised
 /// it.
 fn ends_call(error: &Error) -> bool {
     matches!(error, Error::Refused(_))
-        || retried_failure(error)
-            .is_some_and(|failure| failure.queue_rejected() || failure.invalid_as_sent())
+        || retried_failure(error).is_some_and(|failure| {
+            failure.queue_rejected() || failure.invalid_on_every_deployment()
+        })
 }
 
 fn may_have_created(error: &Error) -> bool {
@@ -1371,7 +1383,12 @@ impl<H: RouterHost> Call<'_, H> {
 
     fn refused_or(&self, level: u32, refusal: Option<Failed>, failed: Failed) -> Failed {
         match refusal {
-            Some(refusal) if !ends_call(&failed.error) && !blocked_by_guardrail(&failed.error) => {
+            Some(refusal)
+                if !ends_call(&failed.error)
+                    && !retried_failure(&failed.error)
+                        .is_some_and(|failure| failure.invalid_as_sent())
+                    && !blocked_by_guardrail(&failed.error) =>
+            {
                 if !raised_by_the_same_attempt(&refusal, &failed) {
                     self.host.observe(&RouterEvent::ContextWindowRaised {
                         level,
@@ -1596,7 +1613,7 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: inputs.refused_ids.clone(),
             provider_refused_window: level.chain.provider_refused_window,
-            attempted: level.chain.attempted.clone(),
+            attempted_targets: level.chain.attempted_targets(),
             pending: level.chain.pending.clone(),
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the
@@ -1883,7 +1900,7 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: Vec::new(),
             provider_refused_window: level.chain.provider_refused_window,
-            attempted: level.chain.attempted.clone(),
+            attempted_targets: level.chain.attempted_targets(),
             pending: level.chain.pending.clone(),
         };
         match self.host.attempt(&attempt).await {

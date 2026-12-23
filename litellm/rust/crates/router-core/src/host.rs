@@ -14,10 +14,10 @@ use litellm_router_types::RoutingStrategy;
 
 use crate::{
     cache::RouterCache,
-    call::{Pending, Tried},
+    call::Pending,
     config::{Op, RetryPolicy},
     error::{AttemptError, Error, FailureKind},
-    fallback::Fallbacks,
+    fallback::{FallbackTarget, Fallbacks},
     mock::MockFailure,
     outcome::OutcomeCallbacks,
     precall::PreCallFacts,
@@ -327,8 +327,8 @@ pub struct Attempt {
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
     pub provider_refused_window: bool,
-    /// What the fallback chain had tried when this attempt ran, its own target included.
-    pub attempted: Vec<Tried>,
+    /// The targets the fallback chain tried on the way here, this attempt's own included.
+    pub attempted_targets: Vec<FallbackTarget>,
     /// The targets the chains above this attempt's level had left when it ran.
     pub pending: Vec<Pending>,
 }
