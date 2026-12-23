@@ -2165,6 +2165,43 @@ async fn an_order_chain_past_a_filtered_out_tier_raises_by_where_it_ends(
     }));
 }
 
+/// Order 2 of `primary` is cooling down: the wait helps only a request whose tags allow it.
+#[rstest]
+#[case::a_cooling_tier_the_tags_allow_stays_retryable(&[], None)]
+#[case::a_cooling_tier_the_tags_rule_out_keeps_the_deployment_failure(&["p2"], Some(401))]
+#[tokio::test]
+async fn an_order_chain_ending_on_a_cooling_tier_raises_by_whether_the_tags_allow_it(
+    #[case] untagged_ids: &'static [&'static str],
+    #[case] kept_status: Option<u16>,
+) {
+    let host = Arc::new(ScriptedHost {
+        untagged_ids,
+        ..ScriptedHost::failing("primary", vec![failure(FailureKind::Authentication, 401)])
+    });
+    let router = stopped_router(tiers(true), json!({"num_retries": 0}), host.clone());
+    host.cache.hold_cooldown("p2", stopped_now(), 60.0);
+
+    let refused = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                filter_tags: true,
+                ..request()
+            },
+        )
+        .await;
+
+    let raised_status = match &refused {
+        Err(Error::Attempt {
+            failure: failed, ..
+        }) => failed.status,
+        Err(Error::NoHealthyDeployments { .. }) => None,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(raised_status, kept_status, "{refused:?}");
+    assert_eq!(host.selected(), ["p1"]);
+}
+
 #[rstest]
 #[case::context_window_skips_it(context_window(), "backup")]
 #[case::a_rate_limit_takes_it(failure(FailureKind::RateLimit, 429), "primary")]
