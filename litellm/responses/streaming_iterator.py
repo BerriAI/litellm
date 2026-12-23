@@ -3564,6 +3564,16 @@ class ResponsesWebSocketStreaming:
             await self._record_turn_usage(turn)
         self._open_turns = tuple(open_turn for open_turn in self._open_turns if open_turn is not turn)
         self._log_turn(turn)
+        if turn.unmatched_error is not None:
+            self._log_error_alone(turn.unmatched_error)
+
+    def _log_error_alone(self, error: Mapping[str, object]) -> None:
+        """Log as its own failed call an ``error`` that arrived while a turn was running, once that turn has
+        closed on its own result."""
+        self._start_turn(None)
+        errored: Final = self._open_turns[-1].with_event(error)
+        self._open_turns = self._open_turns[:-1]
+        self._log_turn(errored)
 
     async def _record_turn_usage(self, turn: _ResponsesWsTurn) -> None:
         from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor

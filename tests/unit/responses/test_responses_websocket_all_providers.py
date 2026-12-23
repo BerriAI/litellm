@@ -2378,7 +2378,7 @@ class TestWebSocketProjectQuotaEnforcement:
 
         assert [call.args[0] for call in mock_backend_ws.send.call_args_list] == [create_buffer, turn]
         assert guarded_types == ["response.create"]
-        assert [open_turn.starts_response for open_turn in handler._open_turns] == [False, True]
+        assert logging_obj.copy_for_new_call.call_count == 1
         mock_websocket.send_text.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -4168,6 +4168,28 @@ class TestWebSocketTurnAdmission:
         )
 
         assert settled == [("turn:small", 1, 1), ("turn:large", 90, 90)]
+
+    @pytest.mark.asyncio
+    async def test_an_error_during_a_running_turn_is_still_logged_as_a_failure_after_the_turn_completes(self) -> None:
+        connection_logging: Final = MagicMock()
+        turn_logging: Final = connection_logging.copy_for_new_call.return_value
+        turn_logging.dispatch_success_handlers = AsyncMock()
+        turn_logging.dispatch_failure_handlers = AsyncMock()
+        handler: Final = _make_streaming(
+            websocket=MagicMock(), backend_ws=MagicMock(), logging_obj=connection_logging, request_data={}
+        )
+        handler._record_client_frame(json.dumps({"type": "response.create", "input": "hi"}))
+
+        for event in (
+            self._backend_event("response.created", "resp_running"),
+            self._SOCKET_ERROR,
+            self._backend_event("response.completed", "resp_running", 5),
+        ):
+            await handler._record_backend_event(event)
+        await asyncio.sleep(0)
+
+        assert turn_logging.dispatch_failure_handlers.call_count == 1
+        assert turn_logging.dispatch_success_handlers.call_count == 1
 
     @pytest.mark.asyncio
     async def test_the_error_for_a_frame_that_is_not_a_turn_never_settles_the_turn_sent_after_it(self) -> None:
