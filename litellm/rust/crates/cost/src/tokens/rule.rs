@@ -41,6 +41,8 @@ pub(super) enum Rule {
     /// `chat/providers/dashscope.py`: every prompt token that is not a cache read or write bills as text, and
     /// every completion token that is not reasoning bills as output text
     Dashscope,
+    /// `chat/providers/lemonade.py`: a local model bills nothing
+    Lemonade,
     /// `chat/providers/xai.py` token math: the completion details are dropped, so reasoning and every output
     /// modality bill at the output text price
     Xai,
@@ -110,10 +112,14 @@ impl Rule {
                 Ok(Self::Generic)
             }
             Provider::Other(name)
-                if !web_search && matches!(name.as_str(), "openai" | "together_ai") =>
+                if !web_search && matches!(name.as_str(), "openai" | "together_ai" | "groq") =>
             {
                 Ok(Self::GenericWithResidency)
             }
+            Provider::Other(name) if name == "gemini" && !web_search && !bills_each_output(row) => {
+                Ok(Self::Generic)
+            }
+            Provider::Other(name) if name == "lemonade" => Ok(Self::Lemonade),
             Provider::Other(name)
                 if name == "azure"
                     && !web_search
@@ -164,6 +170,7 @@ impl Rule {
                 },
                 ..usage.clone()
             },
+            Self::Lemonade => TokenUsage::default(),
             Self::Xai => TokenUsage {
                 output: Modalities {
                     text: usage.completion_total(),
@@ -221,6 +228,7 @@ impl Rule {
             | Self::AzureAi
             | Self::Generic
             | Self::Dashscope
+            | Self::Lemonade
             | Self::Xai => Some(base),
             Self::GenericWithResidency => Some(CallContext {
                 residency: basis.residency(),
@@ -240,15 +248,20 @@ impl Rule {
         let Some(used) = usage.web_search else {
             return Ok(Usd::ZERO);
         };
+        if self == Self::Lemonade {
+            return Ok(Usd::ZERO);
+        }
         let rate = |size| {
             quote
                 .rate(&Meter::WebSearch(size))
                 .map(|rate| rate.unit_price)
         };
         match self {
-            Self::Generic | Self::GenericWithResidency | Self::Dashscope | Self::Xai => {
-                Err(Kind::Tokens)
-            }
+            Self::Generic
+            | Self::GenericWithResidency
+            | Self::Dashscope
+            | Self::Lemonade
+            | Self::Xai => Err(Kind::Tokens),
             Self::Bedrock { .. } => {
                 let size = used.context.unwrap_or(SearchContextSize::Medium);
                 Ok(rate(size).map_or(Usd::ZERO, |rate| rate * Quantity::Count(used.requests)))
@@ -289,6 +302,16 @@ fn is_model_router(model: &str) -> bool {
 
 /// `_per_second_pricing_cost`: a row without a positive token price or tiers, in a wall-clock mode, with a
 /// per-second price bills response time, not tokens
+/// A Gemini row with a flat price per output, which `chat/providers/gemini.py` `cost_per_generated_song` may bill
+/// off the response for each Lyria song
+fn bills_each_output(row: &impl LoweredRow) -> bool {
+    let meter = Meter::Output(OutputUnit::Image(None));
+    row.prices()
+        .flat()
+        .get(&crate::price::Price::online(meter, Default::default()))
+        .is_some_and(|rate| rate.get() > 0.0)
+}
+
 fn bills_seconds(row: &impl LoweredRow) -> bool {
     let prices = row.prices();
     let flat = prices.flat();
@@ -439,6 +462,9 @@ mod tests {
     #[case::dashscope("dashscope", TokenUsage::default(), Ok(Rule::Dashscope))]
     #[case::qwencloud("qwencloud", TokenUsage::default(), Ok(Rule::Dashscope))]
     #[case::qwen_ai_platform("qwen_ai_platform", TokenUsage::default(), Ok(Rule::Dashscope))]
+    #[case::groq("groq", TokenUsage::default(), Ok(Rule::GenericWithResidency))]
+    #[case::gemini("gemini", TokenUsage::default(), Ok(Rule::Generic))]
+    #[case::lemonade("lemonade", TokenUsage::default(), Ok(Rule::Lemonade))]
     #[case::xai("xai", TokenUsage::default(), Ok(Rule::Xai))]
     #[case::xai_web_search_is_priced_elsewhere("xai", search(1, None), Err(Kind::Tokens))]
     #[case::openai("openai", TokenUsage::default(), Ok(Rule::GenericWithResidency))]
@@ -447,7 +473,7 @@ mod tests {
     #[case::openai_web_search_is_priced_elsewhere("openai", search(1, None), Err(Kind::Tokens))]
     #[case::azure("azure", TokenUsage::default(), Ok(Rule::Generic))]
     #[case::azure_web_search_is_priced_elsewhere("azure", search(1, None), Err(Kind::Tokens))]
-    #[case::a_provider_with_its_own_rules("gemini", TokenUsage::default(), Err(Kind::Tokens))]
+    #[case::a_provider_with_its_own_rules("perplexity", TokenUsage::default(), Err(Kind::Tokens))]
     fn a_provider_priced_by_the_row_alone(
         #[case] provider: &str,
         #[case] usage: TokenUsage,

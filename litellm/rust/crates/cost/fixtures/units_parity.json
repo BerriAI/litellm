@@ -2283,6 +2283,278 @@
   },
   {
    "kind": "chat",
+   "name": "gemini_cached_prompt",
+   "row_key": "gemini/gemini-2.5-flash",
+   "row": {
+    "cache_read_input_audio_token_cost": 1e-07,
+    "cache_read_input_audio_token_cost_batches": 1e-07,
+    "cache_read_input_audio_token_cost_flex": 1e-07,
+    "cache_read_input_audio_token_cost_priority": 1.8e-07,
+    "cache_read_input_token_cost": 3e-08,
+    "cache_read_input_token_cost_batches": 3e-08,
+    "cache_read_input_token_cost_flex": 3e-08,
+    "cache_read_input_token_cost_priority": 5.4e-08,
+    "deprecation_date": "2026-12-01",
+    "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
+    "successor_model": "gemini/gemini-3.5-flash-lite",
+    "input_cost_per_audio_token": 1e-06,
+    "input_cost_per_audio_token_flex": 5e-07,
+    "input_cost_per_token": 3e-07,
+    "litellm_provider": "gemini",
+    "max_input_tokens": 1048576,
+    "max_output_tokens": 65536,
+    "mode": "chat",
+    "output_cost_per_reasoning_token": 2.5e-06,
+    "output_cost_per_token": 2.5e-06,
+    "rpm": 100000,
+    "source": "https://ai.google.dev/gemini-api/docs/pricing",
+    "supported_endpoints": [
+     "/v1/chat/completions",
+     "/v1/completions",
+     "/v1/batch"
+    ],
+    "supported_modalities": [
+     "text",
+     "image",
+     "audio",
+     "video"
+    ],
+    "supported_output_modalities": [
+     "text"
+    ],
+    "tpm": 8000000,
+    "search_context_cost_per_query": {
+     "search_context_size_low": 0.035,
+     "search_context_size_medium": 0.035,
+     "search_context_size_high": 0.035
+    },
+    "search_free_requests": {
+     "count": 1500,
+     "period": "day",
+     "shared_group": "gemini-2-flash"
+    },
+    "google_maps_grounding_cost_per_query": 0.025,
+    "input_cost_per_audio_token_batches": 5e-07,
+    "input_cost_per_audio_token_priority": 1.8e-06,
+    "input_cost_per_token_batches": 1.5e-07,
+    "input_cost_per_token_flex": 1.5e-07,
+    "input_cost_per_token_priority": 5.4e-07,
+    "output_cost_per_token_batches": 1.25e-06,
+    "output_cost_per_token_flex": 1.25e-06,
+    "output_cost_per_token_priority": 4.5e-06,
+    "gemini_chat_model_config": {
+     "cache_read_input_audio_token_cost": 1e-07,
+     "cache_read_input_audio_token_cost_priority": 1.8e-07,
+     "input_cost_per_audio_token_batches": 5e-07,
+     "input_cost_per_audio_token_priority": 1.8e-06,
+     "output_cost_per_reasoning_token": 2.5e-06,
+     "requires_thought_signature": false,
+     "supports_function_call_id": false,
+     "supports_image_size": false,
+     "supports_integer_enums": false,
+     "supports_media_in_tool_response": false,
+     "supports_part_media_resolution": false,
+     "supports_penalty_parameters": true,
+     "supports_response_json_schema": true,
+     "uses_thinking_level": false
+    },
+    "gemini_provider_config": {
+     "supports_url_context": true,
+     "uses_v1alpha_api": false
+    }
+   },
+   "provider": "gemini",
+   "usage": {
+    "text": 1234,
+    "cache_read": 777,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 0.00039351,
+    "completion": 0.0014175000000000001,
+    "total": 0.00181101
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "gemini_plain",
+   "row_key": "gemini/gemini-2.5-pro",
+   "row": {
+    "cache_read_input_token_cost": 1.25e-07,
+    "cache_read_input_token_cost_above_200k_tokens": 2.5e-07,
+    "cache_read_input_token_cost_above_200k_tokens_priority": 4.5e-07,
+    "cache_read_input_token_cost_batches": 1.25e-07,
+    "cache_read_input_token_cost_flex": 1.25e-07,
+    "cache_read_input_token_cost_priority": 2.25e-07,
+    "input_cost_per_token": 1.25e-06,
+    "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_priority": 2.25e-06,
+    "input_cost_per_token_above_200k_tokens_priority": 4.5e-06,
+    "litellm_provider": "gemini",
+    "max_input_tokens": 1048576,
+    "max_output_tokens": 65536,
+    "mode": "chat",
+    "output_cost_per_token": 1e-05,
+    "output_cost_per_token_above_200k_tokens": 1.5e-05,
+    "output_cost_per_token_priority": 1.8e-05,
+    "output_cost_per_token_above_200k_tokens_priority": 2.7e-05,
+    "rpm": 2000,
+    "source": "https://ai.google.dev/gemini-api/docs/pricing",
+    "supported_endpoints": [
+     "/v1/chat/completions",
+     "/v1/completions"
+    ],
+    "supported_modalities": [
+     "text",
+     "image",
+     "audio",
+     "video"
+    ],
+    "supported_output_modalities": [
+     "text"
+    ],
+    "prompt_cache_min_tokens": 2048,
+    "tpm": 800000,
+    "search_context_cost_per_query": {
+     "search_context_size_low": 0.035,
+     "search_context_size_medium": 0.035,
+     "search_context_size_high": 0.035
+    },
+    "search_free_requests": {
+     "count": 10000,
+     "period": "day",
+     "shared_group": "gemini-2.5-pro"
+    },
+    "google_maps_grounding_cost_per_query": 0.025,
+    "input_cost_per_token_batches": 6.25e-07,
+    "input_cost_per_token_flex": 6.25e-07,
+    "output_cost_per_token_batches": 5e-06,
+    "output_cost_per_token_flex": 5e-06,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 2.5e-07,
+    "cache_read_input_token_cost_above_200k_tokens_flex": 2.5e-07,
+    "deprecation_date": "2026-12-01",
+    "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
+    "successor_model": "gemini/gemini-3.8-flash",
+    "input_cost_per_token_above_200k_tokens_batches": 1.25e-06,
+    "input_cost_per_token_above_200k_tokens_flex": 1.25e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 7.5e-06,
+    "output_cost_per_token_above_200k_tokens_flex": 7.5e-06,
+    "gemini_chat_model_config": {
+     "cache_read_input_token_cost_above_200k_tokens_priority": 4.5e-07,
+     "input_cost_per_token_above_200k_tokens_batches": 1.25e-06,
+     "input_cost_per_token_above_200k_tokens_priority": 4.5e-06,
+     "output_cost_per_token_above_200k_tokens_batches": 7.5e-06,
+     "output_cost_per_token_above_200k_tokens_priority": 2.7e-05,
+     "requires_thought_signature": false,
+     "supports_function_call_id": false,
+     "supports_integer_enums": false,
+     "supports_media_in_tool_response": null,
+     "supports_part_media_resolution": null,
+     "supports_penalty_parameters": true,
+     "supports_response_json_schema": true,
+     "uses_thinking_level": false
+    },
+    "gemini_provider_config": {
+     "cache_read_input_token_cost_above_200k_tokens_flex": 2.5e-07,
+     "supports_url_context": true,
+     "uses_v1alpha_api": false
+    }
+   },
+   "provider": "gemini",
+   "usage": {
+    "text": 1234,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 0.0015425,
+    "completion": 0.0056700000000000006,
+    "total": 0.0072125
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "groq_plain",
+   "row_key": "groq/openai/gpt-oss-120b",
+   "row": {
+    "cache_read_input_token_cost": 1.65e-07,
+    "input_cost_per_token": 3.3e-07,
+    "litellm_provider": "groq",
+    "max_input_tokens": 131072,
+    "max_output_tokens": 65536,
+    "mode": "chat",
+    "output_cost_per_token": 7.1e-07,
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.005,
+     "search_context_size_low": 0.005,
+     "search_context_size_medium": 0.005
+    }
+   },
+   "provider": "groq",
+   "usage": {
+    "text": 1234,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 0.00040722,
+    "completion": 0.00040257,
+    "total": 0.00080979
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "groq_cached_prompt",
+   "row_key": "groq/openai/gpt-oss-120b",
+   "row": {
+    "cache_read_input_token_cost": 1.65e-07,
+    "input_cost_per_token": 3.3e-07,
+    "litellm_provider": "groq",
+    "max_input_tokens": 131072,
+    "max_output_tokens": 65536,
+    "mode": "chat",
+    "output_cost_per_token": 7.1e-07,
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.005,
+     "search_context_size_low": 0.005,
+     "search_context_size_medium": 0.005
+    }
+   },
+   "provider": "groq",
+   "usage": {
+    "text": 1234,
+    "cache_read": 777,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 0.000535425,
+    "completion": 0.00040257,
+    "total": 0.000937995
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "lemonade_is_free",
+   "row_key": "lemonade/gpt-oss-20b-mxfp4-GGUF",
+   "row": {
+    "input_cost_per_token": 0,
+    "litellm_provider": "lemonade",
+    "max_input_tokens": 131072,
+    "max_output_tokens": 32768,
+    "mode": "chat",
+    "output_cost_per_token": 0
+   },
+   "provider": "lemonade",
+   "usage": {
+    "text": 1234,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 0.0,
+    "completion": 0.0,
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "chat",
    "name": "xai_reasoning_inside_completion",
    "row_key": "xai/grok-4.5",
    "row": {
