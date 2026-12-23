@@ -23385,7 +23385,7 @@ async def get_routes():
 
     routes: Final = []
     for route in app.routes:
-        if isinstance(route, SwitchedRoute):
+        if isinstance(route, SwitchedRoute) and not route.listed:
             continue
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:
