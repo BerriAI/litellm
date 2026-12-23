@@ -650,14 +650,18 @@ async def _asend_repairing_rejected_requests(
 _IMMUTABLE_LEAF_TYPES: Final = frozenset({str, int, float, bool, type(None)})
 
 
-def _copied_message_tree(value: object) -> object:
+_MESSAGE_COPY_MAX_DEPTH: Final = 8
+
+
+def _copied_message_tree(value: object, depth: int = 0) -> object:
     if type(value) in _IMMUTABLE_LEAF_TYPES:
         return value
-    if type(value) is dict:
+    if depth < _MESSAGE_COPY_MAX_DEPTH and type(value) is dict:
         fields: Final = cast("dict[object, object]", value)  # cast-ok: exact dict checked above
-        return {key: _copied_message_tree(item) for key, item in fields.items()}
-    if type(value) is list:
-        return [_copied_message_tree(item) for item in cast("list[object]", value)]  # cast-ok: exact list checked above
+        return {key: _copied_message_tree(item, depth + 1) for key, item in fields.items()}
+    if depth < _MESSAGE_COPY_MAX_DEPTH and type(value) is list:
+        items: Final = cast("list[object]", value)  # cast-ok: exact list checked above
+        return [_copied_message_tree(item, depth + 1) for item in items]
     return copy.deepcopy(value)
 
 
