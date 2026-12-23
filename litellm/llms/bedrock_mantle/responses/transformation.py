@@ -364,6 +364,18 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
     def _declared_sampling_params(self, model: str) -> bool | None:
         return catalog_declared_flag(model, self.custom_llm_provider.value, "supports_sampling_params")
 
+    @staticmethod
+    def _effort_level_is_disabled(model: str, level: str) -> bool:
+        """Mantle's own row refuses a level too: it can turn off a level the bare OpenAI row
+        (the one `model` names here) leaves unset, as the cyber models do for none and minimal."""
+        from litellm.utils import is_explicitly_disabled_factory
+
+        return is_explicitly_disabled_factory(
+            model=f"openai.{model}",
+            custom_llm_provider=LlmProviders.BEDROCK_MANTLE.value,
+            key=f"supports_{level}_reasoning_effort",
+        ) or OpenAIResponsesAPIConfig._effort_level_is_disabled(model, level)
+
     def map_openai_params(
         self,
         response_api_optional_params: ResponsesAPIOptionalRequestParams,

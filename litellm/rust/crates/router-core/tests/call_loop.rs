@@ -2629,6 +2629,29 @@ async fn a_retry_that_fails_after_a_context_window_error_falls_back_on_that_erro
 
 #[rstest]
 #[tokio::test]
+async fn thinking_bound_to_another_conversation_on_a_retry_after_a_context_window_error_is_raised(
+    config: RouterConfig,
+) {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![context_window(), thinking_bound_to_another_conversation()],
+    ));
+    let router = router(
+        pre_call_checked(config),
+        json!({"num_retries": 2, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+    let refused = router
+        .call(Op::from("aanthropic_messages"), request())
+        .await;
+    assert!(
+        matches!(refused, Err(Error::Attempt { failure, .. }) if failure.invalid_as_sent() && failure.status == Some(400))
+    );
+    assert_eq!(host.selected().len(), 2);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_guardrail_block_on_a_retry_after_a_context_window_error_ends_the_call(
     config: RouterConfig,
 ) {
@@ -2831,6 +2854,26 @@ async fn thinking_bound_to_another_conversation_is_neither_retried_nor_falls_bac
         matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.status == Some(400))
     );
     assert_eq!((host.retries(), host.selected().len()), (0, 1));
+}
+
+#[rstest]
+#[tokio::test]
+async fn thinking_bound_to_another_conversation_on_a_fallback_moves_on_to_the_next_target() {
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        ("primary", vec![server_error()]),
+        ("backup", vec![thinking_bound_to_another_conversation()]),
+    ]));
+    let router = router(
+        tiers(false),
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup", "context"]}]}),
+        host.clone(),
+    );
+    let answered = router
+        .call(Op::from("aanthropic_messages"), request())
+        .await
+        .map(|response| (response.deployment_id, response.attempted_fallbacks));
+    assert_eq!(answered.ok(), Some(("c1".to_owned(), 2)));
+    assert_eq!(host.selected(), ["p1", "b1", "c1"]);
 }
 
 #[rstest]

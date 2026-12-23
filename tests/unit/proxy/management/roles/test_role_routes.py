@@ -1,6 +1,8 @@
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from itertools import product
 from typing import Final
 
 import pytest
@@ -11,8 +13,14 @@ from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAut
 from litellm.proxy.auth import user_api_key_auth as auth_module
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.guardrails import guardrail_endpoints
-from litellm.proxy.management.roles.authorize import may, role_route, widened_by_roles, with_role_permissions
-from litellm.proxy.management.roles.permissions import Permission
+from litellm.proxy.management.roles.authorize import (
+    may,
+    require,
+    role_route,
+    widened_by_roles,
+    with_role_permissions,
+)
+from litellm.proxy.management.roles.permissions import Needs, NeedsPermissions, NeedsProxyAdmin, Permission
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
 from litellm.proxy.mcp_server.catalog import catalog_operation
 
@@ -35,12 +43,19 @@ class FakeDatabase:
     def writer_db(self) -> "FakeDatabase":
         return self
 
-    async def query_raw(self, query: str, user_id: str) -> Sequence[Mapping[str, object]]:
-        self.reads.append(user_id)
+    @asynccontextmanager
+    async def tx(self, **limits: object) -> AsyncIterator["FakeDatabase"]:
+        yield self
+
+    async def execute_raw(self, query: str) -> int:
+        return 0
+
+    async def query_raw(self, query: str, user_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        self.reads.extend(user_ids)
         await asyncio.sleep(0)
         if self.failure is not None:
             raise self.failure
-        return self.rows
+        return [{**row, "user_id": user_id} for user_id, row in product(user_ids, self.rows)]
 
 
 @pytest.fixture
@@ -93,13 +108,25 @@ def _rule(answer: object = "main's answer", failure: Exception | None = None) ->
     return answer
 
 
-def test_the_two_guardrail_test_endpoints_are_the_marked_ones() -> None:
+def test_exactly_these_guardrail_endpoints_are_marked() -> None:
     marked: Final = {
         name: sorted(permission.value for permission in endpoint.litellm_opened_by.permissions)
         for name, endpoint in vars(guardrail_endpoints).items()
         if hasattr(endpoint, "litellm_opened_by")
     }
-    assert marked == {"apply_guardrail": ["guardrail.test"], "test_custom_code_guardrail": ["guardrail.test"]}
+    assert marked == {
+        "apply_guardrail": ["guardrail.test"],
+        "approve_guardrail_submission": ["guardrail.approve"],
+        "create_guardrail": ["guardrail.create"],
+        "delete_guardrail": ["guardrail.delete"],
+        "patch_guardrail": ["guardrail.update"],
+        "reject_guardrail_submission": ["guardrail.approve"],
+        "test_custom_code_guardrail": ["guardrail.test"],
+        "get_guardrail_info": ["guardrail.read"],
+        "get_guardrail_submission": ["guardrail.read"],
+        "list_guardrail_submissions": ["guardrail.read"],
+        "list_guardrails_v2": ["guardrail.read"],
+    }
 
 
 @pytest.mark.parametrize("wrapper", [management_endpoint_wrapper, catalog_operation(lambda: None)])
@@ -267,3 +294,31 @@ def test_with_the_switch_off_the_route_check_is_mains_own_function(
     caller: Final = _attached(_caller())
     assert widened_by_roles(_rule, _request(), caller) is _rule
     assert database.reads == []
+
+
+def test_a_key_limited_to_some_routes_gets_no_guardrail_write_from_a_role(database: FakeDatabase) -> None:
+    database.rows = ({"role_id": "writer", "permissions": [each.value for each in Permission]},)
+    granted: Final = _attached(_caller(allowed_routes=["/guardrails/*"])).role_permissions
+    assert sorted(each for each in granted if each.startswith("guardrail.")) == []
+
+
+@pytest.mark.parametrize(
+    "needs, refusal",
+    [
+        (NeedsProxyAdmin(), "Only a proxy admin can do this. No role includes it."),
+        (
+            NeedsPermissions(frozenset({Permission.GUARDRAIL_UPDATE, Permission.GUARDRAIL_CREATE})),
+            "Your roles do not include this. Missing: guardrail.create, guardrail.update",
+        ),
+    ],
+)
+def test_require_says_what_is_missing(needs: Needs, refusal: str) -> None:
+    with pytest.raises(HTTPException) as refused:
+        require(_caller(), needs)
+    assert (refused.value.status_code, refused.value.detail) == (403, {"error": refusal})
+    require(_caller(user_role=LitellmUserRoles.PROXY_ADMIN), needs)
+
+
+def test_require_passes_a_caller_who_holds_everything_needed() -> None:
+    holder: Final = _caller().with_role_permissions(frozenset({Permission.GUARDRAIL_CREATE}))
+    assert require(holder, NeedsPermissions(frozenset({Permission.GUARDRAIL_CREATE}))) is None
