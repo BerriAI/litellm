@@ -795,7 +795,8 @@ def test_a_secret_vault_does_not_hold_is_asked_for_once_until_the_miss_expires(
         httpx.Response(404, json={"errors": []}),
         httpx.Response(200, json={"data": {"data": {"key": "added-later"}}}),
     ]
-    started_at: Final = time.time()
+    started_at: Final = 1_800_000_000.0
+    monkeypatch.setattr(time, "time", lambda: started_at)
 
     assert [manager.sync_read_secret("ABSENT") for _ in range(3)] == [None, None, None]
     assert route.call_count == 1
@@ -849,7 +850,8 @@ def test_a_miss_that_replaces_a_cached_secret_expires_on_the_missing_secret_ttl(
     respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
     url: Final = f"{VAULT_ADDR}/v1/secret/data/RACED"
     respx.get(url).respond(json={"data": {"data": {"key": "value"}}})
-    started_at: Final = time.time()
+    started_at: Final = 1_800_000_000.0
+    monkeypatch.setattr(time, "time", lambda: started_at)
     epoch: Final = manager._cache_guard.read_started(url)
 
     assert manager.sync_read_secret("RACED") == "value"
