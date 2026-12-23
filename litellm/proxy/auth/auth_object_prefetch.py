@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
@@ -36,6 +36,28 @@ _TEAM_MEMBERSHIP_AUTH_TTL: Final = 5
 _RowValues: Final = TypeAdapter(dict[str, object])
 _TEAM_BOUND_ROWS: Final = frozenset({"team_row", "membership_row"})
 _REFRESH_STAMPED_ROWS: Final = frozenset({"team_row", "project_row"})
+_ABSENT_ROW_TTL: Final = 5
+_ABSENT_ROWS_MAX: Final = 10_000
+
+
+@dataclass(slots=True)
+class _AbsentRows:
+    """Wire keys the database had no row for, so the next requests do not ask it again until ``_ABSENT_ROW_TTL``."""
+
+    clock: Callable[[], float] = time.monotonic
+    expires_at: dict[str, float] = field(default_factory=dict)  # mutable-ok: a per-worker expiry table, written on every absent read
+
+    def remember(self, key: str) -> None:
+        if len(self.expires_at) >= _ABSENT_ROWS_MAX:
+            self.expires_at.clear()
+        self.expires_at[key] = self.clock() + _ABSENT_ROW_TTL
+
+    def knows(self, key: str) -> bool:
+        expires_at: Final = self.expires_at.get(key)
+        return expires_at is not None and self.clock() < expires_at
+
+
+_absent_rows: Final = _AbsentRows()
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +140,10 @@ def _missing_in_memory(entries: Sequence[_CacheEntry], cache: UserApiKeyCache) -
     )
 
 
+def _not_known_absent(entries: Sequence[_CacheEntry]) -> tuple[_CacheEntry, ...]:
+    return tuple(entry for entry in entries if not _absent_rows.knows(entry.cache_key.key))
+
+
 def _nothing_to_arm() -> None:
     return None
 
@@ -194,6 +220,9 @@ async def _fill_from_db(refs: AuthObjectRefs, entries: Sequence[_CacheEntry], ca
         {row: _validate_row(rows.get(row), model_type, row, refreshed_at) for row, model_type in model_for.items()}
     )
     writes: Final = tuple((entry, value) for entry in entries if (value := objects[entry.row]) is not None)
+    for entry in entries:
+        if rows.get(entry.row) is None:
+            _absent_rows.remember(entry.cache_key.key)
     if writes:
         await _write_back(writes, cache)
 
@@ -207,7 +236,7 @@ async def prefetch_auth_objects(
     """Best effort: any failure leaves the per-object getters to fetch as before. ``before_read`` runs right before
     a Redis read goes out, so a caller can declare other reads into the same round trip."""
     try:
-        missing: Final = _missing_in_memory(_entries(refs, user_api_key_cache), user_api_key_cache)
+        missing: Final = _not_known_absent(_missing_in_memory(_entries(refs, user_api_key_cache), user_api_key_cache))
         if user_api_key_cache.has_redis:
             await _fill_from_redis(missing, user_api_key_cache, before_read)
         if prisma_client is None:

@@ -13,6 +13,7 @@ from litellm.proxy._types import (
     LiteLLM_UserTable,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth import auth_object_prefetch
 from litellm.proxy.auth.auth_checks import (
     get_end_user_object,
     get_org_object,
@@ -77,6 +78,14 @@ ALL_ROWS = {
 def stores(monkeypatch: pytest.MonkeyPatch) -> RustAuthStores:
     """The Rust repositories, with the key owners read the prefetch fills from answering ``ALL_ROWS``."""
     return install_rust_auth_stores(monkeypatch, RustAuthStores(key_owners=FakeKeyOwnersStore(rows=ALL_ROWS)))
+
+
+@pytest.fixture(autouse=True)
+def absent_rows_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """A one-item list holding the time the prefetch's memory of absent rows reads, so a test can move it."""
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(auth_object_prefetch, "_absent_rows", auth_object_prefetch._AbsentRows(clock=lambda: now[0]))
+    return now
 
 
 @pytest.fixture
@@ -282,6 +291,46 @@ async def test_absent_rows_are_not_cached_as_present(owners: FakeKeyOwnersStore)
 
     assert _writes(redis) == []
     assert cache.get_local(AuthObject.team(TEAM_ID)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rows",
+    [
+        pytest.param({}, id="no_row_at_all"),
+        pytest.param({"user_row": USER_ROW, "team_row": TEAM_ROW, "organization_row": ORG_ROW}, id="no_membership"),
+        pytest.param({"team_row": TEAM_ROW, "membership_row": MEMBERSHIP_ROW}, id="no_user_or_org"),
+    ],
+)
+async def test_a_row_the_database_does_not_have_is_not_queried_again_on_the_next_request(
+    owners: FakeKeyOwnersStore, rows: dict[str, object]
+):
+    owners.rows = rows
+    cache = _cache(None)
+
+    await prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=_prisma())
+    await prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=_prisma())
+
+    assert owners.lookups == [(USER_ID, TEAM_ID, USER_ID, ORG_ID, None)]
+
+
+@pytest.mark.asyncio
+async def test_an_absent_row_is_looked_up_again_after_five_seconds_and_cached_once_it_exists(
+    owners: FakeKeyOwnersStore, absent_rows_clock: list[float]
+):
+    owners.rows = {"user_row": USER_ROW, "team_row": TEAM_ROW, "organization_row": ORG_ROW}
+    cache = _cache(None)
+    await prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=_prisma())
+
+    owners.rows = ALL_ROWS
+    absent_rows_clock[0] += 4.9
+    await prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=_prisma())
+    lookups_inside_the_window = len(owners.lookups)
+    absent_rows_clock[0] += 0.2
+    await prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=_prisma())
+
+    assert (lookups_inside_the_window, owners.lookups[1:]) == (1, [(None, TEAM_ID, USER_ID, None, None)])
+    assert cache.get_local(AuthObject.team_membership(team_id=TEAM_ID, user_id=USER_ID)) is not None
 
 
 @pytest.mark.asyncio
