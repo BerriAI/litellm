@@ -1505,35 +1505,34 @@ def enforce_team_s3_bucket_allowlist(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"Authentication Error, {rejection}")
 
 
-def reject_credential_name_carried_by_settings_fallbacks(
-    request_data: Mapping[str, object],
+def reject_credential_name_the_served_model_does_not_take(
+    fields: Mapping[str, object],
+    served_model: str,
     router_settings: Mapping[str, object],
     general_settings: Mapping[str, object],
     llm_router: Router | None,
     team_id: str | None,
+    route: str | None,
 ) -> None:
-    """Key and team router_settings join the request only after auth, and their fallbacks would carry a named
-    credential to their own deployments, so the name is checked again against them."""
-    settings_fallbacks: Final = request_fallback_model_names(
-        MappingProxyType({"router_settings_override": router_settings})
-    )
-    if STORED_CREDENTIAL_PARAM not in request_data or not settings_fallbacks:
+    """Team, key and global aliases and the key's or team's router_settings rewrite the model after the body check,
+    and their fallbacks would carry a named credential to their own deployments, so the name is checked again
+    against the model the request is served by."""
+    if STORED_CREDENTIAL_PARAM not in fields:
         return
-    model: Final = request_data.get("model")
-    also_requested: Final = (*request_fallback_model_names(request_data), *settings_fallbacks)
-    opt_in_groups: Final = cache(
-        lambda: _resolve_opt_in_groups(model if isinstance(model, str) else "", also_requested, llm_router, team_id)
+    also_requested: Final = (
+        *request_fallback_model_names(fields),
+        *request_fallback_model_names(MappingProxyType({"router_settings_override": router_settings})),
     )
-    try:
-        _check_banned_params(
-            _stored_credential_name_only(request_data),
-            general_settings,
-            llm_router,
-            banned_params=(STORED_CREDENTIAL_PARAM,),
-            opt_in_groups=opt_in_groups,
-        )
-    except ValueError as rejection:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"Authentication Error, {rejection}")
+    opt_in_groups: Final = cache(lambda: _resolve_opt_in_groups(served_model, also_requested, llm_router, team_id))
+    _check_banned_params(
+        _stored_credential_name_only(fields),
+        general_settings,
+        llm_router,
+        manages_deployments=route_manages_deployments(route),
+        route_owned_params=_params_owned_by_route(route),
+        banned_params=(STORED_CREDENTIAL_PARAM,),
+        opt_in_groups=opt_in_groups,
+    )
 
 
 def query_fields_for_body_check(request: Request) -> Mapping[str, object]:

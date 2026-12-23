@@ -190,7 +190,6 @@ from litellm.proxy.auth.auth_utils import (
     client_side_s3_bucket_check,
     get_request_route,
     is_request_body_safe,
-    reject_credential_name_carried_by_settings_fallbacks,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -1562,7 +1561,6 @@ async def hierarchical_router_settings_updates(
     proxy_config: ProxyConfig,
     proxy_logging_obj: ProxyLogging,
     apply_model_group_alias: bool,
-    request_data: Mapping[str, object],
 ) -> Mapping[str, object]:
     # Apply hierarchical router_settings (Key > Team)
     # Global router_settings are already on the Router object itself.
@@ -1581,9 +1579,6 @@ async def hierarchical_router_settings_updates(
     )
     if router_settings is None:
         return MappingProxyType({})
-    reject_credential_name_carried_by_settings_fallbacks(
-        request_data, router_settings, _general_settings(), llm_router, user_api_key_dict.team_id
-    )
 
     # If router_settings found (from key or team), apply them
     # Pass settings as per-request overrides instead of creating a new Router
@@ -4084,7 +4079,6 @@ class ProxyBaseLLMRequestProcessing:
                     proxy_config=proxy_config,
                     proxy_logging_obj=proxy_logging_obj,
                     apply_model_group_alias=True,
-                    request_data=self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
                 )
             )
 

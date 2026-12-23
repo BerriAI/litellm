@@ -807,15 +807,22 @@ async def test_a_query_string_credential_name_is_checked_even_when_the_body_repe
 
 
 @pytest.mark.parametrize(
-    "settings_fallback, refused",
-    [("other-pinned-to-c", True), ("unpinned", True), ("also-pinned-to-b", False)],
+    "served_model, settings_fallback, refused",
+    [
+        ("pinned", "other-pinned-to-c", True),
+        ("pinned", "unpinned", True),
+        ("pinned", "also-pinned-to-b", False),
+        ("unpinned", None, True),
+        ("other-pinned-to-c", None, True),
+        ("also-pinned-to-b", None, False),
+    ],
 )
-def test_key_or_team_fallbacks_cannot_carry_a_named_credential_to_their_own_deployments(
-    settings_fallback: str, refused: bool
+def test_a_named_credential_is_checked_again_against_the_model_that_serves_the_request(
+    served_model: str, settings_fallback: str | None, refused: bool
 ) -> None:
-    """Key and team router_settings join the request after auth, so the same-credential pass is checked
-    again against the fallbacks they add."""
-    from litellm.proxy.auth.auth_utils import reject_credential_name_carried_by_settings_fallbacks
+    """Aliases and key or team router_settings rewrite the model after the body check, and their fallbacks
+    would carry the name to their own deployments, so the same-credential pass is checked again there."""
+    from litellm.proxy.auth.auth_utils import reject_credential_name_the_served_model_does_not_take
 
     router: Final = _credential_router(
         ("pinned", {"litellm_credential_name": "team-b-key"}),
@@ -825,21 +832,21 @@ def test_key_or_team_fallbacks_cannot_carry_a_named_credential_to_their_own_depl
     )
 
     def check() -> None:
-        reject_credential_name_carried_by_settings_fallbacks(
-            request_data={"model": "pinned", "litellm_credential_name": "team-b-key"},
-            router_settings={"fallbacks": [{"pinned": [settings_fallback]}]},
+        reject_credential_name_the_served_model_does_not_take(
+            fields={"model": "pinned", "litellm_credential_name": "team-b-key"},
+            served_model=served_model,
+            router_settings={"fallbacks": [{served_model: [settings_fallback]}]} if settings_fallback else {},
             general_settings={},
             llm_router=router,
             team_id=None,
+            route="/v1/chat/completions",
         )
 
     if not refused:
         check()
         return
-    with pytest.raises(HTTPException) as rejection:
+    with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
         check()
-    assert rejection.value.status_code == 401
-    assert "litellm_credential_name is not allowed in request body" in str(rejection.value.detail)
 
 
 @pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))

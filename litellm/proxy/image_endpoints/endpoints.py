@@ -236,7 +236,6 @@ async def image_generation(
                     proxy_config=proxy_config,
                     proxy_logging_obj=proxy_logging_obj,
                     apply_model_group_alias=request.scope.get(MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY) is not True,
-                    request_data=data,  # pyright: ignore[reportUnknownArgumentType]  # data is the untyped request body
                 )
             )
 

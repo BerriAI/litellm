@@ -121,6 +121,7 @@ from litellm.proxy.auth.auth_object_prefetch import (
 )
 from litellm.proxy.auth.auth_utils import (
     GOOGLE_NATIVE_MODEL_PATH_PARAM,
+    STORED_CREDENTIAL_PARAM,
     abbreviate_api_key,
     bearer_credential,
     checks_team_s3_buckets_in_handler,
@@ -142,6 +143,7 @@ from litellm.proxy.auth.auth_utils import (
     pre_db_read_auth_checks,
     query_fields_for_body_check,
     refusals_fail_authentication,
+    reject_credential_name_the_served_model_does_not_take,
     request_dispatched_to_pass_through_endpoint,
     request_dispatched_to_provider_pass_through,
     request_fields_for_body_check,
@@ -441,6 +443,35 @@ async def budget_served_model(
     )
     group_alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
     return request_served_model(model, valid_token, group_alias, llm_router)
+
+
+async def _reject_credential_name_the_served_model_does_not_take(
+    request: Request,
+    request_data: Mapping[str, object],
+    route: str,
+    valid_token: UserAPIKeyAuth,
+    llm_router: litellm.Router | None,
+) -> None:
+    named: Final = tuple(
+        fields
+        for fields in (request_fields_for_body_check(request, request_data), query_fields_for_body_check(request))
+        if STORED_CREDENTIAL_PARAM in fields
+    )
+    model: Final = request_data.get("model")
+    if not named or llm_router is None or not isinstance(model, str):
+        return
+    from litellm.proxy.proxy_server import current_general_settings, prisma_client, proxy_config, proxy_logging_obj
+
+    settings: Final = await proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
+    )
+    router_settings: Final[Mapping[str, object]] = settings if isinstance(settings, Mapping) else MappingProxyType({})
+    served_model: Final = request_served_model(model, valid_token, router_settings.get("model_group_alias"), llm_router)
+    settings_view: Final = current_general_settings()
+    for fields in named:
+        reject_credential_name_the_served_model_does_not_take(
+            fields, served_model, router_settings, settings_view, llm_router, valid_token.team_id, route
+        )
 
 
 async def _persistent_chat_budget_model(
@@ -3069,6 +3100,10 @@ async def run_centralized_common_checks(
                 team_id=user_api_key_auth_obj.team_id,
                 defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
             )
+    if not sub_call:
+        await _reject_credential_name_the_served_model_does_not_take(
+            request, request_data, route, user_api_key_auth_obj, llm_router
+        )
 
     # Public routes (e.g. /health/liveness) are exempt from
     # auth in the builder — the wrapper must not retroactively apply
