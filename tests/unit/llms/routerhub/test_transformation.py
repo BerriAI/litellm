@@ -400,3 +400,24 @@ async def test_messages_chat_config_streams_async() -> None:
     chunks = [chunk async for chunk in iterator]
     texts: Final = [chunk.choices[0].delta.content for chunk in chunks if chunk.choices[0].delta.content]
     assert texts == ["Async hi"]
+
+
+def test_messages_chat_config_keeps_extra_body_system_guarded() -> None:
+    from litellm.llms.anthropic.common_utils import AnthropicError
+
+    config: Final = RouterHubMessagesChatConfig()
+    with pytest.raises(AnthropicError, match="extra_body can't set system"):
+        config.transform_extra_body(
+            extra_body={"system": "override system prompt"},
+            request={"model": "claude-opus-5-6", "messages": [{"role": "user", "content": "hi"}]},
+            model="claude-opus-5-6",
+            litellm_params={},
+        )
+
+    dropped: Final = config.transform_extra_body(
+        extra_body={"system": "override system prompt"},
+        request={"model": "claude-opus-5-6", "messages": [{"role": "user", "content": "hi"}]},
+        model="claude-opus-5-6",
+        litellm_params={"drop_params": True},
+    )
+    assert "system" not in dropped

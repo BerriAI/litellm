@@ -11,9 +11,7 @@ from litellm.llms.anthropic.chat.transformation import (
     ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
     AnthropicConfig,
     JsonModeRequest,
-    request_extra_body,
 )
-from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
@@ -195,29 +193,6 @@ class RouterHubMessagesChatConfig(AnthropicConfig):
             dict(headers),
         )
         return TypeAdapter(dict[str, object]).validate_python(raw)
-
-    def transform_extra_body(
-        self,
-        extra_body: Mapping[str, object],
-        request: Mapping[str, object],
-        model: str,
-        litellm_params: Mapping[str, object],
-    ) -> Mapping[str, object]:
-        fields: Final = request_extra_body(extra_body)
-        if isinstance(fields, AnthropicError):
-            raise fields
-        system_kwarg: Final = (
-            {} if "system" in request else {key: value for key, value in fields.items() if key == "system"}
-        )
-        return {
-            **system_kwarg,
-            **super().transform_extra_body(
-                extra_body={key: value for key, value in fields.items() if key != "system"},
-                request=request,
-                model=model,
-                litellm_params=litellm_params,
-            ),
-        }
 
 
 def routerhub_chat_config(model: str) -> BaseConfig:
