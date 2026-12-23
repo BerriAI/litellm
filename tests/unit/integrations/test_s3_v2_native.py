@@ -1563,7 +1563,9 @@ async def test_an_org_destination_is_laid_over_the_proxys_params_as_literal_valu
     monkeypatch.setenv("PROXY_PREFIX", "proxy-prefix")
     monkeypatch.setenv("ORG_PREFIX", "resolved")
     monkeypatch.setattr(
-        litellm, "s3_callback_params", _params(bucket.url, {"s3_path": "os.environ/PROXY_PREFIX", "s3_use_team_prefix": True})
+        litellm,
+        "s3_callback_params",
+        _params(bucket.url, {"s3_path": "os.environ/PROXY_PREFIX", "s3_use_team_prefix": True}),
     )
     for destination in (
         {"s3_bucket_name": "org-bucket", "s3_region_name": "eu-west-1"},

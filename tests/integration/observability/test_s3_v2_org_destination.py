@@ -151,9 +151,7 @@ def _s3_entry(bucket: str, callback_type: str = "success_and_failure", **callbac
     }
 
 
-def _chat(
-    rig: Rig, model: str, key: str, marker: str, *, stream: bool = False, **extra: JsonValue
-) -> tuple[int, str]:
+def _chat(rig: Rig, model: str, key: str, marker: str, *, stream: bool = False, **extra: JsonValue) -> tuple[int, str]:
     response: Final = rig.proxy.request(
         "POST",
         "/v1/chat/completions",

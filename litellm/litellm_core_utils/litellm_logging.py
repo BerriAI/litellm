@@ -1907,7 +1907,7 @@ class Logging(LiteLLMLoggingBaseClass):
         which replaces the proxy-wide one for this request.
         """
         _trusted_var_prefix: Final = "dd_" if callback == "datadog" else "newrelic_" if callback == "newrelic" else None
-        _trusted_var_names: Final = S3_DESTINATION_CALLBACK_VARS if callback == "s3_v2" else frozenset()
+        _trusted_var_names: Final[frozenset[str]] = S3_DESTINATION_CALLBACK_VARS if callback == "s3_v2" else frozenset()
         _custom_logger_init_args: Final[dict[str, object]] = {
             k: v
             for k, v in self._trusted_callback_vars

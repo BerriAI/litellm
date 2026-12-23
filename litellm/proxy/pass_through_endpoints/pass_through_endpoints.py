@@ -1226,13 +1226,13 @@ def _passthrough_callback_settings(
         if settings and settings.callback_vars:
             for item in settings.callback_vars.items():
                 validate_no_callback_env_reference(item[0], item[1], source="key/team callback metadata")
-        return settings
     except Exception:  # noqa: BLE001 - a broken logging config must never fail the passthrough request
         verbose_proxy_logger.exception(
             "%s: failed to resolve team logging callbacks, continuing without them",
             route_description,
         )
         return with_org_s3_logging(None, user_api_key_dict)
+    return settings
 
 
 def resolve_team_callback_wiring(

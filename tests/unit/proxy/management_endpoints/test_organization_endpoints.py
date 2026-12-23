@@ -2790,6 +2790,6 @@ def test_org_logging_names_the_field_it_refuses_without_its_value(callback_vars:
     ],
 )
 def test_org_metadata_without_a_problem_is_accepted(metadata: dict[str, object] | None) -> None:
-    from litellm.proxy.management_endpoints.organization_endpoints import _validate_org_logging_metadata
+    from litellm.proxy.management_endpoints.organization_endpoints import _org_logging_error
 
-    _validate_org_logging_metadata(metadata)
+    assert _org_logging_error(metadata) is None

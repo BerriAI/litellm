@@ -90,7 +90,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.litellm_params import AGENTIC_LOOP_KWARG_NAMES, PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
-from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, CredentialItem, ProviderSpecificHeader
+from litellm.types.utils import CredentialItem, ProviderSpecificHeader
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
 
@@ -15327,9 +15327,7 @@ async def test_a_request_carries_its_orgs_s3_destination_only_in_the_proxys_own_
             TRUSTED_CALLBACK_VARS_FIELD: {"s3_bucket_name": "caller-bucket"},
         },
         request=_make_chat_request_mock(),
-        user_api_key_dict=UserAPIKeyAuth(
-            api_key="hashed-key", organization_metadata={"logging": [_ORG_S3_ENTRY]}
-        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", organization_metadata={"logging": [_ORG_S3_ENTRY]}),
         proxy_config=MagicMock(),
         general_settings={},
         version="test-version",

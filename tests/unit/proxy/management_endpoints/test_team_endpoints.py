@@ -20763,7 +20763,9 @@ async def test_org_throughput_check_counts_the_updated_team_once(
         await _check_org_team_limits(org_table=org_table, data=request_data, prisma_client=prisma_client)
 
 
-@pytest.mark.parametrize("name", ["s3_bucket_name", "s3_region_name", "s3_path", "s3_aws_role_name", "s3_aws_session_name"])
+@pytest.mark.parametrize(
+    "name", ["s3_bucket_name", "s3_region_name", "s3_path", "s3_aws_role_name", "s3_aws_session_name"]
+)
 @pytest.mark.parametrize("field", ["logging", "callback_settings"])
 def test_team_metadata_refuses_s3_destination_fields(field: str, name: str) -> None:
     callback_vars = {"langfuse_host": "https://langfuse.example.com", name: "value"}

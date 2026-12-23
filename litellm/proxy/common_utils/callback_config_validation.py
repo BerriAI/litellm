@@ -42,7 +42,9 @@ _ARIZE_SAMPLING_RATE_VARS: Final[frozenset[str]] = frozenset(
 
 def s3_destination_error(callback_vars: object) -> str | None:
     name: Final = next((name for name in string_keyed(callback_vars) if name in S3_DESTINATION_CALLBACK_VARS), None)
-    return None if name is None else f"{name} can only be set in an organization's metadata.logging, not on a key or team"
+    return (
+        None if name is None else f"{name} can only be set in an organization's metadata.logging, not on a key or team"
+    )
 
 
 def callback_config_error(
