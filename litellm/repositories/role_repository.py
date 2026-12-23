@@ -47,14 +47,14 @@ class _PrimaryClient(Protocol):
     def writer_db(self) -> _Database: ...
 
 
-async def _lock_grants(transaction: _RawDatabase, user_id: str) -> None:
+async def _lock_grants(transaction: _Transaction, user_id: str) -> None:
     """One at a time per user, so a role and an invitation never miss each other. The next statement sees the other."""
     await transaction.query_raw(
         "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext('litellm.role_grant'), hashtext($1))", user_id
     )
 
 
-async def may_invite_without_admin(transaction: _RawDatabase, user_id: str) -> bool:
+async def may_invite_without_admin(transaction: _Transaction, user_id: str) -> bool:
     """Whether someone other than a proxy admin may invite the user. ``transaction`` is the one that inserts the invitation."""
     await _lock_grants(transaction, user_id)
     ready: Final = await transaction.query_raw("""SELECT 1 WHERE to_regclass('"LiteLLM_RoleAssignment"') IS NOT NULL""")
