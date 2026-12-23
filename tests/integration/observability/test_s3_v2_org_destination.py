@@ -248,6 +248,12 @@ def _logs_page(rig: Rig, row_id: str, key: str | None = None) -> tuple[int, str]
     return response.status_code, response.text
 
 
+def _logged_prompt(rig: Rig, turn: Turn) -> str:
+    status, shown = _logs_page(rig, turn.row_id)
+    assert status == 200, shown
+    return str(json.loads(shown)["messages"])
+
+
 def _chat_model(rig: Rig, scenario: Scenario) -> str:
     """A model whose ``/v1/responses`` chats are continued by the proxy, from its own logs."""
     return scenario.model(
@@ -402,9 +408,8 @@ def test_a_chat_and_the_logs_page_read_the_organizations_own_bucket(rig: Rig, st
         assert log.path.startswith("org-history-bucket/org-history/"), log.path
         _ = _turn(rig, model, key, f"{marker}-second", previous=first.response_id, stream=stream)
         assert f"{marker}-first" in rig.asked_with(f"{marker}-second")
-        status, shown = _logs_page(rig, first.row_id)
-        assert status == 200 and f"{marker}-first" in str(json.loads(shown)["messages"]), shown
-        assert json.loads(shown)["response"], shown
+        assert f"{marker}-first" in _logged_prompt(rig, first)
+        assert json.loads(_logs_page(rig, first.row_id)[1])["response"]
 
 
 @pytest.mark.parametrize(
@@ -439,12 +444,11 @@ def test_a_chat_goes_on_when_its_organization_gets_a_destination(rig: Rig, loggi
         _ = eventually(next_bucket, lambda bucket: bucket == "org-later-bucket", seconds=60)
         third: Final = _turn(rig, model, key, f"{marker}-third", previous=second.response_id)
         _ = rig.lands_only_in("org-later-bucket", f"{marker}-third")
+        _ = eventually(lambda: _logged_prompt(rig, third), lambda shown: f"{marker}-third" in shown, seconds=30)
+        assert f"{marker}-first" in _logged_prompt(rig, first)
         _ = _turn(rig, model, key, f"{marker}-fourth", previous=third.response_id)
         asked: Final = rig.asked_with(f"{marker}-fourth")
         assert all(f"{marker}-{turn}" in asked for turn in ("first", "second", "third")), asked
-        for turn, text in ((first, f"{marker}-first"), (third, f"{marker}-third")):
-            status, shown = _logs_page(rig, turn.row_id)
-            assert status == 200 and text in str(json.loads(shown)["messages"]), shown
 
 
 def test_a_stored_log_is_read_for_its_own_organization_whoever_asks(rig: Rig) -> None:
