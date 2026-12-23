@@ -548,6 +548,88 @@ def test_redacted_payload_keeps_metrics_and_removes_sensitive_fields(logger: Dat
     assert result["metrics"]["total_cost"] == 0.02
 
 
+SYSTEM_ONE_ANSWERS: Final[dict[str, Any]] = {
+    "defect": {"type": "noul", "noul": 0.93},
+    "severity": {"type": "choice", "choice": "high", "confidence": 0.8, "probabilities": {"low": 0.2, "high": 0.8}},
+    "urgency": {"type": "score", "score": 0.0, "confidence": 0.0, "legend": {}, "probabilities": {}},
+}
+OPENAI_ANSWERS: Final[tuple[dict[str, Any], ...]] = (
+    {"type": "predicate", "name": "defect", "probability": 0.93},
+    {"type": "choice", "name": "severity", "choice": "high", "confidence": 0.8, "probabilities": ()},
+    {"type": "score", "name": "urgency", "score": 1.0, "confidence": 0.7, "probabilities": ()},
+    {"type": "box", "name": "mug", "box": None, "confidence": None},
+)
+
+
+def _choice(name: str | None, confidence: float) -> dict[str, Any]:
+    return {"type": "choice", "name": name, "choice": "high", "confidence": confidence, "probabilities": ()}
+
+
+def _decision_payload(call_type: str, answers: object) -> dict[str, Any]:
+    payload = build_payload()
+    payload["standard_logging_object"]["call_type"] = call_type
+    payload["standard_logging_object"]["response"] = {"model": "jev-latest", "answers": answers}
+    return payload
+
+
+@pytest.mark.parametrize("call_type", ("decisions", "adecisions", "systemone", "asystemone"))
+@pytest.mark.parametrize(
+    ("answers", "confidence"),
+    (
+        (SYSTEM_ONE_ANSWERS, {"severity": 0.8, "urgency": 0.0}),
+        (OPENAI_ANSWERS, {"severity": 0.8, "urgency": 0.7}),
+        ((_choice("1", 0.9), _choice(None, 0.4)), {"0": 0.9, "1": 0.4}),
+        ((_choice("severity", 0.9), _choice("severity", 0.4)), {"0": 0.9, "1": 0.4}),
+    ),
+    ids=("system-one", "openai", "unnamed-question", "repeated-name"),
+)
+def test_decision_answers_and_confidence_reach_the_span(
+    logger: DataDogLLMObsLogger, call_type: str, answers: object, confidence: dict[str, float]
+) -> None:
+    meta = _span_json(logger, _decision_payload(call_type, answers))["meta"]
+
+    (message,) = meta["output"]["messages"]
+    assert message["role"] == "assistant"
+    assert json.loads(message["content"]) == json.loads(json.dumps(answers))
+    assert meta["metadata"]["decision_confidence"] == confidence
+
+
+def test_a_non_finite_confidence_never_reaches_the_batch(logger: DataDogLLMObsLogger) -> None:
+    answers = (_choice("severity", float("nan")), _choice("urgency", 0.4))
+    meta = _span_json(logger, _decision_payload("adecisions", answers))["meta"]
+
+    assert meta["metadata"]["decision_confidence"] == {"urgency": 0.4}
+
+
+def test_a_redacted_decision_span_keeps_answers_and_confidence_out() -> None:
+    meta = _span_json(
+        _redacting_logger(turn_off_message_logging=True), _decision_payload("asystemone", SYSTEM_ONE_ANSWERS)
+    )["meta"]
+
+    assert meta["output"]["messages"] == [{"role": "assistant", "content": "redacted-by-litellm"}]
+    assert "decision_confidence" not in meta["metadata"]
+    assert "severity" not in json.dumps(meta)
+
+
+@pytest.mark.parametrize(
+    "response", (None, {}, {"answers": {}}, {"text": "redacted-by-litellm"}, "redacted-by-litellm")
+)
+def test_a_decision_without_answers_ships_a_span_with_no_output(logger: DataDogLLMObsLogger, response: object) -> None:
+    payload = _decision_payload("asystemone", {})
+    payload["standard_logging_object"]["response"] = response
+    meta = _span_json(logger, payload)["meta"]
+
+    assert meta["output"]["messages"] == []
+    assert "decision_confidence" not in meta["metadata"]
+
+
+def test_answers_on_another_call_type_are_left_alone(logger: DataDogLLMObsLogger) -> None:
+    meta = _span_json(logger, _decision_payload("aextraction", SYSTEM_ONE_ANSWERS))["meta"]
+
+    assert meta["output"]["messages"] == []
+    assert "decision_confidence" not in meta["metadata"]
+
+
 def test_redaction_drops_the_routing_record_carried_in_metadata(logger: DataDogLLMObsLogger) -> None:
     """The whole routing record rides along in metadata, so dropping the flat copy alone leaks the prompt."""
     with patch.dict(os.environ, {"DD_API_KEY": "k", "DD_SITE": "us5.datadoghq.com"}, clear=True):
