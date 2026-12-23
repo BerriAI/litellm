@@ -50,6 +50,8 @@ Helper utils used for logging callbacks
 # Regex matching data-URI base64 content: "data:<mime>;base64,<payload>"
 # Captures: group(1)=mime_type, group(2)=base64_payload
 _DATA_URI_RE: Final = re.compile(r"data:([^;,\s]{1,255});base64,([A-Za-z0-9+/=]+)")
+_DATA_URI_HEAD_RE: Final = re.compile(r"data:([^;,\s]{1,255});base64,")
+_BASE64_BYTES: Final = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 _RAW_BASE64_RE: Final = re.compile(r"[A-Za-z0-9+/=_\-\r\n]*")
 _RAW_BASE64_PROBE_CHARS: Final = 256
 _DATA_URI_PREFIX: Final = "data:"
@@ -103,10 +105,21 @@ def _may_contain_base64_data_uri(value: str) -> bool:
     return ";" in value and _DATA_URI_PREFIX in value and _DATA_URI_BASE64_MARKER in value
 
 
+def _is_only_base64_chars(payload: str) -> bool:
+    return payload.isascii() and not payload.encode("ascii").translate(None, _BASE64_BYTES)
+
+
 def _truncate_base64_in_string(value: str) -> str:
     """Replace long base64 data-URI payloads in a string with a size placeholder."""
     if MAX_BASE64_LENGTH_FOR_LOGGING <= 0 or not _may_contain_base64_data_uri(value):
         return value
+    head: Final = _DATA_URI_HEAD_RE.search(value)
+    if head is None:
+        return value
+    payload: Final = value[head.end() :]
+    if len(payload) > MAX_BASE64_LENGTH_FOR_LOGGING and _is_only_base64_chars(payload):
+        size: Final = format_base64_size(len(payload))
+        return f"{value[: head.start()]}data:{head.group(1)};base64,{TRUNCATED_BASE64_MARKER}{size}]"
     return _DATA_URI_RE.sub(_base64_data_uri_replacer, value)
 
 
