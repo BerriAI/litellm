@@ -61,12 +61,16 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutco
     }
 }
 
-/// Image usage on a catalog row, which `calculate_image_token_cost` prices with `generic_cost_per_token` whatever
-/// the provider
-pub(crate) fn price_image_usage<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutcome {
+/// Usage on a catalog row that Python prices with `generic_cost_per_token` whatever the provider, as
+/// `calculate_image_token_cost` and `calculate_transcription_cost` do
+pub(crate) fn price_generic_usage<S: RowSource>(
+    source: &S,
+    query: &TokensQuery,
+    kind: Kind,
+) -> PriceOutcome {
     let header = &query.header;
     if header.reported.is_some() || header.source != PriceSource::Catalog {
-        return Unpriced::NotPorted(Kind::Image).into();
+        return Unpriced::NotPorted(kind).into();
     }
     header
         .candidates

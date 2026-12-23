@@ -2,17 +2,18 @@
 //! (`litellm/cost/transcription/calculator.py`) and `cost_per_second`: the billed audio time at one rate, the row's
 //! output per-second rate when it is positive and its input rate otherwise, plus each add-on model's rate over the
 //! same time. A response that
-//! reports tokens on a row that prices them bills as tokens, which answers `NotPorted` here
+//! reports tokens bills them with `generic_cost_per_token` unless its row prices seconds and no tokens
 
 use std::time::Duration;
 
 use crate::metered::{self, Billed, Charge};
 use crate::money::Usd;
-use crate::price::{InputUnit, Meter, OutputUnit};
+use crate::price::{InputUnit, Meter, OutputUnit, TokenKind};
 use crate::priced::Quantity;
-use crate::query::{Candidate, Header, Kind};
+use crate::query::{Candidate, Header, Kind, TokenUsage, TokensQuery};
 use crate::receipt::{PriceOutcome, Receipt};
 use crate::row::RowSource;
+use crate::tokens;
 
 const INPUT_SECOND: Meter = Meter::Input(InputUnit::Second);
 const OUTPUT_SECOND: Meter = Meter::Output(OutputUnit::Second(None));
@@ -27,18 +28,27 @@ pub struct TranscriptionQuery {
     /// Whether the response usage reports prompt, completion, audio or text tokens
     #[cfg_attr(feature = "serde", serde(default))]
     pub reports_tokens: bool,
+    /// The reported tokens, billed when the row prices tokens or does not price seconds
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub usage: TokenUsage,
     /// Add-on models billed over the same audio time, such as diarization. One without a row is skipped
     #[cfg_attr(feature = "serde", serde(default))]
     pub addons: Vec<Candidate>,
 }
 
 pub(crate) fn price<S: RowSource>(source: &S, query: &TranscriptionQuery) -> PriceOutcome {
+    if query.reports_tokens && bills_tokens(source, &query.header) {
+        return tokens::price_generic_usage(
+            source,
+            &TokensQuery {
+                header: query.header.clone(),
+                usage: query.usage.clone(),
+                requested_model: None,
+            },
+            Kind::Transcription,
+        );
+    }
     let priced = metered::price(source, &query.header, Kind::Transcription, |_, quote| {
-        let seconds = quote.rate(&INPUT_SECOND).is_some() || quote.rate(&OUTPUT_SECOND).is_some();
-        let tokens = quote.rate(&Meter::TEXT_INPUT).is_some();
-        if query.reports_tokens && (tokens || !seconds) {
-            return Billed::NotPorted;
-        }
         let output = quote
             .rate(&OUTPUT_SECOND)
             .is_some_and(|rate| rate.unit_price * Quantity::Count(1) > Usd::ZERO);
@@ -80,6 +90,26 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TranscriptionQuery) -> Pri
     .into()
 }
 
+/// `_transcription_uses_token_pricing`: the first row found prices a token, or prices no second
+fn bills_tokens<S: RowSource>(source: &S, header: &Header) -> bool {
+    header
+        .candidates
+        .iter()
+        .find_map(|candidate| source.row(&source.resolve(candidate)?))
+        .is_some_and(|row| {
+            let call = metered::call_of(&header.basis);
+            let prices = crate::row::LoweredRow::prices(row).flat();
+            let quote = prices.quote(&call, 0);
+            let listed = |meters: &[Meter]| meters.iter().any(|meter| quote.rate(meter).is_some());
+            listed(&[
+                Meter::TEXT_INPUT,
+                Meter::TEXT_OUTPUT,
+                Meter::Input(InputUnit::Token(TokenKind::Audio)),
+                Meter::Output(OutputUnit::Token(TokenKind::Audio)),
+            ]) || !listed(&[INPUT_SECOND, OUTPUT_SECOND])
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -88,8 +118,7 @@ mod tests {
 
     use super::{INPUT_SECOND, OUTPUT_SECOND, TranscriptionQuery, price};
     use crate::price::Meter;
-    use crate::query::{Kind, Provider};
-    use crate::receipt::{PriceOutcome, Unpriced};
+    use crate::query::Provider;
     use crate::testing::{TestSource, candidate, header, total_of, unit_row};
 
     fn openai(model: &str) -> crate::query::Candidate {
@@ -101,6 +130,7 @@ mod tests {
             header: header(vec![openai("whisper-1")]),
             duration: Duration::from_secs(seconds),
             reports_tokens,
+            usage: crate::query::TokenUsage::default(),
             addons: Vec::new(),
         }
     }
@@ -127,15 +157,15 @@ mod tests {
     }
 
     #[rstest]
-    fn reported_tokens_on_a_token_priced_row_are_left_to_the_caller() {
-        let source = TestSource::with_row(
-            "whisper-1",
-            unit_row(&[(Meter::TEXT_INPUT, 0.5), (INPUT_SECOND, 0.25)]),
-        );
-        assert_eq!(
-            price(&source, &whisper(8, true)),
-            PriceOutcome::Unpriced(Unpriced::NotPorted(Kind::Transcription))
-        );
+    #[case::a_row_with_token_and_second_prices(&[(Meter::TEXT_INPUT, 0.5), (INPUT_SECOND, 0.25)])]
+    #[case::a_row_with_no_second_price(&[(Meter::TEXT_INPUT, 0.5)])]
+    fn reported_tokens_bill_as_tokens(#[case] rates: &[(Meter, f64)]) {
+        let source = TestSource::with_row("whisper-1", unit_row(rates));
+        let query = TranscriptionQuery {
+            usage: crate::testing::usage(6, 0),
+            ..whisper(8, true)
+        };
+        assert_eq!(total_of(price(&source, &query)), 3.0);
     }
 
     #[rstest]

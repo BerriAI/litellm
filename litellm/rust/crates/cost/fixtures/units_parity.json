@@ -4822,6 +4822,122 @@
    "expected": {
     "total": 0.17523500000000003
    }
+  },
+  {
+   "kind": "transcription",
+   "name": "audio_and_text_tokens",
+   "row_key": "gpt-4o-transcribe",
+   "row": {
+    "input_cost_per_audio_token": 6e-06,
+    "input_cost_per_token": 2.5e-06,
+    "input_cost_per_audio_token_batches": 1.25e-06,
+    "cache_read_input_token_cost_batches": 0.0,
+    "input_cost_per_token_batches": 1.25e-06,
+    "litellm_provider": "openai",
+    "max_input_tokens": 16000,
+    "max_output_tokens": 2000,
+    "mode": "audio_transcription",
+    "output_cost_per_token": 1e-05,
+    "output_cost_per_token_batches": 5e-06,
+    "supported_endpoints": [
+     "/v1/audio/transcriptions"
+    ],
+    "deprecation_date": "2027-02-26",
+    "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
+    "successor_model": "gpt-live-transcribe",
+    "input_cost_per_second": 0.0001,
+    "source": "https://developers.openai.com/api/docs/pricing"
+   },
+   "provider": "openai",
+   "seconds": 30.0,
+   "usage": {
+    "text": 40,
+    "audio": 900,
+    "output_text": 210
+   },
+   "expected": {
+    "prompt": 0.0055000000000000005,
+    "completion": 0.0021000000000000003,
+    "total": 0.007600000000000001
+   }
+  },
+  {
+   "kind": "transcription",
+   "name": "tokens_on_a_row_without_seconds",
+   "row_key": "azure/gpt-4o-transcribe",
+   "row": {
+    "successor_model": "azure/gpt-live-transcribe",
+    "deprecation_date": "2027-02-26",
+    "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
+    "input_cost_per_audio_token": 6e-06,
+    "input_cost_per_token": 2.5e-06,
+    "input_cost_per_audio_token_batches": 1.25e-06,
+    "cache_read_input_token_cost_batches": 0.0,
+    "input_cost_per_token_batches": 1.25e-06,
+    "litellm_provider": "azure",
+    "max_input_tokens": 16000,
+    "max_output_tokens": 2000,
+    "mode": "audio_transcription",
+    "output_cost_per_token": 1e-05,
+    "output_cost_per_token_batches": 5e-06,
+    "source": "https://azure.microsoft.com/en-us/pricing/details/azure-openai/",
+    "supported_endpoints": [
+     "/v1/audio/transcriptions"
+    ]
+   },
+   "provider": "azure",
+   "seconds": 30.0,
+   "usage": {
+    "text": 40,
+    "audio": 900,
+    "output_text": 210
+   },
+   "expected": {
+    "prompt": 0.0055000000000000005,
+    "completion": 0.0021000000000000003,
+    "total": 0.007600000000000001
+   }
+  },
+  {
+   "kind": "transcription",
+   "name": "tokens_on_a_second_priced_row",
+   "row_key": "azure/gpt-realtime-whisper-2026-05-06",
+   "row": {
+    "successor_model": "azure/gpt-live-transcribe",
+    "deprecation_date": "2027-11-09",
+    "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
+    "input_cost_per_second": 0.0002833333333333333,
+    "litellm_provider": "azure",
+    "mode": "audio_transcription",
+    "provider_specific_entry": {
+     "realtime_ga_only": 1
+    },
+    "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/gpt-realtime-whisper",
+    "supported_endpoints": [
+     "/v1/realtime",
+     "/v1/realtime/transcription_sessions"
+    ],
+    "supported_modalities": [
+     "audio"
+    ],
+    "supported_output_modalities": [
+     "text"
+    ],
+    "max_input_tokens": 32000,
+    "max_output_tokens": 4096
+   },
+   "provider": "azure",
+   "seconds": 30.0,
+   "usage": {
+    "text": 40,
+    "audio": 900,
+    "output_text": 210
+   },
+   "expected": {
+    "prompt": 0.008499999999999999,
+    "completion": 0.0,
+    "total": 0.008499999999999999
+   }
   }
  ]
 }

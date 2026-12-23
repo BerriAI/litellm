@@ -138,7 +138,23 @@ mod parity {
             "transcription" => PriceQuery::Transcription(Box::new(TranscriptionQuery {
                 header,
                 duration: Duration::from_secs_f64(case["seconds"].as_f64().unwrap()),
-                reports_tokens: false,
+                reports_tokens: case.get("usage").is_some(),
+                usage: case.get("usage").map_or_else(Default::default, |usage| {
+                    let tokens = |key: &str| usage[key].as_u64().unwrap_or(0);
+                    crate::query::TokenUsage {
+                        prompt_tokens: tokens("text") + tokens("audio"),
+                        input: crate::query::Modalities {
+                            text: tokens("text"),
+                            audio: tokens("audio"),
+                            ..Default::default()
+                        },
+                        output: crate::query::Modalities {
+                            text: tokens("output_text"),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                }),
                 addons: Vec::new(),
             })),
             "video" => {
@@ -404,6 +420,15 @@ mod parity {
     #[case::transcription_input_seconds("transcription", "input_seconds")]
     #[case::transcription_output_seconds("transcription", "output_seconds")]
     #[case::transcription_no_duration("transcription", "no_duration")]
+    #[case::transcription_audio_and_text_tokens("transcription", "audio_and_text_tokens")]
+    #[case::transcription_tokens_on_a_row_without_seconds(
+        "transcription",
+        "tokens_on_a_row_without_seconds"
+    )]
+    #[case::transcription_tokens_on_a_second_priced_row(
+        "transcription",
+        "tokens_on_a_second_priced_row"
+    )]
     #[case::video_per_video_second("video", "per_video_second")]
     #[case::video_per_video_second_three_videos("video", "per_video_second_three_videos")]
     #[case::video_flat_per_video("video", "flat_per_video")]

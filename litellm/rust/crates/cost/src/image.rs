@@ -254,13 +254,14 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
             return Unpriced::NotPorted(Kind::Image).into();
         }
         if let Some(billed) = token_usage(query) {
-            return tokens::price_image_usage(
+            return tokens::price_generic_usage(
                 source,
                 &TokensQuery {
                     header: query.header.clone(),
                     usage: billed,
                     requested_model: None,
                 },
+                Kind::Image,
             );
         }
     }
