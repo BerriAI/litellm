@@ -87,8 +87,10 @@ def _resolve_sampling_rate(env_value: str | None) -> float:
     return 1.0
 
 
-def _resolve_batch_size(configured: str | int | None) -> int | None:
-    if not configured:
+def _resolve_batch_size(argument: int | None) -> int | None:
+    setting: Final = os.getenv("ARGILLA_BATCH_SIZE") or litellm.argilla_batch_size
+    configured: Final = setting if argument is None else argument
+    if configured is None:
         return None
     batch_size: Final = int(configured)
     if batch_size > 0:
@@ -120,9 +122,6 @@ class ArgillaLogger(CustomBatchLogger):
         self.sampling_rate: float = _resolve_sampling_rate(os.getenv("ARGILLA_SAMPLING_RATE"))
 
         self.async_httpx_client = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
-        _batch_size: Final = _resolve_batch_size(
-            batch_size or os.getenv("ARGILLA_BATCH_SIZE", None) or litellm.argilla_batch_size
-        )
         asyncio.create_task(self.periodic_flush())
         self.flush_lock = asyncio.Lock()
         self._queue_lock = threading.Lock()
@@ -130,7 +129,7 @@ class ArgillaLogger(CustomBatchLogger):
         super().__init__(
             **kwargs,
             flush_lock=self.flush_lock,
-            batch_size=_batch_size,
+            batch_size=_resolve_batch_size(batch_size),
         )
 
     def validate_argilla_transformation_object(self, argilla_transformation_object: Mapping[str, object]):

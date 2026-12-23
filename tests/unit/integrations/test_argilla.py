@@ -181,8 +181,14 @@ async def test_argilla_batch_size_comes_from_the_argument_then_the_env(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("argument", "env", "setting"),
-    [(-1, {}, None), (None, {"ARGILLA_BATCH_SIZE": "-1"}, None), (None, {}, -1)],
-    ids=["argument", "env", "setting"],
+    [
+        (-1, {}, None),
+        (0, {"ARGILLA_BATCH_SIZE": "3"}, None),
+        (None, {"ARGILLA_BATCH_SIZE": "-1"}, None),
+        (None, {"ARGILLA_BATCH_SIZE": "0"}, 3),
+        (None, {}, -1),
+    ],
+    ids=["argument", "zero argument wins over env", "env", "zero env wins over setting", "setting"],
 )
 async def test_argilla_batch_size_below_one_falls_back_to_the_default(
     monkeypatch: pytest.MonkeyPatch,
