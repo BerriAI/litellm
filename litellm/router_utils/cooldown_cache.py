@@ -10,8 +10,9 @@ if TYPE_CHECKING:
 from litellm.caching.redis_batch import Batch
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.redis.stores.router_cooldowns import CooldownCacheValue, RouterCooldowns
+from litellm.redis.stores.router_cooldowns.types import CooldownId, ModelCooldownId
 
-__all__: Final = ("CooldownCache", "CooldownCacheValue")
+__all__: Final = ("CooldownCache", "CooldownCacheValue", "CooldownId", "ModelCooldownId")
 
 
 class CooldownCache:
@@ -26,7 +27,7 @@ class CooldownCache:
         )
 
     def add_deployment_to_cooldown(
-        self, model_id: str, original_exception: Exception, exception_status: int, cooldown_time: float | None
+        self, model_id: CooldownId, original_exception: Exception, exception_status: int, cooldown_time: float | None
     ) -> None:
         ttl: Final = self.default_cooldown_time if cooldown_time is None else cooldown_time
         value: Final = CooldownCacheValue(
@@ -38,14 +39,14 @@ class CooldownCache:
         self.cooldown_store.put(model_id, value, ttl)
 
     async def async_get_active_cooldowns(
-        self, model_ids: Sequence[str], parent_otel_span: Span | None
-    ) -> list[tuple[str, CooldownCacheValue]]:
+        self, model_ids: Sequence[CooldownId], parent_otel_span: Span | None
+    ) -> list[tuple[CooldownId, CooldownCacheValue]]:
         return list(await self.cooldown_store.active(model_ids, batch=Batch.NONE))
 
-    def get_min_cooldown(self, model_ids: Sequence[str], parent_otel_span: Span | None) -> float:
+    def get_min_cooldown(self, model_ids: Sequence[CooldownId], parent_otel_span: Span | None) -> float:
         return self.cooldown_store.minimum(model_ids, self.default_cooldown_time)
 
     def get_active_cooldowns(
-        self, model_ids: Sequence[str], parent_otel_span: Span | None
-    ) -> list[tuple[str, CooldownCacheValue]]:
+        self, model_ids: Sequence[CooldownId], parent_otel_span: Span | None
+    ) -> list[tuple[CooldownId, CooldownCacheValue]]:
         return list(self.cooldown_store.active_sync(model_ids))

@@ -20,6 +20,7 @@ use litellm_redis_store::{
     router_cooldowns::RouterCooldowns,
 };
 use litellm_redis_testing::{RedisDeployment, TcpProxy, Topology};
+use litellm_router_types::CooldownId;
 use litellm_tracing::{Level, Logger, Metadata, Record, Sink};
 use rstest::rstest;
 use support::{COOLDOWN_POLICY, connect, connect_observed, remote, within};
@@ -1025,7 +1026,10 @@ async fn the_limiter_script_and_the_armed_cooldown_read_share_one_pipeline(
     let request = RequestRedis::new(Handle::current(), Duration::from_secs(60));
 
     let armed = cooldowns
-        .active(RedisSend::PreCall(&request), &["dep-a".to_owned()])
+        .active(
+            RedisSend::PreCall(&request),
+            &[CooldownId::Deployment("dep-a".to_owned())],
+        )
         .unwrap();
     let admission = limits
         .sliding_window(

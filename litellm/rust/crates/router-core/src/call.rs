@@ -900,20 +900,45 @@ impl<H: RouterHost> Call<'_, H> {
             .into_iter()
             .filter(|d| d.listed_for_team(listing_team))
             .collect();
+        let wildcard_request = match crate::resolve::wildcard_name(
+            &snapshot.registry,
+            &target.group,
+            request.specific_deployment,
+            request.team_id.as_deref(),
+        ) {
+            Some(model) => {
+                let ctx = self.context(
+                    level.snapshot,
+                    level.op,
+                    level.request,
+                    model,
+                    model,
+                    crate::strategy::StrategyScope::Default,
+                );
+                self.host.infer_provider_request(&ctx).await.ok().flatten()
+            }
+            None => None,
+        };
+        // Each wildcard member as the copy that serves `target.group`, so the cooling check also
+        // drops a member cooling for that model alone.
+        let members = crate::resolve::filled_from_own_patterns(
+            members,
+            &target.group,
+            wildcard_request.as_deref(),
+        );
         let skip_batch_only = skips_batch_only(request, &members);
-        let ids: Vec<String> = members
-            .iter()
+        let candidates: Vec<_> = members
+            .into_iter()
             .filter(|d| !skip_batch_only || !d.serves_only_batches())
-            .map(|d| d.id.clone())
             .collect();
         let cooling = self
             .health()
-            .cooling(&ids, !skip_batch_only)
+            .cooling(&candidates, !skip_batch_only)
             .await
             .unwrap_or_default();
-        let remaining = ids
-            .iter()
-            .any(|id| !excluded.contains(id) && !cooling.iter().any(|(cooled, _)| cooled == id));
+        let remaining = candidates.iter().any(|d| {
+            !excluded.contains(&d.id) && !cooling.iter().any(|(cooled, _)| *cooled == d.id)
+        });
         Ok(remaining.then(|| Next::Failover(target.group.clone(), excluded.into())))
     }
 
@@ -1383,7 +1408,14 @@ impl<H: RouterHost> Call<'_, H> {
             Err(_) => {
                 let _ = self
                     .health()
-                    .active_cooldowns(&snapshot.registry.ids())
+                    .active_cooldowns(
+                        &snapshot
+                            .registry
+                            .ids()
+                            .into_iter()
+                            .map(litellm_router_types::CooldownId::from)
+                            .collect::<Vec<_>>(),
+                    )
                     .await;
                 Vec::new()
             }
@@ -1518,6 +1550,11 @@ impl<H: RouterHost> Call<'_, H> {
             routed: routed_name(target, &candidates),
             target_order: target.order,
             candidate_ids: candidates.all.iter().map(|d| d.id.clone()).collect(),
+            cooldown_scopes: crate::health::cooldown_scopes(
+                &candidates.all,
+                request.batch_api || request.batch_create,
+            ),
+            resolved_via_wildcard: candidates.kind == ResolveKind::Wildcard,
             retry,
             fallback_depth: at.depth,
             fallback_level: at.level,
@@ -1743,9 +1780,12 @@ impl<H: RouterHost> Call<'_, H> {
                     }),
                 }
             }
-            // A custom strategy's pick is served as is, for the requested name.
+            // A custom strategy's pick is served as is, for the requested name, as the copy of the
+            // registered wildcard deployment it names when it is one.
             PreRouted::Bound { .. } => unreachable!("mapped to a model above"),
             PreRouted::Deployment(deployment) => {
+                let deployment =
+                    crate::registry::with_registered_pattern(&snapshot.registry, deployment);
                 let candidates = Candidates {
                     name: target.group.clone(),
                     model_group: target.group.clone(),
@@ -1776,7 +1816,10 @@ impl<H: RouterHost> Call<'_, H> {
             .select_candidates(snapshot, op, request, name, inputs)
             .await?;
         if candidates.healthy.is_empty() {
-            return Err(candidates.none_healthy(&snapshot.registry));
+            return Err(candidates.none_healthy(
+                &snapshot.registry,
+                request.batch_api || request.batch_create,
+            ));
         }
         let deployment = self.pick(snapshot, op, request, &candidates).await?;
         Ok((deployment, candidates))
@@ -1803,6 +1846,8 @@ impl<H: RouterHost> Call<'_, H> {
             routed: None,
             target_order: target.order,
             candidate_ids: Vec::new(),
+            cooldown_scopes: Vec::new(),
+            resolved_via_wildcard: false,
             retry,
             fallback_depth: at.depth,
             fallback_level: at.level,
@@ -1875,6 +1920,10 @@ impl<H: RouterHost> Call<'_, H> {
         let report = FailureReport {
             uncounted: true,
             batch_api: request.batch_api,
+            usage_model: deployment
+                .filled_from
+                .is_some()
+                .then(|| deployment.params.model.clone()),
             ..FailureReport::default()
         };
         let cooled = self
@@ -1888,7 +1937,7 @@ impl<H: RouterHost> Call<'_, H> {
             )
             .await;
         match cooled {
-            Ok(Some(cooldown)) => {
+            Ok(Some((cooldown, _model))) => {
                 self.host.observe(&RouterEvent::CooldownSet {
                     deployment_id: deployment.id.clone(),
                     cooldown,

@@ -255,7 +255,9 @@ class TestDeploymentsAdmittingEmbeddingBatch:
     def test_keeps_no_deployment_while_only_a_cooling_one_admits_the_batch(self) -> None:
         capped: Final = _deployment(2, deployment_id="capped")
         cooling: Final = _deployment(None, deployment_id="cooling")
-        assert _admitted([capped], ["a", "b", "c"], cooling=(cooling,), routable_cooling_ids=frozenset({"cooling"})) == []
+        assert (
+            _admitted([capped], ["a", "b", "c"], cooling=(cooling,), routable_cooling_ids=frozenset({"cooling"})) == []
+        )
 
     def test_cooling_deployment_the_request_cannot_route_to_does_not_hold_the_batch(self) -> None:
         capped: Final = _deployment(2, deployment_id="capped")
@@ -272,9 +274,9 @@ class TestDeploymentsAdmittingEmbeddingBatch:
     def test_keeps_every_deployment_when_the_cooling_one_also_rejects_the_batch(self) -> None:
         capped: Final = _deployment(2, deployment_id="capped")
         cooling: Final = _deployment(1, deployment_id="cooling")
-        assert _admitted([capped], ["a", "b", "c"], cooling=(cooling,), routable_cooling_ids=frozenset({"cooling"})) == [
-            capped
-        ]
+        assert _admitted(
+            [capped], ["a", "b", "c"], cooling=(cooling,), routable_cooling_ids=frozenset({"cooling"})
+        ) == [capped]
 
 
 @pytest.mark.parametrize(
@@ -626,26 +628,25 @@ class TestRouterEmbeddingBatchLimit:
         assert (async_pick["model_info"]["id"], sync_pick["model_info"]["id"]) == ("capped", "capped")
 
     @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+    @pytest.mark.parametrize(
+        ("model_name", "configured", "requested"),
+        [("embed", "hosted_vllm/bge-m3", "embed"), ("hosted_vllm/*", "hosted_vllm/*", "hosted_vllm/bge-m3")],
+        ids=["named", "wildcard"],
+    )
     @pytest.mark.asyncio
-    async def test_oversized_batch_waits_for_a_cooling_down_deployment_that_admits_it(self, sync: bool) -> None:
+    async def test_oversized_batch_waits_for_a_cooling_down_deployment_that_admits_it(
+        self, sync: bool, model_name: str, configured: str, requested: str
+    ) -> None:
         router: Final = Router(
             model_list=[
                 {
-                    "model_name": "embed",
-                    "litellm_params": {
-                        "model": "hosted_vllm/bge-m3",
-                        "api_key": "sk-fake",
-                        "api_base": _VLLM_EMBED_BASE,
-                    },
+                    "model_name": model_name,
+                    "litellm_params": {"model": configured, "api_key": "sk-fake", "api_base": _VLLM_EMBED_BASE},
                     "model_info": {"id": "vllm-embed-capped", "max_embedding_batch_size": 2},
                 },
                 {
-                    "model_name": "embed",
-                    "litellm_params": {
-                        "model": "hosted_vllm/bge-m3",
-                        "api_key": "sk-fake",
-                        "api_base": _UNCAPPED_EMBED_BASE,
-                    },
+                    "model_name": model_name,
+                    "litellm_params": {"model": configured, "api_key": "sk-fake", "api_base": _UNCAPPED_EMBED_BASE},
                     "model_info": {"id": "vllm-embed-uncapped"},
                 },
             ],
@@ -660,9 +661,9 @@ class TestRouterEmbeddingBatchLimit:
                 return_value=httpx.Response(429, json={"error": {"message": "rate limited"}})
             )
             with pytest.raises(litellm.RateLimitError):
-                await _call_embedding(router, sync=sync, model="embed", input=["a", "b", "c"])
+                await _call_embedding(router, sync=sync, model=requested, input=["a", "b", "c"])
             with pytest.raises(RouterRateLimitError):
-                await _call_embedding(router, sync=sync, model="embed", input=["a", "b", "c"])
+                await _call_embedding(router, sync=sync, model=requested, input=["a", "b", "c"])
             assert (capped_route.call_count, uncapped_route.call_count) == (0, 1)
 
     @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])

@@ -795,7 +795,9 @@ async def test_a_realtime_session_refused_for_a_rejected_key_fires_the_cooldown_
 ):
     fired: Final[list[tuple[str, object, object]]] = []  # mutable-ok: appended as the events fire
 
-    async def record(ctx: object, deployment_id: str, exception_status: object, cooldown_time: object) -> None:
+    async def record(
+        ctx: object, deployment_id: str, exception_status: object, cooldown_time: object, model: object = None
+    ) -> None:
         fired.append((deployment_id, exception_status, cooldown_time))
 
     monkeypatch.setattr(cooldown_handlers, "router_cooldown_event_callback", record)

@@ -1048,8 +1048,9 @@ class SlackAlerting(CustomBatchLogger):
         ttl = 1hr
         max_alerts_size = 10
         """
+        cache_key: Final = f"slack-outage:{deployment_id}"
         try:
-            outage_value: OutageModel | None = await self.internal_usage_cache.async_get_cache(key=deployment_id)
+            outage_value: OutageModel | None = await self.internal_usage_cache.async_get_cache(key=cache_key)
             if (
                 getattr(exception, "status_code", None) is None
                 or (exception.status_code != 408 and exception.status_code < 500)
@@ -1082,7 +1083,7 @@ class SlackAlerting(CustomBatchLogger):
 
                 ## add to cache ##
                 await self.internal_usage_cache.async_set_cache(
-                    key=deployment_id,
+                    key=cache_key,
                     value=outage_value,
                     ttl=self.alerting_args.outage_alert_ttl,
                 )
@@ -1142,7 +1143,7 @@ class SlackAlerting(CustomBatchLogger):
             ## update cache ##
             # Convert set to list for JSON serialization
             cache_value: Final = self._prepare_outage_value_for_cache(outage_value)
-            await self.internal_usage_cache.async_set_cache(key=deployment_id, value=cache_value)
+            await self.internal_usage_cache.async_set_cache(key=cache_key, value=cache_value)
         except Exception:
             pass
 

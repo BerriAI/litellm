@@ -15,7 +15,7 @@ from litellm.redis.stores.router_cooldowns import ROUTER_COOLDOWNS_TARGET
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.redis.stores.router_usage.types import CounterKind
 from litellm.router_utils import routing_prefetch
-from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue
+from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue, CooldownId
 from litellm.router_utils.health_state_cache import health_states_of
 from litellm.router_utils.pre_call_checks.model_rate_limit_check import RoutingArgs
 
@@ -60,19 +60,19 @@ class UsageWindow(_Step):
 
 class CooldownsStep(_Step):
     op: Literal["cooldowns"]
-    ids: tuple[str, ...]
+    ids: tuple[CooldownId, ...]
 
 
 class PutCooldownStep(_Step):
     op: Literal["put_cooldown"]
-    id: str
+    id: CooldownId
     cooldown: JsonValue
     ttl: float
 
 
 class IncrementAllowedFailsStep(_Step):
     op: Literal["increment_allowed_fails"]
-    id: str
+    id: CooldownId
     suffix: str | None
     ttl: float
 
@@ -100,17 +100,17 @@ class HealthStatesStep(_Step):
 
 class OutcomesStep(_Step):
     op: Literal["outcomes"]
-    id: str
+    id: CooldownId
 
 
 class CountSuccessStep(_Step):
     op: Literal["count_success"]
-    id: str
+    id: CooldownId
 
 
 class CountFailureStep(_Step):
     op: Literal["count_failure"]
-    id: str
+    id: CooldownId
 
 
 StoreStep: TypeAlias = (
@@ -145,7 +145,9 @@ class HealthStates(Protocol):
     def get_states(self) -> DeploymentHealthStates | None: ...
 
 
-def _aligned(model_ids: Sequence[str], active: Sequence[tuple[str, CooldownCacheValue]]) -> tuple[object, ...]:
+def _aligned(
+    model_ids: Sequence[CooldownId], active: Sequence[tuple[CooldownId, CooldownCacheValue]]
+) -> tuple[object, ...]:
     found: Final = dict(active)
     return tuple(found.get(model_id) for model_id in model_ids)
 

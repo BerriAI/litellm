@@ -150,7 +150,14 @@ impl HostIndexes {
         );
         if let Some(name) = model_name.filter(|name| name.contains('*')) {
             self.patterns.add(name, Value::Object(entry.clone()));
-            if let Some(id) = id.and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            let wildcard_model = params
+                .and_then(|params| params.get("model"))
+                .and_then(Value::as_str)
+                .is_some_and(|model| model.contains('*'));
+            if let Some(id) = id
+                .and_then(Value::as_str)
+                .filter(|id| wildcard_model && !id.is_empty())
+            {
                 self.provider_default_ids.push(id.to_owned());
             }
         }
@@ -669,6 +676,23 @@ mod tests {
         assert!(!indexes.model_name.contains_key("claude"));
         assert_eq!(indexes.model_names, vec![json!("gpt"), json!("broken")]);
         assert_eq!(indexes.deployment_names.len(), 3);
+    }
+
+    /// A pattern `model_name` routes to the deployment either way, but only one whose model is a
+    /// wildcard pattern is a provider default: a whole cooldown of it would cover every model.
+    #[rstest]
+    #[case::a_wildcard_model("anthropic/*", true)]
+    #[case::one_fixed_model("anthropic/claude-a", false)]
+    fn a_pattern_route_is_a_provider_default_only_over_a_wildcard_model(
+        #[case] model: &str,
+        #[case] listed: bool,
+    ) {
+        let mut indexes = HostIndexes::default();
+        indexes.index_added_deployment(&entry("chat/*", "p1", model), 0, false);
+        assert_eq!(
+            indexes.provider_default_ids.contains(&"p1".to_owned()),
+            listed
+        );
     }
 
     #[test]

@@ -987,14 +987,16 @@ def stamp_deployment_num_retries(error: BaseException, deployment: Mapping[str, 
         pass
 
 
-def stamp_failed_deployment_id(error: BaseException, model_info: object) -> None:
-    """``_set_failed_deployment_id_on_exception`` with the effective model_info."""
+def stamp_failed_deployment_id(error: BaseException, model_info: object, model: object) -> None:
+    """``_set_failed_deployment_id_on_exception`` with the effective model_info, and the ``model`` the
+    deployment served, which a failed fallback hop cools a wildcard deployment for alone."""
     if getattr(error, "failed_deployment_id", None):
         return
     deployment_id: Final = as_dict(model_info).get("id")
     if deployment_id:
         try:
             error.failed_deployment_id = deployment_id  # pyright: ignore[reportAttributeAccessIssue]  # the router stamps the same attribute  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
+            error.failed_deployment_model = model  # pyright: ignore[reportAttributeAccessIssue]  # stamped beside the id  # rebind-ok: see above
         except Exception:  # noqa: BLE001, S110  # as the Python router: a read-only error keeps its attributes
             pass
 

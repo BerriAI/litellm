@@ -28,10 +28,19 @@ from tests.unit.test_router.core.retries_health_helpers import (
     attempt_sync,
     cooled_down,
     fresh,
+    model_scope,
     usage_since,
 )
 from tests.unit.test_router.core.scripted_host import Call, deployment, rate_limit, server_error
-from tests.unit.test_router.core.streaming_helpers import chat_stream, collect_texts, request_logging
+from tests.unit.test_router.core.streaming_helpers import (
+    chat_stream,
+    collect_texts,
+    collect_texts_sync,
+    request_logging,
+)
+from tests.unit.test_router.core.test_gaps_l8400_precall import (
+    _itpm_turn_refusal,  # pyright: ignore[reportPrivateUsage]  # the router's own ITPM refusal, room left or not
+)
 
 USAGE: Final = {"prompt_tokens": 4, "completion_tokens": 8, "total_tokens": 12}
 
@@ -329,6 +338,28 @@ async def test_a_refused_pre_call_check_still_cools_the_deployment(
     assert core.health().failures_this_minute("d1") == 0
 
 
+def wildcard_pair() -> list[dict[str, object]]:  # mutable-ok: model_list entries
+    """Two ``anthropic/*`` deployments: ``w1`` takes every pick it is offered."""
+    return [
+        deployment("anthropic/*", "w1", "anthropic/*", weight=1),
+        deployment("anthropic/*", "w2", "anthropic/*", weight=0),
+    ]
+
+
+async def test_a_refused_pre_call_check_cools_a_wildcard_deployment_for_its_model_alone(
+    make_core: MakeCore, host: RequestLoggingHost
+) -> None:
+    core: Final = make_core(model_list=wildcard_pair(), num_retries=0)
+    observed(core)
+    host.callback_list("callbacks").append(RefusesEveryDeployment())
+
+    _ = await attempt(core, "anthropic/claude-a", disable_fallbacks=True)
+
+    scope: Final = model_scope("w1", "anthropic/claude-a")
+    each_scope: Final = ["w1", scope, "w2", model_scope("w2", "anthropic/claude-a")]
+    assert list(cooled_down(core, each_scope)) == [scope]
+
+
 async def test_a_failed_fallback_hop_on_a_shared_logging_object_is_still_counted(
     make_core: MakeCore, host: RequestLoggingHost
 ) -> None:
@@ -347,6 +378,171 @@ async def test_a_failed_fallback_hop_on_a_shared_logging_object_is_still_counted
     assert core.health().failures_this_minute("a") == 0
     assert core.health().failures_this_minute("b") == 1
     assert core.health().failures_this_minute("c") == 1
+
+
+async def test_a_failed_fallback_hop_on_a_shared_logging_object_cools_a_wildcard_deployment_for_its_model_alone(
+    make_core: MakeCore, host: RequestLoggingHost
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("a", "a"), *wildcard_pair()],
+        fallbacks=[{"a": ["anthropic/claude-a"]}],
+        num_retries=0,
+    )
+    observed(core)
+    host.answer("*", fresh(rate_limit))
+
+    _ = await attempt(core, "a", litellm_logging_obj=request_logging())
+
+    scope: Final = model_scope("w1", "anthropic/claude-a")
+    each_scope: Final = ["w1", scope, "w2", model_scope("w2", "anthropic/claude-a")]
+    assert list(cooled_down(core, each_scope)) == [scope]
+
+
+class RepointsTheDeploymentItChecks(CustomLogger):
+    """Points the deployment its pre-call check is handed at claude-b, after the router built the call for claude-a
+    from it, as a check that edits the deployment it gets can. ``refuses`` then refuses the attempt."""
+
+    def __init__(self, refuses: bool) -> None:
+        super().__init__()
+        self.refuses: Final = refuses
+
+    async def async_pre_call_check(self, deployment: dict[str, dict[str, object]], parent_otel_span: object) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]  # mutable-ok: the dict the router hands the check
+        deployment["litellm_params"]["model"] = "anthropic/claude-b"
+        if self.refuses:
+            raise rate_limit()
+
+
+async def _fail_after_the_check_repoints(core: RouterCore, host: RequestLoggingHost, surface: str) -> None:
+    host.callback_list("callbacks").append(RepointsTheDeploymentItChecks(refuses=surface == "refused"))
+    match surface:
+        case "refused":
+            _ = await attempt(core, "anthropic/claude-a", disable_fallbacks=True)
+        case "answer":
+            host.answer("anthropic/claude-a", rate_limit())
+            _ = await attempt(core, "anthropic/claude-a")
+        case _:
+            host.answer("anthropic/claude-a", chat_stream("content", error=rate_limit(), logged=True))
+            stream: Final = await core.acompletion(model="anthropic/claude-a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue]  # every core serves acompletion
+            with pytest.raises(litellm.RateLimitError):
+                _ = await collect_texts(stream)
+    await settle()
+
+
+@pytest.mark.parametrize("surface", ["answer", "stream-event", "refused"])
+async def test_a_pre_call_check_that_edits_the_deployment_never_moves_the_cooldown_off_the_model_sent(
+    make_core: MakeCore, host: RequestLoggingHost, surface: str
+) -> None:
+    core: Final = make_core(model_list=wildcard_pair(), num_retries=0)
+
+    await _fail_after_the_check_repoints(core, host, surface)
+
+    sent: Final = model_scope("w1", "anthropic/claude-a")
+    each_scope: Final = ["w1", sent, model_scope("w1", "anthropic/claude-b"), "w2"]
+    assert [call.model for call in host.calls] == ([] if surface == "refused" else ["anthropic/claude-a"])
+    assert list(cooled_down(core, each_scope)) == [sent]
+
+
+class RefusesTheWildcardDeployment(CustomLogger):
+    def __init__(self, refusal: Callable[[], Exception] = rate_limit) -> None:
+        super().__init__()
+        self.refusal: Final = refusal
+
+    async def async_pre_call_check(
+        self, deployment: Mapping[str, Mapping[str, object]], parent_otel_span: object
+    ) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]  # any deployment
+        if deployment["model_info"]["id"] == "w1":
+            raise self.refusal()
+
+
+def refused_after_two_failed_hops(
+    make_core: MakeCore, host: RequestLoggingHost, refusal: Callable[[], Exception]
+) -> RouterCore:
+    """Hops s, then t, then the wildcard pair: the two provider hops fail first, so the request's shared logging
+    object blocks the later hops' failure callbacks, then w1's pre-call check raises ``refusal()``."""
+    core: Final = make_core(
+        model_list=[deployment("s", "s"), deployment("t", "t"), *wildcard_pair()],
+        fallbacks=[{"s": ["t", "anthropic/claude-a"]}],
+        num_retries=0,
+        allowed_fails=1,
+    )
+    observed(core)
+    host.answer("*", fresh(server_error))
+    host.callback_list("callbacks").append(RefusesTheWildcardDeployment(refusal))
+    return core
+
+
+async def test_a_refused_fallback_hop_on_a_shared_logging_object_is_evaluated_once(
+    make_core: MakeCore, host: RequestLoggingHost
+) -> None:
+    """One failure is allowed: the first request's refusal leaves w1 serving claude-a and the second request's cools
+    it. A refusal evaluated twice would cool w1 after the first request, and one never evaluated would never cool it."""
+    core: Final = refused_after_two_failed_hops(make_core, host, rate_limit)
+    scopes: Final = ["w1", model_scope("w1", "anthropic/claude-a")]
+
+    _ = await attempt(core, "s", litellm_logging_obj=request_logging())
+    after_one_refusal: Final = cooled_down(core, scopes)
+    _ = await attempt(core, "s", litellm_logging_obj=request_logging())
+
+    assert host.deployments_called()[:2] == ["s", "t"]
+    assert (after_one_refusal, list(cooled_down(core, scopes))) == ({}, [model_scope("w1", "anthropic/claude-a")])
+
+
+async def test_a_refused_fallback_hop_with_itpm_room_on_a_shared_logging_object_never_cools(
+    make_core: MakeCore, host: RequestLoggingHost
+) -> None:
+    """An ITPM refusal that leaves room for a smaller turn does not cool w1 at the attempt, and the failed hop's
+    fallback cooldown does not cool it either: one failure is allowed, so two requests would cool w1 if it did."""
+    itpm_refusal: Final = await _itpm_turn_refusal(99)
+    core: Final = refused_after_two_failed_hops(make_core, host, lambda: itpm_refusal)
+
+    _ = await attempt(core, "s", litellm_logging_obj=request_logging())
+    _ = await attempt(core, "s", litellm_logging_obj=request_logging())
+
+    assert host.deployments_called()[:2] == ["s", "t"]
+    assert cooled_down(core, ["w1", model_scope("w1", "anthropic/claude-a")]) == {}
+
+
+@pytest.mark.parametrize(
+    "caller_metadata", [{}, {"litellm_metadata": {"trace_note": "kept"}}], ids=["no-metadata", "litellm-metadata"]
+)
+async def test_a_stream_failing_after_content_cools_a_wildcard_deployment_for_its_model_alone(
+    make_core: MakeCore, host: RequestLoggingHost, caller_metadata: Mapping[str, object]
+) -> None:
+    core: Final = make_core(model_list=wildcard_pair(), num_retries=0)
+    host.answer("anthropic/claude-a", chat_stream("content", error=rate_limit(), logged=True))
+
+    stream: Final = await core.acompletion(  # pyright: ignore[reportAttributeAccessIssue]  # every core serves acompletion
+        model="anthropic/claude-a", messages=MESSAGES, stream=True, **caller_metadata
+    )
+    with pytest.raises(litellm.RateLimitError):
+        _ = await collect_texts(stream)
+    await settle()
+
+    scope: Final = model_scope("w1", "anthropic/claude-a")
+    each_scope: Final = ["w1", scope, "w2", model_scope("w2", "anthropic/claude-a")]
+    assert list(cooled_down(core, each_scope)) == [scope]
+
+
+async def _stream_to_its_end(core: RouterCore, model: str, sync: bool) -> str:
+    if sync:
+        return collect_texts_sync(core.completion(model=model, messages=MESSAGES, stream=True))  # pyright: ignore[reportAttributeAccessIssue]  # every core serves completion
+    return await collect_texts(await core.acompletion(model=model, messages=MESSAGES, stream=True))  # pyright: ignore[reportAttributeAccessIssue]  # every core serves acompletion
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_wildcard_models_streamed_successes_count_against_its_own_failure_rate(
+    make_core: MakeCore, host: RequestLoggingHost, sync: bool
+) -> None:
+    """Twelve served streams then six server errors is a third of the minute failing, under the cooldown rate."""
+    core: Final = make_core(model_list=wildcard_pair(), num_retries=0)
+    host.answer("anthropic/claude-a", chat_stream("content", sync=sync, logged=True))
+    served: Final = [await _stream_to_its_end(core, "anthropic/claude-a", sync) for _ in range(12)]
+    host.answer("anthropic/claude-a", fresh(server_error))
+    failed: Final = [await attempt(core, "anthropic/claude-a") for _ in range(6)]
+    await settle()
+
+    assert (served.count("content"), len(failed)) == (12, 6)
+    assert list(cooled_down(core, ["w1", model_scope("w1", "anthropic/claude-a")])) == []
 
 
 async def test_failed_fallback_hops_with_no_logging_object_are_not_counted(

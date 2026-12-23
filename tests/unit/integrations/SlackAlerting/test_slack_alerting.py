@@ -1795,3 +1795,158 @@ async def test_key_created_email_leaves_the_key_out_when_the_operator_turns_it_o
     assert "usable-virtual-key" not in sent_html[0]
     assert "hashed-token" not in sent_html[0]
     assert "retrieve from dashboard" in sent_html[0]
+
+
+# The model-outage key format the writer must use now. A bare deployment_id can collide with the
+# model-cooldown store on shared Redis when a deployment is configured with an ID equal to a
+# cooldown key, so model-outage reads and writes carry this prefix. The provider-region key format
+# stays `provider + region_name`.
+_SLACK_MODEL_OUTAGE_KEY_PREFIX: Final = "slack-outage:"
+
+
+def _model_outage_alerting(router: Router | None = None) -> SlackAlerting:
+    alerting: Final = SlackAlerting(
+        alerting=["webhook"],
+        alert_types=[AlertType.outage_alerts],
+        internal_usage_cache=DualCache(),
+        alerting_args={
+            "minor_outage_alert_threshold": 1,
+            "major_outage_alert_threshold": 2,
+            "max_outage_alert_list_size": 10,
+        },
+    )
+    if router is None:
+        router = MagicMock()
+        router.registry.return_value.deployment.return_value = MagicMock(
+            litellm_params=MagicMock(model="anthropic/claude-a", custom_llm_provider="anthropic")
+        )
+    alerting.llm_router = router
+    return alerting
+
+
+async def _trigger_model_outage(alerting: SlackAlerting, deployment_id: str) -> None:
+    exception: Final = litellm.ServiceUnavailableError(
+        message="server down",
+        model="anthropic/claude-a",
+        llm_provider="anthropic",
+        response=httpx.Response(
+            status_code=503,
+            request=httpx.Request("completion", "https://example.invalid"),
+        ),
+    )
+    with patch.object(alerting, "send_alert", new=AsyncMock()):
+        await alerting.outage_alerts(exception=exception, deployment_id=deployment_id)
+
+
+@pytest.mark.asyncio
+async def test_model_outage_writer_leaves_a_colliding_cooldown_key_alone() -> None:
+    """A deployment configured with ID equal to a model-cooldown store key must not have its
+    cooldown record overwritten by the outage writer: the writer uses ``slack-outage:<id>``, so a
+    pre-existing value under the raw ID stays whatever it was."""
+    collider: Final = 'model-cooldown:["w1","openai/x"]'
+    cooldown_value: Final = {"timestamp": 1_730_000_000.0, "cooldown_time": 60.0}
+    alerting: Final = _model_outage_alerting()
+    await alerting.internal_usage_cache.async_set_cache(key=collider, value=cooldown_value)
+
+    await _trigger_model_outage(alerting, deployment_id=collider)
+
+    assert await alerting.internal_usage_cache.async_get_cache(key=collider) == cooldown_value
+    outage: Final = await alerting.internal_usage_cache.async_get_cache(key=_SLACK_MODEL_OUTAGE_KEY_PREFIX + collider)
+    assert outage is not None
+    assert outage["model_id"] == collider
+    assert outage["alerts"] == [503]
+
+
+@pytest.mark.asyncio
+async def test_model_outage_alerts_count_up_and_set_their_sent_flags_under_the_namespaced_key() -> None:
+    """A normal deployment's outage state advances under ``slack-outage:<id>`` the same way it did
+    under the bare id: errors accumulate, the minor alert goes once, then the major alert goes
+    once, and the raw id is never written."""
+    deployment_id: Final = "dep-normal"
+    alerting: Final = _model_outage_alerting()
+
+    async def read_state() -> dict[str, object]:
+        state = await alerting.internal_usage_cache.async_get_cache(
+            key=_SLACK_MODEL_OUTAGE_KEY_PREFIX + deployment_id
+        )
+        return {key: list(value) if isinstance(value, list) else value for key, value in state.items()}
+
+    await _trigger_model_outage(alerting, deployment_id=deployment_id)
+    initial_state: Final = await read_state()
+    await _trigger_model_outage(alerting, deployment_id=deployment_id)
+    minor_state: Final = await read_state()
+    await _trigger_model_outage(alerting, deployment_id=deployment_id)
+    major_state: Final = await read_state()
+
+    assert initial_state["alerts"] == [503]
+    assert initial_state["minor_alert_sent"] is False
+    assert minor_state["alerts"] == [503, 503]
+    assert minor_state["minor_alert_sent"] is True
+    assert minor_state["major_alert_sent"] is False
+    assert major_state["alerts"] == [503, 503, 503]
+    assert major_state["minor_alert_sent"] is True
+    assert major_state["major_alert_sent"] is True
+    assert await alerting.internal_usage_cache.async_get_cache(key=deployment_id) is None
+
+
+@pytest.mark.asyncio
+async def test_provider_region_outage_key_is_not_changed_by_the_model_outage_namespace() -> None:
+    """The provider-region writer keeps its own key format, ``provider + region_name``. The model
+    namespace prefix applies to the per-model path only."""
+    deployment_id: Final = "dep-region"
+    router: Final = MagicMock()
+    router.registry.return_value.deployment.return_value = MagicMock(
+        litellm_params=MagicMock(
+            model="openai/gpt-5", custom_llm_provider="openai", region_name="us-east"
+        )
+    )
+    alerting: Final = _model_outage_alerting(router=router)
+
+    exception: Final = litellm.ServiceUnavailableError(
+        message="server down",
+        model="openai/gpt-5",
+        llm_provider="openai",
+        response=httpx.Response(
+            status_code=503,
+            request=httpx.Request("completion", "https://example.invalid"),
+        ),
+    )
+    await alerting.region_outage_alerts(exception=exception, deployment_id=deployment_id)
+
+    assert await alerting.internal_usage_cache.async_get_cache(key="openaius-east") is not None
+    assert (
+        await alerting.internal_usage_cache.async_get_cache(key=_SLACK_MODEL_OUTAGE_KEY_PREFIX + "openaius-east")
+    ) is None
+    assert (
+        await alerting.internal_usage_cache.async_get_cache(key=_SLACK_MODEL_OUTAGE_KEY_PREFIX + deployment_id)
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_model_outage_state_does_not_inherit_or_delete_the_old_raw_key() -> None:
+    """Clean cutover: an old state left under the raw deployment_id, which could be a cooldown
+    record on shared Redis, stays as it was, and the outage count starts fresh under the
+    namespaced key instead of continuing from it."""
+    deployment_id: Final = "dep-clean-cutover"
+    alerting: Final = _model_outage_alerting()
+    pre_existing: Final = {
+        "model_id": deployment_id,
+        "alerts": [503, 503, 503, 503, 503, 503, 503, 503, 503],
+        "minor_alert_sent": True,
+        "major_alert_sent": True,
+        "last_updated_at": 1.0,
+    }
+    await alerting.internal_usage_cache.async_set_cache(key=deployment_id, value=pre_existing)
+
+    await _trigger_model_outage(alerting, deployment_id=deployment_id)
+
+    assert await alerting.internal_usage_cache.async_get_cache(key=deployment_id) == pre_existing
+    fresh_state: Final = await alerting.internal_usage_cache.async_get_cache(
+        key=_SLACK_MODEL_OUTAGE_KEY_PREFIX + deployment_id
+    )
+    assert (list(fresh_state["alerts"]), fresh_state["minor_alert_sent"], fresh_state["major_alert_sent"]) == (
+        [503],
+        False,
+        False,
+    )
+

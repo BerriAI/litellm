@@ -11,6 +11,7 @@ use litellm_redis_store::{
     spend_counters::{LostSeed, Reading, SpendCounter, SpendCounters},
 };
 use litellm_redis_testing::{RedisDeployment, Topology};
+use litellm_router_types::CooldownId;
 use rstest::rstest;
 use support::{COOLDOWN_POLICY, connect, connect_observed, remote, within};
 use tokio::runtime::Handle;
@@ -425,7 +426,10 @@ async fn the_budget_read_rides_the_same_pre_call_pipeline_as_the_cooldown_read(
         .unwrap();
 
     let active = cooldowns
-        .active(RedisSend::PreCall(&request), &["dep-a".to_owned()])
+        .active(
+            RedisSend::PreCall(&request),
+            &[CooldownId::Deployment("dep-a".to_owned())],
+        )
         .unwrap();
     let budget = spend
         .read_many(RedisSend::PreCall(&request), &counters)

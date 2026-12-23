@@ -146,9 +146,7 @@ async def test_prometheus_metric_tracking():
     # Setup provider budget limiting
     provider_budget = RouterBudgetLimiting(
         dual_cache=DualCache(),
-        provider_budget_config={
-            "openai": BudgetConfig(budget_duration="1d", max_budget=100)
-        },
+        provider_budget_config={"openai": BudgetConfig(budget_duration="1d", max_budget=100)},
     )
 
     litellm._async_success_callback = [mock_prometheus]
@@ -210,9 +208,7 @@ class CustomPrometheusLogger(PrometheusLogger):
         api_base: str,
         api_provider: str,
     ):
-        self.deployment_complete_outages.append(
-            [litellm_model_name, model_id, api_base, api_provider]
-        )
+        self.deployment_complete_outages.append([litellm_model_name, model_id, api_base, api_provider])
 
     def increment_deployment_cooled_down(
         self,
@@ -222,9 +218,7 @@ class CustomPrometheusLogger(PrometheusLogger):
         api_provider: str,
         exception_status: str,
     ):
-        self.deployment_cooled_downs.append(
-            [litellm_model_name, model_id, api_base, api_provider, exception_status]
-        )
+        self.deployment_cooled_downs.append([litellm_model_name, model_id, api_base, api_provider, exception_status])
 
 
 @pytest.mark.asyncio
@@ -292,6 +286,39 @@ async def test_router_cooldown_event_callback():
         "openai",
         "429",
     ]
+
+
+@pytest.mark.asyncio
+async def test_router_cooldown_event_callback_for_one_model_leaves_the_deployment_serving(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A wildcard deployment cooling for one model it serves still serves the others, so it counts as
+    cooled down without being marked completely out."""
+    from prometheus_client import REGISTRY
+
+    for collector in list(REGISTRY._collector_to_names.keys()):
+        REGISTRY.unregister(collector)
+
+    mock_ctx = MagicMock()
+    mock_ctx.registry.return_value.deployment.return_value = Deployment(
+        model_name="anthropic/*",
+        litellm_params=LiteLLM_Params(model="anthropic/*"),
+        model_info=ModelInfo(id="test-model-id"),
+    )
+    prometheus_logger = CustomPrometheusLogger()
+    monkeypatch.setattr(litellm, "callbacks", [prometheus_logger])
+
+    await router_cooldown_event_callback(
+        ctx=mock_ctx,
+        deployment_id="test-deployment",
+        exception_status="429",
+        cooldown_time=60.0,
+        model="anthropic/claude-a",
+    )
+
+    await asyncio.sleep(0.5)
+
+    assert (prometheus_logger.deployment_complete_outages, len(prometheus_logger.deployment_cooled_downs)) == ([], 1)
 
 
 @pytest.mark.asyncio

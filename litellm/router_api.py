@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.messages.dispatch import MessagesResult
+    from litellm.redis.stores.router_cooldowns.types import CooldownId
     from litellm.redis.stores.router_session_pins import RouterSessionPinStore
     from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
     from litellm.router import Router
@@ -512,6 +513,8 @@ class _RegistryHost(Protocol):
     def _core_wildcard_routed_models(self, model: str, team_id: str | None) -> frozenset[str]: ...
 
     def _core_get_candidate_model_ids_for_route(self, model: str, team_id: str | None = None) -> frozenset[str]: ...
+
+    def _core_route_cooldown_ids(self, model: str, team_id: str | None = None) -> "frozenset[CooldownId]": ...
 
     def _core_resolve_model_name_from_model_id(
         self, model_id: str | None, custom_llm_provider: str | None = None
@@ -999,6 +1002,11 @@ class RouterRegistry:
         if kind == "route_candidates":
             return r._core_get_candidate_model_ids_for_route(model_name, team_id=team_id)
         raise ValueError(f"unknown name kind {kind!r}")
+
+    def cooldown_ids(self, model_name: str, team_id: str | None = None) -> "frozenset[CooldownId]":
+        """Every cooldown id a pick of ``model_name`` for ``team_id`` reads: each candidate deployment's id, and for a
+        wildcard deployment the identity of the one model it serves the name as."""
+        return self._router._core_route_cooldown_ids(model_name, team_id=team_id)
 
     # -- resolving a name -----------------------------------------------------------------------
 
@@ -1995,9 +2003,7 @@ class RoutingContext:
         arms this before it knows the caller's team)."""
         from litellm.router_utils.routing_read_batch import RoutingPrefetch
 
-        RoutingPrefetch.arm_cooldowns(
-            self, None if model is None else self.registry().names(model, kind="route_candidates")
-        )
+        RoutingPrefetch.arm_cooldowns(self, None if model is None else self.registry().cooldown_ids(model))
 
     def arm_read_prefetch(
         self,

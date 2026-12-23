@@ -181,6 +181,8 @@ class StreamAttempt:
     committed_budget: int | None = None
     # The group a pre-routing hook selected for ``group``, which a fallback lookup keys on first.
     routed: str | None = None
+    # The model the picked deployment served the call as, which a wildcard deployment cools for alone.
+    served_model: str | None = None
     refused_ids: tuple[str, ...] = ()
     provider_refused_window: bool = False
     slot: contextlib.ExitStack | None = None
@@ -304,7 +306,11 @@ class StreamAttempt:
         return {
             "call_type": self.op,
             "litellm_params": {
-                "metadata": {**metadata, ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: self.counted_tokens},
+                "metadata": {
+                    **metadata,
+                    ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: self.counted_tokens,
+                    **({"deployment": self.served_model} if self.served_model is not None else {}),
+                },
                 "model_info": kwargs.get("model_info") or {},
                 "api_base": kwargs.get("api_base"),
                 "client_side_timeout": kwargs.get("client_side_timeout"),

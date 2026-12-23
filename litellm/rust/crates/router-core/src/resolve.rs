@@ -286,7 +286,9 @@ fn filled_from_own_pattern(deployment: &Arc<Deployment>, spellings: &[&str]) -> 
         .unwrap_or_else(|| deployment.clone())
 }
 
-fn filled_from_own_patterns(
+/// `deployments` as they serve `name`: each whose model is a pattern, filled from its own
+/// wildcard `model_name` or team public name matching `name` (else its `wildcard_request`).
+pub(crate) fn filled_from_own_patterns(
     deployments: Vec<Arc<Deployment>>,
     name: &str,
     wildcard_request: Option<&str>,

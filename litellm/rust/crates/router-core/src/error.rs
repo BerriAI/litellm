@@ -1,6 +1,7 @@
 //! The router's errors: [`ConfigError`] when a router is built or changed, [`Error`] when a call
 //! or a selection fails, and [`AttemptError`], the typed facts of one failed attempt.
 
+use litellm_router_types::CooldownId;
 use std::{sync::Arc, time::Duration};
 
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +41,10 @@ pub enum Error {
         /// (`request_deployments`), when the candidate list came up empty; `None` when the
         /// strategy refused every candidate.
         request_ids: Option<Vec<String>>,
+        /// Whether selection resolved the request through a wildcard route.
+        resolved_via_wildcard: bool,
+        /// Cooldown identities of the resolved deployment copies, paired with their deployment IDs.
+        cooldown_scopes: Vec<(CooldownId, String)>,
     },
     #[error("the attempt failed")]
     Attempt {
@@ -274,9 +279,16 @@ impl Error {
             Self::UnknownModel { model } => Self::UnknownModel {
                 model: model.clone(),
             },
-            Self::NoHealthyDeployments { model, request_ids } => Self::NoHealthyDeployments {
+            Self::NoHealthyDeployments {
+                model,
+                request_ids,
+                resolved_via_wildcard,
+                cooldown_scopes,
+            } => Self::NoHealthyDeployments {
                 model: model.clone(),
                 request_ids: request_ids.clone(),
+                resolved_via_wildcard: *resolved_via_wildcard,
+                cooldown_scopes: cooldown_scopes.clone(),
             },
             Self::Paused { model } => Self::Paused {
                 model: model.clone(),

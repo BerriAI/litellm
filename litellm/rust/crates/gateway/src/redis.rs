@@ -762,7 +762,7 @@ mod tests {
 
         routing
             .put_cooldown(
-                "dep-a",
+                &"dep-a".into(),
                 &CooldownValue {
                     exception_received: "RateLimitError".to_owned(),
                     status_code: "429".to_owned(),

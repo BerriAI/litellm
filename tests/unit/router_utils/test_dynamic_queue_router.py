@@ -19,6 +19,8 @@ from litellm.router_config import build_router_config
 from litellm.router_python_host import Endpoint, PythonHost
 from litellm.router_rust.invoke.slots import max_parallel_requests_limit
 from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
+from litellm.router_utils.cooldown_cache import ModelCooldownId
+from litellm.router_utils.cooldown_handlers import wildcard_cooldown_id
 from litellm.router_utils.dynamic_queue import (
     AdmitReply,
     CoordinationUnavailable,
@@ -1222,3 +1224,172 @@ async def test_a_retry_whose_backoff_outlasts_the_total_timeout_ends_at_once_wit
     assert raised.value.status_code == 429
     assert host.backoffs == []
     assert timer.at == 0.0
+
+
+class _DropsCoordinationWhileWaiting:
+    """Coordinates in process until ``drop`` is set, then every poll reports Redis gone, like a connection a waiting
+    request loses while it is already queued behind a congested deployment."""
+
+    def __init__(self, inner: LocalQueueBackend) -> None:
+        self.inner = inner
+        self.drop = asyncio.Event()
+
+    @property
+    def settings(self) -> QueueSettings:
+        return self.inner.settings
+
+    async def admit(self, request: WaitRequest, budget_ms: int, ready_in_ms: int = 0) -> AdmitReply:
+        return await self.inner.admit(request, budget_ms, ready_in_ms)
+
+    async def poll(self, capacity: str, waiter_id: str, ready_in_ms: int = 0) -> PollReply | CoordinationUnavailable:
+        if self.drop.is_set():
+            return CoordinationUnavailable(reason="redis_unavailable")
+        return await self.inner.poll(capacity, waiter_id, ready_in_ms)
+
+    async def renew(self, capacity: str, waiter_id: str, token: int) -> bool | CoordinationUnavailable:
+        return await self.inner.renew(capacity, waiter_id, token)
+
+    async def report(
+        self, capacity: str, waiter_id: str, grant: Grant, outcome: Outcome
+    ) -> None | CoordinationUnavailable:
+        return await self.inner.report(capacity, waiter_id, grant, outcome)
+
+    async def abandon(self, capacity: str, waiter_id: str) -> None | CoordinationUnavailable:
+        return await self.inner.abandon(capacity, waiter_id)
+
+
+def _queue_router_on(host: _QueueHost, model_list: list[dict[str, object]], **overrides: object) -> litellm.Router:
+    return _on_the_clock(
+        host,
+        model_list=model_list,
+        default_priority=0,
+        num_retries=0,
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 30},
+        **overrides,
+    )
+
+
+async def _admitted_while_the_queue_is_lost(
+    timer: ManualTimer,
+    backend: _DropsCoordinationWhileWaiting,
+    router: litellm.Router,
+    *,
+    model: str,
+    mock_response: str,
+    cool: "str | ModelCooldownId | None" = None,
+) -> object | BaseException:
+    """Drive one chat request its congested queue admits to wait, cool ``cool`` after it was picked and while it is
+    waiting, then lose the queue's coordination, and return what the request raised or served."""
+    task: Final[asyncio.Task[object]] = asyncio.create_task(
+        router.acompletion(model=model, messages=MESSAGES, mock_response=mock_response)
+    )
+    try:
+        await timer.parked(task)
+        if cool is not None:
+            router._core._cooldowns.add_deployment_to_cooldown(cool, Exception("cooled"), 429, 60.0)  # pyright: ignore[reportAttributeAccessIssue]  # the facade's Rust core keeps the cooldown cache
+        backend.drop.set()
+        return await _settled_on(timer, task, 0.25)
+    finally:
+        await _reap(task)
+
+
+def _wildcard_copy() -> list[dict[str, object]]:
+    return [{"model_name": "public/*", "litellm_params": {"model": "openai/*"}, "model_info": {"id": "w1"}}]
+
+
+async def test_a_wildcard_copy_cooled_after_it_was_picked_is_held_off_the_provider_when_the_queue_is_lost() -> None:
+    timer: Final = ManualTimer()
+    backend: Final = _DropsCoordinationWhileWaiting(LocalQueueBackend(QueueSettings(max_waiting=8), clock=timer.now))
+    host: Final = _QueueHost(timer, lambda settings: backend)
+    router: Final = _queue_router_on(host, _wildcard_copy())
+    await backend.inner.report("deployment:w1", "in-flight", PassThrough(0), MatchingFailure(retry_after_ms=60_000))
+    scope: Final = wildcard_cooldown_id("w1", "openai/*", "openai/x")
+    assert scope is not None
+
+    cooling: Final = await _admitted_while_the_queue_is_lost(
+        timer, backend, router, model="public/x", mock_response="never reached", cool=scope
+    )
+    served: Final = await _admitted_while_the_queue_is_lost(
+        timer, backend, router, model="public/y", mock_response="served"
+    )
+
+    assert isinstance(cooling, RouterRateLimitError)
+    assert cooling.all_deployments_in_cooldown is True
+    assert sorted(cooling.cooldown_list) == ["w1"]
+    assert isinstance(served, litellm.ModelResponse) and "served" in str(served)
+
+
+async def test_an_aliased_wildcard_copy_cooled_while_waiting_is_held_off_the_provider_when_the_queue_is_lost() -> None:
+    timer: Final = ManualTimer()
+    backend: Final = _DropsCoordinationWhileWaiting(LocalQueueBackend(QueueSettings(max_waiting=8), clock=timer.now))
+    host: Final = _QueueHost(timer, lambda settings: backend)
+    router: Final = _queue_router_on(
+        host,
+        _wildcard_copy(),
+        model_group_alias={"luna": "public/x"},
+    )
+    await backend.inner.report("deployment:w1", "in-flight", PassThrough(0), MatchingFailure(retry_after_ms=60_000))
+    scope: Final = wildcard_cooldown_id("w1", "openai/*", "openai/x")
+    assert scope is not None
+
+    cooling: Final = await _admitted_while_the_queue_is_lost(
+        timer, backend, router, model="luna", mock_response="never reached", cool=scope
+    )
+
+    assert isinstance(cooling, RouterRateLimitError)
+    assert cooling.all_deployments_in_cooldown is True
+    assert sorted(cooling.cooldown_list) == ["w1"]
+
+
+async def test_a_named_route_cooled_while_waiting_names_its_own_group_when_the_queue_is_lost() -> None:
+    timer: Final = ManualTimer()
+    backend: Final = _DropsCoordinationWhileWaiting(LocalQueueBackend(QueueSettings(max_waiting=8), clock=timer.now))
+    host: Final = _QueueHost(timer, lambda settings: backend)
+    router: Final = _queue_router_on(
+        host, [{"model_name": "chat", "litellm_params": {"model": "openai/gpt-x"}, "model_info": {"id": "d1"}}]
+    )
+    await backend.inner.report("deployment:d1", "in-flight", PassThrough(0), MatchingFailure(retry_after_ms=60_000))
+
+    cooling: Final = await _admitted_while_the_queue_is_lost(
+        timer, backend, router, model="chat", mock_response="never reached", cool="d1"
+    )
+
+    assert isinstance(cooling, RouterRateLimitError)
+    assert cooling.all_deployments_in_cooldown is True
+    assert sorted(cooling.cooldown_list) == ["d1"]
+
+
+async def test_a_queue_lost_on_a_routing_group_pick_names_its_own_members_not_a_cooling_wildcard() -> None:
+    """A rg request picked onto a cooled rg member, with an unrelated wildcard scope cooling too: the queue-expiry
+    error must name only the routing group's members (the step's own candidates), never the wildcard, so the error
+    reads the selection the admission acted on rather than re-resolving the requested group by name."""
+    timer: Final = ManualTimer()
+    backend: Final = _DropsCoordinationWhileWaiting(LocalQueueBackend(QueueSettings(max_waiting=8), clock=timer.now))
+    host: Final = _QueueHost(timer, lambda settings: backend)
+    router: Final = _on_the_clock(
+        host,
+        model_list=[
+            {"model_name": "m1", "litellm_params": {"model": "openai/m1"}, "model_info": {"id": "d1"}},
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"id": "w1"}},
+        ],
+        routing_groups=[{"group_name": "rg", "models": ["m1"], "routing_strategy": "simple-shuffle"}],
+        default_priority=0,
+        num_retries=0,
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 30},
+    )
+    bleeder: Final = wildcard_cooldown_id("w1", "openai/*", "openai/m1")
+    assert bleeder is not None
+    router._core._cooldowns.add_deployment_to_cooldown(bleeder, Exception("w1 cooled"), 429, 60.0)  # pyright: ignore[reportAttributeAccessIssue]  # the facade's Rust core keeps the cooldown cache
+    await backend.inner.report("deployment:d1", "in-flight", PassThrough(0), MatchingFailure(retry_after_ms=60_000))
+
+    cooling: Final = await _admitted_while_the_queue_is_lost(
+        timer, backend, router, model="rg", mock_response="never reached", cool="d1"
+    )
+
+    assert isinstance(cooling, RouterRateLimitError)
+    assert "w1" not in list(cooling.cooldown_list)
+    assert sorted(cooling.cooldown_list) == ["d1"]
+    # A routing group's error carries empty model_ids (names("rg") is empty), as the native
+    # routing-group control asserts (test_named_routing_group_error_ignores_unselected_wildcard),
+    # so it classifies as rate_limit_error, not all_deployments_in_cooldown.
+    assert cooling.all_deployments_in_cooldown is False

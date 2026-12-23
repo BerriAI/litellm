@@ -111,7 +111,7 @@ async fn a_cooldown_is_stored_as_the_json_python_writes(
     };
 
     routing(&deployment)
-        .put_cooldown("dep-a", &cooldown, Duration::from_secs_f64(90.5))
+        .put_cooldown(&"dep-a".into(), &cooldown, Duration::from_secs_f64(90.5))
         .await
         .unwrap();
 
@@ -137,13 +137,13 @@ async fn another_gateway_reads_a_cooldown_in_the_order_it_asked(
     let cooldown = cooling_down_now();
 
     first
-        .put_cooldown("dep-a", &cooldown, Duration::from_secs(30))
+        .put_cooldown(&"dep-a".into(), &cooldown, Duration::from_secs(30))
         .await
         .unwrap();
 
     assert_eq!(
         second
-            .get_cooldowns(&["dep-b".to_owned(), "dep-a".to_owned()])
+            .get_cooldowns(&["dep-b".into(), "dep-a".into()])
             .await
             .unwrap(),
         [None, Some(cooldown)]
@@ -162,11 +162,11 @@ async fn allowed_fails_count_across_gateways_under_pythons_key(
 
     let counts = (
         first
-            .increment_allowed_fails("dep-a", Some("timeout"), ttl)
+            .increment_allowed_fails(&"dep-a".into(), Some("timeout"), ttl)
             .await
             .unwrap(),
         second
-            .increment_allowed_fails("dep-a", Some("timeout"), ttl)
+            .increment_allowed_fails(&"dep-a".into(), Some("timeout"), ttl)
             .await
             .unwrap(),
     );
@@ -295,14 +295,14 @@ async fn success_and_failure_counts_stay_in_the_gateway_that_counted_them() {
     let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
     let (first, second) = (routing(&deployment), routing(&deployment));
 
-    first.count_success("dep-a").await.unwrap();
-    first.count_failure("dep-a").await.unwrap();
-    first.count_failure("dep-a").await.unwrap();
+    first.count_success(&"dep-a".into()).await.unwrap();
+    first.count_failure(&"dep-a".into()).await.unwrap();
+    first.count_failure(&"dep-a".into()).await.unwrap();
 
     assert_eq!(
         (
-            first.get_outcomes("dep-a").await.unwrap(),
-            second.get_outcomes("dep-a").await.unwrap(),
+            first.get_outcomes(&"dep-a".into()).await.unwrap(),
+            second.get_outcomes(&"dep-a".into()).await.unwrap(),
         ),
         (
             Outcomes {
@@ -321,14 +321,17 @@ async fn a_gateway_without_redis_answers_from_memory() {
     let cooldown = cooling_down_now();
     let ttl = Duration::from_secs(30);
 
-    routing.put_cooldown("dep-a", &cooldown, ttl).await.unwrap();
+    routing
+        .put_cooldown(&"dep-a".into(), &cooldown, ttl)
+        .await
+        .unwrap();
     let fails = (
         routing
-            .increment_allowed_fails("dep-a", None, ttl)
+            .increment_allowed_fails(&"dep-a".into(), None, ttl)
             .await
             .unwrap(),
         routing
-            .increment_allowed_fails("dep-a", None, ttl)
+            .increment_allowed_fails(&"dep-a".into(), None, ttl)
             .await
             .unwrap(),
     );
@@ -336,7 +339,7 @@ async fn a_gateway_without_redis_answers_from_memory() {
     routing.add_request(&window()).await.unwrap();
 
     assert_eq!(
-        routing.get_cooldowns(&["dep-a".to_owned()]).await.unwrap(),
+        routing.get_cooldowns(&["dep-a".into()]).await.unwrap(),
         [Some(cooldown)]
     );
     assert_eq!(fails, (1.0, 2.0));

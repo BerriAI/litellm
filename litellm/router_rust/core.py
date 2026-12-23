@@ -91,6 +91,7 @@ from litellm.litellm_core_utils.total_deadline import (
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.deployment_health import DeploymentHealthStore
 from litellm.redis.stores.router_cooldowns import RouterCooldownStore
+from litellm.redis.stores.router_cooldowns.types import CooldownId
 from litellm.redis.stores.router_pod_sessions import PodAttemptLease
 from litellm.redis.stores.router_session_pins import RouterSessionPinStore
 from litellm.redis.stores.router_usage import RouterUsage
@@ -290,7 +291,11 @@ from litellm.router_strategy.least_busy import (
     picks_reserve,
     release_started_attempt,
 )
-from litellm.router_utils.cooldown_handlers import get_cooldown_deployment_info, mark_deployment_selection_failure
+from litellm.router_utils.cooldown_handlers import (
+    cooling_deployments,
+    get_cooldown_deployment_info,
+    mark_deployment_selection_failure,
+)
 from litellm.router_utils.dynamic_queue import Succeeded
 from litellm.router_utils.dynamic_queue_router import (
     Admission,
@@ -1894,10 +1899,12 @@ class RustCore(
 
         try:
             usage_selector: Final = self._prefetch_usage_selector(model, request_kwargs)
-            deployments: Final = self._hosted._core_get_model_list(model_name=model)  # pyright: ignore[reportPrivateUsage]  # see __init__
+            request: Final = request_kwargs or {}
+            deployments: Final = self._hosted._core_get_routable_deployments(model, request)  # pyright: ignore[reportPrivateUsage]  # see __init__
             if deployments:
-                candidates: Final = self.registry().names(
-                    model, kind="route_candidates", team_id=get_request_team_id(request_kwargs)
+                ids: Final = [id for deployment in deployments if (id := picked_id(deployment)) is not None]
+                candidates: Final = self._hosted._core_cooldown_scopes(  # pyright: ignore[reportPrivateUsage]  # see __init__
+                    model, ids, get_request_team_id(request), request=request
                 )
                 RoutingPrefetch.arm(RoutingContext(self), usage_selector, deployments, candidates)  # pyright: ignore[reportArgumentType, reportUnknownMemberType]  # the prefetch reads registry() and health(); its deployments list is untyped
         except Exception as e:  # noqa: BLE001  # a prefetch is an optimisation, never a reason to fail the request
@@ -3783,7 +3790,10 @@ class RustCore(
             return [found for record in admitting if (found := picked_id(record)) is not None]
         pool: Final = self._records_of(step.get("pool"))
         pool_ids: Final = [found for record in pool if (found := picked_id(record)) is not None]
-        cooling: Final = [id for id, _ in self._cooldowns.get_active_cooldowns(pool_ids, None)]  # pyright: ignore[reportArgumentType]  # a list of ids
+        scopes: Final = self._hosted._core_cooldown_scopes(  # pyright: ignore[reportPrivateUsage]  # see __init__
+            str(step.get("model")), pool_ids, get_request_team_id(request), request=request
+        )
+        cooling: Final = cooling_deployments(scopes, self._cooldowns.get_active_cooldowns(list(scopes), None))  # pyright: ignore[reportArgumentType]  # a list of ids
         routable: Final = _region_routable(pool, request, True, self._resolved.enable_pre_call_checks)
         routable_cooling: Final = (
             self._tag_routable_ids(str(step.get("model")), pool, routable, frozenset(cooling), request)
@@ -4216,21 +4226,49 @@ class RustCore(
             )
         if kind == "no_healthy_deployments":
             group: Final = self.registry().resolve(model)
-            group_ids: Final = self.registry().names(str(group), kind="ids")
+            team_id: Final = get_request_team_id(request or {})
+            # A native pick's error carries the selection it failed; a host-built step (a queue
+            # expiry) carries none, so the error falls back to the deployments the pick would route
+            # to and scopes their cooldowns as the pick would.
+            resolved_scopes: Final = _carried_scopes(step.get("error_cooldown_scopes"))
+            request_ids: Final = step.get("error_request_ids")
+            fallback_ids: Final = self._no_healthy_fallback_ids(model, step, resolved_scopes, request_ids, request)
+            group_ids: Final = self.registry().names(str(group), kind="ids") or fallback_ids
             # A listed pass-through pick names only the pass-through deployments.
             ids: Final = (
                 [id for id in group_ids if _uses_pass_through(self._handle.deployment(id))]
                 if pass_through == "pass_through"
                 else list(group_ids)
             )
-            active: Final = self._cooldowns.get_active_cooldowns(list(ids), None)  # pyright: ignore[reportArgumentType]  # a list of ids
-            # `async_get_cooldown_deployments_with_debug_info`: every deployment cooling, in any group.
-            listed: Final = self._cooldowns.get_active_cooldowns(list(self.registry().names(kind="ids")), None)  # pyright: ignore[reportArgumentType]  # a list of ids
-            cooling: Final = [id for id, _ in listed]
-            min_cooldown: Final = min(
-                (_seconds(entry.get("cooldown_time"), self._cooldowns.default_cooldown_time) for _, entry in active),
-                default=_seconds(None, self._cooldowns.default_cooldown_time),
+            scopes: Final[Mapping[CooldownId, str]] = (
+                {
+                    **{id: id for id in ids},
+                    **{scope: owner for scope, owner in resolved_scopes.items() if owner in ids},
+                }
+                if resolved_scopes is not None
+                else self._hosted._core_cooldown_scopes(model, ids, team_id, request=request)  # pyright: ignore[reportPrivateUsage]  # see __init__
             )
+            active: Final = self._cooldowns.get_active_cooldowns(list(scopes), None)  # pyright: ignore[reportArgumentType]  # a list of ids
+            # `async_get_cooldown_deployments_with_debug_info`: every deployment cooling, in any group, and each
+            # candidate the pick found cooling for its one model, also outside the group the error answers for.
+            everywhere: Final = {
+                **{id: id for id in self.registry().names(kind="ids")},
+                **(resolved_scopes or {}),
+                **scopes,
+            }
+            listed: Final = self._cooldowns.get_active_cooldowns(list(everywhere), None)  # pyright: ignore[reportArgumentType]  # a list of ids
+            cooling: Final = list(cooling_deployments(everywhere, listed))
+            # A deployment carries its own cooldown and one per model it serves, so its length is the longest
+            # configured duration among those it carries, and the group's is the shortest such length.
+            per_owner: dict[str, float] = {}  # mutable-ok: local aggregation, read only as the min below
+            for scope, entry in active:
+                owner = scopes.get(scope)
+                if isinstance(owner, str):
+                    per_owner[owner] = max(
+                        per_owner.get(owner, 0.0),
+                        _seconds(entry.get("cooldown_time"), self._cooldowns.default_cooldown_time),
+                    )
+            min_cooldown: Final = min(per_owner.values(), default=_seconds(None, self._cooldowns.default_cooldown_time))
             return RouterRateLimitError(
                 model=self._process_renamed(model, str(group)),
                 cooldown_time=min_cooldown,
@@ -4244,6 +4282,42 @@ class RustCore(
         if last is not None:
             return last
         return RuntimeError(f"router-core ({kind}): {step.get('error')}")
+
+    def _no_healthy_fallback_ids(
+        self,
+        model: str,
+        step: Mapping[str, object],
+        resolved_scopes: Mapping[CooldownId, str] | None,
+        request_ids: object,
+        request: Mapping[str, object] | None,
+    ) -> Sequence[str]:
+        """The deployments a no-healthy error names outside its own model group: a wildcard pick's error (native
+        or queue-expiry) carries the candidate ids it resolved to, and a host-built step without a selection
+        carries none, so the pick's own resolution stands in. A named pick (routing group, exact team name,
+        specific deployment) names nothing here: ``names(group, kind="ids")`` already answers for it, and its
+        candidates are not the model-group denominator that ``all_deployments_in_cooldown`` compares against."""
+        if resolved_scopes is None:
+            routable: Final = self._hosted._core_get_routable_deployments(model, request or {})  # pyright: ignore[reportPrivateUsage]  # see __init__
+            return [id for record in routable if (id := picked_id(record)) is not None]
+        if step.get("error_resolved_via_wildcard") is not True:
+            return []
+        if request_ids is not None:
+            return [str(id) for id in _as_list(request_ids)]
+        return list(dict.fromkeys(resolved_scopes.values()))
+
+
+_CARRIED_SCOPES: Final = TypeAdapter(list[tuple[CooldownId, str]])
+
+
+def _carried_scopes(value: object) -> Mapping[CooldownId, str] | None:
+    """The native pick's ``[identity, owner]`` cooldown pairs, deployment identities as strings and
+    model identities as objects, mapped to the deployment each excludes; ``None`` for a host-built step."""
+    if value is None:
+        return None
+    try:
+        return dict(_CARRIED_SCOPES.validate_python(value))
+    except ValidationError:
+        return None
 
 
 def wildcard_request(model: str) -> str:
@@ -4980,8 +5054,8 @@ class _Driver:
         self._hop_first: Final[dict[int, BaseException]] = {}  # mutable-ok: filled as the call runs
         # Each level's latest pick error: the one object it logged, recorded and raises.
         self._level_picks: Final[dict[int, BaseException]] = {}  # mutable-ok: filled as the call runs
-        # Failures a retry or a later hop raised past the request's first logged failure, which the
-        # attempt itself recorded: the failed hop's fallback cooldown leaves them alone.
+        # Failures the attempt itself recorded (one a retry or a later hop raised past the request's first logged
+        # failure, or a refused pre-call check it reported): the failed hop's fallback cooldown leaves them alone.
         self._recorded_blocked: Final[set[int]] = set()  # mutable-ok: filled as the call runs
         self._served: tuple[str | None, Mapping[str, object]] = (None, MappingProxyType({}))
         # The latest attempt's deployment and call, which a blocked response is raised from.
@@ -5073,7 +5147,7 @@ class _Driver:
             return
         deployment, call = self._latest_call
         endpoints: Final = self._core._endpoints  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
-        stamp_error(self._plan, error, deployment, call.served)
+        stamp_error(self._plan, error, deployment, call.served, call.served_model)
         endpoints.counters.retract_success(self._plan, call)
         endpoints.attempt_failed(self._plan, error, deployment, call, call.group)
 
@@ -5296,7 +5370,13 @@ class _Driver:
                 deployment_id,
                 raised_status(self._last_error),
                 self._python_cooldown_time(seconds) if isinstance(seconds, float) else None,
+                self._core.cooled_model(deployment_id, self._served_model_of(deployment_id)),
             )
+
+    def _served_model_of(self, deployment_id: str) -> str | None:
+        """The model the attempt that failed on ``deployment_id`` was served as."""
+        call: Final = self._latest_call[1] if self._latest_call is not None else None
+        return call.served_model if call is not None and call.deployment_id == deployment_id else None
 
     def _python_cooldown_time(self, seconds: float) -> float:
         """``_time_to_cooldown`` of ``deployment_callback_on_failure`` for the attempt that failed."""
@@ -5630,7 +5710,7 @@ class _Driver:
     def _stream_attempt(
         self,
         step: Mapping[str, object],
-        kwargs: Mapping[str, object],
+        call: AttemptCall,
         slot: "contextlib.ExitStack | None" = None,
         pod_lease: PodAttemptLease | None = None,
     ) -> StreamAttempt:
@@ -5645,7 +5725,7 @@ class _Driver:
             core=self._core,
             op=self._op,
             request=self._request,
-            kwargs=kwargs,
+            kwargs=call.kwargs,
             group=str(step.get("model") or step.get("model_group")),
             order=order if isinstance(order, int) else None,
             depth=number("fallback_depth"),
@@ -5653,6 +5733,7 @@ class _Driver:
             deployment_id=deployment_id if isinstance(deployment_id, str) else None,
             attempted_retries=number("retry"),
             routed=routed if isinstance(routed, str) else None,
+            served_model=call.served_model,
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
             slot=slot,
@@ -5689,7 +5770,12 @@ class _Driver:
         if call is not None:
             _log_attempt(self._plan, call.model_name, error)
         served: Final = call.served if call is not None else {}  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
-        stamp_error(self._plan, error, deployment, served)  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
+        served_model: Final = (
+            call.served_model
+            if call is not None
+            else (as_str_mapping(deployment.get("litellm_params")) or {}).get("model")
+        )
+        stamp_error(self._plan, error, deployment, served, served_model if isinstance(served_model, str) else None)  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
         if counts_failure:
             self._core._endpoints.attempt_failed(self._plan, error, deployment, call, str(step.get("model")))  # pyright: ignore[reportPrivateUsage]  # see above
         self._last_error = error
@@ -5714,7 +5800,7 @@ class _Driver:
             self._attempt_started,
         )
         model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
-        exits: Final = self._core.failure_exits(error, logged, model_info.get("id"), served)  # pyright: ignore[reportUnknownArgumentType]  # see above
+        exits: Final = self._core.failure_exits(error, logged, model_info.get("id"), served, self._plan.endpoint)  # pyright: ignore[reportUnknownArgumentType]  # see above
         # A call under an api_key or api_base the request supplied ran as a request-scoped deployment
         # (`_handle_clientside_credential`): its failure is never the shared deployment's.
         ran_as: Final = (as_str_mapping(as_str_mapping(served).get("model_info") if served else None) or {}).get("id")  # pyright: ignore[reportUnknownArgumentType]  # see above
@@ -5846,21 +5932,26 @@ class _Driver:
     ) -> Mapping[str, object]:
         """A routing pre-call check refused the attempt (``async_routing_strategy_pre_call_checks``):
         a rate limit cools the deployment down (``set_cooldown_deployments``) unless the deployment
-        still has ITPM room for a smaller turn; the attempt's failure is recorded by nothing else."""
+        still has ITPM room for a smaller turn; the attempt's failure is recorded by nothing else.
+        The report names the deployment and model the call was built for, whatever the check edited.
+        A rate limit is decided here once, so the failed hop's fallback cooldown leaves it alone."""
         import litellm.exceptions as litellm_exceptions
 
         core: Final = self._core
-        if isinstance(error, litellm_exceptions.RateLimitError) and not getattr(
-            error, "deployment_has_itpm_room", False
-        ):
-            deployment_id: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("id")
-            if isinstance(deployment_id, str):
+        deployment_id: Final = call.deployment_id
+        if deployment_id is not None and isinstance(error, litellm_exceptions.RateLimitError):
+            if not getattr(error, "deployment_has_itpm_room", False):
                 failure: Final = {**attempt_failure(error), "caller_scoped": core.per_user_deployment(deployment_id)}
                 report: Final = core._handle.report_failure(  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
-                    deployment_id, failure, uncounted=True, batch_api=_is_batch_api_call(self._plan)
+                    deployment_id,
+                    failure,
+                    uncounted=True,
+                    usage_model=call.served_model,
+                    batch_api=_is_batch_api_call(self._plan),
                 )
                 done: Final = await core._drive_cache_steps(report)  # pyright: ignore[reportPrivateUsage]  # see above
                 _ = core.cooled_down(done, deployment_id, error.status_code)
+            self._recorded_blocked.add(id(error))
         return {**self._failed(step, deployment, call, error), "recorded": True}
 
     def _pick_kwargs(self, step: Mapping[str, object]) -> Mapping[str, object]:
@@ -5965,9 +6056,18 @@ class _Driver:
         return tuple(release for release in releases if release is not None)
 
     async def _admit(
-        self, request: Mapping[str, object], deployment: Mapping[str, object], call: "AttemptCall"
+        self,
+        step: Mapping[str, object],
+        request: Mapping[str, object],
+        deployment: Mapping[str, object],
+        call: "AttemptCall",
     ) -> Admission | None:
-        """Only an async non-streaming chat attempt waits, on the deployment its ordinary pick chose."""
+        """Only an async non-streaming chat attempt waits, on the deployment its ordinary pick chose.
+
+        The step carries the selection ``_failure_error`` consumes on a queue-expiry: the candidate deployment ids,
+        the ``[identity, owner]`` cooldown scope pairs of those candidates, and whether selection resolved the
+        request through a wildcard route. Carrying them keeps the error faithful to the pick that actually waited,
+        rather than re-resolving the requested group by name."""
         request_queue: Final = current_request_queue()
         capacity: Final = capacity_of(deployment)
         if request_queue is None or capacity is None:
@@ -5977,12 +6077,26 @@ class _Driver:
         if not self._core.queues_on(request)(deployment):
             return None
         own_id: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("id")
-        admitted: Final = await request_queue.admit(capacity, call.model_name, partial(self._cooldown_left_s, own_id))
+        carried: Final = _carried_scopes(step.get("cooldown_scopes"))
+        scopes: Final[Sequence[CooldownId]] = (
+            [scope for scope, owner in carried.items() if owner == own_id]
+            if carried is not None and isinstance(own_id, str)
+            else []
+        )
+        admitted: Final = await request_queue.admit(capacity, call.model_name, partial(self._cooldown_left_s, scopes))
         if not isinstance(admitted, WithoutQueue):
             return admitted
         if admitted.still_cooling:
             raise self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
-                {"error_kind": "no_healthy_deployments"}, call.model_name, None, request=self._request
+                {
+                    "error_kind": "no_healthy_deployments",
+                    "error_request_ids": step.get("candidate_ids"),
+                    "error_cooldown_scopes": step.get("cooldown_scopes"),
+                    "error_resolved_via_wildcard": step.get("resolved_via_wildcard"),
+                },
+                call.group,
+                None,
+                request=self._request,
             )
         return None
 
@@ -6066,10 +6180,12 @@ class _Driver:
             _ = await admission.finish(admission.router.outcome_of(error, retry_after_seconds(error)))
         return None
 
-    async def _cooldown_left_s(self, deployment_id: object) -> float:
-        if not isinstance(deployment_id, str):
+    async def _cooldown_left_s(self, scope_ids: Sequence[CooldownId]) -> float:
+        """How long until every cooldown scope a pick of the deployment reads has ended: its own id and, for a
+        wildcard copy, the concrete model it serves (``cooldown_scopes``)."""
+        if not scope_ids:
             return 0.0
-        active: Final = await self._core._cooldowns.async_get_active_cooldowns([deployment_id], None)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        active: Final = await self._core._cooldowns.async_get_active_cooldowns(list(scope_ids), None)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         ends: Final = max((value["timestamp"] + value["cooldown_time"] for _, value in active), default=0.0)
         return max(ends - unix_time(), 0.0)
 
@@ -6123,7 +6239,7 @@ class _Driver:
                 compacted: Final = await compacted_attempt(self._core._port, self._plan, deployment, call)  # pyright: ignore[reportPrivateUsage]  # see above
             except Exception as refused:  # noqa: BLE001  # raised before the provider call, so no cooldown reads it
                 return {**self._failed(step, deployment, call, refused), "recorded": True}
-            admission = await self._admit(request, deployment, call)  # rebind-ok: see above
+            admission = await self._admit(step, request, deployment, call)  # rebind-ok: see above
             port = self._core._port  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core  # rebind-ok: the same port on every attempt
             with await self._slot_or_turn_back(port, deployment, call, admission) as slot:
                 refused_pick: Final = await self._routing_refusal(step)
@@ -6147,14 +6263,14 @@ class _Driver:
                 awaited: Final = self._plan.kind == "generic" or inspect.isawaitable(pending)
                 answered: Final[object] = await answered_before(pending, first_output) if awaited else pending  # pyright: ignore[reportArgumentType, reportUnknownVariableType]  # see above
                 if isinstance(answered, FirstOutputMissed):
-                    reading_stream = self._stream_attempt(step, call.kwargs, slot)  # rebind-ok: logs the expiry
+                    reading_stream = self._stream_attempt(step, call, slot)  # rebind-ok: logs the expiry
                     raise first_output_expiry(reading_stream, answered)
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
                 self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage, reportUnknownArgumentType]  # see above
                 stream: Final = self._stream_attempt(
                     step,
-                    call.kwargs,
+                    call,
                     slot,
                     None if lease is not None and is_cached_stream_response(answered) else lease,
                 )
@@ -6202,7 +6318,7 @@ class _Driver:
     async def _count_realtime_session(self, call: AttemptCall, stream: StreamAttempt) -> None:
         session_deployment: Final = clean_realtime_session_deployment(call)
         if session_deployment is not None:
-            await self._core.count_realtime_session_success(session_deployment)
+            await self._core.count_realtime_session_success(session_deployment, stream.served_model)
         refusal: Final = realtime_session_refusal(call)
         if refusal is not None:
             await self._core.count_realtime_session_refusal(
@@ -6268,7 +6384,7 @@ class _Driver:
             self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage]  # see above
             stream: Final = self._stream_attempt(
                 step,
-                call.kwargs,
+                call,
                 pod_lease=None if lease is not None and is_cached_stream_response(answered) else lease,
             )
             logs_failure = first_to_log  # rebind-ok: see attempt

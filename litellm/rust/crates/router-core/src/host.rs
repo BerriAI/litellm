@@ -310,6 +310,9 @@ pub struct Attempt {
     pub target_order: Option<i64>,
     /// Every deployment `name` resolved to for this caller, the picked one included.
     pub candidate_ids: Vec<String>,
+    /// The exact identities and owners the selection read.
+    pub cooldown_scopes: Vec<(litellm_router_types::CooldownId, String)>,
+    pub resolved_via_wildcard: bool,
     /// 0 for the first attempt in this group, then the retry number.
     pub retry: u32,
     pub fallback_depth: u32,

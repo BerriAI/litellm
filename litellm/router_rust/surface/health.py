@@ -66,6 +66,15 @@ def _logged_deployment_id(kwargs: Mapping[str, object]) -> object:
     return (as_str_mapping(litellm_params.get("model_info")) or {}).get("id")
 
 
+def _routed_model(kwargs: Mapping[str, object]) -> str | None:
+    """The model a routed attempt served, from the metadata ``StreamAttempt.logged`` writes from the step."""
+    from litellm.litellm_core_utils import core_helpers
+
+    metadata: Final[object] = core_helpers.get_litellm_metadata_from_kwargs(dict(kwargs))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # an untyped helper's dict
+    served: Final = (as_str_mapping(metadata) or {}).get("deployment")  # pyright: ignore[reportUnknownArgumentType]  # read as a mapping
+    return served if isinstance(served, str) else None
+
+
 def first_cooldown(*sources: Mapping[str, object] | None) -> int | float | None:
     """``_first_present(*sources, key="cooldown_time")``, the number as it was written."""
     for source in sources:
@@ -202,9 +211,23 @@ class RustHealthCallbacks:
         except Exception:  # noqa: BLE001  # as `deployment_callback_on_success` swallows it
             return False
 
-    def cooldown_event(self, deployment_id: str, exception_status: object, cooldown_time: float | None) -> None:
+    def cooled_model(self, deployment_id: object, served: object) -> str | None:
+        """The model a cooldown of ``deployment_id`` covers alone, when the deployment is a wildcard one
+        and ``served`` names the model it answered for."""
+        from litellm.router_utils.cooldown_handlers import wildcard_cooldown_id
+
+        registered: Final = self._deployment_of(deployment_id)
+        if registered is None or not isinstance(deployment_id, str):
+            return None
+        scoped: Final = wildcard_cooldown_id(deployment_id, registered.litellm_params.model, served)
+        return served if scoped is not None and isinstance(served, str) else None
+
+    def cooldown_event(
+        self, deployment_id: str, exception_status: object, cooldown_time: float | None, model: str | None = None
+    ) -> None:
         """The end of ``set_cooldown_deployments``, once the cooldown is written: the cooldown event
-        Prometheus reads, as a task of the running loop. Outside one this raises ``RuntimeError``."""
+        Prometheus reads, as a task of the running loop. Outside one this raises ``RuntimeError``.
+        ``model``: the one model the cooldown covers, which leaves the deployment itself serving."""
         import asyncio
 
         from litellm.router_api import RoutingContext
@@ -217,11 +240,16 @@ class RustHealthCallbacks:
                 deployment_id=deployment_id,
                 exception_status=exception_status,  # pyright: ignore[reportArgumentType]  # the status as raised
                 cooldown_time=cooldown_time,
+                model=model,
             )
         )
 
     def cooldown_event_on_own_loop(
-        self, deployment_id: str, exception_status: object, cooldown_time: float | None
+        self,
+        deployment_id: str,
+        exception_status: object,
+        cooldown_time: float | None,
+        model: str | None = None,
     ) -> None:
         """``cooldown_event`` for a sync walk ``function_with_fallbacks`` would run on its private
         loop: ``set_cooldown_deployments`` finds that loop however the caller runs, and the event's
@@ -231,7 +259,7 @@ class RustHealthCallbacks:
         from litellm.litellm_core_utils import asyncify
 
         async def fire() -> None:
-            self.cooldown_event(deployment_id, exception_status, cooldown_time)
+            self.cooldown_event(deployment_id, exception_status, cooldown_time, model)
             await asyncio.sleep(0)
 
         asyncify.run_async_function(fire)  # pyright: ignore[reportUnknownMemberType]  # the untyped sync bridge
@@ -262,15 +290,19 @@ class RustHealthCallbacks:
         error: object = None,
     ) -> bool:
         """Whether a failure report cooled the deployment down, with its cooldown event, which
-        carries ``python_cooldown`` of ``configured`` and ``error``."""
+        carries ``python_cooldown`` of ``configured`` and ``error``, and the one model the cooldown
+        covers (``cooled_model`` from the report step the Rust core writes), so the whole-deployment
+        outage metric fires only for a deployment-wide cooldown, never a per-model wildcard one."""
         cooled: Final = bool(done.get("cooled"))
         if cooled and isinstance(deployment_id, str):
             seconds: Final = done.get("cooldown_time")
             event: Final = self.cooldown_event_on_own_loop if own_loop else self.cooldown_event
+            model: Final = done.get("cooled_model")
             event(
                 deployment_id,
                 exception_status,
                 self.python_cooldown(seconds, configured, error) if isinstance(seconds, float) else None,
+                model if isinstance(model, str) else None,
             )
         return cooled
 
@@ -310,13 +342,19 @@ class RustHealthCallbacks:
         return is_caller_entra_credential_failure(deployment, defaults, details, status, exception)  # pyright: ignore[reportArgumentType]  # the status as raised
 
     def failure_exits(
-        self, exception: object, logged: Mapping[str, object], deployment_id: object, sent: Mapping[str, object]
+        self,
+        exception: object,
+        logged: Mapping[str, object],
+        deployment_id: object,
+        sent: Mapping[str, object],
+        operation: str | None = None,
     ) -> Mapping[str, bool]:
         """What the Python router does not hold against the deployment, for every failure it logs.
         ``outside_deployment``: ``deployment_callback_on_failure``'s early exits, counting nothing,
         and a failure under a credential the caller ``sent``.
         ``caller_scoped``: ``_should_run_cooldown_logic``'s per-caller exits, counted but not cooled;
-        its exits on the exception's class are router-core's (``FailureKind``)."""
+        its exits on the exception's class are router-core's (``FailureKind``).
+        ``operation``: the routed endpoint the attempt ran, else the logged ``call_type`` names it."""
         from litellm.router_utils.cooldown_handlers import (
             _is_per_user_provider_request,  # pyright: ignore[reportPrivateUsage]  # the cooldown check's own rule
             is_background_response_poll_not_found,
@@ -324,6 +362,7 @@ class RustHealthCallbacks:
             is_caller_timeout_408,
             is_failure_outside_selected_deployment,
             is_message_thread_not_found,
+            is_resource_lookup_not_found,
             is_response_lookup_not_found,
             is_video_lookup_not_found,
         )
@@ -335,6 +374,7 @@ class RustHealthCallbacks:
             or (isinstance(exception, Exception) and is_background_response_poll_not_found(exception, litellm_params))
             or is_video_lookup_not_found(exception, logged)
             or is_response_lookup_not_found(exception, logged)
+            or is_resource_lookup_not_found(exception, operation or logged.get("call_type"))
             or is_message_thread_not_found(exception)
             or is_caller_timeout_408(
                 logged,
@@ -462,6 +502,7 @@ class RustHealthCallbacks:
             return None
         if self._caller_credential_failure(exception, kwargs, deployment_id):
             return None
+        served: Final[object] = getattr(exception, "failed_deployment_model", None)
         return self._handle.report_failure(
             deployment_id,
             {
@@ -472,6 +513,7 @@ class RustHealthCallbacks:
             deployment_cooldown=True,
             count_only=exception_status == "",
             cooldown_time=None if deployment is None else _deployment_cooldown(deployment.model_dump()),
+            usage_model=served if isinstance(served, str) else None,
             batch_api=is_batch_api_call_type(model_call_details.get("call_type")),
         )
 
@@ -482,9 +524,11 @@ class RustHealthCallbacks:
         start_time: object,
         end_time: object,
     ) -> bool:
-        """Count the failure and cool the deployment down when the rules say so."""
+        """Count the failure and cool the deployment down when the rules say so. The logged kwargs carry
+        the caller's metadata next to the router's, so they name no served model: a wildcard deployment's
+        failure is counted and cools nothing."""
         litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
-        call: Final = self._failure_call(kwargs, sent=litellm_params)
+        call: Final = self._failure_call(kwargs, sent=litellm_params, usage_model=None)
         return call is not None and self.cooled_down(
             self._drive_sync_steps(call),
             _logged_deployment_id(kwargs),
@@ -501,7 +545,9 @@ class RustHealthCallbacks:
         (``async_deployment_callback_on_failure``). No cooldown event: the stream logs its failure
         through ``dispatch_failure_handlers``, whose sync callbacks run in an executor thread, where
         ``set_cooldown_deployments`` has no loop to schedule one on."""
-        call: Final = self._failure_call(kwargs, counts_request=True, callbacks=callbacks, sent=sent)
+        call: Final = self._failure_call(
+            kwargs, counts_request=True, callbacks=callbacks, sent=sent, usage_model=_routed_model(kwargs)
+        )
         if call is not None:
             _ = await self._drive_cache_steps(call)
 
@@ -511,7 +557,7 @@ class RustHealthCallbacks:
         """``report_stream_failure`` for a sync stream: a sync call's failure callback counts no request.
         No cooldown event: the stream logs its failure in a ``threading.Thread`` of its own, which
         has no running loop whatever the consumer's thread has."""
-        call: Final = self._failure_call(kwargs, callbacks=callbacks, sent=sent)
+        call: Final = self._failure_call(kwargs, callbacks=callbacks, sent=sent, usage_model=_routed_model(kwargs))
         if call is not None:
             _ = self._drive_sync_steps(call)
 
@@ -522,10 +568,12 @@ class RustHealthCallbacks:
         callbacks: Mapping[str, bool] | None = None,
         *,
         sent: Mapping[str, object],
+        usage_model: str | None,
     ) -> "RouterCall[_FailureReportSteps] | None":
         """The Rust call recording a logged failure, or None when it records nothing: one the Python
         router does not hold against the deployment is still a request of the minute
-        (``async_deployment_callback_on_failure`` makes none of the failure callback's exits)."""
+        (``async_deployment_callback_on_failure`` makes none of the failure callback's exits).
+        ``usage_model``: the model the routed attempt served, which keys a wildcard deployment's cooldown."""
         from litellm.litellm_core_utils import core_helpers
         from litellm.litellm_core_utils.batch_utils import is_batch_api_call_type
         from litellm.router_rust.core import attempt_failure
@@ -548,7 +596,6 @@ class RustHealthCallbacks:
         failure: Final = {**described, **exits, "status": failure_status(exception_status)}
         metadata: Final[object] = core_helpers.get_litellm_metadata_from_kwargs(dict(kwargs))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # an untyped helper's dict
         group: Final = (as_str_mapping(metadata) or {}).get("model_group")  # pyright: ignore[reportUnknownArgumentType]  # read as a mapping
-        usage_model: Final = (as_str_mapping(metadata) or {}).get("deployment")  # pyright: ignore[reportUnknownArgumentType]  # see above
         return self._handle.report_failure(
             str(deployment_id),
             failure,
@@ -557,7 +604,7 @@ class RustHealthCallbacks:
             requested_group=group if isinstance(group, str) else None,
             cooldown_time=_configured_cooldown(model_info, litellm_params),
             counts_request=counts_request,
-            usage_model=usage_model if isinstance(usage_model, str) else None,
+            usage_model=usage_model,
             callbacks=callbacks,
             batch_api=is_batch_api_call_type(kwargs.get("call_type")),
         )
@@ -577,6 +624,7 @@ class RustHealthCallbacks:
     ) -> str | None:
         """``sync_deployment_callback_on_success``, for a sync stream that ended."""
         from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
+        from litellm.router_utils.cooldown_handlers import wildcard_cooldown_id
         from litellm.router_utils.router_callbacks.track_deployment_metrics import deployment_successes_key
 
         if is_batch_retrieve_call_type(kwargs.get("call_type")):
@@ -584,8 +632,16 @@ class RustHealthCallbacks:
         target: Final = _success_target(kwargs)
         if target is None:
             return None
-        counted: Final = self._drive_sync_steps(self._handle.count_success(target[0], callbacks)).get("counted")
-        return deployment_successes_key(target[0]) if counted is True else None
+        deployment_id, metadata = target
+        served: Final = metadata.get("deployment")
+        usage_model: Final = served if isinstance(served, str) else None
+        counted: Final = self._drive_sync_steps(self._handle.count_success(deployment_id, usage_model, callbacks)).get(
+            "counted"
+        )
+        registered: Final = self._deployment_of(deployment_id)
+        configured: Final = None if registered is None else registered.litellm_params.model
+        counted_as: Final = wildcard_cooldown_id(deployment_id, configured, usage_model) or deployment_id
+        return deployment_successes_key(counted_as) if counted is True else None
 
     async def repin_after_success(self, kwargs: Mapping[str, object], completion_response: object) -> None:
         """The session re-pin ``deployment_callback_on_success`` runs for a success logged against a
@@ -661,14 +717,14 @@ class RustHealthCallbacks:
         key: Final = finished.get("key")
         return key if isinstance(key, str) else None
 
-    async def count_realtime_session_success(self, deployment_id: str) -> None:
+    async def count_realtime_session_success(self, deployment_id: str, usage_model: str | None = None) -> None:
         """``increment_deployment_successes_for_current_minute`` for a realtime session that ended
         cleanly: a success alone, as ``deployment_callback_on_success`` skips ``_arealtime``. A
         counter that cannot be written does not fail the served session."""
         from litellm._logging import verbose_router_logger
 
         try:
-            await self._drive_cache_steps(self._handle.count_success(deployment_id))
+            await self._drive_cache_steps(self._handle.count_success(deployment_id, usage_model))
         except Exception as e:  # noqa: BLE001  # as the Rust call loop treats a success it could not record
             verbose_router_logger.debug("count_realtime_session_success: not recorded. Got - %s", e)
 
@@ -678,7 +734,9 @@ class RustHealthCallbacks:
         from litellm._logging import verbose_router_logger
 
         try:
-            call: Final = self._failure_call(kwargs, counts_request=True, callbacks=callbacks, sent=sent)
+            call: Final = self._failure_call(
+                kwargs, counts_request=True, callbacks=callbacks, sent=sent, usage_model=_routed_model(kwargs)
+            )
             litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
             refusal: Final = kwargs.get("exception")
             _ = call is not None and self.cooled_down(

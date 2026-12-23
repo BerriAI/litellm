@@ -8,9 +8,10 @@ Router cooldown handlers
 
 import asyncio
 import math
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
@@ -39,7 +40,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.router_deprecated import renamed_router_param
-from litellm.router_utils.cooldown_cache import CooldownCacheValue
+from litellm.router_utils.cooldown_cache import CooldownCacheValue, CooldownId, ModelCooldownId
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
 from litellm.types.llms.anthropic import MESSAGE_THREAD_NOT_FOUND_ERROR_CODE
 from litellm.types.router import Deployment
@@ -175,9 +176,15 @@ def is_background_response_poll_not_found(exception: Exception, litellm_params: 
     )
 
 
+_NOT_FOUND_STATUSES: Final = (404, "404")
+
+
 def is_video_lookup_not_found(exception: object, failure_kwargs: Mapping[str, object]) -> bool:
     """Whether a call on an existing video id failed with a provider 404: the video is not on that account."""
-    return getattr(exception, "status_code", None) == 404 and failure_kwargs.get("call_type") in VIDEO_ID_CALL_TYPES
+    return (
+        getattr(exception, "status_code", None) in _NOT_FOUND_STATUSES
+        and failure_kwargs.get("call_type") in VIDEO_ID_CALL_TYPES
+    )
 
 
 def is_message_thread_not_found(exception: object) -> bool:
@@ -203,7 +210,71 @@ RESPONSE_ID_CALL_TYPES: Final = frozenset(
 
 def is_response_lookup_not_found(exception: object, failure_kwargs: Mapping[str, object]) -> bool:
     """Whether a call on an existing response id failed with a provider 404: the response is not on that account."""
-    return getattr(exception, "status_code", None) == 404 and failure_kwargs.get("call_type") in RESPONSE_ID_CALL_TYPES
+    return (
+        getattr(exception, "status_code", None) in _NOT_FOUND_STATUSES
+        and failure_kwargs.get("call_type") in RESPONSE_ID_CALL_TYPES
+    )
+
+
+# The routed operations that read, list, cancel, update, delete or upload to a resource the caller names: a 404 means
+# that resource is not on the account, not that the deployment's model failed. Responses and the calls on an existing
+# video id have their own sets, RESPONSE_ID_CALL_TYPES and VIDEO_ID_CALL_TYPES.
+_SYNC_AND_ASYNC_RESOURCE_OPERATIONS: Final = (
+    "file_content",
+    "file_delete",
+    "vector_store_retrieve",
+    "vector_store_list",
+    "vector_store_update",
+    "vector_store_delete",
+    "vector_store_search",
+    "vector_store_file_create",
+    "vector_store_file_list",
+    "vector_store_file_retrieve",
+    "vector_store_file_content",
+    "vector_store_file_update",
+    "vector_store_file_delete",
+    "list_containers",
+    "retrieve_container",
+    "delete_container",
+    "upload_container_file",
+    "list_container_files",
+    "retrieve_container_file",
+    "delete_container_file",
+    "retrieve_container_file_content",
+    "get_interaction",
+    "delete_interaction",
+    "cancel_interaction",
+    "list_agents",
+    "get_agent",
+    "delete_agent",
+    "list_agent_versions",
+    "video_list",
+    "video_get_character",
+)
+RESOURCE_OPERATIONS: Final = frozenset(
+    (
+        *_SYNC_AND_ASYNC_RESOURCE_OPERATIONS,
+        *(f"a{operation}" for operation in _SYNC_AND_ASYNC_RESOURCE_OPERATIONS),
+        "afile_list",
+        "aretrieve_fine_tuning_job",
+        "alist_fine_tuning_jobs",
+        "acancel_fine_tuning_job",
+        "alist_skills",
+        "aget_skill",
+        "adelete_skill",
+        "acancel_batch",
+    )
+)
+
+
+def is_resource_lookup_not_found(exception: object, operation: object) -> bool:
+    """Whether a routed ``operation`` on a resource the caller names failed with a provider 404, sent as a number or
+    as text: the resource is not on that account."""
+    return (
+        getattr(exception, "status_code", None) in _NOT_FOUND_STATUSES
+        and isinstance(operation, str)
+        and operation in RESOURCE_OPERATIONS
+    )
 
 
 _EXCEPTION_POLICY_FIELDS: Final[tuple[tuple[type, str], ...]] = (
@@ -284,6 +355,7 @@ def _should_cooldown_based_on_deployment_policy(
     dep_policy: Mapping[str, int] | None,
     dep_allowed_fails: int | None,
     is_single_deployment_model_group: bool,
+    counter_id: CooldownId | None = None,
 ) -> bool:
     """Resolve deployment-level allowed-fails and delegate to the shared counting logic.
 
@@ -329,6 +401,7 @@ def _should_cooldown_based_on_deployment_policy(
         allowed_fails_override=allowed_fails_override,
         cooldown_time_override=cooldown_time_override,
         cache_key_suffix=cache_key_suffix,
+        counter_id=counter_id,
     )
 
 
@@ -424,6 +497,7 @@ def _should_run_cooldown_logic(
     original_exception: Exception,
     time_to_cooldown: float | None = None,
     request_kwargs: Mapping[str, object] | None = None,
+    model_scoped: bool = False,
 ) -> bool:
     """
     Helper that decides if cooldown logic should be run
@@ -433,7 +507,8 @@ def _should_run_cooldown_logic(
     - router.disable_cooldowns is True
     - deployment is None
     - _is_cooldown_required() returns False
-    - deployment is in ctx.settings().provider_default_deployment_ids
+    - the cooldown covers the whole deployment rather than the one model it served (``model_scoped``), and the
+      deployment's model is a wildcard pattern or it is in ctx.settings().provider_default_deployment_ids
     - exception_status is not one that should be immediately retried (e.g. 401)
     """
     if deployment is None or ctx.registry().resolve(deployment, kind="group_of_id") is None:
@@ -511,8 +586,10 @@ def _should_run_cooldown_logic(
         verbose_router_logger.debug("Should Not Run Cooldown Logic: _is_cooldown_required returned False")
         return False
 
-    if deployment in ctx.settings().provider_default_deployment_ids:
-        verbose_router_logger.debug("Should Not Run Cooldown Logic: deployment is in provider_default_deployment_ids")
+    registered: Final = ctx.registry().deployment(deployment)
+    wildcard_model: Final = registered is not None and "*" in registered.litellm_params.model
+    if not model_scoped and (wildcard_model or deployment in ctx.settings().provider_default_deployment_ids):
+        verbose_router_logger.debug("Should Not Run Cooldown Logic: a wildcard deployment never cools as a whole")
         return False
 
     return True
@@ -568,6 +645,7 @@ def _should_cooldown_deployment(
     exception_status: str | int,
     original_exception: Exception,
     requested_model_group: str | None = None,
+    counter_id: CooldownId | None = None,
 ) -> bool:
     """
     Helper that decides if a deployment should be put in cooldown
@@ -575,6 +653,8 @@ def _should_cooldown_deployment(
     Returns True if the deployment should be put in cooldown
     Returns False if the deployment should not be put in cooldown
 
+    ``counter_id`` is the id the deployment's outcomes and allowed fails are counted under when it is not the
+    deployment's own: the one model a wildcard deployment served.
 
     Deployment is put in cooldown when:
     - v2 logic (Current):
@@ -587,6 +667,7 @@ def _should_cooldown_deployment(
 
     - v1 logic (Legacy): if allowed fails or allowed fail policy set, coolsdown if num fails in this minute > allowed fails
     """
+    counted_as: Final = counter_id or deployment
     model_group: Final = ctx.registry().resolve(deployment, kind="group_of_id")
     is_single_deployment_model_group = False
     if model_group is not None and len(model_group) == 1:
@@ -615,14 +696,15 @@ def _should_cooldown_deployment(
             dep_policy,
             dep_allowed_fails,
             is_lone_deployment,
+            counter_id,
         )
 
     ## BASE CASE - single deployment
     if ctx.settings().allowed_fails_policy is None and _is_allowed_fails_set_on_router(ctx=ctx) is False:
         num_successes_this_minute: Final = get_deployment_successes_for_current_minute(
-            ctx=ctx, deployment_id=deployment
+            ctx=ctx, deployment_id=counted_as
         )
-        num_fails_this_minute: Final = get_deployment_failures_for_current_minute(ctx=ctx, deployment_id=deployment)
+        num_fails_this_minute: Final = get_deployment_failures_for_current_minute(ctx=ctx, deployment_id=counted_as)
 
         total_requests_this_minute: Final = num_successes_this_minute + num_fails_this_minute
         percent_fails = 0.0
@@ -660,7 +742,55 @@ def _should_cooldown_deployment(
             ctx=ctx,
             deployment=deployment,
             original_exception=original_exception,
+            counter_id=counter_id,
         )
+
+
+def wildcard_cooldown_id(deployment_id: str, configured_model: object, served_model: object) -> ModelCooldownId | None:
+    """The concrete model served by a wildcard deployment, kept distinct from every deployment ID."""
+    if not isinstance(configured_model, str) or "*" not in configured_model:
+        return None
+    if not isinstance(served_model, str) or "*" in served_model:
+        return None
+    try:
+        return ModelCooldownId(deployment_id=deployment_id, model=served_model)
+    except ValueError:
+        # A model name that is not Unicode text (an unpaired surrogate) has no distinct scope key;
+        # the deployment-wide cooldown still applies.
+        return None
+
+
+def _scopes_of(
+    routed: Mapping[str, object], configured_model: Callable[[str], object]
+) -> tuple[tuple[CooldownId, str], ...]:
+    deployment_id: Final = (as_str_mapping(routed.get("model_info")) or {}).get("id")
+    if not isinstance(deployment_id, str):
+        return ()
+    served: Final = (as_str_mapping(routed.get("litellm_params")) or {}).get("model")
+    scoped: Final = wildcard_cooldown_id(deployment_id, configured_model(deployment_id), served)
+    own: Final = ((deployment_id, deployment_id),)
+    return own if scoped is None else (*own, (scoped, deployment_id))
+
+
+def cooldown_scopes(
+    routed: Iterable[Mapping[str, object]], configured_model: Callable[[str], object]
+) -> Mapping[CooldownId, str]:
+    """Each cooldown id a pick among the ``routed`` copies reads, mapped to the deployment it excludes: the
+    deployment's own id, and for a copy of a wildcard deployment the id of the model it serves (router-core's
+    ``Health::cooling``)."""
+    return MappingProxyType(dict(chain.from_iterable(_scopes_of(copy, configured_model) for copy in routed)))
+
+
+def cooling_deployments(
+    scopes: Mapping[CooldownId, str], active: Iterable[tuple[CooldownId, object]]
+) -> tuple[str, ...]:
+    """The deployment each of the active cooldowns excludes, once each."""
+    return tuple(
+        dict.fromkeys(
+            scopes.get(cooldown_id, cooldown_id if isinstance(cooldown_id, str) else cooldown_id.deployment_id)
+            for cooldown_id, _ in active
+        )
+    )
 
 
 @renamed_router_param("litellm_router_instance")
@@ -672,6 +802,7 @@ def set_cooldown_deployments(
     time_to_cooldown: float | None = None,
     requested_model_group: str | None = None,
     request_kwargs: Mapping[str, object] | None = None,
+    deployment_model: str | None = None,
 ) -> bool:
     """
     Add a model to the list of models being cooled down for that minute, if it exceeds the allowed fails / minute
@@ -686,6 +817,12 @@ def set_cooldown_deployments(
     """
     verbose_router_logger.debug("checks 'should_run_cooldown_logic'")
 
+    registered: Final = None if deployment is None else ctx.registry().deployment(deployment)
+    model_cooldown: Final = (
+        None
+        if deployment is None or registered is None
+        else wildcard_cooldown_id(deployment, registered.litellm_params.model, deployment_model)
+    )
     if (
         _should_run_cooldown_logic(
             ctx=ctx,
@@ -694,6 +831,7 @@ def set_cooldown_deployments(
             original_exception=original_exception,
             time_to_cooldown=time_to_cooldown,
             request_kwargs=request_kwargs,
+            model_scoped=model_cooldown is not None,
         )
         is False
         or deployment is None
@@ -710,9 +848,10 @@ def set_cooldown_deployments(
         exception_status=exception_status,
         original_exception=original_exception,
         requested_model_group=requested_model_group,
+        counter_id=model_cooldown,
     ):
         ctx.health().cooldowns.add_deployment_to_cooldown(
-            model_id=deployment,
+            model_id=model_cooldown or deployment,
             original_exception=original_exception,
             exception_status=exception_status_int,
             cooldown_time=time_to_cooldown,
@@ -725,6 +864,7 @@ def set_cooldown_deployments(
                 deployment_id=deployment,
                 exception_status=exception_status,
                 cooldown_time=time_to_cooldown,
+                model=deployment_model if model_cooldown is not None else None,
             )
         )
         return True
@@ -734,31 +874,23 @@ def set_cooldown_deployments(
 _set_cooldown_deployments = set_cooldown_deployments
 
 
+def _owner_of(cooldown_id: CooldownId) -> str:
+    return cooldown_id if isinstance(cooldown_id, str) else cooldown_id.deployment_id
+
+
 @renamed_router_param("litellm_router_instance")
 async def async_get_cooldown_deployments(
     ctx: "RoutingContext",
     parent_otel_span: Span | None,
 ) -> list[str]:
-    """
-    Async implementation of 'get_cooldown_deployments'
-    """
+    """Async implementation of ``get_cooldown_deployments``."""
     model_ids: Final = ctx.registry().names(kind="ids")
     cooldown_models: Final = await ctx.health().cooldowns.async_get_active_cooldowns(
         model_ids=model_ids,
         parent_otel_span=parent_otel_span,
     )
-
-    cached_value_deployment_ids = []
-    if (
-        cooldown_models is not None
-        and isinstance(cooldown_models, list)
-        and len(cooldown_models) > 0
-        and isinstance(cooldown_models[0], tuple)
-    ):
-        cached_value_deployment_ids = [cv[0] for cv in cooldown_models]
-
     verbose_router_logger.debug("retrieve cooldown models: %s", cooldown_models)
-    return cached_value_deployment_ids
+    return [_owner_of(cooldown_id) for cooldown_id, _ in cooldown_models]
 
 
 _async_get_cooldown_deployments = async_get_cooldown_deployments
@@ -768,15 +900,12 @@ _async_get_cooldown_deployments = async_get_cooldown_deployments
 async def async_get_cooldown_deployments_with_debug_info(
     ctx: "RoutingContext",
     parent_otel_span: Span | None,
-) -> list[tuple[str, CooldownCacheValue]]:
-    """
-    Async implementation of 'get_cooldown_deployments'
-    """
+) -> list[tuple[CooldownId, CooldownCacheValue]]:
+    """Async implementation of ``get_cooldown_deployments`` with the cooldown values."""
     model_ids: Final = ctx.registry().names(kind="ids")
     cooldown_models: Final = await ctx.health().cooldowns.async_get_active_cooldowns(
         model_ids=model_ids, parent_otel_span=parent_otel_span
     )
-
     verbose_router_logger.debug("retrieve cooldown models: %s", cooldown_models)
     return cooldown_models
 
@@ -786,30 +915,12 @@ _async_get_cooldown_deployments_with_debug_info = async_get_cooldown_deployments
 
 @renamed_router_param("litellm_router_instance")
 def get_cooldown_deployments(ctx: "RoutingContext", parent_otel_span: Span | None) -> list[str]:
-    """
-    Get the list of models being cooled down for this minute
-    """
-    # get the current cooldown list for that minute
-
-    # ----------------------
-    # Return cooldown models
-    # ----------------------
+    """Get the list of deployments being cooled down for this minute."""
     model_ids: Final = ctx.registry().names(kind="ids")
-
     cooldown_models: Final = ctx.health().cooldowns.get_active_cooldowns(
         model_ids=model_ids, parent_otel_span=parent_otel_span
     )
-
-    cached_value_deployment_ids = []
-    if (
-        cooldown_models is not None
-        and isinstance(cooldown_models, list)
-        and len(cooldown_models) > 0
-        and isinstance(cooldown_models[0], tuple)
-    ):
-        cached_value_deployment_ids = [cv[0] for cv in cooldown_models]
-
-    return cached_value_deployment_ids
+    return [_owner_of(cooldown_id) for cooldown_id, _ in cooldown_models]
 
 
 _get_cooldown_deployments = get_cooldown_deployments
@@ -844,6 +955,7 @@ def should_cooldown_based_on_allowed_fails_policy(
     allowed_fails_override: int | None = None,
     cooldown_time_override: float | None = None,
     cache_key_suffix: str | None = None,
+    counter_id: CooldownId | None = None,
 ) -> bool:
     """
     Check if fails are within the allowed limit and update the number of fails.
@@ -875,7 +987,7 @@ def should_cooldown_based_on_allowed_fails_policy(
     )
 
     updated_fails: Final = ctx.health().cooldowns.cooldown_store.increment_allowed_fails(
-        deployment, cache_key_suffix, cooldown_time
+        counter_id or deployment, cache_key_suffix, cooldown_time
     )
     return updated_fails > allowed_fails
 

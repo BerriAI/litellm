@@ -103,7 +103,9 @@ class CooldownEvents:
 def events(monkeypatch: pytest.MonkeyPatch) -> CooldownEvents:
     recorded: Final = CooldownEvents()
 
-    async def record(ctx: object, deployment_id: str, exception_status: object, cooldown_time: object) -> None:
+    async def record(
+        ctx: object, deployment_id: str, exception_status: object, cooldown_time: object, model: object = None
+    ) -> None:
         recorded.fired.append((deployment_id, exception_status, cooldown_time))
 
     monkeypatch.setattr(cooldown_handlers, "router_cooldown_event_callback", record)
@@ -555,6 +557,24 @@ async def test_the_event_reaches_prometheus_with_the_deployments_labels(
 
     assert [(labels["model_id"], labels["exception_status"]) for labels in prometheus.cooled] == [("a", "404")]
     assert [labels["model_id"] for labels in prometheus.outages] == ["a"]
+
+
+@served
+async def test_a_wildcard_per_model_cooldown_does_not_mark_the_deployment_down(
+    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A wildcard deployment cooled for one served model still serves its other models, so the per-model
+    # cooldown counts in litellm_deployment_cooled_down but must not fire a whole-deployment outage.
+    prometheus: Final = _Prometheus()
+    monkeypatch.setattr(cooldown_callbacks, "get_prometheus_logger_from_callbacks", lambda: prometheus)
+    core: Final = make_core(model_list=[deployment("public/*", "w", "openai/*")], num_retries=0)
+    host.answer("openai/x", fresh(not_found))
+
+    _ = await attempt(core, model="public/x")
+    await settle()
+
+    assert [(labels["model_id"], labels["exception_status"]) for labels in prometheus.cooled] == [("w", "404")]
+    assert prometheus.outages == []
 
 
 # --- service events -------------------------------------------------------------------------------

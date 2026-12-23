@@ -236,13 +236,22 @@ fn public_model(litellm_params: Map<String, Value>) -> Vec<DeploymentSpec> {
 /// The app whose router serves `model_list`, each entry as a config spells it, under
 /// `router_settings`.
 pub fn app_with_models(model_list: Value, router_settings: Value) -> Router {
-    mounted(Arc::new(hosted_gateway(
+    app_and_gateway_with_models(model_list, router_settings).0
+}
+
+/// [`app_with_models`] with the gateway it serves from, for a test that writes routing state.
+pub fn app_and_gateway_with_models(
+    model_list: Value,
+    router_settings: Value,
+) -> (Router, Arc<Gateway>) {
+    let gateway = Arc::new(hosted_gateway(
         serde_json::from_value(model_list).unwrap(),
         MessagesSettings::default(),
         None,
         RustHost::default(),
         &serde_json::from_value(router_settings).unwrap(),
-    )))
+    ));
+    (mounted(gateway.clone()), gateway)
 }
 
 pub fn master_key() -> Authenticated<RustRows> {

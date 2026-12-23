@@ -52,6 +52,7 @@ from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     count_before_callbacks,
     find_deployment_metadata,
 )
+from litellm.types.router import GenericLiteLLMParams, ModelInfo
 from litellm.utils import get_utc_datetime
 
 if TYPE_CHECKING:
@@ -227,6 +228,13 @@ def _metadata_model_id(model_info: object) -> object:
     return model_info.get("id") if isinstance(model_info, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the metadata's model_info dict
 
 
+def _section_field(section: object, key: str) -> object:
+    """``key`` of a deployment's ``model_info`` or ``litellm_params``, a dict or its typed model."""
+    if isinstance(section, (ModelInfo, GenericLiteLLMParams)):
+        return section.get(key)
+    return (as_str_mapping(section) or {}).get(key)
+
+
 class RustLegacyMembers(RustRegistryMembers, RustOptionalChecks):
     """Mixed into ``RustCore``, which supplies its host registry, selectors and checks."""
 
@@ -334,9 +342,12 @@ class RustLegacyMembers(RustRegistryMembers, RustOptionalChecks):
         logging_obj: "Logging | None" = None,
     ) -> None:
         """``async_routing_strategy_pre_call_checks``: a check's rate limit cools the deployment down
-        under the Python rules (``set_cooldown_deployments``, cooldown event included)."""
+        under the Python rules (``set_cooldown_deployments``, cooldown event included), for the
+        deployment and model it was handed, whatever the check edited."""
         from litellm import exceptions as litellm_exceptions
 
+        owner: Final = _section_field(deployment.get("model_info"), "id")
+        served: Final = _section_field(deployment.get("litellm_params"), "model")
         for callback in self._opt.routing_callbacks():
             if isinstance(callback, CustomLogger):
                 try:
@@ -347,8 +358,9 @@ class RustLegacyMembers(RustRegistryMembers, RustOptionalChecks):
                         ctx=RoutingContext(self),  # pyright: ignore[reportArgumentType]  # the core's RoutingContext
                         exception_status=e.status_code,
                         original_exception=e,
-                        deployment=deployment["model_info"]["id"],  # pyright: ignore[reportIndexIssue, reportUnknownArgumentType]  # read as the Python core reads it
+                        deployment=None if owner is None else str(owner),
                         time_to_cooldown=self._cooldown_given,  # pyright: ignore[reportArgumentType]  # the value as given, as the Python core stores it
+                        deployment_model=served if isinstance(served, str) else None,
                     )
                     raise
                 except Exception as e:

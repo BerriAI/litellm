@@ -51,6 +51,8 @@ mod tests {
             routed: None,
             target_order: None,
             candidate_ids: vec!["d1".to_owned()],
+            cooldown_scopes: Vec::new(),
+            resolved_via_wildcard: false,
             retry: 0,
             fallback_depth: 0,
             fallback_level: 0,

@@ -391,7 +391,9 @@ async def test_a_failed_hop_fires_the_number_python_chose_as_it_was_written(
 ) -> None:
     fired: Final[list[tuple[str, object]]] = []  # mutable-ok: appended as they fire
 
-    async def record(ctx: object, deployment_id: str, exception_status: object, cooldown_time: object) -> None:
+    async def record(
+        ctx: object, deployment_id: str, exception_status: object, cooldown_time: object, model: object = None
+    ) -> None:
         fired.append((deployment_id, cooldown_time))
 
     monkeypatch.setattr(cooldown_handlers, "router_cooldown_event_callback", record)

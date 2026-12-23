@@ -8,6 +8,7 @@ use std::{
 };
 
 use litellm_router_core::Outcomes;
+use litellm_router_types::CooldownId;
 use parking_lot::Mutex;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -44,12 +45,21 @@ struct Windows {
     fails: Option<Window>,
 }
 
-/// Every deployment's windows, read and counted at the time the caller gives.
+impl Windows {
+    fn live(&self, now: Instant) -> bool {
+        Window::live(self.successes, now).is_some() || Window::live(self.fails, now).is_some()
+    }
+}
+
+/// Every counted identity's windows, read and counted at the time the caller gives, and when a
+/// count next drops the identities whose windows all ended. A caller chooses the model a wildcard
+/// deployment serves, so the identities have no bound of their own; a window lasts a minute, so
+/// dropping the ended ones once a minute keeps only those counted in the last two.
 #[derive(Default)]
-struct Counts(HashMap<String, Windows>);
+struct Counts(HashMap<CooldownId, Windows>, Option<Instant>);
 
 impl Counts {
-    fn of(&self, id: &str, now: Instant) -> Outcomes {
+    fn of(&self, id: &CooldownId, now: Instant) -> Outcomes {
         let windows = self.0.get(id).copied().unwrap_or_default();
         let count = |window| Window::live(window, now).map_or(0, |live| live.count);
         Outcomes {
@@ -58,13 +68,21 @@ impl Counts {
         }
     }
 
-    fn count_success(&mut self, id: &str, now: Instant) {
-        let windows = self.0.entry(id.to_owned()).or_default();
+    fn windows(&mut self, id: &CooldownId, now: Instant) -> &mut Windows {
+        if self.1.is_none_or(|due| due <= now) {
+            self.0.retain(|_, windows| windows.live(now));
+            self.1 = Some(now + MINUTE);
+        }
+        self.0.entry(id.to_owned()).or_default()
+    }
+
+    fn count_success(&mut self, id: &CooldownId, now: Instant) {
+        let windows = self.windows(id, now);
         windows.successes = Some(Window::increment(windows.successes, now));
     }
 
-    fn count_failure(&mut self, id: &str, now: Instant) {
-        let windows = self.0.entry(id.to_owned()).or_default();
+    fn count_failure(&mut self, id: &CooldownId, now: Instant) {
+        let windows = self.windows(id, now);
         windows.fails = Some(Window::increment(windows.fails, now));
     }
 }
@@ -77,17 +95,17 @@ pub(crate) struct WorkerOutcomes {
 }
 
 impl WorkerOutcomes {
-    pub(crate) fn of(&self, id: &str) -> Outcomes {
+    pub(crate) fn of(&self, id: &CooldownId) -> Outcomes {
         let counts = self.counts.lock();
         counts.of(id, Instant::now())
     }
 
-    pub(crate) fn count_success(&self, id: &str) {
+    pub(crate) fn count_success(&self, id: &CooldownId) {
         let mut counts = self.counts.lock();
         counts.count_success(id, Instant::now());
     }
 
-    pub(crate) fn count_failure(&self, id: &str) {
+    pub(crate) fn count_failure(&self, id: &CooldownId) {
         let mut counts = self.counts.lock();
         counts.count_failure(id, Instant::now());
     }
@@ -119,12 +137,12 @@ mod tests {
     ) {
         let mut counts = Counts::default();
 
-        counts.count_success("a", start);
-        counts.count_success("a", start);
-        counts.count_failure("a", start);
-        counts.count_failure("b", start);
+        counts.count_success(&"a".into(), start);
+        counts.count_success(&"a".into(), start);
+        counts.count_failure(&"a".into(), start);
+        counts.count_failure(&"b".into(), start);
 
-        assert_eq!(counts.of(id, start), expected);
+        assert_eq!(counts.of(&id.into(), start), expected);
     }
 
     #[rstest]
@@ -139,11 +157,11 @@ mod tests {
         let after = |seconds| start + Duration::from_secs(seconds);
         let mut counts = Counts::default();
 
-        counts.count_success("a", start);
-        counts.count_failure("a", after(30));
-        counts.count_success("a", after(59));
+        counts.count_success(&"a".into(), start);
+        counts.count_failure(&"a".into(), after(30));
+        counts.count_success(&"a".into(), after(59));
 
-        assert_eq!(counts.of("a", after(read_after)), expected);
+        assert_eq!(counts.of(&"a".into(), after(read_after)), expected);
     }
 
     #[rstest]
@@ -158,9 +176,38 @@ mod tests {
         let after = |seconds| start + Duration::from_secs(seconds);
         let mut counts = Counts::default();
 
-        counts.count_failure("a", start);
-        counts.count_failure("a", after(60));
+        counts.count_failure(&"a".into(), start);
+        counts.count_failure(&"a".into(), after(60));
 
-        assert_eq!(counts.of("a", after(read_after)), expected);
+        assert_eq!(counts.of(&"a".into(), after(read_after)), expected);
+    }
+
+    /// A caller picks which model a wildcard deployment serves, so the counted identities have no
+    /// bound: an identity with no live window is dropped by a later count, and one still counting
+    /// stays.
+    #[rstest]
+    #[case::its_minute_ended(0, false)]
+    #[case::its_minute_still_runs(30, true)]
+    fn a_later_count_reclaims_a_model_whose_minute_ended(
+        start: Instant,
+        #[case] counted_after: u64,
+        #[case] kept: bool,
+    ) {
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let model = CooldownId::Model {
+            deployment_id: "w1".to_owned(),
+            model: "anthropic/claude-a".to_owned(),
+            batch: false,
+        };
+        let mut counts = Counts::default();
+
+        counts.count_failure(&"w1".into(), start);
+        counts.count_failure(&model, after(counted_after));
+        counts.count_success(&"w1".into(), after(61));
+
+        assert_eq!(
+            (counts.0.contains_key(&model), counts.0.len()),
+            (kept, if kept { 2 } else { 1 })
+        );
     }
 }

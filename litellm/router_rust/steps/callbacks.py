@@ -49,6 +49,7 @@ from litellm.router_strategy.base_routing_strategy import BaseRoutingStrategy
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.router_strategy.lowest_latency import LowestLatencyLoggingHandler
+from litellm.router_utils.cooldown_handlers import cooling_deployments
 from litellm.router_utils.global_callback_holders import (
     live_check_owners,
     routers_holding_global_callbacks,
@@ -232,10 +233,17 @@ class OptionalChecks:
             registered_ids: Final = self._hosted._core_get_candidate_model_ids_for_route(  # pyright: ignore[reportPrivateUsage]  # the host registry's candidate lookup
                 model=model_group, team_id=get_request_team_id(litellm_params)
             )
+            requested: Final = _repin_request_model(litellm_params)
+            scopes: Final = self._hosted._core_cooldown_scopes(  # pyright: ignore[reportPrivateUsage]  # the host registry's scope lookup
+                requested if requested is not None else model_group,
+                registered_ids,
+                get_request_team_id(litellm_params),
+                request=litellm_params,
+            )
             cooldown_ids: Final = frozenset(
-                model_id
-                for model_id, _ in await cooldowns.async_get_active_cooldowns(
-                    model_ids=list(registered_ids), parent_otel_span=None
+                cooling_deployments(
+                    scopes,
+                    await cooldowns.async_get_active_cooldowns(model_ids=list(scopes), parent_otel_span=None),
                 )
             )
             await callback.async_repin_session_after_success(
@@ -668,6 +676,16 @@ def _declined_session_pin(litellm_params: Mapping[str, object]) -> frozenset[str
             str,
         )
     )
+
+
+def _repin_request_model(litellm_params: Mapping[str, object]) -> str | None:
+    """The public model group the request named, from either metadata bucket; the repin scopes the
+    served model's cooldowns by it, not by the wildcard pattern the pin's group is."""
+    for key in ("litellm_metadata", "metadata"):
+        bucket = as_str_mapping(litellm_params.get(key))
+        if bucket is not None and isinstance(value := bucket.get("model_group"), str):
+            return value
+    return None
 
 
 def request_with_failed_ids(request: Mapping[str, object], step: Mapping[str, object]) -> Mapping[str, object]:

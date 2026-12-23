@@ -4,6 +4,7 @@ mod types;
 use std::{sync::Arc, time::Duration};
 
 use litellm_redis_client::{Amount, Command, Expiry, commands};
+use litellm_router_types::CooldownId;
 
 pub use self::types::Cooldown;
 use crate::{
@@ -51,7 +52,7 @@ impl RouterCooldowns {
     /// both.
     pub async fn put(
         &self,
-        model_id: &str,
+        model_id: &CooldownId,
         cooldown: &Cooldown,
         ttl: Duration,
     ) -> Result<(), Error> {
@@ -64,7 +65,7 @@ impl RouterCooldowns {
     /// failure only logs. A deployment already cooling takes the new `ttl` in both.
     pub async fn put_str(
         &self,
-        model_id: &str,
+        model_id: &CooldownId,
         cooldown: &Cooldown,
         ttl: Duration,
     ) -> Result<(), Error> {
@@ -77,7 +78,7 @@ impl RouterCooldowns {
     /// failure falls back to this router's own count.
     pub async fn increment_allowed_fails(
         &self,
-        model_id: &str,
+        model_id: &CooldownId,
         suffix: Option<&str>,
         ttl: Duration,
     ) -> Result<i64, Error> {
@@ -91,7 +92,7 @@ impl RouterCooldowns {
     /// falls back to this router's own count.
     pub async fn increment_allowed_fails_int(
         &self,
-        model_id: &str,
+        model_id: &CooldownId,
         suffix: Option<&str>,
         ttl: Duration,
     ) -> Result<i64, Error> {
@@ -132,8 +133,8 @@ impl RouterCooldowns {
     pub fn active(
         self: &Arc<Self>,
         send: Send<'_>,
-        model_ids: &[String],
-    ) -> Result<Pending<Vec<(String, Cooldown)>>, Error> {
+        model_ids: &[CooldownId],
+    ) -> Result<Pending<Vec<(CooldownId, Cooldown)>>, Error> {
         let read = self
             .cooldowns
             .declare_batch_get(send, &keys::cooldowns(model_ids))?;
@@ -157,7 +158,10 @@ impl RouterCooldowns {
     }
 
     /// The shortest stored cooldown, ended ones included, as Python's `get_min_cooldown` reads it.
-    pub async fn get_min_cooldown(&self, model_ids: &[String]) -> Result<Option<Number>, Error> {
+    pub async fn get_min_cooldown(
+        &self,
+        model_ids: &[CooldownId],
+    ) -> Result<Option<Number>, Error> {
         let read = self
             .cooldowns
             .batch_get(&keys::cooldowns(model_ids))
@@ -169,7 +173,7 @@ impl RouterCooldowns {
         ))
     }
 
-    pub fn delete_local(&self, model_id: &str) -> Result<(), Error> {
+    pub fn delete_local(&self, model_id: &CooldownId) -> Result<(), Error> {
         Ok(self.cooldowns.memory().delete(&keys::cooldown(model_id))?)
     }
 
@@ -191,7 +195,12 @@ impl RouterCooldowns {
         Ok(self.cooldowns.memory().entries()?)
     }
 
-    fn correct(&self, model_id: &str, cooldown: &Cooldown, now: Duration) -> Result<bool, Error> {
+    fn correct(
+        &self,
+        model_id: &CooldownId,
+        cooldown: &Cooldown,
+        now: Duration,
+    ) -> Result<bool, Error> {
         let key = keys::cooldown(model_id);
         let memory = self.cooldowns.memory();
         let remaining = cooldown.remaining(now);

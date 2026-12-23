@@ -149,6 +149,74 @@ def test_late_attach_keeps_the_cooldowns_this_router_already_holds() -> None:
     assert store.active_sync(["dep"]) == (("dep", entry),)
 
 
+@pytest.mark.asyncio
+async def test_named_id_and_model_scope_are_independent_at_the_native_boundary() -> None:
+    from litellm.redis.stores.router_cooldowns.types import ModelCooldownId
+
+    store = RouterCooldownStore(connect(None).router_cooldowns())
+    named = 'model-cooldown:["w1","openai/x"]'
+    model = ModelCooldownId("w1", "openai/x")
+    batch = ModelCooldownId("w1", "openai/x", batch=True)
+    named_value: CooldownCacheValue = {
+        "exception_received": "named",
+        "status_code": "429",
+        "timestamp": time.time(),
+        "cooldown_time": 80.0,
+    }
+    model_value: CooldownCacheValue = {
+        "exception_received": "model",
+        "status_code": "429",
+        "timestamp": time.time(),
+        "cooldown_time": 40.0,
+    }
+    batch_value: CooldownCacheValue = {
+        "exception_received": "batch",
+        "status_code": "429",
+        "timestamp": time.time(),
+        "cooldown_time": 20.0,
+    }
+    store.put(named, named_value, 90)
+    await store.async_put(model, model_value, 90)
+    store.put(batch, batch_value, 90)
+    assert await store.active([named, model, batch], batch=Batch.NONE) == (
+        (named, named_value),
+        (model, model_value),
+        (batch, batch_value),
+    )
+    assert store.minimum([named, model, batch], 100) == 20
+    assert store.increment_allowed_fails(named, None, 90) == 1
+    assert await store.async_increment_allowed_fails(model, None, 90) == 1
+    assert store.increment_allowed_fails(batch, None, 90) == 1
+    store.evict_local(model)
+    assert store.active_sync([named, model, batch]) == ((named, named_value), (batch, batch_value))
+
+
+@pytest.mark.parametrize(
+    ("deployment_id", "model"),
+    (("w1", "\ud800\udc00"), ("w1", "openai/\ud800"), ("\udc00", "openai/x")),
+    ids=("surrogate-pair-spelled-as-two-code-points", "lone-high-surrogate", "lone-low-surrogate-in-id"),
+)
+def test_a_model_scope_refuses_text_that_is_not_unicode(deployment_id: str, model: str) -> None:
+    """``json.dumps(..., ensure_ascii=True)`` writes ``"\\U00010000"`` and the two code points
+    ``"\\ud800\\udc00"`` as the same ``\\ud800\\udc00``, so two unequal scopes would share every
+    ``model-cooldown:``, ``model-allowed-fails:`` and ``model-outcome:`` key. A scope holds only
+    Unicode text, which is also all the native store can carry."""
+    from litellm.redis.stores.router_cooldowns.types import ModelCooldownId
+
+    with pytest.raises(ValueError, match="not Unicode text"):
+        ModelCooldownId(deployment_id, model)
+
+
+def test_a_model_scope_keeps_astral_and_escaped_text_it_can_encode_injectively() -> None:
+    from litellm.redis.stores.router_cooldowns.types import ModelCooldownId
+
+    astral: Final = ModelCooldownId("w1", "\U00010000")
+    quoted: Final = ModelCooldownId('w1"]', 'x","y')
+
+    assert astral.model == "\U00010000"
+    assert (quoted.deployment_id, quoted.model) == ('w1"]', 'x","y')
+
+
 def test_writes_and_reads_carry_the_router_cooldowns_service_target() -> None:
     handle: Final = FakeCooldowns(has_redis=True)
     store: Final = RouterCooldownStore(handle)

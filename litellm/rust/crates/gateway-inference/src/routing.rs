@@ -6,7 +6,11 @@
 //! renders it once. A served stream is held until it sends content, so one the provider fails
 //! before that is answered by a retry or a fallback instead.
 
-use std::{collections::BTreeSet, future::Future, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    future::Future,
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use litellm_config::LitellmRole;
@@ -21,10 +25,10 @@ use litellm_gateway_auth_core::{
 use litellm_inference::Error as InferenceError;
 use litellm_llms::anthropic::common_utils::is_raw_encrypted_reasoning_block;
 use litellm_router_core::{
-    Attempt, AttemptError, AttemptFailure, CallError, Deployment, FailureKind, Op, Router,
-    RouterHost, RouterRequest, RouterResponse, Served, call::NoResponse, resolve,
+    Attempt, AttemptError, AttemptFailure, CallError, Deployment, FailureKind, Op, Registry,
+    Router, RouterHost, RouterRequest, RouterResponse, Served, call::NoResponse, resolve,
 };
-use litellm_router_types::Spelled;
+use litellm_router_types::{CooldownId, Spelled};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -380,9 +384,17 @@ async fn routed_or_ended<H: Host, O>(
             ..
         } => Error::UnknownModel { route: path, model }.into(),
         CallError {
-            error: litellm_router_core::Error::NoHealthyDeployments { model, .. },
+            error:
+                litellm_router_core::Error::NoHealthyDeployments {
+                    model,
+                    resolved_via_wildcard,
+                    cooldown_scopes,
+                    ..
+                },
             ..
-        } => no_deployments(gateway, model).await.into(),
+        } => no_deployments(gateway, model, resolved_via_wildcard, cooldown_scopes)
+            .await
+            .into(),
         CallError { error, .. } => {
             let refused_on = error
                 .as_refused()
@@ -509,33 +521,80 @@ fn ended_on(cause: Cause<litellm_host_http::Error<InferenceError>>) -> Error {
     }
 }
 
-/// `async_raise_no_deployment_exception`: when `model`'s deployments can be tried again, and
-/// every deployment that is cooling down.
-async fn no_deployments<H: Host>(gateway: &Gateway<H>, model: String) -> NoDeployments {
+/// `async_raise_no_deployment_exception`: the cooldown length the error reports for `model`, and
+/// every deployment that is cooling down. A deployment carries its own cooldown and one per model
+/// it serves, so its length is the longest of those it carries, and the model's is the shortest
+/// such length. A length is the configured duration, as `cooldown_time` holds it. Each carried
+/// candidate that cools is listed, also one outside the group the error answers for.
+async fn no_deployments<H: Host>(
+    gateway: &Gateway<H>,
+    model: String,
+    resolved_via_wildcard: bool,
+    carried: Vec<(CooldownId, String)>,
+) -> NoDeployments {
     let registry = gateway.router.registry();
     let settings = gateway.router.settings();
     let health = gateway.router.health(gateway.routing());
-    let group: Vec<String> = registry
-        .group(&model)
-        .unwrap_or_default()
+    let candidates = carried.clone();
+    let (group, scopes) = answered_for(&registry, &model, resolved_via_wildcard, carried);
+    let owners: HashMap<&CooldownId, &str> = scopes
         .iter()
-        .map(|deployment| deployment.id.clone())
+        .map(|(scope, owner)| (scope, owner.as_str()))
         .collect();
-    let cooldown = health
-        .active_cooldowns(&group)
-        .await
-        .unwrap_or_default()
+    let ids: Vec<CooldownId> = scopes
         .iter()
-        .map(|(_, cooldown)| cooldown.cooldown_time)
+        .chain(
+            candidates
+                .iter()
+                .filter(|(scope, _)| !owners.contains_key(scope)),
+        )
+        .map(|(scope, _)| scope.clone())
+        .collect();
+    let listed_owner = |scope: &CooldownId| {
+        owners.get(scope).copied().or_else(|| {
+            candidates
+                .iter()
+                .find(|(candidate, _)| candidate == scope)
+                .map(|(_, owner)| owner.as_str())
+        })
+    };
+    let active = health.active_cooldowns(&ids).await.unwrap_or_default();
+    let waits = active.iter().fold(
+        HashMap::<&str, f64>::new(),
+        |mut waits, (scope, cooldown)| {
+            if let Some(&owner) = owners.get(scope) {
+                let wait = waits.entry(owner).or_insert(cooldown.cooldown_time);
+                *wait = wait.max(cooldown.cooldown_time);
+            }
+            waits
+        },
+    );
+    let cooldown = waits
+        .values()
+        .copied()
         .min_by(f64::total_cmp)
         .unwrap_or(settings.cooldown_time.as_secs_f64());
-    let cooling: Vec<String> = health
-        .active_cooldowns(&registry.ids())
+    let deployment_ids: Vec<_> = registry.ids().into_iter().map(CooldownId::from).collect();
+    let elsewhere: Vec<String> = health
+        .active_cooldowns(&deployment_ids)
         .await
         .unwrap_or_default()
         .into_iter()
-        .map(|(id, _)| id)
+        .filter_map(|(id, _)| match id {
+            CooldownId::Deployment(id) => Some(id),
+            CooldownId::Model { .. } => None,
+        })
         .collect();
+    let cooling = elsewhere
+        .iter()
+        .map(String::as_str)
+        .chain(active.iter().filter_map(|(scope, _)| listed_owner(scope)))
+        .fold(Vec::<String>::new(), |mut cooling, id| {
+            if !cooling.iter().any(|listed| listed == id) {
+                cooling.push(id.to_owned());
+            }
+            cooling
+        });
     NoDeployments {
         all_cooling: !group.is_empty() && group.iter().all(|id| cooling.contains(id)),
         model,
@@ -543,6 +602,36 @@ async fn no_deployments<H: Host>(gateway: &Gateway<H>, model: String) -> NoDeplo
         pre_call_checks: settings.enable_pre_call_checks,
         cooling,
     }
+}
+
+/// The deployments a no-deployments error answers for, with every cooldown id each reads. A
+/// wildcard pick answers for the copies it resolved to, by the deployments its carried ids belong
+/// to. Any other pick (a model group, a routing group, a team's public name, a specific
+/// deployment) answers for `model`'s own deployments and reads only their carried ids, as Python's
+/// `_no_healthy_fallback_ids` does.
+fn answered_for(
+    registry: &Registry,
+    model: &str,
+    resolved_via_wildcard: bool,
+    carried: Vec<(CooldownId, String)>,
+) -> (BTreeSet<String>, Vec<(CooldownId, String)>) {
+    if resolved_via_wildcard {
+        let group = carried.iter().map(|(_, owner)| owner.clone()).collect();
+        return (group, carried);
+    }
+    let serving = registry.group(model).unwrap_or_default();
+    let group: BTreeSet<String> = serving.iter().map(|d| d.id.clone()).collect();
+    let mut seen = HashSet::new();
+    let scopes = litellm_router_core::health::cooldown_scopes(&serving, false)
+        .into_iter()
+        .chain(
+            carried
+                .into_iter()
+                .filter(|(_, owner)| group.contains(owner)),
+        )
+        .filter(|(scope, _)| seen.insert(scope.clone()))
+        .collect();
+    (group, scopes)
 }
 
 /// The request as one attempt sends it: the client's params, then the params the fallback chain's
@@ -653,6 +742,8 @@ mod tests {
             routed: None,
             target_order: None,
             candidate_ids: vec!["d1".to_owned()],
+            cooldown_scopes: Vec::new(),
+            resolved_via_wildcard: false,
             retry: 0,
             fallback_depth: 0,
             fallback_level: 0,

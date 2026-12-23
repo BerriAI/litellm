@@ -23,6 +23,7 @@ use litellm_router_core::{
     select,
     select::PassThrough,
 };
+use litellm_router_types::CooldownId;
 use parking_lot::Mutex;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
@@ -106,8 +107,8 @@ impl ScriptedHost {
 #[derive(Default)]
 struct RecordingCache {
     inner: InMemoryRouterCache,
-    cooldown_reads: Mutex<Vec<Vec<String>>>,
-    held: Mutex<HashMap<String, CooldownValue>>,
+    cooldown_reads: Mutex<Vec<Vec<CooldownId>>>,
+    held: Mutex<HashMap<CooldownId, CooldownValue>>,
     health_reads: Mutex<u32>,
 }
 
@@ -119,7 +120,7 @@ impl RecordingCache {
             timestamp,
             cooldown_time,
         };
-        self.held.lock().insert(id.to_owned(), cooldown);
+        self.held.lock().insert(id.into(), cooldown);
     }
 
     /// Every deployment id any cooldown read asked for.
@@ -128,7 +129,7 @@ impl RecordingCache {
             .lock()
             .iter()
             .flatten()
-            .cloned()
+            .map(key)
             .collect()
     }
 }
@@ -144,7 +145,7 @@ impl std::ops::Deref for RecordingCache {
 impl RouterCache for RecordingCache {
     async fn get_cooldowns(
         &self,
-        ids: &[String],
+        ids: &[CooldownId],
     ) -> Result<Vec<Option<CooldownValue>>, litellm_cache::Error> {
         self.cooldown_reads.lock().push(ids.to_vec());
         let stored = self.inner.get_cooldowns(ids).await?;
@@ -158,7 +159,7 @@ impl RouterCache for RecordingCache {
 
     async fn put_cooldown(
         &self,
-        id: &str,
+        id: &CooldownId,
         cooldown: &CooldownValue,
         ttl: Duration,
     ) -> Result<(), litellm_cache::Error> {
@@ -167,7 +168,7 @@ impl RouterCache for RecordingCache {
 
     async fn increment_allowed_fails(
         &self,
-        id: &str,
+        id: &CooldownId,
         suffix: Option<&str>,
         ttl: Duration,
     ) -> Result<f64, litellm_cache::Error> {
@@ -196,15 +197,15 @@ impl RouterCache for RecordingCache {
         self.inner.health_states().await
     }
 
-    async fn get_outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
+    async fn get_outcomes(&self, id: &CooldownId) -> Result<Outcomes, litellm_cache::Error> {
         self.inner.get_outcomes(id).await
     }
 
-    async fn count_success(&self, id: &str) -> Result<(), litellm_cache::Error> {
+    async fn count_success(&self, id: &CooldownId) -> Result<(), litellm_cache::Error> {
         self.inner.count_success(id).await
     }
 
-    async fn count_failure(&self, id: &str) -> Result<(), litellm_cache::Error> {
+    async fn count_failure(&self, id: &CooldownId) -> Result<(), litellm_cache::Error> {
         self.inner.count_failure(id).await
     }
 
@@ -250,6 +251,13 @@ impl RouterHost for ScriptedHost {
     type Response = String;
     type Failure = Raised;
     type Cache = RecordingCache;
+
+    async fn infer_provider_request(
+        &self,
+        ctx: &RoutingContext<'_>,
+    ) -> Result<Option<String>, Error> {
+        Ok((ctx.name == "claude-a").then(|| "anthropic/claude-a".to_owned()))
+    }
 
     async fn attempt(&self, attempt: &Attempt) -> Result<Served<String>, AttemptFailure<Raised>> {
         let params = attempt.params.as_deref().cloned().map(Value::Object);
@@ -412,7 +420,7 @@ impl Hosted {
         id: &str,
         failure: &AttemptError,
         report: FailureReport,
-    ) -> Result<Option<Duration>, Error> {
+    ) -> Result<Option<(Duration, Option<String>)>, Error> {
         self.router
             .report_failure(self.host.cache(), id, failure, report)
             .await
@@ -1204,13 +1212,604 @@ async fn a_rate_limit_cools_the_deployment_down(config: RouterConfig) {
         .unwrap_err();
     let cooled = router
         .health()
-        .active_cooldowns(&["a1".to_owned(), "a2".to_owned()])
+        .active_cooldowns(&["a1".into(), "a2".into()])
         .await
         .unwrap();
     assert_eq!(
         (error.attempt().map(|failure| failure.kind), cooled.len()),
         (Some(FailureKind::RateLimit), 1)
     );
+}
+
+/// Two `anthropic/*` deployments, `w1` the first order tier, with `extra` params on each. Both
+/// are provider defaults, as the registry lists every deployment whose `model_name` is a pattern.
+fn anthropic_wildcard_tiers(extra: Value, settings: Value) -> RouterConfig {
+    let deployment = |id: &str, order: u64| {
+        let mut params = json!({"model": "anthropic/*", "order": order});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"model_name": "anthropic/*", "litellm_params": params, "model_info": {"id": id}})
+    };
+    let mut config = json!({
+        "model_list": [deployment("w1", 1), deployment("w2", 2)],
+        "provider_default_deployment_ids": ["w1", "w2"],
+    });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(settings.as_object().unwrap().clone());
+    serde_json::from_value(config).unwrap()
+}
+
+fn requesting(model: &str) -> RouterRequest {
+    RouterRequest {
+        model: model.to_owned(),
+        ..RouterRequest::default()
+    }
+}
+
+/// The deployment a pick of `model` lands on.
+async fn picked(router: &Hosted, model: &str) -> String {
+    router
+        .select(&Op::from("acompletion"), &requesting(model))
+        .await
+        .unwrap()
+        .id
+        .clone()
+}
+
+#[rstest]
+#[case::rate_limited(failure(FailureKind::RateLimit, 429))]
+#[case::not_found(failure(FailureKind::NotFound, 404))]
+#[tokio::test]
+async fn a_failure_at_a_wildcard_deployment_cools_it_for_the_failed_model_alone(
+    #[case] failed: AttemptError,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    *host.first_failure.lock() = Some(failed);
+    let router = router(
+        anthropic_wildcard_tiers(json!({}), json!({})),
+        json!({"num_retries": 0}),
+        host.clone(),
+    );
+    router
+        .call(Op::from("acompletion"), requesting("anthropic/claude-a"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            host.selected(),
+            picked(&router, "anthropic/claude-b").await,
+            picked(&router, "anthropic/claude-a").await,
+        ),
+        (
+            vec!["w1".to_owned(), "w2".to_owned()],
+            "w1".to_owned(),
+            "w2".to_owned()
+        ),
+        "the failed call, then a pick of another model and of the failed one"
+    );
+}
+
+/// A pattern route whose model is one fixed model serves that model alone, so a failure there
+/// cools the whole deployment, as at a named deployment, and every pick of the pattern moves on.
+/// The registry lists neither as a provider default, since neither model is a wildcard pattern.
+#[rstest]
+#[tokio::test]
+async fn a_failure_at_a_pattern_route_to_one_model_cools_the_whole_deployment() {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "chat/*", "litellm_params": {"model": "anthropic/claude-a", "order": 1}, "model_info": {"id": "p1"}},
+            {"model_name": "chat/*", "litellm_params": {"model": "anthropic/claude-a", "order": 2}, "model_info": {"id": "p2"}},
+        ],
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::default());
+    *host.first_failure.lock() = Some(failure(FailureKind::RateLimit, 429));
+    let router = router(config, json!({"num_retries": 0}), host);
+    let asking = |model: &str| RouterRequest {
+        model: model.to_owned(),
+        ..RouterRequest::default()
+    };
+    router
+        .call(Op::from("acompletion"), asking("chat/x"))
+        .await
+        .unwrap();
+    let op = Op::from("acompletion");
+    let same = router
+        .select(&op, &asking("chat/x"))
+        .await
+        .unwrap()
+        .id
+        .clone();
+    let other = router
+        .select(&op, &asking("chat/y"))
+        .await
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(
+        (same, other),
+        ("p2".to_owned(), "p2".to_owned()),
+        "a pick of the failed name, then of another name the pattern routes"
+    );
+}
+
+#[tokio::test]
+async fn a_model_scope_does_not_cool_a_named_deployment_with_the_same_text() {
+    let collision = r#"model-cooldown:["w1","openai/x"]"#;
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name":"public/*","litellm_params":{"model":"openai/*","order":1},"model_info":{"id":"w1"}},
+            {"model_name":"public/*","litellm_params":{"model":"openai/*","order":2},"model_info":{"id":"w2"}},
+            {"model_name":"named","litellm_params":{"model":"openai/named","order":1},"model_info":{"id":collision}},
+            {"model_name":"named","litellm_params":{"model":"openai/named","order":2},"model_info":{"id":"n2"}}
+        ]
+    })).unwrap();
+    let host = Arc::new(ScriptedHost::default());
+    *host.first_failure.lock() = Some(failure(FailureKind::RateLimit, 429));
+    let router = router(config, json!({"num_retries": 0}), host);
+    router
+        .call(Op::from("acompletion"), requesting("public/x"))
+        .await
+        .unwrap();
+    assert_eq!(picked(&router, "named").await, collision);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_failure_at_a_deployment_of_one_model_cools_it_for_its_whole_group() {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "claude", "litellm_params": {"model": "anthropic/claude-a", "order": 1}, "model_info": {"id": "n1"}},
+            {"model_name": "claude", "litellm_params": {"model": "anthropic/claude-a", "order": 2}, "model_info": {"id": "n2"}},
+        ]
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::default());
+    *host.first_failure.lock() = Some(failure(FailureKind::RateLimit, 429));
+    let router = router(config, json!({"num_retries": 0}), host.clone());
+    router
+        .call(Op::from("acompletion"), requesting("claude"))
+        .await
+        .unwrap();
+    let cooled = router
+        .health()
+        .active_cooldowns(&["n1".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            host.selected(),
+            cooled.len(),
+            picked(&router, "claude").await
+        ),
+        (vec!["n1".to_owned(), "n2".to_owned()], 1, "n2".to_owned())
+    );
+}
+
+#[rstest]
+#[case::for_the_model_it_served(Some("anthropic/claude-a"), ("w1", "w2"))]
+#[case::naming_no_model_spares_the_provider_default(None, ("w1", "w1"))]
+#[tokio::test]
+async fn a_reported_failure_at_a_wildcard_deployment_cools_it_for_the_model_it_served(
+    #[case] usage_model: Option<&str>,
+    #[case] picks: (&str, &str),
+) {
+    let router = router(
+        anthropic_wildcard_tiers(json!({}), json!({})),
+        json!({}),
+        Arc::new(ScriptedHost::default()),
+    );
+    router
+        .report_failure(
+            "w1",
+            &failure(FailureKind::RateLimit, 429),
+            FailureReport {
+                usage_model: usage_model.map(str::to_owned),
+                ..FailureReport::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            picked(&router, "anthropic/claude-b").await,
+            picked(&router, "anthropic/claude-a").await,
+        ),
+        (picks.0.to_owned(), picks.1.to_owned()),
+        "a pick of another model, then of the one that failed"
+    );
+}
+
+/// A custom strategy hands back the copy of a wildcard deployment it picked, its model already
+/// filled in and with no record of the pattern it came from. A failure there cools the deployment
+/// for the model the copy served alone, as a failure of the router's own pick does.
+#[rstest]
+#[tokio::test]
+async fn a_custom_pick_of_a_wildcard_copy_cools_it_for_the_model_it_served() {
+    let copy = json!({"model_name": "anthropic/*", "model_info": {"id": "w1"},
+        "litellm_params": {"model": "anthropic/claude-a", "order": 1}});
+    let picked_copy = Deployment::from_spec(serde_json::from_value(copy).unwrap()).unwrap();
+    let host = Arc::new(ScriptedHost {
+        pre_routes: Some(("custom", PreRouted::Deployment(Arc::new(picked_copy)))),
+        first_failure: Mutex::new(Some(failure(FailureKind::RateLimit, 429))),
+        ..ScriptedHost::default()
+    });
+    let router = router(
+        anthropic_wildcard_tiers(json!({}), json!({})),
+        json!({"num_retries": 0}),
+        host.clone(),
+    );
+    let custom = RouterRequest {
+        model: "custom".to_owned(),
+        pre_routes: true,
+        ..RouterRequest::default()
+    };
+    let _ = router.call(Op::from("acompletion"), custom).await;
+    assert_eq!(
+        (
+            host.selected(),
+            picked(&router, "anthropic/claude-b").await,
+            picked(&router, "anthropic/claude-a").await,
+        ),
+        (vec!["w1".to_owned()], "w1".to_owned(), "w2".to_owned()),
+        "the custom pick that failed, then a pick of another model and of the one that failed"
+    );
+}
+
+/// `enforce_model_rate_limits` counts a wildcard deployment's requests per model it serves, so
+/// a refusal past one model's rpm moves that model alone off the deployment.
+#[rstest]
+#[tokio::test]
+async fn a_refused_wildcard_deployment_cools_it_for_the_refused_model_alone() {
+    let host = Arc::new(ScriptedHost::default());
+    let router = stopped_router(
+        anthropic_wildcard_tiers(
+            json!({"rpm": 1}),
+            json!({"pre_call_checks": ["enforce_model_rate_limits"]}),
+        ),
+        json!({"num_retries": 2}),
+        host.clone(),
+    );
+    let counter = LimitCounter {
+        deployment_id: "w1".to_owned(),
+        model: "anthropic/claude-a".to_owned(),
+        kind: LimitKind::Rpm,
+        window: "10-00".to_owned(),
+    };
+    host.cache
+        .add_limit_usage(&counter, 1, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let served = router
+        .call(Op::from("acompletion"), requesting("anthropic/claude-a"))
+        .await
+        .map(|response| response.deployment_id);
+    assert_eq!(
+        (
+            served.ok(),
+            picked(&router, "anthropic/claude-b").await,
+            picked(&router, "anthropic/claude-a").await,
+        ),
+        (Some("w2".to_owned()), "w1".to_owned(), "w2".to_owned()),
+        "the refused call, then a pick of another model and of the refused one"
+    );
+}
+
+/// With the group's other wildcard deployment cooling for the requested model, weighted failover
+/// has nowhere to go: the call takes its regular fallback with no failed failover hop before it.
+#[rstest]
+#[tokio::test]
+async fn no_weighted_failover_hop_while_the_other_wildcard_deployment_cools_for_the_model() {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "anthropic/*", "litellm_params": {"model": "anthropic/*"}, "model_info": {"id": "w1"}},
+            {"model_name": "anthropic/*", "litellm_params": {"model": "anthropic/*"}, "model_info": {"id": "w2"}},
+            {"model_name": "backup", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "b1"}},
+        ],
+        "provider_default_deployment_ids": ["w1", "w2"],
+        "enable_weighted_failover": true,
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::default());
+    let router = router(
+        config,
+        json!({"num_retries": 0, "fallbacks": [{"*": ["backup"]}]}),
+        host.clone(),
+    );
+    router
+        .report_failure(
+            "w2",
+            &failure(FailureKind::RateLimit, 429),
+            FailureReport {
+                usage_model: Some("anthropic/claude-a".to_owned()),
+                ..FailureReport::default()
+            },
+        )
+        .await
+        .unwrap();
+    *host.first_failure.lock() = Some(failure(FailureKind::RateLimit, 429));
+    let response = router
+        .call(Op::from("acompletion"), requesting("anthropic/claude-a"))
+        .await
+        .unwrap();
+    let hops: Vec<(String, bool)> = host
+        .events
+        .lock()
+        .iter()
+        .filter_map(|event| match event {
+            RouterEvent::FallbackDone { to, succeeded, .. } => Some((to.clone(), *succeeded)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        (host.selected(), hops, response.deployment_id),
+        (
+            vec!["w1".to_owned(), "b1".to_owned()],
+            vec![("backup".to_owned(), true)],
+            "b1".to_owned()
+        )
+    );
+}
+
+/// The requested name is an alias to the wildcard group, so the served model is inferred under
+/// the provider: with the group's other wildcard deployment cooling for that served model,
+/// weighted failover must not hop to it, and the call takes its regular fallback.
+#[rstest]
+#[tokio::test]
+async fn an_alias_to_a_wildcard_group_skips_the_hop_to_a_deployment_cooling_for_the_model() {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "anthropic/*", "litellm_params": {"model": "anthropic/*"}, "model_info": {"id": "w1"}},
+            {"model_name": "anthropic/*", "litellm_params": {"model": "anthropic/*"}, "model_info": {"id": "w2"}},
+            {"model_name": "backup", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "b1"}},
+        ],
+        "provider_default_deployment_ids": ["w1", "w2"],
+        "enable_weighted_failover": true,
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::default());
+    let router = router(
+        config,
+        json!({"num_retries": 0, "model_group_alias":{"claude-a":"anthropic/*"},"fallbacks": [{"*": ["backup"]}]}),
+        host.clone(),
+    );
+    router
+        .report_failure(
+            "w2",
+            &failure(FailureKind::RateLimit, 429),
+            FailureReport {
+                usage_model: Some("anthropic/claude-a".to_owned()),
+                ..FailureReport::default()
+            },
+        )
+        .await
+        .unwrap();
+    *host.first_failure.lock() = Some(failure(FailureKind::RateLimit, 429));
+    let response = router
+        .call(Op::from("acompletion"), requesting("claude-a"))
+        .await
+        .unwrap();
+    let hops: Vec<(String, bool)> = host
+        .events
+        .lock()
+        .iter()
+        .filter_map(|event| match event {
+            RouterEvent::FallbackDone { to, succeeded, .. } => Some((to.clone(), *succeeded)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        (host.selected(), hops, response.deployment_id),
+        (
+            vec!["w1".to_owned(), "b1".to_owned()],
+            vec![("backup".to_owned(), true)],
+            "b1".to_owned()
+        )
+    );
+}
+
+/// A strategy marker pre-routed to a tier: the weighted failover check lists the marker's group
+/// without refusing it, so a failed attempt in the tier still reaches its fallback.
+#[rstest]
+#[tokio::test]
+async fn weighted_failover_after_a_pre_routed_marker_still_reaches_the_fallback() {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "smart", "litellm_params": {"model": "auto_router/complexity_router"}, "model_info": {"id": "m1"}},
+            {"model_name": "fast", "litellm_params": {"model": "openai/f1"}, "model_info": {"id": "f1"}},
+            {"model_name": "fast", "litellm_params": {"model": "openai/f2"}, "model_info": {"id": "f2"}},
+            {"model_name": "backup", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "b1"}},
+        ],
+        "enable_weighted_failover": true,
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost {
+        pre_routes: Some(("smart", PreRouted::Model("fast".to_owned()))),
+        first_failure: Mutex::new(Some(failure(FailureKind::RateLimit, 429))),
+        ..ScriptedHost::default()
+    });
+    let router = router(
+        config,
+        json!({"num_retries": 0, "fallbacks": [{"*": ["backup"]}]}),
+        host,
+    );
+    let served = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                model: "smart".to_owned(),
+                pre_routes: true,
+                ..RouterRequest::default()
+            },
+        )
+        .await
+        .map(|response| response.deployment_id);
+    assert!(served.is_ok(), "{served:?}");
+}
+
+/// Reports outcomes at `w1` of [`anthropic_wildcard_tiers`] for `model`: `successes`, then
+/// `failures` server errors.
+async fn served_at_w1(router: &Hosted, model: &str, successes: usize, failures: usize) {
+    for _ in 0..successes {
+        router
+            .report_success(
+                "w1",
+                1.0,
+                1.0,
+                SuccessReport {
+                    usage_model: Some(model.to_owned()),
+                    ..SuccessReport::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    for _ in 0..failures {
+        router
+            .report_failure(
+                "w1",
+                &server_error(),
+                FailureReport {
+                    usage_model: Some(model.to_owned()),
+                    ..FailureReport::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// `other`'s successes and failures at `w1`, then `subject`'s: what cools for `subject`. The ratio
+/// rule cools once more than half of a minute of at least five outcomes failed.
+#[rstest]
+#[case::its_own_failures(
+    ("anthropic/claude-b", 0, 0), ("anthropic/claude-a", 0, 6), &["model-cooldown:[\"w1\",\"anthropic/claude-a\"]"]
+)]
+#[case::its_failures_beside_another_models_successes(
+    ("anthropic/claude-b", 12, 0), ("anthropic/claude-a", 0, 6), &["model-cooldown:[\"w1\",\"anthropic/claude-a\"]"]
+)]
+#[case::its_own_successes_hold_it_at_half_the_minute(
+    ("anthropic/claude-b", 0, 0), ("anthropic/claude-a", 5, 5), &[]
+)]
+#[case::its_successes_beside_another_models_failures(
+    ("anthropic/claude-a", 0, 6), ("anthropic/claude-b", 5, 1), &[]
+)]
+#[tokio::test]
+async fn a_wildcard_deployment_cools_for_a_model_by_that_models_outcomes_alone(
+    #[case] other: (&str, usize, usize),
+    #[case] subject: (&str, usize, usize),
+    #[case] cooled: &[&str],
+) {
+    let router = router(
+        anthropic_wildcard_tiers(json!({}), json!({})),
+        json!({}),
+        Arc::new(ScriptedHost::default()),
+    );
+    served_at_w1(&router, other.0, other.1, other.2).await;
+    served_at_w1(&router, subject.0, subject.1, subject.2).await;
+    let scopes = [
+        CooldownId::Deployment("w1".to_owned()),
+        CooldownId::Model {
+            deployment_id: "w1".to_owned(),
+            model: subject.0.to_owned(),
+            batch: false,
+        },
+    ];
+    let found: Vec<String> = router
+        .health()
+        .active_cooldowns(&scopes)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| key(&id))
+        .collect();
+    assert_eq!(found, cooled);
+}
+
+/// The call loop's own counts: `model` served `successes` times at `w1`, then failed `failures`
+/// times with a server error, each through a call of [`anthropic_wildcard_tiers`].
+async fn called_at_w1(
+    router: &Hosted,
+    host: &ScriptedHost,
+    model: &str,
+    successes: usize,
+    failures: usize,
+) {
+    for _ in 0..successes {
+        router
+            .call(Op::from("acompletion"), requesting(model))
+            .await
+            .unwrap();
+    }
+    for _ in 0..failures {
+        *host.first_failure.lock() = Some(server_error());
+        router
+            .call(Op::from("acompletion"), requesting(model))
+            .await
+            .unwrap();
+    }
+}
+
+/// What a call of `subject` lands on after the calls below, with `w2` taking it only while `w1`
+/// cools for that model: every outcome is the call loop's own count.
+#[rstest]
+#[case::half_a_minute_of_its_own_failures(("anthropic/claude-b", 0, 0), ("anthropic/claude-a", 5, 5), "w1")]
+#[case::a_minute_of_its_own_failures(("anthropic/claude-b", 0, 0), ("anthropic/claude-a", 0, 5), "w2")]
+#[case::another_models_successes_do_not_hold_it(
+    ("anthropic/claude-b", 12, 0), ("anthropic/claude-a", 0, 5), "w2"
+)]
+#[case::another_models_failures_do_not_cool_it(
+    ("anthropic/claude-a", 0, 5), ("anthropic/claude-b", 0, 0), "w1"
+)]
+#[tokio::test]
+async fn a_wildcard_deployment_cools_by_the_minute_its_own_model_had(
+    #[case] other: (&str, usize, usize),
+    #[case] subject: (&str, usize, usize),
+    #[case] offered: &str,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let router = router(
+        anthropic_wildcard_tiers(json!({}), json!({})),
+        json!({"num_retries": 0}),
+        host.clone(),
+    );
+    called_at_w1(&router, &host, other.0, other.1, other.2).await;
+    called_at_w1(&router, &host, subject.0, subject.1, subject.2).await;
+    assert_eq!(picked(&router, subject.0).await, offered);
+}
+
+#[rstest]
+#[case::the_model_itself("anthropic/claude-a", "w2")]
+#[case::a_model_named_as_another_models_batch_calls("anthropic/claude-a:batch-calls", "w1")]
+#[tokio::test]
+async fn a_models_cooldown_is_no_other_models_batch_cooldown(
+    #[case] requested: &str,
+    #[case] offered_for_batches: &str,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    *host.first_failure.lock() = Some(failure(FailureKind::NotFound, 404));
+    let router = router(
+        anthropic_wildcard_tiers(json!({}), json!({})),
+        json!({"num_retries": 0}),
+        host.clone(),
+    );
+    router
+        .call(Op::from("acompletion"), requesting(requested))
+        .await
+        .unwrap();
+    let batch_call = RouterRequest {
+        batch_api: true,
+        ..requesting("anthropic/claude-a")
+    };
+    let picked_for_batches = router
+        .select(&Op::from("acreate_batch"), &batch_call)
+        .await
+        .unwrap();
+    assert_eq!(picked_for_batches.id, offered_for_batches);
 }
 
 /// `model_list` and `settings`, with a group no request in these tests names.
@@ -1234,6 +1833,29 @@ fn primary_and_backup() -> Value {
         {"model_name": "primary", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "a2"}},
         {"model_name": "backup", "litellm_params": {"model": "anthropic/c"}, "model_info": {"id": "b1"}},
     ])
+}
+
+/// Renders a cooldown identity as the Redis-independent key text these tests assert on: a bare
+/// deployment id, or the Python `wildcard_cooldown_id` text for a model scope. Production never
+/// compares these strings; only the test reads which identities a pick touched.
+fn key(id: &CooldownId) -> String {
+    match id {
+        CooldownId::Deployment(id) => id.clone(),
+        CooldownId::Model {
+            deployment_id,
+            model,
+            batch,
+        } => {
+            let mut parts = vec![deployment_id.clone(), model.clone()];
+            if *batch {
+                parts.push("batch-calls".to_owned());
+            }
+            format!(
+                "model-cooldown:{}",
+                serde_json::to_string(&parts).expect("a list of strings serializes")
+            )
+        }
+    }
 }
 
 fn ids(ids: &[&str]) -> BTreeSet<String> {
@@ -1272,7 +1894,7 @@ fn stopped_router(config: RouterConfig, dynamic: Value, host: Arc<ScriptedHost>)
     json!({}),
     "openai/gpt-4o",
     None,
-    &["w1"]
+    &["w1", "model-cooldown:[\"w1\",\"openai/gpt-4o\"]"]
 )]
 #[case::a_team_public_name(
     json!([
@@ -1411,7 +2033,7 @@ async fn a_pick_left_with_no_candidates_reads_no_cooldowns_and_names_none() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, Error::NoHealthyDeployments { model, request_ids: Some(listed) }
+        matches!(&error, Error::NoHealthyDeployments { model, request_ids: Some(listed), .. }
             if model == "primary" && listed.is_empty()),
         "{error:?}"
     );
@@ -1442,7 +2064,12 @@ async fn a_deferred_attempt_counts_its_request_and_tokens_but_no_success(
         .await
         .unwrap();
     let deployment = router.registry().deployment("a1").unwrap();
-    let successes = host.cache.get_outcomes("a1").await.unwrap().successes;
+    let successes = host
+        .cache
+        .get_outcomes(&"a1".into())
+        .await
+        .unwrap()
+        .successes;
     let usage = router
         .health()
         .read_minute_usage(&deployment)
@@ -1570,7 +2197,7 @@ async fn a_failed_attempt_counts_its_request_only_when_its_callback_ran(
         .read_minute_usage(&deployment)
         .await
         .unwrap();
-    let counted = host.cache.get_outcomes("a1").await.unwrap().fails;
+    let counted = host.cache.get_outcomes(&"a1".into()).await.unwrap().fails;
     assert_eq!((usage.1, counted), (requests, fails));
 }
 
@@ -1640,7 +2267,7 @@ async fn a_reported_failure_counts_its_request_when_asked(
         .await
         .unwrap();
     let deployment = router.registry().deployment("a1").unwrap();
-    let fails = host.cache.get_outcomes("a1").await.unwrap().fails;
+    let fails = host.cache.get_outcomes(&"a1".into()).await.unwrap().fails;
     let usage = router
         .health()
         .read_minute_usage(&deployment)
@@ -4568,7 +5195,7 @@ async fn a_rate_limited_chat_deployment_stays_up_and_is_retried(#[case] config: 
         .unwrap();
     let cooled = router
         .health()
-        .active_cooldowns(&["c1".to_owned()])
+        .active_cooldowns(&["c1".into()])
         .await
         .unwrap();
     assert_eq!(
@@ -4792,7 +5419,7 @@ async fn a_rate_limited_team_chat_deployment_beside_a_batch_only_sibling_stays_u
     let response = router.call(Op::from("acompletion"), request).await.unwrap();
     let cooled = router
         .health()
-        .active_cooldowns(&["c1".to_owned()])
+        .active_cooldowns(&["c1".into()])
         .await
         .unwrap();
     assert_eq!(
@@ -6154,7 +6781,14 @@ async fn a_deployment_past_a_declared_limit_is_refused_without_an_attempt_or_a_r
             format!("Model rate limit exceeded. {over}"),
         )
     );
-    assert_eq!(host.cache.get_outcomes("p1").await.unwrap().successes, 1);
+    assert_eq!(
+        host.cache
+            .get_outcomes(&"p1".into())
+            .await
+            .unwrap()
+            .successes,
+        1
+    );
     assert_eq!(host.retries(), 0);
 }
 
@@ -6304,11 +6938,11 @@ async fn a_refused_deployment_cools_down_for_the_routers_cooldown_time_and_count
 
     let cooled = router
         .health()
-        .active_cooldowns(&ids.map(str::to_owned))
+        .active_cooldowns(&ids.map(CooldownId::from))
         .await
         .unwrap();
-    let fails = host.cache.get_outcomes("p1").await.unwrap().fails
-        + host.cache.get_outcomes("p2").await.unwrap().fails;
+    let fails = host.cache.get_outcomes(&"p1".into()).await.unwrap().fails
+        + host.cache.get_outcomes(&"p2".into()).await.unwrap().fails;
     assert_eq!(
         (
             cooled
@@ -6353,17 +6987,21 @@ async fn a_refused_deployment_with_a_sibling_is_retried_on_the_sibling() {
 
     let cooled = router
         .health()
-        .active_cooldowns(&ids.map(str::to_owned))
+        .active_cooldowns(&ids.map(CooldownId::from))
         .await
         .unwrap();
     assert_eq!(
         (
             served.is_ok(),
-            host.cache.get_outcomes("p2").await.unwrap().successes,
-            cooled.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            host.cache
+                .get_outcomes(&"p2".into())
+                .await
+                .unwrap()
+                .successes,
+            cooled.iter().map(|(id, _)| key(id)).collect::<Vec<_>>(),
             host.retries(),
         ),
-        (true, 1, vec!["p1"], 1)
+        (true, 1, vec!["p1".to_owned()], 1)
     );
 }
 
@@ -6386,7 +7024,7 @@ async fn a_group_past_every_limit_is_refused_once_per_deployment() {
 
     let cooled = router
         .health()
-        .active_cooldowns(&ids.map(str::to_owned))
+        .active_cooldowns(&ids.map(CooldownId::from))
         .await
         .unwrap();
     let refused_with = match ended {

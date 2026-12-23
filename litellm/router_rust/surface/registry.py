@@ -170,6 +170,7 @@ from litellm.utils import (
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.redis.stores.router_cooldowns.types import CooldownId
     from litellm.router_python_host import PythonHost
     from litellm.router_rust.steps.callbacks import OptionalChecks
     from litellm.router_rust.steps.prerouting import PreRoutingStrategies
@@ -2647,6 +2648,37 @@ class HostRegistry(HostModelInfo):
             )
             self._raise_at(raw)
             return frozenset(ids)
+
+    def _core_cooldown_scopes(
+        self,
+        model: str,
+        deployment_ids: Iterable[str],
+        team_id: str | None = None,
+        request: Mapping[str, object] | None = None,
+    ) -> "Mapping[CooldownId, str]":
+        """Map the cooldowns of the request's resolved deployment copies to their deployment IDs."""
+        from litellm.router_utils.cooldown_handlers import cooldown_scopes
+
+        own: Final[Mapping[CooldownId, str]] = {deployment_id: deployment_id for deployment_id in deployment_ids}
+        if not own:
+            return MappingProxyType(own)
+        context: Final = request if request is not None else {"metadata": {"user_api_key_team_id": team_id}}
+        routed: Final = self._core_get_routable_deployments(model, context)
+
+        def configured_model(deployment_id: str) -> object:
+            entry: Final = self._core_get_model_info(deployment_id)
+            return None if entry is None else _params_of(entry).get("model")
+
+        scopes: Final = cooldown_scopes(
+            (entry for entry in routed if (as_str_mapping(entry.get("model_info")) or {}).get("id") in own),
+            configured_model,
+        )
+        return MappingProxyType({**own, **scopes})
+
+    def _core_route_cooldown_ids(self, model: str, team_id: str | None = None) -> "frozenset[CooldownId]":
+        """Every cooldown id a pick of ``model`` for ``team_id`` reads (``_core_cooldown_scopes`` over its candidates)."""
+        candidates: Final = self._core_get_candidate_model_ids_for_route(model, team_id=team_id)
+        return frozenset(self._core_cooldown_scopes(model, candidates, team_id))
 
     def _core_team_model_has_alternatives(self, deployment_id: str) -> bool:
         """Whether a team deployment's public name has another unpaused deployment of that team."""

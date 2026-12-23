@@ -94,10 +94,12 @@ impl Candidates {
     /// returned, so the alias-resolved name a wildcard serves and not its pattern.
     /// The error an empty candidate list raises: it names the deployments the request could
     /// route to before the cooldown filter.
-    pub(crate) fn none_healthy(&self, registry: &Registry) -> Error {
+    pub(crate) fn none_healthy(&self, registry: &Registry, batch_call: bool) -> Error {
         Error::NoHealthyDeployments {
             model: self.failed_model(registry),
             request_ids: Some(self.all.iter().map(|d| d.id.clone()).collect()),
+            resolved_via_wildcard: self.kind == ResolveKind::Wildcard,
+            cooldown_scopes: crate::health::cooldown_scopes(&self.all, batch_call),
         }
     }
 
@@ -309,7 +311,7 @@ fn without_batch_only_deployments(
 }
 
 impl<H: RouterHost> Call<'_, H> {
-    fn context<'a>(
+    pub(crate) fn context<'a>(
         &'a self,
         snapshot: &'a RouterStateSnapshot,
         op: &'a Op,
@@ -479,8 +481,7 @@ impl<H: RouterHost> Call<'_, H> {
         let cooling = if resolution.kind.is_single() || all.is_empty() {
             Vec::new()
         } else {
-            let ids: Vec<String> = all.iter().map(|d| d.id.clone()).collect();
-            self.health().cooling(&ids, !skip_batch_only).await?
+            self.health().cooling(&all, !skip_batch_only).await?
         };
         // Health-check filtering runs before the cooldown filter, except for a deployment named
         // by its id and the healthy count a retry decision reads.
@@ -875,6 +876,11 @@ impl<H: RouterHost> Call<'_, H> {
         let no_deployment = || Error::NoHealthyDeployments {
             model: candidates.failed_model(&snapshot.registry),
             request_ids: None,
+            resolved_via_wildcard: candidates.kind == ResolveKind::Wildcard,
+            cooldown_scopes: crate::health::cooldown_scopes(
+                &candidates.all,
+                request.batch_api || request.batch_create,
+            ),
         };
         // A deployment named by its id is returned as is, before any strategy runs, past a
         // per-request strategy override's pre-call check.

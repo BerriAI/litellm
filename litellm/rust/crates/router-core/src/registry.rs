@@ -416,6 +416,26 @@ pub(crate) fn filled_deployment(
     Arc::new(routed)
 }
 
+/// A copy the host picked on its own (a custom strategy's deployment document), with the pattern
+/// it was filled from: the registered deployment of the same id names that pattern when its model
+/// is a wildcard the copy's model fills, so the copy's outcomes are its served model's.
+pub(crate) fn with_registered_pattern(
+    registry: &Registry,
+    picked: Arc<Deployment>,
+) -> Arc<Deployment> {
+    if picked.filled_from.is_some() || picked.params.model.contains('*') {
+        return picked;
+    }
+    match registry.deployment(&picked.id) {
+        Some(registered) if registered.params.model.contains('*') => {
+            let mut filled = Deployment::clone(&picked);
+            filled.filled_from = Some(registered.params.model.clone());
+            Arc::new(filled)
+        }
+        _ => picked,
+    }
+}
+
 /// The connection params of one deployment (`credentials(id)`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Credentials {
