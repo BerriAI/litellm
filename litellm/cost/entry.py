@@ -289,6 +289,7 @@ def _cost_request(
         ),
         (get_response_model(completion_response), request_pricing_provider),
         *(((model, request_pricing_provider),) if model is not None else ()),
+        *(((router_model_id, request_pricing_provider),) if deployment_row_cannot_price_speech else ()),
     )
     potential_model_names: Final = (
         raw_candidates if custom_pricing is True else priced_candidates_before_unpriced_rules(raw_candidates)
