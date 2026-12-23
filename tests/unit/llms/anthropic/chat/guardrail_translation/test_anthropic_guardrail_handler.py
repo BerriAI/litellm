@@ -56,6 +56,25 @@ CLAUDE_CODE_FIRST_TURN_BILLING_HEADER: Final = (
 CLAUDE_CODE_LAST_TURN_BILLING_HEADER: Final = (
     f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=human; cc_prompt_index=9999999; cc_turn_index=10000000;"
 )
+# Claude Code 2.1.357 adds the previous prompt's counters on a continued prompt and a token count on the /compact
+# sidecar request, each a plain integer (captured from its requests 2026-12-23)
+CLAUDE_CODE_CONTINUED_PROMPT_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_req=req_011CiJx9scVz5Ywi3PfDjAJK; "
+    "cc_prompt_id=ade09f80-5aa6-4bb5-a3be-a5b6ad057520; cc_turn_origin=human; cc_prompt_index=9999999; "
+    "cc_turn_index=10000000; cc_prev_msg=msg_011CiJx9snR7QsJNuqVUA1xn; cc_prev_prompt_index=9999998; "
+    "cc_prev_turn_index=9999999; cc_exact_input=true;"
+)
+CLAUDE_CODE_COMPACT_SIDECAR_BILLING_HEADER: Final = (
+    f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_req=req_011CiJx9scVz5Ywi3PfDjAJK; cc_exact_input=true; "
+    "cc_sidecar=reactive-compact; cc_expect_cached=26479;"
+)
+CLAUDE_CODE_COUNTER_FIELDS: Final = (
+    "cc_prompt_index",
+    "cc_turn_index",
+    "cc_prev_prompt_index",
+    "cc_prev_turn_index",
+    "cc_expect_cached",
+)
 HEADER_SHAPED_CLIENT_PROSE: Final = "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
 HEADER_SHAPED_UNKNOWN_CC_FIELD: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_note=the key is POISON;"
 CLAUDE_CODE_UNKNOWN_FIELD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_team={CALLER_WORD};"
@@ -3325,6 +3344,8 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             CLAUDE_CODE_PROJECT_BILLING_HEADER,
             CLAUDE_CODE_FIRST_TURN_BILLING_HEADER,
             CLAUDE_CODE_LAST_TURN_BILLING_HEADER,
+            CLAUDE_CODE_CONTINUED_PROMPT_BILLING_HEADER,
+            CLAUDE_CODE_COMPACT_SIDECAR_BILLING_HEADER,
         ],
         ids=[
             "subagent",
@@ -3338,6 +3359,8 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             "project",
             "counters-at-claude-codes-floor",
             "counters-at-claude-codes-cap",
+            "continued-prompt-at-claude-codes-cap",
+            "compact-sidecar",
         ],
     )
     async def test_claude_code_billing_header_with_optional_fields_stays_out_of_the_scan(self, billing_header: str):
@@ -3449,11 +3472,11 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         assert data["system"] == system_with(header_shaped_text.replace("POISON", "[BLOCKED]"))
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
+    @pytest.mark.parametrize("counter_field", CLAUDE_CODE_COUNTER_FIELDS)
     @pytest.mark.parametrize(
         "counter_value",
-        ["10000001", "4111111111111111", "0012345", "\u0661\u0662\u0663\u0664\u0665\u0666\u0667"],
-        ids=["past-claude-codes-cap", "card", "leading-zero", "non-ascii-digits"],
+        ["10000001", "4111111111111111", "0012345", "\u0661\u0662\u0663\u0664\u0665\u0666\u0667", "1\u0661\u0662"],
+        ids=["past-claude-codes-cap", "card", "leading-zero", "non-ascii-digits", "ascii-then-non-ascii-digits"],
     )
     async def test_billing_header_counter_claude_code_never_sends_is_scanned(self, counter_field: str, counter_value: str):
         handler: Final = AnthropicMessagesHandler()
@@ -3474,7 +3497,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         ]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
+    @pytest.mark.parametrize("counter_field", CLAUDE_CODE_COUNTER_FIELDS)
     @pytest.mark.parametrize("as_blocks", [True, False])
     @pytest.mark.parametrize("counter", ["1234567", "10000000"])
     async def test_billing_header_with_a_long_counter_is_kept_first_and_out_of_the_scan(
@@ -3507,7 +3530,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         ]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
+    @pytest.mark.parametrize("counter_field", CLAUDE_CODE_COUNTER_FIELDS)
     async def test_billing_header_counter_of_nine_digits_is_scanned(self, counter_field: str):
         nine_digits: Final = "123456789"
         data: Final = {

@@ -199,6 +199,9 @@ _CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
         "cc_turn_origin": re.compile("|".join(map(re.escape, _CLAUDE_CODE_TURN_ORIGINS))),
         "cc_prompt_index": _CLAUDE_CODE_COUNTER_RE,
         "cc_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_prev_prompt_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_prev_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_expect_cached": _CLAUDE_CODE_COUNTER_RE,
         "cc_gateway": re.compile(r"1|env"),
     }
 )
