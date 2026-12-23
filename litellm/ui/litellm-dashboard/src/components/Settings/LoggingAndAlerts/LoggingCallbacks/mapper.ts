@@ -51,17 +51,23 @@ export const webhookText = (webhook: unknown): string => {
   if (typeof webhook === "string") {
     return webhook;
   }
-  return Array.isArray(webhook) ? webhook.filter((url: unknown) => typeof url === "string").join(",") : "";
+  return Array.isArray(webhook) ? webhook.filter((url: unknown) => typeof url === "string").join(", ") : "";
+};
+
+const splitBeforeQuery = (text: string): string[] => {
+  const queryStart = text.includes("?") ? text.indexOf("?") : text.length;
+  const parts = text
+    .slice(0, queryStart)
+    .split(/,(?=https?:\/\/|os\.environ\/)/)
+    .map((url) => url.trim());
+  return [...parts.slice(0, -1), parts[parts.length - 1] + text.slice(queryStart)];
 };
 
 const toWebhook = (text: string): SlackWebhook => {
-  const trimmed = text.replace(/[\s,]+$/, "");
-  const queryStart = trimmed.includes("?") ? trimmed.indexOf("?") : trimmed.length;
-  const parts = trimmed
-    .slice(0, queryStart)
-    .split(/,\s*(?=https?:\/\/|os\.environ\/)/)
-    .map((url) => url.trim());
-  const urls = [...parts.slice(0, -1), parts[parts.length - 1] + trimmed.slice(queryStart)];
+  const urls = text
+    .replace(/[\s,]+$/, "")
+    .split(/,\s+(?=https?:\/\/|os\.environ\/)/)
+    .flatMap(splitBeforeQuery);
   return urls.length > 1 ? urls : urls[0];
 };
 

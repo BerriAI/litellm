@@ -24,6 +24,10 @@ describe("slackToPayload", () => {
       "https://example.invalid/a, https://example.invalid/b?thread=1,2",
       ["https://example.invalid/a", "https://example.invalid/b?thread=1,2"],
     ],
+    [
+      "https://example.invalid/a?thread=1, https://example.invalid/b",
+      ["https://example.invalid/a?thread=1", "https://example.invalid/b"],
+    ],
   ])("saves the webhook text %s as %j", (typed, saved) => {
     expect(
       slackToPayload(
@@ -33,6 +37,16 @@ describe("slackToPayload", () => {
       ),
     ).toEqual({ general_settings: { alert_to_webhook_url: { llm_exceptions: saved } } });
   });
+
+  it("keeps every URL of a saved list whose first URL has a query string when that row is edited", () => {
+    const saved = ["https://example.invalid/a?thread=1", "https://example.invalid/b"];
+    const { general_settings } = slackToPayload(
+      { activeAlerts: ["llm_exceptions"], llm_exceptions: `${webhookText(saved)}, https://example.invalid/c` },
+      ["llm_exceptions"],
+      { ...savedWithOneWebhook, webhooks: { llm_exceptions: saved } },
+    );
+    expect(general_settings.alert_to_webhook_url).toEqual({ llm_exceptions: [...saved, "https://example.invalid/c"] });
+  });
 });
 
 describe("webhookText", () => {
@@ -40,6 +54,10 @@ describe("webhookText", () => {
     [5, ""],
     [{ url: "https://example.invalid/a" }, ""],
     [["https://example.invalid/a", 5], "https://example.invalid/a"],
+    [
+      ["https://example.invalid/a?thread=1", "https://example.invalid/b"],
+      "https://example.invalid/a?thread=1, https://example.invalid/b",
+    ],
   ])("shows the saved webhook %j as %j", (saved, shown) => {
     expect(webhookText(saved)).toBe(shown);
   });
@@ -59,7 +77,7 @@ describe("slackToPayload with agent change alerts", () => {
     const stored = ["https://example.invalid/one", "https://example.invalid/two"];
     expect(
       slackToPayload(
-        { activeAlerts: [], agent_change_proposed: stored.join(","), agent_change_decided: "inherited" },
+        { activeAlerts: [], agent_change_proposed: stored.join(", "), agent_change_decided: "inherited" },
         agentChangeRows,
         savedWith({ agent_change_proposed: stored }, "inherited"),
       ),

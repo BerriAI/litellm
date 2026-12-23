@@ -196,7 +196,7 @@ describe("Settings", () => {
     const user = userEvent.setup();
     renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
 
-    await screen.findByDisplayValue(webhookList.join(","));
+    await screen.findByDisplayValue(webhookList.join(", "));
     await user.click(screen.getByRole("button", { name: "Save Changes" }));
 
     await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
@@ -223,7 +223,7 @@ describe("Settings", () => {
     mockGetCallbacksCall.mockResolvedValue(callbacksWithSlackWebhooks({ llm_exceptions: webhookList }));
     renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
 
-    const exceptions = await screen.findByDisplayValue(webhookList.join(","));
+    const exceptions = await screen.findByDisplayValue(webhookList.join(", "));
     fireEvent.input(exceptions, { target: { value: "https://example.invalid/a, https://example.invalid/c" } });
     fireEvent.click(screen.getByRole("button", { name: "Save Changes", exact: true }));
 
