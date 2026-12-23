@@ -48,7 +48,7 @@ def initialize_guardrail(litellm_params: LitellmParams, guardrail: Guardrail) ->
         ccr_retrieval=litellm_params.ccr_retrieval,
         gateway_turn=litellm_params.gateway_turn,
         compression_mode=litellm_params.compression_mode,
-        gateway_turn_request_fields=frozenset(litellm_params.gateway_turn_request_fields),
+        gateway_turn_request_fields=frozenset(litellm_params.gateway_turn_request_fields or ()),
     )
     litellm.logging_callback_manager.add_litellm_callback(  # pyright: ignore[reportUnknownMemberType]
         _callback

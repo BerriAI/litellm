@@ -24,14 +24,18 @@ Tests cover:
 import asyncio
 import datetime
 import json
+import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 import respx
+import yaml
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 import litellm
@@ -63,6 +67,7 @@ from litellm.types.utils import (
     CallTypes,
     GenericGuardrailAPIInputs,
 )
+from tests._master_key import MASTER_KEY
 
 FAKE_API_BASE = "https://headroom.example.com"
 FAKE_API_KEY = "test-key"
@@ -4574,12 +4579,13 @@ async def _gateway_turn_on_proxy(
     data: dict[str, object],
     returned: dict[str, object],
     model_list: list[dict[str, object]] = _PROXY_MODELS,
+    router_settings: dict[str, object] | None = None,
     **config: object,
 ) -> tuple[litellm.Router, list[dict[str, object]]]:
     from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
     from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 
-    router: Final = litellm.Router(model_list=model_list)
+    router: Final = litellm.Router(model_list=model_list, **(router_settings or {}))
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
     row_key: Final = "input" if "input" in data else "messages"
     guardrail, received = _headroom(_gateway_answer({row_key: data[row_key], **returned}), **config)
@@ -4598,7 +4604,7 @@ async def test_gateway_turn_keeps_model_and_effort_when_no_request_fields_are_al
 
     assert (data["model"], data["reasoning_effort"]) == ("gpt-5", "high")
     assert "reasoning_effort" not in received[0]
-    assert "applied_request_fields" not in _recorded_guardrail_entries(data)[0]["guardrail_response"]
+    assert "applied_request_fields" not in _recorded_guardrail_entries(data)[0]
 
 
 @pytest.mark.asyncio
@@ -4612,6 +4618,13 @@ async def test_gateway_turn_keeps_model_and_effort_when_no_request_fields_are_al
             ["gpt-5"], "gpt-5-mini", "gpt-5", {"aliases": {"gpt-5-mini": "gpt-5"}}, id="key_alias_does_not_grant_it"
         ),
         pytest.param(["all-proxy-models"], "gpt-4.1-nano", "gpt-5", {}, id="not_a_model_on_this_proxy"),
+        pytest.param(
+            ["my-gpt", "gpt-5-mini"],
+            "gpt-5-mini",
+            "gpt-5",
+            {"aliases": {"my-gpt": "gpt-5"}},
+            id="key_could_not_fall_back_to_the_requested_model",
+        ),
     ],
 )
 async def test_gateway_turn_moves_the_request_only_to_a_proxy_model_the_caller_may_call(
@@ -4628,7 +4641,7 @@ async def test_gateway_turn_moves_the_request_only_to_a_proxy_model_the_caller_m
     )
 
     assert data["model"] == sent_model
-    logged: Final = _recorded_guardrail_entries(data)[0]["guardrail_response"]
+    logged: Final = _recorded_guardrail_entries(data)[0]
     expected: Final = {"model": {"sent": "gpt-5", "applied": sent_model}} if sent_model != "gpt-5" else None
     assert logged.get("applied_request_fields") == expected
 
@@ -4910,6 +4923,321 @@ async def test_gateway_turn_keeps_the_model_when_the_guardrail_names_the_model_h
         {"model": "gpt-5-mini"},
         model="openai/gpt-5",
         gateway_turn_request_fields=frozenset({"model"}),
+    )
+
+    assert data["model"] == "gpt-5"
+
+
+def _tagged_models(tags: list[str]) -> list[dict[str, object]]:
+    return [
+        {**_PROXY_MODELS[0], "litellm_params": {**_PROXY_MODELS[0]["litellm_params"], "tags": ["prod"]}},
+        {**_PROXY_MODELS[1], "litellm_params": {**_PROXY_MODELS[1]["litellm_params"], "tags": tags}},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("returned_model_tags", "filtering_from", "sent_model"),
+    [
+        pytest.param([], "router", "gpt-5", id="returned_model_lacks_the_tag"),
+        pytest.param([], "team", "gpt-5", id="team_settings_turn_tag_filtering_on"),
+        pytest.param(["prod"], "router", "gpt-5-mini", id="returned_model_has_the_tag"),
+        pytest.param([], None, "gpt-5-mini", id="tag_filtering_off"),
+    ],
+)
+async def test_gateway_turn_keeps_the_model_when_tag_routing_would_refuse_the_returned_one(
+    monkeypatch: pytest.MonkeyPatch, returned_model_tags: list[str], filtering_from: str | None, sent_model: str
+) -> None:
+    data: Final = _routed_request(
+        ["gpt-5", "gpt-5-mini"],
+        **({"router_settings_override": {"enable_tag_filtering": True}} if filtering_from == "team" else {}),
+    )
+    data["metadata"]["tags"] = ["prod"]
+
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": "gpt-5-mini"},
+        _tagged_models(returned_model_tags),
+        router_settings={"enable_tag_filtering": filtering_from == "router"},
+        gateway_turn_request_fields=frozenset({"model"}),
+    )
+
+    assert data["model"] == sent_model
+
+
+_BACKUPS: Final = [
+    {"model_name": name, "litellm_params": {"model": f"openai/{name}", "api_key": "fake"}}
+    for name in ("backup-1", "backup-2")
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_fields", "router_fallbacks", "expected_attempts"),
+    [
+        pytest.param({}, [], [("gpt-5-mini", "low"), ("gpt-5", "high")], id="requested_model_and_effort"),
+        pytest.param(
+            {},
+            [{"gpt-5-mini": ["backup-2"]}, {"gpt-5": ["backup-1"]}],
+            [("gpt-5-mini", "low"), ("gpt-5", "high"), ("backup-1", "high")],
+            id="then_the_requested_models_own_fallbacks",
+        ),
+        pytest.param(
+            {"fallbacks": ["backup-2"]},
+            [{"gpt-5": ["backup-1"]}],
+            [("gpt-5-mini", "low"), ("gpt-5", "high"), ("backup-2", "high")],
+            id="then_the_fallbacks_the_client_sent",
+        ),
+        pytest.param(
+            {"router_settings_override": {"fallbacks": [{"gpt-5": ["backup-2"]}]}},
+            [{"gpt-5": ["backup-1"]}],
+            [("gpt-5-mini", "low"), ("gpt-5", "high"), ("backup-2", "high")],
+            id="then_the_fallbacks_of_the_team",
+        ),
+        pytest.param({"disable_fallbacks": True}, [], [("gpt-5", "high")], id="never_moves_without_fallbacks"),
+    ],
+)
+async def test_a_returned_model_that_fails_falls_back_to_the_requested_one(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    request_fields: dict[str, object],
+    router_fallbacks: list[dict[str, list[str]]],
+    expected_attempts: list[tuple[str, str]],
+) -> None:
+    from litellm.proxy.route_llm_request import route_request
+
+    attempts: Final[list[tuple[str, str]]] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        attempts.append((body["model"], body["reasoning_effort"]))
+        return httpx.Response(401, json={"error": {"message": "bad key", "type": "invalid_request_error"}})
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=refuse)
+    data: Final = _routed_request(["all-proxy-models"], reasoning_effort="high", **request_fields)
+    router, _ = await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": "gpt-5-mini", "reasoning_effort": "low"},
+        [*_PROXY_MODELS, *_BACKUPS],
+        router_settings={"fallbacks": router_fallbacks, "num_retries": 0},
+        gateway_turn_request_fields=frozenset({"model", "reasoning_effort"}),
+    )
+
+    with pytest.raises(litellm.AuthenticationError):
+        await (
+            await route_request(
+                data={**data, "allowed_openai_params": ["reasoning_effort"]},
+                llm_router=router,
+                user_model=None,
+                route_type="acompletion",
+            )
+        )
+
+    assert attempts == expected_attempts
+
+
+@pytest.mark.asyncio
+async def test_a_moved_request_falls_back_to_the_requested_model_when_the_returned_one_is_too_small(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data: Final = _routed_request(["all-proxy-models"], reasoning_effort="high")
+
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": "gpt-5-mini"},
+        router_settings={"context_window_fallbacks": [{"gpt-5-mini": ["backup-2"]}, {"gpt-5": ["backup-1"]}]},
+        gateway_turn_request_fields=frozenset({"model"}),
+    )
+
+    assert data["context_window_fallbacks"][0] == {"gpt-5-mini": [{"model": "gpt-5"}, "backup-1"]}
+    assert "content_policy_fallbacks" not in data
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_target_the_router_prints_in_errors_holds_no_prompt_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_format: Final = {"type": "json_schema", "schema": {"title": "the caller's own words"}}
+    data: Final = _routed_request(["all-proxy-models"], output_config={"effort": "high", "format": output_format})
+
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": "gpt-5-mini", "output_config": {"effort": "low"}},
+        gateway_turn_request_fields=frozenset({"model", "reasoning_effort"}),
+    )
+
+    assert data["output_config"] == {"effort": "low", "format": output_format}
+    assert data["fallbacks"] == [{"gpt-5-mini": [{"model": "gpt-5"}]}]
+
+
+@pytest.mark.parametrize(
+    ("path", "stream"),
+    [
+        pytest.param("/v1/chat/completions", False, id="chat"),
+        pytest.param("/v1/chat/completions", True, id="chat_stream"),
+        pytest.param("/v1/messages", False, id="messages"),
+        pytest.param("/v1/messages", True, id="messages_stream"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("broken_models", "answering_model"),
+    [
+        pytest.param((), "smart-small", id="returned_model_answers"),
+        pytest.param(("small",), "smart-large", id="returned_model_is_broken"),
+        pytest.param(("small", "large"), "smart-backup", id="backup_answers"),
+    ],
+)
+def test_the_response_names_the_model_that_ran_after_headroom_moves_the_request(  # noqa: PLR0913  # one proxy round trip per shape
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+    path: str,
+    stream: bool,
+    broken_models: tuple[str, ...],
+    answering_model: str,
+) -> None:
+    from litellm.proxy.proxy_server import app, cleanup_router_config_variables, initialize
+
+    rows: Final = _routed_request([])["messages"]
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        if body["model"] in broken_models:
+            return httpx.Response(401, json={"error": {"message": "bad key"}})
+        if not body.get("stream"):
+            return httpx.Response(
+                200, json=_openai_completion_payload({"role": "assistant", "content": "done"}, "stop")
+            )
+        chunk: Final = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": body["model"]}
+        deltas: Final = (({"role": "assistant", "content": "done"}, None), ({}, "stop"))
+        events: Final = (
+            {**chunk, "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]} for delta, reason in deltas
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n",
+        )
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    respx_mock.post(f"{FAKE_API_BASE}/v1/compress").mock(
+        return_value=_gateway_answer({"model": "smart-small", "messages": rows})
+    )
+    respx_mock.post("https://models.example.com/v1/chat/completions").mock(side_effect=answer)
+    config: Final = {
+        "general_settings": {"master_key": MASTER_KEY},
+        "model_list": [
+            {
+                "model_name": f"smart-{size}",
+                "litellm_params": {
+                    "model": f"hosted_vllm/{size}",
+                    "api_base": "https://models.example.com/v1",
+                    "api_key": "fake",
+                },
+            }
+            for size in ("large", "small", "backup")
+        ],
+        "router_settings": {"num_retries": 0, "fallbacks": [{"smart-large": ["smart-backup"]}]},
+        "guardrails": [
+            {
+                "guardrail_name": "headroom",
+                "litellm_params": {
+                    "guardrail": "headroom",
+                    "mode": "pre_call",
+                    "default_on": True,
+                    "api_base": FAKE_API_BASE,
+                    "gateway_turn": True,
+                    "gateway_turn_request_fields": ["model"],
+                },
+            }
+        ],
+    }
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    cleanup_router_config_variables()
+    asyncio.run(initialize(config=str(config_path)))
+
+    response: Final = TestClient(app).post(
+        path,
+        headers={"Authorization": f"Bearer {MASTER_KEY}"},
+        json={"model": "smart-large", "messages": rows, "max_tokens": 50, "stream": stream},
+    )
+
+    assert response.status_code == 200, response.text
+    named: Final = set(re.findall(r'"model": ?"([^"]*)"', response.text))
+    assert named == {answering_model}
+
+
+@pytest.mark.asyncio
+async def test_a_spend_log_without_prompts_keeps_the_model_and_effort_headroom_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _sanitize_guardrail_information_for_spend_logs
+
+    data: Final = _routed_request(
+        ["gpt-5", "gpt-5-mini"], output_config={"effort": "high", "format": {"title": "the caller's own words"}}
+    )
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": "gpt-5-mini", "output_config": {"effort": "low"}},
+        gateway_turn_request_fields=frozenset({"model", "reasoning_effort"}),
+    )
+
+    stored: Final = _sanitize_guardrail_information_for_spend_logs(_recorded_guardrail_entries(data), metadata={})
+
+    assert stored is not None
+    assert stored[0]["applied_request_fields"] == {
+        "model": {"sent": "gpt-5", "applied": "gpt-5-mini"},
+        "reasoning_effort": {"sent": "high", "applied": "low"},
+    }
+    assert "the caller's own words" not in json.dumps(stored, default=str)
+
+
+@pytest.mark.asyncio
+async def test_the_admin_ui_offers_gateway_turn_request_fields_as_a_multi_select() -> None:
+    from litellm.proxy.guardrails.guardrail_endpoints import get_provider_specific_params
+
+    field: Final = (await get_provider_specific_params())["headroom"]["gateway_turn_request_fields"]
+
+    assert field["type"] == "multiselect"
+    assert set(field["options"]) == {"model", "reasoning_effort"}
+    assert "default_value" not in field
+
+
+def test_only_a_headroom_guardrail_that_sets_gateway_turn_request_fields_lists_it() -> None:
+    from litellm.types.guardrails import LitellmParams
+
+    other: Final = LitellmParams(guardrail="presidio", mode="pre_call")
+    headroom: Final = LitellmParams(guardrail="headroom", mode="pre_call", gateway_turn_request_fields=["model"])
+
+    assert "gateway_turn_request_fields" not in other.model_dump(exclude_none=True)
+    assert headroom.model_dump(exclude_none=True)["gateway_turn_request_fields"] == ("model",)
+
+
+@pytest.mark.asyncio
+async def test_an_in_place_update_that_unsets_the_request_fields_leaves_the_gateway_turn_working(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.guardrails import LitellmParams
+
+    data: Final = _routed_request(["gpt-5", "gpt-5-mini"])
+    guardrail, _ = _headroom(
+        _gateway_answer({"messages": data["messages"], "model": "gpt-5-mini"}),
+        gateway_turn_request_fields=frozenset({"model"}),
+    )
+    guardrail.update_in_memory_litellm_params(
+        LitellmParams(guardrail="headroom", mode="pre_call", api_base=FAKE_API_BASE, gateway_turn=True)
+    )
+
+    await guardrail.apply_guardrail(
+        inputs=GenericGuardrailAPIInputs(structured_messages=data["messages"]), request_data=data, input_type="request"
     )
 
     assert data["model"] == "gpt-5"

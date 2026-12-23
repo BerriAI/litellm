@@ -16,6 +16,7 @@ from litellm.proxy.guardrails.guardrail_hooks.content_text import (
 from litellm.types.llms.anthropic import AnthropicOutputConfig
 from litellm.types.llms.openai import REASONING_EFFORT
 from litellm.types.proxy.guardrails.guardrail_hooks.headroom import HeadroomCompressionMode, HeadroomRequestField
+from litellm.types.utils import AppliedRequestField
 
 ROW_KEYS: Final = ("messages", "input")
 _REWRITABLE_KEYS: Final = (*ROW_KEYS, "system", "instructions", "tools", "tool_choice")
@@ -238,6 +239,26 @@ def effort_rewrites(request: Mapping[str, object], body: Mapping[str, object]) -
         if key in request
     )
     return {key: value for key, value in changed if value is not None}
+
+
+def _known_effort(key: str, value: object) -> str | None:
+    level: Final = value if isinstance(value, str) else (as_str_mapping(value) or {}).get("effort")
+    return _known_level(_EFFORT_LEVELS[key], level)
+
+
+def applied_request_fields(
+    request: Mapping[str, object], fields: Mapping[str, object]
+) -> Mapping[str, AppliedRequestField]:
+    """What a spend log keeps of the fields Headroom changed: model names and known effort levels, never the rest of
+    an effort object, whose output format can quote the caller's prompt."""
+    return {
+        "model" if key == "model" else "reasoning_effort": (
+            {"sent": str(request.get(key)), "applied": str(value)}
+            if key == "model"
+            else {"sent": _known_effort(key, request.get(key)), "applied": _known_effort(key, value)}
+        )
+        for key, value in fields.items()
+    }
 
 
 def extra_headers_with_beta(existing: object, beta: str | None) -> Mapping[str, object] | None:

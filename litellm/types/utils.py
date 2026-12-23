@@ -3811,8 +3811,14 @@ AUDIT_GUARDRAIL_FIELDS: Final[frozenset[str]] = frozenset(
         "guardrail_cost",
         "guardrail_cost_by_unit",
         "guardrail_cost_in_spend",
+        "applied_request_fields",
     }
 )
+
+
+class AppliedRequestField(TypedDict):
+    sent: ReadOnly[str | None]
+    applied: ReadOnly[str | None]
 
 
 class StandardLoggingGuardrailInformation(TypedDict, total=False):
@@ -3901,6 +3907,11 @@ class StandardLoggingGuardrailInformation(TypedDict, total=False):
     (cost counts against spend, the Bedrock behavior); False reports the cost on
     logs, OTEL spans, and the UI while every spend and budget total ignores it."""
 
+    applied_request_fields: ReadOnly[Mapping[str, AppliedRequestField]]
+    """Request fields this guardrail changed, as sent and as applied (a model name or an effort
+    level, never prompt text). A sibling of guardrail_response so spend logs keep it when
+    prompts are not stored."""
+
 
 class EvalVerdict(TypedDict, total=False):
     criterion_name: str
@@ -3948,6 +3959,7 @@ class GuardrailTracingDetail(TypedDict, total=False):
     guardrail_cost: ReadOnly[float | None]
     guardrail_cost_by_unit: ReadOnly[Mapping[str, float | None] | None]
     guardrail_cost_in_spend: ReadOnly[bool | None]
+    applied_request_fields: ReadOnly[Mapping[str, AppliedRequestField]]
 
 
 StandardLoggingPayloadStatus = Literal["success", "failure"]

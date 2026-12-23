@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, get_args
 
 from pydantic import BaseModel, Field, SecretStr
 
@@ -71,8 +71,9 @@ class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
             "`x-headroom-affinity` header LiteLLM sends."
         ),
     )
-    gateway_turn_request_fields: tuple[HeadroomRequestField, ...] = Field(
-        default=(),
+    gateway_turn_request_fields: tuple[HeadroomRequestField, ...] | None = Field(
+        default=None,
+        json_schema_extra={"ui_type": "multiselect", "options": list(get_args(HeadroomRequestField))},
         description=(
             "Off by default. Request fields the gateway turn may also change, beyond messages, system prompt and "
             "tools; any other change Headroom makes to the request is dropped. 'model' moves the request to the "
@@ -80,7 +81,10 @@ class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
             "may call within its per-model budgets and rate limits, with a request body that model accepts (such as a "
             "client `api_base`), and never when the guardrail's `model` is set; otherwise the request keeps its model. "
             "It also keeps its model when the returned model has guardrails or policies the requested one does not, "
-            "or a per-model rate limit of the caller's, and then keeps the caller's effort too. 'reasoning_effort' "
+            "or a per-model rate limit of the caller's, or lacks the tags tag routing needs, and then keeps the "
+            "caller's effort too. A request that moves falls back to the requested model if the returned one fails, so "
+            "a request with fallbacks disabled never moves, and the response names the model that ran. "
+            "'reasoning_effort' "
             "sends Headroom only the effort level the caller set (`reasoning_effort`, `reasoning.effort` or "
             "`output_config.effort`) and takes the level Headroom returns in its place, never adding one, and LiteLLM "
             "then fits it to the deployment as it does a caller's own. Spend is tracked on the model the request is "

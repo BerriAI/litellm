@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypeGuard
 
 import httpx
@@ -54,6 +55,7 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import (
     Rewritten,
     TimedOut,
     Unsupported,
+    applied_request_fields,
     carries_tool_credentials,
     client_anthropic_beta,
     compression_stats,
@@ -65,6 +67,11 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import (
     request_rewrites,
 )
 from litellm.proxy.spend_tracking.compression_savings import HEADROOM_GUARDRAIL_PROVIDER
+from litellm.router_utils.fallback_event_handlers import (
+    check_non_standard_fallback_format,
+    fallbacks_disabled_for_request,
+    get_fallback_model_group,
+)
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.integrations.custom_logger import (
@@ -80,7 +87,13 @@ from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
     HeadroomRequestContext,
     HeadroomRequestField,
 )
-from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, CallTypes, GenericGuardrailAPIInputs, GuardrailStatus
+from litellm.types.utils import (
+    TRUSTED_CALLBACK_VARS_FIELD,
+    AppliedRequestField,
+    CallTypes,
+    GenericGuardrailAPIInputs,
+    GuardrailStatus,
+)
 
 if TYPE_CHECKING:
     from litellm import Router
@@ -90,6 +103,7 @@ if TYPE_CHECKING:
     from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
     from litellm.types.proxy.policy_engine import PolicyMatchContext
 
+_FALLBACK_LISTS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 BYPASS_HEADER: Final = "x-headroom-bypass"
 _STREAM_CONVERTIBLE_CALL_TYPES: Final = frozenset(
     (CallTypes.completion, CallTypes.acompletion, CallTypes.responses, CallTypes.aresponses)
@@ -456,6 +470,7 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
     from litellm.llms.anthropic.messages.caller_model_checks import caller_model_verdict
     from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
     from litellm.proxy.auth.auth_utils import is_request_body_safe
+    from litellm.proxy.auth.fallback_model_access import is_model_authorized_for_token
     from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
     from litellm.proxy.hooks.parallel_request_limiter_v3 import caller_has_model_rate_limits
     from litellm.proxy.proxy_server import current_general_settings, llm_router, proxy_logging_obj
@@ -463,13 +478,23 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
     auth: Final = request_user_api_key_auth(request_data)
     if llm_router is None or not isinstance(auth, UserAPIKeyAuth):
         return False
-    if not llm_router.registry().deployments(model, source="for_request", request=request_data):
+    requested: Final = request_data.get("model")
+    if not isinstance(requested, str) or not await is_model_authorized_for_token(
+        model=requested, valid_token=auth, llm_router=llm_router
+    ):
+        verbose_proxy_logger.debug("Headroom: keeping %s; the caller could not fall back to it by name", requested)
+        return False
+    deployments: Final = llm_router.registry().deployments(model, source="for_request", request=request_data)
+    if not deployments:
         verbose_proxy_logger.debug("Headroom: keeping the requested model; %s is not a model on this proxy", model)
         return False
     if _model_guardrails_change(request_data, model, llm_router):
         verbose_proxy_logger.debug("Headroom: keeping the requested model; %s has guardrails this request lacks", model)
         return False
     try:
+        if not await _tags_reach(request_data, model, llm_router, deployments):
+            verbose_proxy_logger.debug("Headroom: keeping the requested model; %s lacks this request's tags", model)
+            return False
         if _model_adds_policies(request_data, model, auth):
             verbose_proxy_logger.debug("Headroom: keeping the requested model; %s adds policy guardrails", model)
             return False
@@ -498,6 +523,74 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
     if verdict != "allowed":
         verbose_proxy_logger.debug("Headroom: keeping the requested model; %s is %s for this caller", model, verdict)
     return verdict == "allowed"
+
+
+def _with_router_settings(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    """``request_data`` as the router will get it, with the key's or team's router settings merged in."""
+    from litellm.proxy.route_llm_request import router_settings_override_updates
+
+    sent: Final = {key: value for key, value in request_data.items() if key != "enable_tag_filtering"}
+    return {**sent, **router_settings_override_updates(sent)}
+
+
+async def _tags_reach(
+    request_data: Mapping[str, object], model: str, llm_router: Router, deployments: Sequence[Mapping[str, object]]
+) -> bool:
+    """Whether tag routing would send this request to any of ``model``'s deployments."""
+    from litellm.router_api import RoutingContext
+    from litellm.router_strategy.tag_based_routing import (
+        get_deployments_for_tag,
+        get_tag_metadata_variable_name_from_kwargs,
+    )
+
+    field: Final = get_tag_metadata_variable_name_from_kwargs(request_data)
+    metadata: Final = as_str_mapping(request_data.get(field)) or {}
+    try:
+        reached: Final = await get_deployments_for_tag(
+            ctx=RoutingContext(llm_router),
+            model=model,
+            healthy_deployments=deployments,  # pyright: ignore[reportArgumentType]  # deployment dicts
+            request_kwargs={**_with_router_settings(request_data), field: {**metadata}},  # pyright: ignore[reportArgumentType]  # the request kwargs
+            metadata_variable_name=field,
+            request_deployments=deployments,  # pyright: ignore[reportArgumentType]  # deployment dicts
+        )
+    except ValueError:
+        return False
+    return bool(reached)
+
+
+def _only_effort(value: object) -> bool:
+    fields: Final = as_str_mapping(value)
+    return fields is None or fields.keys() <= {"effort"}
+
+
+def _fallbacks_to_requested(
+    request_data: Mapping[str, object], returned: str, rewritten: Mapping[str, object]
+) -> Mapping[str, object]:
+    """The request's fallback settings once it moves to ``returned``: first the requested model, then the fallbacks
+    the requested model has, so a returned model that is down or too small costs the caller nothing.
+
+    The requested model runs with the caller's own effort, except an effort object that also holds an output format:
+    the router prints fallback targets in its errors, and a format is prompt text.
+    """
+    from litellm.proxy.proxy_server import llm_router
+
+    requested: Final = {key: request_data[key] for key in rewritten if _only_effort(request_data[key])}
+    settings: Final = llm_router.settings() if llm_router is not None else None
+    overridden: Final = _with_router_settings(request_data)
+
+    def rewritten_list(name: str) -> tuple[str, Sequence[object]] | None:
+        current: Final = overridden.get(name, getattr(settings, name, None))
+        configured: Final = current if _is_object_list(current) else []
+        if not configured and name != "fallbacks":
+            return None
+        if check_non_standard_fallback_format(configured):
+            return name, [{returned: [requested, *configured]}]
+        chain, _ = get_fallback_model_group(configured, str(request_data["model"]))  # pyright: ignore[reportArgumentType]  # the fallbacks config shape
+        others: Final = (entry for entry in configured if returned not in (as_str_mapping(entry) or {}))
+        return name, [{returned: [requested, *(chain or ())]}, *others]
+
+    return dict(filter(None, map(rewritten_list, _FALLBACK_LISTS)))
 
 
 def _fields_the_caller_sent(request_data: Mapping[str, object]) -> Mapping[str, object]:
@@ -812,8 +905,9 @@ class HeadroomGuardrail(CustomGuardrail):
         return httpx.Timeout(timeout=seconds, connect=min(seconds, HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS))
 
     def update_in_memory_litellm_params(self, litellm_params: LitellmParams) -> None:
-        """Re-resolve the timeout, which the base implementation would otherwise null out."""
+        """Re-resolve the settings whose unset value the base implementation would otherwise copy over as None."""
         super().update_in_memory_litellm_params(litellm_params)
+        self.gateway_turn_request_fields = frozenset(litellm_params.gateway_turn_request_fields or ())
         self.timeout = self._resolve_timeout(litellm_params.timeout)
 
     def _handle_compress_failure(
@@ -1045,20 +1139,29 @@ class HeadroomGuardrail(CustomGuardrail):
                 rewrites, dropped = request_rewrites(payload, body)
                 fields: Final = await self._request_field_rewrites(request_data, payload, body)
                 extra_headers: Final = extra_headers_with_beta(request_data.get("extra_headers"), anthropic_beta)
-                applied: Final = {
-                    key: {"sent": request_data.get(key), "applied": value} for key, value in fields.items()
-                }
+                applied: Final = applied_request_fields(request_data, fields)
+                fallbacks: Final = (
+                    _fallbacks_to_requested(request_data, moved_to, fields)
+                    if isinstance(moved_to := fields.get("model"), str)
+                    else {}
+                )
                 for key in dropped:
                     _ = request_data.pop(key, None)
                 request_data.update(
-                    {**rewrites, **fields, **({"extra_headers": extra_headers} if extra_headers else {})}
+                    {
+                        **rewrites,
+                        **fields,
+                        **({"extra_headers": extra_headers} if extra_headers else {}),
+                        **fallbacks,
+                    }
                 )
                 self._record_outcome(
                     request_data,
                     "success",
-                    {**stats, **({"applied_request_fields": applied} if applied else {})},
+                    stats,
                     start_time,
                     end_time,
+                    applied,
                 )
                 return GenericGuardrailAPIInputs(structured_messages=inputs["structured_messages"])
 
@@ -1076,7 +1179,11 @@ class HeadroomGuardrail(CustomGuardrail):
             or returned in (payload.get("model"), request_data.get("model"))
         ):
             return efforts
-        movable: Final = self.headroom_model is None and await _caller_may_use(request_data, returned)
+        movable: Final = (
+            self.headroom_model is None
+            and not fallbacks_disabled_for_request(request_data)
+            and await _caller_may_use(request_data, returned)
+        )
         return {**efforts, "model": returned} if movable else {}
 
     def _after_failed_gateway_turn(
@@ -1111,6 +1218,7 @@ class HeadroomGuardrail(CustomGuardrail):
         response: Mapping[str, object],
         start_time: float,
         end_time: float,
+        applied: Mapping[str, AppliedRequestField] = MappingProxyType({}),
     ) -> None:
         from litellm.proxy.common_utils.callback_utils import (
             add_guardrail_to_applied_guardrails_header,
@@ -1124,6 +1232,7 @@ class HeadroomGuardrail(CustomGuardrail):
             start_time=start_time,
             end_time=end_time,
             duration=end_time - start_time,
+            tracing_detail={"applied_request_fields": applied} if applied else None,
         )
         add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
 

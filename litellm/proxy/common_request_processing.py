@@ -2840,6 +2840,38 @@ def _override_openai_response_model(
     return _restamp_response_model(response_obj=response_obj, requested_model=requested_model, log_context=log_context)
 
 
+def _model_move(request_data: Mapping[str, object]) -> tuple[str, str] | None:
+    """The model group the request was sent to and the one a guardrail moved it to, when one did."""
+    entries: Final = chain.from_iterable(
+        guardrail_entries(bucket.get("standard_logging_guardrail_information"))
+        for bucket in _request_metadata_buckets(request_data)
+    )
+    applied: Final = (object_mapping((object_mapping(entry) or {}).get("applied_request_fields")) for entry in entries)
+    moves: Final = tuple(move for fields in applied if fields and (move := object_mapping(fields.get("model"))))
+    if not moves:
+        return None
+    sent, moved_to = moves[0].get("sent"), moves[-1].get("applied")
+    return (sent, moved_to) if isinstance(sent, str) and isinstance(moved_to, str) else None
+
+
+def _served_group(response_headers: object) -> str | None:
+    group: Final = (object_mapping(response_headers) or {}).get("x-litellm-model-group")
+    return group if isinstance(group, str) else None
+
+
+def _model_name_for_client(
+    request_data: Mapping[str, object], requested_model: str | None, response_headers: object
+) -> str | None:
+    """The model name a response reports: the client's own, or, once a guardrail moved the request, the model group
+    that answered unless that is the one the request was sent to."""
+    move: Final = _model_move(request_data)
+    if move is None:
+        return requested_model
+    sent, moved_to = move
+    served_group: Final = _served_group(response_headers) or moved_to
+    return requested_model if served_group == sent else served_group
+
+
 def _routed_model(data: Mapping[str, object]) -> str | None:
     model: Final = data.get("model")
     return model if isinstance(model, str) else None
@@ -4905,6 +4937,9 @@ class ProxyBaseLLMRequestProcessing:
                 hidden_params.get("fastest_response_batch_completion", None),
                 hidden_params.get("additional_headers", {}) or {},
             )
+            client_model_name: Final = _model_name_for_client(
+                self.data, requested_model_from_client, additional_headers
+            )
 
             # Post Call Processing
             if llm_router is not None:
@@ -4957,8 +4992,8 @@ class ProxyBaseLLMRequestProcessing:
                 # streaming generators. Pre-call processing can rewrite `self.data["model"]` for
                 # aliasing/routing, but the OpenAI-compatible response `model` field should reflect
                 # what the client sent.
-                if requested_model_from_client:
-                    self.data["_litellm_client_requested_model"] = requested_model_from_client
+                if client_model_name:
+                    self.data["_litellm_client_requested_model"] = client_model_name
 
                 if _post_call_guardrails_active:
                     self._arm_deferred_stream_dispatch(
@@ -5063,9 +5098,7 @@ class ProxyBaseLLMRequestProcessing:
                             proxy_logging_obj=proxy_logging_obj,
                             request=request,
                             restamp_model=(
-                                None
-                                if should_return_raw_model_name(self.data, general_settings)
-                                else requested_model_from_client
+                                None if should_return_raw_model_name(self.data, general_settings) else client_model_name
                             ),
                             keepalive_ping_interval_seconds=litellm.anthropic_sse_ping_interval_seconds,
                         )
@@ -5229,7 +5262,7 @@ class ProxyBaseLLMRequestProcessing:
 
         # Always return the client-requested model name (not provider-prefixed internal identifiers)
         # for OpenAI-compatible responses.
-        response_model: Final = requested_model_from_client or path_model_for_response
+        response_model: Final = client_model_name or path_model_for_response
         if response_model:
             response = _override_openai_response_model(  # rebind-ok: a frozen response comes back as a copy
                 response_obj=response,
@@ -5241,7 +5274,11 @@ class ProxyBaseLLMRequestProcessing:
                     if general_settings.get("return_raw_model_name") is True
                     else None
                 ),
-                routed_model=_routed_model(self.data),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+                routed_model=(
+                    _routed_model(self.data)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+                    if _model_move(self.data) is None  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+                    else _served_group(additional_headers)
+                ),
             )
 
         fastapi_response.headers.update(_bridged_provider_headers(response, logging_obj))
