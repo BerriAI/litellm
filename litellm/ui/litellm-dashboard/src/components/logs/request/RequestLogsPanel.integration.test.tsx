@@ -985,6 +985,40 @@ describe("RequestLogsPanel", () => {
       expect(urlParams().get("end_time")).toBe("2026-12-20T23:59:59Z");
     });
 
+    it("normalizes browser-local custom date ranges to ISO instants in the URL and restores them on reload", async () => {
+      const user = userEvent.setup();
+      respondWith([]);
+      const { unmount } = renderPanel();
+
+      await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalled());
+      await user.click(screen.getByRole("button", { name: /Last 24 Hours/i }));
+      await user.click(screen.getByRole("button", { name: "Custom Range" }));
+
+      const startInput = screen.getByLabelText(/Start Time/i);
+      const endInput = screen.getByLabelText(/End Time/i);
+      fireEvent.change(startInput, { target: { value: "2026-12-20T09:00" } });
+      fireEvent.change(endInput, { target: { value: "2026-12-20T17:30" } });
+
+      const expectedStart = new Date("2026-12-20T09:00").toISOString().replace(/\.000Z$/, "Z");
+      const expectedEnd = new Date("2026-12-20T17:30").toISOString().replace(/\.000Z$/, "Z");
+
+      await waitFor(() => {
+        expect(urlParams().get("start_time")).toBe(expectedStart);
+        expect(urlParams().get("end_time")).toBe(expectedEnd);
+      });
+
+      const savedQuery = `?${urlParams().toString()}`;
+      unmount();
+      vi.mocked(uiSpendLogsCall).mockClear();
+
+      renderPanel(savedQuery);
+
+      await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalled());
+      const restoredCall = lastCall();
+      expect(restoredCall?.start_date).toBe(expectedStart.slice(0, 19).replace("T", " "));
+      expect(restoredCall?.end_date).toBe(expectedEnd.slice(0, 19).replace("T", " "));
+    });
+
     it("ignores invalid status and reversed time window params", async () => {
       respondWith([]);
       renderPanel(
