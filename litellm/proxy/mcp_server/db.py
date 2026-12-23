@@ -872,6 +872,21 @@ async def get_mcp_catalog_revision(prisma_client: PrismaClient) -> int | None:
     return int(row.reload_revision or 0)
 
 
+async def _replace_under_lock(
+    prisma_client: PrismaClient,
+    server_id: str,
+    data: "prisma_db_types.LiteLLM_MCPServerTableUpdateInput",
+) -> "tuple[prisma_db_models.LiteLLM_MCPServerTable | None, prisma_db_models.LiteLLM_MCPServerTable | None]":
+    """The row this write replaced, read under its lock, and the row it wrote."""
+    where: Final = {"server_id": server_id}
+    async with _conditional_write_transaction(prisma_client) as tx:
+        await _lock_mcp_server(tx, server_id)
+        replaced: Final = await tx.litellm_mcpservertable.find_unique(where=where)
+        row: Final = await tx.litellm_mcpservertable.update(where=where, data=data)
+    await publish_config_change_for_object_type(MCPServerRepository.table_name)
+    return replaced, row
+
+
 async def _db_update_mcp_server_row(
     prisma_client: PrismaClient,
     server_id: str,
@@ -879,16 +894,11 @@ async def _db_update_mcp_server_row(
     audit: ServerChange | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable":
     """With ``audit``, the replaced row is read under its lock, so it is what this write changed."""
-    replaced: prisma_db_models.LiteLLM_MCPServerTable | None = None  # rebind-ok: read under the lock
-    where: Final = {"server_id": server_id}
-    if audit is None:
-        row = await _mcp_server_table_actions(prisma_client).update(where=where, data=data)  # rebind-ok: one branch
-    else:
-        async with _conditional_write_transaction(prisma_client) as tx:
-            await _lock_mcp_server(tx, server_id)
-            replaced = await tx.litellm_mcpservertable.find_unique(where=where)  # rebind-ok: see declaration
-            row = await tx.litellm_mcpservertable.update(where=where, data=data)  # rebind-ok: one branch
-        await publish_config_change_for_object_type(MCPServerRepository.table_name)
+    replaced, row = (
+        (None, await _mcp_server_table_actions(prisma_client).update(where={"server_id": server_id}, data=data))
+        if audit is None
+        else await _replace_under_lock(prisma_client, server_id, data)
+    )
     if row is None:
         raise ValueError(f"MCP server not found, passed server_id={server_id}")
     _report_change(audit, server_id, replaced, row)

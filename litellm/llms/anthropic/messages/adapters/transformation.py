@@ -1045,7 +1045,6 @@ class LiteLLMAnthropicMessagesAdapter:
             case "auto":
                 return "auto"
             case "tool":
-                # Truncate tool name if it exceeds OpenAI's 64-char limit
                 truncated_name: Final = truncate_tool_name(tool_choice.get("name", ""))
                 tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
                 return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)

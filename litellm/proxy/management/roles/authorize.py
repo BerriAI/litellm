@@ -197,7 +197,11 @@ def require(caller: UserAPIKeyAuth, needs: Needs) -> None:
         if not missing:
             return
         names: Final = ", ".join(sorted(permission.value for permission in missing))
-        refusal = f"Your roles do not include this. Missing: {names}"  # rebind-ok: one refusal per branch
-    else:
-        refusal = "Only a proxy admin can do this. No role includes it."  # rebind-ok: one refusal per branch
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={"error": refusal})
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": f"Your roles do not include this. Missing: {names}"},
+        )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"error": "Only a proxy admin can do this. No role includes it."},
+    )

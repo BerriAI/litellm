@@ -2068,12 +2068,11 @@ if MCP_AVAILABLE:
                 await _authorize_view(
                     ResolvedMCPServer(table=server, runtime=None, source="db"), caller, server.server_id
                 )
-                today = True  # rebind-ok: one outcome per branch
             except HTTPException:
                 if not by_role:
                     return {}
-                today = False  # rebind-ok: one outcome per branch
-            return _shown_to(_redact_mcp_credentials(server), caller, by_role=by_role, today=today).mcp_info or {}
+                return _shown_to(_redact_mcp_credentials(server), caller, by_role=by_role, today=False).mcp_info or {}
+            return _shown_to(_redact_mcp_credentials(server), caller, by_role=by_role, today=True).mcp_info or {}
 
     async def _server_seen_by_role(
         server: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth, include_reachability: bool
