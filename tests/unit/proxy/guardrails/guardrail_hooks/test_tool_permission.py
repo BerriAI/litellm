@@ -1504,6 +1504,39 @@ class TestToolPermissionGuardrail:
 
         assert result.choices[0].message.provider_specific_fields["server_tool_calls"] == []
 
+    @pytest.mark.asyncio
+    async def test_rewrite_mode_keeps_a_client_function_named_like_a_code_execution_call(self):
+        rewriting: Final = ToolPermissionGuardrail(
+            guardrail_name="deny-code-execution",
+            rules=[{"id": "deny_code_execution", "tool_name": r"^code_execution$", "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action="rewrite",
+            event_hook=GuardrailEventHooks.post_call,
+            default_on=True,
+        )
+        client_call: Final = {
+            "id": "toolu_01Client",
+            "type": "function",
+            "function": {"name": "bash_code_execution", "arguments": '{"command": "echo hi"}'},
+        }
+        response: Final = ModelResponse(
+            choices=[Choices(finish_reason="tool_calls", message={"content": None, "tool_calls": [client_call]})]
+        )
+        data: Final = {
+            "model": "claude-opus-5-6",
+            "messages": [{"role": "user", "content": "Run echo hi."}],
+            "tools": [
+                {"type": "code_execution_20250825", "name": "code_execution"},
+                {"type": "function", "function": {"name": "bash_code_execution", "parameters": {"type": "object"}}},
+            ],
+        }
+
+        result: Final = await rewriting.async_post_call_success_hook(
+            data=data, user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+        assert [call.id for call in result.choices[0].message.tool_calls] == ["toolu_01Client"]
+
     @staticmethod
     def _code_execution_reply(call_name: str, command: str) -> tuple[dict, ModelResponse]:
         server_call: Final = {
@@ -2556,6 +2589,35 @@ class TestToolPermissionGuardrailAnthropicMessages:
             await self._run_pre_call(guardrail, self._code_execution_request("code_execution_20250825"), "acompletion")
 
         assert excinfo.value.detail["detection_message"] == "Tool 'bash_code_execution' denied by rule 'deny_bash'"
+
+    def _skills_request(self) -> dict[str, object]:
+        return {
+            **self._code_execution_request("code_execution_20250825"),
+            "container": {"skills": [{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}]},
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_name", [r"^bash_code_execution$", r"^code_execution$"], ids=["call", "declared"])
+    async def test_pre_call_rewrite_rejects_skills_that_would_lose_their_code_execution_tool(
+        self, tool_name: str
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny_code", "tool_name": tool_name, "decision": "deny"}], "rewrite")
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, self._skills_request(), "anthropic_messages")
+
+        assert excinfo.value.status_code == 400
+        assert "'deny_code'" in excinfo.value.detail["detection_message"]
+
+    @pytest.mark.asyncio
+    async def test_pre_call_rewrite_keeps_skills_when_only_another_tool_is_denied(self) -> None:
+        guardrail = self._pre_call(
+            [{"id": "deny_weather", "tool_name": r"^get_weather$", "decision": "deny"}], "rewrite"
+        )
+
+        result = await self._run_pre_call(guardrail, self._skills_request(), "anthropic_messages")
+
+        assert result["tools"] == [{"type": "code_execution_20250825", "name": "code_execution"}]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
