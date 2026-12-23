@@ -3648,7 +3648,7 @@ async def test_bucket_config_reload_leaves_jwt_auth_off_until_a_restart_can_appl
 
 @pytest.mark.parametrize(
     ("master_key", "jwt_auth_after_reload", "restart_warnings"),
-    [("sk-luna-master-key", None, 0), (None, True, 1)],
+    [(MASTER_KEY, None, 0), (None, True, 1)],
     ids=["turns off at once behind a master key", "stays on when it is the only auth configured"],
 )
 @pytest.mark.asyncio
@@ -3672,6 +3672,34 @@ async def test_bucket_config_reload_that_removes_jwt_auth_turns_it_off_unless_th
     in_use: Final = proxy_server.general_settings
     assert (in_use.get("enable_jwt_auth"), in_use.get("max_request_size_mb")) == (jwt_auth_after_reload, 20)
     assert len(_reload_warnings(caplog, "proxy restart")) == restart_warnings
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_that_turns_jwt_auth_back_on_leaves_it_off_until_a_restart(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy import proxy_server
+
+    jwt_on: Final = {**_LUNA_V1, "general_settings": {"enable_jwt_auth": True}}
+    bucket: Final = _FakeBucket(jwt_on)
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    bucket.config = _LUNA_V1
+    await proxy_config.reload_bucket_config_models()
+    bucket.config = {
+        **_LUNA_V1,
+        "general_settings": {
+            "enable_jwt_auth": True,
+            "litellm_jwtauth": {"user_allowed_email_domain": "luna.example"},
+        },
+    }
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    assert proxy_server.general_settings.get("enable_jwt_auth") is None
+    (needing_restart,) = _reload_warnings(caplog, "proxy restart")
+    assert "['general_settings.enable_jwt_auth', 'general_settings.litellm_jwtauth']" in needing_restart
 
 
 @pytest.mark.asyncio
