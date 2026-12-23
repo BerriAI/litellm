@@ -892,7 +892,9 @@ def test_sampling_inside_a_tool_call_keeps_the_keys_remaining_gauges(
     sampled: Final = metered_rig.sample(key, "count me")
     assert _sampled(sampled), sampled.text
     after_sampling: Final = eventually(
-        lambda: _remaining(metered_rig, key), lambda gauges: gauges != after_chat, seconds=30
+        lambda: _remaining(metered_rig, key),
+        lambda gauges: all(gauges[name] != after_chat[name] for name in after_chat),
+        seconds=30,
     )
     assert after_sampling[REMAINING_REQUESTS_GAUGE] == KEY_RPM - 2, after_sampling
     assert after_sampling[REMAINING_TOKENS_GAUGE] < after_chat[REMAINING_TOKENS_GAUGE], after_sampling
