@@ -11614,18 +11614,10 @@ def get_openapi_url() -> str | None:
 _get_openapi_url: Final = get_openapi_url
 
 
-def _recreate_writer_on_read_only_transaction(prisma_client: "PrismaClient | None") -> None:
+def recreate_writer_on_read_only_transaction(prisma_client: "PrismaClient | None") -> None:
     if prisma_client is None:
         return
     asyncio.create_task(prisma_client.recreate_read_only_writer(reason="postgres_read_only_transaction"))
-
-
-def _caused_by_read_only_transaction(error: object) -> bool:
-    return (
-        isinstance(error, BaseException)
-        and isinstance(error.__cause__, Exception)
-        and PrismaDBExceptionHandler.is_read_only_transaction_error(error.__cause__)
-    )
 
 
 def _client_message(e: Exception) -> str:
@@ -11638,10 +11630,10 @@ def handle_exception_on_proxy(e: Exception, litellm_call_id: str | None = None) 
     Returns an Exception as ProxyException, this ensures all exceptions are OpenAI API compatible
     """
     verbose_proxy_logger.exception("Exception: %s", e)
-    if PrismaDBExceptionHandler.is_read_only_transaction_error(e) or _caused_by_read_only_transaction(e):
+    if PrismaDBExceptionHandler.is_read_only_transaction_error(e):
         from litellm.proxy.proxy_server import prisma_client
 
-        _recreate_writer_on_read_only_transaction(prisma_client)
+        recreate_writer_on_read_only_transaction(prisma_client)
 
     if isinstance(e, ProxyException):
         return with_litellm_call_id(e, litellm_call_id)

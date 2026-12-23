@@ -6004,14 +6004,20 @@ def _two_deployment_batch_router():
     )
 
 
-def _managed_files_whose_batch_writes_fail() -> PROXY_LiteLLMManagedFiles:
+def _batch_write_error(message: str = _UNSAVED_BATCH_DB_ERROR) -> Exception:
     from prisma.errors import DataError
 
+    return DataError(data={"user_facing_error": {"message": message}})
+
+
+def _managed_files_whose_batch_writes_fail(
+    db_error: Exception | None = None, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+) -> PROXY_LiteLLMManagedFiles:
     prisma_client: Final = AsyncMock()
-    db_error: Final = DataError(data={"user_facing_error": {"message": _UNSAVED_BATCH_DB_ERROR}})
-    prisma_client.db.litellm_managedobjecttable.upsert.side_effect = db_error
-    prisma_client.db.litellm_managedobjecttable.update_many.side_effect = db_error
-    return PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=prisma_client)
+    write_error: Final = db_error or _batch_write_error()
+    prisma_client.db.litellm_managedobjecttable.upsert.side_effect = write_error
+    prisma_client.db.litellm_managedobjecttable.update_many.side_effect = write_error
+    return PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=prisma_client, sleep=sleep)
 
 
 def _created_batch(batch_id: str, hidden_params: Mapping[str, object]) -> "LiteLLMBatch":
@@ -6020,10 +6026,13 @@ def _created_batch(batch_id: str, hidden_params: Mapping[str, object]) -> "LiteL
     return batch
 
 
-def _provider_batch_cancel_route(
-    status_code: int, batch_id: str = RAW_PROVIDER_BATCH_ID, api_base: str = _OPENAI_API_BASE
-) -> respx.Route:
-    return respx.post(f"{api_base}/batches/{batch_id}/cancel").respond(
+_CANCEL_ERRORS: Final = MappingProxyType(
+    {409: "Batch state changed while cancelling, please retry", 400: "Batch cannot be cancelled"}
+)
+
+
+def _cancel_answer(status_code: int) -> httpx.Response:
+    return httpx.Response(
         status_code,
         json=(
             {
@@ -6036,9 +6045,15 @@ def _provider_batch_cancel_route(
                 "created_at": 1700000000,
             }
             if status_code == 200
-            else {"error": {"message": "Batch cannot be cancelled", "type": "invalid_request_error"}}
+            else {"error": {"message": _CANCEL_ERRORS[status_code], "type": "invalid_request_error"}}
         ),
     )
+
+
+def _provider_batch_cancel_route(
+    status_code: int, batch_id: str = RAW_PROVIDER_BATCH_ID, api_base: str = _OPENAI_API_BASE
+) -> respx.Route:
+    return respx.post(f"{api_base}/batches/{batch_id}/cancel").mock(side_effect=lambda _: _cancel_answer(status_code))
 
 
 _BATCH_CREATE_REQUEST: Final = MappingProxyType(
@@ -6051,11 +6066,12 @@ async def _create_batch_through_hook(
     batch_id: str,
     hidden_params: Mapping[str, object],
     request: Mapping[str, object] = _BATCH_CREATE_REQUEST,
+    managed_files: PROXY_LiteLLMManagedFiles | None = None,
 ) -> object:
     import litellm.proxy.proxy_server as proxy_server_module
 
     with patch.object(proxy_server_module, "llm_router", llm_router):
-        return await _managed_files_whose_batch_writes_fail().async_post_call_success_hook(
+        return await (managed_files or _managed_files_whose_batch_writes_fail()).async_post_call_success_hook(
             data=dict(request),
             user_api_key_dict=UserAPIKeyAuth(user_id="user_a", team_id="team_a"),
             response=_created_batch(batch_id, hidden_params),
@@ -6067,12 +6083,29 @@ async def _client_error_of_unsaved_batch_create(
     batch_id: str,
     hidden_params: Mapping[str, object],
     request: Mapping[str, object] = _BATCH_CREATE_REQUEST,
+    managed_files: PROXY_LiteLLMManagedFiles | None = None,
 ) -> ProxyException:
+    from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the_file_or_batch_create_may_exist
     from litellm.proxy.utils import handle_exception_on_proxy
 
     with pytest.raises(Exception, match="LiteLLM could not save the batch") as raised:
-        await _create_batch_through_hook(llm_router, batch_id, hidden_params, request)
-    return handle_exception_on_proxy(raised.value)
+        await _create_batch_through_hook(llm_router, batch_id, hidden_params, request, managed_files)
+    return with_notice_when_the_file_or_batch_create_may_exist(
+        handle_exception_on_proxy(raised.value), raised.value, "batch", object(), UserAPIKeyAuth(user_id="user_a")
+    )
+
+
+_NOT_CANCELLED_FOR_A_USER: Final = (
+    "LiteLLM could not save the batch and could not cancel it at the provider, so it may still run and bill.\n\n"
+    "The provider may already have created this batch, but LiteLLM has no record of it, "
+    "so it will not show in your batch list and you cannot cancel it here. "
+    "Ask your LiteLLM admin to look for it at the provider before you send it again, "
+    "since a second send may run it twice"
+)
+
+_MANAGED_INPUT_FILE_BATCH: Final = MappingProxyType(
+    {"unified_file_id": "managed-input-file", "model_id": _BATCH_DEPLOYMENT_ID}
+)
 
 
 @pytest.mark.asyncio
@@ -6094,10 +6127,83 @@ async def test_post_call_batch_create_cancels_the_provider_batch_when_its_row_ca
     client_error: Final = await _client_error_of_unsaved_batch_create(_two_deployment_batch_router(), batch_id, hidden_params)
 
     assert cancel_route.call_count == 1
-    assert (client_error.code, client_error.message) == (
+    assert (client_error.code, client_error.message, client_error.headers.get("x-should-retry")) == (
         "500",
         "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+        None,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@pytest.mark.parametrize(
+    ("cancel_answers", "expected_message"),
+    [
+        (
+            (409, 200),
+            "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+        ),
+        ((409, 409), _NOT_CANCELLED_FOR_A_USER),
+    ],
+    ids=["conflict-then-cancelled", "conflict-twice"],
+)
+@respx.mock
+async def test_post_call_batch_create_sends_the_cancel_once_more_when_the_provider_answers_a_conflict(
+    cancel_answers: tuple[int, int], expected_message: str
+):
+    pauses: Final[list[float]] = []  # mutable-ok: records the injected sleep calls
+    cancel_route: Final = respx.post(f"{_OPENAI_API_BASE}/batches/{RAW_PROVIDER_BATCH_ID}/cancel").mock(
+        side_effect=[_cancel_answer(status) for status in cancel_answers]
+    )
+
+    async def _record_pause(seconds: float) -> None:
+        pauses.append(seconds)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        _two_deployment_batch_router(),
+        RAW_PROVIDER_BATCH_ID,
+        _MANAGED_INPUT_FILE_BATCH,
+        managed_files=_managed_files_whose_batch_writes_fail(sleep=_record_pause),
+    )
+
+    assert (cancel_route.call_count, len(pauses), client_error.message) == (2, 1, expected_message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_cancelled_after_a_dropped_db_connection_does_not_warn_of_a_double_run():
+    cancel_route: Final = _provider_batch_cancel_route(200)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        _two_deployment_batch_router(),
+        RAW_PROVIDER_BATCH_ID,
+        _MANAGED_INPUT_FILE_BATCH,
+        managed_files=_managed_files_whose_batch_writes_fail(httpx.ReadTimeout("db connection dropped")),
+    )
+
+    assert (cancel_route.call_count, client_error.message, client_error.headers.get("x-should-retry")) == (
+        1,
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+        None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_on_a_read_only_database_recreates_the_db_writer():
+    _provider_batch_cancel_route(200)
+    managed_files: Final = _managed_files_whose_batch_writes_fail(
+        _batch_write_error('PostgresError { code: "25006", message: "cannot execute INSERT in a read-only transaction" }')
+    )
+
+    await _client_error_of_unsaved_batch_create(
+        _two_deployment_batch_router(), RAW_PROVIDER_BATCH_ID, _MANAGED_INPUT_FILE_BATCH, managed_files=managed_files
+    )
+    await asyncio.sleep(0)
+
+    cast(AsyncMock, managed_files.prisma_client.recreate_read_only_writer).assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -6231,10 +6337,10 @@ async def test_post_call_batch_create_says_the_batch_may_still_run_when_it_canno
         )
 
     assert cancel_route.call_count == expected_cancel_calls
-    assert (client_error.code, client_error.message) == (
+    assert (client_error.code, client_error.message, client_error.headers.get("x-should-retry")) == (
         "500",
-        "LiteLLM could not save the batch and could not cancel it at the provider, so it may still run and bill. "
-        "Ask your proxy admin to cancel it.",
+        _NOT_CANCELLED_FOR_A_USER,
+        "false",
     )
 
 

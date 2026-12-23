@@ -71,6 +71,7 @@ from litellm.llms.base_llm.managed_resources.isolation import (
     can_access_resource,
     resolve_resource_owner_id,
 )
+from litellm.llms.openai.common_utils import CreatedButNotRecorded
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES
 from litellm.llms.xai.batches.transformation import is_xai_batch_results_id
 from litellm.proxy._types import (
@@ -80,6 +81,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     sanitize_for_log,
@@ -462,17 +464,21 @@ _UNSAVED_BATCH_CANCELLED_MESSAGE: Final = (
     "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request."
 )
 _UNSAVED_BATCH_NOT_CANCELLED_MESSAGE: Final = (
-    "LiteLLM could not save the batch and could not cancel it at the provider, so it may still run and bill. "
-    "Ask your proxy admin to cancel it."
+    "LiteLLM could not save the batch and could not cancel it at the provider, so it may still run and bill."
 )
+
+
+_CANCEL_CONFLICT_STATUS: Final = 409
+_CANCEL_CONFLICT_RETRY_SECONDS: Final = 1.0
 
 
 class _UnsavedBatchError(Exception):
     status_code: Final = 500
 
-    def __init__(self, message: str, litellm_debug_info: str) -> None:
+    def __init__(self, message: str, litellm_debug_info: str, *, may_still_run: bool) -> None:
         super().__init__(message)
         self.litellm_debug_info: Final = litellm_debug_info
+        self.may_still_run: Final = may_still_run
 
 
 @dataclass(frozen=True, slots=True)
@@ -584,30 +590,51 @@ async def _cancel_model_batch(batch: _ModelBatch, data: Mapping[str, object]) ->
     return None
 
 
-async def _cancel_unsaved_batch(
+async def _send_cancel(
     batch: _UnsavedBatch, llm_router: Router | None, user_api_key_dict: UserAPIKeyAuth, data: Mapping[str, object]
 ) -> str | None:
+    match batch:
+        case _DeploymentBatch():
+            await batch.llm_router.acancel_batch(
+                model=batch.deployment_id, batch_id=batch.provider_batch_id, **_request_settings(data)
+            )
+        case _ModelBatch():
+            return await _cancel_model_batch(batch, data)
+        case _ProviderBatch():
+            await _cancel_at_provider(
+                batch.provider_batch_id,
+                batch.custom_llm_provider,
+                await _provider_credentials(llm_router, user_api_key_dict, batch.custom_llm_provider, data),
+            )
+        case _UnroutableBatch():
+            return "no deployment or provider to send the cancel to"
+        case _:
+            assert_never(batch)
+    return None
+
+
+def _provider_reports_a_conflict(error: Exception) -> bool:
+    status_code: Final[object] = getattr(error, "status_code", None)
+    return status_code == _CANCEL_CONFLICT_STATUS
+
+
+async def _cancel_unsaved_batch(
+    batch: _UnsavedBatch,
+    llm_router: Router | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    data: Mapping[str, object],
+    sleep: Callable[[float], Awaitable[None]],
+) -> str | None:
     try:
-        match batch:
-            case _DeploymentBatch():
-                await batch.llm_router.acancel_batch(
-                    model=batch.deployment_id, batch_id=batch.provider_batch_id, **_request_settings(data)
-                )
-            case _ModelBatch():
-                return await _cancel_model_batch(batch, data)
-            case _ProviderBatch():
-                await _cancel_at_provider(
-                    batch.provider_batch_id,
-                    batch.custom_llm_provider,
-                    await _provider_credentials(llm_router, user_api_key_dict, batch.custom_llm_provider, data),
-                )
-            case _UnroutableBatch():
-                return "no deployment or provider to send the cancel to"
-            case _:
-                assert_never(batch)
+        return await _send_cancel(batch, llm_router, user_api_key_dict, data)
+    except Exception as error:  # noqa: BLE001  # the 500 reports a failed cancel, never raises it over the save error
+        if not _provider_reports_a_conflict(error):
+            return str(error)
+    await sleep(_CANCEL_CONFLICT_RETRY_SECONDS)
+    try:
+        return await _send_cancel(batch, llm_router, user_api_key_dict, data)
     except Exception as error:  # noqa: BLE001  # the 500 reports a failed cancel, never raises it over the save error
         return str(error)
-    return None
 
 
 async def _unsaved_batch_error(
@@ -616,10 +643,16 @@ async def _unsaved_batch_error(
     user_api_key_dict: UserAPIKeyAuth,
     data: Mapping[str, object],
     error: Exception,
+    prisma_client: "PrismaClient | None",
+    sleep: Callable[[float], Awaitable[None]],
 ) -> _UnsavedBatchError:
+    from litellm.proxy.utils import recreate_writer_on_read_only_transaction
+
+    if PrismaDBExceptionHandler.is_read_only_transaction_error(error):
+        recreate_writer_on_read_only_transaction(prisma_client)
     llm_router: Final = _proxy_llm_router()
     batch: Final = _unsaved_batch(llm_router, provider_batch_id, response_hidden_params)
-    cancel_failure: Final = await _cancel_unsaved_batch(batch, llm_router, user_api_key_dict, data)
+    cancel_failure: Final = await _cancel_unsaved_batch(batch, llm_router, user_api_key_dict, data, sleep)
     admin_detail: Final = (
         f"LiteLLM could not save batch {sanitize_for_log(batch.provider_batch_id)} of {_unsaved_batch_owner(batch)} "
         f"after the provider created it: {sanitize_for_log(error)}. "
@@ -633,6 +666,7 @@ async def _unsaved_batch_error(
     return _UnsavedBatchError(
         _UNSAVED_BATCH_CANCELLED_MESSAGE if cancel_failure is None else _UNSAVED_BATCH_NOT_CANCELLED_MESSAGE,
         f"\n{admin_detail}",
+        may_still_run=cancel_failure is not None,
     )
 
 
@@ -2983,9 +3017,16 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             try:
                 await self._store_batch(request_metadata, user_api_key_dict, response, response_hidden_params)
             except Exception as error:
-                raise await _unsaved_batch_error(
-                    provider_batch_id, response_hidden_params, user_api_key_dict, request_data, error
-                ) from error
+                unsaved: Final = await _unsaved_batch_error(
+                    provider_batch_id,
+                    response_hidden_params,
+                    user_api_key_dict,
+                    request_data,
+                    error,
+                    self.prisma_client,
+                    self._sleep,
+                )
+                raise unsaved from (CreatedButNotRecorded() if unsaved.may_still_run else None)
 
             prom_logger = self._get_prometheus_logger()
             if prom_logger:
