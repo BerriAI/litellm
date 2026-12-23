@@ -571,6 +571,10 @@ export default function AgentPoliciesView() {
       />
 
       <AgentPolicyTabs
+        accessToken={accessToken}
+        scopeType={scopeType}
+        scopeId={normalizedScopeId}
+        reloadNonce={reloadNonce}
         activeTab={activeTab}
         onTabChange={setActiveTab}
         activeHarness={activeHarness}

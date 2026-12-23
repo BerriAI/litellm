@@ -176,6 +176,10 @@ class AgentPolicyRepository(PrismaTableRepository["prisma_models.LiteLLM_AgentPo
     table_name = "litellm_agentpolicytable"
 
 
+class AgentPolicyFetchStateRepository(PrismaTableRepository["prisma_models.LiteLLM_AgentPolicyFetchState"]):
+    table_name = "litellm_agentpolicyfetchstate"
+
+
 class SearchToolsRepository(PrismaTableRepository["prisma_models.LiteLLM_SearchToolsTable"]):
     table_name = "litellm_searchtoolstable"
 

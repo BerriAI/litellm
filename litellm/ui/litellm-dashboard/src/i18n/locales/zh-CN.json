@@ -22762,7 +22762,8 @@
     "tabs": {
       "guided": "引导式治理控制",
       "native": "原生配置（JSON）",
-      "effective": "生效策略与来源"
+      "effective": "生效策略与来源",
+      "fleet": "集群状态"
     },
     "mcp": {
       "title": "MCP 治理",
@@ -22818,6 +22819,32 @@
       "colSetBy": "设置来源",
       "colLockedBy": "锁定来源",
       "mergedJsonLabel": "合并后生效 JSON"
+    },
+    "fleet": {
+      "title": "集群发布与已拉取版本状态",
+      "description": "按虚拟密钥记录的有界拉取状态，展示哪些密钥已拉取最新的托管策略校验和。",
+      "semanticsTitle": "已拉取版本 — 非客户端强制执行证明",
+      "semanticsBody": "仅反映从 LiteLLM 拉取的最新托管配置版本；客户端在启动时和每小时刷新一次，不能证明本地操作系统已强制执行。",
+      "selectScopeHint": "请在上方选择或输入 {{scope}} ID 以查看该范围的集群拉取状态。",
+      "loadErrorTitle": "无法加载集群状态",
+      "loadErrorFallback": "加载集群状态失败",
+      "targeted": "目标总数",
+      "onLatest": "已最新",
+      "stale": "已过期",
+      "neverFetched": "从未拉取",
+      "filterAll": "全部",
+      "currentChecksum": "预期校验和：{{checksum}}",
+      "searchPlaceholder": "按密钥、用户、团队或校验和筛选...",
+      "emptyState": "没有符合当前范围和筛选条件的密钥。",
+      "colKey": "密钥 / 别名",
+      "colUser": "用户",
+      "colTeam": "团队",
+      "colChecksum": "已拉取校验和",
+      "colLastFetched": "上次拉取时间",
+      "colStatus": "状态",
+      "statusOnLatest": "已最新",
+      "statusStale": "已过期",
+      "statusNeverFetched": "从未拉取"
     }
   }
 }

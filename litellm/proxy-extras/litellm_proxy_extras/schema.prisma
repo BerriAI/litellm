@@ -1963,6 +1963,25 @@ model LiteLLM_AgentPolicyTable {
   @@index([scope_type])
 }
 
+model LiteLLM_AgentPolicyFetchState {
+  key_hash         String
+  harness          String   @default("claude_code")
+  key_alias        String?
+  user_id          String?
+  team_id          String?
+  org_id           String?
+  policy_checksum  String
+  layers_applied   String[] @default([])
+  last_status_code Int      @default(200)
+  last_fetched_at  DateTime @default(now())
+  updated_at       DateTime @default(now()) @updatedAt
+
+  @@id([key_hash, harness])
+  @@index([team_id, harness])
+  @@index([org_id, harness])
+  @@index([policy_checksum])
+}
+
 // Global tool registry - auto-discovered from LLM responses; admins set input/output policies here
 model LiteLLM_ToolTable {
   tool_id        String   @id @default(uuid())

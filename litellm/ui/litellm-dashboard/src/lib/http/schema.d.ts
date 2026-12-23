@@ -944,6 +944,59 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/agent_policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Agent Policies */
+        get: operations["list_agent_policies_agent_policies_get"];
+        /** Upsert Agent Policy */
+        put: operations["upsert_agent_policy_agent_policies_put"];
+        post?: never;
+        /** Delete Agent Policy */
+        delete: operations["delete_agent_policy_agent_policies_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agent_policies/effective": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Effective Agent Policy */
+        get: operations["get_effective_agent_policy_agent_policies_effective_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agent_policies/fleet": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Agent Policy Fleet Status */
+        get: operations["get_agent_policy_fleet_status_agent_policies_fleet_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/alerting/model-deprecations/state": {
         parameters: {
             query?: never;
@@ -29047,6 +29100,45 @@ export interface components {
             /** Models */
             models?: string[] | null;
         };
+        /** AgentPolicyDeleteResponse */
+        AgentPolicyDeleteResponse: {
+            /** Deleted */
+            deleted: boolean;
+            /** Scope Id */
+            scope_id: string;
+            /**
+             * Scope Type
+             * @enum {string}
+             */
+            scope_type: "global" | "org" | "team" | "user";
+        };
+        /** AgentPolicyListResponse */
+        AgentPolicyListResponse: {
+            /** Policies */
+            policies: components["schemas"]["StoredAgentPolicy"][];
+        };
+        /** AgentPolicyUpsertRequest */
+        AgentPolicyUpsertRequest: {
+            /** Config */
+            config?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /**
+             * Locked Keys
+             * @default []
+             */
+            locked_keys: string[];
+            /**
+             * Scope Id
+             * @default
+             */
+            scope_id: string;
+            /**
+             * Scope Type
+             * @enum {string}
+             */
+            scope_type: "global" | "org" | "team" | "user";
+        };
         /**
          * AgentProvider
          * @description Represents the service provider of an agent.
@@ -37014,6 +37106,25 @@ export interface components {
             /** Content */
             content: string;
         };
+        /** EffectiveAgentPolicyResponse */
+        EffectiveAgentPolicyResponse: {
+            /** Effective Config */
+            effective_config: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /** Harness Output */
+            harness_output?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            } | null;
+            /** Layers Applied */
+            layers_applied: string[];
+            /** Locked Keys */
+            locked_keys: string[];
+            /** Provenance */
+            provenance: {
+                [key: string]: components["schemas"]["KeyProvenance"];
+            };
+        };
         /** EffectiveCollection */
         EffectiveCollection: {
             /** Enabled */
@@ -37585,6 +37696,37 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** FleetItemStatus */
+        FleetItemStatus: {
+            /** Expected Checksum */
+            expected_checksum?: string | null;
+            /** Fetched Checksum */
+            fetched_checksum?: string | null;
+            /** Key Alias */
+            key_alias?: string | null;
+            /** Key Hash */
+            key_hash: string;
+            /** Last Fetched At */
+            last_fetched_at?: string | null;
+            /** Last Status Code */
+            last_status_code?: number | null;
+            /**
+             * Layers Applied
+             * @default []
+             */
+            layers_applied: string[];
+            /** Org Id */
+            org_id?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "on_latest" | "stale" | "never_fetched";
+            /** Team Id */
+            team_id?: string | null;
+            /** User Id */
+            user_id?: string | null;
+        };
         /** FleetModelConfig */
         FleetModelConfig: {
             /** Litellm Params */
@@ -37597,6 +37739,30 @@ export interface components {
             rpm?: number | null;
             /** Tpm */
             tpm?: number | null;
+        };
+        /** FleetStatusResponse */
+        FleetStatusResponse: {
+            /** Current Checksum */
+            current_checksum?: string | null;
+            /** Harness */
+            harness: string;
+            /** Items */
+            items: components["schemas"]["FleetItemStatus"][];
+            /** Never Fetched */
+            never_fetched: number;
+            /** On Latest */
+            on_latest: number;
+            /** Scope Id */
+            scope_id: string;
+            /**
+             * Scope Type
+             * @enum {string}
+             */
+            scope_type: "global" | "org" | "team" | "user";
+            /** Stale */
+            stale: number;
+            /** Targeted */
+            targeted: number;
         };
         /** FunctionCall */
         FunctionCall: {
@@ -39226,6 +39392,13 @@ export interface components {
         KeyMetricWithMetadata: {
             metadata?: components["schemas"]["KeyMetadata"];
             metrics: components["schemas"]["SpendMetrics"];
+        };
+        /** KeyProvenance */
+        KeyProvenance: {
+            /** Locked By */
+            locked_by?: string | null;
+            /** Set By */
+            set_by: string;
         };
         /** KeyRequest */
         KeyRequest: {
@@ -54031,6 +54204,32 @@ export interface components {
              */
             user_ids: string[];
         };
+        /** StoredAgentPolicy */
+        StoredAgentPolicy: {
+            /** Config */
+            config: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /** Created At */
+            created_at?: string | null;
+            /** Created By */
+            created_by?: string | null;
+            /** Locked Keys */
+            locked_keys: string[];
+            /** Policy Id */
+            policy_id: string;
+            /** Scope Id */
+            scope_id: string;
+            /**
+             * Scope Type
+             * @enum {string}
+             */
+            scope_type: "global" | "org" | "team" | "user";
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+        };
         /**
          * StoredLimit
          * @description One limit an admin set. ``target_id`` is None for the gateway's own.
@@ -60923,6 +61122,174 @@ export interface operations {
                 content: {
                     "application/json": Record<string, never>[];
                     "text/csv": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_agent_policies_agent_policies_get: {
+        parameters: {
+            query?: {
+                scope_type?: ("global" | "org" | "team" | "user") | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentPolicyListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upsert_agent_policy_agent_policies_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "litellm-changed-by"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentPolicyUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoredAgentPolicy"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_agent_policy_agent_policies_delete: {
+        parameters: {
+            query: {
+                scope_type: "global" | "org" | "team" | "user";
+                scope_id?: string;
+            };
+            header?: {
+                "litellm-changed-by"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentPolicyDeleteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_effective_agent_policy_agent_policies_effective_get: {
+        parameters: {
+            query?: {
+                org_id?: string | null;
+                team_id?: string | null;
+                user_id?: string | null;
+                harness?: "claude_code" | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EffectiveAgentPolicyResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_agent_policy_fleet_status_agent_policies_fleet_get: {
+        parameters: {
+            query?: {
+                scope_type?: "global" | "org" | "team" | "user";
+                scope_id?: string;
+                harness?: "claude_code";
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FleetStatusResponse"];
                 };
             };
             /** @description Validation Error */

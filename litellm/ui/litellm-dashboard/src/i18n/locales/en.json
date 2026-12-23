@@ -23173,7 +23173,8 @@
     "tabs": {
       "guided": "Guided Governance Controls",
       "native": "Native Harness Config (JSON)",
-      "effective": "Effective Policy & Provenance"
+      "effective": "Effective Policy & Provenance",
+      "fleet": "Fleet Status"
     },
     "mcp": {
       "title": "MCP Governance",
@@ -23229,6 +23230,32 @@
       "colSetBy": "Set By",
       "colLockedBy": "Locked By",
       "mergedJsonLabel": "Effective Merged JSON"
+    },
+    "fleet": {
+      "title": "Fleet Rollout & Fetched Revision Status",
+      "description": "Bounded per-key fetch telemetry showing which virtual keys have pulled the latest managed settings checksum.",
+      "semanticsTitle": "Fetched revision — not client-side enforcement",
+      "semanticsBody": "Reflects the last managed-settings revision fetched from LiteLLM; clients refresh on startup and hourly. Does not prove local OS-level enforcement.",
+      "selectScopeHint": "Enter or select a {{scope}} ID above to inspect fleet fetch status for that scope.",
+      "loadErrorTitle": "Could not load fleet status",
+      "loadErrorFallback": "Failed to fetch fleet status",
+      "targeted": "Targeted",
+      "onLatest": "On Latest",
+      "stale": "Stale",
+      "neverFetched": "Never Fetched",
+      "filterAll": "All",
+      "currentChecksum": "Expected: {{checksum}}",
+      "searchPlaceholder": "Filter by key, user, team, or checksum...",
+      "emptyState": "No keys match this scope and filter.",
+      "colKey": "Key / Alias",
+      "colUser": "User",
+      "colTeam": "Team",
+      "colChecksum": "Fetched Checksum",
+      "colLastFetched": "Last Fetched",
+      "colStatus": "Status",
+      "statusOnLatest": "On latest",
+      "statusStale": "Stale",
+      "statusNeverFetched": "Never fetched"
     }
   }
 }

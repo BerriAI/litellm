@@ -43,6 +43,7 @@
 {"path": "/agent_policies", "methods": ["GET"], "category": "management"},
 {"path": "/agent_policies", "methods": ["PUT"], "category": "management"},
 {"path": "/agent_policies/effective", "methods": ["GET"], "category": "management"},
+{"path": "/agent_policies/fleet", "methods": ["GET"], "category": "management"},
 {"path": "/alerting/model-deprecations/state", "methods": ["GET"], "category": "management"},
 {"path": "/alerting/model-deprecations/state", "methods": ["PUT"], "category": "management"},
 {"path": "/alerting/model-deprecations/tags", "methods": ["GET"], "category": "management"},

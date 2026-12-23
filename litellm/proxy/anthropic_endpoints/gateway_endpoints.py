@@ -532,9 +532,13 @@ def _log_managed_settings_fetch(
     layers_applied: tuple[str, ...],
     status_code: int,
 ) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_policies.fleet import schedule_fetch_state_write
+
     caller: Final = user_api_key_dict if isinstance(user_api_key_dict, UserAPIKeyAuth) else None
+    key_hash: Final = _safe_key_hash(caller.api_key if caller is not None else None)
     event: Final[Mapping[str, object]] = {
-        "key_hash": _safe_key_hash(caller.api_key if caller is not None else None),
+        "key_hash": key_hash,
         "key_alias": caller.key_alias if caller is not None else None,
         "user_id": caller.user_id if caller is not None else None,
         "team_id": caller.team_id if caller is not None else None,
@@ -544,6 +548,18 @@ def _log_managed_settings_fetch(
         "status_code": status_code,
     }
     verbose_proxy_logger.info("claude_code_gateway.managed_settings.fetch %s", json.dumps(event, sort_keys=True))
+    schedule_fetch_state_write(
+        proxy_server.prisma_client,
+        key_hash=key_hash,
+        harness="claude_code",
+        policy_checksum=policy_checksum,
+        layers_applied=layers_applied,
+        status_code=status_code,
+        key_alias=caller.key_alias if caller is not None else None,
+        user_id=caller.user_id if caller is not None else None,
+        team_id=caller.team_id if caller is not None else None,
+        org_id=caller.org_id if caller is not None else None,
+    )
 
 
 async def _resolve_managed_settings(
