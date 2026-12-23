@@ -888,9 +888,9 @@ def test_streamed_file_content_never_sends_the_openai_key_to_hosted_vllm(monkeyp
     ("hosted_vllm_api_base", "expected_host", "expected_authorization"),
     (
         ("https://vllm.unit-test/v1", "vllm.unit-test", "Bearer vllm-own-key"),
-        (None, "api.openai.com", "Bearer fake-api-key"),
+        (None, "api.openai.com", "Bearer openai-canary"),
     ),
-    ids=("its-own-base-gets-its-own-key", "the-openai-default-base-never-gets-its-key"),
+    ids=("its-own-base-gets-its-own-key", "the-openai-base-keeps-the-openai-key"),
 )
 def test_hosted_vllm_env_key_only_goes_to_a_hosted_vllm_base(
     monkeypatch: pytest.MonkeyPatch,
