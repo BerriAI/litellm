@@ -4795,10 +4795,18 @@ async def test_list_team_v1_org_admin_own_query_keeps_memberships_in_other_orgs(
     async def find_many(where=None, **kwargs):
         if where is None:
             return all_teams
+        if "team_id" in where:
+            return [t for t in all_teams if t.team_id in where["team_id"]["in"]]
         return [t for t in all_teams if t.organization_id in where["organization_id"]["in"]]
+
+    async def team_ids_with_member(_sql: str, member_id: str) -> list[dict[str, str]]:
+        return [
+            {"team_id": t.team_id} for t in all_teams if any(m["user_id"] == member_id for m in t.members_with_roles)
+        ]
 
     prisma_client = MagicMock()
     prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=find_many)
+    prisma_client.db.query_raw = AsyncMock(side_effect=team_ids_with_member)
 
     async def list_teams(user_id):
         teams = await _authorize_and_filter_teams(
