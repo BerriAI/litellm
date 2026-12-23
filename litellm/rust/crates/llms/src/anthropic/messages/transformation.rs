@@ -562,11 +562,33 @@ fn on_provider(betas: BetaSet, provider: BetaProvider) -> BetaSet {
     betas.iter().filter_map(|beta| beta.on(provider)).collect()
 }
 
+/// Python's `supports_resumption` drop: `resumption` and `server_timeout_minutes` need the
+/// resumption beta, so a host whose beta map has no cell for it would reject them as extra inputs.
+pub(crate) fn without_unserved_resumption(
+    request: MessagesRequest,
+    provider: BetaProvider,
+) -> MessagesRequest {
+    if AnthropicBeta::Resumption20261008.on(provider).is_some() {
+        return request;
+    }
+    MessagesRequest {
+        params: MessagesOptionalParams {
+            resumption: None,
+            server_timeout_minutes: None,
+            ..request.params
+        },
+        ..request
+    }
+}
+
 fn mapped_host_betas(params: &MessagesOptionalParams) -> BetaSet {
-    carries_safeguards(params)
-        .then_some(AnthropicBeta::DangerousToolUse20260903)
-        .into_iter()
-        .collect()
+    [
+        carries_safeguards(params).then_some(AnthropicBeta::DangerousToolUse20260903),
+        carries_resumption(params).then_some(AnthropicBeta::Resumption20261008),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn continues_message_thread(params: &MessagesOptionalParams) -> bool {
@@ -652,6 +674,10 @@ fn uses_structured_output(params: &MessagesOptionalParams) -> bool {
 
 fn carries_safeguards(params: &MessagesOptionalParams) -> bool {
     params.safeguards.is_some()
+}
+
+fn carries_resumption(params: &MessagesOptionalParams) -> bool {
+    params.resumption.is_some() || params.server_timeout_minutes.is_some()
 }
 
 /// Python's `messages_carry_output_config` reads any mapping, so a message that did not parse,
@@ -2389,6 +2415,47 @@ mod tests {
         assert_eq!(
             provider_feature_betas(&request(json!({"safeguards": safeguards})), provider),
             betas(expected)
+        );
+    }
+
+    #[rstest]
+    #[case::resumption(BetaProvider::Anthropic, json!({"resumption": {"type": "enabled"}}), &["resumption-2026-10-08"])]
+    #[case::server_timeout_minutes(BetaProvider::Anthropic, json!({"server_timeout_minutes": 30}), &["resumption-2026-10-08"])]
+    #[case::null_fields(BetaProvider::Anthropic, json!({"resumption": null, "server_timeout_minutes": null}), &[])]
+    #[case::vertex_ai_has_a_null_cell(BetaProvider::VertexAi, json!({"server_timeout_minutes": 30}), &[])]
+    #[case::bedrock_has_a_null_cell(BetaProvider::Bedrock, json!({"resumption": {"type": "enabled"}}), &[])]
+    fn resumption_fields_add_the_resumption_beta_where_the_beta_map_has_a_cell(
+        #[case] provider: BetaProvider,
+        #[case] fields: Value,
+        #[case] expected: &[&str],
+    ) {
+        assert_eq!(
+            provider_feature_betas(&request(fields), provider),
+            betas(expected)
+        );
+    }
+
+    #[rstest]
+    #[case::anthropic(
+        BetaProvider::Anthropic,
+        json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})
+    )]
+    #[case::vertex_ai(BetaProvider::VertexAi, json!({"resumption": null, "server_timeout_minutes": null}))]
+    #[case::azure_ai(BetaProvider::AzureAi, json!({"resumption": null, "server_timeout_minutes": null}))]
+    fn resumption_fields_stay_only_where_the_beta_map_has_a_cell(
+        #[case] provider: BetaProvider,
+        #[case] expected: Value,
+    ) {
+        let kept = without_unserved_resumption(
+            request(json!({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30})),
+            provider,
+        );
+        assert_eq!(
+            json!({
+                "resumption": kept.params.resumption,
+                "server_timeout_minutes": kept.params.server_timeout_minutes,
+            }),
+            expected
         );
     }
 

@@ -6563,7 +6563,7 @@ async def test_add_router_settings_from_db_config_edge_cases():
     mock_prisma_client = MagicMock()
     mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
 
-    config_data = {"router_settings": {"routing_strategy": "usage-based"}}
+    config_data = {"router_settings": {"routing_strategy": "usage-based-routing-v2"}}
 
     proxy_config.router_settings.load_yaml(config_data["router_settings"])
     await proxy_config._add_router_settings_from_db_config(
@@ -6572,7 +6572,7 @@ async def test_add_router_settings_from_db_config_edge_cases():
     )
 
     # Should use only config settings
-    mock_router.update_settings.assert_called_once_with(routing_strategy="usage-based")
+    mock_router.update_settings.assert_called_once_with(routing_strategy="usage-based-routing-v2")
     mock_router.reset_mock()
 
     # Test Case 4: Config has no router_settings
