@@ -1781,12 +1781,26 @@ def bedrock_service_tier_name(requested_tier: str) -> str:
     return _BEDROCK_SERVICE_TIER_ALIASES.get(tier, tier)
 
 
-def bedrock_service_tiers_for_model(model: str) -> tuple[str, ...]:
+def bedrock_runtime_chat_completions_service_tiers(model: str) -> tuple[str, ...]:
     priced_ultrafast: Final = any(
         entry is not None and entry.get("input_cost_per_token_ultrafast") is not None
-        for entry in _bedrock_inference_profile_entries(model)
+        for entry in _bedrock_price_map_entries(model)
     )
     return (*BEDROCK_SERVICE_TIERS, "ultrafast") if priced_ultrafast else BEDROCK_SERVICE_TIERS
+
+
+def bedrock_converse_service_tiers_for_model(model: str) -> tuple[str, ...]:
+    """The tiers Converse serves for this model, ``ultrafast`` only behind the price-map
+    ``supports_bedrock_converse_ultrafast_service_tier`` flag.
+
+    Converse serves it for GPT 6.2 Astra and answers GPT 6 Astra and GPT 6.1 Sol, which are priced for it on native
+    Chat Completions, with ``The provided service tier is not supported for this model`` (checked live on 2026-12-23).
+    """
+    serves_ultrafast: Final = any(
+        entry is not None and entry.get("supports_bedrock_converse_ultrafast_service_tier") is True
+        for entry in _bedrock_inference_profile_entries(model)
+    )
+    return (*BEDROCK_SERVICE_TIERS, "ultrafast") if serves_ultrafast else BEDROCK_SERVICE_TIERS
 
 
 def resolve_bedrock_service_tier(

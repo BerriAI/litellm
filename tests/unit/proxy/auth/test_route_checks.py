@@ -3496,6 +3496,7 @@ def test_org_admin_of_multiple_orgs_can_operate_on_both():
 from litellm.proxy.auth.auth_checks_organization import (
     add_team_org_context_to_request_body,
 )
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 
 @pytest.mark.asyncio
@@ -5752,11 +5753,11 @@ def test_internal_users_can_discover_plugins_for_add_model_but_viewers_cannot() 
 
 
 @pytest.mark.parametrize("action", ["decide", "withdraw"])
-@pytest.mark.parametrize("switch", ["true", "false"])
+@pytest.mark.parametrize("switch", [True, False])
 def test_a_viewer_learns_nothing_about_a_change_it_cannot_decide(
-    monkeypatch: pytest.MonkeyPatch, action: str, switch: str
+    monkeypatch: pytest.MonkeyPatch, action: str, switch: bool
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", switch)
+    switch_change_requests(monkeypatch, switch)
     with pytest.raises((HTTPException, ProxyException)) as refused:
         RouteChecks._check_proxy_admin_viewer_access(
             route=f"/v1/change_requests/any-id/{action}",
@@ -5764,7 +5765,7 @@ def test_a_viewer_learns_nothing_about_a_change_it_cannot_decide(
             request_data={},
             request=Request({"type": "http", "method": "POST", "path": "/", "headers": []}),
         )
-    if switch == "true":
+    if switch:
         assert isinstance(refused.value, ProxyException)
         assert (refused.value.code, refused.value.param) == ("404", "change_request")
     else:  # as for any other write a viewer may not make
@@ -5777,11 +5778,11 @@ def test_a_viewer_learns_nothing_about_a_change_it_cannot_decide(
     ["/v1/change_requests/any-id/decide", "/v1/change_requests/any-id/withdraw", "/v1/agents/any-id/rollback"],
     ids=["decide", "withdraw", "rollback"],
 )
-@pytest.mark.parametrize("switch", ["true", "false"])
+@pytest.mark.parametrize("switch", [True, False])
 def test_an_internal_viewer_learns_nothing_about_a_change_it_cannot_decide(
-    monkeypatch: pytest.MonkeyPatch, route: str, switch: str
+    monkeypatch: pytest.MonkeyPatch, route: str, switch: bool
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", switch)
+    switch_change_requests(monkeypatch, switch)
 
     def check() -> None:
         RouteChecks.non_proxy_admin_allowed_routes_check(
@@ -5793,7 +5794,7 @@ def test_an_internal_viewer_learns_nothing_about_a_change_it_cannot_decide(
             request_data={},
         )
 
-    if switch == "false":
+    if not switch:
         check()
         return
     with pytest.raises(ProxyException) as refused:

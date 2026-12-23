@@ -104,13 +104,13 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
     bedrock_converse_rejects_assistant_prefill,
+    bedrock_converse_service_tiers_for_model,
     bedrock_model_is_in_catalog,
     bedrock_model_is_unknown,
     bedrock_model_supports_regex_lookaround,
     bedrock_native_output_format,
     bedrock_native_output_is_opt_in,
     bedrock_native_output_retry_requested,
-    bedrock_service_tiers_for_model,
     bedrock_supports_tool_search,
     deployment_model_info,
     requests_output_config_format,
@@ -2035,7 +2035,7 @@ class AmazonConverseConfig(BaseConfig):
                     REQUEST_PARAMS.validate_python(request_params)["service_tier"],
                     model,
                     drop_params,
-                    bedrock_service_tiers_for_model(model),
+                    bedrock_converse_service_tiers_for_model(model),
                 ):
                     case str(tier):
                         optional_params["serviceTier"] = {"type": tier}  # rebind-ok: out-param store like siblings
