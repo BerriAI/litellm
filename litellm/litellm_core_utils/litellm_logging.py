@@ -1623,6 +1623,7 @@ class Logging(LiteLLMLoggingBaseClass):
             self.initialize_standard_callback_dynamic_params(kwargs)
         )
         self._trusted_callback_vars: tuple[tuple[str, str], ...] = get_trusted_callback_params(kwargs)
+        self._inherit_org_s3_logging(kwargs)
 
         # Process dynamic callbacks (after standard_callback_dynamic_params is initialized,
         # so team-scoped credentials are available for callback initialization)
@@ -1790,6 +1791,27 @@ class Logging(LiteLLMLoggingBaseClass):
             litellm.logging_callback_manager.get_custom_logger_key(callback)
         }
 
+    def _inherit_org_s3_logging(self, kwargs: Mapping[str, object] | None) -> None:
+        """A call made while the proxy serves an organization's request logs to that organization's S3 destination."""
+        from litellm.proxy.request_auth_context import REQUEST_AUTH
+
+        request_auth: Final = REQUEST_AUTH.get()
+        if request_auth is None or not request_auth.organization_metadata:
+            return
+        names: Final = (*(self.dynamic_success_callbacks or ()), *(self.dynamic_failure_callbacks or ()))
+        if "s3_v2" in names and any(name in S3_DESTINATION_CALLBACK_VARS for name, _ in self._trusted_callback_vars):
+            return
+        from litellm.proxy.litellm_pre_call_utils import org_s3_entry_for_nested_call
+
+        entry: Final = org_s3_entry_for_nested_call(request_auth, kwargs)
+        if entry is None:
+            return
+        self._trusted_callback_vars = (*self._trusted_callback_vars, *entry.callback_vars.params().items())
+        if entry.callback_type != "failure":
+            self.dynamic_success_callbacks = self._with_dynamic_callback(self.dynamic_success_callbacks, "s3_v2")
+        if entry.callback_type != "success":
+            self.dynamic_failure_callbacks = self._with_dynamic_callback(self.dynamic_failure_callbacks, "s3_v2")
+
     def _replace_global_s3_loggers(self, org_logger: CustomLogger) -> None:
         """Send ``org_logger`` every event the proxy-wide ``s3_v2`` logger would have written for this request."""
         from litellm.integrations.s3_v2 import S3Logger
@@ -1827,7 +1849,7 @@ class Logging(LiteLLMLoggingBaseClass):
     @staticmethod
     def _with_dynamic_callback(
         callbacks: Sequence[str | Callable[..., object] | CustomLogger] | None,
-        callback: Callable[..., object] | CustomLogger,
+        callback: str | Callable[..., object] | CustomLogger,
     ) -> list[str | Callable[..., object] | CustomLogger]:
         existing: Final = tuple(callbacks or ())
         return [*existing, *(() if callback in existing else (callback,))]

@@ -130,6 +130,7 @@ from litellm.proxy.common_utils.callback_config_validation import (
     has_invalid_logging_callback_vars,
     object_sequence,
     org_s3_logging_entry,
+    string_keyed,
 )
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
@@ -1906,6 +1907,19 @@ def _usable_org_s3_entry(user_api_key_dict: UserAPIKeyAuth) -> OrgS3LoggingEntry
         _sanitize_for_log(entry.message),
     )
     return None
+
+
+def org_s3_entry_for_nested_call(
+    request_auth: UserAPIKeyAuth, call_kwargs: Mapping[str, object] | None
+) -> OrgS3LoggingEntry | None:
+    """The S3 entry of the organization being served, or None for a call recorded under another organization."""
+    recorded: Final = tuple(
+        string_keyed((call_kwargs or {}).get(field)).get("user_api_key_auth")
+        for field in ("metadata", "litellm_metadata")
+    )
+    if any(isinstance(auth, UserAPIKeyAuth) and auth.org_id != request_auth.org_id for auth in recorded):
+        return None
+    return _usable_org_s3_entry(request_auth)
 
 
 def with_org_s3_logging(

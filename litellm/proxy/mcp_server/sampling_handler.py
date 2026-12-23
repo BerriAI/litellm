@@ -42,6 +42,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import length_of, require_attributes
+from litellm.proxy.request_auth_context import REQUEST_AUTH
 
 # Guard imports that require the mcp package
 try:
@@ -1205,6 +1206,7 @@ async def handle_sampling_create_message(
             ),
         )
 
+    _ = REQUEST_AUTH.set(user_api_key_auth)
     try:
         model: Final = _resolve_model_from_preferences(
             model_preferences=params.model_preferences,
