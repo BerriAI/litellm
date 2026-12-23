@@ -42,8 +42,10 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 async def user_api_key_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
     if api_key == os.environ["LITELLM_MASTER_KEY"]:
         return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.PROXY_ADMIN)
-    _, team_id, user_id, own_key = api_key.split(":")
-    return UserAPIKeyAuth(team_id=team_id, user_id=user_id or None, api_key=own_key or None)
+    _, team_id, user_id, own_key, own_token = api_key.split(":")
+    return UserAPIKeyAuth(
+        team_id=team_id, user_id=user_id or None, api_key=own_key or None, token=own_token or None
+    )
 """
 
 SendChat: TypeAlias = Callable[[str, str, str], httpx.Response]
@@ -70,8 +72,8 @@ class CustomAuthProxy:
     gateway: Gateway
     provider: Wire
 
-    def token(self, team_id: str, subject: str | None = None, own_key: str = "") -> str:
-        return f"custom:{team_id}:{subject or ''}:{own_key}"
+    def token(self, team_id: str, subject: str | None = None, own_key: str = "", own_token: str = "") -> str:
+        return f"custom:{team_id}:{subject or ''}:{own_key}:{own_token}"
 
 
 def _chat_completion(marker: str) -> dict[str, JsonValue]:
@@ -529,3 +531,70 @@ def test_custom_auth_callers_with_their_own_key_or_no_user_keep_their_logged_key
 
         assert with_a_key == sha256(own_key.encode()).hexdigest()
         assert without_a_user == ""
+
+
+@pytest.mark.parametrize("keyless_proxy", ["custom_auth"], indirect=True)
+def test_a_custom_auth_user_with_only_a_token_is_logged_under_the_users_session_key(
+    keyless_proxy: CustomAuthProxy,
+) -> None:
+    proxy: Final = keyless_proxy.gateway
+    with proxy.scenario() as scenario:
+        model: Final = scenario.model()
+        user: Final = scenario.user(user_role="internal_user")
+        team: Final = scenario.team(models=[model], members_with_roles=[{"role": "user", "user_id": user}])
+        own_token: Final = sha256(uuid.uuid4().bytes).hexdigest()
+
+        logged: Final = _logged_key(proxy, _chat(proxy, model, keyless_proxy.token(team, user, own_token=own_token)))
+
+        assert logged == f"jwt-session-{user}"
+
+
+@pytest.mark.parametrize("keyless_proxy", ["custom_auth"], indirect=True)
+def test_shared_rollups_keep_users_whose_session_key_and_model_join_to_the_same_text_apart(
+    keyless_proxy: CustomAuthProxy,
+) -> None:
+    proxy: Final = keyless_proxy.gateway
+    with proxy.scenario() as scenario:
+        run: Final = uuid.uuid4().hex
+        jane: Final = scenario.user(user_id=f"jane-{run}", user_role="internal_user")
+        jane_claude: Final = scenario.user(user_id=f"jane-{run}_claude", user_role="internal_user")
+        model_of: Final = {
+            jane: scenario.model(model="claude_haiku", custom_llm_provider="openai"),
+            jane_claude: scenario.model(model="haiku", custom_llm_provider="openai"),
+        }
+        team: Final = scenario.team(
+            models=list(model_of.values()), members_with_roles=[{"role": "user", "user_id": user} for user in model_of]
+        )
+
+        for user, model in tuple(model_of.items()) * 3:
+            sent = proxy.request(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": f"shared rollup {uuid.uuid4().hex}"}],
+                    "user": f"customer-{run}",
+                    "metadata": {"tags": [f"tag-{run}"]},
+                },
+                key=keyless_proxy.token(team, user),
+            )
+            assert sent.status_code == 200, sent.text
+
+        rows: Final = eventually(
+            lambda: proxy.rows(
+                """SELECT 'tag' AS rollup, api_key, model, sum(api_requests)::int AS requests
+                FROM "LiteLLM_DailyTagSpend" WHERE tag=%s GROUP BY api_key, model
+                UNION ALL
+                SELECT 'customer', api_key, model, sum(api_requests)::int
+                FROM "LiteLLM_DailyEndUserSpend" WHERE end_user_id=%s GROUP BY api_key, model""",
+                (f"tag-{run}", f"customer-{run}"),
+            ),
+            lambda found: sum(row["requests"] for row in found) == 12,
+            seconds=70,
+        )
+
+        assert {(row["rollup"], row["api_key"], row["model"]): row["requests"] for row in rows} == {
+            (rollup, f"jwt-session-{user}", model): 3
+            for rollup in ("tag", "customer")
+            for user, model in ((jane, "claude_haiku"), (jane_claude, "haiku"))
+        }

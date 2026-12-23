@@ -13063,7 +13063,7 @@ def _with_a_mapped_user_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
         ),
         pytest.param(
             _by_custom_auth(UserAPIKeyAuth(token=_VIRTUAL_KEY_HASH, user_id="alice")),
-            None,
+            "jwt-session-alice",
             id="custom_auth_user_with_only_a_token",
         ),
         pytest.param(
