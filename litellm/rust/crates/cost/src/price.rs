@@ -217,6 +217,31 @@ impl Prices {
         self.registered_text_output_from
     }
 
+    /// The row a decisions call reads, each `_decisions` price in place of the online price of the same name.
+    /// `None` for a row with no decisions price
+    pub fn for_decisions(&self) -> Option<Self> {
+        let online = |price: &Price| Price {
+            channel: Channel::Online,
+            ..price.clone()
+        };
+        let (decisions, rest): (Vec<_>, Vec<_>) = self
+            .rates
+            .iter()
+            .partition(|(price, _)| price.channel == Channel::Decisions);
+        (!decisions.is_empty()).then(|| Self {
+            rates: rest
+                .into_iter()
+                .map(|(price, rate)| (price.clone(), *rate))
+                .chain(
+                    decisions
+                        .into_iter()
+                        .map(|(price, rate)| (online(price), *rate)),
+                )
+                .collect(),
+            ..self.clone()
+        })
+    }
+
     pub fn get(&self, price: &Price) -> Option<UnitPrice> {
         self.rates.get(price).copied()
     }

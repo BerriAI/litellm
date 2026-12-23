@@ -22,6 +22,8 @@ use crate::usage::{Characters, DurationMeter, Images, Search, Tokens, Usage, Web
 )]
 pub enum PriceQuery {
     Tokens(Box<TokensQuery>),
+    /// A decisions or systemone call, a token call priced off the row's `_decisions` prices
+    Decisions(Box<TokensQuery>),
     Image(Box<crate::image::ImageQuery>),
     Speech(Box<crate::speech::SpeechQuery>),
     Transcription(Box<crate::transcription::TranscriptionQuery>),
@@ -43,6 +45,8 @@ pub enum PriceQuery {
 pub enum Kind {
     #[strum(serialize = "tokens")]
     Tokens,
+    #[strum(serialize = "decisions")]
+    Decisions,
     #[strum(serialize = "image")]
     Image,
     #[strum(serialize = "speech")]
@@ -278,6 +282,7 @@ impl PriceQuery {
     pub fn kind(&self) -> Kind {
         match self {
             Self::Tokens(_) => Kind::Tokens,
+            Self::Decisions(_) => Kind::Decisions,
             Self::Image(_) => Kind::Image,
             Self::Speech(_) => Kind::Speech,
             Self::Transcription(_) => Kind::Transcription,

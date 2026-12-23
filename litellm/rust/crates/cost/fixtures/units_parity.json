@@ -1576,6 +1576,95 @@
    "expected": {
     "total": 0.3
    }
+  },
+  {
+   "kind": "decisions",
+   "name": "decisions_rates_replace_online",
+   "row_key": "capture/decisions-tokens",
+   "row": {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_token": 1e-07,
+    "output_cost_per_token": 5e-07,
+    "cache_read_input_token_cost": 1e-08,
+    "input_cost_per_token_decisions": 3e-08,
+    "output_cost_per_token_decisions": 0.0
+   },
+   "provider": "openai",
+   "usage": {
+    "prompt_tokens": 1234,
+    "completion_tokens": 567
+   },
+   "expected": {
+    "prompt": 3.7019999999999995e-05,
+    "completion": 0.0,
+    "total": 3.7019999999999995e-05
+   }
+  },
+  {
+   "kind": "decisions",
+   "name": "request_only",
+   "row_key": "capture/request-only",
+   "row": {
+    "litellm_provider": "parallel_ai",
+    "mode": "chat",
+    "input_cost_per_query": 0.005
+   },
+   "provider": "parallel_ai",
+   "usage": {
+    "prompt_tokens": 1234,
+    "completion_tokens": 567
+   },
+   "expected": {
+    "prompt": 0.005,
+    "completion": 0.0,
+    "total": 0.005
+   }
+  },
+  {
+   "kind": "decisions",
+   "name": "request_price_over_token_rates",
+   "row_key": "capture/request-over-tokens",
+   "row": {
+    "litellm_provider": "parallel_ai",
+    "mode": "chat",
+    "input_cost_per_token": 1e-07,
+    "output_cost_per_token": 5e-07,
+    "input_cost_per_query_decisions": 0.02
+   },
+   "provider": "parallel_ai",
+   "usage": {
+    "prompt_tokens": 1234,
+    "completion_tokens": 567
+   },
+   "expected": {
+    "prompt": 0.02,
+    "completion": 0.0,
+    "total": 0.02
+   }
+  },
+  {
+   "kind": "decisions",
+   "name": "token_rates_over_online_request_price",
+   "row_key": "capture/tokens-over-request",
+   "row": {
+    "litellm_provider": "parallel_ai",
+    "mode": "chat",
+    "input_cost_per_query": 0.005,
+    "input_cost_per_token": 1e-07,
+    "output_cost_per_token": 5e-07,
+    "output_cost_per_token_decisions": 2e-07
+   },
+   "provider": "parallel_ai",
+   "usage": {
+    "prompt_tokens": 1234,
+    "completion_tokens": 567
+   },
+   "expected": {
+    "prompt": 0.0001234,
+    "completion": 0.00011339999999999999,
+    "total": 0.00023679999999999998
+   }
   }
  ]
 }

@@ -352,8 +352,15 @@ pub(crate) fn fixture_row(row: &serde_json::Value) -> TestRow {
         let factor = entry?.get(key)?.as_f64()?;
         Some((uplift, crate::money::Multiplier::new(factor)?))
     };
+    let decisions: Vec<(Meter, f64)> = fields
+        .iter()
+        .filter_map(|(key, value)| {
+            let (meter, _, _) = fixture_price(key.strip_suffix("_decisions")?)?;
+            Some((meter, value.as_f64()?))
+        })
+        .collect();
     TestRow {
-        prices: prices(&listed),
+        prices: decisions_over(prices(&listed), &decisions),
         tiers,
         adjustments: Adjustments::new(
             [
@@ -480,4 +487,26 @@ pub(crate) fn total_of(outcome: crate::receipt::PriceOutcome) -> f64 {
             panic!("expected a priced call, got {why:?}")
         }
     }
+}
+
+/// `prices` with `_decisions` prices at the standard tier and base band laid beside the online ones
+pub(crate) fn decisions_over(prices: Prices, decisions: &[(Meter, f64)]) -> Prices {
+    Prices::new(
+        prices
+            .iter()
+            .map(|(price, rate)| (price.clone(), rate))
+            .chain(decisions.iter().map(|(meter, rate)| {
+                (
+                    Price {
+                        meter: meter.clone(),
+                        channel: crate::price::Channel::Decisions,
+                        when: When::default(),
+                    },
+                    UnitPrice::new(*rate).unwrap(),
+                )
+            }))
+            .collect(),
+        None,
+        prices.billing(),
+    )
 }

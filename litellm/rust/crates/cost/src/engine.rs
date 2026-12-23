@@ -5,13 +5,14 @@ use crate::query::PriceQuery;
 use crate::receipt::{PriceOutcome, Unpriced};
 use crate::row::RowSource;
 use crate::{
-    guardrail, image, ocr, rerank, search, speech, tokens, tools, transcription, vector_store,
-    video,
+    decisions, guardrail, image, ocr, rerank, search, speech, tokens, tools, transcription,
+    vector_store, video,
 };
 
 pub fn price(source: &impl RowSource, query: &PriceQuery) -> PriceOutcome {
     match query {
         PriceQuery::Tokens(tokens) => tokens::price(source, tokens),
+        PriceQuery::Decisions(tokens) => decisions::price(source, tokens),
         PriceQuery::Image(image) => image::price(source, image),
         PriceQuery::Speech(speech) => speech::price(source, speech),
         PriceQuery::Transcription(transcription) => transcription::price(source, transcription),
@@ -187,6 +188,14 @@ mod parity {
                     })
                     .collect(),
             })),
+            "decisions" => PriceQuery::Decisions(Box::new(crate::query::TokensQuery {
+                header,
+                usage: crate::testing::usage(
+                    case["usage"]["prompt_tokens"].as_u64().unwrap(),
+                    case["usage"]["completion_tokens"].as_u64().unwrap(),
+                ),
+                requested_model: None,
+            })),
             "vector_store_search" => PriceQuery::VectorStoreSearch(Box::new(
                 crate::vector_store::VectorStoreSearchQuery { header },
             )),
@@ -279,6 +288,13 @@ mod parity {
     #[case::video_provider_reported_cost("video", "provider_reported_cost")]
     #[case::video_resolution_rate("video", "resolution_rate")]
     #[case::video_unlisted_resolution("video", "unlisted_resolution")]
+    #[case::decisions_rates_replace_online("decisions", "decisions_rates_replace_online")]
+    #[case::decisions_request_only("decisions", "request_only")]
+    #[case::decisions_request_price_over_token_rates("decisions", "request_price_over_token_rates")]
+    #[case::decisions_token_rates_over_online_request_price(
+        "decisions",
+        "token_rates_over_online_request_price"
+    )]
     #[case::video_clip("video", "clip")]
     #[case::video_clip_two_videos("video", "clip_two_videos")]
     #[case::video_clip_length_rounds_to_even("video", "clip_length_rounds_to_even")]

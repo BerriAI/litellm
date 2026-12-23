@@ -148,7 +148,7 @@ pub(crate) fn stated<S: RowSource>(source: &S, header: &Header, amount: Usd) -> 
     .into()
 }
 
-fn empty(header: &Header) -> Receipt {
+pub(crate) fn empty(header: &Header) -> Receipt {
     Receipt {
         candidate: None,
         row: None,
