@@ -101,7 +101,7 @@ from litellm.constants import (
     SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS,
     VLLM_CHOICE_FIELDS,
 )
-from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.model_resolution import base_model_for_pricing, provider_base_model_key
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     get_fallback_errors_from_headers,
@@ -494,6 +494,7 @@ from litellm.messages.dispatch import messages_target
 from litellm.proxy._lazy_features import attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import *
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
+from litellm.proxy.agent_endpoints.change_request_routes import router as change_request_router
 from litellm.proxy.alerting_endpoints.alerts import router as alerts_router
 from litellm.proxy.alerting_endpoints.model_deprecation_alerts import (
     router as model_deprecation_alerts_router,
@@ -613,7 +614,7 @@ from litellm.proxy.common_utils.codex_catalog_source import codex_catalog_source
 from litellm.proxy.common_utils.codex_model_catalog import CodexCatalogRow, codex_catalog_rows, codex_model_list_body
 from litellm.proxy.common_utils.config_includes import resolve_include_file_path, resolve_includes
 from litellm.proxy.common_utils.config_sync_pubsub import ConfigSyncSubscriber
-from litellm.proxy.common_utils.credential_hydration import decrypted_or_stored
+from litellm.proxy.common_utils.credential_hydration import decrypted_or_stored, resolved_credentials
 from litellm.proxy.common_utils.custom_openapi_spec import JsonObject
 from litellm.proxy.common_utils.debug_utils import init_verbose_loggers
 from litellm.proxy.common_utils.debug_utils import router as debugging_endpoints_router
@@ -680,6 +681,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     proxy_exception_for,
     relayable_headers,
+    relayable_raised_headers,
     route_failure_proxy_exception,
     sendable_headers,
     under_caller_headers,
@@ -10026,9 +10028,10 @@ class ProxyConfig:
 
     async def get_credentials(self, prisma_client: PrismaClient):
         try:
-            credentials = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
-            credentials = [self.decrypt_credentials(cred) for cred in credentials]
-            await self.delete_credentials(credentials)  # delete credentials that are not in the all-up list
+            stored: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
+            decrypted: Final = [self.decrypt_credentials(cred) for cred in stored]
+            await self.delete_credentials(decrypted)  # delete credentials that are not in the all-up list
+            credentials: Final = list(await asyncio.to_thread(resolved_credentials, decrypted))
             CredentialAccessor.upsert_credentials(credentials)  # upsert credentials that are in the all-up list
         except Exception as e:
             verbose_proxy_logger.exception(
@@ -11200,7 +11203,12 @@ def get_litellm_model_info(model: Mapping[str, object] = MappingProxyType({})) -
     if not isinstance(own_model, str):
         return {}
     priced_base_model: Final = base_model_for_pricing((as_str_mapping(model.get("model_info")) or {}).get("base_model"))
-    model_to_lookup: Final = priced_base_model if "azure" in own_model or priced_base_model else own_model
+    model_to_lookup: Final = (
+        provider_base_model_key(priced_base_model, own_model, litellm_params.get("custom_llm_provider"))
+        or priced_base_model
+        if "azure" in own_model or priced_base_model
+        else own_model
+    )
     if model_to_lookup is None:
         return {}
     try:
@@ -20189,7 +20197,11 @@ async def async_queue_request(
 def _queued_call_failure(e: Exception) -> ProxyException:
     if isinstance(e, litellm.BadRequestError):
         return ProxyException(
-            message=e.message, type="invalid_request_error", param=getattr(e, "param", None), code=e.status_code
+            message=e.message,
+            type="invalid_request_error",
+            param=getattr(e, "param", None),
+            code=e.status_code,
+            headers=relayable_raised_headers(e),
         )
     return proxy_exception_for(e, default_status_code=status.HTTP_400_BAD_REQUEST)
 
@@ -21578,6 +21590,8 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "mcp_internal_ip_ranges": "List",
         "mcp_allowed_clients": "TypedDictionary",
         "mcp_client_id_header": "String",
+        "safeguards_classifier_model": "String",
+        "safeguards_classifier_threshold": "Float",
         "mcp_trusted_proxy_ranges": "List",
         "mcp_xff_num_trusted_hops": "Integer",
         "mcp_prefer_client_id_metadata_document": "Boolean",
@@ -22853,6 +22867,14 @@ async def reload_model_cost_map(
         current_time = utc_now()
         proxy_config.model_cost_map_loaded_at = current_time
         provenance: Final = get_model_cost_map_provenance()
+        is_env_forced: Final = reload_result.source == "local"
+        reload_message: Final = (
+            f"Reinstalled the bundled price data ({models_count} models). No remote price data was fetched "
+            "because this proxy serves the bundled model cost map only "
+            "(LITELLM_LOCAL_MODEL_COST_MAP=True or LITELLM_OFFLINE_MODE=true)."
+            if is_env_forced
+            else f"Price data reloaded successfully! {models_count} models updated."
+        )
 
         # Publish a new revision so every other pod reloads on its next poll; this pod has
         # already served it, so adopt it here rather than reloading again a tick later
@@ -22876,13 +22898,15 @@ async def reload_model_cost_map(
             )
             raise _logged_db_failure("Failed to reload model cost map", reload_detail, e) from e
 
-        verbose_proxy_logger.info("Model cost map reloaded successfully in current pod. Models count: %s", models_count)
+        verbose_proxy_logger.info("Model cost map reload in current pod: %s", reload_message)
 
         return {
-            "message": f"Price data reloaded successfully! {models_count} models updated.",
+            "message": reload_message,
             "status": "success",
             "models_count": models_count,
             "timestamp": current_time.isoformat(),
+            "source": reload_result.source,
+            "is_env_forced": is_env_forced,
             **provenance,
         }
     except HTTPException:
@@ -23426,13 +23450,12 @@ async def get_routes():
     """
     Get a list of available routes in the FastAPI application.
     """
-    from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
     from litellm.proxy.common_utils.get_routes import GetRoutes
-    from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
+    from litellm.proxy.common_utils.switched_route import SwitchedRoute
 
     routes: Final = []
     for route in app.routes:
-        if isinstance(route, (ChangeRequestGatedRoute, RolesGatedRoute)):
+        if isinstance(route, SwitchedRoute):
             continue
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:
@@ -23499,6 +23522,7 @@ include_router(app, pass_through_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, health_router, RouteCategory.HEALTH_PROBE)
 include_router(app, deployment_warning_router, RouteCategory.HEALTH_PROBE)
 include_router(app, key_management_router, RouteCategory.MANAGEMENT)
+include_router(app, change_request_router, RouteCategory.MANAGEMENT)
 include_router(app, internal_user_router, RouteCategory.MANAGEMENT)
 include_router(app, daily_activity_router, RouteCategory.MANAGEMENT)
 include_router(app, password_management_router, RouteCategory.MANAGEMENT)

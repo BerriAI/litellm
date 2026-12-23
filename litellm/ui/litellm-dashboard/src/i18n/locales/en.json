@@ -606,6 +606,76 @@
         "modified": "Changed"
       }
     },
+    "discovery": {
+      "title": "Discovered",
+      "registered": "Registered",
+      "source": "Source",
+      "all": "All sources",
+      "status": "Status",
+      "listed": "Listed",
+      "missing": "No longer listed",
+      "refresh": "Refresh",
+      "sync": "Sync",
+      "next": "Next",
+      "agent": "Agent",
+      "registration": "LiteLLM registration",
+      "revoked": "Access unavailable",
+      "loading": "Loading inventory",
+      "empty": "No agents in this view",
+      "scanning": "Scanning",
+      "queued": "Eligible at {{time}}",
+      "lastSuccess": "Last success {{time}}",
+      "retry": "Provider retry after {{time}}",
+      "noFreshResults": "No fresh scan results yet.",
+      "unknown": "Unknown. Refresh inventory to check registration.",
+      "staleInventory": "No fresh sources. Showing the last known inventory.",
+      "previous": "Showing previous results for {{source}} ({{state}}).",
+      "missingCoverage_one": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
+      "missingCoverage_other": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
+      "coverage_one": "{{count}} agent in fresh results ({{covered}} of {{total}} sources)",
+      "coverage_other": "{{count}} agents in fresh results ({{covered}} of {{total}} sources)",
+      "seen": "Observed from {{start}} to {{end}}",
+      "since": "Missing since {{time}}",
+      "retiredSource": "{{name}} (retired)",
+      "registeredAs": "Registered as {{names}}",
+      "versioned": "{{name}} (version {{version}})",
+      "listSeparator": ", ",
+      "notRegistered": "No matching registration",
+      "reason": {
+        "lookup_unavailable": "Unknown. Registration lookup unavailable",
+        "unresolved_registration": "Unknown. Could not rule out: {{names}}",
+        "stale_source": "Unknown. Stale source"
+      },
+      "stale": {
+        "stopped": "Stopped",
+        "paused": "Paused",
+        "retired": "Retired",
+        "never_scanned": "Waiting for the first scan",
+        "failed": "Last scan failed",
+        "cancelled": "Last scan cancelled",
+        "overdue": "Scan overdue",
+        "awaiting_resume": "Waiting for a scan after Resume"
+      },
+      "failure": {
+        "denied": "The cloud denied access",
+        "throttled": "The cloud limited the request rate",
+        "timeout": "The scan timed out",
+        "invalid": "The cloud returned an invalid response",
+        "scope": "The response did not match the configured account or project",
+        "limit": "The scan exceeded a size limit",
+        "crash": "The scan stopped unexpectedly",
+        "internal": "The proxy could not complete the scan",
+        "transient": "The cloud was temporarily unavailable"
+      },
+      "errors": {
+        "invalid_input": "Invalid request. Refresh to start over.",
+        "scanning_stopped": "Scanning is stopped.",
+        "source_inactive": "This source is not active.",
+        "unknown_source": "Unknown source. Refresh to see all sources.",
+        "inventory_changed": "Inventory changed. Refresh to continue.",
+        "unavailable": "Discovery unavailable. Refresh to retry."
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",
@@ -14110,6 +14180,9 @@
     },
     "serverEdit": {
       "toasts": {
+        "conflict": "Someone changed a setting you edited. Reopen the server to review the latest settings before saving.",
+        "hiddenValue": "The value of {{names}} is hidden, so this edit cannot keep it. Type the value again before saving.",
+        "noChanges": "Nothing to save",
         "browserTokenHeld": "Token held for this browser session. Tools can now be loaded and configured; the token is not saved to LiteLLM.",
         "oauthAuthorized": "OAuth authorization successful! Please click 'Update MCP Server' to save the credentials.",
         "persistTokenFailed": "MCP Server updated, but failed to persist OAuth token",
@@ -14118,6 +14191,7 @@
         "updateFailed": "Failed to update MCP Server",
         "updateFailedWithReason": "Failed to update MCP Server: {{reason}}"
       },
+      "authorizeElsewhere": "Someone who sees the whole server can authorize it.",
       "tools": {
         "incompleteSettings": "Complete the URL, authentication, and header settings to load tools.",
         "loadFailed": "Failed to load tools",

@@ -1049,9 +1049,11 @@ class ModelResponseIterator:
             provider_specific_fields["citation"] = content_block["delta"]["citation"]
         elif "thinking" in content_block["delta"] or "signature" in content_block["delta"]:
             thinking_content: Final = content_block["delta"].get("thinking")
+            if isinstance(thinking_content, str):
+                # Anthropic sends empty thinking deltas as heartbeats until the summary is ready
+                reasoning_content = thinking_content
             if isinstance(thinking_content, str) and thinking_content:
                 self.reasoning_content_chunks.append(thinking_content)
-                reasoning_content = thinking_content
                 thinking_blocks = [
                     ChatCompletionThinkingBlock(
                         type="thinking",
