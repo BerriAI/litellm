@@ -4850,6 +4850,25 @@ def _with_streamed_mcp_tool_input(chunk: bytes) -> tuple[bytes, ...]:
     )
 
 
+def _client_tool_input(chunks: Sequence[bytes], block_type: str) -> object:
+    events: Final = tuple(
+        json.loads(line[len("data:") :]) for line in b"".join(chunks).decode().split("\n") if line.startswith("data:")
+    )
+    start: Final = next(
+        event
+        for event in events
+        if event.get("type") == "content_block_start" and event["content_block"].get("type") == block_type
+    )
+    partial_json: Final = "".join(
+        event["delta"]["partial_json"]
+        for event in events
+        if event.get("type") == "content_block_delta"
+        and event["index"] == start["index"]
+        and event["delta"].get("type") == "input_json_delta"
+    )
+    return json.loads(partial_json) if partial_json else start["content_block"]["input"]
+
+
 class TestOutputMcpConnectorBlocks:
     @pytest.mark.asyncio
     async def test_mcp_tool_use_reaches_the_guardrail_as_a_tool_call_and_takes_its_rewrite(self) -> None:
@@ -5017,6 +5036,22 @@ class TestOutputMcpConnectorBlocks:
             tool_call for tool_call in call.get("tool_calls", []) if tool_call["function"]["name"] == "get_ticket"
         )
         assert json.loads(ticket_lookup["function"]["arguments"]) == {"id": "SECRET-123"}
+
+    @pytest.mark.asyncio
+    async def test_streamed_mcp_tool_use_input_from_deltas_takes_the_guardrail_rewrite(self) -> None:
+        chunks: Final = [
+            part for chunk in _mcp_connector_stream("ticket owner") for part in _with_streamed_mcp_tool_input(chunk)
+        ]
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_tool_call_returning_guardrail(_redacting_ticket_lookups),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _client_tool_input(chunks, "mcp_tool_use") == {"id": "[REDACTED]"}
+        assert _client_tool_input(chunks, "tool_use") == {"cmd": "echo SECRET-123"}
 
     def test_ended_stream_scan_key_changes_with_the_mcp_tool_result(self) -> None:
         handler: Final = AnthropicMessagesHandler()

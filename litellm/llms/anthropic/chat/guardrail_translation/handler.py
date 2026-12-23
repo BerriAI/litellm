@@ -693,18 +693,19 @@ def _mcp_result_text_targets(blocks: Sequence[Mapping[str, object]]) -> tuple[tu
     )
 
 
-def _streamed_mcp_tool_call(block: Mapping[str, object], streamed_input: str) -> ChatCompletionMessageToolCall:
+def _streamed_mcp_tool_call(block: Mapping[str, object]) -> ChatCompletionMessageToolCall:
     block_id: Final = block.get("id")
     name: Final = block.get("name")
-    streamed_arguments: Final = _rewritten_tool_use_input(streamed_input) if streamed_input else None
     return ChatCompletionMessageToolCall(
         id=block_id if isinstance(block_id, str) else None,
         type="function",
-        function=Function(
-            name=name if isinstance(name, str) else None,
-            arguments=json.dumps(block.get("input") if streamed_arguments is None else streamed_arguments),
-        ),
+        function=Function(name=name if isinstance(name, str) else None, arguments=json.dumps(block.get("input"))),
     )
+
+
+def _with_streamed_input(block: Mapping[str, object], streamed_input: str | None) -> Mapping[str, object]:
+    streamed_arguments: Final = _rewritten_tool_use_input(streamed_input) if streamed_input else None
+    return block if streamed_arguments is None else {**block, "input": streamed_arguments}
 
 
 @dataclass(frozen=True, slots=True)
@@ -713,22 +714,27 @@ class _StreamedMcpScan:
     scanned: tuple[dict[str, object], ...]  # mutable-ok: guardrail rewrites land in these copies
     text_targets: tuple[tuple[int, int | None, str], ...]
     tool_calls: tuple[ChatCompletionMessageToolCall, ...]
+    streamed_input_indices: frozenset[int]
 
     @classmethod
     def of(
-        cls, blocks: tuple[tuple[int, Mapping[str, object]], ...], streamed_inputs: Mapping[int, str]
+        cls, started_blocks: tuple[tuple[int, Mapping[str, object]], ...], streamed_inputs: Mapping[int, str]
     ) -> "_StreamedMcpScan":
+        blocks: Final = tuple(
+            (index, _with_streamed_input(block, streamed_inputs.get(index))) for index, block in started_blocks
+        )
         scanned: Final = tuple(deepcopy(dict(block)) for _, block in blocks)
         return cls(
             blocks=blocks,
             scanned=scanned,
             text_targets=_mcp_result_text_targets(scanned),
-            tool_calls=tuple(
-                _streamed_mcp_tool_call(block, streamed_inputs.get(index, ""))
-                for (index, _), block in zip(blocks, scanned)
-                if block.get("type") == "mcp_tool_use"
-            ),
+            tool_calls=tuple(map(_streamed_mcp_tool_call, filter(_is_mcp_tool_use_block, scanned))),
+            streamed_input_indices=frozenset(index for index, _ in started_blocks if index in streamed_inputs),
         )
+
+
+def _is_mcp_tool_use_block(block: Mapping[str, object]) -> bool:
+    return block.get("type") == "mcp_tool_use"
 
 
 def _is_mcp_tool_result(fields: "tuple[object, Mapping[str, object]] | None") -> bool:
@@ -740,7 +746,7 @@ def _split_returned_tool_calls(
 ) -> tuple[Sequence[object], Sequence[object]] | None:
     if returned is None or len(returned) != stream_count + mcp_count:
         return None
-    return returned[:stream_count], returned[stream_count:]
+    return returned[mcp_count:], returned[:mcp_count]
 
 
 def _write_back_mcp_tool_result_text(block: _WritableMessage, nested_idx: int | None, response: str) -> None:
@@ -873,6 +879,23 @@ def _rewritten_event(event: Mapping[str, object], rewrite_event: _SSEEventRewrit
     return {**event, rewrite.section: {**section, rewrite.field: rewrite.value}}
 
 
+def _input_json_delta_rewriter(arguments_by_block: Mapping[int, str]) -> _SSEEventRewriter:
+    replacements: Final = MappingProxyType(
+        {index: chain((arguments,), repeat("")) for index, arguments in arguments_by_block.items()}
+    )
+
+    def rewrite_input_delta(event: Mapping[str, object]) -> _SSEFieldRewrite | None:
+        index: Final = event.get("index")
+        delta: Final = as_str_mapping(event.get("delta"))
+        if event.get("type") != "content_block_delta" or delta is None or delta.get("type") != "input_json_delta":
+            return None
+        if not isinstance(index, int) or index not in replacements:
+            return None
+        return _SSEFieldRewrite("delta", "partial_json", next(replacements[index]))
+
+    return rewrite_input_delta
+
+
 def _in_stream_block_order(
     tool_calls: Sequence[ChatCompletionMessageToolCall], blocks: Sequence[tuple[int, Mapping[str, object]]]
 ) -> tuple[ChatCompletionMessageToolCall, ...]:
@@ -998,8 +1021,8 @@ class AnthropicMessagesHandler(BaseTranslation):
             **translated,
             "content": [
                 *filter(_is_web_search_result_block, blocks),
-                *filterfalse(_is_web_search_result_block, blocks),
                 *deepcopy(streamed_mcp_blocks),
+                *filterfalse(_is_web_search_result_block, blocks),
             ],
         }
 
@@ -2105,7 +2128,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                 if texts_to_check:
                     guardrail_inputs["texts"] = texts_to_check
                 if tool_calls_list or mcp_scan.tool_calls:
-                    guardrail_inputs["tool_calls"] = [*tool_calls_list, *mcp_scan.tool_calls]
+                    guardrail_inputs["tool_calls"] = [*mcp_scan.tool_calls, *tool_calls_list]
                 if mcp_scan.scanned:
                     model_response.hidden_params = {
                         **(as_str_mapping(stream_item_field(model_response, "hidden_params")) or {}),
@@ -2429,8 +2452,8 @@ class AnthropicMessagesHandler(BaseTranslation):
                 if after != before
             }
         )
-        argument_replacements: Final = MappingProxyType(
-            {index: chain((rewrite.arguments,), repeat("")) for index, rewrite in rewrites_by_block.items()}
+        rewrite_input_delta: Final = _input_json_delta_rewriter(
+            MappingProxyType({index: rewrite.arguments for index, rewrite in rewrites_by_block.items()})
         )
 
         def rewrite_tool_use(event: Mapping[str, object]) -> _SSEFieldRewrite | None:
@@ -2444,10 +2467,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                         return None
                     return _SSEFieldRewrite("content_block", "name", name)
                 case "content_block_delta":
-                    delta: Final = event.get("delta")
-                    if not isinstance(delta, Mapping) or delta.get("type") != "input_json_delta":
-                        return None
-                    return _SSEFieldRewrite("delta", "partial_json", next(argument_replacements[index]))
+                    return rewrite_input_delta(event)
                 case _:
                     return None
 
@@ -2548,28 +2568,43 @@ class AnthropicMessagesHandler(BaseTranslation):
             returned_tool_calls=returned_tool_calls,
             guardrail_name=guardrail_name,
         )
+        rewritten_blocks: Final = tuple(
+            (index, before, after)
+            for (index, before), after in zip(mcp_scan.blocks, mcp_scan.scanned)
+            if after != before
+        )
+        if not rewritten_blocks:
+            return
         cls._write_ended_stream_mcp_block_rewrites(
             responses_so_far,
-            MappingProxyType(
-                {index: after for (index, before), after in zip(mcp_scan.blocks, mcp_scan.scanned) if after != before}
-            ),
+            MappingProxyType({index: after for index, _, after in rewritten_blocks}),
+            mcp_scan.streamed_input_indices,
         )
+        streamed_input_rewrites: Final = MappingProxyType(
+            {
+                index: json.dumps(after.get("input"))
+                for index, before, after in rewritten_blocks
+                if index in mcp_scan.streamed_input_indices and after.get("input") != before.get("input")
+            }
+        )
+        if streamed_input_rewrites:
+            cls._rewrite_ended_stream_events(responses_so_far, _input_json_delta_rewriter(streamed_input_rewrites))
 
     @classmethod
     def _write_ended_stream_mcp_block_rewrites(
         cls,
         responses_so_far: MutableSequence[object],  # mutable-ok: rewrites the caller's buffered chunks in place
         scanned_blocks_by_index: Mapping[int, Mapping[str, object]],
+        streamed_input_indices: frozenset[int],
     ) -> None:
-        if not scanned_blocks_by_index:
-            return
-
         def rewrite_field(field: str) -> _SSEEventRewriter:
             def rewrite_block(event: Mapping[str, object]) -> _SSEFieldRewrite | None:
                 index: Final = event.get("index")
                 block: Final = as_str_mapping(event.get("content_block"))
                 scanned: Final = scanned_blocks_by_index.get(index) if isinstance(index, int) else None
                 if event.get("type") != "content_block_start" or block is None or scanned is None:
+                    return None
+                if field == "input" and index in streamed_input_indices:
                     return None
                 return (
                     None
