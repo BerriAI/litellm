@@ -1731,7 +1731,7 @@ def test_tool_result_text_block_without_text_still_reaches_the_model_as_empty_te
 def _responses_upstream(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, api_base: str = "https://api.openai.com/v1"
 ) -> respx.Route:
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-background-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     litellm.in_memory_llm_clients_cache.flush_cache()
     return respx_mock.post(f"{api_base}/responses").respond(status_code=200, json=TEXT_RESPONSE)
