@@ -64,6 +64,7 @@ from litellm.proxy.guardrails.guardrail_hooks.custom_code.sandbox import (
 )
 from litellm.proxy.guardrails.guardrail_registry import (
     GuardrailChangedMeanwhileError,
+    GuardrailNotFoundError,
     GuardrailRegistry,
     MountedGuardrailError,
     configured_event_hooks,
@@ -1804,8 +1805,10 @@ async def patch_guardrail(
                     prisma_client=prisma_client,
                     expected_updated_at=saved_at,
                 )
-            except GuardrailChangedMeanwhileError:
-                verbose_proxy_logger.warning("Guardrail %s was saved again, so it is left as it is", guardrail_id)
+            except (GuardrailChangedMeanwhileError, GuardrailNotFoundError):
+                verbose_proxy_logger.warning(
+                    "Guardrail %s was saved again or deleted, so it is left as it is", guardrail_id
+                )
             raise HTTPException(
                 status_code=422,
                 detail=f"Invalid guardrail configuration, update rejected: {_reason(update_error, user_api_key_dict)}",
@@ -1830,6 +1833,8 @@ async def patch_guardrail(
         raise HTTPException(
             status_code=409, detail="This guardrail changed while you were editing it. Reload it and try again."
         )
+    except GuardrailNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
     except MountedGuardrailError as exc:
         raise HTTPException(
             status_code=422,

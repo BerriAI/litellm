@@ -1,6 +1,6 @@
 import json
 from collections.abc import Iterable, Iterator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import ClassVar, Final
 from unittest.mock import AsyncMock, MagicMock
@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.guardrails.guardrail_registry import (
     GuardrailChangedMeanwhileError,
+    GuardrailNotFoundError,
     GuardrailRegistry,
     InMemoryGuardrailHandler,
     get_guardrail_initializer_from_hooks,
@@ -1642,6 +1643,7 @@ class TestLoggingOnlyScopeValidation:
 async def test_update_guardrail_in_db_raises_when_row_missing():
     prisma_client = MagicMock()
     prisma_client.db.litellm_guardrailstable.update = AsyncMock(return_value=None)
+    prisma_client.writer_db.litellm_guardrailstable.find_unique = AsyncMock(return_value=None)
 
     with pytest.raises(
         Exception,
@@ -1990,6 +1992,9 @@ async def test_a_conditional_guardrail_update_refuses_a_changed_row() -> None:
     prisma_client: Final = MagicMock()
     table: Final = prisma_client.writer_db.litellm_guardrailstable
     table.update = AsyncMock(return_value=None)
+    table.find_unique = AsyncMock(
+        return_value=_Row(guardrail_id="g-1", updated_at=datetime(2026, 1, 2, tzinfo=timezone.utc))
+    )
     with pytest.raises(GuardrailChangedMeanwhileError):
         await GuardrailRegistry().update_guardrail_in_db(
             guardrail_id="g-1",
@@ -1999,6 +2004,67 @@ async def test_a_conditional_guardrail_update_refuses_a_changed_row() -> None:
             prisma_client=prisma_client,
             expected_updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
         )
+
+
+@pytest.mark.asyncio
+async def test_a_conditional_guardrail_update_reports_a_deleted_row_as_not_found() -> None:
+    prisma_client: Final = MagicMock()
+    table: Final = prisma_client.writer_db.litellm_guardrailstable
+    table.update = AsyncMock(return_value=None)
+    table.find_unique = AsyncMock(return_value=None)
+    with pytest.raises(
+        GuardrailNotFoundError,
+        match=r"^Error updating guardrail in DB: Guardrail not found, passed guardrail_id=g-1$",
+    ):
+        await GuardrailRegistry().update_guardrail_in_db(
+            guardrail_id="g-1",
+            guardrail=Guardrail(
+                guardrail_name="g", litellm_params=LitellmParams(guardrail="hide-secrets", mode="pre_call")
+            ),
+            prisma_client=prisma_client,
+            expected_updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conditional", [True, False])
+async def test_a_save_in_the_millisecond_of_the_stored_version_moves_the_version_on(
+    monkeypatch: pytest.MonkeyPatch, conditional: bool
+) -> None:
+    stored_at: Final = datetime(2026, 1, 1, microsecond=5000, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        "litellm.proxy.guardrails.guardrail_registry._version_now", lambda: stored_at
+    )
+    params: Final = {"guardrail": "hide-secrets", "mode": "pre_call"}
+    stored: Final[dict[str, object]] = {"updated_at": stored_at}
+
+    async def _update(where: dict[str, object], data: dict[str, object]) -> _Row | None:
+        wanted: Final = where.get("updated_at")
+        current: Final = stored["updated_at"]
+        assert isinstance(current, datetime)
+        if isinstance(wanted, dict) and not current < wanted["lt"]:
+            return None
+        if isinstance(wanted, datetime) and wanted != current:
+            return None
+        stored["updated_at"] = data["updated_at"]
+        return _Row(guardrail_id="g-1", guardrail_name="g", litellm_params=params, updated_at=data["updated_at"])
+
+    async def _find_unique(where: dict[str, object]) -> _Row:
+        return _Row(guardrail_id="g-1", updated_at=stored["updated_at"])
+
+    prisma_client: Final = MagicMock()
+    for database in (prisma_client.db, prisma_client.writer_db):
+        database.litellm_guardrailstable.update = AsyncMock(side_effect=_update)
+        database.litellm_guardrailstable.find_unique = AsyncMock(side_effect=_find_unique)
+
+    result: Final = await GuardrailRegistry().update_guardrail_in_db(
+        guardrail_id="g-1",
+        guardrail=Guardrail(guardrail_name="g", litellm_params=params),
+        prisma_client=prisma_client,
+        expected_updated_at=stored_at if conditional else None,
+    )
+
+    assert result["updated_at"] == stored_at + timedelta(milliseconds=1)
 
 
 @pytest.mark.asyncio
