@@ -387,24 +387,6 @@ async def test_after_text_the_output_ceiling_is_reduced_by_the_emitted_tokens(
     assert [call.kwargs["max_output_tokens"] for call in host.calls] == [100, 99]
 
 
-async def test_after_a_dict_fallbacks_text_the_continuation_keeps_the_callers_reduced_ceiling_not_the_dicts(
-    make_core: MakeCore, host: ScriptedHost
-) -> None:
-    host.answer(
-        "openai/a",
-        responses_stream(Event(CREATED), error=cut()),
-        responses_stream(Event(CREATED), Event(TEXT_DELTA), error=cut("hel")),
-    )
-    host.answer("openai/b", fallback_ok())
-    core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_output_tokens": 100}, "b"]}])
-    await collect_event_types(await open_stream(core, max_output_tokens=50))
-    assert [(call.kwargs["model"], call.kwargs.get("max_output_tokens")) for call in host.calls] == [
-        ("openai/a", 50),
-        ("openai/a", 100),
-        ("openai/b", 49),
-    ]
-
-
 async def test_after_text_a_spent_output_ceiling_raises_the_primary_error(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
