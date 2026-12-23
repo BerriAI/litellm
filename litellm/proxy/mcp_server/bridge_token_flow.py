@@ -392,8 +392,23 @@ async def _key_owner_scim_deactivated(key: "UserAPIKeyAuth") -> bool:
     A key with no owner, a missing owner record, or a failed lookup fails OPEN (returns ``False``),
     matching admission and the standard builder: a key may outlive its owner record, and a transient DB
     blip must not revoke a live key. Only an explicit ``scim_active`` of ``False`` gates renewal."""
-    if key.user_id is None:
+    from litellm.proxy.auth.host.identity import (  # noqa: PLC0415  # inline import avoids a module-load circular import
+        key_owner_ids,
+    )
+    from litellm.proxy.proxy_server import (  # noqa: PLC0415  # inline import avoids a module-load circular import
+        prisma_client,
+        proxy_config,
+    )
+
+    if prisma_client is None:
         return False
+    for owner_id in key_owner_ids(key, lambda user_id: proxy_config.mapped_user_id(user_id).user_id):
+        if await _user_scim_deactivated(owner_id):
+            return True
+    return False
+
+
+async def _user_scim_deactivated(user_id: str) -> bool:
     from litellm.proxy.auth.auth_checks import (  # noqa: PLC0415  # inline import avoids a module-load circular import
         get_user_object,
     )
@@ -402,11 +417,9 @@ async def _key_owner_scim_deactivated(key: "UserAPIKeyAuth") -> bool:
         user_api_key_cache,
     )
 
-    if prisma_client is None:
-        return False
     try:
         owner: Final = await get_user_object(
-            user_id=key.user_id,
+            user_id=user_id,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             user_id_upsert=False,

@@ -12,7 +12,9 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, Member, UserAPIKeyAuth
 from litellm.proxy.list_api.common import ManagementProblem
-from litellm.proxy.management_helpers.bulk_user_creation import bulk_create_users
+from litellm.proxy.management_endpoints.key_management_endpoints import raise_unless_admin_creates_mapped_owner
+from litellm.proxy.management_helpers.bulk_user_creation import UserIdMapper, bulk_create_users
+from litellm.proxy.proxy_server import MappedUserId, ProxyConfig
 from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
     BulkNewUserItem,
     BulkNewUserRequest,
@@ -225,7 +227,11 @@ async def _no_keys(**kwargs: object) -> dict[str, object]:
     raise AssertionError(f"key generation was not requested: {kwargs}")
 
 
-async def _run(prisma, users, caller=ADMIN, license=None, generate_key=_no_keys):
+def _unmapped(user_id: str) -> MappedUserId:
+    return MappedUserId(user_id, None)
+
+
+async def _run(prisma, users, caller=ADMIN, license=None, generate_key=_no_keys, mapped_user_id=_unmapped):
     return await bulk_create_users(
         users=[BulkNewUserItem(**u) for u in users],
         user_api_key_dict=caller,
@@ -233,8 +239,67 @@ async def _run(prisma, users, caller=ADMIN, license=None, generate_key=_no_keys)
         license_check=license or _License(),
         litellm_proxy_admin_name="default_user_id",
         user_api_key_cache=DualCache(),
+        mapped_user_id=mapped_user_id,
         generate_key=generate_key,
     )
+
+
+def _suffix_rule_mapper() -> UserIdMapper:
+    loaded: Final = ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    return loaded.mapped_user_id
+
+
+@pytest.mark.asyncio
+async def test_proxy_admin_bulk_creates_a_key_for_an_id_a_strip_rule_maps() -> None:
+    mapper: Final = _suffix_rule_mapper()
+
+    async def generate_key(**kwargs: object) -> dict[str, object]:
+        actor = kwargs.get("actor")
+        raise_unless_admin_creates_mapped_owner(
+            str(kwargs["user_id"]), actor if isinstance(actor, UserAPIKeyAuth) else None, mapper
+        )
+        return {"token": f"sk-{kwargs['user_id']}"}
+
+    prisma: Final = _FakePrisma()
+    response: Final = await _run(
+        prisma,
+        [{"user_id": "x1_example", "auto_create_key": True}, {"user_id": "x2", "auto_create_key": True}],
+        generate_key=generate_key,
+        mapped_user_id=mapper,
+    )
+
+    assert [(r.success, r.key, r.error) for r in response.data] == [
+        (True, "sk-x1_example", None),
+        (True, "sk-x2", None),
+    ]
+    assert set(prisma.db.litellm_usertable.rows) == {"x1_example", "x2"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [ORG_ADMIN, INTERNAL], ids=["org_admin", "internal_user"])
+@pytest.mark.parametrize("auto_create_key", [True, False])
+async def test_only_a_proxy_admin_bulk_creates_a_user_whose_id_a_strip_rule_maps(
+    caller: UserAPIKeyAuth, auto_create_key: bool
+) -> None:
+    generate_key: Final = AsyncMock(return_value={"token": "sk-x2"})
+    prisma: Final = _FakePrisma()
+
+    response: Final = await _run(
+        prisma,
+        [
+            {"user_id": "x1_example", "auto_create_key": auto_create_key},
+            {"user_id": "x2", "auto_create_key": auto_create_key},
+        ],
+        caller=caller,
+        generate_key=generate_key,
+        mapped_user_id=_suffix_rule_mapper(),
+    )
+
+    assert [r.success for r in response.data] == [False, True]
+    assert "Use 'x1' instead" in (response.data[0].error or "")
+    assert set(prisma.db.litellm_usertable.rows) == {"x2"}
+    assert [call.kwargs["user_id"] for call in generate_key.await_args_list] == (["x2"] if auto_create_key else [])
 
 
 @pytest.mark.asyncio

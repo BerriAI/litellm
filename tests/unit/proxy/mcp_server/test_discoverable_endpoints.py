@@ -7560,6 +7560,35 @@ async def test_revalidate_key_subject_revoked_when_owner_scim_deactivated(proxy_
 
 
 @pytest.mark.asyncio
+async def test_revalidate_key_subject_revoked_when_the_mapped_owner_is_scim_deactivated(proxy_globals):
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.mcp_server.bridge_token_flow import _ResolvedKey, _revalidate_active_subject
+    from litellm.proxy.mcp_server.outbound_credentials.envelope import key_hash_identity
+
+    proxy_globals.user_api_key_cache = UserApiKeyCache()
+    proxy_globals.prisma_client = object()
+    loaded = proxy_globals.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    users = {"a1_example": {"scim_active": True}, "a1": {"scim_active": False}}
+
+    async def get_user_object(user_id, **_):
+        return MagicMock(metadata=users[user_id])
+
+    resolved = _ResolvedKey(key_hash="kh", key=MagicMock(user_id="a1_example", allowed_ips=None))
+    with (
+        patch.object(proxy_globals, "proxy_config", loaded),
+        patch(
+            "litellm.proxy.mcp_server.bridge_token_flow._reload_active_key_by_hash",
+            new=AsyncMock(return_value=resolved),
+        ),
+        patch("litellm.proxy.auth.auth_checks.get_user_object", new=get_user_object),
+    ):
+        result = await _revalidate_active_subject(key_hash_identity(server_id="s", key_hash="kh"), _token_request({}))
+
+    assert result == "no_active_key"
+
+
+@pytest.mark.asyncio
 async def test_revalidate_key_subject_active_owner_renews_and_missing_owner_fails_open(proxy_globals):
     """The key-owner SCIM gate blocks only an explicit scim_active False: an active owner renews (None), and
     a missing owner (get_user_object's wrapped ValueError) fails OPEN, since a key may outlive its owner

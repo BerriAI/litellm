@@ -890,6 +890,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     duration_in_seconds,
     generate_key_helper_fn,
     parse_key_alias_pattern,
+    raise_unless_admin_creates_mapped_owner,
 )
 from litellm.proxy.management_endpoints.key_management_endpoints import (
     router as key_management_router,
@@ -20695,6 +20696,7 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
             detail={"error": "Invalid onboarding session for invitation link."},
         )
 
+    raise_unless_admin_creates_mapped_owner(invite_obj.user_id, None, proxy_config.mapped_user_id)
     validate_password_policy(data.password, general_settings)
     await validate_password_not_breached(data.password, general_settings)
     hashed_pw: Final = await run_off_loop_if_fips(hash_password, data.password)

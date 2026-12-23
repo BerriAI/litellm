@@ -7950,6 +7950,37 @@ class TestMCPDcrBridgeDelegateAdmission:
 
         assert exc_info.value.status_code == 401
 
+    async def test_scim_deactivated_mapped_owner_envelope_fails_closed_401(self):
+        from litellm.proxy import proxy_server
+
+        loaded = proxy_server.ProxyConfig()
+        loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+        users = {"envelope-user-42_example": {"scim_active": True}, "envelope-user-42": {"scim_active": False}}
+
+        async def get_user_object(user_id, **_):
+            return MagicMock(metadata=users[user_id])
+
+        envelope = self._mint_bridge_envelope(key_hash=self._KEY_HASH)
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/bridge_delegate_server",
+            "headers": [(b"authorization", f"Bearer {envelope}".encode("latin-1"))],
+        }
+
+        with (
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager") as mock_mgr,
+            patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
+            patch("litellm.proxy.proxy_server.proxy_config", loaded),
+            self._patch_key_reload(return_value=self._reloaded_key(user_id="envelope-user-42_example")),
+            patch("litellm.proxy.auth.auth_checks.get_user_object", get_user_object),
+        ):
+            mock_mgr.get_mcp_server_by_name.return_value = self._bridge_delegate_server()
+            with pytest.raises(HTTPException) as exc_info:
+                await MCPRequestHandler.process_mcp_request(scope)
+
+        assert exc_info.value.status_code == 401
+
     async def test_scim_active_owner_envelope_admits(self):
         """A SCIM-ACTIVE owner must still be admitted: the gate rejects only an explicit
         ``scim_active: False``, so SCIM-managed users whose accounts are in good standing keep

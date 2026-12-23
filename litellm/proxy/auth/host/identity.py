@@ -91,6 +91,10 @@ def owned_as_mapped_user(key: UserAPIKeyAuth, mapped_user_id: Callable[[str], st
     return key if key.user_id is None else _owned_as(key, mapped_user_id(key.user_id))
 
 
+def key_owner_ids(key: UserAPIKeyAuth, mapped_user_id: Callable[[str], str]) -> tuple[str, ...]:
+    return () if key.user_id is None else tuple(dict.fromkeys((key.user_id, mapped_user_id(key.user_id))))
+
+
 async def project(outcome: RustAuthOutcome, host: PythonAuthHost) -> UserAPIKeyAuth:
     """The one place an authenticated outcome becomes a UserAPIKeyAuth."""
     match outcome.identity:

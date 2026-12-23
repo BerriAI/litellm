@@ -1776,23 +1776,30 @@ async def _stored_user_role(prisma_client: PrismaClient | None, user_id: str | N
     return user_row.user_role if user_row is not None else None
 
 
-def _raise_unless_admin_creates_mapped_owner(
+def mapped_owner_denial(
+    user_id: str | None,
+    actor: UserAPIKeyAuth | None,
+    mapped_user_id: Callable[[str], "MappedUserId"],
+) -> str | None:
+    if user_id is None or (actor is not None and actor.user_role == LitellmUserRoles.PROXY_ADMIN.value):
+        return None
+    runs_as: Final = mapped_user_id(user_id)
+    if runs_as.original_user_id is None:
+        return None
+    return (
+        f"Only a proxy admin can create a user or key for '{user_id}', because "
+        f"general_settings.strip_user_id_affixes maps it to '{runs_as.user_id}'. Use '{runs_as.user_id}' instead."
+    )
+
+
+def raise_unless_admin_creates_mapped_owner(
     user_id: str | None,
     actor: UserAPIKeyAuth | None,
     mapped_user_id: Callable[[str], "MappedUserId"],
 ) -> None:
-    if user_id is None or (actor is not None and actor.user_role == LitellmUserRoles.PROXY_ADMIN.value):
-        return
-    runs_as: Final = mapped_user_id(user_id)
-    if runs_as.original_user_id is None:
-        return
-    raise HTTPException(
-        status_code=403,
-        detail=(
-            f"Only a proxy admin can create a user or key for '{user_id}', because "
-            f"general_settings.strip_user_id_affixes maps it to '{runs_as.user_id}'. Use '{runs_as.user_id}' instead."
-        ),
-    )
+    denial: Final = mapped_owner_denial(user_id, actor, mapped_user_id)
+    if denial is not None:
+        raise HTTPException(status_code=403, detail=denial)
 
 
 def validated_customer_key_metadata(
@@ -6383,7 +6390,7 @@ async def generate_key_helper_fn(
 ):
     from litellm.proxy.proxy_server import premium_user, prisma_client, proxy_config
 
-    _raise_unless_admin_creates_mapped_owner(user_id, actor, proxy_config.mapped_user_id)
+    raise_unless_admin_creates_mapped_owner(user_id, actor, proxy_config.mapped_user_id)
     customer_metadata: Final = validated_customer_key_metadata(_DECODED_JSON.validate_python(metadata), None, actor)
 
     if prisma_client is None:
