@@ -38,10 +38,11 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     carries_explicit_credentials,
     team_deployment_the_caller_may_use,
 )
-from litellm.router import model_info_is_active_for_environment, router_arguments
+from litellm.router import router_arguments
 from litellm.router_api import router_init_args
 from litellm.router_attempt import metadata_field
 from litellm.router_config import build_router_config
+from litellm.utils import get_deployment_order
 
 # Client-supplied params that make the router or the call path fabricate a
 # failure or a delay instead of calling the provider. The ``mock_testing_*``
@@ -150,33 +151,50 @@ async def _route_user_config_request(
 
 def _keeping_unbalanceable_deployments(router_config: Mapping[str, object]) -> Mapping[str, object]:
     """``router_config`` without the negative, infinite or NaN ``weight``, ``rpm`` or ``tpm`` values the
-    router refuses, so the request is served instead of failing. A deployment holding one is dropped when
-    its model group has a deployment without one that loads in this environment, and otherwise loses only
-    that value. A config that sets ``ignore_invalid_deployments`` itself is built as sent."""
+    router refuses, so the request is served instead of failing. A deployment holding one loses that value
+    and is ordered after every other deployment of its model group, so it is picked only when none of them
+    can take the request. A config that sets ``ignore_invalid_deployments`` itself is built as sent."""
     if router_config.get("ignore_invalid_deployments") is not None:
         return router_config
     deployments: Final = as_object_list(router_config.get("model_list")) or ()
     if not any(map(_has_unbalanceable_metric, deployments)):
         return router_config
-    balanceable_groups: Final = frozenset(
-        _model_group(deployment)
-        for deployment in deployments
-        if not _has_unbalanceable_metric(deployment) and _loads_in_this_environment(deployment)
-    )
+    unbalanceable_groups: Final = [
+        _model_group(deployment) for deployment in deployments if _has_unbalanceable_metric(deployment)
+    ]
     verbose_proxy_logger.warning(
         "user_config model groups %s hold a deployment with a negative, infinite or NaN weight, rpm or tpm. "
-        "It gets no traffic next to a deployment without one, and is served without that value otherwise. "
-        "Set it to 0 or more, or remove it.",
-        sorted({str(_model_group(deployment)) for deployment in deployments if _has_unbalanceable_metric(deployment)}),
+        "It is served without that value, and only when no other deployment of its model group can take the "
+        "request. Set it to 0 or more, or remove it.",
+        sorted(set(map(str, unbalanceable_groups))),
+    )
+    peer_order: Final = 1 + max(
+        (order for order in map(_deployment_order, deployments) if order is not None), default=0
     )
     return {
         **router_config,
+        "ignore_invalid_deployments": True,
         "model_list": [
-            _without_unbalanceable_metrics(deployment)
+            _ordered(_without_unbalanceable_metrics(deployment), peer_order + 1)
+            if _has_unbalanceable_metric(deployment)
+            else _ordered(deployment, peer_order)
+            if _model_group(deployment) in unbalanceable_groups and _deployment_order(deployment) is None
+            else deployment
             for deployment in deployments
-            if not _has_unbalanceable_metric(deployment) or _model_group(deployment) not in balanceable_groups
         ],
     }
+
+
+def _deployment_order(deployment: object) -> int | None:
+    stored: Final = as_str_mapping(deployment)
+    return None if stored is None else get_deployment_order(stored)
+
+
+def _ordered(deployment: object, order: int) -> object:
+    stored: Final = as_str_mapping(deployment)
+    if stored is None:
+        return deployment
+    return {**stored, "litellm_params": {**(as_str_mapping(stored.get("litellm_params")) or {}), "order": order}}
 
 
 def _unbalanceable_metrics(params: Mapping[str, object]) -> tuple[str, ...]:
@@ -187,16 +205,6 @@ def _has_unbalanceable_metric(deployment: object) -> bool:
     stored: Final = as_str_mapping(deployment) or {}
     litellm_params: Final = as_str_mapping(stored.get("litellm_params")) or {}
     return bool(_unbalanceable_metrics(stored) or _unbalanceable_metrics(litellm_params))
-
-
-def _loads_in_this_environment(deployment: object) -> bool:
-    """Whether the router loads ``deployment`` here. One whose ``supported_environments`` the router
-    refuses counts as loading, since the router build then fails on it either way."""
-    model_info: Final = as_str_mapping((as_str_mapping(deployment) or {}).get("model_info"))
-    try:
-        return model_info_is_active_for_environment(model_info=model_info)
-    except ValueError:
-        return True
 
 
 def _model_group(deployment: object) -> object:

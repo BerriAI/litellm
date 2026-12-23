@@ -834,6 +834,33 @@ def plan_for(endpoint: str) -> Plan:
     return plan
 
 
+_RESPONSE_LOOKUP_ENDPOINTS: Final = frozenset(
+    {"aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"}
+)
+
+
+def response_not_found(plan: Plan, request: Mapping[str, object], refusal: BaseException) -> BaseException:
+    """``refusal``, or the 404 a response id that names no deployment gets when the router refused ``model=None``."""
+    from litellm.exceptions import BadRequestError, NotFoundError
+    from litellm.types.router import RouterErrors
+
+    response_id: Final = request.get("response_id")
+    if plan.endpoint not in _RESPONSE_LOOKUP_ENDPOINTS or response_id is None or request.get("model") is not None:
+        return refusal
+    if not isinstance(refusal, BadRequestError) or refusal.llm_provider:
+        return refusal
+    if not refusal.message.endswith(f"model=None. {RouterErrors.no_healthy_deployments.value}"):
+        return refusal
+    return NotFoundError(
+        message=(
+            f"Response '{response_id}' not found. LiteLLM cannot tell which deployment holds this response id, "
+            "so it was not sent to a provider"
+        ),
+        model=None,
+        llm_provider="",
+    )
+
+
 def generic_plan(endpoint: str) -> Plan | None:
     if endpoint in PLANS:
         return PLANS[endpoint]
@@ -2168,34 +2195,14 @@ class RustEndpoints:
         if name in _CONTAINER_ENDPOINTS:
             return await self._containers(plan, custom_llm_provider, kwargs)
         if name in _RESPONSE_ID_ENDPOINTS:
-            from litellm.exceptions import BadRequestError, NotFoundError
             from litellm.responses.utils import ResponsesAPIRequestUtils
-            from litellm.types.router import RouterErrors
 
             model_id: Final = ResponsesAPIRequestUtils.get_model_id_from_response_id(kwargs.get("response_id"))  # pyright: ignore[reportArgumentType]  # any id the caller sends
             if model_id is not None:
                 kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
                     "model"
                 ] = model_id
-            try:
-                return await self._ageneric(plan, kwargs)
-            except BadRequestError as error:
-                response_id: Final = kwargs.get("response_id")
-                refused_for_no_model: Final = (
-                    kwargs.get("model") is None
-                    and not error.llm_provider
-                    and error.message.endswith(f"model=None. {RouterErrors.no_healthy_deployments.value}")
-                )
-                if name == "acompact_responses" or response_id is None or not refused_for_no_model:
-                    raise
-                raise NotFoundError(
-                    message=(
-                        f"Response '{response_id}' not found. LiteLLM cannot tell which deployment holds this response id, "
-                        "so it was not sent to a provider"
-                    ),
-                    model=None,
-                    llm_provider=custom_llm_provider,
-                ) from error
+            return await self._ageneric(plan, kwargs)
         if name in _VECTOR_STORE_ENDPOINTS:
             return await self._vector_stores(name, plan, custom_llm_provider, kwargs)
         if name in _INTERACTION_ENDPOINTS or name == "create_interaction":

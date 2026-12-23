@@ -4,6 +4,7 @@ import hashlib
 import json
 import time
 from base64 import urlsafe_b64encode
+from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -17755,6 +17756,228 @@ async def test_a_save_that_loses_to_another_sign_in_reuses_its_client_while_the_
     primary.litellm_mcpserveroauthclient = _StoreWhereAnotherSignInSavesFirst()
     replica: Final = _Database(*rows)
     replica.litellm_mcpserveroauthclient = _ClientStore()
+    routed: Final = RoutingPrismaWrapper(
+        writer=PrismaWrapper(original_prisma=primary, iam_token_db_auth=False),
+        reader=PrismaWrapper(original_prisma=replica, iam_token_db_auth=False),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=routed, writer_db=routed.writer))
+    server: Final = MCPServer(
+        server_id="replicated",
+        name="replicated",
+        transport="http",
+        auth_type=MCPAuth.oauth2,
+        url="https://resource.example/mcp",
+        authorization_url="https://idp.example/authorize",
+        token_url="https://idp.example/token",
+    )
+    monkeypatch.setattr(global_mcp_server_manager, "registry", {})
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {"replicated": server} if from_config else {})
+
+    result: Final = await _persist_dcr_client_registration(
+        server, {"client_id": "loser"}, redirect_uri, replace_stale_client=False if from_config else True
+    )
+
+    assert (result, server.client_id) == ("reused", "winner")
+
+
+class TestVendorClientMissing:
+    CALLBACK: Final = "http://127.0.0.1:60108/callback"
+
+    @pytest.fixture(autouse=True)
+    def _fresh_catalog_urls(self) -> Generator[None, None, None]:
+        from litellm.proxy.mcp_server.mcp_catalog import _client_entry_by_url
+
+        _client_entry_by_url.cache_clear()
+        yield
+        _client_entry_by_url.cache_clear()
+
+    def _register_server(self, url: str, **fields: object) -> "MCPServer":
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+        server: Final = _connect_server("id-1").model_copy(
+            update={"name": "github", "server_name": "github", "alias": "code_host", "url": url, **fields}
+        )
+        global_mcp_server_manager.registry.clear()
+        global_mcp_server_manager.registry[server.server_id] = server
+        return server
+
+    @staticmethod
+    def _request() -> Request:
+        request: Final = MagicMock(spec=Request)
+        request.base_url = "https://litellm.example.com/"
+        request.headers = {}
+        return request
+
+    async def _authorize(self, server: "MCPServer", client_id: str) -> Response:
+        from litellm.proxy.mcp_server.discoverable_endpoints import authorize_with_server
+
+        return await authorize_with_server(self._request(), server, client_id, self.CALLBACK, state="s")
+
+    async def _register(self, server: "MCPServer") -> object:
+        from litellm.proxy.mcp_server.discoverable_endpoints import register_client_with_server
+
+        return await register_client_with_server(
+            self._request(), server, "client", None, None, None, client_redirect_uris=[self.CALLBACK]
+        )
+
+    @pytest.fixture(autouse=True)
+    def _salt(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_id", ["github", "code_host", "id-1"])
+    async def test_authorize_stops_a_client_id_the_gateway_made_up(self, client_id: str) -> None:
+        server: Final = self._register_server("https://api.githubcopilot.com/mcp/")
+        with pytest.raises(HTTPException) as refused:
+            await self._authorize(server, client_id)
+        assert refused.value.status_code == 400
+        assert refused.value.detail["error"] == "oauth_client_missing"
+        assert "code_host" in refused.value.detail["error_description"]
+
+    @pytest.mark.asyncio
+    async def test_authorize_uses_a_client_another_worker_saved(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+        server: Final = self._register_server("https://api.githubcopilot.com/mcp/")
+        row: Final = LiteLLM_MCPServerTable.model_validate(server.model_dump(exclude_none=True)).model_copy(
+            update={"credentials": {"client_id": "customer-app"}}
+        )
+        monkeypatch.setattr("litellm.proxy.utils.get_prisma_client_or_throw", lambda _: MagicMock())
+        monkeypatch.setattr("litellm.proxy.mcp_server.db.get_mcp_server", AsyncMock(return_value=row))
+        monkeypatch.setattr(global_mcp_server_manager, "update_server", AsyncMock())
+        response: Final = await self._authorize(server, "github")
+        assert response.status_code == 307
+        assert "client_id=customer-app" in response.headers["location"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("url", "client_id"),
+        [
+            ("https://api.githubcopilot.com/mcp/", "callers-own-app"),
+            ("https://github.internal.example/mcp", "github"),
+            ("https://mcp.notion.com/mcp", "github"),
+        ],
+    )
+    async def test_authorize_still_redirects_everyone_else(self, url: str, client_id: str) -> None:
+        response: Final = await self._authorize(self._register_server(url), client_id)
+        assert response.status_code == 307
+        assert response.headers["location"].startswith("https://idp.example.com/authorize?")
+        assert f"client_id={client_id}" in response.headers["location"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status_code", "body", "answer"),
+        [
+            (201, {"client_id": "vendor-made"}, "vendor-made"),
+            (403, {"error": "registration_not_supported"}, "oauth_client_missing"),
+            (401, {"error": "invalid_client"}, "oauth_client_missing"),
+            (400, {"error": "invalid_redirect_uri"}, None),
+            (400, {"error": "invalid_client_metadata"}, None),
+            (503, {}, None),
+        ],
+        ids=[
+            "accepts",
+            "refuses-like-dropbox",
+            "refuses-like-salesforce",
+            "rejects-the-callback",
+            "rejects-the-request",
+            "is-down",
+        ],
+    )
+    async def test_register_asks_a_vendor_that_offers_registration(
+        self, status_code: int, body: dict[str, str], answer: str | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+
+        from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+        registration: Final = "https://idp.example.com/register"
+        vendor: Final = AsyncMock()
+        vendor.post.return_value = httpx.Response(status_code, json=body, request=httpx.Request("POST", registration))
+        monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+        monkeypatch.setattr(endpoints, "get_async_httpx_client", lambda **_: vendor)
+        server: Final = self._register_server("https://mcp.dropbox.com/mcp", registration_url=registration)
+        if status_code == 201:
+            response: Final = await self._register(server)
+            assert json.loads(response.body)["client_id"] == answer
+            return
+        with pytest.raises(HTTPException) as refused:
+            await self._register(server)
+        error: Final = refused.value.detail["error"] if isinstance(refused.value.detail, dict) else None
+        assert (error == "oauth_client_missing") is (answer == "oauth_client_missing")
+
+    @pytest.mark.asyncio
+    async def test_register_says_which_server_needs_a_client(self) -> None:
+        with pytest.raises(HTTPException) as refused:
+            await self._register(self._register_server("https://api.githubcopilot.com/mcp/"))
+        assert (refused.value.status_code, refused.value.detail["error"]) == (400, "oauth_client_missing")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("url", "fields"),
+        [
+            ("https://api.githubcopilot.com/mcp/", {"client_id": "customer-app"}),
+            ("https://github.internal.example/mcp", {}),
+        ],
+    )
+    async def test_register_still_answers_everyone_else(self, url: str, fields: dict[str, object]) -> None:
+        response: Final = await self._register(self._register_server(url, **fields))
+        assert response == {"client_id": "github", "client_secret": "dummy", "redirect_uris": [self.CALLBACK]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_config", [False, True], ids=["server_row", "config_server"])
+async def test_a_save_that_loses_to_another_sign_in_reuses_the_replica_copy_when_the_primary_drops(
+    monkeypatch: pytest.MonkeyPatch, from_config: bool
+) -> None:
+    from prisma.errors import UniqueViolationError
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.db.prisma_client import PrismaWrapper
+    from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
+    from litellm.proxy.mcp_server.db import encrypt_credentials
+    from litellm.proxy.mcp_server.discoverable_endpoints import _persist_dcr_client_registration
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "registration-save-salt")
+    redirect_uri: Final = "https://gateway.example/callback"
+    edited_at: Final = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    winner: Final = encrypt_credentials(
+        credentials={"client_id": "winner", "redirect_uris": [redirect_uri]}, encryption_key="registration-save-salt"
+    )
+    rows: Final = () if from_config else (_server_row(["admin"], edited_at),)
+    replica: Final = _Database(*rows)
+    replica.litellm_mcpserveroauthclient = _ClientStore()
+    primary_is_down: Final = []
+
+    class _ServerRowsWhereThePrimaryDropsAfterTheLosingSave(_ServerRows):
+        async def find_unique(self, *, where: "Mapping[str, str]") -> LiteLLM_MCPServerTable | None:
+            if primary_is_down:
+                raise ConnectionError("primary is unreachable")
+            return await super().find_unique(where=where)
+
+        async def update_many(self, *, where: "Mapping[str, object]", data: "Mapping[str, object]") -> int:
+            await self.update(where={"server_id": "replicated"}, data={"credentials": json.dumps(winner)})
+            replica.litellm_mcpservertable.rows["replicated"] = self.rows["replicated"]
+            saved: Final = await super().update_many(where=where, data=data)
+            primary_is_down.append(True)
+            return saved
+
+    class _StoreWhereThePrimaryDropsAfterTheLosingSave(_ClientStore):
+        async def find_unique(self, *, where: "Mapping[str, str]") -> SimpleNamespace | None:
+            if primary_is_down:
+                raise ConnectionError("primary is unreachable")
+            return await super().find_unique(where=where)
+
+        async def create(self, **_: object) -> None:
+            replica.litellm_mcpserveroauthclient.rows["replicated"] = SimpleNamespace(credentials=dict(winner))
+            primary_is_down.append(True)
+            raise UniqueViolationError({"user_facing_error": {"meta": {}, "message": "already saved"}})
+
+    primary: Final = _Database()
+    primary.litellm_mcpservertable = _ServerRowsWhereThePrimaryDropsAfterTheLosingSave(*rows)
+    primary.litellm_mcpserveroauthclient = _StoreWhereThePrimaryDropsAfterTheLosingSave()
     routed: Final = RoutingPrismaWrapper(
         writer=PrismaWrapper(original_prisma=primary, iam_token_db_auth=False),
         reader=PrismaWrapper(original_prisma=replica, iam_token_db_auth=False),

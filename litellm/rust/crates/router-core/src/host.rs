@@ -16,7 +16,7 @@ use crate::{
     cache::RouterCache,
     config::{Op, RetryPolicy},
     error::{AttemptError, Error, FailureKind},
-    fallback::Fallbacks,
+    fallback::{FallbackTarget, Fallbacks},
     mock::MockFailure,
     outcome::OutcomeCallbacks,
     precall::PreCallFacts,
@@ -326,6 +326,8 @@ pub struct Attempt {
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
     pub provider_refused_window: bool,
+    /// The targets the fallback chain tried on the way here, this attempt's own included.
+    pub attempted_targets: Vec<FallbackTarget>,
 }
 
 /// What a successful attempt returns: the host's own response, which the core hands back

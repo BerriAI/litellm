@@ -44,6 +44,9 @@ class VertexAIPartnerModelsAnthropicMessagesConfig(AnthropicMessagesConfig, Vert
         conversation would rewrite the cache instead of reading it."""
         return True
 
+    def should_strip_only_leading_billing_metadata(self) -> bool:
+        return True
+
     def supports_diagnostics(self) -> bool:
         return False
 

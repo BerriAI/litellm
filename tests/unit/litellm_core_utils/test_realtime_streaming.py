@@ -14,7 +14,7 @@ import pytest
 from pydantic import TypeAdapter
 from starlette.websockets import WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 from websockets.frames import Close
 
 import litellm
@@ -46,6 +46,7 @@ from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitErro
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
 from litellm.llms.elevenlabs.common_utils import ElevenLabsException
+from litellm.llms.elevenlabs.realtime.dialogue import ElevenLabsDialogueConfig
 from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
 from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
 from litellm.llms.xai.realtime.transformation import XAIRealtimeNormalizer
@@ -210,6 +211,27 @@ async def test_backend_to_client_send_text_receives_str_not_bytes():
     assert client_ws.send_text.called
     sent = client_ws.send_text.call_args_list[0].args[0]
     assert isinstance(sent, str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider_config", "logged_as_error"),
+    [(None, True), (ElevenLabsDialogueConfig(), False)],
+    ids=["provider_without_normal_session_close", "elevenlabs_dialogue"],
+)
+async def test_normal_provider_websocket_close_is_logged_as_an_error_only_for_providers_that_never_close_normally(
+    caplog: pytest.LogCaptureFixture, provider_config: BaseRealtimeConfig | None, logged_as_error: bool
+):
+    client_ws = MagicMock()
+    client_ws.send_text = AsyncMock()
+    backend_ws = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=ConnectionClosedOK(Close(1000, ""), None))
+    streaming = RealTimeStreaming(client_ws, backend_ws, _mock_logging(), provider_config=provider_config)
+
+    with caplog.at_level(logging.ERROR, logger=verbose_logger.name):
+        await streaming.backend_to_client_send_messages()
+
+    assert bool([record for record in caplog.records if record.levelno >= logging.ERROR]) is logged_as_error
 
 
 @pytest.mark.asyncio
@@ -5310,7 +5332,7 @@ def _backend_ws_closing_with(*frames: bytes | Exception) -> MagicMock:
 
 
 def _relay_session(
-    client_ws: MagicMock, backend_ws: MagicMock, provider_config: BaseRealtimeConfig | None = None
+    client_ws: MagicMock, backend_ws: RealtimeBackend, provider_config: BaseRealtimeConfig | None = None
 ) -> _RelaySession:
     logging: Final = _RecordingLogging()
     worker: Final = _InlineLoggingWorker()
@@ -5573,6 +5595,266 @@ async def test_a_session_the_provider_refused_in_band_logs_a_failure_even_after_
 
     assert session.logging.logged_failures == (refusal,)
     assert session.logging.logged_sessions == ()
+
+
+@pytest.mark.parametrize("in_band", (False, True))
+async def test_dialogue_rejection_after_registration_reports_one_error_and_no_spend(in_band: bool) -> None:
+    from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
+
+    class Refused(FakeUpstream):
+        async def recv(self, decode: bool | None = None) -> str | bytes:
+            if not self.incoming.empty():
+                return self.incoming.get_nowait()
+            raise ConnectionClosed(Close(1008, "private reason"), None)
+
+    upstream: Final = Refused()
+    if in_band:
+        upstream.incoming.put_nowait('{"error":"quota_exceeded","code":1008,"message":"private details"}')
+    client: Final = _client_ws_that_never_sends()
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    item: Final = {"role": "user", "content": [{"type": "input_text", "text": "Rejected"}]}
+    request: Final = json.dumps({"type": "conversation.item.create", "item": item})
+    async with backend:
+        for frame in config.transform_realtime_request(request, "eleven_v4_turbo"):
+            await backend.send(frame)
+        session: Final = _relay_session(client, backend, config)
+        await session.run()
+
+    assert session.logging.logged_sessions == ()
+    (failure,) = session.logging.logged_failures
+    assert isinstance(failure, ElevenLabsException)
+    assert failure.status_code == (429 if in_band else 403)
+    (error,) = _error_events_sent_to(client)
+    assert "private" not in str(error)
+    assert client.close.await_args.kwargs["code"] == 1008
+    assert "private" not in client.close.await_args.kwargs["reason"]
+
+
+async def test_an_elevenlabs_failure_after_a_spoken_turn_still_bills_every_turn_the_client_was_told_about() -> None:
+    from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
+
+    class FailsMidTurn(FakeUpstream):
+        async def recv(self, decode: bool | None = None) -> str | bytes:
+            if not self.incoming.empty():
+                return self.incoming.get_nowait()
+            raise ConnectionClosed(Close(1011, ""), None)
+
+    upstream: Final = FailsMidTurn()
+    for frame in (
+        '{"audio":"AQI=","is_final_audio_for_turn":true}',
+        '{"audio":"AQI="}',
+        '{"error":"something_went_wrong","code":1011}',
+    ):
+        upstream.incoming.put_nowait(frame)
+    client: Final = _client_ws_that_never_sends()
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        for request in (_dialogue_line("First a short turn. "), '{"type":"response.create"}', _dialogue_line("Next")):
+            for frame in config.transform_realtime_request(request, "eleven_v4_turbo"):
+                await backend.send(frame)
+        session: Final = _relay_session(client, backend, config)
+        await session.run()
+
+    sent: Final = [json.loads(call.args[0]) for call in client.send_text.await_args_list]
+    told: Final = [event["response"]["usage"]["input_characters"] for event in sent if event["type"] == "response.done"]
+    (logged,) = session.logging.logged_sessions
+    billed: Final = [event["response"]["usage"]["input_characters"] for event in logged if event["type"] == "response.done"]
+    assert told == [len("First a short turn. "), len("Next")]
+    assert billed == told
+    assert session.logging.logged_failures == ()
+
+
+class _PhraseGuardrail(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        from fastapi import HTTPException
+
+        texts: Final = inputs.get("texts", [])
+        if any("light breeze" in text for text in texts):
+            raise HTTPException(status_code=403, detail={"error": "blocked phrase"})
+        return {**inputs, "texts": [text.replace("test@example.com", "[EMAIL]") for text in texts]}
+
+
+def _dialogue_line(text: str) -> str:
+    item: Final = {"role": "user", "content": [{"type": "input_text", "text": text}]}
+    return json.dumps({"type": "conversation.item.create", "item": item})
+
+
+async def _relay_dialogue(
+    client_frames: Sequence[str],
+    *,
+    typing_pause_seconds: float = 0.0,
+    keepalive_seconds: float = 5.0,
+    max_idle_seconds: float = 300.0,
+    drop_params: bool = False,
+) -> tuple[list[str], MagicMock]:
+    from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
+
+    upstream: Final = FakeUpstream()
+    config: Final = ElevenLabsDialogueConfig(
+        connect=RecordingConnect(upstream),
+        keepalive_seconds=keepalive_seconds,
+        max_idle_seconds=max_idle_seconds,
+        drop_params=drop_params,
+    )
+    backend: Final = await config.open_backend("wss://example.test", {})
+    client: Final = _client_ws_that_never_sends()
+    remaining: Final = iter((*client_frames, WebSocketDisconnect(code=1000)))
+
+    async def type_next_frame() -> str:
+        await asyncio.sleep(typing_pause_seconds)
+        frame: Final = next(remaining)
+        if isinstance(frame, WebSocketDisconnect):
+            raise frame
+        return frame
+
+    client.receive_text = AsyncMock(side_effect=type_next_frame)
+    logging_obj: Final = _mock_logging()
+    logging_obj.pre_call = MagicMock()
+    async with backend:
+        streaming: Final = RealTimeStreaming(client, backend, logging_obj, provider_config=config, model="eleven_v4_turbo")
+        await streaming.client_ack_messages()
+    return [frame for frame in upstream.sent if isinstance(frame, str)], client
+
+
+def _spoken_texts(upstream_frames: Sequence[str]) -> list[str]:
+    return [part["text"] for frame in upstream_frames for part in json.loads(frame).get("inputs", ())]
+
+
+@pytest.fixture
+def phrase_guardrail(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_PhraseGuardrail(guardrail_name="phrase", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+
+@pytest.mark.parametrize(
+    "blocked_turn",
+    (("Say a light breeze is coming",), ("Expect a light ", "breeze this afternoon. ")),
+)
+async def test_a_guardrail_blocked_dialogue_turn_is_refused_and_the_next_turn_is_spoken(
+    phrase_guardrail: None, blocked_turn: tuple[str, ...]
+) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            *(_dialogue_line(text) for text in blocked_turn),
+            '{"type":"response.create"}',
+            _dialogue_line("Hello there"),
+            '{"type":"response.create"}',
+        )
+    )
+
+    (error,) = _error_events_sent_to(client)
+    assert error["error"]["type"] == "guardrail_violation"
+    assert _spoken_texts(upstream_frames) == ["Hello there"]
+    assert upstream_frames.count('{"flush":true}') == 1
+
+
+@pytest.mark.parametrize(
+    ("between_lines", "refused_events"),
+    (
+        ((), 0),
+        (('{"keep_alive":true}',), 0),
+        (('{"type":"response.create","response":{"instructions":"Speak slowly"}}',), 1),
+        (('{"type":"response.create","response":"now"}',), 1),
+    ),
+    ids=("adjacent", "around_a_keep_alive", "around_a_refused_response_create", "around_a_malformed_response_create"),
+)
+async def test_a_masking_guardrail_masks_text_split_across_dialogue_lines(
+    phrase_guardrail: None, between_lines: tuple[str, ...], refused_events: int
+) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            _dialogue_line("Write to test@"),
+            *between_lines,
+            _dialogue_line("example.com today"),
+            '{"type":"session.close"}',
+        )
+    )
+
+    assert _spoken_texts(upstream_frames) == ["Write to [EMAIL] today"]
+    assert upstream_frames[-1] == '{"close_socket":true}'
+    assert len(_error_events_sent_to(client)) == refused_events
+
+
+async def test_a_response_create_applied_under_drop_params_speaks_the_held_text(phrase_guardrail: None) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            _dialogue_line("Write to test@"),
+            '{"type":"response.create","response":{"instructions":"Speak slowly"}}',
+            _dialogue_line("example.com today"),
+            '{"type":"session.close"}',
+        ),
+        drop_params=True,
+    )
+
+    assert _spoken_texts(upstream_frames) == ["Write to test@", "example.com today"]
+    assert upstream_frames.count('{"flush":true}') == 1
+    assert _error_events_sent_to(client) == []
+
+
+async def test_a_guardrail_holding_a_slowly_typed_dialogue_turn_keeps_the_session_open(phrase_guardrail: None) -> None:
+    words: Final = tuple(f"word{index} " for index in range(30))
+    upstream_frames, client = await _relay_dialogue(
+        (
+            '{"type":"session.update","session":{"voice":"one"}}',
+            *(_dialogue_line(word) for word in words),
+            '{"type":"response.create"}',
+        ),
+        typing_pause_seconds=0.1,
+        keepalive_seconds=0.5,
+        max_idle_seconds=2.0,
+    )
+
+    spoken_until_flush: Final = upstream_frames[: upstream_frames.index('{"flush":true}')]
+    assert '{"close_socket":true}' not in spoken_until_flush
+    assert '{"keep_alive":true}' in spoken_until_flush
+    assert _spoken_texts(upstream_frames) == ["".join(words)]
+    assert _error_events_sent_to(client) == []
+
+
+async def test_guarded_dialogue_text_held_past_ten_megabytes_is_refused_and_the_rest_is_spoken(
+    phrase_guardrail: None,
+) -> None:
+    near_the_cap: Final = "word " * (RealTimeStreaming._MAX_BUFFERED_BYTES // 5 - 1)
+    upstream_frames, client = await _relay_dialogue(
+        (
+            _dialogue_line(near_the_cap),
+            _dialogue_line("overflowing"),
+            _dialogue_line("end."),
+            '{"type":"response.create"}',
+        )
+    )
+
+    (error,) = _error_events_sent_to(client)
+    assert error["error"]["code"] == "held_text_too_large"
+    assert "".join(_spoken_texts(upstream_frames)) == near_the_cap + "end."
+
+
+async def test_a_dialogue_client_sending_only_session_updates_keeps_the_session_open() -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            *('{"type":"session.update","session":{"voice":"one"}}' for _ in range(30)),
+            _dialogue_line("Still here"),
+            '{"type":"response.create"}',
+        ),
+        typing_pause_seconds=0.1,
+        keepalive_seconds=0.5,
+        max_idle_seconds=2.0,
+    )
+
+    assert _spoken_texts(upstream_frames) == ["Still here"]
+    assert '{"close_socket":true}' not in upstream_frames[: upstream_frames.index('{"flush":true}')]
+    assert _error_events_sent_to(client) == []
+
+
+async def test_without_a_guardrail_dialogue_text_reaches_elevenlabs_before_the_turn_ends() -> None:
+    upstream_frames, _ = await _relay_dialogue((_dialogue_line("Expect a light "),))
+
+    assert _spoken_texts(upstream_frames) == ["Expect a light "]
 
 
 @pytest.mark.asyncio
@@ -8274,6 +8556,27 @@ class _BatchRealtimeConfig(_PassthroughRealtimeConfig):
             message, model, logging_obj, realtime_response_transform_input
         )
         return {**passthrough, "response": json.loads(message)}
+
+
+@pytest.mark.parametrize("disconnect", (False, True))
+@pytest.mark.parametrize("filtered", (False, True))
+async def test_speech_usage_is_logged_once_even_if_the_client_leaves_during_audio_done(
+    disconnect: bool, filtered: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if filtered:
+        monkeypatch.setattr(litellm, "logged_real_time_event_types", [])
+    done: Final = {"type": "response.done", "response": {"id": "turn", "usage": {"input_characters": 19}}}
+    batch: Final = json.dumps([{"type": "response.output_audio.done", "response_id": "turn"}, done]).encode()
+    client: Final = _client_ws_that_never_sends()
+    if disconnect:
+        client.send_text = AsyncMock(side_effect=WebSocketDisconnect(code=1006))
+    backend: Final = _backend_ws_closing_with(batch, ConnectionClosed(Close(1000, ""), None))
+    session: Final = _relay_session(client, backend, _BatchRealtimeConfig())
+
+    await session.run()
+
+    expected: Final = {"type": "response.done", "response": {"usage": {"input_characters": 19}}} if filtered else done
+    assert session.logging.logged_sessions == ((expected,),)
 
 
 def _billed_transcriptions(streaming: RealTimeStreaming) -> tuple[object, ...]:
