@@ -1,6 +1,6 @@
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final
 
 import pytest
@@ -784,6 +784,90 @@ class TestOllamaGetModelInfo:
 
         assert model_info["key"] == "ollama/llama2"
         assert model_info["litellm_provider"] == "ollama"
+
+
+def _bare_name_another_provider_prices() -> str:
+    ollama_names: Final = frozenset(name.partition("/")[2] for name in litellm.model_cost if name.startswith("ollama"))
+    return next(
+        name
+        for name, row in litellm.model_cost.items()
+        if "/" not in name
+        and row.get("litellm_provider") not in (None, "ollama", "ollama_chat")
+        and name not in ollama_names
+    )
+
+
+def _name_only_an_ollama_row_prices() -> str:
+    ollama_row_names: Final = (
+        name.removeprefix("ollama/")
+        for name, row in litellm.model_cost.items()
+        if row.get("litellm_provider") == "ollama"
+    )
+    return next(name for name in ollama_row_names if "ollama_chat/" + name not in litellm.model_cost)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "pick_name"),
+    [
+        pytest.param("ollama_chat/", _bare_name_another_provider_prices, id="ollama_chat-name-another-provider-prices"),
+        pytest.param("ollama/", _bare_name_another_provider_prices, id="ollama-name-another-provider-prices"),
+        pytest.param("ollama_chat/", _name_only_an_ollama_row_prices, id="ollama_chat-name-only-an-ollama-row-prices"),
+    ],
+)
+def test_proxy_model_info_asks_the_server_when_no_row_of_the_model_provider_prices_the_name(
+    monkeypatch: pytest.MonkeyPatch, prefix: str, pick_name: Callable[[], str]
+) -> None:
+    from litellm.proxy.auth.model_checks import deployment_model_info
+
+    name: Final = pick_name()
+    model: Final = prefix + name
+    asked: Final[list[object]] = []  # mutable-ok: the stub records each lookup
+    show_response: Final = {
+        "capabilities": ["completion", "tools", "vision", "thinking"],
+        "model_info": {"deepseek2.context_length": 1048576},
+    }
+
+    def show(url: str, json: Mapping[str, str], headers: Mapping[str, str] | None = None) -> DummyResponse:
+        asked.append(json["name"])
+        return DummyResponse(show_response, status_code=200)
+
+    monkeypatch.setattr("litellm.module_level_client.post", show)
+    litellm_params: Final = {"model": model, "api_base": "https://ollama.test"}
+    litellm.Router(model_list=[{"model_name": "cloud", "litellm_params": litellm_params}])
+    litellm.get_model_info.cache_clear()
+    try:
+        model_info: Final = deployment_model_info(model, litellm_params)
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert (
+        model_info.get("max_input_tokens"),
+        model_info.get("supports_function_calling"),
+        model_info.get("supports_vision"),
+        model_info.get("supports_reasoning"),
+    ) == (1048576, True, True, True)
+    assert set(asked) == {name}
+
+
+def test_a_registered_ollama_row_without_a_provider_answers_without_asking_the_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: Final[list[str]] = []  # mutable-ok: the stub records each lookup
+    monkeypatch.setattr(
+        "litellm.module_level_client.post",
+        lambda url, json, headers=None: asked.append(url) or DummyResponse({}, status_code=200),
+    )
+    litellm.register_model({"ollama_chat/operator-registered-model": {"max_input_tokens": 4242, "mode": "chat"}})
+    litellm.get_model_info.cache_clear()
+    try:
+        model_info: Final = litellm.get_model_info(
+            "ollama_chat/operator-registered-model", api_base="https://ollama.test"
+        )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert model_info["max_input_tokens"] == 4242
+    assert asked == []
 
 
 @pytest.mark.parametrize(

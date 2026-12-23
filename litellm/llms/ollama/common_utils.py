@@ -21,6 +21,12 @@ _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
 _THINK_OFF_REASON: Final = "Ollama takes think only as on or off, and litellm maps this level to off."
 _DECODED_JSON: Final = TypeAdapter(object)
+_OLLAMA_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
+
+
+def _row_provider(row: object) -> object:
+    fields: Final = as_str_mapping(row)
+    return None if fields is None else fields.get("litellm_provider")
 
 
 _SERVER_REPORTED_FIELDS: Final = (
@@ -227,30 +233,34 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return model
 
     @staticmethod
-    def _is_static_ollama_model(model: str) -> bool:
-        from litellm import model_cost
+    def _providers_the_static_lookup_accepts(model: str) -> frozenset[object]:
+        prefix: Final = model.partition("/")[0]
+        return frozenset({None, prefix}) if prefix in _OLLAMA_PROVIDERS else frozenset({None, *_OLLAMA_PROVIDERS})
 
+    @staticmethod
+    def _static_rows(model: str) -> tuple[object, ...]:
         stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
-        potential_model_names: Final = {
-            model,
-            stripped_model,
-            "ollama/" + stripped_model,
-            "ollama_chat/" + stripped_model,
-        }
-        model_cost_keys: Final = {key.lower() for key in (*model_cost,)}
-        return any(name.lower() in model_cost_keys for name in potential_model_names)
+        names: Final = frozenset(
+            name.lower()
+            for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
+        )
+        providers: Final = OllamaModelInfo._providers_the_static_lookup_accepts(model)
+        return tuple(
+            row for key, row in (*published().items(),) if key.lower() in names and _row_provider(row) in providers
+        )
+
+    @staticmethod
+    def _is_static_ollama_model(model: str) -> bool:
+        return len(OllamaModelInfo._static_rows(model)) > 0
 
     @staticmethod
     def is_in_loaded_cost_map(model: str) -> bool:
         """Whether the loaded cost map has a row for the model. A row that holds only what a router or
         ``register_model`` wrote does not count."""
-        stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
-        names: Final = {
-            name.lower()
-            for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
-        }
-        rows: Final = (row for key, row in (*published().items(),) if key.lower() in names)
-        return any(not isinstance(row, AliasedCostEntry) or row.keys() - row.registered_fields for row in rows)
+        return any(
+            not isinstance(row, AliasedCostEntry) or row.keys() - row.registered_fields
+            for row in OllamaModelInfo._static_rows(model)
+        )
 
     def look_up_server_reported_model_info(
         self, model: str, api_base: str | None, api_key: str | None
