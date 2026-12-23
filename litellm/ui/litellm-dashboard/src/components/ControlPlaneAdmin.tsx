@@ -1,117 +1,126 @@
 import { useTranslation } from "react-i18next";
 import { useState, type FormEvent } from "react";
+import { useController, type UseFormReturn } from "react-hook-form";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { DataplanesQuery } from "@/contexts/ControlPlaneContext";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import {
   hasDataplane,
   hasScope,
   type ControlPlaneApi,
   type ControlPlaneDataplane,
-  type ControlPlaneDataplaneInput,
   type ControlPlanePrincipal,
 } from "@/lib/http/controlPlane";
+import { mapControlPlaneDataplaneInput } from "./control-plane-dataplane-form/mapper";
+import {
+  controlPlaneDataplaneSchema,
+  defaultDataplaneFormValues,
+  type ControlPlaneDataplaneFormValues,
+} from "./control-plane-dataplane-form/schema";
+import { mapControlPlaneRoleInput } from "./control-plane-role-form/mapper";
+import {
+  controlPlaneRoleSchema,
+  defaultRoleFormValues,
+  type ControlPlaneRoleFormValues,
+} from "./control-plane-role-form/schema";
 import { ControlPlaneSectionHeader, ErrorNotice, ResultsTable, ScopedButton } from "./ControlPlaneShared";
 
 type Role = Awaited<ReturnType<ControlPlaneApi["roles"]>>["items"][number];
 type Section = "dataplanes" | "roles" | "audit";
 type Editor = { action: "create" } | { action: "edit" | "delete"; resource: ControlPlaneDataplane | Role };
 
-const read = (fields: FormData, name: string) => String(fields.get(name) ?? "").trim();
-const list = (fields: FormData, name: string) =>
-  read(fields, name)
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-
-function dataplaneInput(fields: FormData): ControlPlaneDataplaneInput {
-  const serviceToken = fields.get("serviceToken");
-  const clientSecret = fields.get("clientSecret");
-  if (typeof serviceToken !== "string" && typeof clientSecret !== "string")
-    throw new Error("Configure at least one credential.");
-  return {
-    name: read(fields, "name") || null,
-    url: read(fields, "url"),
-    allow_insecure_http: fields.has("http"),
-    service_token: typeof serviceToken === "string" ? { token: serviceToken } : null,
-    oidc_exchange:
-      typeof clientSecret === "string"
-        ? {
-            token_endpoint: read(fields, "tokenEndpoint"),
-            client_id: read(fields, "clientId"),
-            client_secret: clientSecret,
-            audience: read(fields, "audience") || null,
-            scope: read(fields, "scope") || null,
-            profile: fields.get("profile") === "jwt_bearer_obo" ? "jwt_bearer_obo" : "rfc8693",
-          }
-        : null,
-  };
-}
-
-function DataplaneFields({ plane }: { plane?: ControlPlaneDataplane }) {
+function DataplaneFields({
+  plane,
+  form,
+}: {
+  plane?: ControlPlaneDataplane;
+  form: UseFormReturn<ControlPlaneDataplaneFormValues>;
+}) {
   const { t } = useTranslation("translation", { keyPrefix: "controlPlane" });
-  const [serviceToken, setServiceToken] = useState(plane?.credentials.includes("service_token") ?? true);
-  const [oidc, setOidc] = useState(plane?.credentials.includes("oidc_exchange") ?? false);
+  const { field: serviceTokenField } = useController({ control: form.control, name: "useServiceToken" });
+  const { field: oidcField } = useController({ control: form.control, name: "useOidc" });
+  const serviceToken = serviceTokenField.value;
+  const oidc = oidcField.value;
+  const handleServiceTokenChange = (checked: boolean) => {
+    serviceTokenField.onChange(checked);
+    if (!checked) form.setValue("serviceToken", "");
+  };
+  const handleOidcChange = (checked: boolean) => {
+    oidcField.onChange(checked);
+    if (!checked) {
+      form.setValue("tokenEndpoint", "");
+      form.setValue("clientId", "");
+      form.setValue("clientSecret", "");
+      form.setValue("audience", "");
+      form.setValue("scope", "");
+      form.setValue("profile", "rfc8693");
+    }
+  };
   return (
     <>
       <label>
         {t("dataplaneId")}
-        <Input name="id" defaultValue={plane?.id} readOnly={!!plane} required />
+        <Input {...form.register("id")} defaultValue={plane?.id} readOnly={!!plane} required />
       </label>
       <label>
         {t("name")}
-        <Input name="name" defaultValue={plane?.name} />
+        <Input {...form.register("name")} defaultValue={plane?.name ?? undefined} />
       </label>
       <label>
         {codeSamples.controlPlane.url}
-        <Input name="url" type="url" defaultValue={plane?.url} required />
+        <Input {...form.register("url")} defaultValue={plane?.url} type="url" required />
       </label>
       <label className="flex gap-2">
-        <input type="checkbox" name="http" defaultChecked={plane?.url.startsWith("http://")} /> {t("allowInsecureHttp")}
+        <input type="checkbox" {...form.register("http")} /> {t("allowInsecureHttp")}
       </label>
       {plane && <p>{t("savingReplacesAllCredentialSettingsReenterCredentialsYouWantToRetain")}</p>}
       <label className="flex gap-2">
-        <input type="checkbox" checked={serviceToken} onChange={(event) => setServiceToken(event.target.checked)} />{" "}
+        <input
+          type="checkbox"
+          checked={serviceToken}
+          onChange={(event) => handleServiceTokenChange(event.target.checked)}
+        />{" "}
         {t("serviceToken")}
       </label>
       {serviceToken && (
         <label>
           {t("serviceTokenValue")}
-          <Input name="serviceToken" type="password" autoComplete="new-password" required />
+          <Input {...form.register("serviceToken")} type="password" autoComplete="new-password" required />
         </label>
       )}
       <label className="flex gap-2">
-        <input type="checkbox" checked={oidc} onChange={(event) => setOidc(event.target.checked)} />{" "}
+        <input type="checkbox" checked={oidc} onChange={(event) => handleOidcChange(event.target.checked)} />{" "}
         {t("oidcTokenExchange")}
       </label>
       {oidc && (
         <>
           <label>
             {t("tokenEndpoint")}
-            <Input name="tokenEndpoint" type="url" required />
+            <Input {...form.register("tokenEndpoint")} type="url" required />
           </label>
           <label>
             {t("clientId")}
-            <Input name="clientId" required />
+            <Input {...form.register("clientId")} required />
           </label>
           <label>
             {t("clientSecret")}
-            <Input name="clientSecret" type="password" autoComplete="new-password" required />
+            <Input {...form.register("clientSecret")} type="password" autoComplete="new-password" required />
           </label>
           <label>
             {t("audience")}
-            <Input name="audience" />
+            <Input {...form.register("audience")} />
           </label>
           <label>
             {t("scope")}
-            <Input name="scope" />
+            <Input {...form.register("scope")} />
           </label>
           <label className="grid gap-1">
             {t("profile")}
-            <select className="rounded border bg-background px-3 py-2" name="profile">
+            <select className="rounded border bg-background px-3 py-2" {...form.register("profile")}>
               <option value="rfc8693">{codeSamples.controlPlane.rfc8693}</option>
               <option value="jwt_bearer_obo">{codeSamples.controlPlane.jwtBearerObo}</option>
             </select>
@@ -122,34 +131,106 @@ function DataplaneFields({ plane }: { plane?: ControlPlaneDataplane }) {
   );
 }
 
-function RegistryFields({ editor, section, id }: { editor: Editor; section: Exclude<Section, "audit">; id?: string }) {
+function RoleFields({ role, id, form }: { role?: Role; id?: string; form: UseFormReturn<ControlPlaneRoleFormValues> }) {
   const { t } = useTranslation("translation", { keyPrefix: "controlPlane" });
-  const resource = "resource" in editor ? editor.resource : undefined;
-  if (editor.action === "delete") return <p>{t("confirmDeleteResource", { id })}</p>;
-  if (section === "dataplanes") return <DataplaneFields plane={resource && "id" in resource ? resource : undefined} />;
-  const role = resource && "scopes" in resource ? resource : undefined;
+  const { field: confirmReplace } = useController({ control: form.control, name: "confirmReplace" });
   const inherited = Boolean(role?.inherits.length);
   return (
     <>
       <label>
         {t("roleName")}
-        <Input name="id" defaultValue={id} readOnly={!!id} required />
+        <Input {...form.register("id")} defaultValue={id} readOnly={!!id} required />
       </label>
       {inherited && <p>{t("replaceInheritedRole", { scopes: role?.scopes.join(", ") || t("none") })}</p>}
       <label>
         {t("directScopesCommaSeparated")}
-        <Input name="scopes" defaultValue={inherited ? "" : role?.scopes.join(", ")} />
+        <Input {...form.register("scopes")} defaultValue={inherited ? "" : role?.scopes.join(", ")} />
       </label>
       <label>
         {t("inheritedRolesCommaSeparated")}
-        <Input name="inherits" defaultValue={role?.inherits.join(", ")} />
+        <Input {...form.register("inherits")} defaultValue={role?.inherits.join(", ")} />
       </label>
       {inherited && (
         <label className="flex gap-2">
-          <input required type="checkbox" /> {t("replaceTheExistingDirectScopesWithTheValuesEnteredAbove")}
+          <input
+            required
+            type="checkbox"
+            checked={confirmReplace.value}
+            onChange={(event) => confirmReplace.onChange(event.target.checked)}
+          />{" "}
+          {t("replaceTheExistingDirectScopesWithTheValuesEnteredAbove")}
         </label>
       )}
     </>
+  );
+}
+
+function RegistryEditorForm({
+  editor,
+  section,
+  id,
+  label,
+  pending,
+  writeBlocked,
+  onCancel,
+  onSubmitDataplane,
+  onSubmitRole,
+  onSubmitDelete,
+}: {
+  editor: Editor;
+  section: Exclude<Section, "audit">;
+  id?: string;
+  label: string;
+  pending: boolean;
+  writeBlocked?: string;
+  onCancel: () => void;
+  onSubmitDataplane: (values: ControlPlaneDataplaneFormValues) => void;
+  onSubmitRole: (values: ControlPlaneRoleFormValues) => void;
+  onSubmitDelete: () => void;
+}) {
+  const { t } = useTranslation("translation", { keyPrefix: "controlPlane" });
+  const resource = "resource" in editor ? editor.resource : undefined;
+  const plane = resource && "id" in resource ? resource : undefined;
+  const role = resource && "scopes" in resource ? resource : undefined;
+  const dataplaneForm = useZodForm(controlPlaneDataplaneSchema, {
+    defaultValues: defaultDataplaneFormValues(plane),
+  });
+  const roleForm = useZodForm(controlPlaneRoleSchema, {
+    defaultValues: defaultRoleFormValues(role, id),
+  });
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (editor.action === "delete") {
+      onSubmitDelete();
+    } else if (section === "dataplanes") {
+      onSubmitDataplane(dataplaneForm.getValues());
+    } else {
+      onSubmitRole(roleForm.getValues());
+    }
+  };
+
+  const renderFields = () => {
+    if (editor.action === "delete") return <p>{t("confirmDeleteResource", { id })}</p>;
+    if (section === "dataplanes") return <DataplaneFields plane={plane} form={dataplaneForm} />;
+    return <RoleFields role={role} id={id} form={roleForm} />;
+  };
+
+  return (
+    <form className="grid max-w-lg gap-3 rounded border p-4" onSubmit={handleSubmit}>
+      <h3 className="font-semibold">{t(`${editor.action}Resource`, { label })}</h3>
+      <fieldset disabled={pending} className="grid gap-3">
+        {renderFields()}
+      </fieldset>
+      <div className="flex gap-2">
+        <ScopedButton reason={writeBlocked} type="submit" disabled={pending}>
+          {editor.action === "delete" ? t("confirmDelete") : t("save")}
+        </ScopedButton>
+        <Button type="button" onClick={onCancel} variant="outline" disabled={pending}>
+          {t("cancel")}
+        </Button>
+      </div>
+    </form>
   );
 }
 
@@ -219,25 +300,15 @@ function Registry({
     setError(undefined);
     setEditor(value);
   };
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function runSubmit(identifier: string, actionFn: () => Promise<unknown>) {
     if (writeBlocked || pending || !editor) return;
-    const fields = new FormData(event.currentTarget);
-    const identifier = id ?? read(fields, "id");
     setPending(true);
     setError(undefined);
     try {
       if (editor.action === "create" && items?.some((item) => ("id" in item ? item.id : item.name) === identifier)) {
         throw new Error(t("idExists"));
       }
-      if (editor.action === "delete") {
-        if (section === "dataplanes") await api.deleteDataplane(identifier);
-        else await api.deleteRole(identifier);
-      } else if (section === "dataplanes") {
-        await api.saveDataplane(identifier, dataplaneInput(fields));
-      } else {
-        await api.saveRole(identifier, { scopes: list(fields, "scopes"), inherits: list(fields, "inherits") });
-      }
+      await actionFn();
       setEditor(undefined);
       await Promise.all([client.invalidateQueries(), section === "dataplanes" ? planes.refetch() : undefined]);
     } catch (error) {
@@ -287,20 +358,30 @@ function Registry({
       <ErrorNotice error={error} />
       {result.isPending && <p role="status">{t("loadingRegistry", { label })}</p>}
       {editor && (
-        <form key={`${editor.action}:${id ?? ""}`} className="grid max-w-lg gap-3 rounded border p-4" onSubmit={submit}>
-          <h3 className="font-semibold">{t(`${editor.action}Resource`, { label })}</h3>
-          <fieldset disabled={pending} className="grid gap-3">
-            <RegistryFields editor={editor} section={section} id={id} />
-          </fieldset>
-          <div className="flex gap-2">
-            <ScopedButton reason={writeBlocked} type="submit" disabled={pending}>
-              {editor.action === "delete" ? t("confirmDelete") : t("save")}
-            </ScopedButton>
-            <Button type="button" onClick={() => setEditor(undefined)} variant="outline" disabled={pending}>
-              {t("cancel")}
-            </Button>
-          </div>
-        </form>
+        <RegistryEditorForm
+          key={`${editor.action}:${id ?? ""}`}
+          editor={editor}
+          section={section}
+          id={id}
+          label={label}
+          pending={pending}
+          writeBlocked={writeBlocked}
+          onCancel={() => setEditor(undefined)}
+          onSubmitDataplane={(values) => {
+            const identifier = id ?? values.id.trim();
+            void runSubmit(identifier, () => api.saveDataplane(identifier, mapControlPlaneDataplaneInput(values)));
+          }}
+          onSubmitRole={(values) => {
+            const identifier = id ?? values.id.trim();
+            void runSubmit(identifier, () => api.saveRole(identifier, mapControlPlaneRoleInput(values)));
+          }}
+          onSubmitDelete={() => {
+            const identifier = id ?? "";
+            void runSubmit(identifier, () =>
+              section === "dataplanes" ? api.deleteDataplane(identifier) : api.deleteRole(identifier),
+            );
+          }}
+        />
       )}
       {items && (
         <RegistryTable

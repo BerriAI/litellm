@@ -1,5 +1,6 @@
 import { UserPlus } from "lucide-react";
 import { useId, useState, type ChangeEvent } from "react";
+import { useController } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { useBulkAddTeamMembers } from "@/app/(dashboard)/hooks/teams/useBulkAddTeamMembers";
 import type { Member } from "@/components/networking";
@@ -11,13 +12,10 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  BULK_ADD_MEMBERS_LIMIT,
-  isValidMemberBudget,
-  parseMemberList,
-  type AddedOutcome,
-  type MemberRole,
-} from "./bulkAddTeamMembers";
+import { useZodForm } from "@/lib/forms/useZodForm";
+import { mapBulkAddMembersInput } from "./bulk-add-members-form/mapper";
+import { bulkAddMembersSchema, emptyBulkAddMembersForm } from "./bulk-add-members-form/schema";
+import { BULK_ADD_MEMBERS_LIMIT, parseMemberList, type AddedOutcome, type MemberRole } from "./bulkAddTeamMembers";
 
 interface BulkAddMembersProps {
   canEdit: boolean;
@@ -26,10 +24,7 @@ interface BulkAddMembersProps {
   onMembersAdded: () => void;
 }
 
-type FormValues = Readonly<{ text: string; role: MemberRole; budget: string }>;
 type FailedOutcome = Extract<AddedOutcome, { status: "failed" }>;
-
-const EMPTY_FORM: FormValues = { text: "", role: "user", budget: "" };
 
 const SKIP_REASON_KEYS = {
   invalid: "teams.bulkAddMembers.skipReason.invalid",
@@ -139,19 +134,22 @@ export default function BulkAddMembersDialog({
 }: BulkAddMembersDialogProps) {
   const { t } = useTranslation();
   const fieldId = useId();
-  const [values, setValues] = useState<FormValues>(EMPTY_FORM);
+  const form = useZodForm(bulkAddMembersSchema, { defaultValues: emptyBulkAddMembersForm });
+  const { field: textField } = useController({ control: form.control, name: "text" });
+  const { field: roleField } = useController({ control: form.control, name: "role" });
+  const { field: budgetField } = useController({ control: form.control, name: "budget" });
   const [outcomes, setOutcomes] = useState<readonly AddedOutcome[] | null>(null);
   const [processed, setProcessed] = useState(0);
   const { mutate, isPending } = useBulkAddTeamMembers();
   const existingEmails = members.flatMap((member) => (member.user_email ? [member.user_email] : []));
-  const { emails, skipped } = parseMemberList(values.text, existingEmails);
+  const { emails, skipped } = parseMemberList(textField.value, existingEmails);
   const overLimit = emails.length > BULK_ADD_MEMBERS_LIMIT;
-  const budgetValid = isValidMemberBudget(values.budget);
+  const budgetValid = bulkAddMembersSchema.shape.budget.safeParse(budgetField.value).success;
   const canSubmit = emails.length > 0 && !overLimit && budgetValid;
   const roleLabels = { user: t("teams.bulkAddMembers.roles.user"), admin: t("teams.bulkAddMembers.roles.admin") };
 
   const close = () => {
-    setValues(EMPTY_FORM);
+    form.reset(emptyBulkAddMembersForm);
     setOutcomes(null);
     onClose();
   };
@@ -160,7 +158,7 @@ export default function BulkAddMembersDialog({
     const file = event.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => setValues((current) => ({ ...current, text: String(reader.result ?? "") }));
+    reader.onload = () => textField.onChange(String(reader.result ?? ""));
     reader.readAsText(file);
   };
 
@@ -171,7 +169,7 @@ export default function BulkAddMembersDialog({
 
   const submit = () => {
     setProcessed(0);
-    const input = { teamId, emails, role: values.role, budget: values.budget, onProgress: setProcessed };
+    const input = mapBulkAddMembersInput(teamId, emails, form.getValues(), setProcessed);
     mutate(input, { onSuccess: showOutcomes });
   };
 
@@ -196,8 +194,8 @@ export default function BulkAddMembersDialog({
                   id={`${fieldId}-emails`}
                   className="max-h-48 font-mono text-xs"
                   rows={6}
-                  value={values.text}
-                  onChange={(event) => setValues((current) => ({ ...current, text: event.target.value }))}
+                  value={textField.value}
+                  onChange={(event) => textField.onChange(event.target.value)}
                 />
                 <FieldDescription>{t("teams.bulkAddMembers.fields.emails.description")}</FieldDescription>
                 {overLimit && (
@@ -213,9 +211,9 @@ export default function BulkAddMembersDialog({
                   <FieldLabel htmlFor={`${fieldId}-role`}>{t("teams.bulkAddMembers.fields.role.label")}</FieldLabel>
                   <Select
                     items={roleLabels}
-                    value={values.role}
+                    value={roleField.value}
                     onValueChange={(role: MemberRole | null) =>
-                      setValues((current) => ({ ...current, role: role ?? "user" }))
+                      roleField.onChange(role ?? emptyBulkAddMembersForm.role)
                     }
                   >
                     <SelectTrigger id={`${fieldId}-role`} className="w-full">
@@ -232,8 +230,8 @@ export default function BulkAddMembersDialog({
                   <Input
                     id={`${fieldId}-budget`}
                     inputMode="decimal"
-                    value={values.budget}
-                    onChange={(event) => setValues((current) => ({ ...current, budget: event.target.value }))}
+                    value={budgetField.value}
+                    onChange={(event) => budgetField.onChange(event.target.value)}
                   />
                   <FieldDescription>{t("teams.bulkAddMembers.fields.budget.description")}</FieldDescription>
                   {!budgetValid && <FieldError>{t("teams.bulkAddMembers.fields.budget.invalid")}</FieldError>}
