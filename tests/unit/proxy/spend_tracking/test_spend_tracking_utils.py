@@ -7273,11 +7273,42 @@ def test_get_logging_payload_redacts_stored_provider_prompts_when_redaction_is_o
     payload: Final = get_logging_payload(
         kwargs=kwargs,
         response_obj=None,
-        start_time=datetime.datetime.now(timezone.utc),
-        end_time=datetime.datetime.now(timezone.utc),
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=timezone.utc),
+        end_time=datetime.datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
 
     expected: Final = {"metadata": {"raw": {"detail": [{"type": "literal_error", "input": expected_input}]}}}
     stored_row: Final = json.loads(payload["metadata"])["error_information"]["provider_specific_fields"]
     stored_request: Final = json.loads(payload["proxy_server_request"])["metadata"]["error_information"]
     assert (stored_row, stored_request["provider_specific_fields"]) == (expected, expected)
+
+
+@pytest.mark.parametrize("error_information", ["not an object", 7, ["a list"]])
+def test_get_logging_payload_keeps_non_object_error_information_when_redaction_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    error_information: object,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    kwargs: Final = {
+        "call_type": "pass_through_endpoint",
+        "litellm_params": {
+            "metadata": {
+                "headers": {"x-litellm-enable-message-redaction": "true"},
+                "error_information": error_information,
+            },
+            "proxy_server_request": {"body": {"model": "gpt-4o", "metadata": {"error_information": error_information}}},
+        },
+    }
+
+    payload: Final = get_logging_payload(
+        kwargs=kwargs,
+        response_obj=None,
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=timezone.utc),
+        end_time=datetime.datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+    stored_row: Final = json.loads(payload["metadata"])["error_information"]
+    stored_request: Final = json.loads(payload["proxy_server_request"])["metadata"]["error_information"]
+    assert (stored_row, stored_request) == (error_information, error_information)

@@ -1549,7 +1549,7 @@ def _stored_error_information_with_requested_redaction(
     error_information: StandardLoggingPayloadErrorInformation | None,
     kwargs: object,
 ) -> StandardLoggingPayloadErrorInformation | None:
-    if error_information is None or not should_store_prompts_and_responses_in_spend_logs():
+    if not isinstance(error_information, Mapping) or not should_store_prompts_and_responses_in_spend_logs():
         return error_information
     provider_fields: Final[object] = error_information.get("provider_specific_fields")
     if not isinstance(provider_fields, Mapping):
