@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
@@ -263,4 +263,41 @@ export function useEditableAgents(teamId: string) {
       return apiClient.get<EditableAgent[]>("/v1/change_requests/agents", request);
     },
   });
+}
+
+export type Viewer = { admin: boolean; userId: string };
+
+type Users = { users?: { user_id: string; user_email: string | null }[] };
+
+export function usePeople({ admin, userId }: Viewer, batches: readonly (string | null)[][]) {
+  const { accessToken } = useAuthorized();
+  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const results = useQueries({
+    queries: batches.map((batch) => {
+      const ids = [...new Set(batch)]
+        .filter((id) => id !== null)
+        .sort()
+        .join(",");
+      return {
+        queryKey: ["agentChangePeople", ids],
+        enabled: admin && ids !== "",
+        retry: false,
+        queryFn: ({ signal }: { signal: AbortSignal }) =>
+          apiClient.get<Users>("/user/list", { accessToken, query: { user_ids: ids, page_size: 100 }, signal }),
+      };
+    }),
+  });
+  // Matched by the whole ID, because the proxy searches a single one as part of an ID.
+  const emails = new Map(results.flatMap((result) => result.data?.users ?? []).map((u) => [u.user_id, u.user_email]));
+  const named = (id: string) => emails.get(id) || id;
+  return {
+    author: (id: string) => {
+      if (admin) return named(id);
+      return id === userId ? t("you") : id;
+    },
+    decision: (id: string) => {
+      if (admin) return t("decisionBy", { actor: named(id) });
+      return id === userId ? t("decidedByYou") : t("decidedByAdmin");
+    },
+  };
 }

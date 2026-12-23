@@ -1,3 +1,4 @@
+import json
 import re
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -55,22 +56,29 @@ class _NamedImage:
     asset: DecisionsAsset
 
 
-def _free_names(taken: Collection[str], width: int) -> Iterator[str]:
+def _free_names(taken: Collection[str], caller_texts: Collection[str], width: int) -> Iterator[str]:
     indexes: Final = takewhile(lambda index: len(str(index)) <= width, count(1))
     candidates: Final = (f"{IMAGE_NAME_PREFIX}{index:0{width}d}" for index in indexes)
-    return (name for name in candidates if not any(other.startswith(name) for other in taken))
+    return (
+        name
+        for name in candidates
+        if not any(other.startswith(name) for other in taken) and not any(name in text for text in caller_texts)
+    )
 
 
-def _position_names(positions: int, taken: Collection[str]) -> tuple[str, ...]:
-    batches: Final = (tuple(islice(_free_names(taken, width), positions)) for width in count(len(str(positions))))
+def _position_names(positions: int, taken: Collection[str], caller_texts: Collection[str]) -> tuple[str, ...]:
+    batches: Final = (
+        tuple(islice(_free_names(taken, caller_texts, width), positions)) for width in count(len(str(positions)))
+    )
     return next(names for names in batches if len(names) == positions)
 
 
 def _named_images(
-    image_urls: Sequence[str], taken: Collection[str], dropped: frozenset[int]
+    image_urls: Sequence[str], taken: Collection[str], caller_texts: Collection[str], dropped: frozenset[int]
 ) -> tuple[_NamedImage | None, ...]:
     assets: Final = tuple(map(_image_asset, image_urls))
-    names: Final = _position_names(len(assets) + len(dropped), taken)
+    unconverted_urls: Final = tuple(url for url, asset in zip(image_urls, assets) if asset is None)
+    names: Final = _position_names(len(assets) + len(dropped), taken, (*caller_texts, *unconverted_urls))
     kept_names: Final = (name for position, name in enumerate(names, start=1) if position not in dropped)
     named: Final = tuple((asset, name) for asset, name in zip(assets, kept_names) if asset is not None)
     first_name_of: Final = MappingProxyType(dict(reversed(named)))
@@ -111,6 +119,7 @@ def with_message_images_as_assets(request: DecisionsIRRequest) -> DecisionsIRReq
     named_images: Final = _named_images(
         tuple(part.image_url for part in parts if isinstance(part, OpenAIDecisionInputImage)),
         request.assets,
+        tuple(part for part in parts if isinstance(part, str)),
         request.dropped_image_positions,
     )
     image_ranks: Final = accumulate(int(isinstance(part, OpenAIDecisionInputImage)) for part in parts)
@@ -146,7 +155,10 @@ def with_state_images_as_assets(request: DecisionsIRRequest) -> DecisionsIRReque
     if not isinstance(request.input, DecisionsIRState):
         return request
     named_images: Final = _named_images(
-        tuple(map(_image_data_url, request.input.images)), request.assets, request.dropped_image_positions
+        tuple(map(_image_data_url, request.input.images)),
+        request.assets,
+        (json.dumps(request.input.state, default=str),),
+        request.dropped_image_positions,
     )
     names: Final = tuple(image.name for image in named_images if image is not None)
     if not names:
