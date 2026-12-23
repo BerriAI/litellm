@@ -23,7 +23,7 @@ from litellm.proxy.agent_endpoints.change_requests import (
     read,
     withdraw,
 )
-from litellm.proxy.agent_endpoints.team_grant import not_a_person
+from litellm.proxy.agent_endpoints.team_grant import VIEWERS, not_a_person
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
@@ -104,7 +104,9 @@ def _actor(auth: UserAPIKeyAuth, change_id: str) -> Actor:
     # Postgres stores no NUL, so no change has an ID that holds one.
     if "\x00" in change_id:
         _refuse(NOT_FOUND)
-    return Actor(auth.user_id, admin=auth.user_role == LitellmUserRoles.PROXY_ADMIN)
+    return Actor(
+        auth.user_id, admin=auth.user_role == LitellmUserRoles.PROXY_ADMIN, view_only=auth.user_role in VIEWERS
+    )
 
 
 def _answer(result: AgentChangeDetail | Refused) -> AgentChangeDetail:
