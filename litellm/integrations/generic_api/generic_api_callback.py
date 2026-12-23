@@ -12,7 +12,7 @@ import os
 import re
 import time
 import traceback
-from collections.abc import Coroutine, Mapping
+from collections.abc import Coroutine, Mapping, Sequence
 from typing import Final, Literal, get_args
 
 import httpx
@@ -22,6 +22,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.litellm_core_utils.core_helpers import require_get
 from litellm.litellm_core_utils.logging_utils import logged_request_messages
@@ -81,6 +82,14 @@ def get_callback_config(callback_name: str) -> dict | None:
     """
     compatible_callbacks: Final = load_compatible_callbacks()
     return compatible_callbacks.get(callback_name)
+
+
+async def _serialized_between_event_loop_turns(batch: Sequence[object], max_depth: int) -> tuple[str, ...]:
+    bodies: Final[list[str]] = []
+    for entry in batch:
+        bodies.append(safe_dumps(entry, max_depth=max_depth))
+        await asyncio.sleep(0)
+    return tuple(bodies)
 
 
 def substitute_env_variables(value: str) -> str:
@@ -448,10 +457,10 @@ class GenericAPILogger(CustomBatchLogger):
 
             if self.log_format == "single":
                 # Send each log as individual HTTP request in parallel
-                tasks: Final[list[Coroutine[object, object, httpx.Response]]] = []
-                for log_entry in batch:
-                    task = self._post_with_retries(data=safe_dumps(log_entry))
-                    tasks.append(task)
+                tasks: Final[list[Coroutine[object, object, httpx.Response]]] = [
+                    self._post_with_retries(data=body)
+                    for body in await _serialized_between_event_loop_turns(batch, DEFAULT_MAX_RECURSE_DEPTH)
+                ]
 
                 # Execute all requests in parallel
                 responses: Final = await asyncio.gather(*tasks, return_exceptions=True)
@@ -470,9 +479,10 @@ class GenericAPILogger(CustomBatchLogger):
             else:
                 # Format the payload based on log_format
                 if self.log_format == "json_array":
-                    data = safe_dumps(batch)
+                    entries: Final = await _serialized_between_event_loop_turns(batch, DEFAULT_MAX_RECURSE_DEPTH - 1)
+                    data = f"[{', '.join(entries)}]"
                 elif self.log_format == "ndjson":
-                    data = "\n".join(safe_dumps(log) for log in batch)
+                    data = "\n".join(await _serialized_between_event_loop_turns(batch, DEFAULT_MAX_RECURSE_DEPTH))
                 else:
                     raise ValueError(f"Unknown log_format: {self.log_format}")
 

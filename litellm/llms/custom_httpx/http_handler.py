@@ -448,13 +448,14 @@ _STREAMING_ERROR_BODY_READ_EXECUTOR: Final = concurrent.futures.ThreadPoolExecut
 )
 
 
-_SURROGATE_RE: Final = re.compile(r"[\ud800-\udfff]")
-
-
 def _repair_surrogates(value: str) -> str:
-    if not _SURROGATE_RE.search(value):
+    if value.isascii():
         return value
-    return value.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le", errors="replace")
+    try:
+        _ = value.encode("utf-8")
+    except UnicodeEncodeError:
+        return value.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le", errors="replace")
+    return value
 
 
 def _prepare_request_data_and_content(

@@ -1310,3 +1310,75 @@ async def test_queued_logs_go_to_the_replacement_only_when_it_accepts_every_even
         replacement.shutdown()
         await replacement._flush_task
         await handler.close()
+
+
+def _nested(levels: int) -> object:
+    value: object = "leaf"
+    for _ in range(levels):
+        value = {"child": value}
+    return value
+
+
+async def _flushed_requests(
+    logs: Sequence[dict[str, object]], log_format: LOG_FORMAT_TYPES
+) -> tuple[tuple[httpx.Request, ...], int]:
+    sink: Final = _InProcessLogSink()
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(sink.respond))
+    before_tasks: Final = frozenset(asyncio.all_tasks())
+    logger: Final = GenericAPILogger(
+        endpoint="https://owned-logger.invalid",
+        async_httpx_client=handler,
+        log_format=log_format,
+        batch_size=1000,
+        flush_interval=3600,
+    )
+    owned_tasks: Final = frozenset(asyncio.all_tasks()) - before_tasks
+    turns_taken_by_other_work = 0
+
+    async def other_work() -> None:
+        nonlocal turns_taken_by_other_work
+        while not sink.requests:
+            turns_taken_by_other_work += 1
+            await asyncio.sleep(0)
+
+    try:
+        for log in logs:
+            await logger.async_log_success_event({"standard_logging_object": log}, None, None, None)
+        async with asyncio.TaskGroup() as group:
+            _ = group.create_task(other_work())
+            await logger.flush_queue()
+        return sink.requests, turns_taken_by_other_work
+    finally:
+        for task in owned_tasks:
+            task.cancel()
+        await asyncio.gather(*owned_tasks, return_exceptions=True)
+        await handler.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log_format", ("json_array", "ndjson", "single"))
+async def test_flush_lets_other_work_run_between_serialized_entries(log_format: LOG_FORMAT_TYPES) -> None:
+    logs: Final = [{"id": f"log-{index}"} for index in range(200)]
+
+    requests, turns_taken_by_other_work = await _flushed_requests(logs, log_format)
+
+    assert tuple(_received_log_ids(requests, log_format)) == tuple(log["id"] for log in logs)
+    assert turns_taken_by_other_work >= len(logs), (
+        f"other work ran {turns_taken_by_other_work} times while {len(logs)} entries were serialized"
+    )
+
+
+@pytest.mark.asyncio
+async def test_json_array_body_matches_serializing_the_whole_batch_at_once() -> None:
+    from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+    from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+
+    logs: Final[list[dict[str, object]]] = [
+        {"id": "shallow", "values": [1, 2.5, None, "text"]},
+        {"id": "at-limit", "nested": _nested(DEFAULT_MAX_RECURSE_DEPTH - 2)},
+        {"id": "past-limit", "nested": _nested(DEFAULT_MAX_RECURSE_DEPTH + 3)},
+    ]
+
+    requests, _ = await _flushed_requests(logs, "json_array")
+
+    assert [request.content.decode() for request in requests] == [safe_dumps(tuple(logs))]
