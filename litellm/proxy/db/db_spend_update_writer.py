@@ -16,7 +16,7 @@ import uuid
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from functools import reduce
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
@@ -285,10 +285,6 @@ def _cost_row_to_write(payload: SpendLogsPayload, disable_spend_logs: bool) -> M
     return legacy_cost_receipt(payload)
 
 
-class _SpendIncrement(TypedDict):
-    increment: ReadOnly[float]
-
-
 class _MemberSpendRow(TypedDict):
     user_id: ReadOnly[str]
     team_id: ReadOnly[str]
@@ -301,9 +297,6 @@ class SpendUpsertTable(Protocol):
 
 class _SpendBatch(Protocol):
     @property
-    def litellm_usertable(self) -> BatchTable: ...
-
-    @property
     def litellm_endusertable(self) -> SpendUpsertTable: ...
 
     @property
@@ -312,31 +305,13 @@ class _SpendBatch(Protocol):
     def execute_raw(self, query: LiteralString, *args: object) -> None: ...
 
     @property
-    def litellm_verificationtoken(self) -> BatchTable: ...
-
-    @property
     def litellm_teamtable(self) -> BatchTable: ...
 
     @property
     def litellm_teammembership(self) -> BatchTable: ...
 
     @property
-    def litellm_organizationtable(self) -> BatchTable: ...
-
-    @property
     def litellm_organizationmembership(self) -> BatchTable: ...
-
-    @property
-    def litellm_projecttable(self) -> BatchTable: ...
-
-    @property
-    def litellm_tagtable(self) -> BatchTable: ...
-
-    @property
-    def litellm_agentstable(self) -> BatchTable: ...
-
-    @property
-    def litellm_modelaccessgroupbudgettable(self) -> BatchTable: ...
 
     @property
     def litellm_customerorganizationtable(self) -> BatchTable: ...
@@ -368,20 +343,6 @@ class _AppSpendBatch(Protocol):
 _EntitySpendTable: TypeAlias = Literal[
     "litellm_tagtable", "litellm_agentstable", "litellm_modelaccessgroupbudgettable", "litellm_projecttable"
 ]
-
-
-_ENTITY_SPEND_TABLES: Final[Mapping[_EntitySpendTable, Callable[[_SpendBatch], BatchTable]]] = MappingProxyType(
-    {
-        "litellm_tagtable": lambda batcher: batcher.litellm_tagtable,
-        "litellm_agentstable": lambda batcher: batcher.litellm_agentstable,
-        "litellm_modelaccessgroupbudgettable": lambda batcher: batcher.litellm_modelaccessgroupbudgettable,
-        "litellm_projecttable": lambda batcher: batcher.litellm_projecttable,
-    }
-)
-
-
-def _entity_spend_table(batcher: _SpendBatch, table_accessor: _EntitySpendTable) -> BatchTable:
-    return _ENTITY_SPEND_TABLES[table_accessor](batcher)
 
 
 class SpendBatchManager(Protocol):
@@ -638,16 +599,6 @@ def _timed_request_duration_ms(
     return duration_ms
 
 
-_ENTITY_SPEND_MODELS: Final[Mapping[_EntitySpendTable, str]] = MappingProxyType(
-    {
-        "litellm_tagtable": "LiteLLM_TagTable",
-        "litellm_agentstable": "LiteLLM_AgentsTable",
-        "litellm_modelaccessgroupbudgettable": "LiteLLM_ModelAccessGroupBudgetTable",
-        "litellm_projecttable": "LiteLLM_ProjectTable",
-    }
-)
-
-
 @asynccontextmanager
 async def _spend_update_tx(
     prisma_client: PrismaClient,
@@ -767,6 +718,58 @@ ON CONFLICT (user_id, team_id) DO UPDATE
 SET spend = "LiteLLM_TeamMembership".spend + EXCLUDED.spend,
     total_spend = GREATEST("LiteLLM_TeamMembership".total_spend, "LiteLLM_TeamMembership".spend) + EXCLUDED.total_spend
 """
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _SpendTable:
+    name: LiteralString
+    id_column: LiteralString
+    also_sets: LiteralString = ""
+
+    @property
+    def increment_sql(self) -> LiteralString:
+        """Adds every row's cost in one statement. Rows are locked in the code point order Python sorts ids in, which
+        every other spend writer follows, so two pods flushing the same rows cannot deadlock. The costs travel as one
+        JSON document for the reason ``_TEAM_MEMBER_SPEND_SQL`` gives."""
+        return f"""
+WITH charged AS MATERIALIZED (
+    SELECT held."{self.id_column}" AS id, delta.cost
+    FROM jsonb_to_recordset($1::jsonb) AS delta(id text, cost float8)
+    JOIN "{self.name}" held ON held."{self.id_column}" = delta.id
+    ORDER BY held."{self.id_column}" COLLATE "C"
+    FOR NO KEY UPDATE OF held
+)
+UPDATE "{self.name}" AS target
+SET spend = target.spend + charged.cost,
+    updated_at = CURRENT_TIMESTAMP AT TIME ZONE 'UTC'{self.also_sets}
+FROM charged
+WHERE target."{self.id_column}" = charged.id
+"""
+
+
+_KEY_SPEND: Final = _SpendTable(
+    "LiteLLM_VerificationToken",
+    "token",
+    """,
+    total_spend = target.total_spend + charged.cost,
+    last_active = CURRENT_TIMESTAMP AT TIME ZONE 'UTC'""",
+)
+_USER_SPEND: Final = _SpendTable("LiteLLM_UserTable", "user_id")
+_TEAM_SPEND: Final = _SpendTable("LiteLLM_TeamTable", "team_id")
+_ORGANIZATION_SPEND: Final = _SpendTable("LiteLLM_OrganizationTable", "organization_id")
+_ENTITY_SPEND_TABLES: Final[Mapping[_EntitySpendTable, _SpendTable]] = MappingProxyType(
+    {
+        "litellm_tagtable": _SpendTable("LiteLLM_TagTable", "tag_name"),
+        "litellm_agentstable": _SpendTable("LiteLLM_AgentsTable", "agent_id"),
+        "litellm_modelaccessgroupbudgettable": _SpendTable("LiteLLM_ModelAccessGroupBudgetTable", "access_group_name"),
+        "litellm_projecttable": _SpendTable("LiteLLM_ProjectTable", "project_id"),
+    }
+)
+
+
+async def _increment_spend(transaction: _SpendTransaction, table: _SpendTable, cost_by_id: Mapping[str, float]) -> None:
+    rows: Final = tuple({"id": entity_id, "cost": cost} for entity_id, cost in cost_by_id.items())
+    _ = await transaction.execute_raw(table.increment_sql, json.dumps(rows))
 
 
 def _org_members_in_key_order(spend_by_member_key: Mapping[str, float]) -> tuple[tuple[tuple[str, str], float], ...]:
@@ -2742,13 +2745,7 @@ class DBSpendUpdateWriter:
                     async with _spend_update_tx(
                         prisma_client, "LiteLLM_OrganizationTable", outer_transaction=outer_transaction
                     ) as transaction:
-                        async with transaction.batch_() as batcher:
-                            # Sort by org_id for consistent lock ordering across pods to prevent deadlocks.
-                            for org_id, response_cost in sorted(org_list_transactions.items()):
-                                batcher.litellm_organizationtable.update_many(  # 'update_many' prevents error from being raised if no row exists
-                                    where={"organization_id": org_id},
-                                    data={"spend": {"increment": response_cost}},
-                                )
+                        await _increment_spend(transaction, _ORGANIZATION_SPEND, org_list_transactions)
                         await record_organization_budget_alerts(transaction, org_list_transactions, proxy_logging_obj)
                     break
                 except Exception as e:
@@ -2807,16 +2804,7 @@ class DBSpendUpdateWriter:
                     async with _spend_update_tx(
                         prisma_client, "LiteLLM_TeamTable", outer_transaction=outer_transaction
                     ) as transaction:
-                        async with transaction.batch_() as batcher:
-                            # Sort by team_id for consistent lock ordering across pods to prevent deadlocks.
-                            for team_id, response_cost in sorted(team_list_transactions.items()):
-                                verbose_proxy_logger.debug(
-                                    "Updating spend for team id=%s by %s", team_id, response_cost
-                                )
-                                batcher.litellm_teamtable.update_many(  # 'update_many' prevents error from being raised if no row exists
-                                    where={"team_id": team_id},
-                                    data={"spend": {"increment": response_cost}},
-                                )
+                        await _increment_spend(transaction, _TEAM_SPEND, team_list_transactions)
                     break
                 except Exception as e:
                     if outer_transaction is not None:
@@ -2841,15 +2829,7 @@ class DBSpendUpdateWriter:
                     async with _spend_update_tx(
                         prisma_client, "LiteLLM_UserTable", outer_transaction=outer_transaction
                     ) as transaction:
-                        async with transaction.batch_() as batcher:
-                            # Sort by ID for consistent lock ordering across pods to prevent deadlocks.
-                            # batch_() issues statements sequentially within the tx, so iteration
-                            # order = lock acquisition order.
-                            for user_id, response_cost in sorted(user_list_transactions.items()):
-                                batcher.litellm_usertable.update_many(
-                                    where={"user_id": user_id},
-                                    data={"spend": {"increment": response_cost}},
-                                )
+                        await _increment_spend(transaction, _USER_SPEND, user_list_transactions)
                     break
                 except Exception as e:
                     if outer_transaction is not None:
@@ -2938,18 +2918,7 @@ class DBSpendUpdateWriter:
                     async with _spend_update_tx(
                         prisma_client, "LiteLLM_VerificationToken", outer_transaction=outer_transaction
                     ) as transaction:
-                        async with transaction.batch_() as batcher:
-                            # Sort by token for consistent lock ordering across pods to prevent deadlocks.
-                            for token, response_cost in sorted(key_list_transactions.items()):
-                                spend_increment: _SpendIncrement = {"increment": response_cost}
-                                batcher.litellm_verificationtoken.update_many(  # 'update_many' prevents error from being raised if no row exists
-                                    where={"token": token},
-                                    data={
-                                        "spend": spend_increment,
-                                        "total_spend": spend_increment,
-                                        "last_active": datetime.now(timezone.utc),
-                                    },
-                                )
+                        await _increment_spend(transaction, _KEY_SPEND, key_list_transactions)
                     break
                 except Exception as e:
                     if outer_transaction is not None:
@@ -2971,7 +2940,6 @@ class DBSpendUpdateWriter:
             transactions=project_list_transactions,
             outer_transaction=outer_transaction,
             table_accessor="litellm_projecttable",
-            where_field="project_id",
             n_retry_times=n_retry_times,
             prisma_client=prisma_client,
             proxy_logging_obj=proxy_logging_obj,
@@ -2991,7 +2959,6 @@ class DBSpendUpdateWriter:
             transactions=tag_list_transactions,
             outer_transaction=outer_transaction,
             table_accessor="litellm_tagtable",
-            where_field="tag_name",
             n_retry_times=n_retry_times,
             prisma_client=prisma_client,
             proxy_logging_obj=proxy_logging_obj,
@@ -3008,7 +2975,6 @@ class DBSpendUpdateWriter:
             transactions=model_access_group_list_transactions,
             outer_transaction=outer_transaction,
             table_accessor="litellm_modelaccessgroupbudgettable",
-            where_field="access_group_name",
             n_retry_times=n_retry_times,
             prisma_client=prisma_client,
             proxy_logging_obj=proxy_logging_obj,
@@ -3023,7 +2989,6 @@ class DBSpendUpdateWriter:
             transactions=agent_list_transactions,
             outer_transaction=outer_transaction,
             table_accessor="litellm_agentstable",
-            where_field="agent_id",
             n_retry_times=n_retry_times,
             prisma_client=prisma_client,
             proxy_logging_obj=proxy_logging_obj,
@@ -3148,7 +3113,6 @@ class DBSpendUpdateWriter:
         entity_name: str,
         transactions: dict[str, float] | None,
         table_accessor: _EntitySpendTable,
-        where_field: str,
         n_retry_times: int,
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
@@ -3161,7 +3125,6 @@ class DBSpendUpdateWriter:
             entity_name: Name of entity for logging (e.g., "Team", "Org", "Tag")
             transactions: Dictionary of {entity_id: response_cost}
             table_accessor: Prisma table accessor (e.g., prisma_client.db.litellm_teamtable)
-            where_field: Field name for where clause (e.g., "team_id", "organization_id", "tag_name")
             n_retry_times: Number of retries on failure
             prisma_client: Prisma client instance
             proxy_logging_obj: Proxy logging object
@@ -3173,22 +3136,9 @@ class DBSpendUpdateWriter:
                 start_time = time.time()
                 try:
                     async with _spend_update_tx(
-                        prisma_client, _ENTITY_SPEND_MODELS[table_accessor], outer_transaction=outer_transaction
+                        prisma_client, _ENTITY_SPEND_TABLES[table_accessor].name, outer_transaction=outer_transaction
                     ) as transaction:
-                        async with transaction.batch_() as batcher:
-                            # Sort by entity_id for consistent lock ordering across pods to prevent deadlocks.
-                            for entity_id, response_cost in sorted(transactions.items()):
-                                verbose_proxy_logger.debug(
-                                    "Updating spend for %s %s=%s by %s",
-                                    entity_name,
-                                    where_field,
-                                    entity_id,
-                                    response_cost,
-                                )
-                                _entity_spend_table(batcher, table_accessor).update_many(
-                                    where={where_field: entity_id},
-                                    data={"spend": {"increment": response_cost}},
-                                )
+                        await _increment_spend(transaction, _ENTITY_SPEND_TABLES[table_accessor], transactions)
                     break
                 except Exception as e:
                     if outer_transaction is not None:

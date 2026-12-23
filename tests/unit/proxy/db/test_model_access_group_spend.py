@@ -1,6 +1,7 @@
 """Spend accumulation for model access group budgets."""
 
 import asyncio
+import json
 from collections.abc import Mapping, Sequence
 
 import pytest
@@ -44,6 +45,7 @@ class _FakeBatchTable:
 class _FakeBatcher:
     def __init__(self) -> None:
         self.tables: dict[str, _FakeBatchTable] = {}
+        self.statements: list[tuple[str, tuple[object, ...]]] = []
 
     def __getattr__(self, name: str) -> _FakeBatchTable:
         return self.tables.setdefault(name, _FakeBatchTable())
@@ -68,6 +70,7 @@ class _FakeTransaction:
         return _FakeBatchManager(self._batcher)
 
     async def execute_raw(self, query: str, *args: object) -> int:
+        self._batcher.statements.append((query, args))
         return 0
 
     async def __aenter__(self) -> "_FakeTransaction":
@@ -458,11 +461,13 @@ async def test_commit_increments_spend_on_the_model_access_group_budget_table():
         ),
     )
 
-    assert prisma_client.batcher.tables["litellm_modelaccessgroupbudgettable"].calls == [
-        ({"access_group_name": "pool-a"}, {"spend": {"increment": 0.25}}),
-        ({"access_group_name": "pool-b"}, {"spend": {"increment": 0.5}}),
+    increments = [
+        (query, {row["id"]: row["cost"] for row in json.loads(str(args[0]))})
+        for query, args in prisma_client.batcher.statements
+        if "jsonb_to_recordset" in query
     ]
-    assert "litellm_tagtable" not in prisma_client.batcher.tables
+    assert [costs for _, costs in increments] == [{"pool-a": 0.25, "pool-b": 0.5}]
+    assert 'UPDATE "LiteLLM_ModelAccessGroupBudgetTable"' in increments[0][0]
 
 
 # --- end-to-end through the batched fan-out --------------------------------

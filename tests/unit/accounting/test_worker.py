@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from functools import partial
 from itertools import chain, repeat
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Literal, Protocol
+from typing import Final, Literal, Protocol, TypedDict
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -36,8 +36,14 @@ from litellm.repositories.accounting_delivery_repository import (
     LedgerTransaction,
 )
 
+class _SpendRow(TypedDict):
+    id: str
+    cost: float
+
+
 _FIELDS: Final = TypeAdapter(dict[str, object])
 _INCREMENTS: Final = TypeAdapter(dict[str, dict[str, float]])
+_SPEND_ROWS: Final = TypeAdapter(tuple[_SpendRow, ...])
 _PAYLOAD: Final = json.dumps(
     {"request_id": "completed-create", "spend": 0.25, "metadata": {"accounting_entities": {"api_key": "creator"}}}
 )
@@ -133,7 +139,15 @@ def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMoc
 def _database_over(ledger: _FakeLedger, leader: str | None = None) -> PrismaClient:
     transaction: Final = _transaction_over(ledger, leader)
     batcher: Final = MagicMock()
-    batcher.litellm_verificationtoken.update_many.side_effect = ledger.update_key
+
+    async def execute(statement: str, *args: object) -> int:
+        if 'UPDATE "LiteLLM_VerificationToken"' not in statement:
+            return await ledger.execute(statement, *args)
+        for row in _SPEND_ROWS.validate_json(str(args[0])):
+            ledger.update_key(where={"token": row["id"]}, data={"spend": {"increment": row["cost"]}})
+        return 1
+
+    transaction.execute_raw = AsyncMock(side_effect=execute)
     transaction.batch_.return_value.__aenter__ = AsyncMock(return_value=batcher)
     transaction.batch_.return_value.__aexit__ = AsyncMock(return_value=False)
     database: Final = MagicMock(spec=PrismaClient)

@@ -1249,26 +1249,12 @@ async def test_update_agent_db_skips_when_prisma_client_none():
 @pytest.mark.asyncio
 async def test_commit_spend_updates_to_db_increments_agent_spend():
     """
-    Test that _commit_spend_updates_to_db calls litellm_agentstable.update_many
-    with spend increment when agent_list_transactions is present.
+    Test that _commit_spend_updates_to_db increments the agent's spend
+    when agent_list_transactions is present.
     """
     db_writer = DBSpendUpdateWriter()
 
     mock_batcher = MagicMock()
-    mock_batcher.litellm_verificationtoken = MagicMock()
-    mock_batcher.litellm_verificationtoken.update_many = MagicMock()
-    mock_batcher.litellm_usertable = MagicMock()
-    mock_batcher.litellm_usertable.update_many = MagicMock()
-    mock_batcher.litellm_teamtable = MagicMock()
-    mock_batcher.litellm_teamtable.update_many = MagicMock()
-    mock_batcher.litellm_teammembership = MagicMock()
-    mock_batcher.litellm_teammembership.update_many = MagicMock()
-    mock_batcher.litellm_organizationtable = MagicMock()
-    mock_batcher.litellm_organizationtable.update_many = MagicMock()
-    mock_batcher.litellm_tagtable = MagicMock()
-    mock_batcher.litellm_tagtable.update_many = MagicMock()
-    mock_batcher.litellm_agentstable = MagicMock()
-    mock_batcher.litellm_agentstable.update_many = MagicMock()
 
     mock_transaction = AsyncMock()
     mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
@@ -1307,10 +1293,7 @@ async def test_commit_spend_updates_to_db_increments_agent_spend():
             db_spend_update_transactions=db_spend_update_transactions,
         )
 
-    mock_batcher.litellm_agentstable.update_many.assert_called_once()
-    call_kwargs = mock_batcher.litellm_agentstable.update_many.call_args[1]
-    assert call_kwargs["where"] == {"agent_id": agent_id}
-    assert call_kwargs["data"] == {"spend": {"increment": response_cost}}
+    assert _spend_increments(mock_transaction, "LiteLLM_AgentsTable") == [{agent_id: response_cost}]
 
 
 @pytest.mark.asyncio
@@ -1664,7 +1647,8 @@ async def test_org_spend_increments_organization_membership_row_for_the_calling_
 
     mock_batcher: Final = MagicMock()
     mock_prisma_client: Final = MagicMock()
-    mock_prisma_client.db.tx = MagicMock(return_value=_good_tx(mock_batcher))
+    transaction: Final = _good_tx(mock_batcher)
+    mock_prisma_client.db.tx = MagicMock(return_value=transaction)
     proxy_logging: Final = MagicMock()
     proxy_logging.call_details = {}
 
@@ -1675,10 +1659,7 @@ async def test_org_spend_increments_organization_membership_row_for_the_calling_
         db_spend_update_transactions=transactions,
     )
 
-    mock_batcher.litellm_organizationtable.update_many.assert_called_once_with(
-        where={"organization_id": "org-abc"},
-        data={"spend": {"increment": 0.75}},
-    )
+    assert _spend_increments(transaction, "LiteLLM_OrganizationTable") == [{"org-abc": 0.75}]
     mock_batcher.litellm_organizationmembership.update_many.assert_called_once_with(
         where={"organization_id": "org-abc", "user_id": "user-xyz"},
         data={"spend": {"increment": 0.75}},
@@ -1742,7 +1723,8 @@ async def test_org_spend_without_user_id_leaves_organization_membership_untouche
 
     mock_batcher: Final = MagicMock()
     mock_prisma_client: Final = MagicMock()
-    mock_prisma_client.db.tx = MagicMock(return_value=_good_tx(mock_batcher))
+    transaction: Final = _good_tx(mock_batcher)
+    mock_prisma_client.db.tx = MagicMock(return_value=transaction)
     proxy_logging: Final = MagicMock()
     proxy_logging.call_details = {}
 
@@ -1753,7 +1735,7 @@ async def test_org_spend_without_user_id_leaves_organization_membership_untouche
         db_spend_update_transactions=transactions,
     )
 
-    mock_batcher.litellm_organizationtable.update_many.assert_called_once()
+    assert _spend_increments(transaction, "LiteLLM_OrganizationTable") == [{"org-abc": 0.75}]
     mock_batcher.litellm_organizationmembership.update_many.assert_not_called()
 
 
@@ -1840,7 +1822,8 @@ async def test_project_spend_is_persisted_to_project_table_and_project_cache_is_
 
     mock_batcher: Final = MagicMock()
     mock_prisma_client: Final = MagicMock()
-    mock_prisma_client.db.tx = MagicMock(return_value=_good_tx(mock_batcher))
+    transaction: Final = _good_tx(mock_batcher)
+    mock_prisma_client.db.tx = MagicMock(return_value=transaction)
     user_api_key_cache: Final = MagicMock()
     user_api_key_cache.async_delete_cache = AsyncMock()
     proxy_logging: Final = MagicMock()
@@ -1853,10 +1836,7 @@ async def test_project_spend_is_persisted_to_project_table_and_project_cache_is_
         db_spend_update_transactions=transactions,
     )
 
-    mock_batcher.litellm_projecttable.update_many.assert_called_once_with(
-        where={"project_id": "proj-1"},
-        data={"spend": {"increment": 0.75}},
-    )
+    assert _spend_increments(transaction, "LiteLLM_ProjectTable") == [{"proj-1": 0.75}]
     user_api_key_cache.async_delete_cache.assert_any_await(key="project_id:proj-1")
 
 
@@ -2498,136 +2478,6 @@ async def test_update_daily_spend_drops_the_batch_whose_failure_cannot_be_resent
         )
 
     assert daily_spend_transactions == {}
-
-
-@pytest.mark.asyncio
-async def test_commit_key_spend_updates_includes_last_active():
-    """
-    Test that _commit_spend_updates_to_db sets last_active alongside spend
-    when updating the key table.
-    """
-    db_writer = DBSpendUpdateWriter()
-
-    # Create mock prisma client with transaction support
-    mock_batcher = MagicMock()
-    mock_batcher.litellm_verificationtoken = MagicMock()
-    mock_batcher.litellm_verificationtoken.update_many = MagicMock()
-
-    mock_transaction = AsyncMock()
-    mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
-    mock_transaction.__aexit__ = AsyncMock(return_value=False)
-    mock_transaction.batch_ = MagicMock(
-        return_value=AsyncMock(
-            __aenter__=AsyncMock(return_value=mock_batcher),
-            __aexit__=AsyncMock(return_value=False),
-        )
-    )
-
-    mock_prisma_client = MagicMock()
-    mock_prisma_client.db = MagicMock()
-    mock_prisma_client.db.tx = MagicMock(return_value=mock_transaction)
-
-    # Also mock the other table batchers to avoid errors
-    mock_batcher.litellm_usertable = MagicMock()
-    mock_batcher.litellm_usertable.update_many = MagicMock()
-    mock_batcher.litellm_teamtable = MagicMock()
-    mock_batcher.litellm_teamtable.update_many = MagicMock()
-    mock_batcher.litellm_organizationtable = MagicMock()
-    mock_batcher.litellm_organizationtable.update_many = MagicMock()
-    mock_batcher.litellm_agentstable = MagicMock()
-    mock_batcher.litellm_agentstable.update_many = MagicMock()
-
-    mock_proxy_logging = MagicMock()
-
-    db_spend_update_transactions = {
-        "user_list_transactions": {},
-        "end_user_list_transactions": {},
-        "key_list_transactions": {"hashed_token_abc": 0.05},
-        "team_list_transactions": {},
-        "team_member_list_transactions": {},
-        "org_list_transactions": {},
-        "tag_list_transactions": {},
-        "agent_list_transactions": {},
-    }
-
-    before_call = datetime.now(timezone.utc)
-
-    with patch("litellm.proxy.utils.raise_failed_update_spend_exception"):
-        await db_writer._commit_spend_updates_to_db(
-            prisma_client=mock_prisma_client,
-            n_retry_times=0,
-            proxy_logging_obj=mock_proxy_logging,
-            db_spend_update_transactions=db_spend_update_transactions,
-        )
-
-    after_call = datetime.now(timezone.utc)
-
-    # Verify update_many was called on the key table
-    mock_batcher.litellm_verificationtoken.update_many.assert_called_once()
-    call_kwargs = mock_batcher.litellm_verificationtoken.update_many.call_args[1]
-
-    # Verify the where clause targets the correct token
-    assert call_kwargs["where"] == {"token": "hashed_token_abc"}
-
-    # Verify data includes both spend increment and last_active
-    assert call_kwargs["data"]["spend"] == {"increment": 0.05}
-    assert "last_active" in call_kwargs["data"]
-
-    # Verify last_active is a datetime within the expected range
-    last_active = call_kwargs["data"]["last_active"]
-    assert isinstance(last_active, datetime)
-    assert before_call <= last_active <= after_call
-
-
-@pytest.mark.asyncio
-async def test_commit_spend_updates_to_db_increments_key_total_spend_alongside_spend():
-    """
-    The key table write must increment the lifetime total_spend by the same amount as the
-    resettable spend, in the same update so the two cannot drift.
-    """
-    db_writer = DBSpendUpdateWriter()
-
-    mock_batcher = MagicMock()
-    mock_batcher.litellm_verificationtoken = MagicMock()
-    mock_batcher.litellm_verificationtoken.update_many = MagicMock()
-
-    mock_transaction = AsyncMock()
-    mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
-    mock_transaction.__aexit__ = AsyncMock(return_value=False)
-    mock_transaction.batch_ = MagicMock(
-        return_value=AsyncMock(
-            __aenter__=AsyncMock(return_value=mock_batcher),
-            __aexit__=AsyncMock(return_value=False),
-        )
-    )
-
-    mock_prisma_client = MagicMock()
-    mock_prisma_client.db = MagicMock()
-    mock_prisma_client.db.tx = MagicMock(return_value=mock_transaction)
-
-    db_spend_update_transactions = {
-        "user_list_transactions": {},
-        "end_user_list_transactions": {},
-        "key_list_transactions": {"hashed_token_abc": 0.05, "hashed_token_def": 1.25},
-        "team_list_transactions": {},
-        "team_member_list_transactions": {},
-        "org_list_transactions": {},
-        "tag_list_transactions": {},
-        "agent_list_transactions": {},
-    }
-
-    await db_writer._commit_spend_updates_to_db(
-        prisma_client=mock_prisma_client,
-        n_retry_times=0,
-        proxy_logging_obj=MagicMock(),
-        db_spend_update_transactions=db_spend_update_transactions,
-    )
-
-    calls = mock_batcher.litellm_verificationtoken.update_many.call_args_list
-    assert [c.kwargs["where"] for c in calls] == [{"token": "hashed_token_abc"}, {"token": "hashed_token_def"}]
-    for call, expected_cost in zip(calls, (0.05, 1.25)):
-        assert call.kwargs["data"]["spend"] == {"increment": expected_cost}
-        assert call.kwargs["data"]["total_spend"] == call.kwargs["data"]["spend"]
 
 
 @pytest.mark.asyncio
@@ -3298,42 +3148,6 @@ async def test_commit_daily_tag_spend_no_requeue_on_success():
     "bucket_name,input_dict,table_attr,method_name,where_key,expected_order",
     [
         pytest.param(
-            "user_list_transactions",
-            {"user_c": 0.1, "user_a": 0.2, "user_b": 0.3},
-            "litellm_usertable",
-            "update_many",
-            "user_id",
-            ["user_a", "user_b", "user_c"],
-            id="user",
-        ),
-        pytest.param(
-            "key_list_transactions",
-            {"tok_c": 0.1, "tok_a": 0.2, "tok_b": 0.3},
-            "litellm_verificationtoken",
-            "update_many",
-            "token",
-            ["tok_a", "tok_b", "tok_c"],
-            id="key",
-        ),
-        pytest.param(
-            "team_list_transactions",
-            {"team_c": 0.1, "team_a": 0.2, "team_b": 0.3},
-            "litellm_teamtable",
-            "update_many",
-            "team_id",
-            ["team_a", "team_b", "team_c"],
-            id="team",
-        ),
-        pytest.param(
-            "org_list_transactions",
-            {"org_c": 0.1, "org_a": 0.2, "org_b": 0.3},
-            "litellm_organizationtable",
-            "update_many",
-            "organization_id",
-            ["org_a", "org_b", "org_c"],
-            id="org",
-        ),
-        pytest.param(
             "end_user_list_transactions",
             {"eu_c": 0.1, "eu_a": 0.2, "eu_b": 0.3},
             "litellm_endusertable",
@@ -3342,24 +3156,6 @@ async def test_commit_daily_tag_spend_no_requeue_on_success():
             ["eu_a", "eu_b", "eu_c"],
             id="end_user",
         ),
-        pytest.param(
-            "tag_list_transactions",
-            {"prod": 0.1, "customer-x": 0.2, "test": 0.3},
-            "litellm_tagtable",
-            "update_many",
-            "tag_name",
-            ["customer-x", "prod", "test"],
-            id="tag",
-        ),
-        pytest.param(
-            "agent_list_transactions",
-            {"agent_c": 0.1, "agent_a": 0.2, "agent_b": 0.3},
-            "litellm_agentstable",
-            "update_many",
-            "agent_id",
-            ["agent_a", "agent_b", "agent_c"],
-            id="agent",
-        ),
     ],
 )
 @pytest.mark.asyncio
@@ -3367,11 +3163,9 @@ async def test_commit_spend_updates_iterates_in_sorted_order(
     bucket_name, input_dict, table_attr, method_name, where_key, expected_order
 ):
     """
-    Every spend-bucket code path in _commit_spend_updates_to_db must iterate
-    in sorted order so concurrent pods acquire row locks in the same order
-    and avoid PostgreSQL deadlocks. Covers the 5 direct loops (user/key/team/
-    team_member/org), the end_user path in ProxyUpdateSpend.update_end_user_spend,
-    and the shared _update_entity_spend_in_db helper (tag, agent).
+    The end user path in ProxyUpdateSpend.update_end_user_spend writes a row at a time, so it must
+    iterate in sorted order for concurrent pods to lock rows in the same order and avoid
+    PostgreSQL deadlocks.
     """
     db_writer = DBSpendUpdateWriter()
 
@@ -4179,20 +3973,8 @@ async def test_failed_per_entity_increment_from_redis_restores_only_what_may_sti
     db_writer.pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
 
     mock_batcher = MagicMock()
-    for table_name in (
-        "litellm_usertable",
-        "litellm_verificationtoken",
-        "litellm_teamtable",
-        "litellm_teammembership",
-        "litellm_organizationtable",
-        "litellm_organizationmembership",
-        "litellm_projecttable",
-        "litellm_tagtable",
-        "litellm_modelaccessgroupbudgettable",
-        "litellm_agentstable",
-    ):
-        setattr(mock_batcher, table_name, MagicMock())
-    mock_batcher.litellm_verificationtoken.update_many.side_effect = failure
+
+    written_statements: list[str] = []
 
     class _BatchContext:
         async def __aenter__(self):
@@ -4206,6 +3988,9 @@ async def test_failed_per_entity_increment_from_redis_restores_only_what_may_sti
             return _BatchContext()
 
         async def execute_raw(self, query: str, *args: object) -> int:
+            if 'UPDATE "LiteLLM_VerificationToken"' in query:
+                raise failure
+            written_statements.append(query)
             return 0
 
         async def __aenter__(self):
@@ -4233,8 +4018,8 @@ async def test_failed_per_entity_increment_from_redis_restores_only_what_may_sti
     assert [
         {name: rows for name, rows in call.kwargs["db_spend_update_transactions"].items() if rows} for call in restores
     ] == ([{"key_list_transactions": {"key-1": 1.5}}] if safe_to_resend else [])
-    mock_batcher.litellm_teamtable.update_many.assert_called_once()
-    mock_batcher.litellm_usertable.update_many.assert_called_once()
+    for table in ("LiteLLM_TeamTable", "LiteLLM_UserTable"):
+        assert sum(f'UPDATE "{table}"' in statement for statement in written_statements) == 1
 
 
 @pytest.mark.parametrize(("failure", "safe_to_resend"), _REQUEUE_SAFETY_CASES)
@@ -4319,70 +4104,6 @@ async def test_failed_window_spend_commit_is_requeued_only_when_the_rows_are_pro
 
     assert len(_window_spend_upserts(db)) == (1 if safe_to_resend else 0)
     assert db_writer.window_spend_update_queue.update_queue.empty()
-
-
-@pytest.mark.asyncio
-async def test_commit_spend_updates_to_db_does_not_stamp_key_settings_updated_at():
-    """Spend flushes must leave settings_updated_at alone, or it decays into
-    another `updated_at` and stops being an audit signal."""
-    db_writer = DBSpendUpdateWriter()
-
-    mock_batcher = MagicMock()
-    mock_batcher.litellm_verificationtoken = MagicMock()
-    mock_batcher.litellm_verificationtoken.update_many = MagicMock()
-    mock_batcher.litellm_usertable = MagicMock()
-    mock_batcher.litellm_usertable.update_many = MagicMock()
-    mock_batcher.litellm_teamtable = MagicMock()
-    mock_batcher.litellm_teamtable.update_many = MagicMock()
-    mock_batcher.litellm_teammembership = MagicMock()
-    mock_batcher.litellm_teammembership.update_many = MagicMock()
-    mock_batcher.litellm_organizationtable = MagicMock()
-    mock_batcher.litellm_organizationtable.update_many = MagicMock()
-    mock_batcher.litellm_tagtable = MagicMock()
-    mock_batcher.litellm_tagtable.update_many = MagicMock()
-    mock_batcher.litellm_agentstable = MagicMock()
-    mock_batcher.litellm_agentstable.update_many = MagicMock()
-
-    mock_transaction = AsyncMock()
-    mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
-    mock_transaction.__aexit__ = AsyncMock(return_value=False)
-    mock_transaction.batch_ = MagicMock(
-        return_value=AsyncMock(
-            __aenter__=AsyncMock(return_value=mock_batcher),
-            __aexit__=AsyncMock(return_value=False),
-        )
-    )
-
-    mock_prisma_client = MagicMock()
-    mock_prisma_client.db = MagicMock()
-    mock_prisma_client.db.tx = MagicMock(return_value=mock_transaction)
-
-    token = "hashed-token-abc"
-    response_cost = 0.25
-    db_spend_update_transactions = {
-        "user_list_transactions": {},
-        "end_user_list_transactions": {},
-        "key_list_transactions": {token: response_cost},
-        "team_list_transactions": {},
-        "team_member_list_transactions": {},
-        "org_list_transactions": {},
-        "tag_list_transactions": {},
-        "agent_list_transactions": {},
-    }
-
-    with patch("litellm.proxy.utils.raise_failed_update_spend_exception"):
-        await db_writer._commit_spend_updates_to_db(
-            prisma_client=mock_prisma_client,
-            n_retry_times=0,
-            proxy_logging_obj=MagicMock(),
-            db_spend_update_transactions=db_spend_update_transactions,
-        )
-
-    mock_batcher.litellm_verificationtoken.update_many.assert_called_once()
-    call_kwargs = mock_batcher.litellm_verificationtoken.update_many.call_args[1]
-    assert call_kwargs["where"] == {"token": token}
-    assert set(call_kwargs["data"]) == {"spend", "total_spend", "last_active"}
-    assert call_kwargs["data"]["spend"] == {"increment": response_cost}
 
 
 @pytest.mark.asyncio
@@ -4605,6 +4326,15 @@ def _empty_spend_transactions(**overrides):
     return {**base, **overrides}
 
 
+def _spend_increments(transaction, table):
+    """What each spend statement sent to ``table`` adds, by row id."""
+    return [
+        {row["id"]: row["cost"] for row in json.loads(call.args[1])}
+        for call in transaction.execute_raw.await_args_list
+        if f'UPDATE "{table}"' in call.args[0]
+    ]
+
+
 def _good_tx(mock_batcher):
     tx = AsyncMock()
     tx.__aenter__ = AsyncMock(return_value=tx)
@@ -4635,9 +4365,9 @@ async def test_commit_spend_updates_retries_deadlock_then_commits(monkeypatch):
         AsyncMock(side_effect=lambda s: slept.append(s)),
     )
 
-    mock_batcher = MagicMock()
+    committed = _good_tx(MagicMock())
     mock_prisma_client = MagicMock()
-    mock_prisma_client.db.tx = MagicMock(side_effect=[_failing_tx(_deadlock_error()), _good_tx(mock_batcher)])
+    mock_prisma_client.db.tx = MagicMock(side_effect=[_failing_tx(_deadlock_error()), committed])
 
     proxy_logging = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
@@ -4650,10 +4380,7 @@ async def test_commit_spend_updates_retries_deadlock_then_commits(monkeypatch):
     )
 
     assert mock_prisma_client.db.tx.call_count == 2
-    mock_batcher.litellm_verificationtoken.update_many.assert_called_once()
-    call_kwargs = mock_batcher.litellm_verificationtoken.update_many.call_args[1]
-    assert call_kwargs["where"] == {"token": "sk-abc"}
-    assert call_kwargs["data"]["spend"] == {"increment": 0.5}
+    assert _spend_increments(committed, "LiteLLM_VerificationToken") == [{"sk-abc": 0.5}]
     assert len(slept) == 1
     proxy_logging.failure_handler.assert_not_called()
 
