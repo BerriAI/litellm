@@ -86,6 +86,7 @@ from litellm.constants import (
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
+    RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
@@ -8817,6 +8818,9 @@ def _cached_get_model_info(
     return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key)
 
 
+_cached_server_model_info: Final = VersionCached(_build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
+
+
 @VersionCached
 def get_catalog_model_info(model: str, custom_llm_provider: str | None = None) -> ModelInfo | FailedLookup[ModelInfo]:
     """``get_model_info`` read from the cost map alone, never asking a provider's server about the model."""
@@ -8933,11 +8937,12 @@ def get_model_info_for_call(
 ) -> ModelInfo:
     if not looks_up_model_info_at_runtime(model, custom_llm_provider):
         return _cached_get_model_info(model, custom_llm_provider)
-    return _cached_get_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
+    return _cached_server_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
 
 
 def _clear_model_info_caches() -> None:
     _cached_get_model_info.cache_clear()
+    _cached_server_model_info.cache_clear()
     _cached_model_info_with_batch_rates.cache_clear()
 
 

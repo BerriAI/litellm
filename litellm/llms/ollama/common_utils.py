@@ -11,6 +11,7 @@ import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import (
+    RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
     RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS,
     RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS,
 )
@@ -173,6 +174,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
             "/api/show",
             "/api/tags",
             "/v1/systemone",
+            "/v1",
         ):
             if api_base.endswith(suffix):
                 return api_base[: -len(suffix)]
@@ -389,11 +391,15 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return model
 
 
-@VersionCached
-def server_reported_model_info(
+def _look_up_server_reported_model_info(
     model: str, api_base: str | None, api_key: str | None
 ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
     return OllamaModelInfo().look_up_server_reported_model_info(model, api_base, api_key)
+
+
+server_reported_model_info: Final = VersionCached(
+    _look_up_server_reported_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE
+)
 
 
 def ollama_think(model: str, reasoning_effort: object) -> object:
