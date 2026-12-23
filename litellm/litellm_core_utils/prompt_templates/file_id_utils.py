@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from itertools import chain
 from os import PathLike
 from pathlib import Path
-from typing import Final, Protocol, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
+from typing import Final, Protocol, cast, runtime_checkable  # noqa: TID251  # Existing casts kept in this pure move
 
 from litellm import verbose_logger
 from litellm.litellm_core_utils.batch_utils import InMemoryFile
@@ -30,6 +30,13 @@ from litellm.types.utils import (
     FileTypes,
     SpecialEnums,
 )
+
+
+@runtime_checkable
+class _ReadableUpload(Protocol):
+    def read(self) -> bytes | str: ...
+
+    def seek(self, offset: int, /) -> object: ...
 
 
 class _LooksUpWithDefault(Protocol):
@@ -476,18 +483,17 @@ def extract_file_data(file_data: FileTypes) -> ExtractedFileData:
             filename = Path(file_content).name
         with open(file_content, "rb") as f:
             content = f.read()
-    elif isinstance(file_content, io.IOBase):
-        # If it's a file-like object
-        # Try to get filename from file handle if not already set
-        if not filename and hasattr(file_content, "name"):
-            filename = Path(file_content.name).name
+    elif isinstance(file_content, (io.IOBase, _ReadableUpload)):
+        # tempfile.SpooledTemporaryFile, which Starlette uploads are, is not an io.IOBase before Python 3.11
+        handle_name: Final = getattr(file_content, "name", None)
+        if not filename and isinstance(handle_name, str):
+            filename = Path(handle_name).name
 
         content = file_content.read()
 
         if isinstance(content, str):
             content = content.encode("utf-8")
-        # Reset file pointer to beginning
-        file_content.seek(0)
+        _ = file_content.seek(0)
     elif isinstance(file_content, bytes):
         content = file_content
     else:

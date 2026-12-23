@@ -1,3 +1,4 @@
+import io
 import os
 from collections.abc import Mapping
 from typing import Final
@@ -5,11 +6,11 @@ from typing import Final
 import pytest
 
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+    extract_file_data,
     get_file_ids_from_messages,
     get_format_from_file_id,
     update_messages_with_model_file_ids,
 )
-
 
 UNIFIED_FILE_ID_B64 = (
     "bGl0ZWxsbV9wcm94eTphcHBsaWNhdGlvbi9wZGY7dW5pZmllZF9pZCw2YzBiNTg5MC04OTE0"
@@ -505,3 +506,24 @@ def test_update_responses_input_decodes_managed_vector_store_ids_in_configuratio
     )
 
     assert updated == [user_turn, configuration_update(["vs_provider_native", "vs_already_native"])]
+
+
+class _UploadThatIsNotAnIOBase:
+    def __init__(self, content: bytes) -> None:
+        self._buffer: Final = io.BytesIO(content)
+
+    def read(self) -> bytes:
+        return self._buffer.read()
+
+    def seek(self, offset: int, /) -> int:
+        return self._buffer.seek(offset)
+
+
+def test_extract_file_data_reads_an_upload_handle_that_is_not_an_io_base():
+    upload: Final = _UploadThatIsNotAnIOBase(b"hello")
+
+    extracted: Final = extract_file_data(("notes.txt", upload, "text/plain"))
+
+    assert extracted["content"] == b"hello"
+    assert extracted["filename"] == "notes.txt"
+    assert upload.read() == b"hello", "the upload must be rewound for the next reader"
