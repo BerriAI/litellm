@@ -112,6 +112,9 @@ class AmazonAnthropicClaudeMessagesConfig(
     def should_strip_malformed_billing_metadata(self) -> bool:
         return True
 
+    def should_strip_only_leading_billing_metadata(self) -> bool:
+        return True
+
     def tools_for_upstream(self, tools: Sequence[object], model: str, drop_params: object) -> Sequence[object]:
         return tools
 

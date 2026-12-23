@@ -550,6 +550,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/mcp/server",
         "/v1/mcp/server/{path:path}",
         "/v1/mcp/sessions",
+        "/v1/mcp/logs",
     ]
 
     # Backwards-compat union — virtual keys may be configured with
@@ -581,9 +582,11 @@ class LiteLLMRoutes(enum.Enum):
 
     agent_change_routes = (
         "/v1/change_requests",
+        "/v1/change_requests/agents",
         "/v1/change_requests/{change_id}",
         "/v1/change_requests/{change_id}/withdraw",
         "/v1/change_requests/{change_id}/decide",
+        "/v1/agents/{agent_id}/rollback",
     )
 
     # Backwards-compat union — virtual keys may be configured with
