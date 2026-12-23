@@ -7,6 +7,8 @@ import { fetchMCPServers, fetchMCPToolsets } from "../networking";
 import { MCPServer, MCPToolset } from "../mcp_tools/types";
 import { ALL_PROXY_MCP_SERVERS_SENTINEL, NO_MCP_SERVERS_SENTINEL } from "../mcp_tools/constants";
 import {
+  McpAccessGroupGrant,
+  mcpAccessGroupsMayGrantToolsOn,
   mcpAllowedToolsFor,
   mcpServersForIdentifier,
   mcpToolsetsMayGrantToolsOn,
@@ -19,8 +21,11 @@ interface MCPServerPermissionsProps {
   mcpToolPermissions?: Record<string, string[]>;
   mcpToolsets?: string[];
   inheritedMcpServers?: InheritedGrant[];
+  toolGrantingAccessGroups?: readonly McpAccessGroupGrant[] | null;
   accessToken?: string | null;
 }
+
+const NO_ACCESS_GROUPS: readonly McpAccessGroupGrant[] = [];
 
 export function MCPServerPermissions({
   mcpServers,
@@ -28,6 +33,7 @@ export function MCPServerPermissions({
   mcpToolPermissions = {},
   mcpToolsets = [],
   inheritedMcpServers = [],
+  toolGrantingAccessGroups = NO_ACCESS_GROUPS,
   accessToken,
 }: MCPServerPermissionsProps) {
   const { t } = useTranslation();
@@ -172,7 +178,9 @@ export function MCPServerPermissions({
             const hasToolRestrictions = toolsForServer && toolsForServer.length > 0;
             const hasNoDirectTools = toolsForServer !== undefined && toolsForServer.length === 0;
             const hasOtherToolGrants =
-              hasNoDirectTools && mcpToolsetsMayGrantToolsOn(item.value, mcpServerDetails, mcpToolsets, toolsetDetails);
+              hasNoDirectTools &&
+              (mcpToolsetsMayGrantToolsOn(item.value, mcpServerDetails, mcpToolsets, toolsetDetails) ||
+                mcpAccessGroupsMayGrantToolsOn(item.value, mcpServerDetails, toolGrantingAccessGroups));
             const isExpanded = expandedServers.has(item.value);
 
             return (

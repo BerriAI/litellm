@@ -207,6 +207,33 @@ describe("MCPServerPermissions", () => {
     },
   );
 
+  it("should not call a server all denied when an access group grants tools on it, or cannot be read", async () => {
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+      { server_id: mockServerId1, server_name: mockServerName1, alias: mockServerName1 },
+    ]);
+    const props = {
+      mcpServers: [mockServerId1],
+      mcpToolPermissions: { [mockServerId1]: [] },
+      accessToken: mockAccessToken,
+    };
+    const group = {
+      access_group_id: "group-1",
+      access_mcp_server_ids: [mockServerId1],
+      mcp_tool_permissions: { [mockServerId1]: ["list"] },
+      assigned_team_ids: [],
+      assigned_key_ids: [],
+    };
+
+    const { rerender } = render(<MCPServerPermissions {...props} toolGrantingAccessGroups={[group]} />);
+    expect(await screen.findByText("0 tools", { exact: true })).toBeInTheDocument();
+
+    rerender(<MCPServerPermissions {...props} toolGrantingAccessGroups={[]} />);
+    expect(await screen.findByText("0 tools (all denied)")).toBeInTheDocument();
+
+    rerender(<MCPServerPermissions {...props} toolGrantingAccessGroups={null} />);
+    expect(await screen.findByText("0 tools", { exact: true })).toBeInTheDocument();
+  });
+
   it("should follow the toolset selection when it changes after mount", async () => {
     vi.mocked(networking.fetchMCPServers).mockResolvedValue([
       { server_id: mockServerId1, server_name: mockServerName1, alias: mockServerName1 },

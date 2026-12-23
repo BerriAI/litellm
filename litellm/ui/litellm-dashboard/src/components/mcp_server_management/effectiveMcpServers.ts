@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { AccessGroupResponse } from "@/app/(dashboard)/hooks/accessGroups/useAccessGroups";
 import { MCPServer, MCPToolset } from "../mcp_tools/types";
 import { MCP_ALL_TOOLS_WILDCARD } from "../mcp_tools/constants";
 
@@ -125,6 +126,9 @@ export const mcpAllowedToolsFor = (
 // An allowed-tools union carrying the wildcard grants every current and future tool on the
 // server; `undefined` (no entry at all) is unrestricted for a different reason and is not a
 // wildcard grant the editor should expand.
+export const mcpGrantsAllTools = (allowed: readonly string[] | undefined): boolean =>
+  allowed !== undefined && allowed.includes(MCP_ALL_TOOLS_WILDCARD);
+
 export const mcpToolsetsMayGrantToolsOn = (
   serverIdentifier: string,
   allServers: readonly MCPServer[],
@@ -138,8 +142,51 @@ export const mcpToolsetsMayGrantToolsOn = (
   return serverIds.length === 0 ? toolServerIds.length > 0 : toolServerIds.some((id) => serverIds.includes(id));
 };
 
-export const mcpGrantsAllTools = (allowed: readonly string[] | undefined): boolean =>
-  allowed !== undefined && allowed.includes(MCP_ALL_TOOLS_WILDCARD);
+export type McpAccessGroupGrant = Pick<
+  AccessGroupResponse,
+  "access_group_id" | "access_mcp_server_ids" | "mcp_tool_permissions" | "assigned_team_ids" | "assigned_key_ids"
+>;
+
+export const mcpNamedAccessGroups = (
+  groupIds: readonly string[],
+  allGroups: readonly McpAccessGroupGrant[] | undefined,
+): readonly McpAccessGroupGrant[] | null => {
+  if (groupIds.length === 0) return [];
+  const named = (allGroups ?? []).filter((group) => groupIds.includes(group.access_group_id));
+  return named.length < new Set(groupIds).size ? null : named;
+};
+
+// The groups whose tools the backend adds to a key's own grant: the ones the key names that list the
+// key or its team as an owner. `null` while any named group cannot be read.
+export const mcpKeyOwnedAccessGroups = (
+  groupIds: readonly string[],
+  allGroups: readonly McpAccessGroupGrant[] | undefined,
+  owner: { readonly teamId: string | null | undefined; readonly keyToken: string | null | undefined },
+): readonly McpAccessGroupGrant[] | null =>
+  mcpNamedAccessGroups(groupIds, allGroups)?.filter(
+    (group) =>
+      (owner.teamId != null && group.assigned_team_ids.includes(owner.teamId)) ||
+      (owner.keyToken != null && group.assigned_key_ids.includes(owner.keyToken)),
+  ) ?? null;
+
+// A group granting the server with no tool entry for it grants every tool, as the backend reads it.
+export const mcpAccessGroupsMayGrantToolsOn = (
+  serverIdentifier: string,
+  allServers: readonly MCPServer[],
+  groups: readonly McpAccessGroupGrant[] | null,
+): boolean => {
+  if (groups === null) return true;
+  const resolved = mcpServersForIdentifier(allServers, serverIdentifier).map((server) => server.server_id);
+  const serverIds = resolved.length > 0 ? resolved : [serverIdentifier];
+  const names = (identifier: string): boolean =>
+    serverIds.includes(identifier) ||
+    mcpServersForIdentifier(allServers, identifier).some((server) => serverIds.includes(server.server_id));
+  return groups.some((group) => {
+    if (!group.access_mcp_server_ids.some(names)) return false;
+    const entries = Object.entries(group.mcp_tool_permissions ?? {}).filter(([key]) => names(key));
+    return entries.length === 0 || entries.some(([, tools]) => tools.length > 0);
+  });
+};
 
 // Tool names the given toolsets grant on this server, `undefined` when they grant none.
 const mcpToolsetToolsFor = (

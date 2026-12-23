@@ -15,7 +15,7 @@ import { modelOrAccessGroupHref, teamDetailHref } from "@/utils/entityLinks";
 import type { KeyAccess } from "./keyOverviewSections";
 import { ResourceLink } from "./ResourceLink";
 import { BadgeRow, Caption, CountPill, SectionCard, SubHead } from "./SectionCard";
-import { useKeyAccessNames, type ResolvedMcpServer } from "./useKeyAccessNames";
+import { useKeyAccessNames, type KeyAccessGroupScope, type ResolvedMcpServer } from "./useKeyAccessNames";
 
 const VISIBLE_MODELS = 8;
 
@@ -23,12 +23,13 @@ interface AccessCardProps {
   models: readonly string[];
   team: { id: string; name: string } | null;
   access: KeyAccess;
+  accessGroupScope: KeyAccessGroupScope;
   accessGroupNames: ReadonlySet<string> | undefined;
 }
 
-export function AccessCard({ models, team, access, accessGroupNames }: AccessCardProps) {
+export function AccessCard({ models, team, access, accessGroupScope, accessGroupNames }: AccessCardProps) {
   const { t } = useTranslation();
-  const names = useKeyAccessNames(access);
+  const names = useKeyAccessNames(access, accessGroupScope);
   const cells = [
     access.mcp.kind !== "none" ? (
       <ToolCell key="mcp" icon={Server} title={t("keyDetail.overview.access.mcpServers")} count={mcpCount(access)}>
@@ -185,8 +186,8 @@ function McpServerBadge({ server }: { server: ResolvedMcpServer }) {
   const tools = server.allowedTools;
   if (tools.length === 0) {
     return (
-      <Badge variant={server.toolsetsMayGrantTools ? "secondary" : "destructive"} title={server.identifier}>
-        {server.toolsetsMayGrantTools
+      <Badge variant={server.otherGrantsMayAddTools ? "secondary" : "destructive"} title={server.identifier}>
+        {server.otherGrantsMayAddTools
           ? t("keyDetail.overview.access.serverTools", { name: server.name, count: 0 })
           : t("keyDetail.overview.access.serverNoTools", { name: server.name })}
       </Badge>

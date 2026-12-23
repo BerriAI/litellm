@@ -8,6 +8,10 @@ import { AccessCard } from "./AccessCard";
 import { keyAccess } from "./keyOverviewSections";
 
 vi.mock("@/components/networking");
+const accessGroupsQuery = vi.hoisted(() => ({ data: undefined as unknown }));
+vi.mock("@/app/(dashboard)/hooks/accessGroups/useAccessGroups", () => ({
+  useAccessGroups: () => accessGroupsQuery,
+}));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
   default: () => ({ accessToken: "test-token" }),
 }));
@@ -15,12 +19,14 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
 const renderAccessCard = (
   mcpToolPermissions: Record<string, string[]> | null,
   otherGrants: { mcp_toolsets?: string[]; mcp_access_groups?: string[] } = {},
+  accessGroupIds: string[] = [],
 ) =>
   renderWithProviders(
     <AccessCard
       models={[]}
       team={null}
       access={keyAccess({ mcp_servers: ["server-1"], mcp_tool_permissions: mcpToolPermissions, ...otherGrants })}
+      accessGroupScope={{ groupIds: accessGroupIds, teamId: "team-1", keyToken: "key-hash" }}
       accessGroupNames={undefined}
     />,
   );
@@ -33,6 +39,7 @@ describe("AccessCard MCP servers", () => {
       { server_id: "server-1", server_name: "notes", alias: "notes" },
     ]);
     vi.mocked(networking.fetchMCPToolsets).mockResolvedValue([]);
+    accessGroupsQuery.data = undefined;
   });
 
   it("marks a server whose tool list is explicitly empty as allowing no tools", async () => {
@@ -50,6 +57,37 @@ describe("AccessCard MCP servers", () => {
     expect(await screen.findByText("Toolsets readers")).toBeInTheDocument();
     expect(screen.getByText("notes, 0 tools")).toBeInTheDocument();
     expect(screen.queryByText(/no tools allowed/)).not.toBeInTheDocument();
+  });
+
+  it("does not claim no tools are allowed when an access group the key owns grants tools on the server", async () => {
+    accessGroupsQuery.data = [
+      {
+        access_group_id: "group-1",
+        access_mcp_server_ids: ["server-1"],
+        mcp_tool_permissions: { "server-1": ["list_notes"] },
+        assigned_team_ids: [],
+        assigned_key_ids: ["key-hash"],
+      },
+    ];
+    renderAccessCard({ "server-1": [] }, {}, ["group-1"]);
+
+    expect(await screen.findByText("notes, 0 tools")).toBeInTheDocument();
+    expect(screen.queryByText(/no tools allowed/)).not.toBeInTheDocument();
+  });
+
+  it("still marks the server as allowing no tools when the key's access group is owned by someone else", async () => {
+    accessGroupsQuery.data = [
+      {
+        access_group_id: "group-1",
+        access_mcp_server_ids: ["server-1"],
+        mcp_tool_permissions: null,
+        assigned_team_ids: ["team-2"],
+        assigned_key_ids: [],
+      },
+    ];
+    renderAccessCard({ "server-1": [] }, {}, ["group-1"]);
+
+    expect(await screen.findByText("notes, no tools allowed")).toBeInTheDocument();
   });
 
   it.each([
