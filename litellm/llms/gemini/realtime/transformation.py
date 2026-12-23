@@ -21,7 +21,11 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeClientEventRefusedError, new_event_id
+from litellm.llms.base_llm.realtime.transcription_protocol import (
+    RealtimeClientEventRefusedError,
+    new_event_id,
+    speech_event,
+)
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeSessionUpdateRejection
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     OPENAI_TO_GEMINI_TTS_VOICES,
@@ -2119,6 +2123,18 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             self._awaiting_response = False
         server_content: Final = json_message.get("serverContent")
         if isinstance(server_content, dict):
+            # the user talked over the model: clients flush their playback on this event,
+            # once per open response (Gemini may repeat the interruption)
+            if (
+                "interrupted" in server_content
+                and current_response_id is not None
+                and current_response_id != self._cancelled_response_id
+            ):
+                returned_message.append(
+                    speech_event(
+                        "input_audio_buffer.speech_started", current_output_item_id or f"item_{current_response_id}"
+                    ),
+                )
             # Live Avatar video flows continuously, outside any turn: a video-only model
             # turn must not open a response; the spoken turn is opened by its transcript
             _avatar_parts: Final = self._model_turn_parts(
