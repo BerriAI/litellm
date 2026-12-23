@@ -26,10 +26,9 @@ CONFLICTING_TOKEN_MAP: Final = (
 )
 UNRESTORABLE_TOKEN_MAP: Final = (
     "the guardrail returned a token_map, which is only restored on proxy /chat/completions requests that run the "
-    "guardrail in pre_call and post_call mode (not in a policy pipeline, with run_in_parallel, with "
-    "scan_raw_request or on a fallback model alone), use no legacy functions, custom tools, comma-separated models or "
-    "MCP tools with require_approval: never, and set streaming_transform_mode: incremental_diff on the guardrail when "
-    "they stream, so the request was refused"
+    "guardrail in pre_call mode (not in a pre_call policy pipeline, with run_in_parallel, with scan_raw_request or "
+    "on a fallback model alone) and use no legacy functions, custom tools, comma-separated models or MCP tools with "
+    "require_approval: never, so the request was refused"
 )
 
 _HTML_SAFE: Final = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"})
@@ -167,12 +166,12 @@ def restored_json(document: str, token_map: TokenMap) -> str:
 
 
 class GuardrailTokenMaps:
-    """One request's token maps by guardrail name, None for a guardrail that may still return one."""
+    """One request's token maps by the name of the guardrail that may return them."""
 
     __slots__ = ("_returned", "restoring", "serves_a_stream")
 
     def __init__(self) -> None:
-        self._returned: Mapping[str | None, Mapping[str, str] | None] = MappingProxyType({})
+        self._returned: Mapping[str | None, Mapping[str, str]] = MappingProxyType({})
         self.restoring: TokenMap = _NOTHING_TO_RESTORE
         self.serves_a_stream: bool = False
 
@@ -180,7 +179,7 @@ class GuardrailTokenMaps:
         return self
 
     def open_slot(self, guardrail_name: str | None) -> None:
-        self._returned = MappingProxyType({guardrail_name: None, **self._returned})
+        self._returned = MappingProxyType({guardrail_name: _NOTHING_TO_RESTORE.values, **self._returned})
 
     def merged(self, guardrail_name: str | None, returned: object) -> Mapping[str, str] | str:
         try:
@@ -193,7 +192,7 @@ class GuardrailTokenMaps:
         added: Final = {placeholder: restored_text(value, self.restoring).text for placeholder, value in values.items()}
         if any(self.restoring.values.get(placeholder, value) != value for placeholder, value in added.items()):
             return CONFLICTING_TOKEN_MAP
-        kept: Final = {**(self._returned[guardrail_name] or {}), **added}
+        kept: Final = {**self._returned[guardrail_name], **added}
         if len(kept) > MAX_TOKEN_MAP_ENTRIES:
             return INVALID_TOKEN_MAP
         others: Final = tuple(held for name, held in self._returned.items() if held and name != guardrail_name)
@@ -209,13 +208,8 @@ class GuardrailTokenMaps:
         held: Final = tuple(each.items() for each in self._returned.values() if each)
         self.restoring = token_map_of(dict(chain.from_iterable(held))) if held else _NOTHING_TO_RESTORE
 
-    def answered(self, guardrail_name: str | None) -> bool:
-        return self._returned.get(guardrail_name) is not None
-
     def drop(self) -> None:
-        self._returned = MappingProxyType(
-            {name: None if token_map is None else MappingProxyType({}) for name, token_map in self._returned.items()}
-        )
+        self._returned = MappingProxyType(dict.fromkeys(self._returned, _NOTHING_TO_RESTORE.values))
         self.restoring = _NOTHING_TO_RESTORE
 
     def drop_after_failure(self) -> None:

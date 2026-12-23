@@ -366,6 +366,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         streaming_sampling_rate: int | None = None,
         streaming_transform_mode: Literal["block_only", "incremental_diff"] | None = None,
         streaming_buffer_until_moderated: bool | None = None,
+        supports_token_map: bool | None = None,
         num_retries: int | None = None,
         async_handler: AsyncHTTPHandler | None = None,
         fresh_handler_factory: Callable[[], AsyncHTTPHandler] | None = None,
@@ -424,6 +425,9 @@ class GenericGuardrailAPI(CustomGuardrail):
         )
         if streaming_buffer_until_moderated is not None:
             self.streaming_buffer_until_moderated: bool = streaming_buffer_until_moderated
+
+        self._token_map_is_on: bool = supports_token_map is True
+        self._warned_of_an_ignored_token_map: bool = False
 
         # Set supported event hooks
         kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
@@ -759,11 +763,12 @@ class GenericGuardrailAPI(CustomGuardrail):
                 )
 
             token_maps: Final = token_maps_of(logging_obj)
-            returned_map: Final = guardrail_response.token_map
-            masked_nothing: Final = guardrail_response.action == "NONE" and returned_map == {}
+            returned_map: Final = guardrail_response.token_map if input_type == "request" else None
+            if returned_map and not self.supports_token_map():
+                self._warn_once_that_the_token_map_is_ignored()
             token_map: Final = (
                 token_maps.merged(self.guardrail_name, returned_map)
-                if input_type == "request" and returned_map is not None and not masked_nothing
+                if returned_map is not None and self.supports_token_map()
                 else None
             )
             if isinstance(token_map, str):
@@ -800,14 +805,16 @@ class GenericGuardrailAPI(CustomGuardrail):
         return accepted
 
     def supports_token_map(self) -> bool:
-        return True
+        return self._token_map_is_on
 
-    def should_run_guardrail(self, data: Mapping[str, object], event_type: GuardrailEventHooks) -> bool:
-        token_maps: Final = token_maps_of(data.get("litellm_logging_obj"))
-        if event_type == GuardrailEventHooks.post_call and token_maps.answered(self.guardrail_name):
-            return False
-        return super().should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
-            data, event_type
+    def _warn_once_that_the_token_map_is_ignored(self) -> None:
+        if self._warned_of_an_ignored_token_map:
+            return
+        self._warned_of_an_ignored_token_map = True
+        verbose_proxy_logger.warning(
+            "Guardrail '%s' returned a token_map, which is ignored. The proxy only puts the original values back in the "
+            "reply for a generic_guardrail_api guardrail with supports_token_map: true in its litellm_params.",
+            self.guardrail_name,
         )
 
     @staticmethod

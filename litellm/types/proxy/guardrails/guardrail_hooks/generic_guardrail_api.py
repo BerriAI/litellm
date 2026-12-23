@@ -124,6 +124,18 @@ class GenericGuardrailAPIOptionalParams(LiteLLMBaseModel):
         ),
     )
 
+    supports_token_map: bool | None = Field(
+        default=None,
+        description=(
+            "When True, the guardrail can return a token_map of placeholders and their original values with its "
+            "pre_call answer, and the proxy puts the original values back in the reply just before the client gets "
+            "it, streamed or not. mode decides whether the guardrail also checks the reply: with pre_call alone it "
+            "is not called on the reply, with pre_call and post_call it is called and sees the placeholders. Only "
+            "/chat/completions replies can be restored, so a request whose reply cannot be is refused with a 400. "
+            "When unset or False, a returned token_map is ignored and a warning is logged."
+        ),
+    )
+
 
 class GenericGuardrailAPIConfigModel(
     GuardrailConfigModel[GenericGuardrailAPIOptionalParams],
@@ -299,7 +311,7 @@ class GenericGuardrailAPIResponse:
             images=data.get("images"),
             tools=data.get("tools"),
             stream_holdback_chars=stream_holdback_chars,
-            structured_messages=structured_messages_from_response(data.get("structured_messages")),
+            structured_messages=structured_messages_from_response(fields.get("structured_messages")),
             tool_calls=fields.get("tool_calls"),
             token_map=fields.get("token_map"),
         )

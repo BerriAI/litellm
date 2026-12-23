@@ -43,6 +43,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         streaming_buffer_until_moderated=_get_config_value(
             litellm_params, optional_params, "streaming_buffer_until_moderated"
         ),
+        supports_token_map=_get_config_value(litellm_params, optional_params, "supports_token_map"),
         timeout=litellm_params.timeout,
         num_retries=litellm_params.num_retries,
     )

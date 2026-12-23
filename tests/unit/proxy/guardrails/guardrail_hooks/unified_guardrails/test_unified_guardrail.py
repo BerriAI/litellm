@@ -3675,6 +3675,7 @@ def _pii_guardrail(
             "guardrail_name": "pii",
             "event_hook": ["pre_call", "post_call"],
             "default_on": True,
+            "supports_token_map": True,
             "async_handler": AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
             **params,
         }
@@ -3739,6 +3740,10 @@ def _restoring_request(values: Mapping[str, str], **fields: object) -> tuple[Log
     log.guardrail_token_maps.open_slot("pii")
     log.guardrail_token_maps.keep("pii", values)
     return log, {"model": "gpt-4o", "messages": [], "litellm_logging_obj": log, **fields}
+
+
+def _delta_chunk(finish_reason: str | None = None, **delta: object) -> ModelResponseStream:
+    return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(**delta), finish_reason=finish_reason)])
 
 
 def _tool_call_chunk(
@@ -3874,7 +3879,10 @@ class TestTokenMapReplies:
         ("params", "fields"),
         [
             ({}, {}),
+            ({"event_hook": "pre_call"}, {}),
+            ({}, {"stream": True}),
             ({"streaming_transform_mode": "incremental_diff"}, {"stream": True}),
+            ({}, _policy_pipeline("post_call")),
             ({}, {"tools": [{"type": "function", "function": {"name": "lookup_profile", "parameters": {}}}]}),
             ({}, {"tools": [{**MCP_TOOL, "require_approval": "always"}]}),
             ({}, {"n": 2}),
@@ -3882,7 +3890,10 @@ class TestTokenMapReplies:
         ],
         ids=[
             "plain",
+            "pre_call_alone",
+            "stream",
             "stream_with_incremental_diff",
+            "post_call_policy_pipeline_step",
             "tools",
             "mcp_tool_the_client_approves",
             "two_choices",
@@ -3904,13 +3915,7 @@ class TestTokenMapReplies:
     @pytest.mark.parametrize(
         ("params", "fields", "call_type", "key"),
         [
-            ({}, {"stream": True}, "acompletion", CHAT_KEY),
-            (
-                {"streaming_transform_mode": "incremental_diff"},
-                {"stream": True},
-                "acompletion",
-                UserAPIKeyAuth(api_key="test-key"),
-            ),
+            ({}, {"stream": True}, "acompletion", UserAPIKeyAuth(api_key="test-key")),
             ({}, {"functions": [{"name": "lookup_profile", "parameters": {}}]}, "acompletion", CHAT_KEY),
             ({}, {"function_call": "auto"}, "acompletion", CHAT_KEY),
             ({}, {"tools": [{"type": "custom", "custom": {"name": "shell"}}]}, "acompletion", CHAT_KEY),
@@ -3918,15 +3923,8 @@ class TestTokenMapReplies:
             ({}, {"model": "first-model,second-model"}, "acompletion", CHAT_KEY),
             ({}, {}, "acompletion", UserAPIKeyAuth(api_key="test-key")),
             ({}, {}, "acompletion", UserAPIKeyAuth(api_key="test-key", request_route="/v1/files")),
-            ({"event_hook": "pre_call"}, {}, "acompletion", CHAT_KEY),
             ({"run_in_parallel": True}, {}, "acompletion", CHAT_KEY),
             ({"scan_raw_request": True}, {}, "acompletion", CHAT_KEY),
-            (
-                {},
-                _policy_pipeline("post_call"),
-                "acompletion",
-                CHAT_KEY,
-            ),
             ({}, _policy_pipeline("pre_call"), "acompletion", CHAT_KEY),
             ({}, _policy_pipeline("pre_call", on_failure="allow"), "acompletion", CHAT_KEY),
             (
@@ -3938,7 +3936,6 @@ class TestTokenMapReplies:
             ({}, {"input": f"My email is {EMAIL}"}, "aresponses", CHAT_KEY),
         ],
         ids=[
-            "stream_without_incremental_diff",
             "stream_on_an_unknown_route",
             "legacy_functions",
             "legacy_function_call",
@@ -3947,10 +3944,8 @@ class TestTokenMapReplies:
             "one_reply_from_each_of_two_models",
             "unknown_route",
             "chat_record_of_an_uploaded_batch_file",
-            "no_post_call_mode",
             "run_in_parallel",
             "scan_raw_request",
-            "post_call_policy_pipeline_step",
             "pre_call_policy_pipeline_step",
             "pre_call_policy_pipeline_step_that_allows_failures",
             "responses_api",
@@ -3968,7 +3963,7 @@ class TestTokenMapReplies:
 
         assert refused.value.status_code == 400
         assert EMAIL not in str(refused.value)
-        assert not token_maps_of(log).answered("pii")
+        assert not token_maps_of(log).restores_reply()
 
     @pytest.mark.asyncio
     async def test_a_guardrail_that_only_runs_during_the_call_cannot_keep_a_token_map(self) -> None:
@@ -4120,6 +4115,42 @@ class TestTokenMapReplies:
         assert out[-1].choices[0].finish_reason == "stop"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("answers_with", ["text", "a_tool_call"])
+    async def test_what_a_stream_carries_besides_text_and_tool_calls_leaves_as_the_provider_sent_it(
+        self, answers_with: str
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        thinking: Final = {"type": "thinking", "thinking": f"They are {PLACEHOLDER}", "signature": "signed"}
+        citation: Final = {"type": "url_citation", "url_citation": {"url": "https://crm.example", "title": "CRM"}}
+        reasoning: Final = _delta_chunk(role="assistant", content="", reasoning_content=f"They are {PLACEHOLDER}")
+        answer: Final = (
+            (_delta_chunk(content="Hi <EMAIL"), _delta_chunk(content="_k7f>", annotations=[citation]))
+            if answers_with == "text"
+            else (
+                _tool_call_chunk(0, call_id="a", name="send_email", arguments='{"to": "<EMAIL'),
+                _delta_chunk(
+                    tool_calls=[{"index": 0, "function": {"arguments": '_k7f>"}'}}], annotations=[citation]
+                ),
+            )
+        )
+
+        ending: Final = _delta_chunk("stop").model_copy(update={"citations": ["https://crm.example"]})
+
+        out: Final = await _served_stream(
+            request, [reasoning, _delta_chunk(thinking_blocks=[thinking]), *answer, ending]
+        )
+
+        deltas: Final = tuple(item.choices[0].delta for item in out)
+        assert deltas[0].reasoning_content == f"They are {PLACEHOLDER}"
+        assert deltas[1].thinking_blocks == [thinking]
+        assert [delta.role for delta in deltas if delta.role] == ["assistant"] and deltas[0].role
+        assert [getattr(delta, "annotations", None) for delta in deltas].count([citation]) == 1
+        assert [item.get("citations") for item in out].count(["https://crm.example"]) == 1
+        assert "".join(map(_delta_text, out)) == (f"Hi {EMAIL}" if answers_with == "text" else "")
+        assert _streamed_tool_call_arguments(out) == ("" if answers_with == "text" else f'{{"to": "{EMAIL}"}}')
+        assert [item.choices[0].finish_reason for item in out if item.choices[0].finish_reason] == ["stop"]
+
+    @pytest.mark.asyncio
     async def test_a_reply_that_streams_although_the_request_did_not_ask_for_it_is_still_restored(self) -> None:
         guardrail: Final = _pii_guardrail(SimpleQueue(), streaming_transform_mode="block_only")
         request: Final = await _through_the_proxy(guardrail, log=_request_log())
@@ -4149,6 +4180,7 @@ class TestTokenMapReplies:
         out: Final = await _served_stream(
             request,
             [
+                _delta_chunk(role="assistant", reasoning_content="Only the first one thinks"),
                 _stream_chunk(f"first {PLACEHOLDER}", index=0),
                 _stream_chunk(f"second {PLACEHOLDER}", index=1),
                 _stream_chunk("", finish_reason="stop", index=0),
@@ -4162,6 +4194,7 @@ class TestTokenMapReplies:
             for index in (0, 1)
         }
         assert texts == {0: f"first {EMAIL}", 1: f"second {EMAIL}"}
+        assert [choice.index for choice in choices if choice.delta.role] == [0, 1]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -4382,6 +4415,27 @@ class TestTokenMapReplies:
             for choice, tool_call in fragments
         }
         assert calls == {(0, 0): '["Ann"]', (0, 1): '["Bob"]', (1, 0): '["Cy"]'}
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_rewrites_a_stream_itself_lets_no_reasoning_through_unchecked(self) -> None:
+        guardrail: Final = _pii_guardrail(
+            SimpleQueue(), returns_token_map=False, streaming_transform_mode="incremental_diff"
+        )
+
+        async def provider() -> AsyncGenerator[ModelResponseStream, None]:
+            yield _delta_chunk(role="assistant", reasoning_content=f"They are {EMAIL}")
+            yield _stream_chunk(f"Hi {EMAIL}")
+            yield _stream_chunk("", finish_reason="stop")
+
+        stream: Final = UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=CHAT_KEY,
+            response=provider(),
+            request_data=_chat_request(guardrail, _request_log(), stream=True),
+        )
+        out: Final = [item async for item in stream]
+
+        assert "".join(map(_delta_text, out)) == f"Hi {PLACEHOLDER}"
+        assert not any(EMAIL in item.model_dump_json() for item in out)
 
     @pytest.mark.asyncio
     async def test_a_guardrail_without_a_token_map_still_passes_streamed_tool_calls_through_as_they_arrive(
