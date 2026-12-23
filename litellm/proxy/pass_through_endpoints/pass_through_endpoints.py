@@ -322,6 +322,11 @@ class _RegisteredPassThroughRoute(TypedDict):
 _registered_pass_through_routes: Final[dict[str, _RegisteredPassThroughRoute]] = {}
 
 
+_STDLIB_JSON_TYPES_ONLY: Final = (
+    meteorjson.OPT_PASSTHROUGH_DATETIME | meteorjson.OPT_PASSTHROUGH_DATACLASS | meteorjson.OPT_PASSTHROUGH_SUBCLASS
+)
+
+
 def _build_json_request(
     async_client: httpx.AsyncClient,
     method: str,
@@ -334,7 +339,7 @@ def _build_json_request(
     if body is None:
         return async_client.build_request(method, url, headers=headers, params=params)  # pyright: ignore[reportArgumentType]  # legacy untyped query parameters
     try:
-        content: Final = meteorjson.dumps(body)
+        content: Final = meteorjson.dumps(body, option=_STDLIB_JSON_TYPES_ONLY)
     except TypeError:
         return async_client.build_request(method, url, headers=headers, params=params, json=body)  # pyright: ignore[reportArgumentType]  # legacy untyped query parameters
     built: Final = async_client.build_request(method, url, headers=headers, params=params, content=content)  # pyright: ignore[reportArgumentType]  # legacy untyped query parameters

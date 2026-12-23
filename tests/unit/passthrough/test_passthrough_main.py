@@ -312,7 +312,7 @@ async def test_pass_through_request_stream_param_override(mock_request, mock_use
         mock_async_client.build_request.assert_called_once_with(
             "POST",
             httpx.URL("https://api.anthropic.com/v1/messages"),
-            json=request_body,
+            content=json.dumps(request_body, separators=(",", ":"), ensure_ascii=False).encode(),
             params=None,
             headers={"Authorization": "Bearer test-key"},
         )
@@ -411,7 +411,7 @@ async def test_pass_through_request_stream_param_no_override(mock_request, mock_
             httpx.URL("https://api.anthropic.com/v1/messages"),
             headers={"Authorization": "Bearer test-key"},
             params=None,
-            json=request_body,
+            content=json.dumps(request_body, separators=(",", ":"), ensure_ascii=False).encode(),
         )
         mock_async_client.send.assert_called_once()
         assert mock_async_client.send.call_args.kwargs.get("stream") is True

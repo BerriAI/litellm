@@ -15919,6 +15919,22 @@ def test_upstream_json_request_matches_the_body_and_headers_httpx_would_send(bod
     assert built.url == expected.url
 
 
+@dataclass
+class _HookAddedValue:
+    amount: int
+
+
+@pytest.mark.parametrize("value", [datetime(2026, 1, 2), _HookAddedValue(amount=1)], ids=["datetime", "dataclass"])
+def test_upstream_json_request_rejects_a_value_stdlib_json_cannot_encode(value: object) -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _build_json_request
+
+    client: Final = httpx.AsyncClient()
+    url: Final = httpx.URL("https://upstream.test/v1/messages")
+
+    with pytest.raises(TypeError, match="not JSON serializable"):
+        _build_json_request(client, "POST", url, headers=None, params=None, body={"added_by_hook": value})
+
+
 def test_upstream_json_request_keeps_the_caller_content_type_and_sends_no_body_for_none() -> None:
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _build_json_request
 
