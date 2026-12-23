@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { components } from "@/lib/http/schema";
+import type { ProposalEdits } from "./change-propose/schema";
 
 export type EditableAgent = components["schemas"]["EditableAgent"];
 
@@ -57,14 +58,13 @@ function parameterDraft(current: Record<string, unknown>, suggested: unknown) {
 
 export type Draft = ReturnType<typeof proposalDraft>;
 
-/**
- * The fields the member changed themselves, after one more keystroke. Only these are kept, so that everything else
- * follows the agent when it moves on. A field typed back to what is shown is no longer a change.
- */
-export function typed(edits: Partial<Draft>, shown: Draft, key: keyof Draft, value: string): Partial<Draft> {
-  const others = Object.fromEntries(Object.entries(edits).filter(([name]) => name !== key));
-  return value === shown[key] ? others : { ...others, [key]: value };
-}
+/** A field typed back to what is shown is no longer a change, so it follows the agent again. */
+export const typed = (shown: Draft, key: keyof Draft, value: string) => (value === shown[key] ? undefined : value);
+
+export const withEdits = (shown: Draft, edits: ProposalEdits): Draft => ({
+  ...shown,
+  ...Object.fromEntries(Object.entries(edits).filter(([, value]) => value !== undefined)),
+});
 
 type Invalid = { invalid: keyof Draft | "empty" };
 type Section = { fields: Record<string, unknown> } | Invalid;

@@ -1,11 +1,14 @@
 import { useState } from "react";
+import { type Control, useController, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { useZodForm } from "@/lib/forms/useZodForm";
+import { type ProposalEdits, proposalEditsSchema } from "./change-propose/schema";
 import { ChangeError } from "./ChangeFeedback";
 import { type ChangeDetail, type Failure, type useChangeAction } from "./changeRequests";
-import { buildProposal, type Draft, type EditableAgent, proposalDraft, typed } from "./proposalDraft";
+import { buildProposal, type Draft, type EditableAgent, proposalDraft, typed, withEdits } from "./proposalDraft";
 
 type EditorProps = {
   team: string;
@@ -14,8 +17,6 @@ type EditorProps = {
   action: ReturnType<typeof useChangeAction>;
   onSent: (id: string) => void;
 };
-
-type Typing = { edits: Partial<Draft>; base?: EditableAgent };
 
 const BOXES: readonly (keyof Draft)[] = ["description", "skills", "options", "headers", "forward"];
 const JSON_BOXES: readonly (keyof Draft)[] = ["skills", "options", "headers", "forward"];
@@ -26,30 +27,35 @@ const takesCard = (agent?: EditableAgent) => !agent || Object.keys(agent.agent_c
 
 export function ProposalEditor({ team, agent, earlier, action, onSent }: EditorProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  const [{ edits, base }, setTyping] = useState<Typing>({ edits: {} });
+  const { control, handleSubmit } = useZodForm(proposalEditsSchema, { defaultValues: {} });
+  const edits = useWatch({ control });
+  const [base, setBase] = useState<EditableAgent>();
   const shown = proposalDraft(agent, earlier);
-  const draft = { ...shown, ...edits };
+  const draft = withEdits(shown, edits);
   const result = buildProposal(draft, team, agent, earlier);
   const moved = [base?.version, earlier?.made_from].some((seen) => seen != null && seen !== agent?.version);
   const current = proposalDraft(agent);
   const blocked = action.locked || Boolean(action.failure?.reloadFirst);
 
-  const set = (key: keyof Draft, value: string) =>
-    setTyping({ edits: typed(edits, shown, key, value), base: base ?? agent });
+  const edited = (key: keyof Draft, value: string) => {
+    setBase(base ?? agent);
+    return typed(shown, key, value);
+  };
 
-  function submit(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (team && !blocked && "body" in result) {
-      action.send({ type: "propose", body: result.body }, (sent) => onSent(sent.id));
+  const submit = handleSubmit((values) => {
+    const proposal = buildProposal(withEdits(shown, values), team, agent, earlier);
+    if (team && !blocked && "body" in proposal) {
+      action.send({ type: "propose", body: proposal.body }, (sent) => onSent(sent.id));
     }
-  }
+  });
 
   const field = (key: keyof Draft) => (
     <DraftField
+      control={control}
       name={key}
       value={draft[key]}
       disabled={action.busy}
-      onChange={(value) => set(key, value)}
+      edited={(value) => edited(key, value)}
       underneath={moved && ON_AGENT.includes(key) && draft[key] !== current[key] ? current[key] : undefined}
     />
   );
@@ -63,15 +69,13 @@ export function ProposalEditor({ team, agent, earlier, action, onSent }: EditorP
       {hasCard && field("description")}
       {hasCard && field("url")}
       {!agent && (
-        <label className="flex items-center gap-2">
-          <input
-            type="checkbox"
-            checked={draft.streaming === "true"}
-            disabled={action.busy}
-            onChange={(e) => set("streaming", String(e.target.checked))}
-          />
-          {t("fields.streaming")}
-        </label>
+        <StreamingField
+          control={control}
+          name="streaming"
+          value={draft.streaming}
+          disabled={action.busy}
+          edited={(value) => edited("streaming", value)}
+        />
       )}
       {field("model")}
       {field("cost")}
@@ -101,20 +105,38 @@ function nextStep(failure: Failure, run: () => void) {
   return { label: failure.code === "stale_version" ? "reload" : "checked", run } as const;
 }
 
-type DraftFieldProps = {
+type EditProps = {
+  control: Control<ProposalEdits>;
   name: keyof Draft;
   value: string;
-  underneath?: string;
   disabled: boolean;
-  onChange: (value: string) => void;
+  /** What the form keeps for the value just typed. */
+  edited: (value: string) => string | undefined;
 };
 
-function DraftField({ name, value, underneath, disabled, onChange }: DraftFieldProps) {
+function StreamingField({ control, name, value, disabled, edited }: EditProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const { field } = useController({ control, name });
+  return (
+    <label className="flex items-center gap-2">
+      <input
+        type="checkbox"
+        checked={value === "true"}
+        disabled={disabled}
+        onChange={(e) => field.onChange(edited(String(e.target.checked)))}
+      />
+      {t("fields.streaming")}
+    </label>
+  );
+}
+
+function DraftField({ control, name, value, underneath, disabled, edited }: EditProps & { underneath?: string }) {
+  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const { field } = useController({ control, name });
   const props = {
     value,
     disabled,
-    onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => onChange(e.target.value),
+    onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => field.onChange(edited(e.target.value)),
   };
   return (
     <div className="grid min-w-0 gap-1">
