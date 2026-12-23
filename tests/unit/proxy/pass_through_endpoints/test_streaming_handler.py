@@ -441,9 +441,11 @@ async def _finish_through_rust_bridge(logging_obj: LiteLLMLoggingObj, chunks: li
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish_stream", (_drain_through_chunk_processor, _finish_through_rust_bridge))
 @pytest.mark.parametrize("ends_on_error_event", (True, False))
+@pytest.mark.parametrize("line_ending", (b"\n", b"\r\n"))
 async def test_a_cleanly_closed_anthropic_stream_is_logged_by_whether_it_sent_an_error_event(
     finish_stream: Callable[[LiteLLMLoggingObj, list[bytes], str], Awaitable[None]],
     ends_on_error_event: bool,
+    line_ending: bytes,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     model: Final = "claude-sonnet-4-5-20250929"
@@ -471,9 +473,17 @@ async def test_a_cleanly_closed_anthropic_stream_is_logged_by_whether_it_sent_an
     error_frame: Final = (
         b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n'
     )
-    stream: Final = b"".join(_interrupted_anthropic_stream(model, "partial answer")) + (
-        error_frame if ends_on_error_event else b""
+    usage_frame: Final = (
+        b'event: message_delta\ndata: {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 500}}\n\n'
     )
+    events: Final = b"".join(
+        (
+            *_interrupted_anthropic_stream(model, "partial answer"),
+            usage_frame,
+            error_frame if ends_on_error_event else b"",
+        )
+    )
+    stream: Final = events.replace(b"\n", line_ending)
     chunks: Final = [stream[i : i + 40] for i in range(0, len(stream), 40)]
 
     await finish_stream(logging_obj, chunks, model)
@@ -488,7 +498,7 @@ async def test_a_cleanly_closed_anthropic_stream_is_logged_by_whether_it_sent_an
         end_time=datetime.now(),
     )
     assert logged_usage["prompt_tokens"] == 29
-    assert logged_usage["completion_tokens"] > 0
+    assert logged_usage["completion_tokens"] == 500
     assert logged_usage["spend"] > 0
 
 

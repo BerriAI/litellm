@@ -556,7 +556,7 @@ class PassThroughStreamingHandler:
                     litellm_logging_obj=litellm_logging_obj,
                     endpoint_type=endpoint_type,
                     request_body=request_body,
-                    raw_bytes=(complete_frames,),
+                    raw_bytes=complete_frames.splitlines(),
                     exception=provider_error,
                     stream_context=PassThroughStreamContext(
                         passthrough_success_handler_obj=passthrough_success_handler_obj,
