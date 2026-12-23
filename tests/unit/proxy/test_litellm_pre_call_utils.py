@@ -4550,16 +4550,6 @@ def test_x_litellm_trace_id_keeps_the_body_session_beside_it_whatever_the_log_se
     assert data["litellm_trace_id"] == "req-trace-1"
 
 
-@pytest.mark.parametrize("body", [{"litellm_session_id": "trace-1"}, {"metadata": {"session_id": "trace-1"}}])
-def test_a_body_session_that_repeats_the_trace_header_is_not_a_caller_session(body: dict[str, object]) -> None:
-    data: Final = {"metadata": {}, **copy.deepcopy(body)}
-    LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
-        headers={"x-litellm-trace-id": "trace-1"}, data=data, _metadata_variable_name="metadata"
-    )
-    assert data["litellm_session_id"] == "trace-1"
-    assert CALLER_SESSION_ID_METADATA_KEY not in data["metadata"]
-
-
 @pytest.mark.parametrize("session_header", ["x-litellm-session-id", "x-claude-code-session-id", "x-session-id"])
 @pytest.mark.parametrize("with_trace_header", [False, True], ids=["session-header-only", "beside-trace-header"])
 def test_session_headers_still_beat_the_body_session_with_correlation_logging(

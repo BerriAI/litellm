@@ -283,6 +283,26 @@ async def test_compaction_counts_the_parents_session_as_the_callers_only_when_th
 
 
 @pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+@pytest.mark.parametrize(
+    ("trace_header", "beside_it", "expected"),
+    [
+        ("parent-session", {}, None),
+        ("parent-session", {"litellm_caller_session_id": "conversation"}, "conversation"),
+        ("another-trace", {}, "parent-session"),
+    ],
+)
+async def test_compaction_does_not_send_the_parents_trace_header_as_a_session(
+    wire: tuple[respx.Route, respx.Route],
+    surface: Surface,
+    trace_header: str,
+    beside_it: Mapping[str, str],
+    expected: str | None,
+) -> None:
+    _, child = await _compaction_child(surface, {"headers": {"X-LiteLLM-Trace-Id": trace_header}, **beside_it})
+    assert child.get("litellm_session_id") == expected
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
 @pytest.mark.parametrize("parent_metadata", [_MINTED_PARENT, {}], ids=["minted-by-the-proxy", "sent-by-the-caller"])
 async def test_compaction_never_uses_up_a_turn_of_the_parents_session(
     wire: tuple[respx.Route, respx.Route], surface: Surface, parent_metadata: Mapping[str, object]
