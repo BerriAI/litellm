@@ -115,6 +115,9 @@ pub(crate) enum Repr {
     #[error("changes no price")]
     #[strum_discriminants(strum(serialize = "no_scheduled_prices"))]
     NoScheduledPrices,
+    #[error("clashes with the row once it applies")]
+    #[strum_discriminants(strum(serialize = "clashes_with_row"))]
+    ClashesWithRow(#[source] Error),
     #[error("expected a calendar date YYYY-MM-DD")]
     #[strum_discriminants(strum(serialize = "invalid_date"))]
     InvalidDate {
@@ -173,6 +176,7 @@ impl Error {
             | Repr::NoOffPeakHours
             | Repr::EmptyList
             | Repr::NoScheduledPrices
+            | Repr::ClashesWithRow(_)
             | Repr::InvalidDate { .. } => Rejects::Row,
             Repr::MissingProvider
             | Repr::UnreadField
@@ -210,6 +214,7 @@ impl Error {
             | Repr::NoOffPeakHours
             | Repr::EmptyList
             | Repr::NoScheduledPrices
+            | Repr::ClashesWithRow(_)
             | Repr::InvalidDate { .. }
             | Repr::MissingProvider
             | Repr::UnreadField
@@ -247,6 +252,7 @@ impl Error {
             | Repr::NoOffPeakHours
             | Repr::EmptyList
             | Repr::NoScheduledPrices
+            | Repr::ClashesWithRow(_)
             | Repr::InvalidDate { .. }
             | Repr::MissingProvider
             | Repr::UnreadField
@@ -444,6 +450,7 @@ mod tests {
     #[case::no_off_peak_hours(Repr::NoOffPeakHours, Rejects::Row)]
     #[case::empty_list(Repr::EmptyList, Rejects::Row)]
     #[case::no_scheduled_prices(Repr::NoScheduledPrices, Rejects::Row)]
+    #[case::clashes_with_row(Repr::ClashesWithRow(Repr::BandsFromTwoSources.into()), Rejects::Row)]
     #[case::invalid_date(Repr::InvalidDate { cause: None }, Rejects::Row)]
     #[case::unread_field(Repr::UnreadField, Rejects::Nothing)]
     #[case::unbilled_price(Repr::UnbilledPrice { provider: "anthropic".into() }, Rejects::Nothing)]

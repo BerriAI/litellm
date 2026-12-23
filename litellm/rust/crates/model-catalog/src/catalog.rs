@@ -13,7 +13,7 @@ use crate::fallback::{CapabilityRules, FallbackGeneralizations, FallbackRule};
 use crate::model::Model;
 use crate::store::{Rows, Store};
 use crate::view::CatalogView;
-use crate::wire::{EntryWire, Fields};
+use crate::wire::{DATING_KEYS, EntryWire, Fields};
 
 const SAMPLE_SPEC: &str = "sample_spec";
 const WEB_SEARCH_TOOL_PRICE: &str = "web_search_tool_cost_per_query";
@@ -564,18 +564,96 @@ fn read_row(fields: &Fields) -> RowRead {
     }
     let aliases = wire.attributes.aliases.clone();
     let timezone_error = validate_timezone(&wire).err();
+    let clashes = if scheduled_problems.is_empty() {
+        scheduled_clashes(fields)
+    } else {
+        Vec::new()
+    };
     let problems = Model::try_from(wire)
         .err()
         .unwrap_or_default()
         .into_iter()
         .chain(scheduled_problems)
         .chain(timezone_error)
+        .chain(clashes)
         .collect();
     RowRead {
         aliases,
         alias_of: None,
         problems,
     }
+}
+
+/// The Python host applies due entries in time order over the row, a later one over an earlier one, and a null
+/// removes the price, so each entry is checked on the row as it leaves it
+fn scheduled_clashes(fields: &Fields) -> Vec<Error> {
+    let Some(schedule) = fields.get("scheduled_pricing").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut in_time_order: Vec<_> = schedule
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let entry = entry.as_object()?;
+            let effective_at = entry.get("effective_at")?.as_str()?;
+            Some((effective_at.parse::<jiff::Timestamp>().ok()?, index, entry))
+        })
+        .collect();
+    in_time_order.sort_by_key(|(effective_at, index, _)| (*effective_at, *index));
+    let row: Fields = fields
+        .iter()
+        .filter(|(key, _)| *key != "scheduled_pricing")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let seen = described(&priced_row_problems(&row));
+    let (_, _, clashes) = in_time_order.into_iter().fold(
+        (row, seen, Vec::new()),
+        |(row, seen, clashes), (_, index, change)| {
+            let row = applied(row, change);
+            let problems = priced_row_problems(&row);
+            let now = described(&problems);
+            let path = pointer_child(&pointer_for_key("scheduled_pricing"), &index.to_string());
+            let new = problems
+                .into_iter()
+                .filter(|problem| !seen.contains(&describe(problem)))
+                .map(|problem| Error::new(path.clone(), Repr::ClashesWithRow(problem)));
+            (row, now, clashes.into_iter().chain(new).collect())
+        },
+    );
+    clashes
+}
+
+fn applied(row: Fields, change: &Fields) -> Fields {
+    change
+        .iter()
+        .filter(|(key, _)| !DATING_KEYS.contains(&key.as_str()))
+        .fold(row, |mut row, (key, value)| {
+            if value.is_null() {
+                row.shift_remove(key);
+            } else {
+                row.insert(key.clone(), value.clone());
+            }
+            row
+        })
+}
+
+fn priced_row_problems(fields: &Fields) -> Vec<Error> {
+    let wire = EntryWire::read(fields);
+    let timezone_error = validate_timezone(&wire).err();
+    Model::try_from(wire)
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .chain(timezone_error)
+        .collect()
+}
+
+fn described(problems: &[Error]) -> HashSet<String> {
+    problems.iter().map(describe).collect()
+}
+
+fn describe(problem: &Error) -> String {
+    litellm_error::Report::new(problem).to_string()
 }
 
 fn read_trusted_row(fields: &Fields) -> RowRead {
@@ -746,6 +824,26 @@ mod tests {
         format!(r#"{{{RULES},"m":{{"litellm_provider":"test","scheduled_pricing":[{{"effective_at":"2026-12-01T00:00:00Z","source":"https://example.com"}}]}}}}"#),
         vec![("/m/scheduled_pricing/0", "no_scheduled_prices")]
     )]
+    #[case::scheduled_tiers_on_a_row_with_token_bands(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","input_cost_per_token":1e-6,"input_cost_per_token_above_200k_tokens":2e-6,"scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","tiered_pricing":[{{"range":[0,200000],"input_cost_per_token":1e-6}},{{"range":[200000,1000000],"input_cost_per_token":2e-6}}]}}]}}}}"#),
+        vec![("/m/scheduled_pricing/0", "clashes_with_row")]
+    )]
+    #[case::scheduled_token_band_on_a_tiered_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","tiered_pricing":[{{"range":[0,200000],"input_cost_per_token":1e-6}},{{"range":[200000,1000000],"input_cost_per_token":2e-6}}],"scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","output_cost_per_token_above_200k_tokens":3e-6}}]}}}}"#),
+        vec![("/m/scheduled_pricing/0", "clashes_with_row")]
+    )]
+    #[case::scheduled_tiers_that_remove_the_token_bands(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","input_cost_per_token":1e-6,"input_cost_per_token_above_200k_tokens":2e-6,"scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","input_cost_per_token_above_200k_tokens":null,"tiered_pricing":[{{"range":[0,200000],"input_cost_per_token":1e-6}},{{"range":[200000,1000000],"input_cost_per_token":2e-6}}]}}]}}}}"#),
+        vec![]
+    )]
+    #[case::scheduled_entries_apply_in_time_order(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","input_cost_per_token":1e-6,"input_cost_per_token_above_200k_tokens":2e-6,"scheduled_pricing":[{{"effective_at":"2027-02-01T00:00:00Z","input_cost_per_token_above_200k_tokens":null,"tiered_pricing":[{{"range":[0,200000],"input_cost_per_token":1e-6}},{{"range":[200000,1000000],"input_cost_per_token":2e-6}}]}},{{"effective_at":"2027-01-01T00:00:00+00:00","input_cost_per_token_above_200k_tokens":3e-6}}]}}}}"#),
+        vec![]
+    )]
+    #[case::scheduled_clash_a_later_entry_removes(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","input_cost_per_token":1e-6,"input_cost_per_token_above_200k_tokens":2e-6,"scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","tiered_pricing":[{{"range":[0,200000],"input_cost_per_token":1e-6}},{{"range":[200000,1000000],"input_cost_per_token":2e-6}}]}},{{"effective_at":"2027-02-01T00:00:00Z","input_cost_per_token_above_200k_tokens":null}}]}}}}"#),
+        vec![("/m/scheduled_pricing/0", "clashes_with_row")]
+    )]
     #[case::web_search_tool_price_on_an_openai_row(
         format!(r#"{{{RULES},"m":{{"litellm_provider":"openai","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
         vec![]
@@ -814,6 +912,24 @@ mod tests {
                 "/m/scheduled_pricing/0",
                 "/m/scheduled_pricing/0/input_cost_per_tokne"
             ]
+        );
+    }
+
+    #[rstest]
+    fn a_scheduled_clash_names_the_row_problem_it_causes() {
+        let body = format!(
+            r#"{{{RULES},"m":{{"litellm_provider":"test","input_cost_per_token":1e-6,"input_cost_per_token_above_200k_tokens":2e-6,"scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","tiered_pricing":[{{"range":[0,200000],"input_cost_per_token":1e-6}},{{"range":[200000,1000000],"input_cost_per_token":2e-6}}]}}]}}}}"#
+        );
+        let reports: Vec<_> = Catalog::problems(body.as_bytes())
+            .iter()
+            .map(|problem| litellm_error::Report::new(problem).to_string())
+            .collect();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(
+            reports[0].contains("input_cost_per_token_above_200k_tokens")
+                && reports[0].contains(&Repr::BandsFromTwoSources.to_string()),
+            "{}",
+            reports[0]
         );
     }
 
