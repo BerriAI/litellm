@@ -18101,3 +18101,19 @@ def test_hosted_vllm_moderation_prefers_the_global_key_over_its_stub_key(
         moderate("hosted_vllm/some-model")
 
     assert route.calls.last.request.headers["authorization"] == "Bearer global-own-key"
+
+
+def test_sync_moderation_with_an_explicit_provider_never_sends_the_openai_key(only_the_openai_key_is_set: str):
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        litellm.moderation(
+            input="hi",
+            model="some-model",
+            custom_llm_provider="hosted_vllm",
+            api_base=_OTHER_PROVIDER_MODERATION_BASE,
+        )
+
+    assert only_the_openai_key_is_set not in route.calls.last.request.headers["authorization"]
+    assert json.loads(route.calls.last.request.content)["model"] == "some-model"

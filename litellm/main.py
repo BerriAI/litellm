@@ -7667,11 +7667,19 @@ def adapter_completion(*, adapter_id: str, **kwargs: object) -> BaseModel | Adap
 ##### Moderation #######################
 
 
-def moderation(input: str, model: str | None = None, api_key: str | None = None, **kwargs) -> OpenAIModerationResponse:
+def moderation(
+    input: str,
+    model: str | None = None,
+    api_key: str | None = None,
+    custom_llm_provider: str | None = None,
+    **kwargs,
+) -> OpenAIModerationResponse:
     api_base: Final = _text_or_none(kwargs.get("api_base", None))
     caller_client: Final = kwargs.get("client", None)
     key_provider, dynamic_api_key = (
-        _sync_moderation_key_provider(model, api_key, api_base) if api_base and caller_client is None else (None, None)
+        _sync_moderation_key_provider(model, custom_llm_provider, api_key, api_base)
+        if api_base and caller_client is None
+        else (None, None)
     )
     static_api_key: Final = _moderation_api_key(key_provider, api_key, dynamic_api_key)
     if (
@@ -7717,12 +7725,12 @@ def _text_or_none(value: object) -> str | None:
 
 
 def _sync_moderation_key_provider(
-    model: str | None, api_key: str | None, api_base: str
+    model: str | None, custom_llm_provider: str | None, api_key: str | None, api_base: str
 ) -> tuple[str | None, str | None]:
-    _, custom_llm_provider, dynamic_api_key, _ = _moderation_provider_route(
-        model, None, GenericLiteLLMParams(api_base=api_base, api_key=api_key)
+    _, routed_provider, dynamic_api_key, _ = _moderation_provider_route(
+        model, custom_llm_provider, GenericLiteLLMParams(api_base=api_base, api_key=api_key)
     )
-    return custom_llm_provider, dynamic_api_key
+    return routed_provider, dynamic_api_key
 
 
 def _moderation_api_key(key_provider: str | None, api_key: str | None, dynamic_api_key: str | None) -> str | None:
