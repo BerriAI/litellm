@@ -482,6 +482,8 @@ RATE_LIMIT_METRICS = (
     "litellm_api_key_rate_limit_used_metric",
     "litellm_team_rate_limit_allowed_metric",
     "litellm_team_rate_limit_used_metric",
+    "litellm_team_model_rate_limit_allowed_metric",
+    "litellm_team_model_rate_limit_used_metric",
     "litellm_project_model_rate_limit_allowed_metric",
     "litellm_project_model_rate_limit_used_metric",
 )
@@ -692,6 +694,110 @@ async def test_should_emit_project_model_rate_limit_allowed_and_used_from_v3_hea
         assert _collected_samples("litellm_api_key_rate_limit_used_metric") == {}
         assert _collected_samples("litellm_team_rate_limit_allowed_metric") == {}
         assert _collected_samples("litellm_team_rate_limit_used_metric") == {}
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+async def test_should_emit_team_model_rate_limit_allowed_and_used_from_v3_headers() -> None:
+    _clear_prometheus_registry()
+    try:
+        await _run_success_event(
+            {
+                "x-ratelimit-model_per_team-limit-requests": 100,
+                "x-ratelimit-model_per_team-remaining-requests": 99,
+                "x-ratelimit-model_per_team-limit-tokens": 10000,
+                "x-ratelimit-model_per_team-remaining-tokens": 9950,
+                "x-ratelimit-model_per_team_itpm-limit-tokens": 2000,
+                "x-ratelimit-model_per_team_itpm-remaining-tokens": 1900,
+                "x-ratelimit-model_per_team_otpm-limit-tokens": 3000,
+                "x-ratelimit-model_per_team_otpm-remaining-tokens": 2750,
+            }
+        )
+
+        team_requests: Final = (
+            ("rate_limit_type", "requests"),
+            ("requested_model", "anthropic-haiku-4-5"),
+            ("team", "team-id"),
+            ("team_alias", "team-alias"),
+        )
+        team_tokens: Final = (
+            ("rate_limit_type", "tokens"),
+            ("requested_model", "anthropic-haiku-4-5"),
+            ("team", "team-id"),
+            ("team_alias", "team-alias"),
+        )
+        team_input_tokens: Final = (
+            ("rate_limit_type", "input_tokens"),
+            ("requested_model", "anthropic-haiku-4-5"),
+            ("team", "team-id"),
+            ("team_alias", "team-alias"),
+        )
+        team_output_tokens: Final = (
+            ("rate_limit_type", "output_tokens"),
+            ("requested_model", "anthropic-haiku-4-5"),
+            ("team", "team-id"),
+            ("team_alias", "team-alias"),
+        )
+
+        assert _collected_samples("litellm_team_model_rate_limit_allowed_metric") == {
+            team_requests: 100,
+            team_tokens: 10000,
+            team_input_tokens: 2000,
+            team_output_tokens: 3000,
+        }
+        assert _collected_samples("litellm_team_model_rate_limit_used_metric") == {
+            team_requests: 1,
+            team_tokens: 50,
+            team_input_tokens: 100,
+            team_output_tokens: 250,
+        }
+        assert _collected_samples("litellm_api_key_rate_limit_allowed_metric") == {}
+        assert _collected_samples("litellm_api_key_rate_limit_used_metric") == {}
+        assert _collected_samples("litellm_team_rate_limit_allowed_metric") == {}
+        assert _collected_samples("litellm_team_rate_limit_used_metric") == {}
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+async def test_should_drop_team_model_series_once_the_limiter_stops_reporting_a_limit() -> None:
+    _clear_prometheus_registry()
+    try:
+        logger: Final = PrometheusLogger()
+        await _run_success_event(
+            {
+                "x-ratelimit-model_per_team-limit-requests": 100,
+                "x-ratelimit-model_per_team-remaining-requests": 99,
+                "x-ratelimit-model_per_team-limit-tokens": 10000,
+                "x-ratelimit-model_per_team-remaining-tokens": 9950,
+                "x-ratelimit-model_per_team_itpm-limit-tokens": 2000,
+                "x-ratelimit-model_per_team_itpm-remaining-tokens": 1900,
+                "x-ratelimit-model_per_team_otpm-limit-tokens": 3000,
+                "x-ratelimit-model_per_team_otpm-remaining-tokens": 2750,
+            },
+            logger=logger,
+        )
+        await _run_success_event(
+            {
+                "x-ratelimit-model_per_team-limit-requests": 100,
+                "x-ratelimit-model_per_team-remaining-requests": 96,
+            },
+            logger=logger,
+        )
+
+        team_requests: Final = (
+            ("rate_limit_type", "requests"),
+            ("requested_model", "anthropic-haiku-4-5"),
+            ("team", "team-id"),
+            ("team_alias", "team-alias"),
+        )
+        assert _collected_samples("litellm_team_model_rate_limit_allowed_metric") == {
+            team_requests: 100,
+        }
+        assert _collected_samples("litellm_team_model_rate_limit_used_metric") == {
+            team_requests: 4,
+        }
     finally:
         _clear_prometheus_registry()
 

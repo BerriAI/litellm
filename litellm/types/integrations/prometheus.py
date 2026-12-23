@@ -328,6 +328,8 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_api_key_rate_limit_used_metric",
     "litellm_team_rate_limit_allowed_metric",
     "litellm_team_rate_limit_used_metric",
+    "litellm_team_model_rate_limit_allowed_metric",
+    "litellm_team_model_rate_limit_used_metric",
     "litellm_project_model_rate_limit_allowed_metric",
     "litellm_project_model_rate_limit_used_metric",
     "litellm_llm_api_failed_requests_metric",
@@ -898,6 +900,15 @@ class PrometheusMetricLabels:
     )
 
     litellm_team_rate_limit_used_metric = litellm_team_rate_limit_allowed_metric
+
+    litellm_team_model_rate_limit_allowed_metric: ClassVar[tuple[str, ...]] = (
+        UserAPIKeyLabelNames.TEAM.value,
+        UserAPIKeyLabelNames.TEAM_ALIAS.value,
+        UserAPIKeyLabelNames.REQUESTED_MODEL.value,
+        UserAPIKeyLabelNames.RATE_LIMIT_TYPE.value,
+    )
+
+    litellm_team_model_rate_limit_used_metric = litellm_team_model_rate_limit_allowed_metric
 
     litellm_project_model_rate_limit_allowed_metric: ClassVar[tuple[str, ...]] = (
         UserAPIKeyLabelNames.PROJECT_ID.value,
