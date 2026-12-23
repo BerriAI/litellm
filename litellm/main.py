@@ -177,6 +177,8 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_attribution_headers
+from litellm.llms.bedrock.chat.profile_thinking_retry import complete_with_profile_thinking_retry
+from litellm.llms.bedrock.chat.signed_thinking_retry import call_with_signed_thinking_retry
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
     BedrockError,
@@ -197,7 +199,12 @@ from litellm.llms.openai.chat.gpt_reasoning_transformation import (
     OpenAIGPT5Config,
 )
 from litellm.llms.openai.common_utils import get_openai_credentials
-from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
+from litellm.llms.openai_like.common_utils import (
+    accepts_openai_key,
+    missing_json_provider_key_error,
+    missing_openai_compatible_provider_key_error,
+    with_canonical_authorization,
+)
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.perplexity.responses.transformation import (
     perplexity_agent_api_tool_params,  # pyright: ignore[reportUnusedImport]  # used in completion(), which basedpyright finds too complex to analyze
@@ -807,7 +814,7 @@ async def acompletion(
     model_list: Sequence[object] | None = None,  # pass in a list of api_base,keys, etc.
     extra_headers: Mapping[str, object] | None = None,
     # Optional liteLLM function params
-    thinking: AnthropicThinkingParam | None = None,
+    thinking: AnthropicThinkingParam | bool | None = None,
     web_search_options: OpenAIWebSearchOptions | None = None,
     include_server_side_tool_invocations: bool | None = None,
     # Session management
@@ -2403,9 +2410,15 @@ def _complete_text_completion_openai(
 
     _validate_vispark_api_key(custom_llm_provider, api_key, model, has_client=client is not None)
 
-    api_key = api_key or litellm.api_key or litellm.openai_key or get_secret("OPENAI_API_KEY")
+    api_key = api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
 
-    headers = with_canonical_authorization(custom_llm_provider, headers or litellm.headers)
+    headers = with_canonical_authorization(custom_llm_provider, api_key, headers or litellm.headers)
+    if (
+        no_text_completion_key_error := missing_openai_compatible_provider_key_error(
+            custom_llm_provider, model, api_key, client is not None, _FORWARDED_HEADERS_ADAPTER.validate_python(headers)
+        )
+    ) is not None:
+        raise no_text_completion_key_error
 
     ## LOAD CONFIG - if set
     config: Final = litellm.OpenAITextCompletionConfig.get_config()
@@ -2560,14 +2573,33 @@ def _complete_aiohttp_openai(
     )
 
 
+def _xinference_api_base(api_base: str | None) -> str:
+    return api_base or litellm.api_base or get_secret_str("XINFERENCE_API_BASE") or "http://127.0.0.1:9997/v1"
+
+
+def _xinference_or_openai_api_base(api_base: str | None, caller_api_key: str | None) -> str:
+    has_own_base_or_key: Final = (
+        api_base
+        or litellm.api_base
+        or get_secret_str("XINFERENCE_API_BASE")
+        or caller_api_key
+        or litellm.api_key
+        or get_secret_str("XINFERENCE_API_KEY")
+    )
+    openai_api_base: Final = (
+        None if has_own_base_or_key else get_secret_str("OPENAI_BASE_URL") or get_secret_str("OPENAI_API_BASE")
+    )
+    return openai_api_base or _xinference_api_base(api_base)
+
+
 def _openai_key_fallback(custom_llm_provider: str | None) -> str | None:
-    if JSONProviderRegistry.exists(custom_llm_provider or ""):
-        return None
-    return litellm.openai_key or _volcengine_ark_key(custom_llm_provider) or get_secret_str("OPENAI_API_KEY")
-
-
-def _volcengine_ark_key(custom_llm_provider: str | None) -> str | None:
-    return get_secret_str("ARK_API_KEY") if custom_llm_provider == "volcengine" else None
+    if accepts_openai_key(custom_llm_provider):
+        return litellm.openai_key or get_secret_str("OPENAI_API_KEY")
+    if custom_llm_provider == "volcengine":
+        return get_secret_str("ARK_API_KEY")
+    if custom_llm_provider == "xinference":
+        return get_secret_str("XINFERENCE_API_KEY") or "stub-xinference-key"
+    return None
 
 
 def _missing_provider_key_error(ctx: CompletionDispatchContext) -> AuthenticationError | None:
@@ -2626,7 +2658,8 @@ def _complete_custom_openai(
     )
     custom_llm_provider: Final = ctx.custom_llm_provider
     custom_prompt_dict: Final = ctx.custom_prompt_dict
-    configured_extra_headers: Final = with_canonical_authorization(custom_llm_provider, ctx.extra_headers)
+    own_api_key: Final = api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
+    configured_extra_headers: Final = with_canonical_authorization(custom_llm_provider, own_api_key, ctx.extra_headers)
     extra_headers = (
         oauth_credential_free_headers(_FORWARDED_HEADERS_ADAPTER.validate_python(configured_extra_headers))
         if oauth_token is not None
@@ -2647,7 +2680,11 @@ def _complete_custom_openai(
     timeout: Final = ctx.timeout
 
     # for deepinfra/perplexity/anyscale/groq/friendliai we check in get_llm_provider and pass in the api base from there
-    api_base = _resolve_openai_api_base(api_base)
+    api_base = (
+        _xinference_or_openai_api_base(api_base, api_key)
+        if custom_llm_provider == "xinference"
+        else _resolve_openai_api_base(api_base)
+    )
     if oauth_token is None and (missing_key_error := _missing_provider_key_error(ctx)) is not None:
         raise missing_key_error
     _validate_vispark_api_key(
@@ -2664,14 +2701,11 @@ def _complete_custom_openai(
     )
     openai.organization = organization
     # set API KEY
-    api_key = (
-        oauth_token
-        or api_key
-        or litellm.api_key  # for deepinfra/perplexity/anyscale/friendliai we check in get_llm_provider and pass in the api key from there
-        or _openai_key_fallback(custom_llm_provider)
-    )
+    api_key = oauth_token or own_api_key
 
-    configured_headers: Final = with_canonical_authorization(custom_llm_provider, ctx.headers or litellm.headers)
+    configured_headers: Final = with_canonical_authorization(
+        custom_llm_provider, own_api_key, ctx.headers or litellm.headers
+    )
     headers = oauth_credential_free_headers(configured_headers) if oauth_token is not None else configured_headers
 
     # Add GitHub Copilot headers (same as /responses endpoint does)
@@ -2702,6 +2736,18 @@ def _complete_custom_openai(
             if use_base_llm_http_handler
             else dict(copilot_headers)
         )
+
+    if (
+        no_provider_key_error := missing_openai_compatible_provider_key_error(
+            custom_llm_provider,
+            model,
+            api_key,
+            isinstance(client, (openai.OpenAI, openai.AsyncOpenAI)),
+            _FORWARDED_HEADERS_ADAPTER.validate_python(headers),
+            _FORWARDED_HEADERS_ADAPTER.validate_python(extra_headers),
+        )
+    ) is not None:
+        raise no_provider_key_error
 
     request_headers: Final = headers
     attribution_source: Final = (
@@ -3556,6 +3602,12 @@ def _complete_text_completion_inception(
     # caller passes their own key.
     if passed_api_base is None or api_key:
         api_key = api_key or litellm.inception_key or get_secret_str("INCEPTION_API_KEY")
+    if (
+        no_inception_key_error := missing_openai_compatible_provider_key_error(
+            "text-completion-inception", model, api_key or litellm.api_key, client is not None
+        )
+    ) is not None:
+        raise no_inception_key_error
 
     _response = openai_text_completions.completion(
         model=model,
@@ -3698,13 +3750,34 @@ def _native_output_attempt_timeout(
     return retry_timeout
 
 
+def _complete_bedrock_with_signed_thinking_retry(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    params: Final = dict(ctx.optional_params)
+    litellm_params: Final = dict(ctx.litellm_params)
+    return call_with_signed_thinking_retry(
+        ctx.model,
+        ctx.litellm_params.get("base_model"),
+        ctx.messages,
+        ctx.logging,
+        lambda: _complete_bedrock_attempt(ctx),
+        lambda messages: _complete_bedrock_attempt(
+            replace(
+                ctx,
+                messages=list(messages),
+                optional_params=params,
+                unnarrowed_optional_params=params,
+                litellm_params=litellm_params,
+            )
+        ),
+    )
+
+
 def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     params: Final = ctx.optional_params
     tier: Final = params.get("service_tier")
     converse_params: Final = as_str_mapping(params.get("serviceTier"))
     requested_tier: Final = converse_params.get("type") if converse_params is not None else tier
     if not isinstance(requested_tier, str) or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
-        return _complete_bedrock_attempt(ctx)
+        return complete_with_profile_thinking_retry(ctx, _complete_bedrock_with_signed_thinking_retry)
 
     def retry() -> _CompletionDispatchResult:
         verbose_logger.warning(
@@ -3713,20 +3786,29 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
         ctx.logging.record_dropped_service_tier()
         without_tier: Final = without(params, "service_tier", "serviceTier")
 
-        def remap_without_tier(model_info: Mapping[str, object] | None) -> dict[str, object]:
-            return without(ctx.optional_params_for_model_info(model_info), "service_tier", "serviceTier")
+        def remap_without_tier(
+            model_info: Mapping[str, object] | None, /, *, profile_model: str | None = None
+        ) -> dict[str, object]:
+            return without(
+                ctx.optional_params_for_model_info(model_info, profile_model=profile_model),
+                "service_tier",
+                "serviceTier",
+            )
 
-        return _complete_bedrock_attempt(
+        return complete_with_profile_thinking_retry(
             replace(
                 ctx,
                 optional_params=without_tier,
                 unnarrowed_optional_params=without_tier,
                 optional_params_for_model_info=remap_without_tier,
-            )
+            ),
+            _complete_bedrock_with_signed_thinking_retry,
         )
 
     try:
-        initial: Final = _complete_bedrock_attempt(replace(ctx, unnarrowed_optional_params=dict(params)))
+        initial: Final = complete_with_profile_thinking_retry(
+            replace(ctx, unnarrowed_optional_params=dict(params)), _complete_bedrock_with_signed_thinking_retry
+        )
     except BedrockError as error:
         if not is_bedrock_service_tier_rejection(error, requested_tier):
             raise
@@ -4749,7 +4831,7 @@ def completion(
     api_key: str | None = None,
     model_list: Sequence[object] | None = None,  # pass in a list of api_base,keys, etc.
     # Optional liteLLM function params
-    thinking: AnthropicThinkingParam | None = None,
+    thinking: AnthropicThinkingParam | bool | None = None,
     # Session management
     shared_session: Optional["ClientSession"] = None,
     # Per-request JSON schema validation (overrides litellm.enable_json_schema_validation)
@@ -5160,6 +5242,7 @@ def completion(
             thinking,
             requested_output_config,
             model=model,
+            base_model=deployment_base_model,
             custom_llm_provider=custom_llm_provider,
             deployment_model_info=routing_kwargs.get("model_info"),
             model_group=reasoning_model_group,
@@ -5363,11 +5446,14 @@ def completion(
         def optional_params_for_model_info(
             deployment_info: Mapping[str, object] | None,
             reasoning_drop_logger: WarningLogger = verbose_logger,
+            *,
+            profile_model: str | None = None,
         ) -> dict[str, object]:
             return get_optional_params(
-                **mapping_args,  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
+                **(mapping_args if profile_model is None else {**mapping_args, "base_model": profile_model}),  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
                 model_info=deployment_info,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
+                api_base=api_base,
                 **mapping_special_params,
             )
 
@@ -6291,10 +6377,18 @@ def embedding(
                 or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
             )
             # set API KEY
-            api_key = api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
+            api_key = api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
+            if (
+                no_embedding_key_error := missing_openai_compatible_provider_key_error(
+                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI), headers
+                )
+            ) is not None:
+                raise no_embedding_key_error
 
             if headers:
-                optional_params["extra_headers"] = headers
+                optional_params["extra_headers"] = (
+                    headers if api_key else with_canonical_authorization(custom_llm_provider, None, headers)
+                )
 
             requested_encoding_format: Final = (
                 encoding_format
@@ -6748,6 +6842,12 @@ def embedding(
             )
         elif custom_llm_provider == "mistral":
             api_key = api_key or litellm.api_key or get_secret_str("MISTRAL_API_KEY")
+            if (
+                no_mistral_key_error := missing_openai_compatible_provider_key_error(
+                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+                )
+            ) is not None:
+                raise no_mistral_key_error
             response = openai_chat_completions.embedding(
                 model=model,
                 input=input,
@@ -6762,6 +6862,12 @@ def embedding(
             )
         elif custom_llm_provider == "fireworks_ai":
             api_key = api_key or litellm.api_key or get_secret_str("FIREWORKS_AI_API_KEY")
+            if (
+                no_fireworks_key_error := missing_openai_compatible_provider_key_error(
+                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+                )
+            ) is not None:
+                raise no_fireworks_key_error
             response = openai_chat_completions.embedding(
                 model=model,
                 input=input,
@@ -6776,6 +6882,12 @@ def embedding(
             )
         elif custom_llm_provider == "nebius":
             api_key = api_key or litellm.api_key or get_secret_str("NEBIUS_API_KEY")
+            if (
+                no_nebius_key_error := missing_openai_compatible_provider_key_error(
+                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+                )
+            ) is not None:
+                raise no_nebius_key_error
             api_base = api_base or litellm.api_base or get_secret_str("NEBIUS_API_BASE") or "api.studio.nebius.ai/v1"
 
             response = openai_chat_completions.embedding(
@@ -6792,6 +6904,12 @@ def embedding(
             )
         elif custom_llm_provider == "wandb":
             api_key = api_key or litellm.api_key or get_secret_str("WANDB_API_KEY")
+            if (
+                no_wandb_key_error := missing_openai_compatible_provider_key_error(
+                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+                )
+            ) is not None:
+                raise no_wandb_key_error
             api_base = (
                 api_base or litellm.api_base or get_secret_str("WANDB_API_BASE") or "https://api.inference.wandb.ai/v1"
             )
@@ -6871,9 +6989,7 @@ def embedding(
             api_key = (
                 api_key or litellm.api_key or get_secret_str("XINFERENCE_API_KEY") or "stub-xinference-key"
             )  # xinference does not need an api key, pass a stub key if user did not set one
-            api_base = (
-                api_base or litellm.api_base or get_secret_str("XINFERENCE_API_BASE") or "http://127.0.0.1:9997/v1"
-            )
+            api_base = _xinference_api_base(api_base)
             response = openai_chat_completions.embedding(
                 model=model,
                 input=input,
@@ -6919,6 +7035,12 @@ def embedding(
                 )
                 or get_azure_ai_entra_token(litellm_params=litellm_params_dict)
             )
+            if (
+                no_azure_ai_key_error := missing_openai_compatible_provider_key_error(
+                    custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+                )
+            ) is not None:
+                raise no_azure_ai_key_error
 
             ## EMBEDDING CALL
             response = azure_ai_embedding.embedding(
@@ -7556,11 +7678,29 @@ def adapter_completion(*, adapter_id: str, **kwargs: object) -> BaseModel | Adap
 ##### Moderation #######################
 
 
-def moderation(input: str, model: str | None = None, api_key: str | None = None, **kwargs) -> OpenAIModerationResponse:
-    static_api_key: Final = api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
-    api_base: Final = kwargs.get("api_base", None)
+def moderation(
+    input: str,
+    model: str | None = None,
+    api_key: str | None = None,
+    custom_llm_provider: str | None = None,
+    **kwargs,
+) -> OpenAIModerationResponse:
+    api_base: Final = _text_or_none(kwargs.get("api_base", None))
+    caller_client: Final = kwargs.get("client", None)
+    key_provider, dynamic_api_key = (
+        _sync_moderation_key_provider(model, custom_llm_provider, api_key, api_base)
+        if api_base and caller_client is None
+        else (None, None)
+    )
+    static_api_key: Final = _moderation_api_key(key_provider, api_key, dynamic_api_key)
+    if (
+        no_moderation_key_error := missing_openai_compatible_provider_key_error(
+            key_provider, model or "", static_api_key, False
+        )
+    ) is not None:
+        raise no_moderation_key_error
 
-    openai_client: Final = kwargs.get("client", None) or build_openai_client(
+    openai_client: Final = caller_client or build_openai_client(
         api_key=static_api_key,
         api_base=api_base,
         litellm_params=kwargs,
@@ -7591,6 +7731,25 @@ def _moderation_provider_route(
         return model, custom_llm_provider, None, None
 
 
+def _text_or_none(value: object) -> str | None:
+    return str(value) if value else None
+
+
+def _sync_moderation_key_provider(
+    model: str | None, custom_llm_provider: str | None, api_key: str | None, api_base: str
+) -> tuple[str | None, str | None]:
+    _, routed_provider, dynamic_api_key, _ = _moderation_provider_route(
+        model, custom_llm_provider, GenericLiteLLMParams(api_base=api_base, api_key=api_key)
+    )
+    return routed_provider, dynamic_api_key
+
+
+def _moderation_api_key(key_provider: str | None, api_key: str | None, dynamic_api_key: str | None) -> str | None:
+    if accepts_openai_key(key_provider):
+        return api_key or litellm.api_key or _openai_key_fallback(key_provider)
+    return api_key or litellm.api_key or dynamic_api_key or _openai_key_fallback(key_provider)
+
+
 @client
 async def amoderation(
     input: str,
@@ -7614,9 +7773,14 @@ async def amoderation(
         custom_llm_provider, model or "", provider_api_key, isinstance(openai_client, AsyncOpenAI)
     ):
         raise missing_key_error
-    static_api_key: Final = (
-        provider_api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
-    )
+    key_provider: Final = custom_llm_provider if optional_params.api_base or _dynamic_api_base else None
+    static_api_key: Final = _moderation_api_key(key_provider, provider_api_key, _dynamic_api_key)
+    if (
+        no_moderation_key_error := missing_openai_compatible_provider_key_error(
+            key_provider, model or "", static_api_key, isinstance(openai_client, AsyncOpenAI)
+        )
+    ) is not None:
+        raise no_moderation_key_error
     if openai_client is None or not isinstance(openai_client, AsyncOpenAI):
         # call helper to get OpenAI client
         # _get_openai_client maintains in-memory caching logic for OpenAI clients
@@ -7958,7 +8122,9 @@ def transcription(
         ) is not None:
             raise missing_key_error
         api_base = (
-            api_base
+            _xinference_or_openai_api_base(api_base, api_key)
+            if custom_llm_provider == "xinference"
+            else api_base
             or litellm.api_base
             or get_secret("OPENAI_BASE_URL")
             or get_secret("OPENAI_API_BASE")
@@ -7969,7 +8135,13 @@ def transcription(
             or get_secret("OPENAI_ORGANIZATION")
             or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
         )
-        static_api_key: Final = api_key or litellm.api_key or litellm.openai_key or get_secret("OPENAI_API_KEY")
+        static_api_key: Final = api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
+        if (
+            no_transcription_key_error := missing_openai_compatible_provider_key_error(
+                custom_llm_provider, model, static_api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+            )
+        ) is not None:
+            raise no_transcription_key_error
         response = openai_audio_transcriptions.audio_transcriptions(
             model=model,
             audio_file=file,
@@ -8276,7 +8448,9 @@ def speech(
                 llm_provider=custom_llm_provider,
             )
         api_base = (
-            api_base  # for deepinfra/perplexity/anyscale/groq/friendliai we check in get_llm_provider and pass in the api base from there
+            _xinference_or_openai_api_base(api_base, api_key or provider_api_key)
+            if custom_llm_provider == "xinference"
+            else api_base  # for deepinfra/perplexity/anyscale/groq/friendliai we check in get_llm_provider and pass in the api base from there
             or litellm.api_base
             or get_secret("OPENAI_BASE_URL")
             or get_secret("OPENAI_API_BASE")
@@ -8298,10 +8472,15 @@ def speech(
         api_key = (
             caller_or_provider_api_key
             or litellm.api_key
-            or litellm.openai_key
-            or get_secret("OPENAI_API_KEY")
+            or _openai_key_fallback(custom_llm_provider)
             or dynamic_api_key
         )
+        if (
+            no_speech_key_error := missing_openai_compatible_provider_key_error(
+                custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
+            )
+        ) is not None:
+            raise no_speech_key_error
 
         organization = (
             organization

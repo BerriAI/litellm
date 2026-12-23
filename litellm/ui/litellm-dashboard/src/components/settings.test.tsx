@@ -406,6 +406,42 @@ describe("Settings", () => {
     expect(screen.getByRole("button", { name: "Save Changes", exact: true })).toBeDisabled();
   });
 
+  it("says why Save is off when the settings fail to load, and loads them on retry", async () => {
+    mockGetCallbacksCall.mockRejectedValueOnce(new Error("database unavailable"));
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+    const save = screen.getByRole("button", { name: "Save Changes", exact: true });
+
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent(
+      "Could not load the saved alert settings, so saving is turned off until they load",
+    );
+    expect(save).toBeDisabled();
+
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [{ name: "slack", variables: {}, active_alerts: ["llm_exceptions"] }],
+    });
+    fireEvent.click(within(notice).getByRole("button", { name: "Retry" }));
+
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    const row = await screen.findByRole("row", { name: /LLM Exceptions/i });
+    expect(within(row).getByRole("switch")).toBeChecked();
+  });
+
+  it("keeps the notice and Save off when the retry fails too", async () => {
+    mockGetCallbacksCall.mockRejectedValue(new Error("database unavailable"));
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    fireEvent.click(within(await screen.findByRole("alert")).getByRole("button", { name: "Retry" }));
+
+    await waitFor(() => expect(mockGetCallbacksCall).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save Changes", exact: true })).toBeDisabled();
+    expect(setCallbacksCall).not.toHaveBeenCalled();
+  });
+
   it("keeps Save disabled while a save is running", async () => {
     const pending = Promise.withResolvers<void>();
     vi.mocked(setCallbacksCall).mockReturnValueOnce(pending.promise);

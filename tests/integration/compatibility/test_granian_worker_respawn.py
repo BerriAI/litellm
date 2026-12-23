@@ -1,6 +1,7 @@
 import datetime as dt
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from contextlib import ExitStack, suppress
@@ -15,12 +16,23 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-from litellm.proxy.granian_respawn import CRASH_LOOP_WARNING, RESPAWN_ON_NOTICE, STOP_WARNING
+from litellm.proxy.granian_respawn import (
+    CRASH_LOOP_WARNING,
+    RESPAWN_ON_NOTICE,
+    STOP_WARNING,
+    UNREPORTED_STARTUPS_WARNING,
+)
 from tests._master_key import MASTER_KEY
 from tests._wait_helpers import wait_until
 from tests.integration._support.database import scratch_database
 from tests.integration._support.ports import allocate_port
-from tests.integration._support.process import kill_stray_process, paused, stop_child, stop_process_group
+from tests.integration._support.process import (
+    kill_stray_process,
+    paused,
+    send_signal,
+    stop_child,
+    stop_process_group,
+)
 
 WORKERS: Final = 2
 MASTER_KEY_CONFIG: Final = "general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n"
@@ -36,6 +48,20 @@ from litellm.integrations.custom_logger import CustomLogger
 if (Path(__file__).parent / "broken").exists():
     time.sleep(7)
     {failure}("the config broke after the workers started")
+
+proxy_handler_instance = CustomLogger()
+"""
+KILLED_DURING_STARTUP_ONCE_BROKEN_CALLBACK: Final = """\
+import os
+import signal
+import time
+from pathlib import Path
+
+from litellm.integrations.custom_logger import CustomLogger
+
+if (Path(__file__).parent / "broken").exists():
+    time.sleep(7)
+    os.kill(os.getpid(), signal.SIGKILL)
 
 proxy_handler_instance = CustomLogger()
 """
@@ -285,6 +311,99 @@ def test_granian_stops_when_a_replacement_fails_its_startup(tmp_path: Path, fail
     assert STOP_WARNING in _console(log)
 
 
+def test_granian_stops_when_a_replacement_fails_its_startup_after_the_startup_reports_were_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp: Final = tmp_path / "tmp"
+    temp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(temp))
+    _ = (tmp_path / "startup_switch.py").write_text(FAILS_ONCE_BROKEN_CALLBACK.format(failure="raise RuntimeError"))
+    port: Final = allocate_port()
+    log: Final = tmp_path / "proxy.log"
+    proxy: Final = _start_proxy(tmp_path, port, log, database_url=None, config=STARTUP_SWITCH_CONFIG)
+    try:
+        _wait_until_replacing_workers(log, port)
+        (reports,) = temp.glob("litellm_granian_startup_*")
+        shutil.rmtree(reports)
+        (tmp_path / "broken").touch()
+        kill_stray_process(min(_worker_pids(psutil.Process(proxy.pid))))
+        wait_until(
+            lambda: proxy.poll() is not None,
+            message="the proxy exiting after the replacement failed its startup",
+            timeout_s=120,
+            interval_s=0.5,
+        )
+    finally:
+        stop_process_group(proxy, 10)
+    assert proxy.returncode == 1
+    assert _console(log).count("Respawning worker-") == 1
+    assert STOP_WARNING in _console(log)
+
+
+def test_granian_stops_once_replacements_keep_getting_killed_before_their_startup_finishes(tmp_path: Path) -> None:
+    _ = (tmp_path / "startup_switch.py").write_text(KILLED_DURING_STARTUP_ONCE_BROKEN_CALLBACK)
+    port: Final = allocate_port()
+    log: Final = tmp_path / "proxy.log"
+    proxy: Final = _start_proxy(tmp_path, port, log, database_url=None, config=STARTUP_SWITCH_CONFIG)
+    try:
+        _wait_until_replacing_workers(log, port)
+        (tmp_path / "broken").touch()
+        kill_stray_process(min(_worker_pids(psutil.Process(proxy.pid))))
+        wait_until(
+            lambda: proxy.poll() is not None,
+            message="the proxy exiting once replacements kept getting killed before their startup finished",
+            timeout_s=180,
+            interval_s=0.5,
+        )
+    finally:
+        stop_process_group(proxy, 10)
+    assert proxy.returncode == 1
+    assert UNREPORTED_STARTUPS_WARNING in _console(log)
+    assert _console(log).count("Respawning worker-") == 3
+
+
+def test_granian_keeps_replacing_workers_after_a_reload_right_after_a_replacement_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp: Final = tmp_path / "tmp"
+    temp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(temp))
+    port: Final = allocate_port()
+    log: Final = tmp_path / "proxy.log"
+    proxy: Final = _start_proxy(tmp_path, port, log, database_url=None)
+    supervisor: Final = psutil.Process(proxy.pid)
+    try:
+        _wait_until_replacing_workers(log, port)
+        (reports,) = temp.glob("litellm_granian_startup_*")
+        kill_stray_process(min(_worker_pids(supervisor)))
+        wait_until(
+            lambda: any(reports.glob("replaced-*")),
+            message="the replacement reporting its startup",
+            timeout_s=120,
+            interval_s=0.05,
+        )
+        send_signal(proxy, signal.SIGHUP)
+        wait_until(
+            lambda: _console(log).count("Stopped old worker-") == WORKERS,
+            message="the reload stopping every old worker",
+            timeout_s=300,
+            interval_s=0.5,
+        )
+        _wait_until_serving(log, port, started=2 * WORKERS + 1)
+        wait_until(
+            lambda: not any(reports.glob("replaced-*")),
+            message="every worker running more than 5.5 s past its startup",
+            timeout_s=60,
+            interval_s=0.5,
+        )
+        kill_stray_process(min(_worker_pids(supervisor)))
+        _wait_until_serving(log, port, started=2 * WORKERS + 2)
+        assert proxy.poll() is None
+    finally:
+        stop_process_group(proxy, 10)
+    assert CRASH_LOOP_WARNING not in _console(log)
+
+
 def test_granian_reaps_a_background_process_a_worker_left_behind_once_it_exits(tmp_path: Path) -> None:
     _ = (tmp_path / "startup_switch.py").write_text(BACKGROUND_PROCESS_CALLBACK)
     port: Final = allocate_port()
@@ -357,12 +476,19 @@ def test_granian_stops_once_replacements_exit_right_after_their_startup(tmp_path
         _wait_until_replacing_workers(log, port, scheme="https")
         _rotate_tls_secret(certs)
         kill_stray_process(min(_worker_pids(psutil.Process(proxy.pid))))
-        wait_until(
-            lambda: proxy.poll() is not None,
-            message="the proxy exiting once replacements kept exiting right after their startup",
-            timeout_s=180,
-            interval_s=0.5,
-        )
+        try:
+            wait_until(
+                lambda: proxy.poll() is not None,
+                message="the proxy exiting once replacements kept exiting right after their startup",
+                timeout_s=180,
+                interval_s=0.5,
+            )
+        except AssertionError as still_running:
+            console: Final = _console(log)
+            raise AssertionError(
+                f"{still_running}\n{console.count('Respawning worker-')} respawns, "
+                f"crash-loop warning printed: {CRASH_LOOP_WARNING in console}\n{console[-4000:]}"
+            ) from None
     finally:
         stop_process_group(proxy, 10)
     assert proxy.returncode == 1

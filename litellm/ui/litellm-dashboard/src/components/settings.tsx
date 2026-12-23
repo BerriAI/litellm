@@ -50,6 +50,7 @@ import type {
 } from "./Settings/LoggingAndAlerts/LoggingCallbacks/schema";
 import { saveSlackAlerting } from "./Settings/LoggingAndAlerts/LoggingCallbacks/slackAlerting";
 import type { AlertingDestinationRow, AlertingObject } from "./Settings/LoggingAndAlerts/LoggingCallbacks/types";
+import { AlertsLoadFailedNotice } from "./Settings/LoggingAndAlerts/AlertsLoadFailedNotice";
 import { alerts_to_UI_NAME, slackAlertKeys } from "./Settings/LoggingAndAlerts/slackAlertLabels";
 import { parseErrorMessage } from "./shared/errorUtils";
 
@@ -345,6 +346,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
   const activeAlerts = slackForm.watch("activeAlerts");
   const [savedAlerts, setSavedAlerts] = useState<readonly AlertType[] | null>(null);
   const { isSubmitting: isSavingAlerts } = slackForm.formState;
+  const [alertsLoad, setAlertsLoad] = useState({ failed: false, attempt: 0 });
 
   const [showAddCallbacksModal, setShowAddCallbacksModal] = useState(false);
   const [callbackConfigs, setCallbackConfigs] = useState<any[]>([]);
@@ -447,12 +449,14 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
 
         setAlerts(alertsData);
         setAgentChangeAlerts(data.agent_change_alerts === true);
+      } catch {
+        setAlertsLoad((load) => ({ ...load, failed: true }));
       } finally {
         setIsLoadingCallbacks(false);
       }
     };
     fetchCallbacks();
-  }, [accessToken, userRole, userID, setSlackValue]);
+  }, [accessToken, userRole, userID, setSlackValue, alertsLoad.attempt]);
 
   // Shared handler for callback form submission
   const handleCallbackSubmit = async (formValues: CallbackFormValues, callbackName: string, isEdit: boolean) => {
@@ -669,6 +673,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
                   }}
                 />
               </p>
+              {alertsLoad.failed && <AlertsLoadFailedNotice setAlertsLoad={setAlertsLoad} />}
               <Table>
                 <TableHeader>
                   <TableRow>
