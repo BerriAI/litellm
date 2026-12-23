@@ -49,7 +49,10 @@ from litellm.llms.custom_httpx.http_handler import (
     http2_enabled,
     normalize_keepalive_timeout,
 )
+from litellm.llms.openai import fast_request_json
 from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
+
+fast_request_json.install()
 
 
 def _is_plain_dict(value: object) -> bool:
