@@ -2835,6 +2835,26 @@ async fn thinking_bound_to_another_conversation_is_neither_retried_nor_falls_bac
 
 #[rstest]
 #[tokio::test]
+async fn thinking_bound_to_another_conversation_on_a_fallback_moves_on_to_the_next_target() {
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        ("primary", vec![server_error()]),
+        ("backup", vec![thinking_bound_to_another_conversation()]),
+    ]));
+    let router = router(
+        tiers(false),
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup", "context"]}]}),
+        host.clone(),
+    );
+    let answered = router
+        .call(Op::from("aanthropic_messages"), request())
+        .await
+        .map(|response| (response.deployment_id, response.attempted_fallbacks));
+    assert_eq!(answered.ok(), Some(("c1".to_owned(), 2)));
+    assert_eq!(host.selected(), ["p1", "b1", "c1"]);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_chat_message_without_a_role_still_falls_back(config: RouterConfig) {
     let host = Arc::new(ScriptedHost::failing(
         "primary",

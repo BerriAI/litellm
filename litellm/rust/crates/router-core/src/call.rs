@@ -434,13 +434,14 @@ fn fallback_lookup<'a>(
     )
 }
 
-/// The host refused an attempt, the dynamic queue did, or the request is invalid as sent,
+/// The host refused an attempt, the dynamic queue did, or no deployment can answer the request,
 /// somewhere in the walk: the request ends with that error, whichever level or fallback hop raised
 /// it.
 fn ends_call(error: &Error) -> bool {
     matches!(error, Error::Refused(_))
-        || retried_failure(error)
-            .is_some_and(|failure| failure.queue_rejected() || failure.invalid_as_sent())
+        || retried_failure(error).is_some_and(|failure| {
+            failure.queue_rejected() || failure.invalid_on_every_deployment()
+        })
 }
 
 fn may_have_created(error: &Error) -> bool {
