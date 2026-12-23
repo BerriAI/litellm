@@ -18,6 +18,7 @@ from litellm.integrations.custom_guardrail import (
     DEFAULT_ADVISORY_MESSAGE,
     CustomGuardrail,
 )
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
@@ -31,7 +32,6 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.common_utils.openai_error_payload import SHOULD_RETRY_HEADER
 from litellm.proxy.guardrails._content_utils import (
     apply_redacted_messages_back,
     build_inspection_messages,
@@ -486,12 +486,11 @@ class LakeraAIGuardrail(CustomGuardrail):
             exception_str = str(e)
             if not isinstance(e, httpx.HTTPStatusError):
                 raise e
-            verbose_proxy_logger.error("Lakera AI v2 guard returned %s: %s", e.response.status_code, e.response.text)
-            is_transient: Final = e.response.status_code in (408, 409, 429) or e.response.status_code >= 500
-            raise HTTPException(
-                status_code=503,
-                detail=f"Guardrail '{self.guardrail_name}' failed: Lakera returned an error",
-                headers=None if is_transient else {SHOULD_RETRY_HEADER: "false"},
+            lakera_status: Final = e.response.status_code
+            verbose_proxy_logger.error("Lakera AI v2 guard returned %s: %s", lakera_status, e.response.text)
+            raise BaseLLMException(
+                status_code=lakera_status if lakera_status == 429 or lakera_status >= 500 else 400,
+                message=f"Guardrail '{self.guardrail_name}' failed: Lakera returned an error",
             ) from e
         finally:
             ####################################################
