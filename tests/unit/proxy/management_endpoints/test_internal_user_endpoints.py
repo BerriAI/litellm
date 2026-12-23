@@ -2485,13 +2485,13 @@ def test_get_users_search_matches_user_id_email_or_alias(mocker):
         count_wheres.append(kwargs["where"])
         return 1
 
-    async def mock_key_count(*args, **kwargs):
-        return 0
+    async def mock_key_counts(*args, **kwargs):
+        return []
 
     mock_prisma_client = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_many = mock_find_many
     mock_prisma_client.db.litellm_usertable.count = mock_count
-    mock_prisma_client.db.litellm_verificationtoken.count = mock_key_count
+    mock_prisma_client.db.litellm_verificationtoken.group_by = mock_key_counts
     mocker.patch(  # test-quality-ok: /user/list reads prisma_client off proxy_server at call time
         "litellm.proxy.proxy_server.prisma_client", mock_prisma_client
     )
@@ -3339,7 +3339,7 @@ async def test_bulk_user_update_serializes_metadata_for_all_users(mocker: Mocker
         new_callable=mocker.AsyncMock,
     )
 
-    payload: Final = {"litellm/budget": "x", 'a: 1}) { count } #': "y"}
+    payload: Final = {"litellm/budget": "x", "a: 1}) { count } #": "y"}
     response: Final = await bulk_user_update(
         data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": payload}),
         user_api_key_dict=UserAPIKeyAuth(user_id="admin-metadata", user_role=LitellmUserRoles.PROXY_ADMIN),
@@ -7179,3 +7179,21 @@ async def test_get_user_info_for_proxy_admin_strips_team_callback_config(
 
     assert len(response.teams) == 1
     assert response.teams[0].metadata == {"cost_center": "eng"}
+
+
+@pytest.mark.asyncio
+async def test_get_user_key_counts_counts_every_listed_user_in_one_query():
+    from litellm.proxy.management_endpoints.internal_user_endpoints import get_user_key_counts
+
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_verificationtoken.group_by = AsyncMock(
+        return_value=[{"user_id": "has-keys", "_count": {"user_id": 3}}]
+    )
+
+    counts = await get_user_key_counts(prisma_client, ["has-keys", "no-keys"])
+
+    assert counts == {"has-keys": 3, "no-keys": 0}
+    assert prisma_client.db.litellm_verificationtoken.group_by.await_count == 1
+    where = prisma_client.db.litellm_verificationtoken.group_by.await_args.kwargs["where"]
+    assert where["user_id"] == {"in": ["has-keys", "no-keys"]}
+    assert where["OR"] == [{"team_id": None}, {"team_id": {"not": "litellm-dashboard"}}]
