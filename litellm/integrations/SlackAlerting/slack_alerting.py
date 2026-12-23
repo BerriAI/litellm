@@ -77,7 +77,7 @@ from litellm.types.proxy.model_deprecation import (
     DEPRECATION_IDLE_POLL_SECONDS,
 )
 
-from ..email_alerting import budget_email_recipients, render_budget_email
+from ..email_alerting import budget_email_recipients, budget_email_signature, render_budget_email
 from ..email_templates.templates import *
 from .batching_handler import send_to_webhook, squash_payloads
 from .budget_delivery import BudgetDelivery, DeliveryOutcome, DestinationSender, RateLimited, RedisDeliveryLease
@@ -1658,7 +1658,7 @@ Model Info:
             os.getenv("SMTP_SENDER_LOGO", os.getenv("EMAIL_LOGO_URL")),
             os.getenv("EMAIL_SUPPORT_CONTACT"),
         )
-        subject, html = render_budget_email(event)
+        subject, html = render_budget_email(event, budget_email_signature(premium_user))
 
         async def send(message_id: str) -> bool:
             return await send_email(receiver_email=address, subject=subject, html=html, message_id=message_id)

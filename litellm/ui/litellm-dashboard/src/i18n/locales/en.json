@@ -8147,7 +8147,8 @@
         "smtpSenderEmail": "Enter the sender email address, e.g. `sender@berri.ai`",
         "testEmailAddress": "Email Address to send `Test Email Alert` to. example: `info@berri.ai`",
         "emailLogoUrl": "(Optional) Customize the Logo that appears in the email, pass a url to your logo",
-        "emailSupportContact": "(Optional) Customize the support email address that appears in the email. Default is support@berri.ai"
+        "emailSupportContact": "(Optional) Customize the support email address that appears in the email. Default is support@berri.ai",
+        "emailSignature": "(Optional) HTML signature that replaces the sign-off at the end of the email. Default is the LiteLLM sign-off"
       },
       "showCredential": "Show credential",
       "hideCredential": "Hide credential",

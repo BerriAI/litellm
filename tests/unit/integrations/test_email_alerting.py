@@ -40,3 +40,30 @@ def test_team_budget_emails_name_the_team_spend_and_budget_at_every_stage(event:
     subject, html = render_budget_email(WebhookEvent(**team.model_dump(), event=event, event_message="Team Budget"))
     assert subject == "LiteLLM Team Budget for Team eng"
     assert all(detail in html for detail in ("<b> eng </b>", "budget of $1.0", "<b>$0.9</b>"))
+
+
+_BUDGET_EVENTS: Final = (
+    CallInfo(team_alias="eng", spend=2.0, max_budget=1.0, event_group=Litellm_EntityType.TEAM),
+    CallInfo(user_id="owner", spend=2.0, max_budget=1.0, event_group=Litellm_EntityType.USER),
+)
+_DEFAULT_SIGN_OFF: Final = ("Best, <br />", "The LiteLLM team <br />")
+_SUPPORT_LINE: Final = "please send an email to support@berri.ai <br /> <br />"
+
+
+@pytest.mark.parametrize("info", _BUDGET_EVENTS, ids=("team", "user"))
+@pytest.mark.parametrize("signature", ["<p>Regards,<br/>Platform Operations</p>", ""], ids=("custom", "empty"))
+def test_budget_emails_end_with_the_given_signature_in_place_of_the_default_sign_off(
+    info: CallInfo, signature: str
+) -> None:
+    _, html = render_budget_email(
+        WebhookEvent(**info.model_dump(), event="budget_crossed", event_message="Budget"), signature
+    )
+    assert html.rstrip().endswith(signature or _SUPPORT_LINE)
+    assert not any(line in html for line in _DEFAULT_SIGN_OFF)
+
+
+@pytest.mark.parametrize("info", _BUDGET_EVENTS, ids=("team", "user"))
+def test_budget_emails_without_a_signature_keep_the_default_sign_off(info: CallInfo) -> None:
+    _, html = render_budget_email(WebhookEvent(**info.model_dump(), event="budget_crossed", event_message="Budget"))
+    assert html.rstrip().endswith("The LiteLLM team <br />")
+    assert all(line in html for line in _DEFAULT_SIGN_OFF)

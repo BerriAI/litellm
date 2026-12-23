@@ -7848,7 +7848,8 @@
         "smtpSenderEmail": "输入发件人邮箱，例如 `sender@berri.ai`",
         "testEmailAddress": "接收测试告警邮件 `Test Email Alert` 的邮箱，例如 `info@berri.ai`",
         "emailLogoUrl": "（可选）自定义邮件中显示的 Logo，请传入您的 Logo URL",
-        "emailSupportContact": "（可选）自定义邮件中显示的支持邮箱地址。默认为 support@berri.ai"
+        "emailSupportContact": "（可选）自定义邮件中显示的支持邮箱地址。默认为 support@berri.ai",
+        "emailSignature": "（可选）用于替换邮件结尾落款的 HTML 签名。默认为 LiteLLM 落款"
       },
       "showCredential": "显示凭据",
       "hideCredential": "隐藏凭据",

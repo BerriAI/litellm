@@ -4,11 +4,13 @@ from datetime import datetime
 import io
 import json
 import os
+import smtplib
 import time
 import unittest
 from typing import Final, Literal
 from collections.abc import AsyncIterator, Mapping
 from unittest.mock import AsyncMock, MagicMock, patch
+from email.message import Message
 
 import httpx
 import pytest
@@ -25,6 +27,7 @@ from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_ale
 from litellm.integrations.SlackAlerting.slack_alerting import DeploymentMetrics, SlackAlerting
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError
+from litellm.proxy import proxy_server
 from litellm.proxy._types import CallInfo, Litellm_EntityType
 from litellm.router import Router
 from litellm.types.router import ModelInfo as RouterModelInfo
@@ -433,6 +436,56 @@ async def test_email_retries_and_membership_snapshots_follow_recipient_scope(
         clock.shift(alerts.alerting_args.budget_alert_ttl)
         await alerts.budget_alerts("team_budget", info)
         assert len({message_id for address, message_id in ids if address == "first@example.test"}) == 2
+
+
+@pytest.mark.parametrize(
+    "premium,signature,signed_off_by",
+    [
+        (True, "<p>Regards,<br/>Platform Operations</p>", "<p>Regards,<br/>Platform Operations</p>"),
+        (True, "", "please send an email to support@berri.ai <br /> <br />"),
+        (True, None, "The LiteLLM team <br />"),
+        (False, "<p>Regards,<br/>Platform Operations</p>", "The LiteLLM team <br />"),
+    ],
+)
+@pytest.mark.parametrize("group", [Litellm_EntityType.TEAM, Litellm_EntityType.USER])
+async def test_budget_email_sign_off_follows_the_email_signature_only_on_a_licensed_proxy(
+    budget_io: _BudgetIO,
+    monkeypatch: pytest.MonkeyPatch,
+    premium: bool,
+    signature: str | None,
+    signed_off_by: str,
+    group: Litellm_EntityType,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bodies: Final[list[str]] = []  # mutable-ok: HTML part of every SMTP message
+
+    def accept(msg: Message, from_addr: str, to_addrs: str) -> None:
+        bodies.extend(
+            part.get_payload(decode=True).decode() for part in msg.walk() if part.get_content_type() == "text/html"
+        )
+
+    connection: Final = MagicMock()
+    connection.__enter__.return_value.send_message.side_effect = accept
+    monkeypatch.setattr(smtplib, "SMTP", MagicMock(return_value=connection))
+    monkeypatch.setattr(proxy_server, "premium_user", premium)
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_TLS", "False")
+    monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
+    for name in ("SMTP_SENDER_LOGO", "EMAIL_LOGO_URL", "EMAIL_SUPPORT_CONTACT", "EMAIL_SIGNATURE"):
+        monkeypatch.delenv(name, raising=False)
+    if signature is not None:
+        monkeypatch.setenv("EMAIL_SIGNATURE", signature)
+    budget_io.recipients.return_value = ("owner@example.test",)
+    info: Final = _TEAM.model_copy(update={"event_group": group, "user_id": "owner", "team_alias": "eng"})
+
+    await budget_io.alerts(["email"]).budget_alerts(
+        "team_budget" if group == Litellm_EntityType.TEAM else "user_budget", info
+    )
+
+    assert len(bodies) == 1
+    assert bodies[0].rstrip().endswith(signed_off_by)
+    assert ("The LiteLLM team" in bodies[0]) == (signed_off_by == "The LiteLLM team <br />")
+    assert ("instead of EMAIL_SIGNATURE" in caplog.text) == (signature is not None and not premium)
 
 
 @pytest.mark.asyncio

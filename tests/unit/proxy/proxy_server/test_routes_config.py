@@ -1678,6 +1678,7 @@ def test_get_config_callbacks_redacts_email_alerting_vars_for_view_only_admin(
                 "TEST_EMAIL_ADDRESS": "admin@example.com",
                 "EMAIL_LOGO_URL": "https://example.com/logo.png",
                 "EMAIL_SUPPORT_CONTACT": "support@example.com",
+                "EMAIL_SIGNATURE": "<p>Regards,<br/>Platform Operations</p>",
             },
         }
     )
@@ -1705,6 +1706,7 @@ def test_get_config_callbacks_redacts_email_alerting_vars_for_view_only_admin(
     assert admin_email["SMTP_USERNAME"] == "smtp-user-fixture-1234"
     assert admin_email["SMTP_PASSWORD"] != "REDACTED"
     assert admin_email["SMTP_HOST"] == "smtp.resend.com"
+    assert view_email["EMAIL_SIGNATURE"] == admin_email["EMAIL_SIGNATURE"] == "<p>Regards,<br/>Platform Operations</p>"
 
 
 def test_get_config_callbacks_appends_runtime_only_callbacks(client, auth_as, mock_prisma, monkeypatch):
