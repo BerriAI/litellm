@@ -126,37 +126,7 @@ _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
 _CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,6}")
-_CLAUDE_CODE_ENTRYPOINTS: Final = (
-    "unknown",
-    "local_projects",
-    "cli",
-    "mcp",
-    "sdk-cli",
-    "sdk-ts",
-    "sdk-py",
-    "bench",
-    "claude-vscode",
-    "claude-code-github-action",
-    "local-agent",
-    "local_agent",
-    "claude-desktop",
-    "claude-desktop-3p",
-    "remote",
-    "remote_baku",
-    "remote_cowork",
-    "remote_trigger",
-    "remote_cowork_trigger",
-    "remote_desktop",
-    "remote_mobile",
-    "remote_projects",
-    "claude_in_slack",
-    "claude-in-slack",
-    "claude-in-teams",
-    "claude-security",
-    "ssh-remote",
-    "claude-coworker",
-    "claude-coworker-terminal",
-)
+_CLAUDE_CODE_TAG_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
 _CLAUDE_CODE_TURN_ORIGINS: Final = (
     "human",
     "sdk",
@@ -171,7 +141,6 @@ _CLAUDE_CODE_TURN_ORIGINS: Final = (
 _CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
     {
         "cc_version": re.compile(r"\d+\.\d+\.\d+(?:\.[0-9a-f]{3})?"),
-        "cc_entrypoint": re.compile("|".join(map(re.escape, _CLAUDE_CODE_ENTRYPOINTS))),
         "cch": re.compile(r"[0-9a-f]{5}"),
         "cc_is_subagent": re.compile(r"true"),
         "cc_prompt_id": re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
@@ -365,8 +334,12 @@ def _claude_code_billing_fields(text: str) -> tuple[tuple[str, str], ...] | None
 
 
 def _is_claude_code_billing_field(key: str, value: str) -> bool:
-    value_pattern: Final = _CLAUDE_CODE_BILLING_FIELD_VALUES.get(key)
-    return value_pattern is not None and value_pattern.fullmatch(value) is not None
+    """A known field must hold its own shape. Any other `cc_` field may hold one short tag, never prose."""
+    value_pattern: Final = _CLAUDE_CODE_BILLING_FIELD_VALUES.get(key, _CLAUDE_CODE_TAG_RE)
+    is_known_or_tag_key: Final = key in _CLAUDE_CODE_BILLING_FIELD_VALUES or (
+        key.startswith("cc_") and _CLAUDE_CODE_TAG_RE.fullmatch(key) is not None
+    )
+    return is_known_or_tag_key and value_pattern.fullmatch(value) is not None
 
 
 def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool = False) -> bool:
