@@ -164,7 +164,7 @@ async def can_access_mcp_server(
     return False
 
 
-def _restricts_mcp(permission: LiteLLM_ObjectPermissionTable | None) -> bool:
+def restricts_mcp(permission: LiteLLM_ObjectPermissionTable | None) -> bool:
     return permission is not None and bool(
         permission.mcp_servers
         or permission.mcp_toolsets
@@ -185,16 +185,22 @@ async def toolset_grant_contexts(
     admitted_context: AdmittedContext = admitted_user_context,
     admitted_sources: EffectiveAuthContexts | None = None,
 ) -> Sequence[UserAPIKeyAuth]:
-    """The grant sources a toolset is looked up through. A virtual key is its own single source. A keyless
-    subject fans out exactly as the aggregate /mcp resolution does: its own user row plus every team whose
-    live roster still lists it, so a membership that only survives in the user's cached team list grants
-    nothing."""
+    """The grant sources a toolset is looked up through. A virtual key is its own single source, or its
+    team's and its user's when the user's grants are additive. A keyless subject fans out exactly as the
+    aggregate /mcp resolution does: its own user row plus every team whose live roster still lists it, so a
+    membership that only survives in the user's cached team list grants nothing."""
 
-    if not is_keyless_mcp_subject(user_api_key_auth):
-        return (user_api_key_auth,)
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
         MCPRequestHandler,
     )
+
+    if not is_keyless_mcp_subject(user_api_key_auth):
+        try:
+            grant: Final = await MCPRequestHandler.additive_grant_sources(user_api_key_auth)
+        except Exception as exc:  # noqa: BLE001  # an unreadable user grant grants no toolset
+            verbose_logger.warning("MCP toolset grants: user grant unreadable: %s", exc)
+            return ()
+        return (user_api_key_auth,) if grant is None else grant.sources
 
     load_sources: Final = admitted_sources or MCPRequestHandler.admitted_subject_sources
     acting: Final = await admitted_context(user_api_key_auth)
@@ -221,7 +227,7 @@ async def _own_toolset_ids(
         return ()
     if own is None:
         return ()
-    if not _restricts_mcp(own):
+    if not restricts_mcp(own):
         return None
     return own.mcp_toolsets or ()
 
@@ -251,7 +257,7 @@ async def _context_toolset_ids(
     own: Final = await _own_toolset_ids(context, load_own_permission)
     if own is not None:
         return own
-    if not inherits_team or not context.team_id:
+    if not inherits_team or not (context.team_id or context.mcp_grant_source == "user"):
         return ()
     return await _inherited_toolset_ids(context, load_team_permission)
 

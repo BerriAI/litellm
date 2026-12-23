@@ -118,6 +118,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "mcp_require_explicit_server_scope",
     "mcp_required_fields",
     "mcp_trusted_proxy_ranges",
+    "mcp_user_permissions_mode",
     "mcp_xff_num_trusted_hops",
     "meter_webrtc_calls",
     "missing_session_id",

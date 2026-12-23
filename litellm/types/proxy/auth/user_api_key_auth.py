@@ -6,6 +6,7 @@ from typing import (
     TYPE_CHECKING,
     Any,  # noqa: TID251  # moved UserAPIKeyAuth fields and the Span alias are typed Any
     Final,
+    Literal,
     TypeAlias,
 )
 
@@ -272,6 +273,8 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     mcp_admitted_user_subject: bool = Field(default=False, exclude=True)
     requires_fresh_policy: bool = Field(default=False, exclude=True)
     mcp_explicit_grants_only: bool = Field(default=False, exclude=True)
+    # One MCP grant source of this caller under mcp_user_permissions_mode: additive. None resolves normally.
+    mcp_grant_source: Literal["team", "user"] | None = Field(default=None, exclude=True)
     # team_id -> that team's mcp_rpm_limit map, for a keyless admitted subject that reaches MCP
     # servers through several teams at once and therefore has no single team_id for the limiter to
     # key off. Server-only and stripped from validated input for the same reason as the marker
@@ -362,6 +365,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("customer_hierarchy_started_at", None)
         values.pop("team_created_at", None)
         values.pop("mcp_explicit_grants_only", None)
+        values.pop("mcp_grant_source", None)
         values.pop("mcp_source_team_rpm_limits", None)
         values.pop("mcp_session_resource_server_ids", None)
         values.pop("mcp_forwards_caller_authorization", None)
