@@ -71,6 +71,7 @@ def resolve_unsupported_override(
 
 def conflicting_extra_body_settings(
     extra_body: Mapping[str, object],
+    sent_extra_body: Mapping[str, object],
     workspace_id: object,
     aws_params: Collection[str],
     optional_params: Mapping[str, object],
@@ -80,9 +81,13 @@ def conflicting_extra_body_settings(
         value: Final = optional_params.get(key)
         return value if value is not None else litellm_params.get(key)
 
-    def dropped_top_level_params(override: frozenset[str] | None) -> frozenset[str]:
-        unsupported: Final = CLAUDE_PLATFORM_ON_AWS_UNSUPPORTED_REQUEST_PARAMS if override is None else override
-        return (unsupported & optional_params.keys()) - extra_body.keys()
+    overwritten: Final = frozenset(key for key, value in sent_extra_body.items() if value == extra_body.get(key))
+
+    def sent_top_level_params(override: frozenset[str] | None) -> frozenset[str]:
+        sent: Final = filter_claude_platform_request_body(
+            optional_params, unsupported_override=override, log_dropped=False
+        )
+        return frozenset(sent) - overwritten
 
     def conflicts(key: str, value: object) -> bool:
         if key in CLAUDE_PLATFORM_ON_AWS_WORKSPACE_PARAMS:
@@ -90,7 +95,7 @@ def conflicting_extra_body_settings(
         if key in aws_params:
             return value != applied(key)
         if key == CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY:
-            return dropped_top_level_params(resolve_unsupported_override(extra_body)) != dropped_top_level_params(
+            return sent_top_level_params(resolve_unsupported_override(extra_body)) != sent_top_level_params(
                 resolve_unsupported_override(litellm_params, optional_params=optional_params, log_invalid=False)
             )
         return False

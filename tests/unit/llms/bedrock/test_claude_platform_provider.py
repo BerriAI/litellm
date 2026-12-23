@@ -687,6 +687,12 @@ def test_chat_completion_claude_platform_drops_rejected_keys_nested_under_extra_
     assert requests[0]["headers"]["anthropic-workspace-id"] == "wrkspc_test"
 
 
+WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
 def test_chat_completion_claude_platform_accepts_nested_override_for_a_param_extra_body_sends_itself() -> None:
     import litellm
 
@@ -723,8 +729,24 @@ def test_chat_completion_claude_platform_accepts_nested_override_for_a_param_ext
             },
             {"claude_platform_unsupported_params": ["context_management"]},
         ),
+        (
+            {"tools": [WEATHER_TOOL], "drop_params": True},
+            {"claude_platform_unsupported_params": ["tools"], "tools": [WEATHER_TOOL]},
+        ),
+        (
+            {"drop_params": True},
+            {"claude_platform_unsupported_params": ["max_tokens"], "max_tokens": 20},
+        ),
     ],
-    ids=[*WORKSPACE_ALIASES, "region", "role", "override_keeps_param", "override_drops_param"],
+    ids=[
+        *WORKSPACE_ALIASES,
+        "region",
+        "role",
+        "override_keeps_param",
+        "override_drops_param",
+        "override_drops_guarded_param",
+        "override_drops_capped_param",
+    ],
 )
 def test_chat_completion_claude_platform_rejects_extra_body_settings_it_would_ignore(
     top_level: Mapping[str, object], nested: Mapping[str, object]

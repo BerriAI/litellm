@@ -2,13 +2,20 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import TYPE_CHECKING, Final
 
 import litellm
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest, request_extra_body
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.llms.anthropic.chat.transformation import (
+    AnthropicConfig,
+    JsonModeRequest,
+    admitted_extra_body,
+    request_extra_body,
+)
 from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
 from .common_utils import (
+    CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY,
     BedrockClaudePlatformMixin,
     conflicting_extra_body_settings,
     filter_claude_platform_request_body,
@@ -108,8 +115,20 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
         fields: Final = request_extra_body(extra_body)
         if isinstance(fields, AnthropicError):
             raise fields
+        sent: Final = (
+            admitted_extra_body(
+                filter_claude_platform_request_body(fields, unsupported_override=frozenset(), log_dropped=False),
+                optional_params,
+                drops_unsupported_params(litellm_params.get("drop_params")),
+            )
+            if CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY in fields
+            else fields
+        )
+        if isinstance(sent, AnthropicError):
+            raise sent
         conflicting: Final = conflicting_extra_body_settings(
             fields,
+            sent_extra_body=sent,
             workspace_id=headers.get("anthropic-workspace-id"),
             aws_params=self.aws_authentication_params,
             optional_params=optional_params,
