@@ -9164,20 +9164,27 @@ class TestMCPServerManager:
         monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
         monkeypatch.setattr(proxy_server, "premium_user", True)
         mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
-        manager = MCPServerManager()
-        manager.create_mcp_client = AsyncMock(return_value=_listing_client())
-        manager._fetch_tools_with_timeout = AsyncMock(return_value=ListToolsResult(tools=[]))
+        manager: Final = operations.global_mcp_server_manager
         docs: Final = MCPServer(
             server_id="docs", name="docs", transport=MCPTransport.http, url="http://docs", auth_type=MCPAuth.none
         )
-        monkeypatch.setitem(manager.config_mcp_servers, "docs", docs)
-        caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
+        monkeypatch.setitem(manager.registry, "docs", docs)
+        monkeypatch.setattr(manager, "tool_name_to_mcp_server_name_mapping", {})
+        caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice", user_role=LitellmUserRoles.PROXY_ADMIN)
+        create_client: Final = AsyncMock(return_value=_listing_client())
+        upstream_tools: Final = ListToolsResult(
+            tools=[MCPTool(name=tool_name, inputSchema={}) for tool_name in ("search", "fetch")]
+        )
 
-        async def list_docs_as_the_call_does(*_: object, **__: object) -> CallToolResult:
-            await manager._get_tools_from_server(server=docs, user_api_key_auth=caller)
+        async def answer_the_call(**_: object) -> CallToolResult:
             return CallToolResult(content=[])
 
-        monkeypatch.setattr(operations.GatewayOperations, "execute", list_docs_as_the_call_does)
+        # test-quality-ok: the upstream MCP session is the boundary; a real one needs an initialize handshake over a live server
+        monkeypatch.setattr(manager, "create_mcp_client", create_client)
+        # test-quality-ok: same boundary, this is the tools/list answer the upstream would give
+        monkeypatch.setattr(manager, "_fetch_tools_with_timeout", AsyncMock(return_value=upstream_tools))
+        # test-quality-ok: same boundary, this is the tools/call answer the upstream would give
+        monkeypatch.setattr(operations, "_handle_managed_mcp_tool", answer_the_call)
         get_policy_registry().load_policies({"sign-mcp": {"guardrails": {"add": ["mcp-jwt-signer"]}}})
         get_attachment_registry().load_attachments([{"policy": "sign-mcp", "models": ["MCP: search"]}])
         try:
@@ -9187,15 +9194,17 @@ class TestMCPServerManager:
                 allowed_mcp_servers=[docs],
                 start_time=datetime.now(),
                 user_api_key_auth=caller,
+                requested_server_id="docs",
             )
+            listings_by_the_call: Final = create_client.await_count
             await manager._get_tools_from_server(server=docs, user_api_key_auth=caller)
         finally:
             get_policy_registry().clear()
             get_attachment_registry().clear()
 
+        assert listings_by_the_call == 1, create_client.await_args_list
         during_call, after_call = (
-            "Authorization" in (listing.kwargs["extra_headers"] or {})
-            for listing in manager.create_mcp_client.await_args_list
+            "Authorization" in (listing.kwargs["extra_headers"] or {}) for listing in create_client.await_args_list
         )
         assert (during_call, after_call) == (signed, False)
 
