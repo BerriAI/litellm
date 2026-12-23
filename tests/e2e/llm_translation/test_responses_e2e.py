@@ -180,6 +180,11 @@ THINK_TWICE_PROMPT: Final = (
     "why. Only then call get_inventory for it."
 )
 THINK_TWICE_ATTEMPTS: Final = 8
+THINK_TWICE_ANSWER_PROMPT: Final = (
+    "You have tools available but must NOT call any of them in this turn. First think about whether Linz or Graz "
+    "is the better city for a warehouse. Then write one sentence with your first impression. Then think again, "
+    "carefully and at length, about transport links and labour cost. Then write your final answer in two sentences."
+)
 _THINKING_BLOCKS: Final = TypeAdapter(list[dict[str, object]])
 
 
@@ -264,6 +269,32 @@ def _assert_tool_output_continues_after_two_thinking_blocks(client: openai.OpenA
 
     pytest.fail(
         f"Claude never wrote thinking after text before a function call in {THINK_TWICE_ATTEMPTS} attempts "
+        f"(blocks per attempt: {block_counts}), so the replay was never tested"
+    )
+
+
+def _assert_user_message_continues_after_a_text_answer_with_two_thinking_blocks(
+    client: openai.OpenAI, model: str, *, stream: bool
+) -> None:
+    block_counts: Final[list[int]] = []  # mutable-ok: one entry per attempt, shown when no attempt qualifies
+
+    for _ in range(THINK_TWICE_ATTEMPTS):
+        first = _think_twice_response(client, model, THINK_TWICE_ANSWER_PROMPT, stream=stream)
+        block_counts.append(_signed_thinking_block_count(first))
+        if block_counts[-1] < 2 or _function_calls(first) or not _reasoning_follows_a_message(first):
+            continue
+        history: ResponseInputParam = [
+            {"role": "user", "content": THINK_TWICE_ANSWER_PROMPT},
+            *(cast(ResponseInputItemParam, item.model_dump(exclude_none=True)) for item in first.output),
+            {"role": "user", "content": "Thanks. Now say which city you picked in one word."},
+        ]
+        second = _think_twice_response(client, model, history, stream=stream)
+        assert second.status == "completed", f"follow-up after a two-block text answer did not complete: {second!r}"
+        assert second.output_text.strip(), f"follow-up after a two-block text answer had no text: {second.output!r}"
+        return
+
+    pytest.fail(
+        f"Claude never wrote thinking after text in a text answer in {THINK_TWICE_ATTEMPTS} attempts "
         f"(blocks per attempt: {block_counts}), so the replay was never tested"
     )
 
@@ -758,6 +789,50 @@ class TestResponses:
             LiteLLMParamsBody(model=ANTHROPIC_THINKING_BACKEND, api_key="os.environ/ANTHROPIC_API_KEY"),
         )
         _assert_tool_output_continues_after_two_thinking_blocks(sdk.openai(resources.key()), model, stream=True)
+
+    @meta(
+        Subject(
+            domain=Domain.LLM_TRANSLATION,
+            route=Route.RESPONSES,
+            providers=(Provider.ANTHROPIC,),
+            models=(ANTHROPIC_THINKING_BACKEND,),
+            capabilities=(Capability.REASONING,),
+            mode=Mode.NONSTREAM,
+        )
+    )
+    def test_responses_anthropic_user_message_continues_after_a_text_answer_with_two_thinking_blocks(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
+    ) -> None:
+        model: Final = _register(
+            proxy,
+            resources,
+            LiteLLMParamsBody(model=ANTHROPIC_THINKING_BACKEND, api_key="os.environ/ANTHROPIC_API_KEY"),
+        )
+        _assert_user_message_continues_after_a_text_answer_with_two_thinking_blocks(
+            sdk.openai(resources.key()), model, stream=False
+        )
+
+    @meta(
+        Subject(
+            domain=Domain.LLM_TRANSLATION,
+            route=Route.RESPONSES,
+            providers=(Provider.ANTHROPIC,),
+            models=(ANTHROPIC_THINKING_BACKEND,),
+            capabilities=(Capability.REASONING,),
+            mode=Mode.STREAM,
+        )
+    )
+    def test_responses_anthropic_user_message_continues_after_a_streamed_text_answer_with_two_thinking_blocks(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
+    ) -> None:
+        model: Final = _register(
+            proxy,
+            resources,
+            LiteLLMParamsBody(model=ANTHROPIC_THINKING_BACKEND, api_key="os.environ/ANTHROPIC_API_KEY"),
+        )
+        _assert_user_message_continues_after_a_text_answer_with_two_thinking_blocks(
+            sdk.openai(resources.key()), model, stream=True
+        )
 
     @meta(
         Subject(
