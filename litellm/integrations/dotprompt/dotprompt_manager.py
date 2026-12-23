@@ -7,8 +7,6 @@ import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
-from typing_extensions import ReadOnly, TypedDict
-
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.integrations.prompt_management_base import PromptManagementClient
 from litellm.types.llms.openai import AllMessageValues
@@ -21,11 +19,6 @@ else:
     LiteLLMLoggingObj = Any
 
 from .prompt_manager import PromptManager, PromptTemplate
-
-
-class _PromptJsonData(TypedDict, total=False):
-    content: ReadOnly[str]
-    metadata: ReadOnly[dict[str, object]]
 
 
 class DotpromptManager(CustomPromptManagement):

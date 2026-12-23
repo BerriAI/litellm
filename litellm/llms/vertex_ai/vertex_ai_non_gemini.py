@@ -10,7 +10,6 @@ import litellm
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.bedrock.common_utils import ModelResponseIterator
-from litellm.llms.custom_httpx.http_handler import _DEFAULT_TTL_FOR_HTTPX_CLIENTS
 from litellm.llms.vertex_ai.credentials_source import (
     VertexCredentialsJson,
     build_vertex_credentials,
@@ -69,14 +68,6 @@ def _get_client_cache_key(model: str, vertex_project: str | None, vertex_locatio
 
 def _get_client_from_cache(client_cache_key: str) -> object:
     return litellm.in_memory_llm_clients_cache.get_cache(client_cache_key)
-
-
-def _set_client_in_cache(client_cache_key: str, vertex_llm_model: object) -> None:
-    litellm.in_memory_llm_clients_cache.set_cache(
-        key=client_cache_key,
-        value=vertex_llm_model,
-        ttl=_DEFAULT_TTL_FOR_HTTPX_CLIENTS,
-    )
 
 
 def completion(

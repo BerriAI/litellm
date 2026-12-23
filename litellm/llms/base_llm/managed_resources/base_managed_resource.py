@@ -46,14 +46,6 @@ ResourceObjectType = TypeVar("ResourceObjectType")
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 
 
-def _decoded_model_mappings(model_mappings: object) -> object:
-    return (
-        _UNTYPED_VALUE.validate_python(json.loads(model_mappings))
-        if isinstance(model_mappings, str)
-        else model_mappings
-    )
-
-
 @runtime_checkable
 class _HasIdentifier(Protocol):
     id: str

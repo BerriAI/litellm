@@ -31,7 +31,6 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     int_of,
-    require_attributes,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
@@ -87,10 +86,6 @@ def _configured_dimension(config: Mapping[str, object]) -> int | None:
     if "dimension" in config:
         return int_of(config["dimension"])
     return None
-
-
-def _lowered(value: object) -> object:
-    return require_attributes(value, _SupportsLower, "lower").lower()
 
 
 class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):

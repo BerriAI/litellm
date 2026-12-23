@@ -120,7 +120,6 @@ from litellm.repositories.budget_limits_repository import (
     rebase_budget_limits_update,
 )
 from litellm.repositories.chunked_in import find_many_in, update_many_in
-from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     OrganizationMembershipRepository,
@@ -219,15 +218,6 @@ def _organization_membership_table(
         OrganizationMembershipRepository(prisma_client).table
     )
     return membership_table
-
-
-def _organization_table(
-    prisma_client: "PrismaClient | None",
-) -> "TableActions[prisma_models.LiteLLM_OrganizationTable]":
-    organization_table: Final[TableActions[prisma_models.LiteLLM_OrganizationTable]] = OrganizationRepository(
-        prisma_client
-    ).table
-    return organization_table
 
 
 async def _hash_password_in_dict(

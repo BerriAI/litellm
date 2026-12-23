@@ -6147,23 +6147,6 @@ def remove_json_schema_refs(schema: _SchemaT, max_depth: int = 10) -> _SchemaT:
 _remove_json_schema_refs = remove_json_schema_refs
 
 
-def _remove_unsupported_params(
-    non_default_params: dict[str, object], supported_openai_params: list[str] | None
-) -> dict[str, object]:
-    """
-    Remove unsupported params from non_default_params
-    """
-    remove_keys: Final[list[str]] = []
-    if supported_openai_params is None:
-        return {}  # no supported params, so no optional openai params to send
-    for param in non_default_params:
-        if param not in supported_openai_params:
-            remove_keys.append(param)
-    for key in remove_keys:
-        non_default_params.pop(key, None)
-    return non_default_params
-
-
 def filter_out_litellm_params(
     kwargs: Mapping[str, object], excluding: Collection[str] = frozenset()
 ) -> dict[str, object]:

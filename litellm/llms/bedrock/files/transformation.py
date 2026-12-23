@@ -248,12 +248,6 @@ class _BedrockBatchRecord(TypedDict):
     modelInput: ReadOnly[Mapping[str, object]]
 
 
-class _S3UploadResponse(TypedDict, total=False):
-    Key: ReadOnly[str]
-    Bucket: ReadOnly[str]
-    ContentLength: ReadOnly[int]
-
-
 class _BedrockS3RequestParams(AwsAuthParams):
     """Typed view of the credential/region params the S3 GetObject path reads."""
 

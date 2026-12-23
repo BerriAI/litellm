@@ -130,11 +130,6 @@ _TOOL_CALL_ARGS_ADAPTER: Final = TypeAdapter(_CodeExecutionToolArgs)
 _EXEC_RESULT_FILES_ADAPTER: Final = TypeAdapter(Sequence[_GeneratedFileEntry])
 
 
-def _first_choice(response: _ChatCompletion) -> _ChatChoice:
-    """The first choice of an OpenAI shaped completion response."""
-    return response.choices[0]
-
-
 def _dict_or_none(value: object) -> Mapping[str, object] | None:
     return value if isinstance(value, dict) else None
 
