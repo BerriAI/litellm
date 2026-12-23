@@ -399,6 +399,12 @@ export const GUARDRAIL_PRESETS: Record<string, GuardrailPreset> = {
     mode: ["pre_call", "post_call"],
     defaultOn: false,
   },
+  tensorust: {
+    provider: "Tensorust",
+    guardrailNameSuggestion: "Tensorust Grounding Check",
+    mode: "post_call",
+    defaultOn: false,
+  },
   reco: {
     provider: "Reco",
     guardrailNameSuggestion: "Reco Guardrail",
