@@ -1574,7 +1574,7 @@ async def opensearch_proxy_route(  # noqa: ANN201  # returns create_pass_through
     setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, prepared.body)
     setattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, {})
     safe_set_request_parsed_body(request, {})
-    return await endpoint_func(request, fastapi_response, user_api_key_dict)
+    return await _without_aws_sigv4_echoes(await endpoint_func(request, fastapi_response, user_api_key_dict))
 
 
 async def is_streaming_request_fn(request: Request) -> bool:

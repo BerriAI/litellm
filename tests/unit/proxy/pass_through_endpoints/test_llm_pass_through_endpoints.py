@@ -7374,7 +7374,7 @@ def test_an_aws_signature_rejection_on_an_aws_pass_through_route_keeps_the_signi
     ]
 
 
-LIVE_RESOURCE_PATH ="projects/proj-db/locations/global/publishers/google/models/gemini-live-2.5-flash"
+LIVE_RESOURCE_PATH = "projects/proj-db/locations/global/publishers/google/models/gemini-live-2.5-flash"
 
 
 @pytest.mark.asyncio
@@ -13201,6 +13201,50 @@ class TestOpenSearchProxyRoute:
 
         assert response.status_code == status
         assert _verified_sigv4_scope(route.calls.last.request) == ("aoss", "us-east-1")
+
+    def test_an_aws_signature_rejection_keeps_the_signing_details_out_of_the_reply(
+        self, opensearch_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
+
+        _act_as(monkeypatch, _opensearch_caller("read"))
+        monkeypatch.setattr(
+            litellm,
+            "vector_store_registry",
+            VectorStoreRegistry(
+                [
+                    {
+                        "vector_store_id": "opensearch-store",
+                        "vector_store_name": "opensearch-store",
+                        "custom_llm_provider": "opensearch",
+                        "litellm_params": {
+                            "api_base": f"https://{OPENSEARCH_HOST}",
+                            "aws_access_key_id": OPENSEARCH_ACCESS_KEY,
+                            "aws_secret_access_key": OPENSEARCH_SECRET_KEY,
+                            "aws_session_token": _AWS_SESSION_TOKEN,
+                        },
+                    }
+                ]
+            ),
+        )
+        with respx.mock(assert_all_called=True) as upstream:
+            route = upstream.post(f"{DOCS_UPSTREAM}/_search").mock(side_effect=_rejecting_the_signature)
+            response = opensearch_client.post(
+                "/opensearch/docs/_search", content=self.SEARCH_BODY, headers={"Content-Type": JSON_TYPE}
+            )
+
+        sent: Final = route.calls.last.request
+        assert sent.headers["x-amz-security-token"] == _AWS_SESSION_TOKEN
+        assert response.status_code == 403
+        assert response.headers["x-amzn-errortype"].startswith("InvalidSignatureException")
+        message: Final = response.json()["message"]
+        assert message.startswith("The request signature we calculated does not match")
+        assert "should have been\nREDACTED" in message
+        assert not [
+            detail
+            for detail in (_AWS_SESSION_TOKEN, hashlib.sha256(sent.content).hexdigest(), "host;x-amz-security-token")
+            if detail in response.text
+        ]
 
     def test_a_proxy_admin_can_call_an_unlisted_api(
         self, opensearch_client: TestClient, monkeypatch: pytest.MonkeyPatch
