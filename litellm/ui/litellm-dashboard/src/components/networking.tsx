@@ -383,12 +383,20 @@ export interface ProviderCredentialFieldMetadata {
 }
 
 export interface ProviderCreateInfo {
+  logo?: string | null;
   provider: string;
   provider_display_name: string;
   litellm_provider: string;
   default_model_placeholder?: string | null;
   credential_fields: ProviderCredentialFieldMetadata[];
 }
+
+export interface PluginProviderInfo extends ProviderCreateInfo {
+  models: string[];
+}
+
+export const getProviderPlugins = (accessToken: string) =>
+  gatewayApiClient.get<PluginProviderInfo[]>("/model/provider_plugins", { accessToken });
 
 export interface AgentCredentialFieldMetadata {
   key: string;
@@ -2470,12 +2478,14 @@ export const credentialListCall = async (accessToken: string) => {
   }
 };
 
+const credentialNamePath = (credentialName: string) => credentialName.split("/").map(encodeURIComponent).join("/");
+
 export const credentialGetCall = async (accessToken: string, credentialName: string | null, modelId: string | null) => {
   try {
     let path = `/credentials`;
 
     if (credentialName) {
-      path += `/by_name/${credentialName}`;
+      path += `/by_name/${credentialNamePath(credentialName)}`;
     } else if (modelId) {
       path += `/by_model/${modelId}`;
     }
@@ -2491,7 +2501,7 @@ export const credentialGetCall = async (accessToken: string, credentialName: str
 
 export const credentialDeleteCall = async (accessToken: string, credentialName: string) => {
   try {
-    const data = await apiClient.delete(`/credentials/${credentialName}`, { accessToken });
+    const data = await apiClient.delete(`/credentials/${credentialNamePath(credentialName)}`, { accessToken });
     return data;
     // Handle success - you might want to update some state or UI based on the created key
   } catch (error) {
@@ -2568,7 +2578,7 @@ export const credentialUpdateCall = async (
       }
     }
 
-    const data = await apiClient.patch(`/credentials/${credentialName}`, {
+    const data = await apiClient.patch(`/credentials/${credentialNamePath(credentialName)}`, {
       accessToken,
       body: {
         ...formValues, // Include formValues in the request body

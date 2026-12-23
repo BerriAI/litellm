@@ -45,6 +45,7 @@ from litellm.caching.caching import Cache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT
+from litellm.cost.row_configs import ROW_CONFIG_TYPES
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -130,11 +131,13 @@ from litellm.utils import (
     get_valid_models,
     is_cached_message,
     is_prompt_caching_valid_prompt,
+    remove_strict_from_schema,
     trim_messages,
     validate_and_fix_openai_messages,
     validate_chat_completion_tool_choice,
     validate_environment,
 )
+from tests.unit.conftest import write_cost_map_field
 
 
 @pytest.mark.parametrize("root_base_model", [42, ["gemini-3.5-flash"], {"model": "gemini-3.5-flash"}])
@@ -353,7 +356,7 @@ def test_potential_model_names_keeps_provider_prefixed_candidate():
 def test_get_model_info_anthropic_compaction(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, capability: bool | None
 ) -> None:
-    monkeypatch.setitem(litellm.model_cost["claude-sonnet-5"], "supports_anthropic_compaction", capability)
+    write_cost_map_field(monkeypatch, "claude-sonnet-5", "supports_anthropic_compaction", capability)
     assert litellm.get_model_info("claude-sonnet-5")["supports_anthropic_compaction"] is capability
 
 
@@ -1008,6 +1011,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
     "additionalProperties": {
         "type": "object",
         "properties": {
+            **dict.fromkeys(ROW_CONFIG_TYPES, {"type": "object"}),
             "supports_computer_use": {"type": "boolean"},
             "cache_creation_input_audio_token_cost": {"type": "number"},
             "cache_creation_input_token_cost": {"type": "number"},
@@ -1130,6 +1134,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "regional_processing_uplift_multiplier_eu": {"type": "number"},
             "regional_processing_uplift_multiplier_us": {"type": "number"},
             "fedramp_uplift_multiplier": {"type": "number"},
+            "background_completion_window_discount_multiplier_2h": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+            "background_completion_window_discount_multiplier_8h": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
             "input_cost_per_pixel": {"type": "number"},
             "input_cost_per_query": {"type": "number"},
             "input_cost_per_request": {"type": "number"},
@@ -1270,6 +1276,14 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_pdf_input": {"type": "boolean"},
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
+            "gemini_supports_function_call_id": {"type": "boolean"},
+            "gemini_supports_penalty_parameters": {"type": "boolean"},
+            "gemini_uses_thinking_level": {"type": "boolean"},
+            "gemini_max_image_size": {"type": "string", "enum": ["512", "1K", "2K", "4K", "8K"]},
+            "gemini_supports_integer_enums": {"type": "boolean"},
+            "gemini_requires_thought_signature": {"type": "boolean"},
+            "gemini_uses_v1alpha_api": {"type": "boolean"},
+            "gemini_supports_response_json_schema": {"type": "boolean"},
             "supports_speech_metadata": {"type": "boolean"},
             "prompt_cache_max_breakpoints": {"type": "integer", "minimum": 1},
             "prompt_cache_min_tokens": {"type": "number"},
@@ -1287,6 +1301,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_box_questions": {"type": "boolean"},
             "supports_continuous_language_detection": {"type": "boolean"},
             "supports_vision": {"type": "boolean"},
+            "supports_service_tier": {"type": "boolean"},
             "supports_web_search": {"type": "boolean"},
             "token_count_framing": {"type": "integer"},
             "token_count_tool_framing": {"type": "integer"},
@@ -1319,6 +1334,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_none_reasoning_effort": {"type": "boolean"},
             "supports_xhigh_reasoning_effort": {"type": "boolean"},
             "supports_max_reasoning_effort": {"type": "boolean"},
+            "supports_persistent_reasoning": {"type": "boolean"},
             "reasoning_effort_levels": {
                 "type": "array",
                 "items": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
@@ -1339,7 +1355,10 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_per_turn_effort": {"type": "boolean"},
             "supports_sampling_params": {"type": "boolean"},
             "supports_stop_sequences": {"type": "boolean"},
+            "supports_max_completion_tokens": {"type": "boolean"},
+            "supports_stream_options": {"type": "boolean"},
             "supports_search_tools_with_functions": {"type": "boolean"},
+            "vertex_ai_supports_speaker_labels_with_custom_vocabulary": {"type": "boolean"},
             "supports_output_config": {"type": "boolean"},
             "supports_speed": {"type": "boolean"},
             "supports_fast_mode": {"type": "boolean"},
@@ -1360,6 +1379,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             },
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
             "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
+            "bedrock_supports_tool_call_streaming": {"type": "boolean"},
             "supports_regex_lookaround": {"type": "boolean"},
             "supports_all_json_schema_keywords": {"type": "boolean"},
             "tpm": {"type": "number"},
@@ -2217,26 +2237,12 @@ class TestProxyFunctionCalling:
         except Exception as e:
             pytest.fail(f"Failed to access litellm.supports_function_calling: {e}")
 
-    def test_edge_cases_and_malformed_proxy_models(self):
-        """Test edge cases and malformed proxy model names."""
-        test_cases = [
-            ("litellm_proxy/", False),  # Empty model name after proxy prefix
-            ("litellm_proxy", False),  # Just the proxy prefix without slash
-            ("litellm_proxy//gpt-3.5-turbo", False),  # Double slash
-            ("litellm_proxy/nonexistent-model", False),  # Non-existent model
-        ]
-
-        for model_name, expected_result in test_cases:
-            try:
-                result = supports_function_calling(model=model_name)
-                # For malformed models, we expect False or the function to handle gracefully
-                assert result == expected_result, (
-                    f"Edge case {model_name} returned {result}, expected {expected_result}"
-                )
-            except Exception:
-                # It's acceptable for malformed model names to raise exceptions
-                # rather than returning False, as long as they're handled gracefully
-                pass
+    @pytest.mark.parametrize(
+        "model_name",
+        ["litellm_proxy/", "litellm_proxy", "litellm_proxy//gpt-3.5-turbo", "litellm_proxy/nonexistent-model"],
+    )
+    def test_edge_cases_and_malformed_proxy_models(self, model_name: str) -> None:
+        assert supports_function_calling(model=model_name) is False
 
     def test_proxy_model_resolution_demonstration(self):
         """
@@ -2859,46 +2865,6 @@ def test_is_valid_api_key():
     # Invalid: wrong length for hash
     assert not is_valid_api_key("a" * 63)
     assert not is_valid_api_key("a" * 65)
-
-
-def test_block_key_hashing_logic():
-    """
-    Test that block_key() function only hashes keys that start with "sk-"
-    """
-
-    from litellm.proxy.utils import hash_token
-
-    # Test cases: (input_key, should_be_hashed, expected_output)
-    test_cases = [
-        ("sk-9876567890abcdef", True, hash_token("sk-9876567890abcdef")),
-        ("sk-test-key", True, hash_token("sk-test-key")),
-        ("abc123", False, "abc123"),  # Should not be hashed
-        ("hashed_key_123", False, "hashed_key_123"),  # Should not be hashed
-        ("", False, ""),  # Empty string should not be hashed
-        ("sk-", True, hash_token("sk-")),  # Edge case: just "sk-"
-    ]
-
-    for input_key, should_be_hashed, expected_output in test_cases:
-        # Simulate the logic from block_key() function
-        if input_key.startswith("sk-"):
-            hashed_token = hash_token(token=input_key)
-        else:
-            hashed_token = input_key
-
-        assert hashed_token == expected_output, f"Failed for input: {input_key}"
-
-        # Additional verification: if it should be hashed, verify it's actually a hash
-        if should_be_hashed:
-            # SHA-256 hashes are 64 characters long and contain only hex digits
-            assert len(hashed_token) == 64, f"Hash length should be 64, got {len(hashed_token)} for {input_key}"
-            assert all(c in "0123456789abcdef" for c in hashed_token), (
-                f"Hash should contain only hex digits for {input_key}"
-            )
-        else:
-            # If not hashed, it should be the original string
-            assert hashed_token == input_key, f"Non-hashed key should remain unchanged: {input_key}"
-
-    print("✅ All block_key hashing logic tests passed!")
 
 
 def test_generate_gcp_iam_access_token():
@@ -4887,66 +4853,6 @@ def test_function_setup_does_not_re_add_a_callback_another_thread_drops_while_it
     assert not any(dropped in getattr(litellm, list_name) for list_name in ("callbacks", *callback_list_names))
 
 
-class TestMetadataNoneHandling:
-    """
-    Test that metadata=None in kwargs doesn't cause TypeError.
-
-    When metadata key exists with value None (e.g., from Azure OpenAI streaming),
-    dict.get("metadata", {}) returns None (key exists, so default is ignored).
-    The fix uses (kwargs.get("metadata") or {}) which handles both missing key
-    and explicit None value.
-
-    Related: #20871
-    """
-
-    def test_metadata_none_get_previous_models(self):
-        """kwargs.get("metadata") or {} should return {} when metadata is None."""
-        kwargs = {"metadata": None}
-        previous_models = (kwargs.get("metadata") or {}).get("previous_models", None)
-        assert previous_models is None
-
-    def test_metadata_none_model_group_check(self):
-        """'model_group' in (kwargs.get("metadata") or {}) should not raise TypeError."""
-        kwargs = {"metadata": None}
-        _is_litellm_router_call = "model_group" in (kwargs.get("metadata") or {})
-        assert _is_litellm_router_call is False
-
-    def test_metadata_missing_key(self):
-        """Should work when metadata key is completely absent."""
-        kwargs = {}
-        previous_models = (kwargs.get("metadata") or {}).get("previous_models", None)
-        assert previous_models is None
-
-    def test_metadata_present_with_values(self):
-        """Should work when metadata has actual values."""
-        kwargs = {"metadata": {"previous_models": ["model1"], "model_group": "test"}}
-        previous_models = (kwargs.get("metadata") or {}).get("previous_models", None)
-        assert previous_models == ["model1"]
-        _is_litellm_router_call = "model_group" in (kwargs.get("metadata") or {})
-        assert _is_litellm_router_call is True
-
-    def test_metadata_none_causes_error_with_old_pattern(self):
-        """Demonstrate the bug: dict.get('metadata', {}) returns None when key exists with None value."""
-        kwargs = {"metadata": None}
-        # Old pattern: kwargs.get("metadata", {}) returns None because key exists
-        result = kwargs.get("metadata", {})
-        assert result is None  # This is the root cause of the bug
-
-        # Attempting to use .get() on None raises AttributeError or TypeError
-        with pytest.raises((TypeError, AttributeError)):
-            kwargs.get("metadata", {}).get("previous_models", None)
-
-        # Attempting 'in' on None raises TypeError
-        with pytest.raises(TypeError):
-            _ = "model_group" in kwargs.get("metadata", {})
-
-    def test_litellm_params_metadata_none(self):
-        """litellm_params.get("metadata") or {} should handle None value."""
-        litellm_params = {"metadata": None}
-        metadata = litellm_params.get("metadata") or {}
-        assert metadata == {}
-
-
 _RETRY_CAP_CASES: Final = (
     pytest.param(5, {"request_retry_count": 5}, True, id="cap-above-four-reached"),
     pytest.param(5, {"request_retry_count": 4}, False, id="cap-above-four-not-reached"),
@@ -5727,6 +5633,21 @@ def test_is_prompt_caching_valid_prompt_explicit_min_token_count_overrides_model
         is_prompt_caching_valid_prompt(model="claude-opus-4-8", messages=PROMPT_CACHE_MESSAGES, min_token_count=8192)
         is False
     )
+
+
+def test_is_prompt_caching_valid_prompt_accepts_a_reasoning_item_ahead_of_the_long_prompt(
+    local_model_cost_map: None,
+) -> None:
+    reasoning_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Compare both prices first."}]},
+            {"type": "text", "text": "The second one."},
+        ],
+    }
+
+    assert is_prompt_caching_valid_prompt(model="gpt-4o", messages=[reasoning_turn, *PROMPT_CACHE_MESSAGES]) is True
+    assert is_prompt_caching_valid_prompt(model="gpt-4o", messages=[reasoning_turn]) is False
 
 
 def test_is_prompt_caching_valid_prompt_stops_counting_once_the_minimum_is_reached(
@@ -10768,6 +10689,66 @@ def test_trimming_should_not_change_original_messages():
     assert messages == messages_copy
 
 
+def test_trimming_shortens_a_long_refusal_part_like_the_same_words_in_a_text_part() -> None:
+    def trimmed(kind: str) -> list[dict[str, object]]:
+        history: Final = [
+            {"role": "user", "content": "A request"},
+            {"role": "assistant", "content": [{"type": kind, kind: "I cannot help with that request. " * 40}]},
+            {"role": "user", "content": "Please suggest a safe alternative."},
+        ]
+        return trim_messages(history, model="gpt-4o", max_tokens=60)
+
+    as_text: Final = trimmed("text")
+    shortened: Final = as_text[0]["content"][0]["text"]
+
+    assert 0 < len(shortened) < len("I cannot help with that request. " * 40)
+    assert trimmed("refusal") == [
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": shortened}]},
+        *as_text[1:],
+    ]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openai/gpt-4o",
+        "anthropic/claude-haiku-4-5",
+        "vertex_ai/gemini-2.5-pro",
+        "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+    ],
+)
+def test_trimming_with_provider_prefixed_model_uses_the_catalog_context_window(model: str) -> None:
+    assert model not in litellm.model_cost
+    max_input_tokens: Final = litellm.get_model_info(model)["max_input_tokens"]
+    assert max_input_tokens is not None
+    budget: Final = 20
+    messages: Final = [{"role": "user", "content": "lorem ipsum " * 300}]
+
+    trimmed_messages: Final = trim_messages(messages, model=model, trim_ratio=budget / max_input_tokens)
+
+    assert get_token_count(trimmed_messages, model=model) <= budget
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["openai/model-litellm-does-not-map", "unknown-provider/gpt-4o", "model-litellm-does-not-map", "GPT-4o"],
+)
+def test_trimming_with_unmapped_model_returns_messages_unchanged_and_prints_nothing(
+    model: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(litellm, "suppress_debug_info", False)
+    messages: Final = [{"role": "user", "content": "lorem ipsum " * 300}]
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        assert trim_messages(messages, model=model) == messages
+
+    assert capsys.readouterr().out == ""
+    assert caplog.records == []
+
+
 @pytest.mark.parametrize("model", ["gpt-5.4-mini", "claude-sonnet-4-6"])
 def test_trimming_with_model_cost_max_input_tokens(model):
     messages = [
@@ -14061,3 +14042,37 @@ def test_best_effort_and_drop_params_share_one_setting(monkeypatch: pytest.Monke
     assert litellm.drop_params is True
     monkeypatch.setattr(litellm, "drop_params", False)
     assert litellm.best_effort is False
+
+
+def test_the_error_tracker_breadcrumb_for_a_call_does_not_print_the_caller_s_otel_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    span: Final = threading.Lock()
+    breadcrumbs: Final[list[str]] = []
+    monkeypatch.setattr(litellm.utils, "add_breadcrumb", lambda category, message, level: breadcrumbs.append(message))
+    metadata: Final = {"litellm_parent_otel_span": span}
+
+    litellm.completion(
+        model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], mock_response="pong", metadata=metadata
+    )
+
+    assert len(breadcrumbs) == 1
+    assert "'litellm_parent_otel_span': 'placeholder'" in breadcrumbs[0]
+    assert repr(span) not in breadcrumbs[0]
+    assert metadata["litellm_parent_otel_span"] is span
+
+
+@pytest.mark.parametrize("name_map", ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"])
+def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_keyword(name_map: str) -> None:
+    schema: Final = {
+        "type": "object",
+        "strict": True,
+        name_map: {"strict": {"type": "object", "strict": True}, "query": {"type": "string"}},
+        "required": ["strict", "query"],
+    }
+
+    assert remove_strict_from_schema(schema) == {
+        "type": "object",
+        name_map: {"strict": {"type": "object"}, "query": {"type": "string"}},
+        "required": ["strict", "query"],
+    }

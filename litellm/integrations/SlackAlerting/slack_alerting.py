@@ -54,6 +54,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
+from litellm.models.alert import AlertSummaryGroup
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.table_repositories import InvitationLinkRepository
 from litellm.repositories.team_repository import TeamRepository
@@ -61,6 +62,8 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import *
 from litellm.types.integrations.slack_alerting import (
+    AgentChangeAlertType,
+    AgentChangeEvent,
     AlertType,
     CallInfo,
     InvitationModel,
@@ -81,6 +84,7 @@ from .batching_handler import send_to_webhook, squash_payloads
 from .budget_delivery import BudgetDelivery, DeliveryOutcome, DestinationSender, RateLimited, RedisDeliveryLease
 from .budget_digest import BudgetDigestQueue
 from .budget_email import send_budget_reminder
+from .change_alerts import ChangeAlerts
 from .ms_teams import (
     MS_TEAMS_ALERT_HEADERS,
     MS_TEAMS_ALERTING_DESTINATION,
@@ -216,6 +220,7 @@ class SlackAlerting(CustomBatchLogger):
         super().__init__(**kwargs, flush_lock=self.flush_lock)
         self.log_queue: list[AlertQueueItem]  # mutable-ok: CustomBatchLogger owns and trims this queue
         self._budget_digests: Final = BudgetDigestQueue(self.internal_usage_cache, self._budget_chat_delivery["slack"])
+        self.change_alerts: Final = ChangeAlerts(self)
 
     def _ensure_periodic_flush_task(self) -> None:
         if self.periodic_started and (self._periodic_flush_task is None or not self._periodic_flush_task.done()):
@@ -288,6 +293,14 @@ class SlackAlerting(CustomBatchLogger):
 
     async def deployment_removed_from_cooldown(self):
         pass
+
+    def selected_alert_types(self) -> Sequence[AlertType | AgentChangeAlertType]:
+        """The alerts that are on. An admin who never stored a list gets the agent change alerts with the feature."""
+        from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+
+        if self.alert_types is DEFAULT_ALERT_TYPES and change_requests_enabled():
+            return (*self.alert_types, *AgentChangeAlertType)
+        return self.alert_types
 
     def _all_possible_alert_types(self):
         # used by the UI to show all supported alert types
@@ -1287,10 +1300,26 @@ Model Info:
                 continue
             await asyncio.sleep(DEPRECATION_IDLE_POLL_SECONDS)
 
-    def performance_alert_webhooks(self) -> tuple[str, ...]:
-        if not self.alerting or "slack" not in self.alerting or AlertType.performance_alerts not in self.alert_types:
+    def alert_summary_webhooks(self) -> tuple[tuple[AlertSummaryGroup, str], ...]:
+        """`performance_alerts` is the All alerts subscription. A webhook on it already receives every summary line,
+        so it is left out of the service and spend summaries."""
+        everything: Final = self._summary_webhooks(AlertType.performance_alerts)
+
+        def narrower(group: AlertSummaryGroup, alert_type: AlertType) -> tuple[tuple[AlertSummaryGroup, str], ...]:
+            return tuple(
+                (group, webhook) for webhook in self._summary_webhooks(alert_type) if webhook not in everything
+            )
+
+        return (
+            *(("all", webhook) for webhook in everything),
+            *narrower("service", AlertType.service_alerts),
+            *narrower("spend", AlertType.spend_alerts),
+        )
+
+    def _summary_webhooks(self, alert_type: AlertType) -> tuple[str, ...]:
+        if not self.alerting or "slack" not in self.alerting or alert_type not in self.alert_types:
             return ()
-        configured: Final = (self.alert_to_webhook_url or {}).get(AlertType.performance_alerts)
+        configured: Final = (self.alert_to_webhook_url or {}).get(alert_type)
         destination: Final = (
             configured
             or self.default_webhook_url
@@ -1307,11 +1336,9 @@ Model Info:
         )
         return response.status_code == 200
 
-    async def send_webhook_alert(self, webhook_event: WebhookEvent) -> bool:
+    async def send_webhook_alert(self, webhook_event: WebhookEvent | AgentChangeEvent) -> bool:
         """
         Sends structured alert to webhook, if set.
-
-        Currently only implemented for budget alerts
 
         Returns -> True if sent, False if not.
 
@@ -1660,7 +1687,7 @@ Model Info:
         self,
         message: str,
         level: Literal["Low", "Medium", "High"],
-        alert_type: AlertType,
+        alert_type: AlertType | AgentChangeAlertType,
         alerting_metadata: Mapping[str, object],
         user_info: WebhookEvent | None = None,
         request_model: str | None = None,
@@ -1670,7 +1697,7 @@ Model Info:
     ) -> None:
         if self.alerting is None:
             return
-        if alert_type not in self.alert_types:
+        if alert_type not in self.selected_alert_types():
             return
         if self.alerting:
             self._ensure_periodic_flush_task()
@@ -1700,7 +1727,7 @@ Model Info:
         self,
         message: str,
         level: Literal["Low", "Medium", "High"],
-        alert_type: AlertType,
+        alert_type: AlertType | AgentChangeAlertType,
         alerting_metadata: Mapping[str, object],
         extra: Mapping[str, object],
     ) -> str:
@@ -1732,7 +1759,7 @@ Model Info:
         formatted_message: str,
         message: str,
         level: Literal["Low", "Medium", "High"],
-        alert_type: AlertType,
+        alert_type: AlertType | AgentChangeAlertType,
         request_model: str | None,
         api_base: str | None,
     ) -> None:
@@ -1780,14 +1807,16 @@ Model Info:
                 )
             )
 
-    def _slack_webhook_url(self, alert_type: AlertType) -> str | list[str] | None:
+    def _slack_webhook_url(self, alert_type: AlertType | AgentChangeAlertType) -> str | list[str] | None:
         if self.alert_to_webhook_url is not None and alert_type in self.alert_to_webhook_url:
-            return self.alert_to_webhook_url[alert_type]
+            own_url: Final = self.alert_to_webhook_url[alert_type]  # pyright: ignore[reportArgumentType]  # str keys
+            if own_url or alert_type not in tuple(AgentChangeAlertType):  # a cleared one uses the default URL
+                return own_url
         if self.default_webhook_url is not None:
             return self.default_webhook_url
         return os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL")
 
-    def _enqueue_ms_teams_alert(self, formatted_message: str, alert_type: AlertType) -> None:
+    def _enqueue_ms_teams_alert(self, formatted_message: str, alert_type: AlertType | AgentChangeAlertType) -> None:
         ms_teams_webhook_url: Final = get_ms_teams_webhook_url()
         if ms_teams_webhook_url is None:
             verbose_proxy_logger.error(

@@ -505,6 +505,46 @@ async def test_alist_batches_delegates_to_list_batches():
     assert m.call_args.args[2] == "vertex_ai"
 
 
+class _RecordingSuccessDeploymentHook(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: tuple[tuple[object, object], ...] = ()
+
+    async def async_post_call_success_deployment_hook(
+        self, request_data: dict[str, object], response: object, call_type: object
+    ) -> None:
+        self.seen = (*self.seen, (response, call_type))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call", "handler_method", "expected_call_types"),
+    [
+        (
+            lambda: bm.aretrieve_batch(batch_id="batch-1", custom_llm_provider="openai"),
+            "retrieve_batch",
+            ("aretrieve_batch",),
+        ),
+        (lambda: bm.alist_batches(limit=1, custom_llm_provider="openai"), "list_batches", ()),
+    ],
+)
+async def test_post_call_success_deployment_hook_runs_on_batch_retrieve_and_not_on_batch_list(
+    seams: Seams,
+    monkeypatch: pytest.MonkeyPatch,
+    call: Callable[[], Awaitable[object]],
+    handler_method: str,
+    expected_call_types: tuple[str, ...],
+) -> None:
+    hook: Final = _RecordingSuccessDeploymentHook()
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+
+    result: Final = await call()
+
+    provider_response: Final = getattr(seams.openai, handler_method).return_value
+    assert result is provider_response
+    assert hook.seen == tuple((provider_response, call_type) for call_type in expected_call_types)
+
+
 @pytest.mark.asyncio
 async def test_acancel_batch_delegates_to_cancel_batch():
     with patch.object(bm, "cancel_batch", MagicMock(return_value="SENTINEL")) as m:
@@ -813,8 +853,7 @@ def test_retrieve__keeps_the_deployment_bucket_settings_in_litellm_params(seams:
 
     litellm_params = logging_obj.update_from_kwargs.call_args.kwargs["litellm_params"]
     assert {
-        key: litellm_params[key]
-        for key in ("s3_bucket_name", "s3_output_bucket_name", "allow_legacy_cloud_file_ids")
+        key: litellm_params[key] for key in ("s3_bucket_name", "s3_output_bucket_name", "allow_legacy_cloud_file_ids")
     } == {
         "s3_bucket_name": "configured-bucket",
         "s3_output_bucket_name": "output-bucket",
@@ -924,9 +963,7 @@ async def test_batch_logging_azure_credentials_regression():
 
     extracted_creds = extract_file_access_credentials(azure_credentials)
     assert "api_key" in extracted_creds, "api_key should be extracted"
-    assert (
-        extracted_creds["api_key"] == "test-azure-key-regression"
-    ), "Incorrect api_key"
+    assert extracted_creds["api_key"] == "test-azure-key-regression", "Incorrect api_key"
     assert "api_base" in extracted_creds, "api_base should be extracted"
     assert "api_version" in extracted_creds, "api_version should be extracted"
     assert "timeout" in extracted_creds, "timeout should be extracted"
@@ -953,25 +990,20 @@ async def test_batch_logging_azure_credentials_regression():
         )
         return HttpxBinaryResponseContent(response=mock_response)
 
-    with patch(
-        "litellm.files.main.afile_content", side_effect=mock_afile_content_tracker
-    ):
+    with patch("litellm.files.main.afile_content", side_effect=mock_afile_content_tracker):
         result = await _fetch_batch_output_file_content(
             batch=mock_batch,
             custom_llm_provider="azure",
             litellm_params=azure_credentials,
         )
 
-        assert credentials_received[
-            "value"
-        ], "REGRESSION: Azure credentials not passed to afile_content! This causes 'Missing credentials' error."
-        assert (
-            credentials_received["params"]["api_key"] == "test-azure-key-regression"
-        ), "REGRESSION: Incorrect api_key"
-        assert (
-            credentials_received["params"]["api_base"]
-            == "https://test-regression.openai.azure.com"
-        ), "REGRESSION: Incorrect api_base"
+        assert credentials_received["value"], (
+            "REGRESSION: Azure credentials not passed to afile_content! This causes 'Missing credentials' error."
+        )
+        assert credentials_received["params"]["api_key"] == "test-azure-key-regression", "REGRESSION: Incorrect api_key"
+        assert credentials_received["params"]["api_base"] == "https://test-regression.openai.azure.com", (
+            "REGRESSION: Incorrect api_base"
+        )
 
         print("   ✓ Credentials passed to afile_content")
         print(f"   ✓ api_key: {credentials_received['params']['api_key']}")
@@ -982,18 +1014,14 @@ async def test_batch_logging_azure_credentials_regression():
     credentials_received["value"] = False
     credentials_received["params"] = None
 
-    with patch(
-        "litellm.files.main.afile_content", side_effect=mock_afile_content_tracker
-    ):
+    with patch("litellm.files.main.afile_content", side_effect=mock_afile_content_tracker):
         result = await handle_completed_batch(
             batch=mock_batch,
             custom_llm_provider="azure",
             litellm_params=azure_credentials,
         )
 
-        assert credentials_received[
-            "value"
-        ], "REGRESSION: Credentials not passed through _handle_completed_batch"
+        assert credentials_received["value"], "REGRESSION: Credentials not passed through _handle_completed_batch"
 
         assert result.cost > 0, "Cost should be calculated"
         assert result.usage.total_tokens == 40, "Usage should be calculated correctly"
@@ -1012,9 +1040,7 @@ async def test_batch_logging_azure_credentials_regression():
             "`AZURE_OPENAI_AD_TOKEN` environment variables."
         )
 
-        with patch(
-            "litellm.files.main.afile_content", side_effect=mock_afile_content_tracker
-        ):
+        with patch("litellm.files.main.afile_content", side_effect=mock_afile_content_tracker):
             try:
                 result = await handle_completed_batch(
                     batch=mock_batch,
@@ -1038,9 +1064,7 @@ async def test_batch_logging_azure_credentials_regression():
             content=batch_output,
             headers={"content-type": "application/octet-stream"},
         )
-        mock_afile_content.return_value = HttpxBinaryResponseContent(
-            response=mock_response
-        )
+        mock_afile_content.return_value = HttpxBinaryResponseContent(response=mock_response)
 
         result = await _fetch_batch_output_file_content(
             batch=mock_batch,
@@ -1639,7 +1663,9 @@ async def _list_on_vllm_router() -> Sequence[Batch]:
 
 
 async def _list_on_vllm_router_sync() -> Sequence[Batch]:
-    return litellm.list_batches(custom_llm_provider="hosted_vllm", api_key="sk-test", api_base=VLLM_ROUTER_API_BASE).data
+    return litellm.list_batches(
+        custom_llm_provider="hosted_vllm", api_key="sk-test", api_base=VLLM_ROUTER_API_BASE
+    ).data
 
 
 @pytest.mark.parametrize("list_router", (_list_on_vllm_router, _list_on_vllm_router_sync))
@@ -1718,7 +1744,10 @@ async def test_openai_batch_list_items_come_back_as_openai_sent_them(respx_mock:
 
     first, second = page.data
     assert first.usage is not None
-    assert (first.usage.input_tokens_details.cached_tokens, first.usage.output_tokens_details.reasoning_tokens) == (4, 2)
+    assert (first.usage.input_tokens_details.cached_tokens, first.usage.output_tokens_details.reasoning_tokens) == (
+        4,
+        2,
+    )
     assert (second.id, second.object, second.status) == ("batch_def456", "batch", "queued")
 
 
@@ -1761,3 +1790,32 @@ def test_retrieve__model_that_is_not_a_string_skips_provider_config_lookup(seams
 
     assert result is seams.openai.retrieve_batch.return_value
     assert config_lookup.call_count == 0, config_lookup.call_args_list
+
+
+class _RecordingDeploymentCallTypes(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.pre_call: tuple[object, ...] = ()
+        self.failure: tuple[object, ...] = ()
+
+    async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> None:
+        self.pre_call = (*self.pre_call, call_type)
+
+    async def async_post_call_failure_deployment_hook(
+        self, request_data: object, exception: Exception, call_type: object, fallback_depth: int | None = None
+    ) -> None:
+        self.failure = (*self.failure, call_type)
+
+
+@pytest.mark.asyncio
+async def test_batch_list_reports_no_call_type_to_pre_call_and_failure_deployment_hooks(
+    seams: Seams, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hook: Final = _RecordingDeploymentCallTypes()
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    seams.openai.list_batches.side_effect = RuntimeError("provider down")
+
+    with pytest.raises(RuntimeError, match="provider down"):
+        await bm.alist_batches(limit=1, custom_llm_provider="openai")
+
+    assert (hook.pre_call, hook.failure) == ((None,), (None,))

@@ -1003,7 +1003,7 @@ class _PromptCacheRegistration:
     def __init__(self) -> None:
         self.events: tuple[str, ...] = ()
 
-    def __call__(self, settings: object, prisma: object, resources: AsyncExitStack) -> None:
+    async def __call__(self, settings: object, prisma: object, resources: AsyncExitStack) -> None:
         self.events = (*self.events, "registered")
         resources.callback(self._released)
 
