@@ -74,6 +74,14 @@ def _ttft_seconds(elapsed: timedelta | float) -> float:
     return float(elapsed)
 
 
+def _ttft_from_call_start(kwargs: Mapping[str, object], from_request_start: float) -> float:
+    first_token: Final = kwargs.get("completion_start_time")
+    call_start: Final = kwargs.get("api_call_start_time")
+    if isinstance(first_token, datetime) and isinstance(call_start, datetime) and call_start <= first_token:
+        return (first_token - call_start).total_seconds()
+    return from_request_start
+
+
 SHARED_USAGE_TTL_SECONDS: Final = 60
 _SHARED_USAGE_KEY_PREFIX: Final = "lowest_latency_usage"
 _NO_SHARED_USAGE: Final[Mapping[str, tuple[int, int]]] = MappingProxyType({})
@@ -288,7 +296,9 @@ class LowestLatencyLoggingHandler(CustomLogger):
 
                 if kwargs.get("stream", None) is not None and kwargs["stream"] is True:
                     # only log ttft for streaming request
-                    time_to_first_token = _ttft_seconds(kwargs.get("completion_start_time", end_time) - start_time)
+                    time_to_first_token = _ttft_from_call_start(
+                        kwargs, _ttft_seconds(kwargs.get("completion_start_time", end_time) - start_time)
+                    )
 
                 final_value: float = response_ms
                 total_tokens = 0
@@ -495,7 +505,9 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 time_to_first_token: float | None = None
                 if kwargs.get("stream", None) is not None and kwargs["stream"] is True:
                     # only log ttft for streaming request
-                    time_to_first_token = _ttft_seconds(kwargs.get("completion_start_time", end_time) - start_time)
+                    time_to_first_token = _ttft_from_call_start(
+                        kwargs, _ttft_seconds(kwargs.get("completion_start_time", end_time) - start_time)
+                    )
 
                 final_value: float = response_ms
                 total_tokens = 0
