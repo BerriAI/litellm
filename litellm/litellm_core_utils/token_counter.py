@@ -588,7 +588,10 @@ def _count_messages(
                     default_token_count,
                 )
             elif key == "thinking_blocks":
-                num_tokens += sum(map(params.count_function, thinking_block_texts))
+                num_tokens += max(
+                    sum(map(params.count_function, thinking_block_texts)),
+                    _skipped_reasoning_tokens(msg_map, thinking_block_texts, params.count_function),
+                )
             elif key == "search_results" and isinstance(value, list):
                 from litellm.litellm_core_utils.prompt_templates.common_utils import (
                     extract_search_results_text,
@@ -615,8 +618,17 @@ def _thinking_block_texts(thinking_blocks: object) -> tuple[str, ...]:
         if (block := as_str_mapping(item)) is not None
         and block.get("type") == "thinking"
         and isinstance(thinking := block.get("thinking"), str)
-        and thinking
+        and thinking.strip()
     )
+
+
+def _skipped_reasoning_tokens(
+    message: Mapping[str, object] | None,
+    thinking_block_texts: tuple[str, ...],
+    count_function: TokenCounterFunction,
+) -> int:
+    reasoning: Final = message.get("reasoning_content") if message is not None else None
+    return count_function(reasoning) if thinking_block_texts and isinstance(reasoning, str) else 0
 
 
 def _count_extra(

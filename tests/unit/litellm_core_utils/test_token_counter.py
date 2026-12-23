@@ -2073,3 +2073,22 @@ def test_token_counter_counts_top_level_thinking_blocks(as_tuple: bool) -> None:
 
     assert thinking_count > base_count
     assert both_count == thinking_count
+
+
+@pytest.mark.parametrize(
+    "thinking_blocks",
+    [
+        [{"type": "thinking", "thinking": "   "}],
+        [{"type": "thinking", "thinking": "short", "signature": "sig"}],
+    ],
+    ids=["whitespace_block", "shorter_block"],
+)
+def test_token_counter_never_counts_less_than_the_echoed_reasoning_content(thinking_blocks: list[dict[str, str]]) -> None:
+    reasoning: Final = "Let me check every single detail carefully before answering the question, one city at a time."
+    reasoning_only: Final = {"role": "assistant", "content": "Done.", "reasoning_content": reasoning}
+    with_blocks: Final = {**reasoning_only, "thinking_blocks": thinking_blocks}
+
+    reasoning_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[reasoning_only])
+    blocks_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_blocks])
+
+    assert blocks_count >= reasoning_count
