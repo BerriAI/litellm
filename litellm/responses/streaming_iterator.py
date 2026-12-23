@@ -3238,6 +3238,13 @@ class _ResponsesWsTurn:
     quota_settlements: tuple[ResponsesWsFrameQuotaSettlement, ...] = ()
     response_id: str | None = None
     unmatched_error: Mapping[str, object] | None = None
+    starts_response: bool = True
+    """False for a forwarded client frame that is not a ``response.create``: the provider answers it with an
+    ``error`` alone, so it holds that error's place in line and can never take a response."""
+
+    @property
+    def unanswered(self) -> bool:
+        return self.response_id is None and self.unmatched_error is None
 
     def with_event(self, event: Mapping[str, object]) -> _ResponsesWsTurn:
         return replace(self, events=(*self.events, event), response_id=self.response_id or _ws_event_response_id(event))
@@ -3262,17 +3269,42 @@ def _ws_event_response_id(event: Mapping[str, object]) -> str | None:
 
 
 def _turn_index_for_event(turns: Sequence[_ResponsesWsTurn], event: Mapping[str, object]) -> int | None:
-    """The open turn a backend event belongs to, or None when the event could be about something else.
+    """The open turn a backend event belongs to, or None when no open turn can take it.
 
-    A socket ``error`` carries no response id, and an invalid client frame causes one while a turn is still running."""
-    running: Final = tuple(index for index, turn in enumerate(turns) if turn.response_id is not None)
+    A socket ``error`` carries no response id. The provider answers client frames in the order it got them, so
+    the error answers the oldest frame that has no answer yet."""
+    unanswered: Final = tuple(index for index, turn in enumerate(turns) if turn.unanswered)
     if event.get("type") == "error":
-        return None if running else 0
+        return next(iter(unanswered), None)
     response_id: Final = _ws_event_response_id(event)
     if response_id is None:
         return 0
-    waiting: Final = (index for index, turn in enumerate(turns) if turn.response_id is None)
-    return next((index for index in running if turns[index].response_id == response_id), next(waiting, None))
+    return next(
+        (index for index, turn in enumerate(turns) if turn.response_id == response_id),
+        next((index for index in unanswered if turns[index].starts_response), None),
+    )
+
+
+def _turn_index_holding_error(turns: Sequence[_ResponsesWsTurn], matched: int | None) -> int | None:
+    """The turn that keeps its estimate charged for an ``error`` that arrived while a turn was running, or None
+    when the error can close what it matched.
+
+    Such an error may be about the running turn or about a frame queued behind it, so no turn is settled
+    at zero tokens on it."""
+    running: Final = next((index for index, turn in enumerate(turns) if turn.response_id is not None), None)
+    if running is None or matched is None:
+        return running
+    return matched if turns[matched].starts_response else None
+
+
+_BUFFER_EVENT_TYPE_PREFIX: Final = "content_part_buffer."
+
+
+def _without_oldest_other_frame(turns: tuple[_ResponsesWsTurn, ...]) -> tuple[_ResponsesWsTurn, ...]:
+    """The open turns once the provider has accepted the oldest frame that is not a ``response.create``, such as
+    a ``content_part_buffer.create``, so a later ``error`` is not taken as that frame's answer."""
+    accepted: Final = next((index for index, turn in enumerate(turns) if not turn.starts_response), None)
+    return turns if accepted is None else (*turns[:accepted], *turns[accepted + 1 :])
 
 
 def _ws_event_error(event: Mapping[str, object]) -> object:
@@ -3436,6 +3468,11 @@ class ResponsesWebSocketStreaming:
         frame: Final = _json_object_or_none(client_frame)
         if frame is not None and frame.get("type") == "response.create":
             self._start_turn(client_frame, guardrail_information, io_token_reservation, quota_settlements)
+        else:
+            self._open_turns = (
+                *self._open_turns,
+                _ResponsesWsTurn(logging_obj=self.logging_obj, starts_response=False),
+            )
 
     async def _guard_frame(self, message: str) -> GuardedResponsesWsFrame | None:
         """Run the proxy's pre_call guardrails on one ``response.create`` frame.
@@ -3487,19 +3524,34 @@ class ResponsesWebSocketStreaming:
 
     async def _record_backend_event(self, event: str) -> None:
         event_obj: Final = _json_object_or_none(event)
+        if event_obj is not None and str(event_obj.get("type")).startswith(_BUFFER_EVENT_TYPE_PREFIX):
+            self._open_turns = _without_oldest_other_frame(self._open_turns)
+            return
         if event_obj is None or event_obj.get("type") not in RESPONSES_WS_LOGGED_EVENT_TYPES:
             return
         if not self._open_turns:
             self._start_turn(None)
         matched: Final = _turn_index_for_event(self._open_turns, event_obj)
-        if matched is None and event_obj.get("type") == "error":
-            self._open_turns = (replace(self._open_turns[0], unmatched_error=event_obj), *self._open_turns[1:])
+        holding: Final = (
+            _turn_index_holding_error(self._open_turns, matched) if event_obj.get("type") == "error" else None
+        )
+        if holding is not None:
+            held: Final = replace(self._open_turns[holding], unmatched_error=event_obj)
+            self._open_turns = (*self._open_turns[:holding], held, *self._open_turns[holding + 1 :])
             return
-        if matched is None:
+        answers_other_frame: Final = matched is not None and not self._open_turns[matched].starts_response
+        if matched is not None and answers_other_frame:
+            self._open_turns = (*self._open_turns[:matched], *self._open_turns[matched + 1 :])
+        if matched is None or answers_other_frame:
             self._start_turn(None)
-        index: Final = len(self._open_turns) - 1 if matched is None else matched
+        index: Final = len(self._open_turns) - 1 if matched is None or answers_other_frame else matched
         turn: Final = self._open_turns[index].with_event(event_obj)
-        self._open_turns = (*self._open_turns[:index], turn, *self._open_turns[index + 1 :])
+        passed_over: Final = event_obj.get("type") != "error"
+        self._open_turns = (
+            *(earlier for earlier in self._open_turns[:index] if earlier.starts_response or not passed_over),
+            turn,
+            *self._open_turns[index + 1 :],
+        )
         if event_obj.get("type") not in _RESPONSES_WS_TERMINAL_EVENT_TYPES:
             return
         await _finish_even_if_cancelled(_settle_frame_quota(turn.quota_settlements, turn.events))
@@ -3532,11 +3584,11 @@ class ResponsesWebSocketStreaming:
     def _log_open_turns(self) -> None:
         open_turns: Final = self._open_turns
         self._open_turns = ()
-        if open_turns and self.on_unfinished_turn is not None:
+        if any(turn.starts_response for turn in open_turns) and self.on_unfinished_turn is not None:
             self.on_unfinished_turn()
         for turn in open_turns:
             keep_turn_reservations(turn.reservation.values())
-            if turn.events:
+            if turn.events or turn.unmatched_error is not None:
                 self._log_turn(turn if turn.unmatched_error is None else turn.with_event(turn.unmatched_error))
 
     def _log_turn(self, turn: _ResponsesWsTurn) -> None:
