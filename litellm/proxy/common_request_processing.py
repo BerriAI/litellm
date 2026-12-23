@@ -6254,10 +6254,16 @@ class ProxyBaseLLMRequestProcessing:
         release_reservation_if_unbilled: bool = False,
         refusal_closes_stream: bool = False,
         left_before_provider_output: bool = False,
+        stream_logging_obj: LiteLLMLoggingObj | None = None,
     ) -> None:
         with anyio.CancelScope(shield=True):
+            request_logging_obj: Final = request_data.get("litellm_logging_obj")
+            logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
+            slot_holder: Final = logging_obj if logging_obj is not None else stream_logging_obj
             if stream_completed and proxy_logging_obj is not None and user_api_key_dict is not None:
-                await proxy_logging_obj.arelease_max_parallel_requests(user_api_key_dict)
+                await ProxyLogging.release_slot_once_billed(
+                    partial(proxy_logging_obj.arelease_max_parallel_requests, user_api_key_dict), slot_holder
+                )
             should_record_client_disconnect: Final = client_disconnected or (not stream_completed)
             recorded_client_disconnect = False
             if should_record_client_disconnect:
@@ -6266,8 +6272,6 @@ class ProxyBaseLLMRequestProcessing:
                     request_data,
                     client_disconnected,
                 )
-            request_logging_obj: Final = request_data.get("litellm_logging_obj")
-            logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
             drained_to_provider_usage: Final = await settle_responses_stream_after_consumer_left(
                 response, drain=recorded_client_disconnect
             )
@@ -6318,7 +6322,10 @@ class ProxyBaseLLMRequestProcessing:
                         await _log_disconnect_before_provider_output(
                             logging_obj, request_data, user_api_key_dict, proxy_logging_obj
                         )
-                    await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
+                    await ProxyLogging.release_slot_once_billed(
+                        partial(proxy_logging_obj.arelease_max_parallel_requests_on_disconnect, user_api_key_dict),
+                        slot_holder,
+                    )
                 if (
                     release_reservation_if_unbilled
                     and not (success_event_owns_slot_release or stream_refused)
@@ -6554,6 +6561,9 @@ class ProxyBaseLLMRequestProcessing:
                     release_reservation_if_unbilled=left_before_provider_output,
                     refusal_closes_stream=timing_sink is not None and timing_sink.refusal_closes_stream,
                     left_before_provider_output=left_before_provider_output,
+                    stream_logging_obj=stream_logging_obj
+                    if isinstance(stream_logging_obj, LiteLLMLoggingObj)
+                    else None,
                 )
 
     @staticmethod

@@ -2088,7 +2088,28 @@ _EMPTY_LIFT: Final[Mapping[str, object]] = MappingProxyType({})
 def _callbacks_answering_a_held_failure() -> tuple[object, ...]:
     from litellm.proxy.hooks.proxy_track_cost_callback import bills_failures_on_spend_logs
 
-    return tuple(callback for callback in litellm.callbacks if not bills_failures_on_spend_logs(callback))
+    return tuple(
+        callback
+        for callback in litellm.callbacks
+        if not (bills_failures_on_spend_logs(callback) or _settles_usage_on_failure(callback))
+    )
+
+
+def _settles_usage_on_failure(callback: object) -> bool:
+    from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
+
+    return isinstance(
+        callback,
+        ParallelRequestLimiterHook
+        | ParallelRequestLimiterNativeLogger
+        | _PROXY_MaxParallelRequestsHandler
+        | NativeDynamicRateLimiter
+        | PrometheusLogger,
+    )
+
+
+def _callbacks_settling_usage() -> tuple[object, ...]:
+    return tuple(filter(_settles_usage_on_failure, litellm.callbacks))
 
 
 def _is_refused_stream(litellm_logging_obj: object) -> bool:
@@ -5384,6 +5405,7 @@ class ProxyLogging:
         held: Final = (
             await ProxyLogging._failure_log_still_held(logging_obj) if isinstance(logging_obj, Logging) else None
         )
+        redacted_traceback_str: Final = redact_string(traceback_str) if traceback_str is not None else None
         async with contextlib.nullcontext() if held is None else held[0].refused_stream_billing_turn():
             if held is None:
                 await log_failure(request_data)
@@ -5399,6 +5421,14 @@ class ProxyLogging:
                         original_exception,
                         user_api_key_dict,
                         dispatched_call_type,
+                        partial(
+                            self._run_post_call_failure_callbacks,
+                            _callbacks_settling_usage(),
+                            original_exception=original_exception,
+                            user_api_key_dict=user_api_key_dict,
+                            redacted_traceback_str=redacted_traceback_str,
+                            logging_obj=logging_obj,
+                        ),
                     ),
                 )
 
@@ -5413,35 +5443,51 @@ class ProxyLogging:
                 if held is None
                 else ()
             )
-            redacted_traceback_str: Final = redact_string(traceback_str) if traceback_str is not None else None
-
-            callbacks: Final = litellm.callbacks if held is None else _callbacks_answering_a_held_failure()
-            run: Final[HookRun[Exception]] = HookRun(response=original_exception)
-            if not ProxyLogging.callback_capabilities().has_v2:
-                for callback in callbacks:
-                    await self._post_call_failure_one(
-                        run, request_data, user_api_key_dict, redacted_traceback_str, callback, request_data
-                    )
-                self._alert_charged_failure_spend(user_api_key_dict, charged_costs_to_alert)
-                return run.transformed
-            await run_hook_subscribers(
-                hook_subscribers(Hook.post_call_failure, callbacks, admit=Admit.every_entry),
-                with_sources(
-                    hook_fields(request_data, run, Field.error),
-                    DERIVED_POST_CALL_FAILURE_PROXY_FIELDS,
-                    HookArgs(
-                        auth=user_api_key_dict,
-                        request=request_data,  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request dict
-                        result=original_exception,
-                        traceback_str=redacted_traceback_str,
-                    ),
-                ),
-                partial(self._post_call_failure_one, run, request_data, user_api_key_dict, redacted_traceback_str),
-                on_abort=partial(_keep_v2_abort, run),
-                call=partial(post_call_facts, request_data, user_api_key_dict, logging_obj),
+            run: Final = await self._run_post_call_failure_callbacks(
+                litellm.callbacks if held is None else _callbacks_answering_a_held_failure(),
+                request_data,
+                original_exception=original_exception,
+                user_api_key_dict=user_api_key_dict,
+                redacted_traceback_str=redacted_traceback_str,
+                logging_obj=logging_obj,
             )
             self._alert_charged_failure_spend(user_api_key_dict, charged_costs_to_alert)
             return run.transformed
+
+    async def _run_post_call_failure_callbacks(
+        self,
+        callbacks: Sequence[object],
+        request_data: dict[str, object],  # mutable-ok: same request-payload shape as post_call_failure_hook's
+        *,
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        redacted_traceback_str: str | None,
+        logging_obj: object,
+    ) -> HookRun[Exception]:
+        run: Final[HookRun[Exception]] = HookRun(response=original_exception)
+        if not ProxyLogging.callback_capabilities().has_v2:
+            for callback in callbacks:
+                await self._post_call_failure_one(
+                    run, request_data, user_api_key_dict, redacted_traceback_str, callback, request_data
+                )
+            return run
+        await run_hook_subscribers(
+            hook_subscribers(Hook.post_call_failure, callbacks, admit=Admit.every_entry),
+            with_sources(
+                hook_fields(request_data, run, Field.error),
+                DERIVED_POST_CALL_FAILURE_PROXY_FIELDS,
+                HookArgs(
+                    auth=user_api_key_dict,
+                    request=request_data,
+                    result=original_exception,
+                    traceback_str=redacted_traceback_str,
+                ),
+            ),
+            partial(self._post_call_failure_one, run, request_data, user_api_key_dict, redacted_traceback_str),
+            on_abort=partial(_keep_v2_abort, run),
+            call=partial(post_call_facts, request_data, user_api_key_dict, logging_obj),
+        )
+        return run
 
     async def _log_failure(
         self,
@@ -5528,6 +5574,7 @@ class ProxyLogging:
         original_exception: Exception,
         user_api_key_dict: UserAPIKeyAuth,
         dispatched_call_type: str | None,
+        settle_usage: Callable[[dict[str, object]], Awaitable[object]],  # mutable-ok: the request copy
     ) -> None:
         from litellm.proxy.hooks.proxy_track_cost_callback import bill_failure_on_spend_logs
 
@@ -5535,6 +5582,7 @@ class ProxyLogging:
         await ProxyLogging._lift_failure_fields(
             request_data, original_exception, user_api_key_dict, dispatched_call_type
         )
+        _ = await settle_usage(request_data)
         charged_costs_to_alert: Final = self._charged_costs_to_alert(
             request_data, original_exception, user_api_key_dict
         )
@@ -7232,6 +7280,24 @@ class ProxyLogging:
 
     arelease_max_parallel_requests_on_disconnect = arelease_max_parallel_requests
     _arelease_max_parallel_requests_on_disconnect = arelease_max_parallel_requests
+
+    @staticmethod
+    async def release_slot_once_billed(
+        release_slot: Callable[[], Awaitable[None]], logging_obj: "LiteLLMLoggingObj | None"
+    ) -> None:
+        """A refused stream whose provider is still generating keeps its slot until the provider finishes, as the
+        stream held it before the refusal answered the client early."""
+        billing: Final = logging_obj.failure_log_held_for if isinstance(logging_obj, Logging) else None
+        if billing is None or billing.done():
+            await release_slot()
+            return
+        GracefulShutdownManager.drain_like_a_request(
+            spawn_logging_task(
+                asyncio.get_running_loop(),
+                ProxyLogging._after_billing(billing, release_slot),
+                task_name="Refused stream slot release",
+            )
+        )
 
     async def arelease_responses_websocket_slot(
         self,

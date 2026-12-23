@@ -276,6 +276,7 @@ from litellm.types.utils import (
     CostBreakdown,
     CostPerToken,
     CustomPricingLiteLLMParams,
+    DeploymentCharge,
     DynamicPromptManagementParamLiteral,
     EmbeddingResponse,
     FailureLoggedCost,
@@ -308,6 +309,7 @@ from litellm.types.utils import (
     TranscriptionResponse,
     Usage,
     batch_chat_usage,
+    deployment_charges,
 )
 from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
@@ -491,6 +493,7 @@ _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
         "continued_partial_usage",
         "continued_partial_cost",
         "continued_partial_failure_logged_cost",
+        "continued_partial_unlogged_charges",
         "continued_response_id",
     }
 )
@@ -1928,15 +1931,21 @@ class Logging(LiteLLMLoggingBaseClass):
         """The deployment's ``model_info.pricing_provider``, the provider its cost-map lookups run under."""
         return router_pricing_provider(getattr(self, "litellm_params", None))
 
-    def routed_deployment_model(self) -> str | None:
+    def _routed_metadata(self) -> Mapping[str, object]:
         litellm_params: Final = self._model_call_details_view.get("litellm_params")
-        metadata: Final = (
+        return (
             StandardLoggingPayloadSetup.merge_litellm_metadata(_LITELLM_PARAMS.validate_python(litellm_params))
             if isinstance(litellm_params, dict)
             else {}
         )
-        deployment: Final = metadata.get("deployment")
+
+    def routed_deployment_model(self) -> str | None:
+        deployment: Final = self._routed_metadata().get("deployment")
         return deployment if isinstance(deployment, str) else None
+
+    def routed_model_group(self) -> str | None:
+        model_group: Final = self._routed_metadata().get("model_group")
+        return model_group if isinstance(model_group, str) else None
 
     def get_deployment_model_for_cost(self) -> str | None:
         """The provider-qualified model to price against.
@@ -4174,12 +4183,18 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stash_billed_by_continuation = True
 
     def record_continued_partial(
-        self, usage: Usage, response_cost: float, failure_logged_cost: float, response_id: str
+        self,
+        usage: Usage,
+        response_cost: float,
+        failure_logged_cost: float,
+        response_id: str,
+        unlogged_charges: tuple[DeploymentCharge, ...] = (),
     ) -> None:
         """Bill what a cut stream already consumed on this continuation's success log, under the id the caller saw."""
         self.model_call_details["continued_partial_usage"] = usage
         self.model_call_details["continued_partial_cost"] = response_cost
         self.model_call_details["continued_partial_failure_logged_cost"] = failure_logged_cost
+        self.model_call_details["continued_partial_unlogged_charges"] = unlogged_charges
         self.model_call_details["continued_response_id"] = response_id
 
     def _add_continued_partial_spend(self, response: object) -> Usage | None:
@@ -4199,6 +4214,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["response_cost"] = own_cost + partial_cost
         self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(
             partial_failure_logged_cost if isinstance(partial_failure_logged_cost, float) else 0.0
+        )
+        self.model_call_details["cut_partial_charges_billed_on_success"] = deployment_charges(
+            self.model_call_details.get("continued_partial_unlogged_charges")
         )
         if self.cost_breakdown is not None:
             self.cost_breakdown = self.cost_breakdown | CostBreakdown(

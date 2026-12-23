@@ -29,7 +29,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
 )
 from litellm.router import Router
 from litellm.types.caching import RedisPipelineIncrementOperation
-from litellm.types.utils import LiteLLMBatch, LiteLLMRealtimeStreamLoggingObject, ModelResponse, Usage
+from litellm.types.utils import DeploymentCharge, LiteLLMBatch, LiteLLMRealtimeStreamLoggingObject, ModelResponse, Usage
 from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 
@@ -1340,6 +1340,37 @@ async def test_a_live_session_charges_a_delegated_response_to_the_delegated_mode
         model: await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{model}:1d")
         for model in ("gpt-live-1", "gpt-4o-mini")
     } == {"gpt-live-1": pytest.approx(voice_cost), "gpt-4o-mini": pytest.approx(delegated_cost)}
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_charges_the_cut_partial_to_the_model_group_that_served_it():
+    budget: Final = {"budget_limit": 1.0, "time_period": "1d"}
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+
+    await _log_success(
+        limiter,
+        {
+            "call_type": "acompletion",
+            "custom_llm_provider": "deepseek",
+            "standard_logging_object": {
+                "call_type": "acompletion",
+                "response_cost": 0.03,
+                "model": "deepseek-v4-flash",
+                "model_group": "prefill",
+                "metadata": {"user_api_key_hash": KEY_HASH},
+            },
+            "litellm_params": {"metadata": {"user_api_key_model_max_budget": {"primary": budget, "prefill": budget}}},
+            "cut_partial_charges_billed_on_success": (
+                DeploymentCharge(
+                    custom_llm_provider="openai", model_id="primary-deployment", model_group="primary", cost=0.01
+                ),
+            ),
+        },
+    )
+
+    assert {
+        model: await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{model}:1d") for model in ("primary", "prefill")
+    } == {"primary": pytest.approx(0.01), "prefill": pytest.approx(0.02)}
 
 
 @pytest.mark.asyncio

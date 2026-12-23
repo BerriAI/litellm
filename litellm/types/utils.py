@@ -5086,6 +5086,18 @@ class FailureLoggedCost:
 
 
 @dataclass(frozen=True, slots=True)
+class DeploymentCharge:
+    custom_llm_provider: str | None
+    model_id: str
+    model_group: str | None
+    cost: float
+
+
+def deployment_charges(value: object) -> tuple[DeploymentCharge, ...]:
+    return tuple(charge for charge in value if isinstance(charge, DeploymentCharge)) if isinstance(value, tuple) else ()
+
+
+@dataclass(frozen=True, slots=True)
 class CountContextManagement:
     spec: JsonValue
     drop_invalid_edits: bool

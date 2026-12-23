@@ -2,7 +2,7 @@ import asyncio
 import gc
 import json
 import threading
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Final, List, Optional, TypeAlias, Union
@@ -17,7 +17,7 @@ from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.proxy.utils import get_docs_url, get_openapi_url
+from litellm.proxy.utils import ProxyLogging, get_docs_url, get_openapi_url
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericStreamingChunk
 
@@ -5266,6 +5266,8 @@ class _BridgedMessagesStreamRefusal:
     failure_hook_payloads: list[tuple[str, int, int, float]]
     failure_hook_logged_messages: list[object]
     provider_closes_cut_short: list[bool]
+    proxy_logging_obj: ProxyLogging
+    user_api_key_dict: UserAPIKeyAuth
 
 
 def _bridged_messages_stream_refused_at_its_fourth_read(
@@ -5283,11 +5285,15 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
     failure_hook_runs: Callable[[], Awaitable[None]] | None = None,
     close_error: Exception | None = None,
     customer_spend_webhook: AsyncMock | None = None,
+    max_parallel_requests: int | None = None,
+    usage_callbacks: Sequence[CustomLogger] = (),
 ) -> _BridgedMessagesStreamRefusal:
     from litellm.caching.caching import DualCache
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook
+    from litellm.proxy.hooks.parallel_request_limiter_v3_native import native_parallel_request_limiter
     from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
-    from litellm.proxy.utils import ProxyLogging
+    from litellm.proxy.utils import InternalUsageCache, ProxyLogging
     from litellm.rust_bridge.host.callbacks_legacy_python import stream_failure, stream_success
 
     class RefusingHook(CustomLogger):
@@ -5327,6 +5333,7 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
     class SlotRecordingProxyLogging(ProxyLogging):
         async def arelease_request_parallel_slot(self) -> None:
             slot_freed_once_the_provider_finished.append(provider_finished.is_set())
+            await super().arelease_request_parallel_slot()
 
     failure_spend_rows: Final[list[tuple[bool, object]]] = []
 
@@ -5341,7 +5348,19 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
             usage: Final = request_data.get("combined_usage_object")
             failure_spend_rows.append((provider_finished.is_set(), getattr(usage, "completion_tokens", None)))
 
-    monkeypatch.setattr(litellm, "callbacks", [RefusingHook(), SpendRowRecorder(), FailureHook()])
+    limiter: Final = ParallelRequestLimiterHook(InternalUsageCache(DualCache()))
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            RefusingHook(),
+            SpendRowRecorder(),
+            FailureHook(),
+            native_parallel_request_limiter(limiter),
+            limiter,
+            *usage_callbacks,
+        ],
+    )
     spend_rows: Final = _SpendRows()
     logging_obj: Final = _refused_stream_logging_obj(spend_rows, custom_llm_provider, model)
 
@@ -5406,16 +5425,19 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
     proxy_logging_obj: Final = SlotRecordingProxyLogging(
         user_api_key_cache=DualCache(), price_read_messages_stream=price_read_messages_stream
     )
+    proxy_logging_obj.proxy_hook_mapping["parallel_request_limiter"] = limiter
     if customer_spend_webhook is not None:
         proxy_logging_obj.slack_alerting_instance.update_values(alerting=["webhook"])
         monkeypatch.setattr(proxy_logging_obj.slack_alerting_instance, "send_webhook_alert", customer_spend_webhook)
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="sk-1",
+        request_route="/v1/messages",
+        end_user_id=None if customer_spend_webhook is None else "end-user-1",
+        max_parallel_requests=max_parallel_requests,
+    )
     relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
         response=ProviderStreamClosedOnceItFinishes(),
-        user_api_key_dict=UserAPIKeyAuth(
-            api_key="sk-1",
-            request_route="/v1/messages",
-            end_user_id=None if customer_spend_webhook is None else "end-user-1",
-        ),
+        user_api_key_dict=user_api_key_dict,
         request_data={
             "model": "litellm-qa-msgstream",
             "litellm_logging_obj": logging_obj,
@@ -5432,6 +5454,8 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
         failure_hook_payloads,
         failure_hook_logged_messages,
         provider_closes_cut_short,
+        proxy_logging_obj,
+        user_api_key_dict,
     )
 
 
@@ -5683,10 +5707,65 @@ async def test_refused_messages_stream_failure_hooks_see_the_prompt_redacted_and
     [("bedrock", _BEDROCK_SONNET), ("anthropic", "claude-sonnet-4-5")],
     ids=["bedrock", "anthropic"],
 )
-async def test_refused_messages_stream_frees_its_parallel_slot_when_the_client_hears_the_refusal(
+async def test_refused_messages_stream_counts_its_whole_bill_in_prometheus_spend(
+    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, model: str
+) -> None:
+    from prometheus_client import REGISTRY
+
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.litellm_core_utils import logging_worker
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+    def prometheus_spend() -> float:
+        return sum(
+            sample.value
+            for metric in REGISTRY.collect()
+            for sample in metric.samples
+            if sample.name == "litellm_spend_metric_total"
+        )
+
+    for collector in list(REGISTRY._collector_to_names):
+        REGISTRY.unregister(collector)
+    GracefulShutdownManager.reset()
+    worker: Final = logging_worker.LoggingWorker()
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
+    provider_finished: Final = asyncio.Event()
+    refused: Final = _bridged_messages_stream_refused_at_its_fourth_read(
+        monkeypatch,
+        BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output"),
+        relays_before_refusing=True,
+        provider_finished=provider_finished,
+        custom_llm_provider=custom_llm_provider,
+        model=model,
+        usage_callbacks=(PrometheusLogger(),),
+    )
+
+    relayed: Final = [chunk async for chunk in refused.relayed]
+    await asyncio.sleep(0.2)
+    spend_once_the_client_heard_the_refusal: Final = prometheus_spend()
+    provider_finished.set()
+    await GracefulShutdownManager.wait_for_drain(timeout=10, poll_interval=0.01)
+    await worker.flush()
+    await worker.stop()
+    GracefulShutdownManager.reset()
+
+    assert "pii-output" in str(relayed[-1])
+    assert spend_once_the_client_heard_the_refusal == 0
+    assert prometheus_spend() == pytest.approx(_all_upstream_tokens_cost(model, custom_llm_provider))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"),
+    [("bedrock", _BEDROCK_SONNET), ("anthropic", "claude-sonnet-4-5")],
+    ids=["bedrock", "anthropic"],
+)
+async def test_refused_messages_stream_holds_its_parallel_slot_until_the_provider_finishes(
     monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, model: str
 ) -> None:
     from litellm.litellm_core_utils import logging_worker
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _request_stash
     from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
     GracefulShutdownManager.reset()
@@ -5700,18 +5779,39 @@ async def test_refused_messages_stream_frees_its_parallel_slot_when_the_client_h
         provider_finished=provider_finished,
         custom_llm_provider=custom_llm_provider,
         model=model,
+        max_parallel_requests=1,
     )
 
+    async def admitted() -> bool:
+        _request_stash.set(None)
+        try:
+            await refused.proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=refused.user_api_key_dict,
+                data={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+                call_type="anthropic_messages",
+            )
+        except ProxyRateLimitError:
+            return False
+        return True
+
+    await refused.proxy_logging_obj.pre_call_hook(
+        user_api_key_dict=refused.user_api_key_dict,
+        data={"model": model, "messages": [{"role": "user", "content": "hi"}]},
+        call_type="anthropic_messages",
+    )
     relayed: Final = [chunk async for chunk in refused.relayed]
-    slot_freed_once_the_client_heard_the_refusal: Final = list(refused.slot_freed_once_the_provider_finished)
+    await asyncio.sleep(0.2)
+    admitted_while_the_provider_runs: Final = await asyncio.ensure_future(admitted())
     provider_finished.set()
     await GracefulShutdownManager.wait_for_drain(timeout=10, poll_interval=0.01)
     await worker.flush()
+    admitted_once_the_provider_finished: Final = await asyncio.ensure_future(admitted())
     await worker.stop()
     GracefulShutdownManager.reset()
 
     assert "pii-output" in str(relayed[-1])
-    assert slot_freed_once_the_client_heard_the_refusal == [False]
+    assert (admitted_while_the_provider_runs, admitted_once_the_provider_finished) == (False, True)
+    assert refused.slot_freed_once_the_provider_finished[:1] == [True]
 
 
 @pytest.mark.asyncio

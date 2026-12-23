@@ -58,7 +58,14 @@ from litellm.router_utils.cooldown_callbacks import (
 )
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import LiteLLM_Params, RouterErrors
-from litellm.types.utils import BudgetConfig, FailureLoggedCost, GenericBudgetConfigType, StandardLoggingPayload
+from litellm.types.utils import (
+    BudgetConfig,
+    DeploymentCharge,
+    FailureLoggedCost,
+    GenericBudgetConfigType,
+    StandardLoggingPayload,
+    deployment_charges,
+)
 from litellm.types.utils import BudgetConfig as GenericBudgetInfo
 
 DEFAULT_REDIS_SYNC_INTERVAL: Final = 1
@@ -81,6 +88,16 @@ def cost_left_after_failed_attempts(kwargs: Mapping[str, object], response_cost:
     if not isinstance(already_counted, FailureLoggedCost):
         return response_cost
     return max(response_cost - already_counted.cost, 0.0)
+
+
+def cut_partial_charges(kwargs: Mapping[str, object]) -> tuple[DeploymentCharge, ...]:
+    return deployment_charges(kwargs.get("cut_partial_charges_billed_on_success"))
+
+
+def cost_and_cut_partials(
+    kwargs: Mapping[str, object], response_cost: float
+) -> tuple[float, tuple[DeploymentCharge, ...]]:
+    return cost_left_after_failed_attempts(kwargs, response_cost), cut_partial_charges(kwargs)
 
 
 def _model_info_id(deployment: Mapping[str, object]) -> object:
@@ -605,34 +622,18 @@ class RouterBudgetLimiting(CustomLogger):
             return
 
         job: Final = job_to_charge_once(callback_fields, polled_response, response_cost)
-
-        budget_config: Final = (
-            self._get_budget_config_for_provider(custom_llm_provider) if custom_llm_provider is not None else None
+        charged_to_cut_deployments: Final = cut_partial_charges(callback_fields)
+        await self._charge_provider_and_deployment(
+            DeploymentCharge(
+                custom_llm_provider=custom_llm_provider,
+                model_id=model_id,
+                model_group=None,
+                cost=max(response_cost - sum(charge.cost for charge in charged_to_cut_deployments), 0.0),
+            ),
+            job,
         )
-        if custom_llm_provider is not None and budget_config is not None:
-            # increment spend for provider
-            spend_key: Final = f"provider_spend:{custom_llm_provider}:{budget_config.budget_duration}"
-            start_time_key: Final = f"provider_budget_start_time:{custom_llm_provider}"
-            await self._increment_spend_for_key(
-                budget_config=budget_config,
-                spend_key=spend_key,
-                start_time_key=start_time_key,
-                response_cost=response_cost,
-                job=job,
-            )
-
-        deployment_budget_config: Final = self._get_budget_config_for_deployment(model_id)
-        if deployment_budget_config:
-            # increment spend for specific deployment id
-            deployment_spend_key: Final = f"deployment_spend:{model_id}:{deployment_budget_config.budget_duration}"
-            deployment_start_time_key: Final = f"deployment_budget_start_time:{model_id}"
-            await self._increment_spend_for_key(
-                budget_config=deployment_budget_config,
-                spend_key=deployment_spend_key,
-                start_time_key=deployment_start_time_key,
-                response_cost=response_cost,
-                job=job,
-            )
+        for charge in charged_to_cut_deployments:
+            await self._charge_provider_and_deployment(charge, None)
 
         request_tags: Final = get_tags_from_request_kwargs(
             callback_fields,
@@ -650,6 +651,30 @@ class RouterBudgetLimiting(CustomLogger):
                         response_cost=response_cost,
                         job=job,
                     )
+
+    async def _charge_provider_and_deployment(self, charge: DeploymentCharge, job: ChargeOnceJob | None) -> None:
+        provider_budget: Final = (
+            self._get_budget_config_for_provider(charge.custom_llm_provider)
+            if charge.custom_llm_provider is not None
+            else None
+        )
+        if charge.custom_llm_provider is not None and provider_budget is not None:
+            await self._increment_spend_for_key(
+                budget_config=provider_budget,
+                spend_key=f"provider_spend:{charge.custom_llm_provider}:{provider_budget.budget_duration}",
+                start_time_key=f"provider_budget_start_time:{charge.custom_llm_provider}",
+                response_cost=charge.cost,
+                job=job,
+            )
+        deployment_budget: Final = self._get_budget_config_for_deployment(charge.model_id)
+        if deployment_budget:
+            await self._increment_spend_for_key(
+                budget_config=deployment_budget,
+                spend_key=f"deployment_spend:{charge.model_id}:{deployment_budget.budget_duration}",
+                start_time_key=f"deployment_budget_start_time:{charge.model_id}",
+                response_cost=charge.cost,
+                job=job,
+            )
 
     def logs_failed_attempt(self, exception: BaseException) -> bool:
         return is_answer_without_an_image(exception)

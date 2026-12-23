@@ -108,7 +108,14 @@ from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterat
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
 from litellm.router_rust.surface.health import failure_already_logged, logged_call
 from litellm.types.llms.openai import ResponsesAPIStreamEvents
-from litellm.types.utils import CostBreakdown, ModelResponse, ModelResponseStream, Usage
+from litellm.types.utils import (
+    CostBreakdown,
+    DeploymentCharge,
+    ModelResponse,
+    ModelResponseStream,
+    Usage,
+    deployment_charges,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
@@ -1037,6 +1044,7 @@ def _price_cut_partial(cut_stream: CustomStreamWrapper, partial_response: object
     inherited_usage: Final = details.get("continued_partial_usage")
     inherited_cost: Final = details.get("continued_partial_cost")
     inherited_failure_logged_cost: Final = details.get("continued_partial_failure_logged_cost")
+    inherited_charges: Final = details.get("continued_partial_unlogged_charges")
     inherited_id: Final = details.get("continued_response_id")
     priced_partial: Final = partial_response.model_copy(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # a ModelResponse
         update={"model": cut_stream.model} if cut_stream.model else {}  # pyright: ignore[reportUnknownMemberType]  # untyped attribute
@@ -1052,7 +1060,19 @@ def _price_cut_partial(cut_stream: CustomStreamWrapper, partial_response: object
         response_cost=cut_cost + (inherited_cost if isinstance(inherited_cost, float) else 0.0),
         failure_logged_cost=(cut_cost if cut_stream.failure_logged_to_every_callback else 0.0)
         + (inherited_failure_logged_cost if isinstance(inherited_failure_logged_cost, float) else 0.0),
+        unlogged_charges=(() if cut_stream.failure_logged_to_every_callback else (_charge_to(cut_logging, cut_cost),))
+        + deployment_charges(inherited_charges),
         response_id=inherited_id if isinstance(inherited_id, str) else str(getattr(partial_response, "id", "")),
+    )
+
+
+def _charge_to(cut_logging: "LiteLLMLogging", cost: float) -> DeploymentCharge:
+    provider: Final = cut_logging.model_call_details.get("custom_llm_provider")
+    return DeploymentCharge(
+        custom_llm_provider=provider if isinstance(provider, str) else None,
+        model_id=cut_logging.get_router_model_id() or "",
+        model_group=cut_logging.routed_model_group(),
+        cost=cost,
     )
 
 
@@ -1067,6 +1087,7 @@ def _carry_partial_spend_to_fallback(fallback_response: object, cut_partial: "Co
         usage=cut_partial.usage,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # a Usage
         response_cost=cut_partial.response_cost,
         failure_logged_cost=cut_partial.failure_logged_cost,
+        unlogged_charges=cut_partial.unlogged_charges,
         response_id=cut_partial.response_id,
     )
 

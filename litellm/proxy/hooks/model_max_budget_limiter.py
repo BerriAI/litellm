@@ -46,10 +46,15 @@ from litellm.proxy.hooks.model_budget_shared_windows import (
 from litellm.router_strategy.budget_limiter import (
     RouterBudgetLimiting,
     budget_window_seconds,
-    cost_left_after_failed_attempts,
+    cost_and_cut_partials,
 )
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import BudgetConfig, LiteLLMRealtimeStreamLoggingObject, LlmProviders, StandardLoggingPayload
+from litellm.types.utils import (
+    BudgetConfig,
+    LiteLLMRealtimeStreamLoggingObject,
+    LlmProviders,
+    StandardLoggingPayload,
+)
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -1403,7 +1408,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         if model is None:
             return
 
-        response_cost: Final = cost_left_after_failed_attempts(kwargs, standard_logging_payload.get("response_cost", 0))
+        response_cost, cut_partials = cost_and_cut_partials(kwargs, standard_logging_payload.get("response_cost", 0))
         key_model_max_budget: Final = _metadata.get("user_api_key_model_max_budget")
         team_member_user_id: Final = _metadata_string_value(
             payload_metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
@@ -1488,8 +1493,17 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
         )
         charges: Final = (
-            ((model,), max(response_cost - sum(cost for _, cost in delegated_costs), 0.0)),
+            (
+                (model,),
+                max(
+                    response_cost
+                    - sum(cost for _, cost in delegated_costs)
+                    - sum(charge.cost for charge in cut_partials),
+                    0.0,
+                ),
+            ),
             *((budget_names_of(delegated_model), cost) for delegated_model, cost in delegated_costs),
+            *(((charge.model_group or model,), charge.cost) for charge in cut_partials),
         )
 
         def _counters(budget_names: tuple[str, ...]) -> tuple[tuple[Litellm_EntityType, str, ResolvedModelBudget], ...]:

@@ -874,10 +874,12 @@ class _ServedCost(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.cost: float | None = None
+        self.continued_partial_cost: object = None
         self.logged: Final = asyncio.Event()
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
         self.cost = kwargs["standard_logging_object"]["response_cost"]
+        self.continued_partial_cost = kwargs.get("continued_partial_cost")
         self.logged.set()
 
 
@@ -1019,7 +1021,7 @@ def _continued_answer(request: httpx.Request) -> httpx.Response:
     ((_cut_stream,), (_overloaded, _cut_stream)),
     ids=("cut-on-the-first-attempt", "cut-on-the-retry-after-a-failure"),
 )
-async def test_a_continuation_counts_the_cut_partial_toward_router_budgets_once(
+async def test_a_continuation_charges_the_cut_partial_to_the_deployment_that_served_it(
     disable_budget_sync, monkeypatch, primary_answers
 ):
     monkeypatch.setattr(litellm, "callbacks", [])
@@ -1032,7 +1034,10 @@ async def test_a_continuation_counts_the_cut_partial_toward_router_budgets_once(
                     "model": "openai/gpt-4o-mini",
                     "api_key": "test-key",
                     "api_base": "https://primary.invalid/v1",
+                    "max_budget": 100,
+                    "budget_duration": "1d",
                 },
+                "model_info": {"id": "primary-deployment"},
             },
             {
                 "model_name": "prefill",
@@ -1040,7 +1045,10 @@ async def test_a_continuation_counts_the_cut_partial_toward_router_budgets_once(
                     "model": "deepseek/deepseek-v4-flash",
                     "api_key": "test-key",
                     "api_base": "https://prefill.invalid/v1",
+                    "max_budget": 100,
+                    "budget_duration": "1d",
                 },
+                "model_info": {"id": "prefill-deployment"},
             },
         ],
         fallbacks=[{"primary": ["prefill"]}],
@@ -1075,12 +1083,15 @@ async def test_a_continuation_counts_the_cut_partial_toward_router_budgets_once(
         text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in response])
         await asyncio.wait_for(served.logged.wait(), 10)
 
-    counted: Final = await limiter._get_current_provider_spend("openai") + await limiter._get_current_provider_spend(
-        "deepseek"
-    )
+    partial: Final = served.continued_partial_cost
     assert text == "Once upon a time."
-    assert served.cost is not None and served.cost > 0
-    assert counted == pytest.approx(served.cost)
+    assert served.cost is not None and isinstance(partial, float) and 0 < partial < served.cost
+    assert await limiter._get_current_provider_spend("openai") == pytest.approx(partial)
+    assert await limiter._get_current_provider_spend("deepseek") == pytest.approx(served.cost - partial)
+    assert await limiter.dual_cache.async_get_cache("deployment_spend:primary-deployment:1d") == pytest.approx(partial)
+    assert await limiter.dual_cache.async_get_cache("deployment_spend:prefill-deployment:1d") == pytest.approx(
+        served.cost - partial
+    )
 
 
 def _anthropic_event(event: str, data: Mapping[str, object]) -> str:
