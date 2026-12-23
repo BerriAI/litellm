@@ -21,7 +21,7 @@ use crate::{
         common_utils::{API_KEY_PLACEMENT, existing_betas, strip_trailing_slashes},
         messages::transformation::{
             ANTHROPIC_MESSAGES_CONFIG, drop_sampling_params_removed_by_requested_version,
-            update_headers_with_safeguards_beta,
+            update_headers_with_safeguards_beta, without_unserved_resumption,
         },
     },
     azure_ai::common_utils::{
@@ -235,6 +235,7 @@ impl MessagesDialect for AzureAiMessagesConfig {
             context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::AzureAi,
         );
+        let request = without_unserved_resumption(request, BetaProvider::AzureAi);
         let request = normalize_system_role_messages(
             request,
             context

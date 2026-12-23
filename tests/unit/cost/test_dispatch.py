@@ -1,15 +1,18 @@
-import json
 import asyncio
 import base64
-import io
-import math
 import datetime
+import io
+import json
+import math
+import os
+import threading
 import time
 import wave
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal, NoReturn, cast
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -19,37 +22,38 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import TranscriptionResponse, model_cost
-from litellm.constants import REALTIME_METERED_USAGE_KEY, REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY, ZOOM_AI_BYOL_LLM_KEY
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
-from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
-from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
-from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
+from litellm.constants import REALTIME_METERED_USAGE_KEY, REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY, ZOOM_AI_BYOL_LLM_KEY
 from litellm.cost.batch.calculator import batch_cost_calculator
-from litellm.cost.entry import completion_cost
-from litellm.cost.image.dispatch import CostCalculatorUtils
+from litellm.cost.chat.providers.fireworks_ai import get_base_model_for_pricing
+from litellm.cost.chat.providers.together_ai import get_model_params_and_category
 from litellm.cost.dispatch import cost_per_token
-from litellm.cost.realtime.calculator import handle_realtime_stream_cost_calculation
-from litellm.cost.entry import response_cost_calculator
+from litellm.cost.entry import completion_cost, response_cost_calculator
+from litellm.cost.image.dispatch import CostCalculatorUtils
+from litellm.cost.realtime.calculator import (
+    BaseTokenUsageProcessor,
+    RealtimeAPITokenUsageProcessor,
+    ResponsesWebSocketTokenUsageProcessor,
+    handle_realtime_stream_cost_calculation,
+)
 from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
     set_fallback_generalizations,
 )
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.llm_response_utils.response_metadata import update_response_metadata
-from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_model
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     convert_to_model_response_object,
 )
+from litellm.litellm_core_utils.llm_response_utils.response_metadata import update_response_metadata
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.model_cost_table import publish, published
+from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_model
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
-from litellm.cost.chat.providers.fireworks_ai import get_base_model_for_pricing
-from litellm.cost.chat.providers.together_ai import get_model_params_and_category
 from litellm.llms.xai.common_utils import USD_TICKS_PER_DOLLAR
 from litellm.proxy.common_request_processing import cost_headers, stream_response_cost_header_value
 from litellm.types.agents import LiteLLMSendMessageResponse
@@ -66,6 +70,7 @@ from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CallTypes,
+    CallTypesLiteral,
     Choices,
     CompletionTokensDetailsWrapper,
     CostPerToken,
@@ -86,10 +91,6 @@ from litellm.types.utils import (
 )
 from litellm.types.videos.main import VideoObject
 from litellm.utils import cached_get_model_info_helper, supports_prompt_caching
-from litellm.litellm_core_utils.model_cost_table import publish
-import os
-import threading
-from unittest.mock import MagicMock, patch
 
 
 class ResponseCostCapture(CustomLogger):
@@ -3939,6 +3940,164 @@ def test_speech_on_a_deployment_with_only_a_per_second_price_bills_the_same_when
     assert billed == pytest.approx(billed_under_its_own_id)
 
 
+@pytest.mark.parametrize(
+    ("model", "id_naming_another_catalog_model"),
+    (("tts-1", "tts-1-hd"), ("tts-1-hd", "tts-1"), ("tts-1-hd", "gpt-4o")),
+)
+@pytest.mark.parametrize("per_second_price", ("output_cost_per_second", "input_cost_per_second"))
+def test_speech_on_a_deployment_with_only_a_per_second_price_bills_its_own_model_when_its_id_names_another(
+    monkeypatch: pytest.MonkeyPatch, model: str, id_naming_another_catalog_model: str, per_second_price: str
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    billed_under_its_own_id: Final = _speech_cost_on_a_deployment_with_id(
+        "an-id-of-its-own", model, {per_second_price: 0.5}
+    )
+
+    billed: Final = _speech_cost_on_a_deployment_with_id(
+        id_naming_another_catalog_model, model, {per_second_price: 0.5}
+    )
+
+    assert billed > 0
+    assert billed == pytest.approx(billed_under_its_own_id)
+
+
+def _thousand_character_speech_cost(
+    *, provider: str, model: str, deployment_id: str, base_model: str | None, prices: Mapping[str, float]
+) -> float:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-speech-deployment",
+                "litellm_params": {
+                    "model": f"{provider}/{model}",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://example.invalid",
+                    "api_version": "2024-02-01",
+                    **prices,
+                },
+                "model_info": {"id": deployment_id, **({"base_model": base_model} if base_model else {})},
+            }
+        ]
+    )
+    return completion_cost(
+        completion_response=None,
+        model=model,
+        custom_llm_provider=provider,
+        call_type="aspeech",
+        prompt="a" * 1000,
+        custom_pricing=True,
+        router_model_id=deployment_id,
+        base_model=base_model,
+    )
+
+
+_PRICES_SPEECH_IS_NOT_BILLED_BY: Final = (
+    {"input_cost_per_second": 0.001},
+    {"output_cost_per_second": 0.5},
+    {"output_cost_per_character": 0.002},
+)
+
+
+def _catalog_cost_of_a_thousand_characters(catalog_model: str) -> float:
+    return 1000 * litellm.model_cost[catalog_model]["input_cost_per_character"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "deployment_id", "base_model", "catalog_model_billed"),
+    (
+        ("azure", "my-tts", "azure/tts-1", "azure/tts-1", "azure/tts-1"),
+        ("azure", "my-tts", "tts-1", "azure/tts-1", "azure/tts-1"),
+        ("azure", "my-tts", "a-uuid-like-id", "azure/tts-1", "azure/tts-1"),
+        ("azure", "my-tts", "my-tts", "azure/tts-1", "azure/tts-1"),
+        ("azure", "my-tts", "azure/tts-1", "azure/tts-1-hd", "azure/tts-1-hd"),
+        ("openai", "my-custom-tts", "tts-1-hd", "tts-1", "tts-1"),
+        ("openai", "my-custom-tts", "a-uuid-like-id", "tts-1-hd", "tts-1-hd"),
+        ("openai", "tts-1", "a-uuid-like-id", "tts-1-hd", "tts-1-hd"),
+    ),
+)
+@pytest.mark.parametrize("prices", _PRICES_SPEECH_IS_NOT_BILLED_BY)
+def test_speech_on_a_deployment_that_sets_no_speech_price_bills_its_declared_base_model(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model: str,
+    deployment_id: str,
+    base_model: str,
+    catalog_model_billed: str,
+    prices: Mapping[str, float],
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    expected: Final = _catalog_cost_of_a_thousand_characters(catalog_model_billed)
+
+    billed: Final = _thousand_character_speech_cost(
+        provider=provider, model=model, deployment_id=deployment_id, base_model=base_model, prices=prices
+    )
+
+    assert billed == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "id_naming_a_catalog_model", "base_model", "catalog_model_billed"),
+    (
+        ("azure", "my-tts", "azure/tts-1", None, "azure/tts-1"),
+        ("azure", "my-tts", "azure/tts-1-hd", None, "azure/tts-1-hd"),
+        ("azure", "my-tts", "azure/tts-1", "not-in-the-catalog", "azure/tts-1"),
+        ("openai", "my-custom-tts", "tts-1-hd", None, "tts-1-hd"),
+    ),
+)
+@pytest.mark.parametrize("prices", _PRICES_SPEECH_IS_NOT_BILLED_BY)
+def test_speech_on_an_off_catalog_model_with_no_priced_base_model_bills_the_catalog_model_its_id_names(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model: str,
+    id_naming_a_catalog_model: str,
+    base_model: str | None,
+    catalog_model_billed: str,
+    prices: Mapping[str, float],
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    expected: Final = _catalog_cost_of_a_thousand_characters(catalog_model_billed)
+
+    billed: Final = _thousand_character_speech_cost(
+        provider=provider, model=model, deployment_id=id_naming_a_catalog_model, base_model=base_model, prices=prices
+    )
+
+    assert billed == pytest.approx(expected)
+
+
+def test_speech_on_an_off_catalog_model_bills_the_character_price_its_deployment_sets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+
+    billed: Final = _thousand_character_speech_cost(
+        provider="azure",
+        model="my-tts",
+        deployment_id="azure/tts-1",
+        base_model="azure/tts-1-hd",
+        prices={"input_cost_per_character": 0.001},
+    )
+
+    assert billed == pytest.approx(1000 * 0.001)
+
+
+@pytest.mark.parametrize("id_naming_a_catalog_model", ("tts-1", "tts-1-hd"))
+@pytest.mark.parametrize("per_second_price", ("output_cost_per_second", "input_cost_per_second"))
+def test_speech_on_a_per_second_only_deployment_missing_from_the_catalog_bills_the_catalog_model_its_id_names(
+    monkeypatch: pytest.MonkeyPatch, id_naming_a_catalog_model: str, per_second_price: str
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    billed_as_the_catalog_model: Final = _speech_cost_on_a_deployment_with_id(
+        "an-id-of-its-own", id_naming_a_catalog_model, {per_second_price: 0.5}
+    )
+
+    billed: Final = _speech_cost_on_a_deployment_with_id(
+        id_naming_a_catalog_model, "a-deployment-name-missing-from-the-catalog", {per_second_price: 0.5}
+    )
+
+    assert billed > 0
+    assert billed == pytest.approx(billed_as_the_catalog_model)
+
+
 def _groq_whisper_clip_cost_on_a_deployment_with_id(deployment_id: str, seconds: float) -> float:
     litellm.Router(
         model_list=[
@@ -6440,6 +6599,169 @@ def test_anthropic_us_data_residency_uplift_on_claude_4_6_and_later_models(_loca
     assert geo_completion_cost == pytest.approx(base_completion_cost * 1.1)
 
 
+_WINDOWED_ROW: Final = MappingProxyType(
+    {
+        "litellm_provider": "openai",
+        "mode": "responses",
+        "input_cost_per_token": 4e-6,
+        "cache_read_input_token_cost": 1e-6,
+        "cache_creation_input_token_cost": 5e-6,
+        "output_cost_per_token": 8e-6,
+        "input_cost_per_token_priority": 8e-6,
+        "cache_read_input_token_cost_priority": 2e-6,
+        "cache_creation_input_token_cost_priority": 10e-6,
+        "output_cost_per_token_priority": 16e-6,
+        "background_completion_window_discount_multiplier_2h": 0.75,
+        "background_completion_window_discount_multiplier_8h": 0.5,
+        "regional_processing_uplift_multiplier_eu": 1.5,
+    }
+)
+_WINDOWED_STANDARD_COST: Final = 1_000 * 4e-6 + 2_000 * 1e-6 + 3_000 * 5e-6 + 500 * 8e-6
+
+
+def _windowed_responses_cost(
+    optional_params: Mapping[str, object],
+    data_residency: str | None = None,
+    call_type: CallTypesLiteral | None = "aresponses",
+    background: bool = True,
+) -> float:
+    return completion_cost(
+        completion_response=ResponsesAPIResponse(
+            id="resp_windowed",
+            object="response",
+            status="completed",
+            created_at=1,
+            model="windowed-test",
+            output=[],
+            usage=ResponseAPIUsage(
+                input_tokens=6_000,
+                input_tokens_details={"cached_tokens": 2_000, "cache_write_tokens": 3_000},
+                output_tokens=500,
+                output_tokens_details={"reasoning_tokens": 200},
+                total_tokens=6_500,
+            ),
+        ),
+        model="openai/windowed-test",
+        custom_llm_provider="openai",
+        call_type=call_type,
+        optional_params={**({"background": True} if background else {}), **optional_params},
+        data_residency=data_residency,
+    )
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "expected_factor"),
+    [
+        pytest.param({"background_options": {"completion_window": "2h"}}, 0.75, id="2h"),
+        pytest.param({"background_options": {"completion_window": "8h"}}, 0.5, id="8h"),
+        pytest.param(
+            {"background_options": {"completion_window": "2h"}, "service_tier": "default"},
+            0.75,
+            id="2h_default_tier",
+        ),
+        pytest.param({"extra_body": {"background_options": {"completion_window": "8h"}}}, 0.5, id="8h_in_extra_body"),
+        pytest.param(
+            {
+                "background": False,
+                "extra_body": {"background": True, "background_options": {"completion_window": "8h"}},
+            },
+            0.5,
+            id="background_in_extra_body",
+        ),
+        pytest.param(
+            {
+                "background_options": {"completion_window": "8h"},
+                "extra_body": {"background_options": {"completion_window": "soonest"}},
+            },
+            1.0,
+            id="extra_body_soonest_replaces_top_level_8h",
+        ),
+        pytest.param(
+            {"background_options": {"completion_window": "8h"}, "extra_body": {"background_options": {}}},
+            1.0,
+            id="empty_extra_body_options_replace_top_level_8h",
+        ),
+        pytest.param({"background_options": {"completion_window": "soonest"}}, 1.0, id="soonest"),
+        pytest.param({"background_options": {"completion_window": "24h"}}, 1.0, id="unknown_window"),
+        pytest.param({"background_options": {"continuation_id": "bgc_1"}}, 1.0, id="options_without_a_window"),
+        pytest.param({"background_options": None}, 1.0, id="null_options"),
+        pytest.param({}, 1.0, id="no_options"),
+        pytest.param(
+            {"background_options": {"completion_window": "8h"}, "service_tier": "priority"},
+            2.0,
+            id="8h_priority_tier_is_not_discounted",
+        ),
+    ],
+)
+def test_openai_background_completion_window_discounts_every_token_rate_on_standard_processing(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    optional_params: Mapping[str, object],
+    expected_factor: float,
+) -> None:
+    """A background Responses call is billed below Standard by the window its create request named, on input, cache
+    read, cache write, and output (reasoning included) alike, and only on Standard processing. The row here has its
+    own rates, where priority is twice Standard, so the factor is the only thing that moves."""
+    monkeypatch.setitem(litellm.model_cost, "openai/windowed-test", dict(_WINDOWED_ROW))
+
+    assert _windowed_responses_cost(optional_params) == pytest.approx(_WINDOWED_STANDARD_COST * expected_factor)
+
+
+def test_a_background_responses_call_priced_without_a_call_type_keeps_its_completion_window_discount(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "openai/windowed-test", dict(_WINDOWED_ROW))
+
+    cost: Final = _windowed_responses_cost({"background_options": {"completion_window": "8h"}}, call_type=None)
+
+    assert cost == pytest.approx(_WINDOWED_STANDARD_COST * 0.5)
+
+
+def test_openai_background_completion_window_discount_compounds_with_the_regional_uplift(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "openai/windowed-test", dict(_WINDOWED_ROW))
+
+    cost: Final = _windowed_responses_cost({"background_options": {"completion_window": "8h"}}, data_residency="eu")
+
+    assert cost == pytest.approx(_WINDOWED_STANDARD_COST * 0.5 * 1.5)
+
+
+def test_a_row_without_completion_window_discounts_bills_a_windowed_call_at_standard(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/windowed-test",
+        {field: rate for field, rate in _WINDOWED_ROW.items() if not field.startswith("background_")},
+    )
+
+    cost: Final = _windowed_responses_cost({"background_options": {"completion_window": "8h"}})
+
+    assert cost == pytest.approx(_WINDOWED_STANDARD_COST)
+
+
+@pytest.mark.parametrize(
+    ("call_type", "background"),
+    [
+        pytest.param("aresponses", False, id="foreground_create"),
+        pytest.param("acompact_responses", True, id="compact"),
+    ],
+)
+def test_a_completion_window_only_discounts_a_call_the_provider_ran_in_the_background(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, call_type: CallTypesLiteral, background: bool
+) -> None:
+    """A caller can name a window on a call the provider never runs in the background, and that call is billed at
+    Standard, so naming one cannot lower the spend a key is charged."""
+    monkeypatch.setitem(litellm.model_cost, "openai/windowed-test", dict(_WINDOWED_ROW))
+
+    cost: Final = _windowed_responses_cost(
+        {"background_options": {"completion_window": "8h"}}, call_type=call_type, background=background
+    )
+
+    assert cost == pytest.approx(_WINDOWED_STANDARD_COST)
+
+
 def test_gemini_cache_tokens_details_no_negative_values():
     """Ensure issue #18750 cache details remain non-negative after cost parsing."""
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
@@ -6943,6 +7265,10 @@ def test_completion_cost_logs_cache_and_reasoning_breakdown_for_custom_pricing()
     assert logging_obj.cost_breakdown["cache_read_cost"] == pytest.approx(800 * 1e-7)
     assert logging_obj.cost_breakdown["cache_creation_cost"] == pytest.approx(100 * 1.25e-6)
     assert logging_obj.cost_breakdown["reasoning_cost"] == pytest.approx(200 * 2e-6)
+    assert logging_obj.cost_breakdown["input_cost"] == pytest.approx(100 * 1e-6 + 800 * 1e-7 + 100 * 1.25e-6), (
+        "input_cost carries the cache read and cache write costs, so adding them to it double counts"
+    )
+    assert logging_obj.cost_breakdown["input_cost"] + logging_obj.cost_breakdown["output_cost"] == pytest.approx(total)
     assert total == pytest.approx(100 * 1e-6 + 800 * 1e-7 + 100 * 1.25e-6 + 500 * 2e-6)
 
 
@@ -12885,7 +13211,7 @@ def test_completion_cost_model_response_cost(response_model, custom_llm_provider
 
 def test_select_model_name_for_cost_calc():
     from litellm.cost.shared.model_resolution import select_model_name_for_cost_calc
-    from litellm.types.utils import ModelResponse, Choices, Usage, Message
+    from litellm.types.utils import Choices, Message, ModelResponse, Usage
 
     args = {
         "model": "Mistral-large-nmefg",
@@ -17443,3 +17769,43 @@ def test_claude_subscription_prices_cached_input_once() -> None:
         cache_creation_input_tokens=8,
         custom_cost_per_token={"input_cost_per_token": 0.001, "output_cost_per_token": 0.001},
     ) == pytest.approx((1.517, 0.011))
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-sonnet-5-6"])
+def test_anthropic_google_cloud_claude_5_6_is_priced_at_the_anthropic_rate(
+    _local_model_cost_map: None, model: str
+) -> None:
+    from litellm.types.utils import Usage
+
+    usage: Final = Usage(prompt_tokens=10_000, completion_tokens=500, total_tokens=10_500)
+
+    google_cloud_cost: Final = litellm.cost_per_token(
+        model=model, custom_llm_provider="anthropic_google_cloud", usage_object=usage
+    )
+
+    assert sum(google_cloud_cost) > 0
+    assert google_cloud_cost == pytest.approx(
+        litellm.cost_per_token(model=model, custom_llm_provider="anthropic", usage_object=usage)
+    )
+
+
+def test_anthropic_google_cloud_claude_opus_5_6_fast_mode_is_priced_like_opus_5_5_fast_mode(
+    _local_model_cost_map: None,
+) -> None:
+    from litellm.types.utils import Usage
+
+    standard_usage: Final = Usage(prompt_tokens=10_000, completion_tokens=500, total_tokens=10_500)
+    fast_usage: Final = Usage(prompt_tokens=10_000, completion_tokens=500, total_tokens=10_500)
+    fast_usage.speed = "fast"
+
+    def _cost(model: str, usage: Usage) -> float:
+        return sum(
+            litellm.cost_per_token(model=model, custom_llm_provider="anthropic_google_cloud", usage_object=usage)
+        )
+
+    fast_premium: Final = _cost("claude-opus-5-6", fast_usage) / _cost("claude-opus-5-6", standard_usage)
+
+    assert fast_premium > 1
+    assert fast_premium == pytest.approx(
+        _cost("claude-opus-5-5", fast_usage) / _cost("claude-opus-5-5", standard_usage)
+    )

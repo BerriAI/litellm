@@ -164,6 +164,13 @@ def _cached_credential_chain_token_provider() -> Callable[[], str]:
     )
 
 
+def _read_refresh_failure(refresh: asyncio.Task[None]) -> None:
+    """Every caller may have stopped waiting by the time a refresh fails, and a failure nobody reads is reported by
+    asyncio as `Task exception was never retrieved`"""
+    if not refresh.cancelled():
+        _ = refresh.exception()
+
+
 class AzureBlobStorageLogger(CustomBatchLogger):
     preserve_events_added_during_flush = True
 
@@ -487,6 +494,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         if running is not None and not running.done():
             return running
         started: Final = asyncio.create_task(self._refresh_azure_ad_token())
+        started.add_done_callback(_read_refresh_failure)
         self._token_refresh = started
         return started
 

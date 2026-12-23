@@ -17,7 +17,7 @@
           "Bearer <api-key>"
         ],
         "content-length": [
-          "283"
+          "217"
         ],
         "content-type": [
           "application/json"
@@ -44,10 +44,6 @@
         ],
         "max_tokens": 16,
         "system": [
-          {
-            "type": "text",
-            "text": "x-anthropic-billing-header: cc_version=1"
-          },
           {
             "type": "text",
             "text": "be terse"

@@ -3,12 +3,13 @@ import asyncio
 import json
 import os
 import queue
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
+import httpx2
 import pytest
 from fastapi import HTTPException
 from mcp.types import CallToolResult, ListToolsResult, TextContent
@@ -1773,6 +1774,7 @@ async def test_get_tools_for_single_server():
             proxy_logging_obj=ANY,
             record_listing=False,
             use_tool_list_cache=True,
+            register_tool_names=True,
         )
 
         # Verify the result
@@ -2567,7 +2569,7 @@ async def test_mcp_server_manager_with_access_groups_integration(config_only_mcp
         allowed_servers = await test_manager.get_allowed_mcp_servers(user_auth)
 
         # Should only get servers user has access to
-        assert len(allowed_servers) >= 0  # At least verify no errors
+        assert set(allowed_servers) == {"staff-server-id", "ops-server-id"}
         mock_get_allowed.assert_called_once_with(user_auth)
 
 
@@ -2938,6 +2940,66 @@ def _docs_server(auth_type: str, legacy_client_credentials: bool = False) -> MCP
         ("/mcp/docs", "tools/list", "cursor-before-method", ["docs"], _docs_server("oauth_delegate"), "holds"),
         ("/mcp/docs", "tools/call", "cursor-after-method", ["docs"], _docs_server("oauth_delegate"), "holds"),
         ("/mcp/docs", "ping", "duplicate-method", ["docs"], _docs_server("oauth_delegate"), "none"),
+        ("/mcp/docs", "tools/call", "plain", ["docs"], _docs_server("oauth_delegate"), "releases"),
+        (
+            "/mcp/docs",
+            "tools/call",
+            "plain",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"required_scopes": ["read"]}),
+            "waits",
+        ),
+        (
+            "/mcp/docs",
+            "tools/call",
+            "plain",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"required_scopes": ["read"], "spec_path": "/api.json"}),
+            "releases",
+        ),
+        ("/mcp/docs", "prompts/get", "plain", ["docs"], _docs_server("oauth_delegate"), "releases"),
+        ("/mcp/docs", "resources/read", "plain", ["docs"], _docs_server("true_passthrough"), "releases"),
+        (
+            "/mcp/docs",
+            "resources/read",
+            "plain",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"required_scopes": ["read"]}),
+            "releases",
+        ),
+        (
+            "/mcp/docs",
+            "prompts/get",
+            "cursor-after-method",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"required_scopes": ["read"]}),
+            "releases",
+        ),
+        (
+            "/mcp/docs",
+            "prompts/get",
+            "cursor-before-method",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"required_scopes": ["read"]}),
+            "waits",
+        ),
+        (
+            "/mcp/docs",
+            "prompts/get",
+            "plain",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"transport": MCPTransport.stdio}),
+            "none",
+        ),
+        (
+            "/mcp/docs",
+            "resources/read",
+            "plain",
+            ["docs"],
+            _docs_server("oauth_delegate").model_copy(update={"spec_path": "/api.json"}),
+            "none",
+        ),
+        ("/mcp/docs", "resources/subscribe", "plain", ["docs"], _docs_server("oauth_delegate"), "none"),
     ],
 )
 async def test_mcp_routing_holds_a_single_servers_listing_response_for_a_reauth_challenge(
@@ -2956,6 +3018,11 @@ async def test_mcp_routing_holds_a_single_servers_listing_response_for_a_reauth_
     async def gate_kind(gate: object) -> str:
         if not isinstance(gate, OAuthScopeResponse):
             return "none"
+        if expected in ("releases", "waits"):
+            start: Final = asyncio.create_task(gate({"type": "http.response.start", "status": 200, "headers": []}))
+            done, _ = await asyncio.wait([start], timeout=0.5)
+            start.cancel()
+            return "releases" if done else "waits"
         gate.deny_reauth()
         if gate.pending:
             return "holds"
@@ -2993,6 +3060,9 @@ async def test_mcp_routing_holds_a_single_servers_listing_response_for_a_reauth_
         held.put(handled_scope.get(SCOPE_RESPONSE_KEY))
 
     with (
+        patch(  # test-quality-ok: the hold is a module constant; shortened so the test need not wait it out
+            "litellm.proxy.mcp_server.server.FORWARDED_TOKEN_HOLD_SECONDS", 0.01
+        ),
         patch(  # test-quality-ok: the ASGI handler reads auth from a module-level helper; the suite's only seam
             "litellm.proxy.mcp_server.server.extract_mcp_auth_context",
             new_callable=AsyncMock,
@@ -3273,6 +3343,184 @@ async def test_gateway_initialize_never_serves_a_profile_caller_the_instructions
     served: Final = await _gateway_initialize_instructions("bots")
 
     assert (cached_by_a_default_caller, served) == ("instructions for default_credential", None)
+
+
+def _bearer(credential: str) -> str:
+    return " ".join(("Bearer", credential))
+
+
+def _install_a_server_forwarding_the_callers_authorization(
+    monkeypatch: pytest.MonkeyPatch, upstream: ProfileUpstream
+) -> None:
+    forwards_caller_authorization: Final = plain_server().model_copy(
+        update={"auth_type": MCPAuth.none, "extra_headers": ["authorization"]}
+    )
+    install_profile_manager(monkeypatch, profile_manager(forwards_caller_authorization, upstream))
+
+
+async def _reached(upstream: ProfileUpstream) -> None:
+    while not upstream.requests:
+        await asyncio.sleep(0)
+
+
+async def _gateway_initialize_instructions_forwarding(authorization: str) -> str | None:
+    from litellm.proxy.mcp_server import server as mcp_server
+
+    caller: Final = caller_granted(None)
+    mcp_server.set_auth_context(caller, raw_headers={"authorization": authorization})
+    async with mcp_server._gateway_initialize_instructions_request_scope(caller, None, None, is_initialize=True):
+        return mcp_server.mcp_gateway_initialize_instructions.get()
+
+
+@pytest.mark.asyncio
+async def test_gateway_initialize_serves_the_instructions_of_a_server_only_the_callers_credential_can_reach(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accepted: Final = _bearer("caller-credential")
+    upstream: Final = ProfileUpstream(only_accepts=accepted)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
+
+    to_a_refused_caller: Final = await _gateway_initialize_instructions_forwarding(_bearer("stranger"))
+    to_the_next_caller: Final = await _gateway_initialize_instructions_forwarding(accepted)
+
+    assert (to_a_refused_caller, to_the_next_caller) == (None, "instructions for caller_credential")
+    assert upstream.credentials_seen() == {accepted}
+
+
+@pytest.mark.asyncio
+async def test_gateway_initialize_serves_upstream_instructions_to_callers_connecting_at_the_same_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accepted: Final = _bearer("caller-credential")
+    upstream: Final = ProfileUpstream(only_accepts=accepted)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
+
+    served: Final = await asyncio.gather(*(_gateway_initialize_instructions_forwarding(accepted) for _ in range(3)))
+
+    assert served == ["instructions for caller_credential"] * 3
+
+
+@pytest.mark.asyncio
+async def test_gateway_initialize_leaves_an_upstream_that_timed_out_alone_for_the_next_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream(times_out=True)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
+
+    await _gateway_initialize_instructions_forwarding(_bearer("caller-credential"))
+    sent_for_the_first_caller: Final = len(upstream.requests)
+    to_the_next_caller: Final = await _gateway_initialize_instructions_forwarding(_bearer("caller-credential"))
+
+    assert sent_for_the_first_caller > 0
+    assert (to_the_next_caller, len(upstream.requests)) == (None, sent_for_the_first_caller)
+
+
+@pytest.mark.asyncio
+async def test_gateway_initialize_leaves_an_upstream_that_answered_500_alone_for_the_next_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream(fails_with=500)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
+
+    await _gateway_initialize_instructions_forwarding(_bearer("caller-credential"))
+    sent_for_the_first_caller: Final = len(upstream.requests)
+    to_the_next_caller: Final = await _gateway_initialize_instructions_forwarding(_bearer("caller-credential"))
+
+    assert sent_for_the_first_caller > 0
+    assert (to_the_next_caller, len(upstream.requests)) == (None, sent_for_the_first_caller)
+
+
+@pytest.mark.asyncio
+async def test_gateway_initialize_asks_again_after_an_upstream_rate_limited_one_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream(fails_with=429)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
+
+    await _gateway_initialize_instructions_forwarding(_bearer("rate-limited-caller"))
+    sent_for_the_first_caller: Final = len(upstream.requests)
+    await _gateway_initialize_instructions_forwarding(_bearer("another-caller"))
+
+    assert len(upstream.requests) > sent_for_the_first_caller
+
+
+class _UpstreamSlowToLetGo:
+    """Opens a session, never lists its tools, and holds the request closing the session until released."""
+
+    def __init__(self, on_listing: Callable[[], None]) -> None:
+        self.listing: Final = asyncio.Event()
+        self.released: Final = asyncio.Event()
+        self._on_listing: Final = on_listing
+
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            await self.released.wait()
+            return httpx2.Response(200)
+        if request.method != "POST":
+            return httpx2.Response(405)
+        payload: Final = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        if payload["method"] != "initialize":
+            self.listing.set()
+            self._on_listing()
+            await asyncio.Event().wait()
+        return httpx2.Response(
+            200,
+            headers={"mcp-session-id": "session-1"},
+            json={
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {
+                    "protocolVersion": payload["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "tickets", "version": "1"},
+                },
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_gateway_initialize_returns_at_the_listing_deadline_while_the_upstream_is_slow_to_let_go(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listing_deadline: Final = 3600.0
+    loop: Final = asyncio.get_running_loop()
+    loop_time: Final = loop.time
+    upstream: Final = _UpstreamSlowToLetGo(
+        on_listing=lambda: monkeypatch.setattr(loop, "time", lambda: loop_time() + listing_deadline)
+    )
+    forwards_caller_authorization: Final = plain_server().model_copy(
+        update={"auth_type": MCPAuth.none, "extra_headers": ["authorization"]}
+    )
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
+    manager.config_mcp_servers = {forwards_caller_authorization.server_id: forwards_caller_authorization}
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.MCP_HEALTH_CHECK_TIMEOUT", listing_deadline)
+
+    initialize: Final = asyncio.create_task(_gateway_initialize_instructions_forwarding(_bearer("caller-credential")))
+    await asyncio.wait_for(upstream.listing.wait(), timeout=5)
+    returned, _ = await asyncio.wait({initialize}, timeout=5)
+    upstream.released.set()
+
+    assert returned == {initialize}, "initialize waited for the upstream to close a listing that had timed out"
+    assert await initialize is None
+
+
+@pytest.mark.asyncio
+async def test_gateway_initialize_serves_upstream_instructions_to_a_caller_waiting_on_one_that_disconnects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accepted: Final = _bearer("caller-credential")
+    upstream: Final = ProfileUpstream(only_accepts=accepted)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
+
+    disconnecting: Final = asyncio.create_task(_gateway_initialize_instructions_forwarding(accepted))
+    waiting: Final = asyncio.create_task(_gateway_initialize_instructions_forwarding(accepted))
+    await asyncio.wait_for(_reached(upstream), timeout=5)
+    disconnecting.cancel()
+
+    assert await waiting == "instructions for caller_credential"
 
 
 def _oauth_scope() -> dict[str, object]:
