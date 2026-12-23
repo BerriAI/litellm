@@ -63,6 +63,27 @@ it("keeps the dashboard and reports Aria unavailable when its chunk fails to loa
   expect(screen.getByText("Dashboard navigation")).toBeInTheDocument();
 });
 
+it("requests the Aria chunk once when it fails for a session that became ready after mount", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const load = vi.fn(() => Promise.reject(new Error("ChunkLoadError")));
+  chunk.load = load;
+  auth.userId = "";
+  vi.resetModules();
+  const failing = await import("./LiteAdmin");
+  const frame = () => (
+    <failing.LiteAdminFrame>
+      <failing.LiteAdminPage />
+    </failing.LiteAdminFrame>
+  );
+  const { rerender } = render(frame());
+
+  auth.userId = "admin";
+  rerender(frame());
+
+  expect(await screen.findByRole("alert")).toBeInTheDocument();
+  expect(load).toHaveBeenCalledTimes(1);
+});
+
 it("loads Aria again when the page is reopened after a failed chunk load", async () => {
   vi.spyOn(console, "error").mockImplementation(() => undefined);
   chunk.load = () => Promise.reject(new Error("ChunkLoadError"));

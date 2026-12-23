@@ -131,9 +131,13 @@ export function LiteAdminFrame({ children }: { children: ReactNode }) {
   }, []);
   const [openedSession, setOpenedSession] = useState(sessionKey);
   if (openedSession !== sessionKey) {
+    const requested = openedSession !== null && started;
     setOpenedSession(sessionKey);
     setStarted(Boolean(pageContainer));
-    setAria((load) => (load.failed ? nextAriaLoad(load, sessionKey) : load));
+    setAria((load) => {
+      if (load.failed) return nextAriaLoad(load, sessionKey);
+      return requested ? load : { ...load, sessionKey };
+    });
   }
   useEffect(() => {
     if (sessionKey === null) return;
