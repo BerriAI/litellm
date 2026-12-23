@@ -84,7 +84,7 @@ class _StdoutAuditLogWriter:
             line: str = self._lines.get()
             try:
                 _write_stdout_line(line)
-            except (OSError, ValueError):
+            except Exception:  # noqa: BLE001  # the writer thread must outlive any write error
                 verbose_proxy_logger.exception("Failed to write audit log to stdout")
             finally:
                 self._lines.task_done()

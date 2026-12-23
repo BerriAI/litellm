@@ -725,50 +725,26 @@ async def test_stdout_audit_callback_drops_lines_once_the_queue_is_full(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", (OSError("stdout pipe closed"), TypeError("unexpected stdout failure")))
 async def test_stdout_audit_writer_logs_a_failed_write_and_keeps_writing(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception
 ):
-    writer = audit_logs_module._StdoutAuditLogWriter()
-    monkeypatch.setattr(sys, "stdout", _BrokenStdout())
-    assert writer.submit("lost\n")
-    await asyncio.to_thread(writer.join)
+    class _FailsOnceStdout(_FlushedStdout):
+        failed = False
 
-    monkeypatch.setattr(sys, "stdout", _FlushedStdout())
-    assert writer.submit("kept\n")
-    await asyncio.to_thread(writer.join)
-
-    assert sys.stdout.flushed == "kept\n"
-    assert [r.getMessage() for r in caplog.records] == ["Failed to write audit log to stdout"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
-async def test_stdout_audit_writer_restarts_after_an_unexpected_error_kills_its_thread(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    killed_threads: list[threading.Thread] = []
-    written = threading.Event()
-
-    class _CrashingStdout(_FlushedStdout):
         def write(self, text: str) -> int:
-            killed_threads.append(threading.current_thread())
-            raise TypeError("unexpected stdout failure")
-
-    class _SignallingStdout(_FlushedStdout):
-        def flush(self) -> None:
-            super().flush()
-            written.set()
+            if not self.failed:
+                self.failed = True
+                raise error
+            return super().write(text)
 
     writer = audit_logs_module._StdoutAuditLogWriter()
-    monkeypatch.setattr(sys, "stdout", _CrashingStdout())
-    assert writer.submit("lost\n")
-    await asyncio.to_thread(writer.join)
-    await asyncio.to_thread(killed_threads[0].join, 5)
-    assert not killed_threads[0].is_alive()
-
-    stdout = _SignallingStdout()
+    stdout = _FailsOnceStdout()
     monkeypatch.setattr(sys, "stdout", stdout)
-    assert writer.submit("kept\n")
 
-    assert await asyncio.to_thread(written.wait, 5)
+    assert writer.submit("lost\n")
+    assert writer.submit("kept\n")
+    await asyncio.wait_for(asyncio.to_thread(writer.join), 5)
+
     assert stdout.flushed == "kept\n"
+    assert [r.getMessage() for r in caplog.records] == ["Failed to write audit log to stdout"]
