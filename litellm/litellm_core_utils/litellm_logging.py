@@ -2080,6 +2080,7 @@ class Logging(LiteLLMLoggingBaseClass):
         logged_provider: Final = _text(self.model_call_details.get("custom_llm_provider"))
         params_provider: Final = _text(self._litellm_params_view.get("custom_llm_provider"))
         self.optional_params = optional_params
+        self.service_tier_dropped_before_sending = False
         if model is not None:
             self.model = model
         self.user = user

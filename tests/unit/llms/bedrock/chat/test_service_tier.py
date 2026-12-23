@@ -400,11 +400,7 @@ def _converse_cost(monkeypatch: pytest.MonkeyPatch, *, stream: bool, **request_p
         result: Final = litellm.stream_chunk_builder(list(response)) if stream else response
 
     assert [body.get("serviceTier") for body in sent_bodies] == [None], "the request must reach Converse with no tier"
-    return (
-        response.logging_obj.response_cost_calculator(result)
-        if stream
-        else response._hidden_params["response_cost"]
-    )
+    return response.logging_obj.response_cost_calculator(result) if stream else response._hidden_params["response_cost"]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -425,6 +421,45 @@ def test_completion_bills_a_dropped_service_tier_at_the_price_of_the_request_bed
     assert logger.logged.acquire(timeout=10) and logger.logged.acquire(timeout=10), "both calls must be logged"
     assert sorted(logger.requested_tiers, key=str) == [None, "ultrafast"], (
         "logs must still show the tier the caller asked for"
+    )
+
+
+def test_completion_bills_a_sent_service_tier_after_an_attempt_on_the_same_logging_object_dropped_one(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    sent_tiers: Final[list[object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_tiers.append(json.loads(request.content).get("serviceTier"))
+        return httpx.Response(200, json=_CONVERSE_RESPONSE_WITHOUT_TIER)
+
+    def complete(model: str, **request_params: object):
+        with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+            return litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "Hello!"}],
+                tools=[_WEATHER_TOOL],
+                api_key="test-bearer",
+                aws_region_name="us-east-1",
+                client=HTTPHandler(client=transport),
+                **request_params,
+            )
+
+    dropped_attempt: Final = complete(
+        "bedrock/global.openai.gpt-6.2-astra", service_tier="ultrafast", drop_params=True, stream=True, fake_stream=True
+    )
+    list(dropped_attempt)
+    priority_cost: Final = complete("bedrock/us.amazon.nova-2-lite-v1:0", service_tier="priority")._hidden_params[
+        "response_cost"
+    ]
+    priority_cost_on_reused_logging_object: Final = complete(
+        "bedrock/us.amazon.nova-2-lite-v1:0", service_tier="priority", litellm_logging_obj=dropped_attempt.logging_obj
+    )._hidden_params["response_cost"]
+
+    assert sent_tiers == [None, {"type": "priority"}, {"type": "priority"}]
+    assert priority_cost_on_reused_logging_object == pytest.approx(priority_cost), (
+        "a tier that reached Bedrock must be billed even when an earlier attempt dropped one"
     )
 
 
