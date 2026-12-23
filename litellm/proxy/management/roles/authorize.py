@@ -24,6 +24,7 @@ from litellm.proxy.management.roles.permissions import (
     Permission,
     known_permissions,
 )
+from litellm.proxy.management.roles.role_reads import held_roles
 from litellm.repositories.role_repository import RoleRepository
 
 # Set on requests the gateway makes for an MCP client, which never use roles.
@@ -36,9 +37,13 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
         Permission.MCP_SERVER_LIMITS_UPDATE,
         Permission.MCP_SERVER_METADATA_UPDATE,
         Permission.MCP_SUBMISSION_READ,
+        Permission.MCP_AUDIT_READ,
         Permission.MCP_TOOLSET_READ,
         Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
+        Permission.GUARDRAIL_CREATE,
+        Permission.GUARDRAIL_UPDATE,
+        Permission.GUARDRAIL_DELETE,
         Permission.GUARDRAIL_APPROVE,
     }
 )
@@ -94,7 +99,7 @@ async def permissions_from_roles(request: Request, caller: UserAPIKeyAuth) -> fr
         return frozenset()
     try:
         roles: Final = await bounded_db_lookup(
-            RoleRepository(prisma_client).held_roles(caller.user_id), name="role", tracker=_STALLS
+            held_roles(RoleRepository(prisma_client), caller.user_id), name="role", tracker=_STALLS
         )
     except Exception as exc:  # noqa: BLE001  # whatever fails, a role must not change today's answer
         if PrismaDBExceptionHandler.postgres_sqlstate(exc) in _NOT_SET_UP:

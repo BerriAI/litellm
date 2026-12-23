@@ -8,12 +8,15 @@ NON_SDK_SOURCE_DIRS: Final = frozenset(
 )
 
 IGNORE_FUNCTIONS = [
+    "_send_repairing_rejected_requests",  # _MAX_REQUEST_REPAIRS bound, one tool-id rename, one strict drop, and one thinking strip.
     "_with_turns_before_missed_lookups",  # DEFAULT_MAX_RECURSE_DEPTH bound, and each call grows the path it has read.
     "_with_original_numbers",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values keep the guardrail's decoded JSON.
+    "_anchored_opcodes",  # transcript guardrail alignment: max depth set (DEFAULT_MAX_RECURSE_DEPTH); falls back to SequenceMatcher at the cap.
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
     "_with_setting",  # depth is len(path), a literal tuple of at most four keys in zoom_ai's _ZOOM_SETTINGS.
     "check_opaque_inference_controls",  # DEFAULT_MAX_RECURSE_DEPTH bound, rejects unchecked nesting with HTTP 403.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
+    "_carries_model_access_denial",  # DEFAULT_MAX_RECURSE_DEPTH relay hops, each a strictly shorter string.
     "_without_path",  # depth is len(loc) of a ResponseAPIUsage validation error, at most its three nesting levels.
     "_usage_keeping_valid_fields",  # each call drops at least one key the usage mapping holds, so it ends once valid.
     "_ids_to_walk",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
@@ -27,6 +30,7 @@ IGNORE_FUNCTIONS = [
     "filter_schema_fields",
     "text_completion",
     "_check_for_os_environ_vars",
+    "_secret_references",  # bounded at DEFAULT_MAX_RECURSE_DEPTH, the depth _check_for_os_environ_vars resolves to.
     "clean_message",
     "unpack_defs",
     "convert_anyof_null_to_nullable",  # has a set max depth
@@ -137,6 +141,7 @@ IGNORE_FUNCTIONS = [
     "_holds_schema_lists",  # vertex batch json_schema union check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
     "_filler_skeleton",  # vertex batch json_schema filler: copies part of a schema _nests_deeper_than already capped at DEFAULT_MAX_RECURSE_DEPTH.
     "_fits_schema",  # bedrock json_schema answer check: max depth set (DEFAULT_MAX_RECURSE_DEPTH calls), plus levels, a step budget and a seen-$ref cycle guard; fits at each cap.
+    "_groups_reached_through",  # OCR fallback reach: max depth set (DEFAULT_MAX_RECURSE_DEPTH); each call adds unseen group names, so a finite config ends sooner.
     "_frozen",  # agent_snapshot: max depth set (MAX_NESTING_DEPTH=128); fails closed by raising ValueError at the cap.
 ]
 

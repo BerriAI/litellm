@@ -70,6 +70,7 @@ import anyio
 import httpx
 from anyio.to_thread import run_sync
 from openai import Stream as OpenAIStream
+from openai.types.responses import ResponseFunctionWebSearch
 
 import litellm
 import litellm.exceptions as litellm_exceptions
@@ -182,6 +183,10 @@ class StreamAttempt:
     routed: str | None = None
     refused_ids: tuple[str, ...] = ()
     provider_refused_window: bool = False
+    # The fallback targets tried on the way to this stream. A dict target can carry an api key.
+    attempted_targets: tuple[object, ...] = dataclasses.field(default=(), repr=False)
+    # The params the dict targets on the way to this stream merged into the request.
+    params: Mapping[str, object] | None = dataclasses.field(default=None, repr=False)
     slot: contextlib.ExitStack | None = None
     explain_failure: "Callable[[BaseException], tuple[str, str] | None] | None" = None
     # Set by the wrapper that reports the stream's outcome when it ends; the attempt's answer is then
@@ -197,6 +202,9 @@ class StreamAttempt:
     # The sync call's total_timeout, which still decides whether a fallback starts after the call has returned.
     total_deadline: TotalDeadline | None = None
     outcome_reported: bool = False
+    # A text-completion stream's provider error before its first chunk counts nothing, as it does when
+    # the client reads that chunk, so only the router's own first-output expiry is held against it.
+    first_read_error_counts_nothing: bool = False
     # The background recording of the stream's failure, which a same-group retry waits for so it
     # picks with the failed deployment already cooled down.
     failure_recording: "asyncio.Task[None] | None" = None
@@ -241,6 +249,8 @@ class StreamAttempt:
             "routed": self.routed,
             "refused_ids": list(self.refused_ids),
             "provider_refused_window": self.provider_refused_window,
+            "attempted_targets": list(self.attempted_targets),
+            "params": self.params,
         }
 
     def policy(self, trigger: BaseException | None = None) -> Mapping[str, object]:
@@ -371,6 +381,8 @@ class StreamAttempt:
         """The stream failed before its attempt returned it. ``_dispatch_stream_failure`` logs that in
         a task of its own, so the record reads the error as the router left it by then, with its
         routing note when no real suspension came first. The attempt checked the logging object."""
+        if self.first_read_error_counts_nothing and not is_stream_ttft_expiry(error):
+            return
         _record_in_background(
             self.core.report_stream_failure(self.failure_logged(error), self._callbacks(sync=False), sent=self.request)
         )
@@ -718,7 +730,7 @@ def _next_wake_before(
     wakes: "queue.SimpleQueue[Callable[[], None] | None]", due: FirstOutputDue
 ) -> Callable[[], None] | None:
     try:
-        return wakes.get(timeout=max(0.0, due.at - time.monotonic()))
+        return wakes.get(timeout=min(threading.TIMEOUT_MAX, max(0.0, due.at - time.monotonic())))
     except queue.Empty:
         return None
 
@@ -1825,6 +1837,7 @@ class FallbackAwareAnthropicMessagesStream:
             getattr(source_iterator, "_hidden_params", None) or {}
         )
         self._followed_source_params: object = None
+        self._opens_fallback = False
         self.client_message_id: str | None = None
 
     def note_client_message_start(self, chunk: object) -> None:
@@ -1871,10 +1884,25 @@ class FallbackAwareAnthropicMessagesStream:
 
         return partial_responses_incomplete_event_on_disconnect(self._source_iterator)
 
+    @contextlib.contextmanager
+    def opening_fallback(self) -> Generator[None]:
+        self._opens_fallback = True
+        try:
+            yield
+        finally:
+            self._opens_fallback = False
+
+    @property
+    def awaits_fallback(self) -> bool:
+        """Whether this stream failed and no fallback has answered yet, so its headers name the failed attempt."""
+        return self._opens_fallback or getattr(self._source_iterator, "awaits_fallback", False) is True
+
     def follow_source_attribution(self) -> None:
         """Mirror the source's current attribution onto this wrapper whenever the source has adopted a
         new one: a retry's or a fallback's stream carries a wrapper of its own."""
         source: Final = self._source_iterator
+        if isinstance(source, FallbackAwareAnthropicMessagesStream):
+            source.follow_source_attribution()
         if not getattr(source, "fallback_headers_adopted", False):
             return
         source_params: Final = getattr(source, "_hidden_params", None)
@@ -2443,7 +2471,8 @@ async def _anthropic_fallback_attempt(
     trigger_message: Final = trigger.message if isinstance(trigger, MidStreamFallbackError) else None
     content_seen = False  # rebind-ok: set at the fallback's first chunk past message_start and pings
     try:
-        fallback_response: Final = await attempt.fallback(trigger)
+        with wrapper.opening_fallback():
+            fallback_response: Final = await attempt.fallback(trigger)
         async for fallback_item in _anthropic_yield_recovered(fallback_response, wrapper, message_start_sent):
             content_seen = content_seen or not _is_anthropic_preamble_chunk(fallback_item)
             yield fallback_item
@@ -2708,6 +2737,10 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
     def record_relayed_reasoning(self, reasoning: str) -> None:
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
             self._billing_source.record_relayed_reasoning(reasoning)
+
+    def record_relayed_web_search_call(self, call: ResponseFunctionWebSearch) -> None:
+        if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
+            self._billing_source.record_relayed_web_search_call(call)
 
     def usage_with_missing_counts_filled(self, usage: object) -> "ResponseAPIUsage | None":
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
@@ -3564,6 +3597,7 @@ async def _open_text_completion_stream(
     def expired() -> MidStreamFallbackError:
         return _first_output_expired(attempt, first_output.seconds, source)
 
+    attempt.first_read_error_counts_nothing = True  # rebind-ok: the attempt carries how its failure is counted
     try:
         first_chunk: Final = await _aread_first_chunk(chunks, first_output.at, expired)
     except BaseException:

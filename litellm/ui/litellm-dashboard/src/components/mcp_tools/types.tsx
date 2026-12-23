@@ -1,3 +1,4 @@
+import { ApiError } from "@/lib/http/client";
 import type { ParseKeys, TFunction } from "i18next";
 
 /** A single MCP tool event emitted by the LiteLLM proxy during a Responses API turn. */
@@ -413,6 +414,7 @@ export type CallMCPToolResponse = {
 // Props for the main component
 export interface MCPToolsViewerProps {
   serverId: string;
+  managesServers?: boolean;
   accessToken: string | null;
   auth_type?: string | null;
   /** Backend OAuth2 grant; `client_credentials` marks an M2M server. */
@@ -439,9 +441,26 @@ export interface MCPToolsViewerProps {
 
 export const MCP_REACHABLE_DESCRIPTION: ParseKeys = "mcpTools.reachableDescription";
 
+/** The auth types a named account can use. */
+export const ACCOUNT_AUTH_TYPES = ["api_key", "bearer_token", "token", "basic", "authorization", "oauth2"] as const;
+export type AccountAuthType = (typeof ACCOUNT_AUTH_TYPES)[number];
+
+export interface AuthProfileView {
+  id: string;
+  auth_type: AccountAuthType;
+  oauth2_flow?: "client_credentials" | null;
+  token_url?: string | null;
+  scopes?: readonly string[] | null;
+  token_endpoint_auth_method?: "client_secret_basic" | "client_secret_post" | null;
+}
+
+/** A server read's `additional_auth`; "unreadable" when the stored set can't be parsed. */
+export type StoredAccounts = readonly AuthProfileView[] | "unreadable" | null;
+
 export interface MCPServer {
   server_id: string;
   is_config?: boolean;
+  needs_oauth_client?: string | null;
   server_name?: string | null;
   alias?: string | null;
   description?: string | null;
@@ -518,6 +537,11 @@ export interface MCPServer {
    * Stored as a list so the UI can preserve admin-entered ordering.
    */
   env_vars?: MCPEnvVar[] | null;
+
+  /** Named accounts, on a proxy admin's reads only. */
+  additional_auth?: StoredAccounts;
+  /** On the PUT that removed an account in use: the first holders still assigned to it, and how many there are. */
+  broken_assignments?: { holders: { kind: "key" | "team" | "agent"; id: string }[]; total: number } | null;
 }
 
 export function mcpServerDisplayName(server: MCPServer): string {
@@ -592,9 +616,11 @@ export interface DiscoverableMCPServer {
   self_hosted?: boolean;
   one_click?: boolean;
   oauth_client?: {
-    vendor?: string;
+    vendor: string;
+    vendor_name: string;
     setup_url: string;
     scopes: string[];
+    callback_pattern?: string;
     token_endpoint_auth_method?: string;
   };
   command?: string | null;
@@ -603,6 +629,8 @@ export interface DiscoverableMCPServer {
 }
 
 export interface DiscoverMCPServersResponse {
+  oauth_callback_url?: string;
+  proxy_base_url_configured?: boolean;
   servers: DiscoverableMCPServer[];
   categories: string[];
 }
@@ -661,3 +689,14 @@ export interface MCPServerUserCredentialListItem {
   connected_at: string | null;
   updated_at: string;
 }
+
+export const isRefusal = (error: unknown): error is ApiError =>
+  error instanceof ApiError && [400, 401, 403, 404, 422].includes(error.status);
+
+export class OAuthClientMissingError extends Error {}
+
+export const oauthClientMissingError = (body: unknown): OAuthClientMissingError | null => {
+  const detail = (body as { detail?: { error?: unknown; error_description?: unknown } } | null)?.detail;
+  if (detail?.error !== "oauth_client_missing") return null;
+  return new OAuthClientMissingError(String(detail.error_description));
+};

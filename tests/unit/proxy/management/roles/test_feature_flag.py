@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from litellm.proxy import proxy_server
 from litellm.proxy.management.roles.feature_flag import RolesGatedRoute, roles_enabled
+from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UISettingsResponse
 
 OFF_VALUES: Final = (None, "", "false", "FALSE", "0", "1", "yes", "on", "enabled", "truthy")
 
@@ -33,6 +34,30 @@ def test_roles_follow_the_variable_without_a_restart(monkeypatch: pytest.MonkeyP
     _set_flag(monkeypatch, value)
 
     assert roles_enabled() is True
+
+
+@pytest.mark.parametrize("off_value", OFF_VALUES)
+def test_ui_settings_mention_roles_only_while_they_are_on(
+    monkeypatch: pytest.MonkeyPatch, off_value: str | None
+) -> None:
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "database_url_configured", False)
+    client: Final = TestClient(proxy_server.app)
+    _set_flag(monkeypatch, off_value)
+    off: Final = client.get("/get/ui_settings")
+    _set_flag(monkeypatch, "true")
+    on: Final = client.get("/get/ui_settings")
+
+    assert off.status_code == on.status_code == 200
+    assert list(off.json()) == [
+        "values",
+        "field_schema",
+        "source",
+        "enable_change_requests",
+        "supports_similarity_threshold",
+        "ui_theme_image_uploads_available",
+    ]
+    assert on.json() == {**off.json(), "enable_roles": True}
 
 
 def _app(includes: int) -> FastAPI:
@@ -95,3 +120,6 @@ async def test_the_route_list_leaves_out_a_gated_route(monkeypatch: pytest.Monke
 
     assert await proxy_server.get_routes() == before
 
+
+def test_the_ui_settings_schema_does_not_name_roles() -> None:
+    assert "enable_roles" not in str(UISettingsResponse.model_json_schema(mode="serialization"))
