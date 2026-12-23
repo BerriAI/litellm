@@ -4081,7 +4081,7 @@ AZURE_SHAPING_CASES: Final = (
         model=AZURE_CLAUDE,
     ),
     Case(
-        "azure_ai_system_list_with_an_unparsed_block_loses_its_billing_block",
+        "azure_ai_system_list_with_an_unparsed_block_keeps_its_billing_block",
         _kw(
             system=[
                 {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.0"},

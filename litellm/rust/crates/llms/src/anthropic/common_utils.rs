@@ -642,20 +642,69 @@ pub fn is_encrypted_reasoning_block(block: &ContentBlock) -> bool {
 
 const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 
-fn is_billing_header_block(block: &ContentBlock) -> bool {
-    block.is_type(ContentBlockType::Text)
-        && block
-            .text
-            .as_deref()
-            .is_some_and(|text| text.starts_with(BILLING_HEADER_PREFIX))
+/// Whether a Claude host reads `text` as Claude Code's attribution: its first line holds only
+/// `key=value` fields, `cc_version` and `cc_entrypoint` among them. Vertex AI and Bedrock answer
+/// 400 to a system prompt that leads with the prefix and lacks them.
+fn is_claude_code_billing_header(text: &str) -> bool {
+    let fields: Option<Vec<(&str, &str)>> = text
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix(BILLING_HEADER_PREFIX))
+        .map(|fields| fields.split(';').map(str::trim))
+        .and_then(|fields| {
+            fields
+                .filter(|field| !field.is_empty())
+                .map(|field| {
+                    field
+                        .split_once('=')
+                        .map(|(key, value)| (key.trim(), value.trim()))
+                        .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+                })
+                .collect()
+        });
+    fields.is_some_and(|fields| {
+        ["cc_version", "cc_entrypoint"]
+            .iter()
+            .all(|required| fields.iter().any(|(key, _)| key == required))
+    })
 }
 
-fn is_raw_billing_header_block(block: &Value) -> bool {
-    raw_block_type(block) == Some("text")
-        && block
-            .get("text")
-            .and_then(Value::as_str)
-            .is_some_and(|text| text.starts_with(BILLING_HEADER_PREFIX))
+fn is_billing_header(text: &str) -> bool {
+    text.starts_with(BILLING_HEADER_PREFIX)
+}
+
+fn is_malformed_billing_header(text: &str) -> bool {
+    is_billing_header(text) && !is_claude_code_billing_header(text)
+}
+
+fn without_system_text(
+    system: Recognized<SystemPrompt>,
+    drops: fn(&str) -> bool,
+) -> Option<Recognized<SystemPrompt>> {
+    match system {
+        Recognized::Known(SystemPrompt::Text(text)) if drops(&text) => None,
+        Recognized::Known(SystemPrompt::Blocks(blocks)) => {
+            let kept: Vec<ContentBlock> = blocks
+                .into_iter()
+                .filter(|block| {
+                    !(block.is_type(ContentBlockType::Text)
+                        && block.text.as_deref().is_some_and(drops))
+                })
+                .collect();
+            (!kept.is_empty()).then_some(Recognized::Known(SystemPrompt::Blocks(kept)))
+        }
+        Recognized::Unrecognized(Value::Array(blocks)) => {
+            let kept: Vec<Value> = blocks
+                .into_iter()
+                .filter(|block| {
+                    !(raw_block_type(block) == Some("text")
+                        && block.get("text").and_then(Value::as_str).is_some_and(drops))
+                })
+                .collect();
+            (!kept.is_empty()).then_some(Recognized::Unrecognized(Value::Array(kept)))
+        }
+        system => Some(system),
+    }
 }
 
 /// Python's `AnthropicMessagesConfig._filter_billing_headers_from_system`: the Claude Code
@@ -665,26 +714,7 @@ fn is_raw_billing_header_block(block: &Value) -> bool {
 pub fn filter_billing_headers_from_system(
     system: Recognized<SystemPrompt>,
 ) -> Option<Recognized<SystemPrompt>> {
-    match system {
-        Recognized::Known(SystemPrompt::Text(text)) if text.starts_with(BILLING_HEADER_PREFIX) => {
-            None
-        }
-        Recognized::Known(SystemPrompt::Blocks(blocks)) => {
-            let kept: Vec<ContentBlock> = blocks
-                .into_iter()
-                .filter(|block| !is_billing_header_block(block))
-                .collect();
-            (!kept.is_empty()).then_some(Recognized::Known(SystemPrompt::Blocks(kept)))
-        }
-        Recognized::Unrecognized(Value::Array(blocks)) => {
-            let kept: Vec<Value> = blocks
-                .into_iter()
-                .filter(|block| !is_raw_billing_header_block(block))
-                .collect();
-            (!kept.is_empty()).then_some(Recognized::Unrecognized(Value::Array(kept)))
-        }
-        system => Some(system),
-    }
+    without_system_text(system, is_billing_header)
 }
 
 /// The billing strip of Python's `AnthropicMessagesConfig.transform_anthropic_messages_request`,
@@ -692,11 +722,24 @@ pub fn filter_billing_headers_from_system(
 pub fn strip_billing_metadata_from_system(
     system: Recognized<SystemPrompt>,
 ) -> Option<Recognized<SystemPrompt>> {
-    filter_billing_headers_from_system(system).filter(|kept| match kept {
-        Recognized::Known(SystemPrompt::Text(text)) => !text.is_empty(),
-        Recognized::Unrecognized(Value::Object(fields)) => !fields.is_empty(),
-        _ => true,
-    })
+    filter_billing_headers_from_system(system).and_then(non_empty_system)
+}
+
+/// For a host that keeps Claude Code's attribution block: text with the billing prefix that is
+/// not that attribution is dropped, since the host would refuse the request over it.
+pub fn strip_malformed_billing_metadata_from_system(
+    system: Recognized<SystemPrompt>,
+) -> Option<Recognized<SystemPrompt>> {
+    without_system_text(system, is_malformed_billing_header).and_then(non_empty_system)
+}
+
+/// The system prompt Python pops instead of sending: an empty string or an empty object.
+pub fn non_empty_system(system: Recognized<SystemPrompt>) -> Option<Recognized<SystemPrompt>> {
+    match &system {
+        Recognized::Known(SystemPrompt::Text(text)) if text.is_empty() => None,
+        Recognized::Unrecognized(Value::Object(fields)) if fields.is_empty() => None,
+        _ => Some(system),
+    }
 }
 
 /// Blocks carrying another provider's encrypted reasoning go, and a message left with no blocks
@@ -2824,6 +2867,43 @@ mod tests {
     ) {
         assert_eq!(
             strip_billing_metadata_from_system(system(sent)),
+            expected.map(system)
+        );
+    }
+
+    #[rstest]
+    #[case::claude_code_block_stays(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"}, {"type": "text", "text": "be terse"}]))
+    )]
+    #[case::claude_code_text_stays(
+        json!("x-anthropic-billing-header: cc_version=2.1.350; cc_entrypoint=cli\nbe terse"),
+        Some(json!("x-anthropic-billing-header: cc_version=2.1.350; cc_entrypoint=cli\nbe terse"))
+    )]
+    #[case::block_without_fields(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: private"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::block_with_other_fields(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: team=qa"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::block_missing_the_entrypoint(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cch=1a2b3;"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::unparsed_list(
+        json!([{"type": "text", "text": "x-anthropic-billing-header:"}, unparsed_block()]),
+        Some(json!([unparsed_block()]))
+    )]
+    #[case::only_a_malformed_block(json!([{"type": "text", "text": "x-anthropic-billing-header: private"}]), None)]
+    #[case::malformed_text(json!("x-anthropic-billing-header: private\nbe terse"), None)]
+    fn strip_malformed_billing_metadata_keeps_only_claude_code_attribution(
+        #[case] sent: Value,
+        #[case] expected: Option<Value>,
+    ) {
+        assert_eq!(
+            strip_malformed_billing_metadata_from_system(system(sent)),
             expected.map(system)
         );
     }
