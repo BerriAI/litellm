@@ -2772,19 +2772,29 @@ async def test_anthropic_shaped_caller_key_stays_on_openai_without_an_anthropic_
 _FALLBACK_SETTING_THE_UPSTREAM_MODEL: Final = {"model": "served", "extra_body": {"model": "gpt-6-luna"}}
 
 
+_ROUTER_CONFIG_FALLBACKS: Final = [{"fb-broken": [_FALLBACK_SETTING_THE_UPSTREAM_MODEL]}]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("router_fallbacks", "request_fallbacks", "served_models"),
     (
-        pytest.param([{"fb-broken": [_FALLBACK_SETTING_THE_UPSTREAM_MODEL]}], None, ["gpt-6-luna"], id="router-config"),
-        pytest.param(None, [_FALLBACK_SETTING_THE_UPSTREAM_MODEL], [], id="callers-own"),
+        pytest.param(_ROUTER_CONFIG_FALLBACKS, {}, ["gpt-6-luna"], id="router-config"),
+        pytest.param(
+            _ROUTER_CONFIG_FALLBACKS,
+            {"context_window_fallbacks": [{"fb-broken": ["served"]}]},
+            ["gpt-6-luna"],
+            id="router-config-next-to-a-request-list",
+        ),
+        pytest.param(None, {"fallbacks": [_FALLBACK_SETTING_THE_UPSTREAM_MODEL]}, [], id="callers-own"),
+        pytest.param(None, {"fallbacks": _ROUTER_CONFIG_FALLBACKS}, [], id="callers-own-group"),
     ),
 )
 async def test_fallback_target_extra_body_is_sent_only_when_the_router_config_sets_it(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     router_fallbacks: list[dict[str, list[dict[str, object]]]] | None,
-    request_fallbacks: list[dict[str, object]] | None,
+    request_fallbacks: dict[str, object],
     served_models: list[str],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -2811,11 +2821,11 @@ async def test_fallback_target_extra_body_is_sent_only_when_the_router_config_se
     )
     request: Final = {"model": "fb-broken", "messages": [{"role": "user", "content": "hello"}]}
 
-    if request_fallbacks is None:
-        _ = await router.acompletion(**request)
+    if served_models:
+        _ = await router.acompletion(**request, **request_fallbacks)
     else:
         with pytest.raises(litellm.InternalServerError):
-            _ = await router.acompletion(**request, fallbacks=request_fallbacks)
+            _ = await router.acompletion(**request, **request_fallbacks)
 
     assert [json.loads(call.request.content)["model"] for call in served.calls] == served_models
 

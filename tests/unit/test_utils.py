@@ -4121,6 +4121,94 @@ def test_chat_field_check_leaves_an_extra_body_that_is_not_an_object_unchanged(e
     assert optional_params["extra_body"] == extra_body
 
 
+class _UpstreamModelDeploymentHook(CustomLogger):
+    def __init__(self, edits_in_place: bool) -> None:
+        super().__init__()
+        self.edits_in_place = edits_in_place
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        extra_body: Final = kwargs.get("extra_body")
+        if self.edits_in_place and isinstance(extra_body, dict):
+            extra_body["model"] = "gpt-6-luna"
+            return kwargs
+        return {**kwargs, "extra_body": {**(extra_body if isinstance(extra_body, dict) else {}), "model": "gpt-6-luna"}}
+
+
+@pytest.mark.parametrize(
+    ("callers_extra_body", "edits_in_place", "served_models"),
+    (
+        pytest.param({}, False, ["gpt-6-luna"], id="caller-sends-no-extra-body"),
+        pytest.param({"extra_body": {"top_k": 5}}, True, ["gpt-6-luna"], id="hook-edits-the-callers-in-place"),
+        pytest.param(
+            {"extra_body": {"messages": [{"role": "user", "content": "unscanned"}]}},
+            False,
+            [],
+            id="caller-sets-messages",
+        ),
+    ),
+)
+async def test_a_deployment_hooks_extra_body_is_sent_unless_the_callers_own_sets_a_request_field(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    callers_extra_body: dict[str, object],
+    edits_in_place: bool,
+    served_models: list[str],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_UpstreamModelDeploymentHook(edits_in_place)])
+    upstream: Final = respx_mock.post("https://gateway.internal/v1/chat/completions").respond(
+        200, json=dict(_CHAT_REPLY)
+    )
+    request: Final = {
+        "model": "custom_openai/served-model",
+        "messages": [{"role": "user", "content": "scanned"}],
+        "api_base": "https://gateway.internal/v1",
+        "api_key": "test-key",
+        **callers_extra_body,
+    }
+
+    if served_models:
+        _ = await litellm.acompletion(**request)
+    else:
+        with pytest.raises(litellm.BadRequestError):
+            _ = await litellm.acompletion(**request)
+
+    assert [json.loads(call.request.content)["model"] for call in upstream.calls] == served_models
+
+
+def test_a_stored_credentials_extra_body_model_is_sent(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="gateway",
+                credential_values={
+                    "api_key": "test-key",
+                    "api_base": "https://gateway.internal/v1",
+                    "extra_body": {"model": "gpt-6-luna"},
+                },
+                credential_info={},
+            )
+        ],
+    )
+    upstream: Final = respx_mock.post("https://gateway.internal/v1/chat/completions").respond(
+        200, json=dict(_CHAT_REPLY)
+    )
+
+    _ = litellm.completion(
+        model="custom_openai/served-model",
+        messages=[{"role": "user", "content": "scanned"}],
+        litellm_credential_name="gateway",
+    )
+
+    assert json.loads(upstream.calls.last.request.content)["model"] == "gpt-6-luna"
+
+
 _CUSTOM_API_URL: Final = "https://custom-api.internal/generate"
 _CUSTOM_API_REPLY: Final = MappingProxyType({"data": [{"prompt": "scanned", "output": ["ok"]}], "message": "ok"})
 _CALLER_CUSTOM_API_FIELDS: Final = MappingProxyType(

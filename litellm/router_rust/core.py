@@ -23,7 +23,7 @@ import inspect
 import itertools
 import json
 import os
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import date, datetime, time
 from functools import partial
@@ -4930,8 +4930,33 @@ def _deployment_id(deployment: Mapping[str, object]) -> object:
 _REQUEST_FALLBACK_LISTS: Final = frozenset({"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"})
 
 
+def _fallback_targets(fallbacks: Sequence[object]) -> Iterator[Mapping[str, object]]:
+    for entry in filter(None, map(as_str_mapping, fallbacks)):
+        yield entry
+        for value in entry.values():
+            yield from filter(None, map(as_str_mapping, as_object_list(value) or ()))
+
+
+def _extra_bodies_in_fallback_list(fallbacks: Sequence[object]) -> Iterator[object]:
+    return (target["extra_body"] for target in _fallback_targets(fallbacks) if "extra_body" in target)
+
+
+def _extra_bodies_the_request_lists(request: Mapping[str, object]) -> tuple[object, ...] | None:
+    listed: Final = tuple(request[key] for key in _REQUEST_FALLBACK_LISTS if request.get(key) is not None)
+    fallback_lists: Final = tuple(as_object_list(value) for value in listed)
+    if None in fallback_lists:
+        return None
+    return tuple(itertools.chain.from_iterable(_extra_bodies_in_fallback_list(each or ()) for each in fallback_lists))
+
+
 def _fallback_target_params(request: Mapping[str, object], params: Mapping[str, object]) -> Mapping[str, object]:
-    return params if not _REQUEST_FALLBACK_LISTS.isdisjoint(request) else with_deployment_extra_body(params)
+    extra_body: Final = params.get("extra_body")
+    if extra_body is None:
+        return params
+    listed_by_the_request: Final = _extra_bodies_the_request_lists(request)
+    if listed_by_the_request is None or extra_body in listed_by_the_request:
+        return params
+    return with_deployment_extra_body(params)
 
 
 class _Driver:

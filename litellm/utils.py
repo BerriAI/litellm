@@ -879,7 +879,7 @@ def _named_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, objec
             len(litellm.credential_list),
         )
         return MappingProxyType({})
-    return MappingProxyType({key: copy.deepcopy(value) for key, value in stored.items()})
+    return MappingProxyType(with_deployment_extra_body({key: copy.deepcopy(value) for key, value in stored.items()}))
 
 
 def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -2235,6 +2235,7 @@ async def async_pre_call_deployment_hook(
     Use this instead of 'async_pre_call_hook' when you need to modify the request AFTER a deployment is selected, but BEFORE the request is sent.
     """
     typed_call_type: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
+    callers_extra_body: Final = extra_body_before_a_hook(kwargs)
 
     route: Final[object] = getattr(kwargs.get("litellm_logging_obj"), "call_type", None)
     resolved: Final = resolve_deployment_tool_fields(kwargs, route)
@@ -2267,7 +2268,8 @@ async def async_pre_call_deployment_hook(
                 if result is not None:
                     modified_kwargs = result
 
-    return _unstreamed_when_post_call_guardrails_apply(modified_kwargs, typed_call_type)  # pyright: ignore[reportArgumentType]  # whatever the last hook returned, as before
+    hooked_kwargs: Final = _with_deployment_hooks_extra_body(modified_kwargs, callers_extra_body)
+    return _unstreamed_when_post_call_guardrails_apply(hooked_kwargs, typed_call_type)  # pyright: ignore[reportArgumentType]  # whatever the last hook returned, as before
 
 
 def _start_pre_deployment(
@@ -7314,7 +7316,17 @@ def with_operator_extra_body(params: Mapping[str, object], callers_extra_body: o
     return params if caller_extra_body_sets_a_request_field(callers_extra_body) else with_deployment_extra_body(params)
 
 
-def extra_body_before_the_prompt_hook(params: Mapping[str, object]) -> object:
+def _with_deployment_hooks_extra_body(hooked_kwargs: object, callers_extra_body: object) -> object:
+    params: Final = as_str_mapping(hooked_kwargs)
+    if params is None or caller_extra_body_sets_a_request_field(callers_extra_body):
+        return hooked_kwargs
+    extra_body: Final = as_str_mapping(params.get("extra_body"))
+    if extra_body is None:
+        return hooked_kwargs
+    return {**params, "extra_body": DeploymentExtraBody(extra_body)}
+
+
+def extra_body_before_a_hook(params: Mapping[str, object]) -> object:
     extra_body: Final = as_str_mapping(params.get("extra_body"))
     return params.get("extra_body") if extra_body is None else keep_extra_body_origin(extra_body, {**extra_body})
 

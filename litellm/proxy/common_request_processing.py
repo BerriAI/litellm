@@ -454,6 +454,7 @@ from litellm.types.utils import (
     ModelResponseStream,
     StandardLoggingPayloadErrorInformation,
     Usage,
+    with_deployment_extra_body,
 )
 
 # Datadog streaming spans are a no-op when ddtrace is not enabled, but the
@@ -1619,6 +1620,7 @@ def _local_rate_limit_fallback_target(
     original_model: str,
     user_api_key_dict: UserAPIKeyAuth,
     group_alias: object,
+    listed_by_the_router_config: bool,
 ) -> tuple[str, str, Mapping[str, object]] | None:
     model: Final = fallback_target_name(target)
     if model is None or model == original_model:
@@ -1640,7 +1642,14 @@ def _local_rate_limit_fallback_target(
         )
     except ValueError:
         return None
-    return model, served_model, {**request_data, **overrides}
+    return (
+        model,
+        served_model,
+        {
+            **request_data,
+            **(with_deployment_extra_body(overrides) if listed_by_the_router_config else overrides),
+        },
+    )
 
 
 def _request_model(data: Mapping[str, object]) -> str | list[str] | None:
@@ -4299,6 +4308,7 @@ class ProxyBaseLLMRequestProcessing:
             if llm_router is not None
             else None
         )
+        fallbacks_from_the_router_config: Final = router_settings is None or router_settings.get("fallbacks") is None
         scrubbed: Final[dict] = self.data  # mutable-ok: caller-defined request-payload shape
         payload: Final = cast(MutableMapping[str, object], scrubbed)  # cast-ok: untyped caller payload
         drop_client_saturation_opt_in(payload)
@@ -4367,6 +4377,7 @@ class ProxyBaseLLMRequestProcessing:
                             original_model=original_model,
                             user_api_key_dict=user_api_key_dict,
                             group_alias=group_alias,
+                            listed_by_the_router_config=fallbacks_from_the_router_config,
                         )
                     ) is None:
                         continue

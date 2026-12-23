@@ -259,7 +259,7 @@ from litellm.utils import (
     convert_to_model_response_object,
     create_pretrained_tokenizer,
     create_tokenizer,
-    extra_body_before_the_prompt_hook,
+    extra_body_before_a_hook,
     get_llm_provider,
     get_model_info,
     get_non_default_completion_params,
@@ -943,7 +943,7 @@ async def acompletion(
     )
 
     request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
-    callers_extra_body: Final = extra_body_before_the_prompt_hook(request_kwargs)
+    callers_extra_body: Final = extra_body_before_a_hook(request_kwargs)
     prompt_hook_result: Final = (
         cast(  # cast-ok: the hook returns a bare dict of request params
             "tuple[str, list[AllMessageValues], Mapping[str, object]]",
