@@ -22139,6 +22139,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/{agent_id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rollback Agent
+         * @description Bring back an earlier version of an agent as its newest one. It keeps the credentials it has now.
+         */
+        post: operations["rollback_agent_v1_agents__agent_id__rollback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/audio/speech": {
         parameters: {
             query?: never;
@@ -22275,6 +22295,110 @@ export interface paths {
          *     ```
          */
         post: operations["cancel_batch_v1_batches__batch_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Agent Changes
+         * @description Changes to agents, newest first. With ``status=deployed`` and an agent, the versions it has had.
+         */
+        get: operations["list_agent_changes_v1_change_requests_get"];
+        put?: never;
+        /**
+         * Propose Agent Change
+         * @description Propose a change to an agent, for an admin to review. Answers 404 unless `enable_change_requests` is on.
+         */
+        post: operations["propose_agent_change_v1_change_requests_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Editable Agents
+         * @description The agents you may propose changes to for one of your teams, as they are now.
+         */
+        get: operations["list_editable_agents_v1_change_requests_agents_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{change_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Agent Change
+         * @description One change to an agent. Members see the ones they proposed.
+         */
+        get: operations["get_agent_change_v1_change_requests__change_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{change_id}/decide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Decide Agent Change
+         * @description Approve or reject a member's proposed change. Another admin has to, never its author.
+         */
+        post: operations["decide_agent_change_v1_change_requests__change_id__decide_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{change_id}/withdraw": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Withdraw Agent Change
+         * @description Withdraw a proposal you made and no longer want.
+         */
+        post: operations["withdraw_agent_change_v1_change_requests__change_id__withdraw_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -28774,6 +28898,75 @@ export interface components {
             /** Signature */
             signature?: string;
         };
+        /**
+         * AgentChangeDetail
+         * @description One change as the caller may see it. Only an admin gets the comparison.
+         */
+        AgentChangeDetail: {
+            /** Actions */
+            actions: ("deploy" | "reject" | "withdraw")[];
+            /** Config */
+            config: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Current Version */
+            current_version: number | null;
+            /** Decided At */
+            decided_at: string | null;
+            /** Decided By */
+            decided_by: string | null;
+            /** Diff */
+            diff: {
+                [key: string]: unknown;
+            } | null;
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "baseline" | "admin_create" | "admin_edit" | "delete" | "rollback" | "proposal_create" | "proposal_edit";
+            /** Made From */
+            made_from: number | null;
+            /** Note */
+            note: string | null;
+            /** Resource Id */
+            resource_id: string;
+            /**
+             * Resource Type
+             * @constant
+             */
+            resource_type: "agent";
+            /** Restored From */
+            restored_from: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "proposed" | "withdrawn" | "deployed" | "rejected";
+            /** Suggested Change */
+            suggested_change: {
+                [key: string]: unknown;
+            } | null;
+            /** Team Id */
+            team_id: string | null;
+            /** Version */
+            version: number | null;
+        };
+        /** AgentChangePage */
+        AgentChangePage: {
+            /** Items */
+            items: components["schemas"]["ListedAgentChange"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
         /** AgentConfig */
         AgentConfig: {
             /** Access Group Ids */
@@ -33350,6 +33543,8 @@ export interface components {
             data?: string;
             /** Index */
             index?: number;
+            /** Text Offset */
+            text_offset?: number;
             /**
              * Type
              * @constant
@@ -33400,6 +33595,8 @@ export interface components {
             index?: number;
             /** Signature */
             signature?: string | null;
+            /** Text Offset */
+            text_offset?: number;
             /** Thinking */
             thinking?: string;
             /**
@@ -34505,6 +34702,12 @@ export interface components {
              * @default false
              */
             disable_spend_logs: boolean;
+            /**
+             * Enable Change Requests
+             * @description Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.
+             * @default false
+             */
+            enable_change_requests: boolean;
             /**
              * Enable Claude Code Gateway
              * @description serve the Claude Code gateway protocol (https://code.claude.com/docs/en/claude-apps-gateway) under /claude_code_gateway: OAuth device-flow sign-in reusing proxy SSO, plus managed settings and OTLP telemetry ingestion. Off by default
@@ -37033,6 +37236,26 @@ export interface components {
         EditMemory: {
             /** Content */
             content: string;
+        };
+        /**
+         * EditableAgent
+         * @description An agent a member may propose a change to. ``version`` is what an edit of it names as ``made_from``.
+         */
+        EditableAgent: {
+            /** Agent Card Params */
+            agent_card_params: {
+                [key: string]: unknown;
+            } | null;
+            /** Agent Id */
+            agent_id: string;
+            /** Agent Name */
+            agent_name: string;
+            /** Litellm Params */
+            litellm_params: {
+                [key: string]: unknown;
+            } | null;
+            /** Version */
+            version: number;
         };
         /** EffectiveCollection */
         EffectiveCollection: {
@@ -39786,6 +40009,52 @@ export interface components {
             /** Next Page */
             next_page?: string | null;
         };
+        /**
+         * ListedAgentChange
+         * @description A row of a list. ``agent_name`` is None while the agent does not exist, before approval or after deletion.
+         */
+        ListedAgentChange: {
+            /** Agent Name */
+            agent_name: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Decided At */
+            decided_at: string | null;
+            /** Decided By */
+            decided_by: string | null;
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "baseline" | "admin_create" | "admin_edit" | "delete" | "rollback" | "proposal_create" | "proposal_edit";
+            /** Made From */
+            made_from: number | null;
+            /** Resource Id */
+            resource_id: string;
+            /**
+             * Resource Type
+             * @constant
+             */
+            resource_type: "agent";
+            /** Restored From */
+            restored_from: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "proposed" | "withdrawn" | "deployed" | "rejected";
+            /** Team Id */
+            team_id: string | null;
+            /** Version */
+            version: number | null;
+        };
         /** LiteLLMFineTuningJobCreate */
         LiteLLMFineTuningJobCreate: {
             /** Custom Llm Provider */
@@ -40878,6 +41147,10 @@ export interface components {
             azure_scope?: string | null;
             /** Azure Username */
             azure_username?: string | null;
+            /** Background Completion Window Discount Multiplier 2H */
+            background_completion_window_discount_multiplier_2h?: number | null;
+            /** Background Completion Window Discount Multiplier 8H */
+            background_completion_window_discount_multiplier_8h?: number | null;
             /** Bedrock Tags */
             bedrock_tags?: unknown[] | null;
             /** Bucket Name */
@@ -56417,6 +56690,12 @@ export interface components {
          * @description Response model for UI settings
          */
         UISettingsResponse: {
+            /**
+             * Enable Change Requests
+             * @description Whether agent change requests are turned on
+             * @default false
+             */
+            enable_change_requests: boolean;
             /** Field Schema */
             field_schema: {
                 [key: string]: unknown;
@@ -59306,6 +59585,10 @@ export interface components {
             azure_scope?: string | null;
             /** Azure Username */
             azure_username?: string | null;
+            /** Background Completion Window Discount Multiplier 2H */
+            background_completion_window_discount_multiplier_2h?: number | null;
+            /** Background Completion Window Discount Multiplier 8H */
+            background_completion_window_discount_multiplier_8h?: number | null;
             /** Bedrock Tags */
             bedrock_tags?: unknown[] | null;
             /** Bucket Name */
@@ -92165,6 +92448,46 @@ export interface operations {
             };
         };
     };
+    rollback_agent_v1_agents__agent_id__rollback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** Expected Version */
+                    expected_version: number;
+                    /** Version */
+                    version: number;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     audio_speech_v1_audio_speech_post: {
         parameters: {
             query?: never;
@@ -92339,6 +92662,216 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_agent_changes_v1_change_requests_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                resource_id?: string | null;
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    propose_agent_change_v1_change_requests_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** Change */
+                    change: {
+                        [key: string]: unknown;
+                    };
+                    /** Made From */
+                    made_from?: number | null;
+                    /** Resource Id */
+                    resource_id?: string | null;
+                    /**
+                     * Resource Type
+                     * @constant
+                     */
+                    resource_type: "agent";
+                    /** Team Id */
+                    team_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
+                };
+            };
+        };
+    };
+    list_editable_agents_v1_change_requests_agents_get: {
+        parameters: {
+            query?: {
+                team_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EditableAgent"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_agent_change_v1_change_requests__change_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                change_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decide_agent_change_v1_change_requests__change_id__decide_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                change_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** Deploy */
+                    deploy: boolean;
+                    /** Note */
+                    note?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    withdraw_agent_change_v1_change_requests__change_id__withdraw_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                change_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
                 };
             };
             /** @description Validation Error */

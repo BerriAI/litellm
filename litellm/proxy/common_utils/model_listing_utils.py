@@ -294,9 +294,18 @@ def _dispatch(model_id: str, layers: Sequence[_AliasLayer]) -> tuple[str, bool]:
     return reduce(_through_layer, layers, (model_id, False))
 
 
+def dispatch(model_id: str, aliases: CallerAliases) -> tuple[str, bool]:
+    return _dispatch(model_id, _alias_layers(aliases))
+
+
 def dispatched_model(model_id: str, aliases: CallerAliases) -> str:
-    target, _ = _dispatch(model_id, _alias_layers(aliases))
+    target, _ = dispatch(model_id, aliases)
     return target
+
+
+def team_alias_lookup_id(alias: str, aliases: CallerAliases, entries: Sequence[tuple[str, str]]) -> str:
+    served: Final = dispatched_model(alias, aliases)
+    return MappingProxyType(dict(entries)).get(served, served)
 
 
 def requestable_alias_names(aliases: CallerAliases) -> frozenset[str]:
@@ -349,13 +358,24 @@ def alias_listing_entries(
         (response_id, _listed_lookup_id(response_id, lookup_id, layers, lookup_by_response, lookup_ids, deployed))
         for response_id, lookup_id in entries
     )
-    added: Final = tuple(
+    return (*retargeted, *_added_alias_entries(entries, aliases, layers))
+
+
+def _added_alias_entries(
+    entries: Sequence[tuple[str, str]], aliases: CallerAliases, layers: Sequence[_AliasLayer]
+) -> tuple[tuple[str, str], ...]:
+    lookup_by_response: Final = MappingProxyType(dict(entries))
+    lookup_ids: Final = frozenset(lookup_by_response.values())
+    return tuple(
         (alias, lookup_id)
         for alias in _alias_names(tuple(alias_map(raw) for raw in aliases.own))
         if alias not in lookup_by_response
         and (lookup_id := _added_lookup_id(alias, layers, lookup_by_response, lookup_ids)) is not None
     )
-    return (*retargeted, *added)
+
+
+def added_alias_names(entries: Sequence[tuple[str, str]], aliases: CallerAliases) -> tuple[str, ...]:
+    return tuple(alias for alias, _ in _added_alias_entries(entries, aliases, _alias_layers(aliases)))
 
 
 def unlisted_alias_targets(entries: Sequence[tuple[str, str]], aliases: CallerAliases) -> tuple[str, ...]:
