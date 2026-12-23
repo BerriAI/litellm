@@ -120,7 +120,7 @@ mod tests {
 
     use super::*;
     use crate::testing::{
-        TestRow, TestSource, decisions_over, text_row, tokens_query, total_of, unit_row, usage,
+        TestRow, TestSource, channel_over, text_row, tokens_query, total_of, unit_row, usage,
     };
 
     fn with_request_price(prices: Prices) -> Prices {
@@ -153,7 +153,7 @@ mod tests {
         #[case] expected: f64,
     ) {
         let row = TestRow {
-            prices: decisions_over(text_row(1.0, 1.0).prices, decisions),
+            prices: channel_over(text_row(1.0, 1.0).prices, Channel::Decisions, decisions),
             ..TestRow::default()
         };
         assert_eq!(priced("openai", row), expected);
@@ -173,7 +173,7 @@ mod tests {
         #[case] expected: f64,
     ) {
         let row = TestRow {
-            prices: decisions_over(online, decisions),
+            prices: channel_over(online, Channel::Decisions, decisions),
             ..TestRow::default()
         };
         assert_eq!(priced("parallel_ai", row), expected);
@@ -182,8 +182,9 @@ mod tests {
     #[rstest]
     fn another_provider_never_bills_per_request() {
         let row = TestRow {
-            prices: decisions_over(
+            prices: channel_over(
                 unit_row(&[(QUERY, 0.5)]).prices,
+                Channel::Decisions,
                 &[(Meter::TEXT_INPUT, 2.0)],
             ),
             ..TestRow::default()

@@ -359,8 +359,23 @@ pub(crate) fn fixture_row(row: &serde_json::Value) -> TestRow {
             Some((meter, value.as_f64()?))
         })
         .collect();
+    let batches: Vec<(Meter, f64)> = fields
+        .iter()
+        .filter_map(|(key, value)| {
+            let (meter, _, _) = fixture_price(key.strip_suffix("_batches")?)?;
+            Some((meter, value.as_f64()?))
+        })
+        .collect();
     TestRow {
-        prices: decisions_over(prices(&listed), &decisions),
+        prices: channel_over(
+            channel_over(
+                prices(&listed),
+                crate::price::Channel::Decisions,
+                &decisions,
+            ),
+            crate::price::Channel::Batch,
+            &batches,
+        ),
         tiers,
         adjustments: Adjustments::new(
             [
@@ -426,6 +441,12 @@ fn fixture_price(key: &str) -> Option<(Meter, ServiceTier, Band)> {
         "output_cost_per_token" => Meter::TEXT_OUTPUT,
         "output_cost_per_reasoning_token" => Meter::REASONING,
         "cache_read_input_token_cost" => Meter::CACHE_READ,
+        "input_cost_per_audio_token" => {
+            Meter::Input(InputUnit::Token(crate::price::TokenKind::Audio))
+        }
+        "output_cost_per_image_token" => {
+            Meter::Output(OutputUnit::Token(crate::price::TokenKind::Image))
+        }
         "cache_creation_input_token_cost" => Meter::CACHE_WRITE,
         "cache_creation_input_token_cost_above_1hr" => CACHE_WRITE_HOUR,
         "input_cost_per_image" => Meter::Input(InputUnit::Image),
@@ -489,17 +510,21 @@ pub(crate) fn total_of(outcome: crate::receipt::PriceOutcome) -> f64 {
     }
 }
 
-/// `prices` with `_decisions` prices at the standard tier and base band laid beside the online ones
-pub(crate) fn decisions_over(prices: Prices, decisions: &[(Meter, f64)]) -> Prices {
+/// `prices` with another channel's prices at the standard tier and base band laid beside the online ones
+pub(crate) fn channel_over(
+    prices: Prices,
+    channel: crate::price::Channel,
+    listed: &[(Meter, f64)],
+) -> Prices {
     Prices::new(
         prices
             .iter()
             .map(|(price, rate)| (price.clone(), rate))
-            .chain(decisions.iter().map(|(meter, rate)| {
+            .chain(listed.iter().map(|(meter, rate)| {
                 (
                     Price {
                         meter: meter.clone(),
-                        channel: crate::price::Channel::Decisions,
+                        channel,
                         when: When::default(),
                     },
                     UnitPrice::new(*rate).unwrap(),

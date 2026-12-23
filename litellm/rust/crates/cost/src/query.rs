@@ -34,7 +34,7 @@ pub enum PriceQuery {
     Video(Box<crate::video::VideoQuery>),
     /// Realtime, Live and Responses websocket sessions
     Session(Header),
-    BatchLine(Header),
+    BatchLine(Box<TokensQuery>),
     Guardrail(Box<crate::guardrail::GuardrailQuery>),
     A2a(Box<crate::tools::A2aQuery>),
     Mcp(Box<crate::tools::McpQuery>),

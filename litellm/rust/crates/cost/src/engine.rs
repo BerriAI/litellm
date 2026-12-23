@@ -5,7 +5,7 @@ use crate::query::PriceQuery;
 use crate::receipt::{PriceOutcome, Unpriced};
 use crate::row::RowSource;
 use crate::{
-    decisions, guardrail, image, ocr, rerank, search, speech, tokens, tools, transcription,
+    batch, decisions, guardrail, image, ocr, rerank, search, speech, tokens, tools, transcription,
     vector_store, video,
 };
 
@@ -24,9 +24,8 @@ pub fn price(source: &impl RowSource, query: &PriceQuery) -> PriceOutcome {
         PriceQuery::A2a(a2a) => tools::price_a2a(source, a2a),
         PriceQuery::Mcp(mcp) => tools::price_mcp(source, mcp),
         PriceQuery::VectorStoreSearch(search) => vector_store::price(source, search),
-        PriceQuery::Session(_) | PriceQuery::BatchLine(_) => {
-            Unpriced::NotPorted(query.kind()).into()
-        }
+        PriceQuery::BatchLine(tokens) => batch::price(source, tokens),
+        PriceQuery::Session(_) => Unpriced::NotPorted(query.kind()).into(),
     }
 }
 
@@ -39,16 +38,13 @@ mod tests {
     use crate::testing::{TestSource, text_row, tokens_query, usage};
 
     #[rstest]
-    fn a_kind_without_a_handler_is_not_ported(
-        #[values(Kind::Session, Kind::BatchLine)] kind: Kind,
-    ) {
+    fn a_kind_without_a_handler_is_not_ported() {
         let header = tokens_query(Provider::Anthropic, "claude", usage(1, 1)).header;
-        let query = match kind {
-            Kind::Session => PriceQuery::Session(header),
-            _ => PriceQuery::BatchLine(header),
-        };
         let source = TestSource::with_row("claude", text_row(1.0, 1.0));
-        assert_eq!(price(&source, &query), Unpriced::NotPorted(kind).into());
+        assert_eq!(
+            price(&source, &PriceQuery::Session(header)),
+            Unpriced::NotPorted(Kind::Session).into()
+        );
     }
 
     #[rstest]
@@ -188,6 +184,38 @@ mod parity {
                     })
                     .collect(),
             })),
+            "batch" => {
+                let tokens = |key: &str| case["usage"][key].as_u64().unwrap_or(0);
+                PriceQuery::BatchLine(Box::new(crate::query::TokensQuery {
+                    header,
+                    usage: crate::query::TokenUsage {
+                        prompt_tokens: tokens("text")
+                            + tokens("audio")
+                            + tokens("cache_read")
+                            + tokens("cache_write"),
+                        input: crate::query::Modalities {
+                            text: tokens("text"),
+                            audio: tokens("audio"),
+                            ..Default::default()
+                        },
+                        cache_read: crate::query::CacheReads {
+                            text: tokens("cache_read"),
+                            ..Default::default()
+                        },
+                        cache_write: crate::query::CacheWrites {
+                            default: tokens("cache_write"),
+                            ..Default::default()
+                        },
+                        output: crate::query::Modalities {
+                            text: tokens("output_text"),
+                            image: tokens("output_image"),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    requested_model: None,
+                }))
+            }
             "decisions" => PriceQuery::Decisions(Box::new(crate::query::TokensQuery {
                 header,
                 usage: crate::testing::usage(
@@ -288,6 +316,13 @@ mod parity {
     #[case::video_provider_reported_cost("video", "provider_reported_cost")]
     #[case::video_resolution_rate("video", "resolution_rate")]
     #[case::video_unlisted_resolution("video", "unlisted_resolution")]
+    #[case::batch_openai_listed_batch_prices("batch", "openai_listed_batch_prices")]
+    #[case::batch_openai_cached_prompt("batch", "openai_cached_prompt")]
+    #[case::batch_anthropic_cache_reads_and_writes("batch", "anthropic_cache_reads_and_writes")]
+    #[case::batch_derived_prices("batch", "derived_prices")]
+    #[case::batch_set_batch_input_price("batch", "set_batch_input_price")]
+    #[case::batch_no_cache_prices("batch", "no_cache_prices")]
+    #[case::batch_own_batch_cache_prices("batch", "own_batch_cache_prices")]
     #[case::decisions_rates_replace_online("decisions", "decisions_rates_replace_online")]
     #[case::decisions_request_only("decisions", "request_only")]
     #[case::decisions_request_price_over_token_rates("decisions", "request_price_over_token_rates")]

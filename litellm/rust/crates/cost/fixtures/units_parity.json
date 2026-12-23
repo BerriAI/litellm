@@ -1665,6 +1665,251 @@
     "completion": 0.00011339999999999999,
     "total": 0.00023679999999999998
    }
+  },
+  {
+   "kind": "batch",
+   "name": "openai_listed_batch_prices",
+   "row_key": "gpt-4o-mini",
+   "row": {
+    "cache_read_input_token_cost": 7.5e-08,
+    "cache_read_input_token_cost_priority": 1.25e-07,
+    "deprecation_date": "2027-01-14",
+    "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
+    "successor_model": "gpt-6-luna",
+    "input_cost_per_token": 1.5e-07,
+    "input_cost_per_token_batches": 7.5e-08,
+    "input_cost_per_token_priority": 2.5e-07,
+    "litellm_provider": "openai",
+    "max_input_tokens": 128000,
+    "max_output_tokens": 16384,
+    "mode": "chat",
+    "output_cost_per_token": 6e-07,
+    "fedramp_uplift_multiplier": 1.1,
+    "output_cost_per_token_batches": 3e-07,
+    "output_cost_per_token_priority": 1e-06,
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.025,
+     "search_context_size_low": 0.025,
+     "search_context_size_medium": 0.025
+    },
+    "source": "https://developers.openai.com/api/docs/pricing",
+    "openai_provider_config": {
+     "fedramp_uplift_multiplier": 1.1
+    }
+   },
+   "provider": "openai",
+   "usage": {
+    "text": 1234,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 9.255e-05,
+    "completion": 0.0001701,
+    "total": 0.00026265
+   }
+  },
+  {
+   "kind": "batch",
+   "name": "openai_cached_prompt",
+   "row_key": "gpt-4o-mini",
+   "row": {
+    "cache_read_input_token_cost": 7.5e-08,
+    "cache_read_input_token_cost_priority": 1.25e-07,
+    "deprecation_date": "2027-01-14",
+    "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
+    "successor_model": "gpt-6-luna",
+    "input_cost_per_token": 1.5e-07,
+    "input_cost_per_token_batches": 7.5e-08,
+    "input_cost_per_token_priority": 2.5e-07,
+    "litellm_provider": "openai",
+    "max_input_tokens": 128000,
+    "max_output_tokens": 16384,
+    "mode": "chat",
+    "output_cost_per_token": 6e-07,
+    "fedramp_uplift_multiplier": 1.1,
+    "output_cost_per_token_batches": 3e-07,
+    "output_cost_per_token_priority": 1e-06,
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.025,
+     "search_context_size_low": 0.025,
+     "search_context_size_medium": 0.025
+    },
+    "source": "https://developers.openai.com/api/docs/pricing",
+    "openai_provider_config": {
+     "fedramp_uplift_multiplier": 1.1
+    }
+   },
+   "provider": "openai",
+   "usage": {
+    "text": 1234,
+    "cache_read": 777,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 0.000150825,
+    "completion": 0.0001701,
+    "total": 0.000320925
+   }
+  },
+  {
+   "kind": "batch",
+   "name": "anthropic_cache_reads_and_writes",
+   "row_key": "claude-sonnet-4-5",
+   "row": {
+    "cache_creation_input_token_cost": 3.75e-06,
+    "cache_creation_input_token_cost_above_1hr": 6e-06,
+    "cache_read_input_token_cost": 3e-07,
+    "input_cost_per_token": 3e-06,
+    "cache_creation_input_token_cost_batches": 1.875e-06,
+    "cache_read_input_token_cost_batches": 1.5e-07,
+    "deprecation_date": "2026-11-30",
+    "deprecation_source": "https://platform.claude.com/docs/en/about-claude/model-deprecations",
+    "successor_model": "claude-sonnet-5-6",
+    "input_cost_per_token_batches": 1.5e-06,
+    "litellm_provider": "anthropic",
+    "max_input_tokens": 200000,
+    "max_output_tokens": 64000,
+    "mode": "chat",
+    "output_cost_per_token": 1.5e-05,
+    "output_cost_per_token_batches": 7.5e-06,
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.01,
+     "search_context_size_low": 0.01,
+     "search_context_size_medium": 0.01
+    },
+    "prompt_cache_min_tokens": 1024,
+    "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "anthropic_chat_model_config": {
+     "cache_creation_input_token_cost_above_1hr": 6e-06,
+     "supports_adaptive_thinking": null,
+     "supports_per_turn_effort": null,
+     "thinking_on_by_default": null
+    }
+   },
+   "provider": "anthropic",
+   "usage": {
+    "text": 1234,
+    "cache_read": 777,
+    "cache_write": 432,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 0.00277755,
+    "completion": 0.0042525,
+    "total": 0.00703005
+   }
+  },
+  {
+   "kind": "batch",
+   "name": "derived_prices",
+   "row_key": "capture/batch-derived",
+   "row": {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_token": 3e-07,
+    "output_cost_per_token": 1.1e-06,
+    "cache_read_input_token_cost": 7e-08,
+    "cache_creation_input_token_cost": 3.7e-07,
+    "input_cost_per_audio_token": 9e-07,
+    "output_cost_per_image_token": 1.3e-05
+   },
+   "provider": "openai",
+   "usage": {
+    "text": 1234,
+    "audio": 321,
+    "cache_read": 777,
+    "cache_write": 432,
+    "output_text": 567,
+    "output_image": 89
+   },
+   "expected": {
+    "prompt": 0.000340365,
+    "completion": 0.0008903499999999999,
+    "total": 0.0012307149999999998
+   }
+  },
+  {
+   "kind": "batch",
+   "name": "set_batch_input_price",
+   "row_key": "capture/batch-set-input",
+   "row": {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_token": 3e-07,
+    "output_cost_per_token": 1.1e-06,
+    "cache_read_input_token_cost": 7e-08,
+    "cache_creation_input_token_cost": 3.7e-07,
+    "input_cost_per_audio_token": 9e-07,
+    "input_cost_per_token_batches": 1.1e-07,
+    "output_cost_per_token_batches": 4.3e-07
+   },
+   "provider": "openai",
+   "usage": {
+    "text": 1234,
+    "audio": 321,
+    "cache_read": 777,
+    "cache_write": 432,
+    "output_text": 567,
+    "output_image": 89
+   },
+   "expected": {
+    "prompt": 0.0003821,
+    "completion": 0.00028208,
+    "total": 0.00066418
+   }
+  },
+  {
+   "kind": "batch",
+   "name": "no_cache_prices",
+   "row_key": "capture/batch-no-cache-prices",
+   "row": {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_token": 3e-07,
+    "output_cost_per_token": 1.1e-06
+   },
+   "provider": "openai",
+   "usage": {
+    "text": 1234,
+    "audio": 321,
+    "cache_read": 777,
+    "cache_write": 432,
+    "output_text": 567,
+    "output_image": 89
+   },
+   "expected": {
+    "prompt": 0.00029805,
+    "completion": 0.00036080000000000004,
+    "total": 0.0006588500000000001
+   }
+  },
+  {
+   "kind": "batch",
+   "name": "own_batch_cache_prices",
+   "row_key": "capture/batch-own-cache-prices",
+   "row": {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_token": 3e-07,
+    "output_cost_per_token": 1.1e-06,
+    "cache_read_input_token_cost_batches": 1.3e-08,
+    "cache_creation_input_token_cost_batches": 1.9e-07,
+    "input_cost_per_audio_token_batches": 2.3e-07
+   },
+   "provider": "openai",
+   "usage": {
+    "text": 1234,
+    "audio": 321,
+    "cache_read": 777,
+    "cache_write": 432,
+    "output_text": 567,
+    "output_image": 89
+   },
+   "expected": {
+    "prompt": 0.000351111,
+    "completion": 0.00036080000000000004,
+    "total": 0.000711911
+   }
   }
  ]
 }
