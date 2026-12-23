@@ -3115,6 +3115,10 @@ class _AttemptStep(_Step):
     max_retries: int
     model_group_size: int
     shape: AttemptShape
+    refused_ids: list[str]
+    provider_refused_window: bool
+    # The targets the fallback chain tried on the way here, this attempt's own included.
+    attempted_targets: list[str | dict[str, JsonValue]]
 
 class _SleepStep(_Step):
     kind: Literal["sleep"]
@@ -3679,6 +3683,8 @@ class ParallelRequestLimiter:
         min_configured_tpm_limit: int | None,
         configured_output_tokens: int | None,
     ) -> int | None: ...
+    def lend_parallel_slot(self, state: ParallelRequestLimiterState) -> bool: ...
+    def return_borrowed_slot(self, state: ParallelRequestLimiterState) -> Future[None]: ...
     def take_parallel_slot(
         self, state: ParallelRequestLimiterState
     ) -> Future[tuple[str, list[tuple[str, str]]] | None]: ...

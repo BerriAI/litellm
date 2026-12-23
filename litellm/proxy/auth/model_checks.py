@@ -16,7 +16,9 @@ from typing import Final, TypeAlias, TypeVar
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS
 from litellm.cost.shared.batch_rates import with_batch_rates
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
@@ -113,16 +115,26 @@ _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
 
 _MODEL_LISTING_POOL: Final = ThreadPoolExecutor(thread_name_prefix="litellm-model-listing")
 
+_MODEL_INFO_LOOKUP_POOL: Final = ThreadPoolExecutor(
+    max_workers=RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS, thread_name_prefix="litellm-model-info-lookup"
+)
+
 _PROVIDERS_LISTED_ONLY_THROUGH_A_DEPLOYMENT: Final = frozenset(
     {LlmProviders.OPENROUTER.value, LlmProviders.HOSTED_VLLM.value, LlmProviders.LITELLM_PROXY.value}
 )
 
 _Listed = TypeVar("_Listed")
+_Row = TypeVar("_Row", bound=Mapping[str, object])
 
 
 async def run_model_listing(listing: Callable[[], _Listed]) -> _Listed:
     context: Final = contextvars.copy_context()
     return await asyncio.get_running_loop().run_in_executor(_MODEL_LISTING_POOL, context.run, listing)
+
+
+async def run_model_info_lookup(lookup: Callable[[], _Listed]) -> _Listed:
+    context: Final = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(_MODEL_INFO_LOOKUP_POOL, context.run, lookup)
 
 
 def _check_wildcard_routing(model: str) -> bool:
@@ -1171,13 +1183,54 @@ def deployment_model_info(model: str, litellm_params: Mapping[str, object]) -> M
     if not looks_up_model_info_at_runtime(routed_model, None):
         return litellm.get_model_info(model)
     server: Final = deployment_server(litellm_params)
-    model_info: Final = with_batch_rates(get_model_info_for_call(routed_model, None, *server))
-    if routed_model.partition("/")[0] not in _OLLAMA_PROVIDERS:
+    provider: Final = routed_model.partition("/")[0]
+    model_info: Final = with_batch_rates(get_model_info_for_call(routed_model, provider, *server))
+    if provider not in _OLLAMA_PROVIDERS:
         return model_info
     reported: Final = server_reported_model_info(
         routed_model, server.api_base, server.api_key if server.api_base else None
     )
     return {**model_info, **{name: value for name, value in reported.items() if model_info.get(name) is None}}
+
+
+def _server_lookup(row: Mapping[str, object]) -> tuple[str, ...]:
+    """The model and server a ``/model/info`` row asks about, or nothing when the cost map alone describes it."""
+    litellm_params: Final = as_str_mapping(row.get("litellm_params")) or {}
+    provider: Final = litellm_params.get("custom_llm_provider")
+    names: Final = (litellm_params.get("model"), (as_str_mapping(row.get("model_info")) or {}).get("base_model"))
+    models: Final = tuple(name if isinstance(name, str) else "" for name in names)
+    if not (
+        any(looks_up_model_info_at_runtime(model, None) for model in models)
+        or looks_up_model_info_at_runtime(None, provider if isinstance(provider, str) else None)
+    ):
+        return ()
+    return (*models, *(part or "" for part in deployment_server(litellm_params)))
+
+
+async def enrich_model_info_rows(
+    rows: Sequence[_Row], enrich: Callable[[_Row], _Listed]
+) -> list[_Listed]:  # mutable-ok: the /model/info handlers hand the list to filters that take a list
+    """``enrich`` for every row, off the event loop since a row can wait on the server its deployment runs on.
+    Rows that ask different servers or models run at once, and rows that ask the same thing share one lookup."""
+    lookups: Final = tuple(map(_server_lookup, rows))
+    groups: Final = tuple(
+        (lookup, tuple(positions))
+        for lookup, positions in itertools.groupby(
+            sorted(range(len(rows)), key=lookups.__getitem__), lookups.__getitem__
+        )
+    )
+
+    def enrich_group(positions: Sequence[int]) -> tuple[tuple[int, _Listed], ...]:
+        return tuple((position, enrich(rows[position])) for position in positions)
+
+    enriched: Final = await asyncio.gather(
+        *(
+            (run_model_info_lookup if lookup else run_model_listing)(functools.partial(enrich_group, positions))
+            for lookup, positions in groups
+        )
+    )
+    by_position: Final = dict(itertools.chain.from_iterable(enriched))
+    return [by_position[position] for position in range(len(rows))]
 
 
 def _get_wildcard_models(

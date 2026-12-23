@@ -11,7 +11,9 @@ import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import LiteLLM_TeamMembership, LiteLLM_TeamTableCachedObj, LiteLLM_UserTable, UserAPIKeyAuth
 from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata, router_embedder
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.memory.search import MemoryVectors, embed, s3, space_tag
+from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
 from litellm.types.router import AllowedModelRegion
 from tests.unit.llms.anthropic.messages.conftest import ProxyAuthState
@@ -73,6 +75,31 @@ async def test_memory_uses_the_configured_index_and_filters_by_space(monkeypatch
 def test_memory_spend_inherits_tags_once() -> None:
     auth: Final = UserAPIKeyAuth(metadata={"tags": ["release"]}, team_metadata={"tags": ["mobile", "release"]})
     assert embedding_spend_metadata(auth)["tags"] == ["release", "mobile"]
+
+
+@pytest.mark.asyncio
+async def test_tagged_key_embeds_on_an_untagged_model_when_tag_filtering_is_on() -> None:
+    caller: Final = UserAPIKeyAuth(metadata={"tags": ["release"]}, team_metadata={"tags": ["mobile"]})
+    hooks: Final = ProxyLogging(UserApiKeyCache())
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "<API_KEY>",
+                    "mock_response": [3.0, 4.0],
+                },
+            }
+        ],
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+
+    vectors: Final = await router_embedder(router, "embed", caller, hooks)(("note",))
+
+    assert vectors == ((3.0, 4.0),), "inherited spend tags must not pick the deployment for an internal embedding"
+    assert embedding_spend_metadata(caller)["tags"] == ["release", "mobile"]
 
 
 _EMBED: Final = "memory-embed"
@@ -146,6 +173,84 @@ async def test_memory_embeds_only_for_callers_the_embeddings_route_would_serve(
 
     assert await embed("note", store.encode) == ((1.0,) if embedded else ())
     assert provider.await_count == (1 if embedded else 0)
+
+
+@pytest.mark.parametrize(
+    ("general_settings", "key_metadata", "team_metadata", "headers", "embedded"),
+    (
+        ({"enforce_user_param": True}, {}, {}, {}, True),
+        ({}, {"required_customer_headers": ["x-customer-id"]}, {}, {"X-Customer-Id": "acme"}, True),
+        ({}, {}, {"required_customer_headers": ["x-customer-id"]}, {"x-customer-id": "acme"}, True),
+        ({"required_customer_headers": ["x-customer-id"]}, {}, {}, {"x-customer-id": "acme"}, True),
+        ({}, {"required_customer_headers": ["x-customer-id"]}, {}, {}, False),
+        ({}, {}, {"require_trace_id": True}, {"x-customer-id": "acme"}, True),
+    ),
+    ids=("user-param", "key-header", "team-header", "proxy-header", "header-missing", "team-trace"),
+)
+@pytest.mark.asyncio
+async def test_memory_embeds_for_callers_whose_request_meets_the_embeddings_route_rules(
+    proxy_auth_state: ProxyAuthState,
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: Mapping[str, object],
+    key_metadata: Mapping[str, object],
+    team_metadata: Mapping[str, object],
+    headers: Mapping[str, str],
+    embedded: bool,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.memory import scoped
+
+    router: Final = Router(
+        model_list=[{"model_name": _EMBED, "litellm_params": {"model": "openai/embed", "api_key": "placeholder"}}]
+    )
+    provider: Final = AsyncMock(return_value=MagicMock())
+    provider.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
+    monkeypatch.setattr(router, "aembedding", provider)
+    proxy_auth_state.serve(router)
+    proxy_auth_state.seed(LiteLLM_TeamTableCachedObj(team_id="t-1", models=[_EMBED], metadata=team_metadata), *_MEMBER)
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
+    monkeypatch.setattr(litellm, "memory_embedding_model", _EMBED)
+    caller: Final = UserAPIKeyAuth(
+        api_key="key-rules", user_id="user-1", team_id="t-1", metadata=key_metadata, request_route="/v1/memory"
+    )
+
+    store: Final = await scoped.store_for(caller, headers)
+
+    assert await embed("note", store.encode) == ((1.0,) if embedded else ())
+
+
+@pytest.mark.parametrize("headers", ({}, {"X-LiteLLM-Trace-Id": "trace-1"}), ids=("no-trace", "caller-trace"))
+@pytest.mark.asyncio
+async def test_memory_embeds_for_an_agent_whose_calls_require_a_trace(
+    proxy_auth_state: ProxyAuthState, monkeypatch: pytest.MonkeyPatch, headers: Mapping[str, str]
+) -> None:
+    from litellm.proxy.agent_endpoints import agent_registry
+    from litellm.proxy.agent_endpoints.auth import agent_permission_handler
+    from litellm.proxy.memory import scoped
+
+    router: Final = Router(
+        model_list=[{"model_name": _EMBED, "litellm_params": {"model": "openai/embed", "api_key": "placeholder"}}]
+    )
+    provider: Final = AsyncMock(return_value=MagicMock())
+    provider.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
+    monkeypatch.setattr(router, "aembedding", provider)
+    proxy_auth_state.serve(router)
+    agent: Final = MagicMock(enabled=True, litellm_params={"require_trace_id_on_calls_by_agent": True})
+    monkeypatch.setattr(agent_registry.global_agent_registry, "get_agent_by_id", lambda agent_id: agent)
+    monkeypatch.setattr(
+        agent_permission_handler, "verified_human_agent_grants", AsyncMock(return_value=frozenset({"agent-1"}))
+    )
+    monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
+    monkeypatch.setattr(litellm, "memory_embedding_model", _EMBED)
+    caller: Final = UserAPIKeyAuth(
+        api_key="key-agent", user_id="user-1", agent_id="agent-1", request_route="/v1/memory"
+    )
+    caller.jwt_agent_id = "agent-1"
+
+    store: Final = await scoped.store_for(caller, headers)
+
+    assert await embed("note", store.encode) == (1.0,)
 
 
 @pytest.mark.parametrize(

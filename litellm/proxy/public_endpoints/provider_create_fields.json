@@ -3965,6 +3965,34 @@
     "default_model_placeholder": "huawei_maas/glm-5.3"
   },
   {
+    "provider": "COREWEAVE",
+    "provider_display_name": "CoreWeave",
+    "litellm_provider": "coreweave",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.inference.wandb.ai/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "Forge API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "coreweave/zai-org/GLM-5.3-Flash"
+  },
+  {
     "provider": "LYCEUM",
     "provider_display_name": "Lyceum",
     "litellm_provider": "lyceum",
@@ -4626,7 +4654,7 @@
   },
   {
     "provider": "WANDB",
-    "provider_display_name": "Wandb",
+    "provider_display_name": "CoreWeave (wandb)",
     "litellm_provider": "wandb",
     "credential_fields": [
       {
@@ -4650,7 +4678,7 @@
         "default_value": null
       }
     ],
-    "default_model_placeholder": "gpt-3.5-turbo"
+    "default_model_placeholder": "wandb/zai-org/GLM-5.3-Flash"
   },
   {
     "provider": "WATSONX",
