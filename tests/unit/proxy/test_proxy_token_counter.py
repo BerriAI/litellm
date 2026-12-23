@@ -10953,7 +10953,7 @@ async def test_chat_count_sends_the_persistent_setup_only_when_chat_inference_se
 
 @pytest.mark.parametrize("call_endpoint", [False, True])
 @pytest.mark.asyncio
-async def test_token_counter_answers_400_for_a_deployment_naming_an_unloaded_credential(
+async def test_token_counter_counts_locally_for_a_deployment_naming_an_unloaded_credential(
     monkeypatch: pytest.MonkeyPatch, call_endpoint: bool
 ):
     monkeypatch.setattr(litellm, "credential_list", [])
@@ -10973,12 +10973,10 @@ async def test_token_counter_answers_400_for_a_deployment_naming_an_unloaded_cre
 
     with respx.mock(assert_all_mocked=False, assert_all_called=False) as upstream:
         upstream.route().respond(500)
-        with pytest.raises(ProxyException) as excinfo:
-            await count_request_tokens(
-                request=TokenCountRequest(model="claude", messages=[{"role": "user", "content": "hello"}]),
-                call_endpoint=call_endpoint,
-            )
+        counted = await count_request_tokens(
+            request=TokenCountRequest(model="claude", messages=[{"role": "user", "content": "hello"}]),
+            call_endpoint=call_endpoint,
+        )
 
-    assert excinfo.value.code == "400"
-    assert "No credential named 'gs-nocred' is loaded" in excinfo.value.message
+    assert counted.total_tokens > 0
     assert upstream.calls.call_count == 0

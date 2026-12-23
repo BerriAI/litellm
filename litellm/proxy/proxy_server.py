@@ -253,6 +253,7 @@ from litellm.utils import (
     acredential_updates,
     cost_map_omits_token_price,
     model_cost_registration_batch,
+    names_unloaded_credential,
     native_structured_output_support,
     with_named_credential,
 )
@@ -15090,11 +15091,8 @@ def _provider_count_outcome(
     return result
 
 
-def _with_named_credential_or_rejection(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
-    try:
-        return with_named_credential(litellm_params)
-    except litellm.BadRequestError as e:
-        raise ProxyException(message=e.message, type="bad_request_error", param="model", code=400) from e
+def _with_loaded_credential(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    return litellm_params if names_unloaded_credential(litellm_params) else with_named_credential(litellm_params)
 
 
 async def _with_resolved_api_key(litellm_params: object) -> Mapping[str, object]:
@@ -16433,6 +16431,9 @@ async def _count_request_tokens(
     tools: Final = request.tools
     system: Final = request.system
     routed: Final = count_route.deployment
+    credential_unloaded: Final = routed is not None and names_unloaded_credential(
+        _LITELLM_PARAMS_COPY.validate_python(routed.get("litellm_params", {}))
+    )
 
     deployment: dict[str, object] | None = None if routed is None else dict(routed)
     litellm_model_name = None
@@ -16442,9 +16443,7 @@ async def _count_request_tokens(
         deployment = {  # rebind-ok: merge the named credential into a copy
             **deployment,
             "litellm_params": _with_chat_timeout(
-                _with_named_credential_or_rejection(
-                    _LITELLM_PARAMS_COPY.validate_python(deployment.get("litellm_params", {}))
-                )
+                _with_loaded_credential(_LITELLM_PARAMS_COPY.validate_python(deployment.get("litellm_params", {})))
             ),
         }
         # remove the custom_llm_provider_prefix in the litellm_model_name
@@ -16468,7 +16467,7 @@ async def _count_request_tokens(
     # Try provider-specific token counting first - only for non-direct requests (from provider endpoints)
     provider_counter: BaseTokenCounter | None = None
     custom_llm_provider: str | None = None
-    if call_endpoint is True and deployment is not None:
+    if call_endpoint is True and deployment is not None and not credential_unloaded:
         # Auto-route to the correct provider based on model
         routed_counter, _model, custom_llm_provider = _get_provider_token_counter(deployment, model_to_use)
         provider_counter = _counter_with_known_framing(

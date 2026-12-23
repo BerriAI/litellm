@@ -8371,6 +8371,40 @@ def test_load_credentials_from_list_refuses_a_named_credential_that_is_not_loade
     assert request_kwargs == {"litellm_credential_name": "openai-cred", "model": model}
 
 
+def test_load_credentials_from_list_keeps_a_per_user_copilot_connection_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.utils import load_credentials_from_list
+
+    monkeypatch.setattr(litellm, "credential_list", [])
+    request_kwargs: Final = {
+        "litellm_credential_name": "copilot-connection",
+        "model": "github_copilot/gpt-4o",
+        "github_copilot_auth_type": "per_user_oauth",
+    }
+    load_credentials_from_list(request_kwargs)
+
+    assert request_kwargs == {
+        "litellm_credential_name": "copilot-connection",
+        "model": "github_copilot/gpt-4o",
+        "github_copilot_auth_type": "per_user_oauth",
+    }
+
+
+def test_load_credentials_from_list_refuses_a_per_user_auth_type_outside_copilot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.utils import load_credentials_from_list
+
+    monkeypatch.setattr(litellm, "credential_list", [])
+    with pytest.raises(litellm.BadRequestError, match="No credential named 'openai-cred' is loaded"):
+        load_credentials_from_list(
+            {
+                "litellm_credential_name": "openai-cred",
+                "model": "openai/gpt-5.4-mini",
+                "github_copilot_auth_type": "per_user_oauth",
+            }
+        )
+
+
 _PUBLIC_CALLS_FOR_AN_UNLOADED_CREDENTIAL: Final = (
     pytest.param(
         lambda **kwargs: litellm.completion(messages=[{"role": "user", "content": "ping"}], **kwargs), id="completion"

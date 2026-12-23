@@ -8,7 +8,7 @@ inheritance itself; it borrows only the globals below.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from litellm.types.utils import CredentialItem
@@ -20,10 +20,11 @@ def credential_list() -> list[CredentialItem]:
     return credentials
 
 
-def refuse_unknown_credential(kwargs: Mapping[str, object]) -> NoReturn:
-    from litellm.utils import unloaded_credential_error
+def refuse_unknown_credential(kwargs: Mapping[str, object]) -> None:
+    from litellm.utils import names_unloaded_credential, unloaded_credential_error
 
-    raise unloaded_credential_error(kwargs)
+    if names_unloaded_credential(kwargs):
+        raise unloaded_credential_error(kwargs)
 
 
 def check_limits(kwargs: Mapping[str, object]) -> None:

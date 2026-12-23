@@ -760,6 +760,15 @@ def _deployment_id(deployment: Mapping[str, object]) -> str:
     return str(as_dict(deployment.get("model_info")).get("id"))
 
 
+def _refuse_before_any_upload(deployments: Sequence[object]) -> None:
+    from litellm.utils import names_unloaded_credential, unloaded_credential_error
+
+    params: Final = (as_dict(as_dict(deployment).get("litellm_params")) for deployment in deployments)
+    unloaded: Final = next((each for each in params if names_unloaded_credential(each)), None)
+    if unloaded is not None:
+        raise unloaded_credential_error(unloaded)
+
+
 def _covered_targets(
     names_by_target: Mapping[str, Mapping[str, str]],
     deployment_ids: frozenset[str],
@@ -2869,6 +2878,7 @@ class RustEndpoints:
         ordered_targets: Final = (
             target_model_names if requested in target_model_names else (requested, *target_model_names)
         )
+        _refuse_before_any_upload(deployments)
 
         async def create_for(deployment: Mapping[str, object]) -> object:
             kwargs_copy: Final = safe_deep_copy(dict(request))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values

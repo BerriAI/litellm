@@ -68,3 +68,18 @@ def test_an_unknown_credential_name_is_refused_with_the_name_and_its_provider() 
         preflight.refuse_unknown_credential({"model": "openai/gpt-5.4-nano", "litellm_credential_name": "gs-nocred"})
 
     assert refused.value.llm_provider == "openai"
+
+
+def test_a_per_user_copilot_connection_name_is_left_for_the_copilot_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "credential_list", [])
+
+    assert (
+        preflight.refuse_unknown_credential(
+            {
+                "model": "github_copilot/gpt-4o",
+                "litellm_credential_name": "copilot-connection",
+                "github_copilot_auth_type": "per_user_oauth",
+            }
+        )
+        is None
+    )

@@ -74,6 +74,8 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
     DEFAULT_TRIM_RATIO,
     FUNCTION_DEFINITION_TOKEN_COUNT,
+    GITHUB_COPILOT_AUTH_TYPE_KEY,
+    GITHUB_COPILOT_PER_USER_AUTH_TYPE,
     GNANI_REJECTED_OPENAI_TRANSCRIPTION_PARAMS,
     HF_CONFIG_FETCH_TIMEOUT_SECONDS,
     HUGGINGFACE_TOKENIZER_LOAD_RETRY_SECONDS,
@@ -874,22 +876,34 @@ def names_unloaded_credential(kwargs: Mapping[str, object]) -> bool:
         isinstance(credential_name, str)
         and credential_name != ""
         and litellm_utils.CredentialAccessor.find_credential(credential_name) is None
+        and not names_a_per_user_copilot_connection(kwargs)
     )
 
 
-def unloaded_credential_error(kwargs: Mapping[str, object]) -> BadRequestError:
+def names_a_per_user_copilot_connection(kwargs: Mapping[str, object]) -> bool:
+    return (
+        kwargs.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+        and _credential_provider(kwargs) == LlmProviders.GITHUB_COPILOT.value
+    )
+
+
+def _credential_provider(kwargs: Mapping[str, object]) -> str | None:
     from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 
     model: Final = kwargs.get("model")
-    model_name: Final = model if isinstance(model, str) else None
-    provider: Final = kwargs.get("custom_llm_provider") or inferred_provider(model_name)
+    provider: Final = kwargs.get("custom_llm_provider") or inferred_provider(model if isinstance(model, str) else None)
+    return provider if isinstance(provider, str) else None
+
+
+def unloaded_credential_error(kwargs: Mapping[str, object]) -> BadRequestError:
+    model: Final = kwargs.get("model")
     return BadRequestError(
         message=(
             f"No credential named {kwargs.get('litellm_credential_name')!r} is loaded, so the request was not sent. "
             "Create that credential or change the litellm_credential_name that names it."
         ),
-        model=model_name,
-        llm_provider=provider if isinstance(provider, str) else None,
+        model=model if isinstance(model, str) else None,
+        llm_provider=_credential_provider(kwargs),
     )
 
 
@@ -901,6 +915,8 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
     if not isinstance(credential_name, str) or not credential_name:
         return MappingProxyType({})
     credential: Final = credential_accessor.find_credential(credential_name)
+    if credential is None and names_a_per_user_copilot_connection(kwargs):
+        return MappingProxyType({})
     if credential is None:
         raise unloaded_credential_error(kwargs)
     mode: Final = credential.credential_values.get("anthropic_auth_type")

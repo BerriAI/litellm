@@ -501,6 +501,46 @@ async def test_async_router_acreate_file():
 
 
 @pytest.mark.asyncio
+async def test_a_file_upload_to_a_group_with_an_unloaded_credential_creates_no_provider_file(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="loaded-cred",
+                credential_values={"api_key": "sk-loaded", "api_base": "https://loaded-files.test/v1"},
+                credential_info={},
+            )
+        ],
+    )
+    upload: Final = respx_mock.post(url__startswith="https://loaded-files.test").respond(
+        json={"id": "file-loaded", "object": "file", "bytes": 2, "created_at": 1, "filename": "f", "purpose": "assistants"}
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "files-group",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "litellm_credential_name": "loaded-cred"},
+            },
+            {
+                "model_name": "files-group",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "litellm_credential_name": "typo-cred"},
+            },
+        ]
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="No credential named 'typo-cred' is loaded"):
+        await router.acreate_file(model="files-group", purpose="assistants", file=io.BytesIO(b"hi"))
+
+    assert upload.call_count == 0
+
+
+@pytest.mark.asyncio
 async def test_async_router_acreate_file_with_jsonl():
     """
     Test router.acreate_file with both JSONL and non-JSONL files

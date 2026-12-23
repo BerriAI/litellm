@@ -3307,14 +3307,19 @@ class TestAddAndDeleteModelLifecycle:
 
 class TestAddNewModelNamingACredential:
     @staticmethod
-    async def _add_model_naming(credential_name: str, stored_credential: Mapping[str, object] | None) -> MagicMock:
+    async def _add_model_naming(
+        credential_name: str,
+        stored_credential: Mapping[str, object] | None,
+        model: str = "openai/gpt-5.4-nano",
+        extra_params: Mapping[str, str] = MappingProxyType({}),
+    ) -> MagicMock:
         from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
 
         model_id: Final = f"model-naming-{credential_name}"
         db_row: Final = LiteLLM_ProxyModelTable(
             model_id=model_id,
             model_name="credential-model",
-            litellm_params={"model": "openai/gpt-5.4-nano", "litellm_credential_name": credential_name},
+            litellm_params={"model": model, "litellm_credential_name": credential_name, **extra_params},
             model_info={"id": model_id},
             created_by="test-admin",
             updated_by="test-admin",
@@ -3346,7 +3351,7 @@ class TestAddNewModelNamingACredential:
             await add_new_model(
                 model_params=Deployment(
                     model_name="credential-model",
-                    litellm_params=LiteLLM_Params(model="openai/gpt-5.4-nano", litellm_credential_name=credential_name),
+                    litellm_params=LiteLLM_Params(model=model, litellm_credential_name=credential_name, **extra_params),
                     model_info={"id": model_id},
                 ),
                 user_api_key_dict=UserAPIKeyAuth(user_id="test-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
@@ -3391,6 +3396,21 @@ class TestAddNewModelNamingACredential:
         stored: Final = await self._add_model_naming(
             "gs-dbcred",
             stored_credential={"credential_name": "gs-dbcred", "credential_values": {}, "credential_info": {}},
+        )
+
+        stored.db.litellm_proxymodeltable.create.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_an_admin_adds_a_per_user_copilot_model_naming_its_connection_rather_than_a_stored_credential(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "credential_list", [])
+
+        stored: Final = await self._add_model_naming(
+            "copilot-connection",
+            stored_credential=None,
+            model="github_copilot/gpt-4o",
+            extra_params=MappingProxyType({"github_copilot_auth_type": "per_user_oauth"}),
         )
 
         stored.db.litellm_proxymodeltable.create.assert_awaited_once()
