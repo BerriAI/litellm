@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.bedrock.chat.inference_profile_pricing import (
     INFERENCE_PROFILE_CALL_WAIT_SECONDS,
     INFERENCE_PROFILE_LOOKUP_TIMEOUT,
+    INFERENCE_PROFILE_MODELS,
     application_profile_pricing,
 )
 from litellm.llms.bedrock.chat.invoke_handler import (
@@ -3974,6 +3975,16 @@ def test_a_responses_call_to_an_application_profile_arn_costs_what_its_model_cos
     assert len(lookups) == 1
 
 
+_FIRST_OUTPUT_DEADLINE_SECONDS: Final = 5.0
+_LONG_LOOKUP_WAIT_SECONDS: Final = 3 * _FIRST_OUTPUT_DEADLINE_SECONDS
+_HANG_GUARD_SECONDS: Final = 60.0
+
+
+@pytest.fixture
+def _long_profile_lookup_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(INFERENCE_PROFILE_MODELS, "_wait_seconds", _LONG_LOOKUP_WAIT_SECONDS)
+
+
 def _never_answered(request: httpx.Request) -> httpx.ReadTimeout:
     return httpx.ReadTimeout("the control plane never answered", request=request)
 
@@ -3982,7 +3993,7 @@ def _hangs_until(released: threading.Event) -> Callable[[httpx.Request], httpx.R
     profile: Final = _profile_runs(_foundation_model_arn("us-east-1"))
 
     def control_plane(request: httpx.Request) -> httpx.Response:
-        if not released.wait(INFERENCE_PROFILE_LOOKUP_TIMEOUT):
+        if not released.wait(_HANG_GUARD_SECONDS):
             raise _never_answered(request)
         return profile(request)
 
@@ -4025,7 +4036,7 @@ def _bedrock_answering_once_its_profile_lookup_settles(
         if request.url.host.startswith("bedrock."):
             return control_plane.handle_request(request)
         released.set()
-        deadline: Final = time.monotonic() + INFERENCE_PROFILE_LOOKUP_TIMEOUT
+        deadline: Final = time.monotonic() + _HANG_GUARD_SECONDS
         while pricing.settled_model_id() is None and time.monotonic() < deadline:
             time.sleep(0.01)
         return runtime(request)
@@ -4050,20 +4061,19 @@ def test_a_profile_lookup_that_answers_after_the_wait_but_before_bedrock_answers
     assert len(lookups) == 1
 
 
-def _router_with_a_first_output_deadline(model: str) -> litellm.Router:
+def _router_with_a_first_output_deadline(
+    model: str, deadline: float = INFERENCE_PROFILE_CALL_WAIT_SECONDS
+) -> litellm.Router:
     return litellm.Router(
-        model_list=[
-            {
-                "model_name": "deployment",
-                "litellm_params": {"model": model, "stream_ttft_timeout": INFERENCE_PROFILE_CALL_WAIT_SECONDS},
-            }
-        ],
+        model_list=[{"model_name": "deployment", "litellm_params": {"model": model, "stream_ttft_timeout": deadline}}],
         num_retries=0,
     )
 
 
-def _router_stream_cost(model: str, transport: httpx.MockTransport, is_async: bool) -> object:
-    return _routed_stream_cost(_router_with_a_first_output_deadline(model), transport, is_async)
+def _router_stream_cost(
+    model: str, transport: httpx.MockTransport, is_async: bool, deadline: float = INFERENCE_PROFILE_CALL_WAIT_SECONDS
+) -> object:
+    return _routed_stream_cost(_router_with_a_first_output_deadline(model, deadline), transport, is_async)
 
 
 def _routed_stream_cost(
@@ -4087,17 +4097,19 @@ def _routed_stream_cost(
     return response.logging_obj.response_cost_calculator(litellm.stream_chunk_builder(chunks))
 
 
-@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map", "_long_profile_lookup_wait")
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 def test_a_streamed_profile_call_answers_within_its_stream_ttft_timeout_while_its_lookup_is_slow_and_is_still_priced(
     is_async: bool, respx_mock: respx.MockRouter
 ) -> None:
     arn: Final = _fresh_application_profile_arn()
     model_id_runtime: Final = httpx.MockTransport(_bedrock_runtime(_PROFILE_MODEL))
-    model_id_cost: Final = _router_stream_cost(f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async)
+    model_id_cost: Final = _router_stream_cost(
+        f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async, _FIRST_OUTPUT_DEADLINE_SECONDS
+    )
     transport, lookups = _bedrock_answering_once_its_profile_lookup_settles(arn, respx_mock)
 
-    cost: Final = _router_stream_cost(f"bedrock/converse/{arn}", transport, is_async)
+    cost: Final = _router_stream_cost(f"bedrock/converse/{arn}", transport, is_async, _FIRST_OUTPUT_DEADLINE_SECONDS)
 
     assert isinstance(model_id_cost, float) and model_id_cost > 0
     assert cost == pytest.approx(model_id_cost)
@@ -4137,18 +4149,20 @@ def test_a_profile_lookup_slower_than_a_sync_streamed_calls_first_output_deadlin
     assert len(lookups) == 1
 
 
-@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map", "_long_profile_lookup_wait")
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 def test_a_streamed_profile_call_does_not_wait_on_its_lookup_under_a_default_stream_ttft_timeout_given_as_a_string(
     is_async: bool, respx_mock: respx.MockRouter
 ) -> None:
     arn: Final = _fresh_application_profile_arn()
     model_id_runtime: Final = httpx.MockTransport(_bedrock_runtime(_PROFILE_MODEL))
-    model_id_cost: Final = _router_stream_cost(f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async)
+    model_id_cost: Final = _router_stream_cost(
+        f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async, _FIRST_OUTPUT_DEADLINE_SECONDS
+    )
     transport, lookups = _bedrock_answering_once_its_profile_lookup_settles(arn, respx_mock)
     router: Final = litellm.Router(
         model_list=[{"model_name": "deployment", "litellm_params": {"model": f"bedrock/converse/{arn}"}}],
-        default_litellm_params={"stream_ttft_timeout": str(INFERENCE_PROFILE_CALL_WAIT_SECONDS)},
+        default_litellm_params={"stream_ttft_timeout": str(_FIRST_OUTPUT_DEADLINE_SECONDS)},
         num_retries=0,
     )
 
@@ -4166,9 +4180,7 @@ def _bedrock_answering_while_its_profile_lookup_waits_for_it(
     profile: Final = _profile_runs(_foundation_model_arn("us-east-1"))
 
     def control_plane(request: httpx.Request) -> httpx.Response:
-        if bedrock_called.wait(INFERENCE_PROFILE_CALL_WAIT_SECONDS / 2) and not released.wait(
-            INFERENCE_PROFILE_LOOKUP_TIMEOUT
-        ):
+        if bedrock_called.wait(_LONG_LOOKUP_WAIT_SECONDS / 4) and not released.wait(_HANG_GUARD_SECONDS):
             raise _never_answered(request)
         return profile(request)
 
@@ -4182,21 +4194,23 @@ def _bedrock_answering_while_its_profile_lookup_waits_for_it(
     return httpx.MockTransport(route), lookups
 
 
-@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
+@pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map", "_long_profile_lookup_wait")
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 def test_a_streamed_profile_call_still_waits_on_its_lookup_under_a_stream_ttft_timeout_sent_through_the_proxy(
     is_async: bool, respx_mock: respx.MockRouter
 ) -> None:
     arn: Final = _fresh_application_profile_arn()
     model_id_runtime: Final = httpx.MockTransport(_bedrock_runtime(_PROFILE_MODEL))
-    model_id_cost: Final = _router_stream_cost(f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async)
+    model_id_cost: Final = _router_stream_cost(
+        f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async, _FIRST_OUTPUT_DEADLINE_SECONDS
+    )
     released: Final = threading.Event()
     transport, lookups = _bedrock_answering_while_its_profile_lookup_waits_for_it(arn, respx_mock, released)
     router: Final = litellm.Router(
         model_list=[{"model_name": "deployment", "litellm_params": {"model": f"bedrock/converse/{arn}"}}],
         num_retries=0,
     )
-    request_data: Final = {"stream_ttft_timeout": 10 * INFERENCE_PROFILE_CALL_WAIT_SECONDS}
+    request_data: Final = {"stream_ttft_timeout": 2 * _LONG_LOOKUP_WAIT_SECONDS}
     proxy_data: Final = LiteLLMProxyRequestSetup.add_litellm_data_for_backend_llm_call(
         headers={}, request_data=request_data, user_api_key_dict=UserAPIKeyAuth()
     )
