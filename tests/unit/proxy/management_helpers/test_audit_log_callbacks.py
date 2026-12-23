@@ -521,8 +521,6 @@ class TestS3AuditCallbackParamsDecoupling:
 
 
 class _FlushedStdout:
-    """Holds written text back until flush, like a block-buffered pipe."""
-
     def __init__(self) -> None:
         self._pending: list[str] = []
         self.flushed = ""
