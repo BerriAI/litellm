@@ -5,7 +5,16 @@ from ipaddress import ip_network
 from types import MappingProxyType
 from typing import Any, Final, Literal  # noqa: TID251  # allowed_routes and metadata stay Any for existing callers
 
-from pydantic import Field, PositiveInt, StrictBool, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    PositiveInt,
+    StrictBool,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the raw payload a before-validator receives
 
 from litellm.types.proxy.management_endpoints.request_base import GenerateRequestBase, LiteLLM_ObjectPermissionBase
@@ -98,6 +107,8 @@ class LiteLLMKeyType(str, enum.Enum):
 
 
 class NewKeyPermission(LiteLLM_ObjectPermissionBase):
+    model_config = ConfigDict(frozen=True)
+
     # Only the atomic key writer can persist grants. Keep them out of ordinary permission writes.
     mcp_auth_profiles: Mapping[str, str] | None = Field(
         default=None,
