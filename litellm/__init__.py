@@ -791,6 +791,7 @@ parallel_ai_models: Final[set[str]] = set()  # mutable-ok: populated when the sh
 empiriolabs_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 eevo_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bivia_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+sqwish_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set[str] = set()
 anthropic_google_cloud_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 
@@ -984,6 +985,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "empiriolabs": empiriolabs_models,
             "eevo": eevo_models,
             "bivia": bivia_models,
+            "sqwish": sqwish_models,
             "bedrock_mantle": bedrock_mantle_models,
             "anthropic_google_cloud": anthropic_google_cloud_models,
         }
@@ -1320,6 +1322,7 @@ def _known_models() -> frozenset[str]:
         | empiriolabs_models
         | eevo_models
         | bivia_models
+        | sqwish_models
         | bedrock_mantle_models
         | anthropic_google_cloud_models
         | coralbricks_models
@@ -1484,6 +1487,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "empiriolabs": empiriolabs_models,
         "eevo": eevo_models,
         "bivia": bivia_models,
+        "sqwish": sqwish_models,
         "bedrock_mantle": bedrock_mantle_models,
         "anthropic_google_cloud": anthropic_google_cloud_models,
     }
@@ -2020,6 +2024,9 @@ if TYPE_CHECKING:
     )
     from .llms.bivia.decisions.transformation import (
         BiviaDecisionsConfig as BiviaDecisionsConfig,
+    )
+    from .llms.sqwish.decisions.transformation import (
+        SqwishDecisionsConfig as SqwishDecisionsConfig,
     )
     from .llms.empiriolabs.decisions.transformation import (
         EmpirioLabsDecisionsConfig as EmpirioLabsDecisionsConfig,

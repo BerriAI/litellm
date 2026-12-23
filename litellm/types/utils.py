@@ -4870,6 +4870,7 @@ class LlmProviders(str, Enum):
     BESPOKE = "bespoke"
     EEVO = "eevo"
     BIVIA = "bivia"
+    SQWISH = "sqwish"
     EMPIRIOLABS = "empiriolabs"
     EU_JEV = "eu_jev"
     MISTRAL = "mistral"

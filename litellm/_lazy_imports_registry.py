@@ -221,6 +221,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "BespokeDecisionsConfig": (".llms.bespoke.decisions.transformation", "BespokeDecisionsConfig"),
                 "EevoDecisionsConfig": (".llms.eevo.decisions.transformation", "EevoDecisionsConfig"),
                 "BiviaDecisionsConfig": (".llms.bivia.decisions.transformation", "BiviaDecisionsConfig"),
+                "SqwishDecisionsConfig": (".llms.sqwish.decisions.transformation", "SqwishDecisionsConfig"),
                 "EmpirioLabsDecisionsConfig": (
                     ".llms.empiriolabs.decisions.transformation",
                     "EmpirioLabsDecisionsConfig",
