@@ -8,16 +8,18 @@ class AporiaGuardrailConfigModel(GuardrailConfigModel):
         default=None,
         description=(
             "The API key for the Aporia guardrail. If not provided, the `APORIA_API_KEY` environment variable "
-            "is checked. Use the same spelling for both env variables. If both spellings hold values, the "
-            "deprecated `APORIO_API_KEY` wins and the proxy logs a warning to rename it."
+            "is read. While the deprecated `APORIO_*` name of any field left out of the config holds a value, "
+            "all of those fields are read from their `APORIO_*` names instead and the proxy logs a warning to "
+            "rename them."
         ),
     )
     api_base: str | None = Field(
         default=None,
         description=(
             "The API base for the Aporia guardrail. If not provided, the `APORIA_API_BASE` environment variable "
-            "is checked. Use the same spelling for both env variables. If both spellings hold values, the "
-            "deprecated `APORIO_API_BASE` wins and the proxy logs a warning to rename it."
+            "is read. While the deprecated `APORIO_*` name of any field left out of the config holds a value, "
+            "all of those fields are read from their `APORIO_*` names instead and the proxy logs a warning to "
+            "rename them."
         ),
     )
 
