@@ -4958,7 +4958,29 @@ async def test_create_file_keeps_the_unsupported_params_error_of_a_refused_row_a
 
     assert exc_info.value.status_code == 400
     assert _UNCONVERTIBLE_SECOND_LINE in exc_info.value.message
-    assert exc_info.value.message.count("litellm.UnsupportedParamsError") == 1
+    assert str(exc_info.value).startswith(f"{_UNCONVERTIBLE_SECOND_LINE}bedrock does not support parameters")
+    assert not put_route.called
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@pytest.mark.asyncio
+async def test_create_file_keeps_the_param_and_code_of_a_refused_responses_row(respx_mock: respx.MockRouter) -> None:
+    put_route: Final = respx_mock.put(url__regex=r"https://s3\..+").respond(status_code=200)
+    roleless_line: Final = json.dumps(
+        {
+            "custom_id": "req-2",
+            "method": "POST",
+            "url": "/v1/responses",
+            "body": {"model": _CLAUDE_BATCH_MODEL, "input": [{"type": "message", "content": "hi"}]},
+        }
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        await _create_batch_file(f"{_VALID_BATCH_LINE}\n{roleless_line}\n")
+
+    assert (exc_info.value.param, exc_info.value.code) == ("input[0].role", "invalid_value")
+    assert str(exc_info.value).startswith(_UNCONVERTIBLE_SECOND_LINE)
+    assert "litellm.BadRequestError" not in str(exc_info.value)
     assert not put_route.called
 
 

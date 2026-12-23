@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import posixpath
+import re
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
@@ -410,18 +411,11 @@ def _batch_line_error(line_number: int, problem: str) -> BedrockError:
     return _client_error(_batch_line_message(line_number, problem))
 
 
-def _unconvertible_line_problem(reason: str) -> str:
-    return f"could not be converted to a Bedrock batch record: {reason}"
+_ERROR_NAME_PREFIXES: Final = re.compile(r"^(?:litellm\.\w+: )+")
 
 
-def _refused_batch_line_error(line_number: int, error: BadRequestError) -> BadRequestError:
-    reason: Final = (
-        str(error).removeprefix("litellm.UnsupportedParamsError: ").removeprefix("litellm.BadRequestError: ")
-    )
-    message: Final = _batch_line_message(line_number, _unconvertible_line_problem(reason))
-    if isinstance(error, UnsupportedParamsError):
-        return UnsupportedParamsError(message=message, model=error.model, llm_provider="bedrock")
-    return BadRequestError(message=message, model=error.model, llm_provider="bedrock")
+def _unconvertible_line_problem(error: Exception) -> str:
+    return f"could not be converted to a Bedrock batch record: {_ERROR_NAME_PREFIXES.sub('', str(error))}"
 
 
 class _S3MediaInBatchRecord(ValueError):
@@ -1346,9 +1340,10 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         except _S3MediaInBatchRecord as e:
             raise _batch_line_error(batch_input_line.line_number, str(e)) from e
         except BadRequestError as e:
-            raise _refused_batch_line_error(batch_input_line.line_number, e) from e
+            e.message = _batch_line_message(batch_input_line.line_number, _unconvertible_line_problem(e))
+            raise
         except _BATCH_RECORD_CONVERSION_ERRORS as e:
-            raise _batch_line_error(batch_input_line.line_number, _unconvertible_line_problem(str(e))) from e
+            raise _batch_line_error(batch_input_line.line_number, _unconvertible_line_problem(e)) from e
 
     def _transform_openai_batch_record(
         self,
