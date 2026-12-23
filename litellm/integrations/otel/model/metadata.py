@@ -333,12 +333,12 @@ class LLMCallEvent:
         return not self.is_no_upstream_call and self.payload is not None and (self.upstream_started or self.cache_hit)
 
     @classmethod
-    def from_dict(cls, kwargs: Mapping[str, object]) -> LLMCallEvent:
+    def from_dict(cls, kwargs: Mapping[str, object], *, langfuse_defaults: bool = False) -> LLMCallEvent:
         raw_payload: Final = kwargs.get("standard_logging_object")
         payload: Final = cast("StandardLoggingPayload", raw_payload) if raw_payload else None
         operation: Final = resolve_operation(as_str(kwargs.get("call_type")), kwargs.get(PASSTHROUGH_OPERATION_KEY))
         model: Final = as_str(kwargs.get("model")) or ""
-        trace: Final = caller_trace_controls(kwargs)
+        trace: Final = caller_trace_controls(kwargs, langfuse_defaults="completed" if langfuse_defaults else None)
         return cls(
             call_id=_call_id(payload, kwargs),
             payload=payload,
@@ -448,12 +448,9 @@ def caller_session_id(kwargs: Mapping[str, object], trace: TraceControls) -> str
         if (metadata := as_str_mapping(params.get(key))) is not None
     )
     from_body: Final = tuple(session for body in bodies if (session := as_str(body.get("session_id"))))
-    minted: Final = frozenset(
-        session
-        for body in bodies
-        if body.get(SESSION_ID_GENERATED_METADATA_KEY) and (session := as_str(body.get("session_id")))
-    )
-    if minted:
+    marked: Final = tuple(body for body in bodies if body.get(SESSION_ID_GENERATED_METADATA_KEY))
+    minted: Final = frozenset(session for body in marked if (session := as_str(body.get("session_id"))))
+    if marked:
         return next((session for session in (trace.session_id, *from_body) if session and session not in minted), None)
     explicit: Final = as_str(params.get("litellm_session_id"))
     echoes_trace_id: Final = explicit is not None and any(as_str(body.get("trace_id")) == explicit for body in bodies)

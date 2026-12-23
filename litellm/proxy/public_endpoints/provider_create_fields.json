@@ -480,6 +480,54 @@
     "default_model_placeholder": "bedrock_mantle/openai.gpt-oss-120b"
   },
   {
+    "provider": "ANTHROPIC_GOOGLE_CLOUD",
+    "provider_display_name": "Anthropic on Google Cloud",
+    "litellm_provider": "anthropic_google_cloud",
+    "credential_fields": [
+      {
+        "key": "vertex_credentials",
+        "label": "Google Cloud Credentials",
+        "placeholder": null,
+        "tooltip": "Optional. Upload your Google Cloud service account JSON file. If not provided, uses Application Default Credentials (ADC).",
+        "required": false,
+        "field_type": "upload",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "vertex_project",
+        "label": "Google Cloud Project",
+        "placeholder": "my-project-id",
+        "tooltip": "Optional. Defaults to the ANTHROPIC_GOOGLE_CLOUD_PROJECT environment variable, then the project of the uploaded credentials. Without uploaded credentials, GOOGLE_CLOUD_PROJECT comes before the project of the default credentials.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "workspace_id",
+        "label": "Workspace ID",
+        "placeholder": "wrkspc_...",
+        "tooltip": "Claude workspace on Google Cloud. Defaults to the ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID environment variable.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_base",
+        "label": "API Base (Optional)",
+        "placeholder": null,
+        "tooltip": "Overrides the whole invoke base, e.g. https://claude.googleapis.com/v1/projects/<project>/locations/global/workspaces/<workspace>/invoke",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "anthropic_google_cloud/claude-opus-5-5"
+  },
+  {
     "provider": "Anthropic",
     "provider_display_name": "Anthropic",
     "litellm_provider": "anthropic",
@@ -889,6 +937,34 @@
       }
     ],
     "default_model_placeholder": "bespoke/nimble"
+  },
+  {
+    "provider": "Bivia",
+    "provider_display_name": "Bivia (Articul8)",
+    "litellm_provider": "bivia",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.articul8.ai/bivia",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "bivia/dec-1"
   },
   {
     "provider": "BYTEZ",
@@ -1648,6 +1724,37 @@
       }
     ],
     "default_model_placeholder": "gpt-3.5-turbo"
+  },
+  {
+    "provider": "Eevo",
+    "provider_display_name": "Eevo",
+    "litellm_provider": "eevo",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "EEVO_API_BASE, else https://eevo.io/api",
+        "tooltip": "Eevo endpoint. Use eu.eevo.io to run requests in the EU region. Leave empty to use the proxy's EEVO_API_BASE, else the global region.",
+        "required": false,
+        "field_type": "select",
+        "options": [
+          "https://eevo.io/api",
+          "https://eu.eevo.io/api"
+        ],
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "eevo/eevo-1"
   },
   {
     "provider": "EU_JEV",
@@ -3848,6 +3955,34 @@
     "default_model_placeholder": "huawei_maas/glm-5.3"
   },
   {
+    "provider": "COREWEAVE",
+    "provider_display_name": "CoreWeave",
+    "litellm_provider": "coreweave",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.inference.wandb.ai/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "Forge API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "coreweave/zai-org/GLM-5.3-Flash"
+  },
+  {
     "provider": "LYCEUM",
     "provider_display_name": "Lyceum",
     "litellm_provider": "lyceum",
@@ -4537,7 +4672,7 @@
   },
   {
     "provider": "WANDB",
-    "provider_display_name": "Wandb",
+    "provider_display_name": "CoreWeave (wandb)",
     "litellm_provider": "wandb",
     "credential_fields": [
       {
@@ -4561,7 +4696,7 @@
         "default_value": null
       }
     ],
-    "default_model_placeholder": "gpt-3.5-turbo"
+    "default_model_placeholder": "wandb/zai-org/GLM-5.3-Flash"
   },
   {
     "provider": "WATSONX",
@@ -4770,7 +4905,7 @@
         "key": "api_key",
         "label": "Zoom AI Services API Key",
         "placeholder": null,
-        "tooltip": "Get your credentials at https://www.zoom.ai/. Supports Zoom Scribe Fast on /v1/audio/transcriptions.",
+        "tooltip": "Get your credentials at https://www.zoom.ai/. Supports Zoom Scribe Fast on /v1/audio/transcriptions and the Zoom Voice Agent on /v1/realtime.",
         "required": true,
         "field_type": "password",
         "options": null,

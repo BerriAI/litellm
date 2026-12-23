@@ -876,18 +876,28 @@ _DISCOVERY_RANK_PATH: Final = "/v1/projects/p/locations/global/rankingConfigs/de
 _RANKER: Final = "semantic-ranker-default-004"
 
 
+# Google ranks with this model when the request names none (checked 2026-12-10):
+# https://cloud.google.com/generative-ai-app-builder/docs/reference/rest/v1/projects.locations.rankingConfigs/rank
+_DEFAULT_RANKER: Final = "semantic-ranker-default@latest"
+_DISCOVERY_RANK_URL: Final = f"https://discoveryengine.googleapis.com{_DISCOVERY_RANK_PATH}"
+
+
 @pytest.mark.parametrize(
-    ("url", "request_body", "priced"),
+    ("url", "request_body", "priced_as"),
     (
-        (f"https://discoveryengine.googleapis.com{_DISCOVERY_RANK_PATH}?alt=json", {"model": _RANKER}, True),
-        (f"https://discoveryengine.googleapis.com{_DISCOVERY_RANK_PATH}", {}, False),
-        (f"https://other.example{_DISCOVERY_RANK_PATH}", {"model": _RANKER}, False),
-        ("https://discoveryengine.googleapis.com/v1/jobs/x:rank", {"model": _RANKER}, False),
+        (f"{_DISCOVERY_RANK_URL}?alt=json", {"model": _RANKER}, _RANKER),
+        (_DISCOVERY_RANK_URL, {}, _DEFAULT_RANKER),
+        (_DISCOVERY_RANK_URL, {"model": None}, _DEFAULT_RANKER),
+        (_DISCOVERY_RANK_URL, {"model": ""}, _DEFAULT_RANKER),
+        (f"https://other.example{_DISCOVERY_RANK_PATH}", {"model": _RANKER}, None),
+        ("https://discoveryengine.googleapis.com/v1/jobs/x:rank", {"model": _RANKER}, None),
     ),
 )
 def test_only_discovery_ranking_configs_receive_rerank_pricing(
-    url: str, request_body: dict[str, str], priced: bool
+    url: str, request_body: dict[str, str | None], priced_as: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    rates: Final = {_RANKER: 0.003, _DEFAULT_RANKER: 0.007}
+    for model, rate in rates.items():
+        monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", {"input_cost_per_query": rate})
     normalized: Final = _normalize(url, {"records": []}, {**request_body, "records": [{"id": "a"}]})
-    expected: Final = litellm.model_cost[f"vertex_ai/{_RANKER}"]["input_cost_per_query"] if priced else None
-    assert normalized["kwargs"].get("response_cost") == expected
+    assert normalized["kwargs"].get("response_cost") == (rates[priced_as] if priced_as else None)

@@ -72,7 +72,6 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "cost_per_token": (".cost.dispatch", "cost_per_token"),
                 "response_cost_calculator": (".cost.entry", "response_cost_calculator"),
                 "Logging": ("litellm.litellm_core_utils.litellm_logging", "Logging"),
-                "modify_integration": ("litellm.litellm_core_utils.litellm_logging", "modify_integration"),
                 "run_server": ("litellm.proxy.proxy_cli", "run_server"),
                 "get_optional_params": (".utils", "get_optional_params"),
                 "get_response_string": (".utils", "get_response_string"),
@@ -81,6 +80,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "create_tokenizer": (".utils", "create_tokenizer"),
                 "supports_function_calling": (".utils", "supports_function_calling"),
                 "supports_web_search": (".utils", "supports_web_search"),
+                "supports_service_tier": (".utils", "supports_service_tier"),
                 "supports_tool_search": (".utils", "supports_tool_search"),
                 "supports_url_context": (".utils", "supports_url_context"),
                 "supports_continuation": (".utils", "supports_continuation"),
@@ -159,6 +159,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     ".llms.bedrock.claude_platform.transformation",
                     "BedrockClaudePlatformConfig",
                 ),
+                "AnthropicGoogleCloudConfig": (
+                    ".llms.anthropic_google_cloud.chat.transformation",
+                    "AnthropicGoogleCloudConfig",
+                ),
                 "AnthropicTextConfig": (".llms.anthropic.completion.transformation", "AnthropicTextConfig"),
                 "GroqSTTConfig": (".llms.groq.stt.transformation", "GroqSTTConfig"),
                 "TritonConfig": (".llms.triton.completion.transformation", "TritonConfig"),
@@ -181,6 +185,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "HostedVLLMRerankConfig": (".llms.hosted_vllm.rerank.transformation", "HostedVLLMRerankConfig"),
                 "PerplexityDecisionsConfig": (".llms.perplexity.decisions.transformation", "PerplexityDecisionsConfig"),
                 "GeminiDecisionsConfig": (".llms.gemini.decisions.transformation", "GeminiDecisionsConfig"),
+                "VertexAIDecisionsConfig": (".llms.vertex_ai.decisions.transformation", "VertexAIDecisionsConfig"),
                 "NaceDecisionsConfig": (".llms.nace.decisions.transformation", "NaceDecisionsConfig"),
                 "TypeSafeDecisionsConfig": (".llms.typesafe.decisions.transformation", "TypeSafeDecisionsConfig"),
                 "ParallelAIDecisionsConfig": (
@@ -214,6 +219,8 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "OllamaDecisionsConfig": (".llms.ollama.decisions.transformation", "OllamaDecisionsConfig"),
                 "LayaDecisionsConfig": (".llms.laya.decisions.transformation", "LayaDecisionsConfig"),
                 "BespokeDecisionsConfig": (".llms.bespoke.decisions.transformation", "BespokeDecisionsConfig"),
+                "EevoDecisionsConfig": (".llms.eevo.decisions.transformation", "EevoDecisionsConfig"),
+                "BiviaDecisionsConfig": (".llms.bivia.decisions.transformation", "BiviaDecisionsConfig"),
                 "EmpirioLabsDecisionsConfig": (
                     ".llms.empiriolabs.decisions.transformation",
                     "EmpirioLabsDecisionsConfig",
@@ -255,6 +262,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "BedrockClaudePlatformMessagesConfig": (
                     ".llms.bedrock.claude_platform.messages_transformation",
                     "BedrockClaudePlatformMessagesConfig",
+                ),
+                "AnthropicGoogleCloudMessagesConfig": (
+                    ".llms.anthropic_google_cloud.messages.transformation",
+                    "AnthropicGoogleCloudMessagesConfig",
                 ),
                 "AmazonAnthropicClaudeMessagesConfig": (
                     ".llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation",
@@ -367,10 +378,6 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "AmazonStability3Config": (
                     ".llms.bedrock.image_generation.amazon_stability3_transformation",
                     "AmazonStability3Config",
-                ),
-                "AmazonNovaCanvasConfig": (
-                    ".llms.bedrock.image_generation.amazon_nova_canvas_transformation",
-                    "AmazonNovaCanvasConfig",
                 ),
                 "AmazonTitanG1Config": (".llms.bedrock.embed.amazon_titan_g1_transformation", "AmazonTitanG1Config"),
                 "AmazonTitanMultimodalEmbeddingG1Config": (
@@ -528,7 +535,6 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     ".llms.inception.completion.transformation",
                     "InceptionTextCompletionConfig",
                 ),
-                "AzureOpenAIAssistantsAPIConfig": (".llms.azure.azure", "AzureOpenAIAssistantsAPIConfig"),
                 "HerokuChatConfig": (".llms.heroku.chat.transformation", "HerokuChatConfig"),
                 "CometAPIConfig": (".llms.cometapi.chat.transformation", "CometAPIConfig"),
                 "AzureOpenAIConfig": (".llms.azure.chat.gpt_transformation", "AzureOpenAIConfig"),

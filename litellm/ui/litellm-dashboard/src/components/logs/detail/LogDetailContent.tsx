@@ -108,6 +108,9 @@ export function LogDetailContent({
           type: errorInfo.error_class || "error",
           code: errorInfo.error_code || "unknown",
           param: null,
+          ...(errorInfo.provider_specific_fields && Object.keys(errorInfo.provider_specific_fields).length > 0
+            ? { provider_specific_fields: errorInfo.provider_specific_fields }
+            : {}),
         },
       };
     }
@@ -337,6 +340,14 @@ function ErrorDescription({ errorInfo }: { errorInfo: any }) {
       {errorInfo.error_message && (
         <div>
           <span className="font-semibold">{t("logs.detail.content.errorMessage")}</span> {errorInfo.error_message}
+        </div>
+      )}
+      {errorInfo.provider_specific_fields && Object.keys(errorInfo.provider_specific_fields).length > 0 && (
+        <div className="mt-2">
+          <span className="font-semibold">{t("logs.detail.content.providerSpecificFields")}</span>
+          <pre className="mt-1 max-h-48 overflow-auto rounded bg-muted/60 p-2 font-mono text-xs whitespace-pre-wrap break-all">
+            {JSON.stringify(errorInfo.provider_specific_fields, null, 2)}
+          </pre>
         </div>
       )}
     </div>
