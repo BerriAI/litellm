@@ -306,7 +306,7 @@ def _billing_header_as_own_block(system: str, *, only_claude_code_fields: bool) 
     """Bedrock drops a whole text block that starts with the billing header, so the instructions need their own."""
     header: Final = claude_code_billing_header_text(system, only_claude_code_fields=only_claude_code_fields)
     instructions: Final = system.partition("\n")[2]
-    if header is None or not instructions:
+    if header is None or not instructions.strip():
         return system
     return [{"type": "text", "text": header}, {"type": "text", "text": instructions}]
 
@@ -506,7 +506,7 @@ class AnthropicAdapter:
         #########################################################
         # Created Typed Request Body
         #########################################################
-        request_body: Final = AnthropicMessagesRequest(model=model, messages=messages, **kwargs)
+        request_body: Final = AnthropicMessagesRequest(model=model, messages=messages, **kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
 
         (
             translated_body,

@@ -25,12 +25,12 @@ use crate::{
         beta_gated_fields::strip_beta_gated_request,
         beta_headers::BetaPolicy,
         common_utils::{
-            existing_betas, merge_beta_headers, strip_billing_metadata_from_system,
+            existing_betas, merge_beta_headers, strip_leading_billing_metadata_from_system,
             supports_effort_param,
         },
         messages::transformation::{
             ANTHROPIC_MESSAGES_CONFIG, drop_sampling_params_removed_by_version,
-            provider_feature_betas,
+            provider_feature_betas, without_unserved_resumption,
         },
     },
     base_llm::{
@@ -202,6 +202,7 @@ impl MessagesDialect for VertexAiMessagesConfig {
             context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::VertexAi,
         );
+        let request = without_unserved_resumption(request, BetaProvider::VertexAi);
         let request = normalize_system_role_messages(
             request,
             context
@@ -218,7 +219,7 @@ impl MessagesDialect for VertexAiMessagesConfig {
                 system: request
                     .params
                     .system
-                    .and_then(strip_billing_metadata_from_system),
+                    .and_then(strip_leading_billing_metadata_from_system),
                 ..request.params
             },
             ..request
@@ -1176,7 +1177,7 @@ mod tests {
     }
 
     #[rstest]
-    fn leading_system_roles_are_hoisted_billing_blocks_drop_and_scope_is_stripped() {
+    fn leading_system_roles_are_hoisted_the_leading_billing_block_drops_and_scope_is_stripped() {
         let body = transformed(
             json!({
                 "model": "claude-sonnet-4-5",
@@ -1201,6 +1202,7 @@ mod tests {
             body["system"],
             json!([
                 {"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2"},
                 {"type": "text", "text": "leading system"}
             ])
         );

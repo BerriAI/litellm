@@ -44,6 +44,7 @@ const defaultProps = {
   onSelectServer: vi.fn(),
   onCustomServer: vi.fn(),
   onInstalled: vi.fn(),
+  onAddClient: vi.fn(),
   existing: [],
   accessGroups: ["support"],
   accessToken: "tok",
@@ -317,7 +318,7 @@ describe("MCPDiscovery", () => {
       expect(ready.getAllByRole("button").map((button) => button.textContent)).toEqual(["Notion", "Install"]);
       const rest = within(section("Needs setup first"));
       expect(rest.getAllByRole("button", { name: /^Set up / })).toHaveLength(5);
-      expect(rest.getByText("Needs a client ID")).toBeInTheDocument();
+      expect(rest.getByText("Needs a client ID from Google")).toBeInTheDocument();
       expect(rest.getByText("Needs your server's URL")).toBeInTheDocument();
       expect(rest.getByText("Needs keys or connection details")).toBeInTheDocument();
       expect(rest.getByText("Runs a command on your gateway")).toBeInTheDocument();
@@ -532,21 +533,51 @@ describe("MCPDiscovery", () => {
       expect(installMCPServers).not.toHaveBeenCalled();
     });
 
-    it("opens the full form from Set up on a server that needs a client ID", async () => {
+    it("installs a server that needs a client ID and asks for the client, without saying installed", async () => {
       serves([gmail]);
+      vi.mocked(installMCPServers).mockResolvedValue(added("gmail"));
       render(<MCPDiscovery {...defaultProps} />);
       await userEvent.click(await setUp("Gmail"));
 
-      expect(defaultProps.onSelectServer).toHaveBeenCalledExactlyOnceWith(gmail);
+      await waitFor(() => expect(defaultProps.onAddClient).toHaveBeenCalledExactlyOnceWith(gmail.oauth_client));
+      expect(installMCPServers).toHaveBeenCalledExactlyOnceWith("tok", expect.objectContaining({ servers: ["gmail"] }));
+      expect(defaultProps.onSelectServer).not.toHaveBeenCalled();
+      expect(toast.success).not.toHaveBeenCalled();
+    });
+
+    it("asks for the client of a server waiting for one without installing it again", async () => {
+      serves([gmail]);
+      render(<MCPDiscovery {...defaultProps} existing={[onGateway("gmail", { needs_oauth_client: "gmail" })]} />);
+      await userEvent.click(await setUp("Gmail"));
+
+      expect(screen.queryByText(/^Installed/)).not.toBeInTheDocument();
+      expect(defaultProps.onAddClient).toHaveBeenCalledExactlyOnceWith(gmail.oauth_client);
       expect(installMCPServers).not.toHaveBeenCalled();
     });
 
-    it("does not call a server installed while it still needs a client ID", async () => {
+    it("does not ask for a client when the install was refused", async () => {
       serves([gmail]);
-      render(<MCPDiscovery {...defaultProps} existing={[onGateway("gmail", { needs_oauth_client: "gmail" })]} />);
+      vi.mocked(installMCPServers).mockResolvedValue(refused("gmail", "database unavailable"));
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await setUp("Gmail"));
 
-      expect(await setUp("Gmail")).toBeDisabled();
-      expect(screen.queryByText(/^Installed/)).not.toBeInTheDocument();
+      expect(await screen.findByRole("alert")).toHaveTextContent("database unavailable");
+      expect(screen.getByRole("button", { name: "Set up Gmail" })).toBeEnabled();
+      expect(defaultProps.onAddClient).not.toHaveBeenCalled();
+    });
+
+    it("does not open the client dialog over whatever came after the catalog was closed", async () => {
+      serves([gmail]);
+      const answer = later();
+      const { rerender } = render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await setUp("Gmail"));
+      rerender(<MCPDiscovery {...defaultProps} isVisible={false} />);
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      answer(added("gmail"));
+
+      await waitFor(() => expect(defaultProps.onInstalled).toHaveBeenCalledOnce());
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(defaultProps.onAddClient).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -615,6 +646,25 @@ describe("MCPDiscovery", () => {
       expect(screen.getByRole("button", { name: "Install Notion" })).toBeDisabled();
       expect(screen.getByRole("button", { name: "Set up GitLab" })).toBeEnabled();
     });
+
+    it.each(["Everyone", "MCP access groups"])(
+      "installs a server that needs a client for admins only with %s chosen",
+      async (choice) => {
+        serves([notion, gmail]);
+        vi.mocked(installMCPServers).mockResolvedValue(added("gmail"));
+        render(<MCPDiscovery {...defaultProps} />);
+        await userEvent.click(await screen.findByRole("radio", { name: choice }));
+        expect(within(section("Needs setup first")).getByText(/They start as admins only/)).toBeInTheDocument();
+        await userEvent.click(await setUp("Gmail"));
+
+        expect(installMCPServers).toHaveBeenCalledExactlyOnceWith("tok", {
+          servers: ["gmail"],
+          access_groups: [],
+          allow_all_keys: false,
+        });
+        await waitFor(() => expect(defaultProps.onAddClient).toHaveBeenCalledOnce());
+      },
+    );
 
     it("asks for a group before installing for access groups, and takes a typed one", async () => {
       vi.mocked(installMCPServers).mockResolvedValue(added("notion"));

@@ -550,6 +550,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/mcp/server",
         "/v1/mcp/server/{path:path}",
         "/v1/mcp/sessions",
+        "/v1/mcp/logs",
     ]
 
     # Backwards-compat union — virtual keys may be configured with
@@ -581,9 +582,11 @@ class LiteLLMRoutes(enum.Enum):
 
     agent_change_routes = (
         "/v1/change_requests",
+        "/v1/change_requests/agents",
         "/v1/change_requests/{change_id}",
         "/v1/change_requests/{change_id}/withdraw",
         "/v1/change_requests/{change_id}/decide",
+        "/v1/agents/{agent_id}/rollback",
     )
 
     # Backwards-compat union — virtual keys may be configured with
@@ -3539,6 +3542,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "budgets and the key owner's personal max_budget does not apply "
             "(see GitHub issue #12905)."
         ),
+    )
+    enable_change_requests: bool = Field(
+        default=False,
+        description="Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.",
     )
     agent_access_default_deny: bool = Field(
         False,
