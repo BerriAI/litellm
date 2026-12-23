@@ -84,6 +84,7 @@ class LiteralAILogger(CustomBatchLogger):
             flush_lock=self.flush_lock,
             batch_size=int(batch_size) if batch_size else None,
         )
+        self._flush_timer: threading.Timer | None = None
         atexit.register(LiteralAILogger._send_remaining_steps, weakref.ref(self))
 
     def log_success_event(
@@ -104,6 +105,8 @@ class LiteralAILogger(CustomBatchLogger):
             )
             if self._sync_batch_is_due():
                 self._send_batch()
+            else:
+                self._schedule_flush()
         except Exception:
             verbose_logger.exception("Literal AI Layer Error - error logging success event.")
 
@@ -121,6 +124,8 @@ class LiteralAILogger(CustomBatchLogger):
             )
             if self._sync_batch_is_due():
                 self._send_batch()
+            else:
+                self._schedule_flush()
         except Exception:
             verbose_logger.exception("Literal AI Layer Error - error logging failure event.")
 
@@ -133,6 +138,25 @@ class LiteralAILogger(CustomBatchLogger):
     def _sync_batch_is_due(self) -> bool:
         return len(self.log_queue) >= self.batch_size or time.time() - self.last_flush_time >= self.flush_interval
 
+    @staticmethod
+    def _send_steps_left_waiting(logger_ref: "weakref.ref[LiteralAILogger]") -> None:
+        logger: Final = logger_ref()
+        if logger is not None:
+            logger._send_batch()
+            if logger.log_queue:
+                logger._schedule_flush()
+
+    def _schedule_flush(self) -> None:
+        """Send a partial batch after flush_interval even when no further sync event arrives."""
+        with self._queue_lock:
+            if self._flush_timer is not None and self._flush_timer.is_alive():
+                return
+            self._flush_timer = threading.Timer(
+                self.flush_interval, LiteralAILogger._send_steps_left_waiting, args=(weakref.ref(self),)
+            )
+            self._flush_timer.daemon = True
+            self._flush_timer.start()
+
     def _requeue_steps(self, steps: Sequence[Mapping[str, object]]) -> None:
         with self._queue_lock:
             self.log_queue[:0] = steps
@@ -140,9 +164,9 @@ class LiteralAILogger(CustomBatchLogger):
             if overflow > 0:
                 del self.log_queue[:overflow]
 
-    def _take_steps(self) -> tuple[Mapping[str, object], ...]:
+    def _take_steps(self, limit: int | None = None) -> tuple[Mapping[str, object], ...]:
         with self._queue_lock:
-            taken: Final = tuple(self.log_queue)
+            taken: Final = tuple(self.log_queue[:limit])
             del self.log_queue[: len(taken)]
             return taken
 
@@ -152,12 +176,15 @@ class LiteralAILogger(CustomBatchLogger):
                 await self.async_send_batch()
             self.last_flush_time = time.time()
 
-    def _send_batch(self):
-        steps: Final = self._take_steps()
+    def _send_batch(self) -> None:
+        """Upload the queue in batch_size uploads, stopping at the first one that fails."""
         self.last_flush_time = time.time()
-        if not steps:
-            return
+        while steps := self._take_steps(self.batch_size):
+            if not self._upload_steps(steps):
+                self._requeue_steps(steps)
+                return
 
+    def _upload_steps(self, steps: Sequence[Mapping[str, object]]) -> bool:
         url: Final = f"{self.literalai_api_url}/api/graphql"
         query: Final = self._steps_query_builder(steps)
         variables: Final = self._steps_variables_builder(steps)
@@ -170,15 +197,14 @@ class LiteralAILogger(CustomBatchLogger):
                 },
                 headers=self.headers,
             )
-
-            if response.status_code >= 300:
-                verbose_logger.error("Literal AI Error: %s - %s", response.status_code, response.text)
-                self._requeue_steps(steps)
-            else:
-                verbose_logger.debug("Batch of %s runs successfully created", len(steps))
         except Exception:
             verbose_logger.exception("Literal AI Layer Error")
-            self._requeue_steps(steps)
+            return False
+        if response.status_code >= 300:
+            verbose_logger.error("Literal AI Error: %s - %s", response.status_code, response.text)
+            return False
+        verbose_logger.debug("Batch of %s runs successfully created", len(steps))
+        return True
 
     async def async_log_success_event(
         self, kwargs: _LiteralAILoggingKwargs, response_obj: object, start_time: datetime, end_time: datetime

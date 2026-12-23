@@ -1,6 +1,8 @@
 import asyncio
 import atexit
 import json
+import threading
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Final
@@ -97,15 +99,53 @@ def test_literal_ai_sync_logging_uploads_each_step_once(
     assert logger.log_queue == []
 
 
-def _recording_logger(uploaded: list[str], statuses: list[int]) -> LiteralAILogger:
+class _HeldTimer:
+    """Stands in for threading.Timer so a test decides when the flush interval has passed."""
+
+    def __init__(self, interval: float, function: Callable[..., None], args: tuple[object, ...] = ()) -> None:
+        self.interval: Final = interval
+        self.daemon = False
+        self._function: Final = function
+        self._args: Final = args
+        self._waiting = False
+
+    def start(self) -> None:
+        self._waiting = True
+
+    def is_alive(self) -> bool:
+        return self._waiting
+
+    def fire(self) -> None:
+        self._waiting = False
+        self._function(*self._args)
+
+
+@pytest.fixture(autouse=True)
+def held_timers(monkeypatch: pytest.MonkeyPatch) -> list[_HeldTimer]:
+    timers: Final[list[_HeldTimer]] = []
+
+    def hold(interval: float, function: Callable[..., None], args: tuple[object, ...] = ()) -> _HeldTimer:
+        timers.append(_HeldTimer(interval, function, args))
+        return timers[-1]
+
+    monkeypatch.setattr(threading, "Timer", hold)
+    return timers
+
+
+def _recording_logger(
+    uploaded: list[str], statuses: Sequence[int], flush_interval: float = float("inf")
+) -> LiteralAILogger:
+    """A logger whose uploads are recorded, and whose flush interval never passes unless a test sets one."""
+    remaining_statuses: Final = iter(statuses)
+
     def record(request: httpx.Request) -> httpx.Response:
-        status: Final = statuses.pop(0) if statuses else 200
+        status: Final = next(remaining_statuses, 200)
         if status == 200:
             variables: Final = json.loads(request.content)["variables"]
             uploaded.extend(value for name, value in variables.items() if name.startswith("id_"))
         return httpx.Response(status, json={})
 
-    logger: Final = LiteralAILogger(literalai_api_key="literal-key")
+    logger: Final = LiteralAILogger(literalai_api_key="literal-key", flush_interval=flush_interval)
     logger.sync_http_handler.client = httpx.Client(transport=httpx.MockTransport(record))
     return logger
 
@@ -142,13 +182,53 @@ def test_literal_ai_sync_logging_uploads_a_partial_batch_once_the_flush_interval
 ) -> None:
     monkeypatch.setenv("LITERAL_BATCH_SIZE", "100")
     uploaded: Final[list[str]] = []
-    logger: Final = _recording_logger(uploaded, statuses=[])
-    logger.flush_interval = 0
+    logger: Final = _recording_logger(uploaded, statuses=[], flush_interval=0.001)
+    logger.last_flush_time -= 1
 
     logger.log_success_event(_logged_call({}, "only"), None, START, START)
 
     assert uploaded == ["only"]
     assert logger.log_queue == []
+
+
+def test_literal_ai_sync_logging_uploads_a_partial_batch_when_no_further_call_arrives(
+    monkeypatch: pytest.MonkeyPatch, held_timers: list[_HeldTimer]
+) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "100")
+    uploaded: Final[list[str]] = []
+    logger: Final = _recording_logger(uploaded, statuses=[500], flush_interval=7)
+    logger.log_success_event(_logged_call({}, "a"), None, START, START)
+    logger.log_success_event(_logged_call({}, "b"), None, START, START)
+    assert [timer.interval for timer in held_timers] == [7]
+    assert uploaded == []
+
+    held_timers[0].fire()
+    assert uploaded == []
+    assert [timer.interval for timer in held_timers] == [7, 7]
+
+    held_timers[1].fire()
+    assert uploaded == ["a", "b"]
+    assert logger.log_queue == []
+
+
+def test_literal_ai_sync_logging_retries_a_rejected_batch_without_growing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "2")
+    sizes: Final[list[int]] = []
+    logger: Final = _recording_logger([], statuses=[])
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        sizes.append(sum(name.startswith("id_") for name in json.loads(request.content)["variables"]))
+        return httpx.Response(413, json={})
+
+    logger.sync_http_handler.client = httpx.Client(transport=httpx.MockTransport(reject))
+
+    for step_id in ("a", "b", "c", "d", "e", "f"):
+        logger.log_success_event(_logged_call({}, step_id), None, START, START)
+
+    assert sizes == [2, 2, 2, 2, 2]
+    assert [step["id"] for step in logger.log_queue] == ["a", "b", "c", "d", "e", "f"]
 
 
 def test_literal_ai_uploads_steps_still_queued_when_the_program_exits(monkeypatch: pytest.MonkeyPatch) -> None:
