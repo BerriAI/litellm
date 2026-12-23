@@ -16531,7 +16531,8 @@
       "failedRequests": "Failed Requests",
       "avgResponseTimeMs": "Avg Response Time Ms",
       "cacheReadInputTokens": "Cache Read Input Tokens",
-      "cacheCreationInputTokens": "Cache Creation Input Tokens"
+      "cacheCreationInputTokens": "Cache Creation Input Tokens",
+      "cacheHitRate": "Cache Hit Rate"
     },
     "topKeys": {
       "title": "Top Virtual Keys by Spend",
@@ -16561,6 +16562,16 @@
       "promptCaching": "Prompt Caching Metrics",
       "cacheRead": "Cache Read: {{tokens}} tokens",
       "cacheCreation": "Cache Creation: {{tokens}} tokens",
+      "cacheHitRate": "Cache Hit Rate: {{rate}}",
+      "cacheHitRateFormula": "Cache read tokens / total input tokens × 100 (excludes output tokens)",
+      "cacheHitRateNoData": "No data",
+      "cacheViewLabel": "Prompt caching view",
+      "cacheViewTokens": "Tokens",
+      "cacheViewHitRate": "Hit Rate %",
+      "cacheReadLabel": "Cache Read",
+      "cacheCreationLabel": "Cache Creation",
+      "totalInputLabel": "Total Input",
+      "tokensCount": "{{tokens}} tokens",
       "totalTokensOverTime": "Total Tokens Over Time",
       "totalRequestsOverTime": "Total Requests Over Time"
     },
