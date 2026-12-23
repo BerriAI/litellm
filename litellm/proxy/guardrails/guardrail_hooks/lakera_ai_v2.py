@@ -483,11 +483,14 @@ class LakeraAIGuardrail(CustomGuardrail):
             return lakera_response, masked_entity_count
         except Exception as e:
             status = "guardrail_failed_to_respond"
-            exception_str = str(e)
+            exception_str = (
+                f"Lakera returned {e.response.status_code}: {e.response.text}"
+                if isinstance(e, httpx.HTTPStatusError)
+                else str(e)
+            )
             if not isinstance(e, httpx.HTTPStatusError):
                 raise e
             lakera_status: Final = e.response.status_code
-            exception_str = f"Lakera returned {lakera_status}: {e.response.text}"
             verbose_proxy_logger.error("Lakera AI v2 guard failed. %s", exception_str)
             raise BaseLLMException(
                 status_code=lakera_status if lakera_status in (408, 409, 429) or lakera_status >= 500 else 400,
