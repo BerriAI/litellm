@@ -213,7 +213,7 @@ export const fetchAllModelDeployments = async (
   accessToken: string,
   userId: string,
   userRole: string,
-  options?: { includeTeamModels?: boolean; suppressToast?: boolean },
+  options?: { includeTeamModels?: boolean; suppressToast?: boolean; autoRoutersOnly?: boolean },
 ): Promise<AutoRouterDeployment[]> => {
   const fetchPage = (page: number): Promise<PaginatedModelInfoResponse> =>
     options === undefined
@@ -295,8 +295,28 @@ export const useModelFilterOptions = () => {
   return query.isError ? undefined : query.data;
 };
 
+const useAutoRouterDeployments = <TSelected>(
+  select: (deployments: AutoRouterDeployment[]) => TSelected,
+): UseQueryResult<TSelected, Error> => {
+  const { accessToken, userId, userRole } = useAuthorized();
+  const options: UseQueryOptions<AutoRouterDeployment[], Error, TSelected> = {
+    queryKey: modelKeys.list({
+      filters: {
+        scope: "autoRoutersOnly",
+        ...(userId && { userId }),
+        ...(userRole && { userRole }),
+      },
+    }),
+    queryFn: async () => await fetchAllModelDeployments(accessToken!, userId!, userRole!, { autoRoutersOnly: true }),
+    enabled: Boolean(accessToken && userId && userRole),
+    select,
+    staleTime: AUTO_ROUTER_LIST_STALE_MS,
+  };
+  return useQuery(options);
+};
+
 export const useAutoRouterModelGroups = (): ReadonlySet<string> =>
-  useDeployments(selectAutoRouterModelGroups).data ?? NO_AUTO_ROUTERS;
+  useAutoRouterDeployments(selectAutoRouterModelGroups).data ?? NO_AUTO_ROUTERS;
 
 export const usePlainModelGroups = (): ReadonlySet<string> =>
   useDeployments(selectPlainModelGroups).data ?? NO_AUTO_ROUTERS;

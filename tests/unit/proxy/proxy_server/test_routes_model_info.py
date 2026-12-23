@@ -2440,6 +2440,17 @@ def test_v2_model_info_exclude_auto_routers_paginates_over_the_filtered_set(clie
     assert len(payload["data"]) == 1
 
 
+def test_v2_model_info_auto_routers_only_returns_every_auto_router_strategy_and_nothing_else(
+    client, auth_as, mixed_auto_router_router
+):
+    with auth_as():
+        response = client.get("/v2/model/info", params={"auto_routers_only": "true"})
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert _model_names(payload) == ["tri-tier-router", "support-router", "adaptive-router"]
+    assert payload["total_count"] == 3
+
+
 # ---------------------------------------------------------------------------
 # GET /v2/model/info?blocked
 # ---------------------------------------------------------------------------
