@@ -1248,7 +1248,7 @@ class UnifiedLLMGuardrails(CustomLogger):
             for (_, sent), (_, rewritten) in zip(
                 _function_tool_call_fragments(responses_so_far), _function_tool_call_fragments(inspected), strict=True
             ):
-                rewritten.index, rewritten.function.name = sent.index, sent.function.name
+                rewritten.index, rewritten.id, rewritten.function.name = sent.index, sent.id, sent.function.name
         releasable: Final = (
             self._with_rewritten_tool_calls(held_tool_call_chunks, responses_so_far, inspected)
             if rewrites_tool_calls and held_tool_call_chunks

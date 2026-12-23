@@ -4262,7 +4262,7 @@ class TestTokenMapReplies:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("missing", [None, ""])
-    async def test_a_streamed_tool_call_the_provider_sent_without_an_id_is_restored_and_gets_one(
+    async def test_a_streamed_tool_call_the_provider_sent_without_an_id_is_restored_and_still_has_none(
         self, missing: str | None
     ) -> None:
         _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
@@ -4280,8 +4280,7 @@ class TestTokenMapReplies:
         choices: Final = itertools.chain.from_iterable(item.choices for item in out)
         calls: Final = tuple(itertools.chain.from_iterable(choice.delta.tool_calls or [] for choice in choices))
         assert [call.function.arguments for call in calls] == [f'["{EMAIL}"]', "", f'["{EMAIL}"]']
-        assert calls[0].id and not calls[1].id
-        assert calls[2].id == "call_2" != calls[0].id
+        assert [call.id for call in calls] == [missing, missing, "call_2"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -4336,6 +4335,7 @@ class TestTokenMapReplies:
         "chunks",
         [
             pytest.param(_SPLIT_NAME, id="split_name"),
+            pytest.param(_SPLIT_NAME_NO_ID, id="split_name_no_id"),
             pytest.param(_REUSED_INDEX, id="reused_index"),
             pytest.param(_REUSED_INDEX_AND_SPLIT_NAMES, id="reused_index_and_split_names"),
         ],
