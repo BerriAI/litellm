@@ -366,21 +366,27 @@ impl Core {
                 .as_deref()
                 .unwrap_or(&deployment.model_name)])
             .is_some();
-        let shape = GroupShape::of_failure(report.batch_api, has_fallback_group, |batch_call| {
-            snapshot
-                .registry
-                .group(&deployment.model_name)
-                .is_some_and(|group| deployment.peers_in(&group, batch_call) == 1)
-                && !report.requested_group.as_deref().is_some_and(|group| {
-                    routing_group_has_alternatives(
-                        &snapshot.registry,
-                        group,
-                        &deployment,
-                        batch_call,
-                    )
-                })
-                && !team_model_has_alternatives(&snapshot.registry, &deployment, batch_call)
-        });
+        let group = snapshot.registry.group(&deployment.model_name);
+        let elsewhere = |batch_call| {
+            report.requested_group.as_deref().is_some_and(|group| {
+                routing_group_has_alternatives(&snapshot.registry, group, &deployment, batch_call)
+            }) || team_model_has_alternatives(&snapshot.registry, &deployment, batch_call)
+        };
+        let siblings = group
+            .as_ref()
+            .filter(|_| !has_fallback_group && !elsewhere(report.batch_api))
+            .map(|group| deployment.siblings_in(group, report.batch_api));
+        let shape = GroupShape::of_failure(
+            report.batch_api,
+            has_fallback_group,
+            siblings.as_deref(),
+            |batch_call| {
+                group
+                    .as_ref()
+                    .is_some_and(|group| deployment.peers_in(group, batch_call) == 1)
+                    && !elsewhere(batch_call)
+            },
+        );
         health
             .cool_down_after(&snapshot.settings, &deployment, shape, failure, cooldown)
             .await

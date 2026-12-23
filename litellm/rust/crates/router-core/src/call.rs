@@ -2006,22 +2006,26 @@ impl<H: RouterHost> Call<'_, H> {
             .fallback_targets(&[candidates.model_group.as_str()])
             .is_some();
         let batch_call = !candidates.skips_batch_only;
-        let shape = GroupShape::of_failure(batch_call, has_fallback_group, |batch_call| {
-            // The deployment's own group decides, also when the call named the deployment by id.
-            snapshot
-                .registry
-                .group(&deployment.model_name)
-                .map_or(deployment.peers_in(&candidates.all, batch_call) == 1, |group| {
-                    deployment.peers_in(&group, batch_call) == 1
-                })
-                // A routing group call with alternatives cools its member down so selection
-                // moves on (`routing_group_alternatives`).
-                && !(candidates.kind == ResolveKind::RoutingGroup
-                    && deployment.peers_in(&candidates.all, batch_call) > 1)
+        // The deployment's own group decides, also when the call named the deployment by id.
+        let own_group = snapshot.registry.group(&deployment.model_name);
+        let group = own_group.as_deref().unwrap_or(&candidates.all);
+        let elsewhere = |batch_call| {
+            // A routing group call with alternatives cools its member down so selection
+            // moves on (`routing_group_alternatives`).
+            (candidates.kind == ResolveKind::RoutingGroup
+                && deployment.peers_in(&candidates.all, batch_call) > 1)
                 // As does a team deployment with a sibling under its public name
                 // (`team_model_alternatives`).
-                && !team_model_has_alternatives(&snapshot.registry, deployment, batch_call)
-        });
+                || team_model_has_alternatives(&snapshot.registry, deployment, batch_call)
+        };
+        let siblings = (!has_fallback_group && !elsewhere(batch_call))
+            .then(|| deployment.siblings_in(group, batch_call));
+        let shape = GroupShape::of_failure(
+            batch_call,
+            has_fallback_group,
+            siblings.as_deref(),
+            |batch_call| deployment.peers_in(group, batch_call) == 1 && !elsewhere(batch_call),
+        );
         self.count_failed_request(deployment, failure).await;
         match self
             .health()
