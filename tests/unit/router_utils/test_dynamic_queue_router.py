@@ -1,6 +1,7 @@
 import asyncio
 import dataclasses
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Final, TypeVar
 
 import httpx
@@ -10,6 +11,8 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.total_deadline import sync_total_deadline, total_deadline
 from litellm.redis.stores.connection import RedisStores
 from litellm.redis.stores.router_usage import RouterUsageStore, UsageCounter
@@ -42,16 +45,20 @@ from litellm.router_utils.dynamic_queue_router import (
     QUEUE_FULL_CODE,
     Admission,
     Backends,
+    DynamicQueueFullError,
     DynamicQueueRouter,
     DynamicQueueSettings,
     DynamicQueueTimeoutError,
+    RequestQueue,
     WithoutQueue,
     bound_request_queue,
+    current_request_queue,
     on_redis,
     parse_dynamic_queue,
     rejection_error,
 )
 from litellm.types.router import RouterRateLimitError
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 from tests.unit.router_utils.test_dynamic_queue import ManualTimer, _finished, _reap
 from tests.unit.router_utils.test_dynamic_queue_redis import UnreachableRedis
 
@@ -485,19 +492,23 @@ async def _text(router: litellm.Router, model: str) -> object:
     [
         (_chat, "d1", True),
         (_chat, "d2", False),
-        (_chat_stream, "d1", False),
+        (_chat_stream, "d1", True),
+        (_chat_stream, "d2", False),
         (_chat, "sets-stream", True),
+        (_chat_stream, "sets-stream", True),
         (_text, "d1", False),
     ],
     ids=[
         "chat_on_the_congested_deployment",
         "chat_on_another_deployment",
-        "chat_stream",
+        "chat_stream_on_the_congested_deployment",
+        "chat_stream_on_another_deployment",
         "non_stream_request_on_a_deployment_setting_stream",
+        "stream_request_on_a_deployment_setting_stream",
         "text_completion",
     ],
 )
-async def test_only_a_non_streaming_chat_picked_onto_a_congested_deployment_waits_in_its_queue(
+async def test_only_an_async_chat_picked_onto_a_congested_deployment_waits_in_its_queue(
     call: "Callable[[litellm.Router, str], Coroutine[object, object, object]]", model: str, queued: bool
 ) -> None:
     timer: Final = ManualTimer()
@@ -516,6 +527,24 @@ async def test_only_a_non_streaming_chat_picked_onto_a_congested_deployment_wait
 
     assert isinstance(outcome, DynamicQueueTimeoutError) if queued else not isinstance(outcome, BaseException)
     assert timer.at == (0.5 if queued else 0.0)
+
+
+async def test_a_sync_streaming_chat_never_waits_in_the_queue() -> None:
+    timer: Final = ManualTimer()
+    host: Final = _QueueHost(timer)
+    router: Final = _on_the_clock(
+        host,
+        model_list=_deployments(),
+        default_priority=0,
+        num_retries=0,
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 0.5},
+    )
+    await _congest_directly(host, "deployment:d1")
+
+    chunks: Final = list(router.completion(model="d1", messages=MESSAGES, stream=True))  # pyright: ignore[reportArgumentType]  # the returned sync stream
+
+    assert chunks
+    assert timer.at == 0.0
 
 
 async def test_a_router_without_the_queue_never_waits_in_the_queue_of_a_request_it_runs_inside() -> None:
@@ -1222,3 +1251,610 @@ async def test_a_retry_whose_backoff_outlasts_the_total_timeout_ends_at_once_wit
     assert raised.value.status_code == 429
     assert host.backoffs == []
     assert timer.at == 0.0
+
+
+def _stream_chunk(
+    content: str | None = None, *, role: str | None = None, finish_reason: str | None = None
+) -> ModelResponseStream:
+    return ModelResponseStream(
+        choices=[StreamingChoices(delta=Delta(role=role, content=content), finish_reason=finish_reason)]
+    )
+
+
+def _chat_stream_wrapper(chunks: AsyncGenerator[object, None], model: str = "openai/gpt-x") -> CustomStreamWrapper:
+    logging_obj: Final = Logging(
+        model=model,
+        messages=MESSAGES,
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="stream-queue-test",
+        function_id="stream-queue-test",
+        supports_correlation_logging=False,
+    )
+    return CustomStreamWrapper(
+        completion_stream=chunks,
+        model=model,
+        custom_llm_provider="cached_response",
+        logging_obj=logging_obj,
+    )
+
+
+def _stream_content(chunks: Sequence[object]) -> str:
+    return "".join(
+        str(content)
+        for chunk in chunks
+        if (choices := getattr(chunk, "choices", None))
+        and (delta := getattr(choices[0], "delta", None)) is not None
+        and (content := getattr(delta, "content", None))
+    )
+
+
+class _ScriptedChatHost(_QueueHost):
+    """Routes every ``acompletion`` call to a test-supplied async handler while keeping the queue on ``timer``."""
+
+    def __init__(
+        self,
+        timer: ManualTimer,
+        handler: Callable[[Mapping[str, object]], Awaitable[object]],
+        backends: Backends | None = None,
+        *,
+        max_waiting: int = 8,
+    ) -> None:
+        super().__init__(timer, backends)
+        if backends is None:
+            self.backend = LocalQueueBackend(QueueSettings(max_waiting=max_waiting), clock=timer.now)
+            self._backends = lambda settings: self.backend
+        self._handler = handler
+        self.calls: list[str] = []  # mutable-ok: records each provider attempt in invocation order
+
+    def invoke(self, op: str) -> Endpoint:
+        if op != "acompletion":
+            return super().invoke(op)
+
+        async def handle(*_args: object, **kwargs: object) -> object:  # kwargs-ok: the chat call's arguments
+            messages: Final = kwargs.get("messages")
+            tag: Final = (
+                str(messages[0].get("content"))
+                if isinstance(messages, list) and messages and isinstance(messages[0], Mapping)
+                else str(kwargs.get("model"))
+            )
+            self.calls.append(tag)
+            return await self._handler(kwargs)
+
+        return handle
+
+
+class _HoldsReport(_HoldsAbandon):
+    """Coordinates in process, but holds every ``report`` until the test releases it."""
+
+    def __init__(self, inner: LocalQueueBackend) -> None:
+        super().__init__(inner)
+        self.reporting = asyncio.Event()
+        self.release_report = asyncio.Event()
+
+    async def report(
+        self, capacity: str, waiter_id: str, grant: Grant, outcome: Outcome
+    ) -> None | CoordinationUnavailable:
+        self.reporting.set()
+        await self.release_report.wait()
+        return await self.inner.report(capacity, waiter_id, grant, outcome)
+
+
+async def test_a_streaming_429_congests_its_deployment_and_admits_waiting_streams_in_priority_order() -> None:
+    timer: Final = ManualTimer()
+    probe_body_gate: Final = asyncio.Event()
+    probe_opened: Final = asyncio.Event()
+
+    async def handler(kwargs: Mapping[str, object]) -> object:
+        messages: Final = kwargs["messages"]
+        assert isinstance(messages, list) and isinstance(messages[0], Mapping)
+        tag: Final = str(messages[0]["content"])
+        if tag == "congest":
+            raise _provider_error(429)
+        if not kwargs.get("stream"):
+            return litellm.ModelResponse(
+                id=f"chatcmpl-{tag}",
+                choices=[
+                    {"index": 0, "message": {"role": "assistant", "content": f"ok:{tag}"}, "finish_reason": "stop"}
+                ],
+                model="gpt-x",
+            )
+
+        async def chunks() -> AsyncGenerator[object, None]:
+            yield _stream_chunk(f"first:{tag}", role="assistant")
+            if tag == "high-p1":
+                probe_opened.set()
+                await probe_body_gate.wait()
+            yield _stream_chunk(f"|rest:{tag}", finish_reason="stop")
+
+        return _chat_stream_wrapper(chunks())
+
+    host: Final = _ScriptedChatHost(timer, handler)
+    router: Final = _on_the_clock(
+        host,
+        model_list=[{"model_name": "group", "litellm_params": {"model": "openai/gpt-x"}, "model_info": {"id": "only"}}],
+        default_priority=0,
+        num_retries=0,
+        disable_cooldowns=True,
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 30},
+    )
+
+    with pytest.raises(litellm.RateLimitError):
+        _ = await router.acompletion(model="group", messages=[{"role": "user", "content": "congest"}], stream=True)
+
+    async def run_stream(tag: str, priority: int) -> str:
+        stream: Final = await router.acompletion(
+            model="group", messages=[{"role": "user", "content": tag}], stream=True, priority=priority
+        )
+        return _stream_content([chunk async for chunk in stream])  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # the returned stream
+
+    async def run_chat(tag: str, priority: int) -> str:
+        response: Final = await router.acompletion(
+            model="group", messages=[{"role": "user", "content": tag}], priority=priority
+        )
+        return str(response.choices[0].message.content)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # a ModelResponse
+
+    low: Final = asyncio.create_task(run_stream("low-p5", priority=5))
+    mid: Final = asyncio.create_task(run_chat("mid-p2", priority=2))
+    high: Final = asyncio.create_task(run_stream("high-p1", priority=1))
+    try:
+        await timer.parked(low)
+        await timer.parked(mid)
+        await timer.parked(high)
+        assert host.calls == ["congest"]
+
+        # Probe #1 (high-p1) opens and settles its probe on the first chunk while its remaining chunks stay gated,
+        # allowing probe #2 (mid-p2) to recover the deployment and low-p5 to drain without waiting for high-p1 to finish.
+        timer.advance(1.0)
+        await asyncio.wait_for(probe_opened.wait(), 10)
+        mid_result: Final = await _settled_on(timer, mid, 0.25)
+        low_result: Final = await _settled_on(timer, low, 0.25)
+        probe_body_gate.set()
+        high_result: Final = await _finished(high)
+    finally:
+        probe_body_gate.set()
+        await _reap(low, mid, high)
+
+    assert host.calls == ["congest", "high-p1", "mid-p2", "low-p5"]
+    assert high_result == "first:high-p1|rest:high-p1"
+    assert mid_result == "ok:mid-p2"
+    assert low_result == "first:low-p5|rest:low-p5"
+
+
+async def test_a_full_queue_refuses_a_streaming_chat_with_503_queue_full_without_retry_fallback_or_cooldown() -> None:
+    timer: Final = ManualTimer()
+
+    async def unreachable(_kwargs: Mapping[str, object]) -> object:
+        raise AssertionError("upstream must not be called while waiting or rejected by the queue")
+
+    host: Final = _ScriptedChatHost(timer, unreachable, max_waiting=1)
+    router: Final = _on_the_clock(
+        host,
+        model_list=[
+            {"model_name": "primary", "litellm_params": {"model": "openai/gpt-x"}, "model_info": {"id": "primary-1"}},
+            {"model_name": "backup", "litellm_params": {"model": "openai/gpt-y"}, "model_info": {"id": "backup-1"}},
+        ],
+        default_priority=0,
+        num_retries=2,
+        cooldown_time=60,
+        fallbacks=[{"primary": ["backup"]}],
+        dynamic_queue={"enabled": True, "max_waiting": 1, "queue_timeout": 30},
+    )
+    await _congest_directly(host, "deployment:primary-1")
+
+    waiter: Final = asyncio.create_task(router.acompletion(model="primary", messages=MESSAGES, stream=True))
+    try:
+        await timer.parked(waiter)
+        with pytest.raises(DynamicQueueFullError) as full:
+            _ = await router.acompletion(model="primary", messages=MESSAGES, stream=True)
+    finally:
+        await _reap(waiter)
+
+    assert (full.value.status_code, full.value.code) == (503, QUEUE_FULL_CODE)
+    assert host.calls == []
+    assert host.backoffs == []
+    assert await router.health().cooldowns.async_get_active_cooldowns(["primary-1"], None) == []
+
+
+async def test_a_streaming_chat_that_runs_out_of_queue_time_raises_408_without_retry_or_fallback() -> None:
+    timer: Final = ManualTimer()
+
+    async def unreachable(_kwargs: Mapping[str, object]) -> object:
+        raise AssertionError("upstream must not be called when the queue times out")
+
+    host: Final = _ScriptedChatHost(timer, unreachable)
+    router: Final = _on_the_clock(
+        host,
+        model_list=[
+            {"model_name": "primary", "litellm_params": {"model": "openai/gpt-x"}, "model_info": {"id": "primary-1"}},
+            {"model_name": "backup", "litellm_params": {"model": "openai/gpt-y"}, "model_info": {"id": "backup-1"}},
+        ],
+        default_priority=0,
+        num_retries=2,
+        cooldown_time=60,
+        fallbacks=[{"primary": ["backup"]}],
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 0.5},
+    )
+    await _congest_directly(host, "deployment:primary-1")
+
+    outcome: Final = await _waited(timer, router.acompletion(model="primary", messages=MESSAGES, stream=True), 0.25)
+
+    assert isinstance(outcome, DynamicQueueTimeoutError)
+    assert outcome.status_code == 408
+    assert timer.at == 0.5
+    assert host.calls == []
+    assert host.backoffs == []
+    assert await router.health().cooldowns.async_get_active_cooldowns(["primary-1"], None) == []
+
+
+@pytest.mark.parametrize("status_code", [429, 529], ids=["rate_limited", "overloaded"])
+async def test_a_pre_first_chunk_streaming_overload_congests_the_deployment_and_backs_off_a_probe(
+    status_code: int,
+) -> None:
+    timer: Final = ManualTimer()
+
+    async def handler(_kwargs: Mapping[str, object]) -> object:
+        async def failing_before_first() -> AsyncGenerator[object, None]:
+            if False:
+                yield None
+            raise _provider_error(status_code)
+
+        return _chat_stream_wrapper(failing_before_first())
+
+    host: Final = _ScriptedChatHost(timer, handler)
+    router: Final = _on_the_clock(
+        host,
+        model_list=[{"model_name": "group", "litellm_params": {"model": "openai/gpt-x"}, "model_info": {"id": "only"}}],
+        default_priority=0,
+        num_retries=0,
+        disable_cooldowns=True,
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 30},
+    )
+
+    expected_error: Final = litellm.RateLimitError if status_code == 429 else litellm.APIError
+    with pytest.raises(expected_error):
+        _ = await router.acompletion(model="group", messages=MESSAGES, stream=True)
+
+    after_trigger: Final = await host.backend.admit(WaitRequest("deployment:only", "observer-1", 0), 60_000)
+    await host.backend.abandon("deployment:only", "observer-1")
+
+    timer.advance(1.0)
+    with pytest.raises(expected_error):
+        _ = await router.acompletion(model="group", messages=MESSAGES, stream=True)
+
+    after_failed_probe: Final = await host.backend.admit(WaitRequest("deployment:only", "observer-2", 0), 60_000)
+    await host.backend.abandon("deployment:only", "observer-2")
+
+    assert after_trigger == Waiting(probe_in_ms=1_000)
+    assert after_failed_probe == Waiting(probe_in_ms=2_000)
+
+
+async def test_cancelling_a_waiting_streaming_chat_frees_its_queue_place() -> None:
+    timer: Final = ManualTimer()
+
+    async def unreachable(_kwargs: Mapping[str, object]) -> object:
+        raise AssertionError("upstream must not be called while congested")
+
+    host: Final = _ScriptedChatHost(timer, unreachable, max_waiting=1)
+    router: Final = _on_the_clock(
+        host,
+        model_list=[{"model_name": "group", "litellm_params": {"model": "openai/gpt-x"}, "model_info": {"id": "only"}}],
+        default_priority=0,
+        num_retries=0,
+        dynamic_queue={"enabled": True, "max_waiting": 1, "queue_timeout": 0.5},
+    )
+    await _congest_directly(host, "deployment:only")
+
+    first: Final = asyncio.create_task(router.acompletion(model="group", messages=MESSAGES, stream=True))
+    try:
+        await timer.parked(first)
+        _ = first.cancel()
+        cancelled: Final = (await asyncio.wait_for(asyncio.gather(first, return_exceptions=True), 10))[0]
+    finally:
+        await _reap(first)
+
+    second: Final = await _waited(timer, router.acompletion(model="group", messages=MESSAGES, stream=True), 0.25)
+
+    assert isinstance(cancelled, asyncio.CancelledError)
+    assert isinstance(second, DynamicQueueTimeoutError)
+    assert timer.at == 0.5
+
+
+async def test_cancelling_a_streaming_probe_while_opening_gives_its_turn_back_and_releases_its_slot() -> None:
+    timer: Final = ManualTimer()
+    opening: Final = asyncio.Event()
+
+    async def handler(_kwargs: Mapping[str, object]) -> object:
+        async def stalled() -> AsyncGenerator[object, None]:
+            opening.set()
+            await asyncio.Event().wait()
+            yield _stream_chunk("unreachable")
+
+        return _chat_stream_wrapper(stalled())
+
+    host: Final = _ScriptedChatHost(timer, handler)
+    router: Final = _on_the_clock(
+        host,
+        model_list=[
+            {
+                "model_name": "group",
+                "litellm_params": {"model": "openai/gpt-x", "max_parallel_requests": 1},
+                "model_info": {"id": "only"},
+            }
+        ],
+        routing_strategy="least-busy",
+        default_priority=0,
+        num_retries=0,
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 30},
+    )
+    await host.backend.report("deployment:only", "in-flight", PassThrough(0), MatchingFailure(retry_after_ms=0))
+    timer.advance(1.0)
+
+    probing: Final = asyncio.create_task(router.acompletion(model="group", messages=MESSAGES, stream=True))
+    try:
+        await asyncio.wait_for(opening.wait(), 10)
+        _ = probing.cancel()
+        outcome: Final = (await asyncio.wait_for(asyncio.gather(probing, return_exceptions=True), 10))[0]
+    finally:
+        await _reap(probing)
+
+    handed_on: Final = await host.backend.admit(WaitRequest("deployment:only", "observer", 0), 60_000)
+    await host.backend.abandon("deployment:only", "observer")
+    core: Final = router._core  # pyright: ignore[reportPrivateUsage]  # the router's own Rust core
+    limit: Final = max_parallel_requests_limit(core._port, core._records_of(["only"])[0], {})  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]  # the slot the router keeps for the deployment
+    assert isinstance(limit, MaxParallelRequestsLimit)
+    with limit:
+        slot_was_free: Final = True
+
+    assert isinstance(outcome, asyncio.CancelledError)
+    assert isinstance(handed_on, Probe)
+    assert slot_was_free is True
+    assert not router.health().store.get_cache(key="group_request_count:only")
+
+
+async def test_cancelling_a_streaming_call_while_reporting_served_closes_the_stream_and_releases_its_slot() -> None:
+    timer: Final = ManualTimer()
+    inner: Final = LocalQueueBackend(QueueSettings(max_waiting=8), clock=timer.now)
+    holding: Final = _HoldsReport(inner)
+
+    async def handler(_kwargs: Mapping[str, object]) -> object:
+        async def chunks() -> AsyncGenerator[object, None]:
+            yield _stream_chunk("first", role="assistant")
+            yield _stream_chunk("second", finish_reason="stop")
+
+        return _chat_stream_wrapper(chunks())
+
+    host: Final = _ScriptedChatHost(timer, handler, backends=lambda _settings: holding)
+    router: Final = _on_the_clock(
+        host,
+        model_list=[
+            {
+                "model_name": "group",
+                "litellm_params": {"model": "openai/gpt-x", "max_parallel_requests": 1},
+                "model_info": {"id": "only"},
+            }
+        ],
+        default_priority=0,
+        num_retries=0,
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 30},
+    )
+
+    calling: Final = asyncio.create_task(router.acompletion(model="group", messages=MESSAGES, stream=True))
+    try:
+        await asyncio.wait_for(holding.reporting.wait(), 10)
+        _ = calling.cancel()
+        holding.release_report.set()
+        outcome: Final = (await asyncio.wait_for(asyncio.gather(calling, return_exceptions=True), 10))[0]
+    finally:
+        holding.release_report.set()
+        await _reap(calling)
+
+    stream: Final = await router.acompletion(model="group", messages=MESSAGES, stream=True)
+    text: Final = _stream_content([chunk async for chunk in stream])  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # the returned stream
+
+    assert isinstance(outcome, asyncio.CancelledError)
+    assert text == "firstsecond"
+
+
+@pytest.mark.parametrize("status_code", [429, 529], ids=["rate_limited", "overloaded"])
+async def test_a_mid_stream_overload_after_the_first_chunk_congests_the_deployment(status_code: int) -> None:
+    timer: Final = ManualTimer()
+    attempts: Final[list[int]] = []  # mutable-ok: counts provider invocations
+
+    async def handler(_kwargs: Mapping[str, object]) -> object:
+        attempts.append(1)
+
+        async def fails_mid_stream() -> AsyncGenerator[object, None]:
+            yield _stream_chunk("hello", role="assistant")
+            raise _provider_error(status_code, retry_after=60)
+
+        return _chat_stream_wrapper(fails_mid_stream())
+
+    host: Final = _ScriptedChatHost(timer, handler)
+    router: Final = _on_the_clock(
+        host,
+        model_list=[{"model_name": "group", "litellm_params": {"model": "openai/gpt-x"}, "model_info": {"id": "only"}}],
+        default_priority=0,
+        num_retries=0,
+        disable_cooldowns=True,
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 0.5},
+    )
+
+    stream: Final = await router.acompletion(model="group", messages=MESSAGES, stream=True)
+    expected_error: Final = litellm.RateLimitError if status_code == 429 else litellm.APIError
+    with pytest.raises(expected_error):
+        _ = [chunk async for chunk in stream]  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # the returned stream
+
+    waited: Final = await _waited(timer, router.acompletion(model="group", messages=MESSAGES, stream=True), 0.25)
+
+    assert len(attempts) == 1
+    assert isinstance(waited, DynamicQueueTimeoutError)
+    assert timer.at == 0.5
+
+
+async def test_a_streaming_fallback_waits_in_the_fallbacks_queue_and_streams_once_it_recovers() -> None:
+    timer: Final = ManualTimer()
+
+    async def handler(kwargs: Mapping[str, object]) -> object:
+        model: Final = str(kwargs.get("model"))
+        if model.endswith("primary"):
+            raise _provider_error(429)
+
+        async def from_backup() -> AsyncGenerator[object, None]:
+            yield _stream_chunk("from-backup", role="assistant", finish_reason="stop")
+
+        return _chat_stream_wrapper(from_backup(), model=model)
+
+    models: Final = [
+        {"model_name": "primary", "litellm_params": {"model": "openai/primary"}, "model_info": {"id": "primary-1"}},
+        {"model_name": "backup", "litellm_params": {"model": "openai/backup"}, "model_info": {"id": "backup-1"}},
+    ]
+    host: Final = _ScriptedChatHost(timer, handler)
+    router: Final = _on_the_clock(
+        host,
+        model_list=models,
+        default_priority=0,
+        num_retries=0,
+        fallbacks=[{"primary": ["backup"]}],
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 0.5},
+    )
+    await _congest_directly(host, "deployment:backup-1")
+
+    timed_out: Final = await _waited(timer, router.acompletion(model="primary", messages=MESSAGES, stream=True), 0.25)
+
+    assert isinstance(timed_out, DynamicQueueTimeoutError)
+    assert timer.at == 0.5
+
+    timer2: Final = ManualTimer()
+    host2: Final = _ScriptedChatHost(timer2, handler)
+    router2: Final = _on_the_clock(
+        host2,
+        model_list=models,
+        default_priority=0,
+        num_retries=0,
+        fallbacks=[{"primary": ["backup"]}],
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 30},
+    )
+    await host2.backend.report("deployment:backup-1", "in-flight", PassThrough(0), MatchingFailure(retry_after_ms=0))
+
+    stream: Final = await _waited(timer2, router2.acompletion(model="primary", messages=MESSAGES, stream=True), 0.25)
+    assert not isinstance(stream, BaseException)
+    text: Final = _stream_content([chunk async for chunk in stream])  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # the returned stream
+
+    assert text == "from-backup"
+    assert timer2.at == 1.0
+
+
+async def test_a_streams_mid_stream_recovery_rebinds_its_request_queue_and_isolates_an_unqueued_stream() -> None:
+    timer: Final = ManualTimer()
+    host: Final = _QueueHost(timer)
+    queued_router: Final = _on_the_clock(
+        host,
+        model_list=_deployments(),
+        default_priority=0,
+        num_retries=0,
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 0.5},
+    )
+    unqueued_router: Final = litellm.Router(model_list=_deployments(), num_retries=0)
+    await _congest_directly(host, "deployment:d2")
+
+    queued_stream: Final = await queued_router.acompletion(model="d1", messages=MESSAGES, stream=True, priority=1)
+    assert current_request_queue() is None
+    queued_attempt: Final = queued_stream._attempt  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # the wrapped stream's StreamAttempt
+    assert isinstance(queued_attempt.request_queue, RequestQueue)
+
+    seen_in_fallback: Final[list[RequestQueue | None]] = []  # mutable-ok: records ContextVar during recovery
+    seen_in_retry: Final[list[RequestQueue | None]] = []  # mutable-ok: records ContextVar during retry
+
+    class _RecordingCore:
+        async def recover_stream(
+            self,
+            recovery: object,
+            op: object,
+            request: object,
+            origin: object,
+            failure: object,
+            *,
+            caller_key_origin: object = None,
+        ) -> object:
+            _ = (recovery, op, request, origin, failure, caller_key_origin)
+            bound: Final = current_request_queue()
+            seen_in_fallback.append(bound)
+            assert bound is not None
+            return await bound.admit("deployment:d2", "d2", _no_cooldown)
+
+        async def retry_stream(
+            self,
+            op: object,
+            request: object,
+            origin: object,
+            failure: object,
+            *,
+            caller_key_origin: object = None,
+        ) -> tuple[object, int, int]:
+            _ = (op, request, origin, failure, caller_key_origin)
+            seen_in_retry.append(current_request_queue())
+            return (None, 1, 1)
+
+    fallback_attempt: Final = dataclasses.replace(queued_attempt, core=_RecordingCore())
+    recovered: Final = await _waited(timer, fallback_attempt.fallback(_provider_error(500)), 0.25)
+    _ = await fallback_attempt.retry(_provider_error(500))
+    _ = [chunk async for chunk in queued_stream]  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # the returned stream
+
+    outer: Final = _router(timer)
+    outer_queue: Final = outer.request(priority=0, request_id="outer")
+    with bound_request_queue(outer_queue):
+        unqueued_stream: Final = await unqueued_router.acompletion(model="d1", messages=MESSAGES, stream=True)
+        unqueued_attempt: Final = unqueued_stream._attempt  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # the wrapped stream's StreamAttempt
+        seen_unqueued: Final[list[RequestQueue | None]] = []  # mutable-ok: records ContextVar during recovery
+
+        class _UnqueuedCore:
+            async def recover_stream(
+                self,
+                recovery: object,
+                op: object,
+                request: object,
+                origin: object,
+                failure: object,
+                *,
+                caller_key_origin: object = None,
+            ) -> object:
+                _ = (recovery, op, request, origin, failure, caller_key_origin)
+                seen_unqueued.append(current_request_queue())
+                return None
+
+        _ = await dataclasses.replace(unqueued_attempt, core=_UnqueuedCore()).fallback(_provider_error(500))
+        _ = [chunk async for chunk in unqueued_stream]  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # the returned stream
+
+    assert seen_in_fallback == [queued_attempt.request_queue]
+    assert seen_in_retry == [queued_attempt.request_queue]
+    assert isinstance(recovered, DynamicQueueTimeoutError)
+    assert timer.at == 0.5
+    assert seen_unqueued == [None]
+
+
+async def test_a_streaming_chat_with_caller_credentials_skips_the_queue_and_keeps_priority_header() -> None:
+    timer: Final = ManualTimer()
+    host: Final = _QueueHost(timer)
+    router: Final = _on_the_clock(
+        host,
+        model_list=_deployments(),
+        default_priority=0,
+        num_retries=0,
+        dynamic_queue={"enabled": True, "max_waiting": 8, "queue_timeout": 0.5},
+    )
+    await _congest_directly(host, "deployment:d1")
+
+    stream: Final = await _waited(
+        timer,
+        router.acompletion(model="d1", messages=MESSAGES, stream=True, priority=1, api_key="caller-own-key"),
+        0.25,
+    )
+    assert not isinstance(stream, BaseException)
+    headers: Final = stream._hidden_params.get("additional_headers") or {}  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # the stream's hidden params
+    chunks: Final = [chunk async for chunk in stream]  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # the returned stream
+
+    assert chunks
+    assert timer.at == 0.0
+    assert headers.get("x-litellm-request-prioritization-used") is True  # pyright: ignore[reportUnknownMemberType]  # see above

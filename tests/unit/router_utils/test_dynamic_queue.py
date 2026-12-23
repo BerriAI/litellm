@@ -1295,3 +1295,27 @@ async def test_a_wait_whose_poll_goes_unanswered_logs_why_and_after_how_long_onc
     assert logged == [
         "dynamic queue: coordination failed (operation_timed_out) after 2.000s waiting, going on without the queue"
     ]
+
+
+async def test_a_late_congestion_report_congests_a_healthy_capacity_and_honors_the_operation_timeout() -> None:
+    timer: Final = ManualTimer()
+    inner: Final = _backend(timer)
+    queue: Final = DynamicQueue(inner, timer)
+
+    assert await queue.report_congestion(CAPACITY, "stream-1", MatchingFailure(retry_after_ms=5_000)) is None
+    assert await inner.admit(_request("a"), FAR) == Waiting(probe_in_ms=5_000)
+
+    holding: Final = HoldsReleases(inner)
+    reporting: Final = asyncio.create_task(
+        DynamicQueue(holding, timer).report_congestion(CAPACITY, "stream-2", MatchingFailure())
+    )
+    try:
+        await _signalled(holding.held)
+        await timer.parked()
+        timer.advance(1.0)
+        timed_out: Final = await _finished(reporting)
+    finally:
+        await _reap(reporting)
+
+    assert timed_out == CoordinationUnavailable(reason=OPERATION_TIMED_OUT)
+    assert timer.pending() == 0
