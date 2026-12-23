@@ -51,6 +51,11 @@ pub enum OutputUnit {
     Second(Option<Resolution>),
     VideoSecond,
     Video,
+    /// One clip of a listed length and resolution, `output_cost_per_video_clip`
+    VideoClip {
+        seconds: u64,
+        resolution: Resolution,
+    },
     BillableUnit,
 }
 

@@ -295,8 +295,31 @@ pub(crate) fn fixture_row(row: &serde_json::Value) -> TestRow {
                 rate.as_f64()?,
             ))
         });
+    let clips =
+        fields
+            .get("output_cost_per_video_clip")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .flat_map(|(length, by_resolution)| {
+                let seconds: u64 = length.trim_end_matches('s').parse().unwrap();
+                by_resolution.as_object().into_iter().flatten().filter_map(
+                    move |(resolution, rate)| {
+                        Some((
+                            Meter::Output(OutputUnit::VideoClip {
+                                seconds,
+                                resolution: crate::price::Resolution::new(resolution)?,
+                            }),
+                            ServiceTier::Standard,
+                            BASE,
+                            rate.as_f64()?,
+                        ))
+                    },
+                )
+            });
     let listed: Vec<(Meter, ServiceTier, Band, f64)> = listed
         .into_iter()
+        .chain(clips)
         .chain(written_tiers.into_iter().flatten().filter_map(result_tiers))
         .chain(guardrail_units)
         .collect();

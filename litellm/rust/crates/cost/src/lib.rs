@@ -29,6 +29,7 @@ mod tokens;
 pub mod tools;
 pub mod transcription;
 pub mod usage;
+pub mod vector_store;
 pub mod video;
 
 pub use bound::estimate_cost_bound;

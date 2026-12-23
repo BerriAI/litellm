@@ -889,6 +889,212 @@
   },
   {
    "kind": "video",
+   "name": "clip",
+   "row_key": "fal_ai/fal-ai/pixverse/extend",
+   "row": {
+    "litellm_provider": "fal_ai",
+    "mode": "video_generation",
+    "output_cost_per_video_clip": {
+     "5s": {
+      "360p": 0.15,
+      "540p": 0.15,
+      "720p": 0.2,
+      "1080p": 0.4
+     },
+     "8s": {
+      "360p": 0.3,
+      "540p": 0.3,
+      "720p": 0.4
+     }
+    },
+    "source": "https://fal.ai/models/fal-ai/pixverse/extend",
+    "supported_endpoints": [
+     "/v1/videos"
+    ],
+    "supported_modalities": [
+     "text",
+     "video"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ]
+   },
+   "provider": "fal_ai",
+   "usage": {
+    "duration_seconds": 5,
+    "video_resolution": "720P"
+   },
+   "expected": {
+    "total": 0.2
+   }
+  },
+  {
+   "kind": "video",
+   "name": "clip_two_videos",
+   "row_key": "fal_ai/fal-ai/pixverse/extend",
+   "row": {
+    "litellm_provider": "fal_ai",
+    "mode": "video_generation",
+    "output_cost_per_video_clip": {
+     "5s": {
+      "360p": 0.15,
+      "540p": 0.15,
+      "720p": 0.2,
+      "1080p": 0.4
+     },
+     "8s": {
+      "360p": 0.3,
+      "540p": 0.3,
+      "720p": 0.4
+     }
+    },
+    "source": "https://fal.ai/models/fal-ai/pixverse/extend",
+    "supported_endpoints": [
+     "/v1/videos"
+    ],
+    "supported_modalities": [
+     "text",
+     "video"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ]
+   },
+   "provider": "fal_ai",
+   "usage": {
+    "duration_seconds": 8,
+    "video_resolution": "540p",
+    "video_count": 2
+   },
+   "expected": {
+    "total": 0.6
+   }
+  },
+  {
+   "kind": "video",
+   "name": "clip_length_rounds_to_even",
+   "row_key": "fal_ai/fal-ai/pixverse/extend",
+   "row": {
+    "litellm_provider": "fal_ai",
+    "mode": "video_generation",
+    "output_cost_per_video_clip": {
+     "5s": {
+      "360p": 0.15,
+      "540p": 0.15,
+      "720p": 0.2,
+      "1080p": 0.4
+     },
+     "8s": {
+      "360p": 0.3,
+      "540p": 0.3,
+      "720p": 0.4
+     }
+    },
+    "source": "https://fal.ai/models/fal-ai/pixverse/extend",
+    "supported_endpoints": [
+     "/v1/videos"
+    ],
+    "supported_modalities": [
+     "text",
+     "video"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ]
+   },
+   "provider": "fal_ai",
+   "usage": {
+    "duration_seconds": 4.5,
+    "video_resolution": "1080p"
+   },
+   "expected": {
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "video",
+   "name": "unlisted_clip_length",
+   "row_key": "fal_ai/fal-ai/pixverse/extend",
+   "row": {
+    "litellm_provider": "fal_ai",
+    "mode": "video_generation",
+    "output_cost_per_video_clip": {
+     "5s": {
+      "360p": 0.15,
+      "540p": 0.15,
+      "720p": 0.2,
+      "1080p": 0.4
+     },
+     "8s": {
+      "360p": 0.3,
+      "540p": 0.3,
+      "720p": 0.4
+     }
+    },
+    "source": "https://fal.ai/models/fal-ai/pixverse/extend",
+    "supported_endpoints": [
+     "/v1/videos"
+    ],
+    "supported_modalities": [
+     "text",
+     "video"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ]
+   },
+   "provider": "fal_ai",
+   "usage": {
+    "duration_seconds": 6,
+    "video_resolution": "720p"
+   },
+   "expected": {
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "video",
+   "name": "unlisted_clip_resolution",
+   "row_key": "fal_ai/fal-ai/pixverse/extend",
+   "row": {
+    "litellm_provider": "fal_ai",
+    "mode": "video_generation",
+    "output_cost_per_video_clip": {
+     "5s": {
+      "360p": 0.15,
+      "540p": 0.15,
+      "720p": 0.2,
+      "1080p": 0.4
+     },
+     "8s": {
+      "360p": 0.3,
+      "540p": 0.3,
+      "720p": 0.4
+     }
+    },
+    "source": "https://fal.ai/models/fal-ai/pixverse/extend",
+    "supported_endpoints": [
+     "/v1/videos"
+    ],
+    "supported_modalities": [
+     "text",
+     "video"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ]
+   },
+   "provider": "fal_ai",
+   "usage": {
+    "duration_seconds": 8,
+    "video_resolution": "1080p"
+   },
+   "expected": {
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "video",
    "name": "resolution_rate",
    "row_key": "dashscope/wan3.0-video",
    "row": {
@@ -1178,6 +1384,46 @@
    "usage_units": [],
    "expected": {
     "total": 0
+   }
+  },
+  {
+   "kind": "vector_store_search",
+   "name": "vertex_search_api",
+   "row_key": "vertex_ai/search_api",
+   "row": {
+    "input_cost_per_query": 0.0015,
+    "litellm_provider": "vertex_ai",
+    "mode": "vector_store"
+   },
+   "provider": "vertex_ai",
+   "expected": {
+    "prompt": 0.0015,
+    "completion": 0.0,
+    "total": 0.0015
+   }
+  },
+  {
+   "kind": "vector_store_search",
+   "name": "vertex_rag_api",
+   "row_key": null,
+   "row": null,
+   "provider": "vertex_ai",
+   "expected": {
+    "prompt": 0.0,
+    "completion": 0.0,
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "vector_store_search",
+   "name": "unpriced_provider",
+   "row_key": null,
+   "row": null,
+   "provider": "openai",
+   "expected": {
+    "prompt": 0.0,
+    "completion": 0.0,
+    "total": 0.0
    }
   },
   {

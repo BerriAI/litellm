@@ -28,7 +28,7 @@ pub enum PriceQuery {
     Ocr(Box<crate::ocr::OcrQuery>),
     Rerank(Box<crate::rerank::RerankQuery>),
     Search(Box<crate::search::SearchQuery>),
-    VectorStoreSearch(Header),
+    VectorStoreSearch(Box<crate::vector_store::VectorStoreSearchQuery>),
     Video(Box<crate::video::VideoQuery>),
     /// Realtime, Live and Responses websocket sessions
     Session(Header),

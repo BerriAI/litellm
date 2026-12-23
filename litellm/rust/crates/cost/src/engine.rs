@@ -4,7 +4,10 @@
 use crate::query::PriceQuery;
 use crate::receipt::{PriceOutcome, Unpriced};
 use crate::row::RowSource;
-use crate::{guardrail, image, ocr, rerank, search, speech, tokens, tools, transcription, video};
+use crate::{
+    guardrail, image, ocr, rerank, search, speech, tokens, tools, transcription, vector_store,
+    video,
+};
 
 pub fn price(source: &impl RowSource, query: &PriceQuery) -> PriceOutcome {
     match query {
@@ -19,7 +22,8 @@ pub fn price(source: &impl RowSource, query: &PriceQuery) -> PriceOutcome {
         PriceQuery::Guardrail(guardrail) => guardrail::price(source, guardrail),
         PriceQuery::A2a(a2a) => tools::price_a2a(source, a2a),
         PriceQuery::Mcp(mcp) => tools::price_mcp(source, mcp),
-        PriceQuery::VectorStoreSearch(_) | PriceQuery::Session(_) | PriceQuery::BatchLine(_) => {
+        PriceQuery::VectorStoreSearch(search) => vector_store::price(source, search),
+        PriceQuery::Session(_) | PriceQuery::BatchLine(_) => {
             Unpriced::NotPorted(query.kind()).into()
         }
     }
@@ -35,11 +39,10 @@ mod tests {
 
     #[rstest]
     fn a_kind_without_a_handler_is_not_ported(
-        #[values(Kind::VectorStoreSearch, Kind::Session, Kind::BatchLine)] kind: Kind,
+        #[values(Kind::Session, Kind::BatchLine)] kind: Kind,
     ) {
         let header = tokens_query(Provider::Anthropic, "claude", usage(1, 1)).header;
         let query = match kind {
-            Kind::VectorStoreSearch => PriceQuery::VectorStoreSearch(header),
             Kind::Session => PriceQuery::Session(header),
             _ => PriceQuery::BatchLine(header),
         };
@@ -184,6 +187,9 @@ mod parity {
                     })
                     .collect(),
             })),
+            "vector_store_search" => PriceQuery::VectorStoreSearch(Box::new(
+                crate::vector_store::VectorStoreSearchQuery { header },
+            )),
             "a2a" => {
                 let details = &case["model_call_details"];
                 let params = &details["litellm_params"];
@@ -273,6 +279,11 @@ mod parity {
     #[case::video_provider_reported_cost("video", "provider_reported_cost")]
     #[case::video_resolution_rate("video", "resolution_rate")]
     #[case::video_unlisted_resolution("video", "unlisted_resolution")]
+    #[case::video_clip("video", "clip")]
+    #[case::video_clip_two_videos("video", "clip_two_videos")]
+    #[case::video_clip_length_rounds_to_even("video", "clip_length_rounds_to_even")]
+    #[case::video_unlisted_clip_length("video", "unlisted_clip_length")]
+    #[case::video_unlisted_clip_resolution("video", "unlisted_clip_resolution")]
     #[case::image_pixels_default_size("image", "pixels_default_size")]
     #[case::image_pixels_two_images("image", "pixels_two_images")]
     #[case::image_output_image("image", "output_image")]
@@ -281,6 +292,9 @@ mod parity {
     #[case::guardrail_every_unit("guardrail", "every_unit")]
     #[case::guardrail_unpriced_unit("guardrail", "unpriced_unit")]
     #[case::guardrail_no_usage("guardrail", "no_usage")]
+    #[case::vector_store_vertex_search_api("vector_store_search", "vertex_search_api")]
+    #[case::vector_store_vertex_rag_api("vector_store_search", "vertex_rag_api")]
+    #[case::vector_store_unpriced_provider("vector_store_search", "unpriced_provider")]
     #[case::a2a_nothing_configured("a2a", "nothing_configured")]
     #[case::a2a_cost_per_query("a2a", "cost_per_query")]
     #[case::a2a_response_cost_wins("a2a", "response_cost_wins")]

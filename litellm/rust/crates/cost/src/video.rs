@@ -70,7 +70,10 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &VideoQuery) -> PriceOutcom
                 .clone()
                 .filter(|meter| quote.rate(meter).is_some())
                 .unwrap_or(Meter::Output(OutputUnit::Second(None)));
-            let output = if quote.rate(&VIDEO).is_some() {
+            let clip = clip_meter(query).filter(|meter| quote.rate(meter).is_some());
+            let output = if let Some(clip) = clip {
+                Some(Charge::completion(clip, Quantity::Count(videos)))
+            } else if quote.rate(&VIDEO).is_some() {
                 Some(Charge::completion(VIDEO, Quantity::Count(videos)))
             } else if quote.rate(&VIDEO_SECOND).is_some() {
                 Some(Charge::completion(
@@ -104,6 +107,18 @@ fn resolution_meter(resolution: &str) -> Option<Meter> {
         return None;
     }
     Resolution::new(&label).map(|resolution| Meter::Output(OutputUnit::Second(Some(resolution))))
+}
+
+/// The clip price a call's length and resolution name. Python rounds the length to whole seconds, halves to the
+/// even one
+fn clip_meter(query: &VideoQuery) -> Option<Meter> {
+    let seconds = query.duration?.as_secs_f64();
+    let resolution = query.resolution.as_deref()?.trim().to_ascii_lowercase();
+    (seconds > 0.0).then_some(())?;
+    Some(Meter::Output(OutputUnit::VideoClip {
+        seconds: seconds.round_ties_even() as u64,
+        resolution: Resolution::new(&resolution)?,
+    }))
 }
 
 #[cfg(test)]

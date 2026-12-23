@@ -7,7 +7,8 @@ use litellm_cost::money::{Multiplier, UnitPrice};
 use litellm_cost::price::{
     Adjustments, Band, BandEdge, Billing, CacheReadFallback, CacheReadMode, CacheTtl,
     GuardrailUnit, InputUnit, Meter, OffPeak, OffPeakRates, OutputUnit, Price, Prices, Residency,
-    SearchContextSize, TextUnit, TierScope, TokenKind, Uplift, WallClock, WebSearchUnit, When,
+    Resolution, SearchContextSize, TextUnit, TierScope, TokenKind, Uplift, WallClock,
+    WebSearchUnit, When,
 };
 use litellm_cost::schedule::{Schedule, Window};
 
@@ -185,7 +186,8 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
     let sourced = flat_prices(flat)
         .chain(tiered)
         .chain(search_context_prices(wire))
-        .chain(guardrail_prices(wire));
+        .chain(guardrail_prices(wire))
+        .chain(video_clip_prices(wire));
     let rates = dedupe(sourced, &mut problems);
     let off_peak = wire
         .off_peak
@@ -619,6 +621,35 @@ fn guardrail_prices(wire: &EntryWire) -> impl Iterator<Item = Sourced> + '_ {
     })
 }
 
+/// A clip length or resolution the table spells in a way no call can ask for (`5s` and `720p` are the forms) is
+/// left out, as Python's lookup never reaches it
+fn video_clip_prices(wire: &EntryWire) -> impl Iterator<Item = Sourced> + '_ {
+    wire.output_cost_per_video_clip
+        .iter()
+        .flatten()
+        .flat_map(|(length, by_resolution)| {
+            by_resolution
+                .iter()
+                .map(move |(resolution, rate)| (length, resolution, *rate))
+        })
+        .filter_map(|(length, resolution, rate)| {
+            let seconds = length.strip_suffix('s')?.parse().ok()?;
+            let parent = pointer_child(&pointer_for_key("output_cost_per_video_clip"), length);
+            Some(Sourced {
+                price: Price::online(
+                    Meter::Output(OutputUnit::VideoClip {
+                        seconds,
+                        resolution: Resolution::new(resolution)?,
+                    }),
+                    When::default(),
+                ),
+                rate,
+                source: format!("output_cost_per_video_clip.{length}.{resolution}"),
+                path: pointer_child(&parent, resolution),
+            })
+        })
+}
+
 fn off_peak(block: &OffPeakBlock, runtime: bool, problems: &mut Vec<Error>) -> Option<OffPeak> {
     let rates = off_peak_rates(&block.prices, problems);
     let reasoning_by_tier = match &block.registered_reasoning_by_tier {
@@ -794,6 +825,14 @@ mod tests {
     #[case::guardrail(
         json!({"guardrail_cost_per_unit": {"contentPolicyUnits": 1e-6}}),
         online(Meter::Guardrail(GuardrailUnit::new("contentPolicyUnits")), ServiceTier::Standard, Band::Base)
+    )]
+    #[case::video_clip(
+        json!({"output_cost_per_video_clip": {"5s": {"720p": 1e-6}}}),
+        online(
+            Meter::Output(OutputUnit::VideoClip { seconds: 5, resolution: Resolution::new("720p").unwrap() }),
+            ServiceTier::Standard,
+            Band::Base
+        )
     )]
     fn every_spelling_lowers_to_one_price(#[case] entry: Value, #[case] expected: Price) {
         assert_eq!(prices(entry).unwrap().get(&expected), UnitPrice::new(1e-6));
