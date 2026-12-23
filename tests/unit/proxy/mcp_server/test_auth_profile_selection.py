@@ -1,29 +1,34 @@
 import asyncio
 import logging
-from collections.abc import Mapping, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy
 import pytest
 from fastapi import HTTPException
 
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import CacheAudit, cache_audit
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.auth.auth_profile_grants import OmittedCustomAuthGrants
 from litellm.proxy.mcp_server.auth_profile_selection import (
     AmbiguousProfile,
     GrantOutcome,
+    GrantSource,
     IncompleteProfile,
     MissingProfile,
     RejectedToken,
     UnreadableProfiles,
     UnsupportedProfileHost,
+    ServerResolutions,
     UnusableProfile,
+    hold_last_grant_read,
     raise_unusable_profile,
     resolve_effective_server,
     resolve_effective_servers,
@@ -35,7 +40,9 @@ from litellm.proxy.mcp_server.auth_profile_selection import (
     with_auth_profile,
 )
 from litellm.proxy.mcp_server.auth_profiles import parse_auth_profiles
+from litellm.proxy.mcp_server.contracts import copy_caller
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+from litellm.types.agents import AgentResponse
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.auth_profile import ClientCredentialsAuthProfile, StaticAuthProfile
 from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, UnreadableGrants
@@ -1129,3 +1136,425 @@ def test_selecting_a_profile_clears_default_headers_including_cookies_and_custom
     assert effective.static_headers is None
     assert effective.extra_headers is None
     assert effective.env_vars is None
+
+
+def _permission_row(**fields: object) -> LiteLLM_ObjectPermissionTable:
+    return LiteLLM_ObjectPermissionTable(object_permission_id="p", **fields)
+
+
+def _policy(agent_id: str = "agent-1") -> AgentResponse:
+    return AgentResponse(agent_id=agent_id, agent_name=agent_id, agent_card_params={})
+
+
+def _agent(**fields: object) -> UserAPIKeyAuth:
+    """An identity-bound agent as admission leaves it: the policy is set after construction."""
+    caller: Final = UserAPIKeyAuth.model_validate({"jwt_claims": {"azp": "app"}, **fields})
+    caller.managed_agent_policy = _policy()
+    return caller
+
+
+@dataclass
+class _Clock:
+    now: float = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@dataclass(frozen=True)
+class _Audit:
+    """Two of these compare equal, so only identity tells them apart."""
+
+    def wrote(self, wire_key: str, payload: object) -> None:
+        pass
+
+    def serves(self, wire_key: str, payload: object) -> bool:
+        return True
+
+
+@contextmanager
+def _audited(audit: CacheAudit | None) -> Generator[None]:
+    outer: Final = cache_audit.set(audit)
+    try:
+        yield
+    finally:
+        cache_audit.reset(outer)
+
+
+@pytest.mark.parametrize("copied", [UserAPIKeyAuth.model_copy, copy_caller], ids=["shallow", "deep"])
+@pytest.mark.parametrize("opened_for", ["many-servers", "one-server"])
+@pytest.mark.parametrize("audit", [None, _Audit()], ids=["unaudited", "same-audit"])
+@pytest.mark.parametrize("waited", [0.0, 1.0])
+async def test_the_next_scope_of_a_request_reuses_a_fresh_read(
+    waited: float, audit: CacheAudit | None, opened_for: str, copied: Callable[[UserAPIKeyAuth], UserAPIKeyAuth]
+) -> None:
+    server: Final = _server(profiles=())
+    source: Final = _Source((_grants(),))
+    clock: Final = _Clock()
+    caller: Final = _agent()
+
+    async def request() -> None:
+        hold_last_grant_read(clock)
+        with _audited(audit):
+            await resolve_effective_servers([server], caller, source)
+            clock.now = waited
+            if opened_for == "one-server":
+                await resolve_usable_server(server, copied(caller), source)
+            else:
+                await resolve_effective_servers([server], copied(caller), source)
+            await resolve_effective_servers([server], copied(caller), source)
+
+    await asyncio.create_task(request())
+
+    assert len(source.calls) == 1
+
+
+async def _in_one_resolution(
+    server: MCPServer, caller: UserAPIKeyAuth | None, source: GrantSource
+) -> MCPServer | UnusableProfile:
+    """One server's outcome in a resolution of its own, as a request's paths open one."""
+    resolutions: Final = await resolve_effective_servers([server], caller, source)
+    left_out: Final = resolutions.left_out
+    return left_out[0][1] if left_out else resolutions.usable[0]
+
+
+def _agent_with(changes: Mapping[str, object]) -> UserAPIKeyAuth:
+    return _agent().model_copy(update=changes)
+
+
+def _with_a_changed_catalog_key() -> UserAPIKeyAuth:
+    caller: Final = _agent()
+    caller.attach_catalog_key(UserAPIKeyAuth(agent_id="another"))
+    return caller
+
+
+def _virtual_key() -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(api_key="stub-key", team_id="support")
+
+
+def _jwt_user() -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(user_id="reader", jwt_claims={"sub": "reader"})
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (_agent(), _agent_with({"managed_agent_policy": _policy("agent-2")})),
+        (_agent(), _agent_with({"team_id": "billing"})),
+        (_agent(), _agent_with({"jwt_claims": {"azp": "another"}})),
+        (_virtual_key(), _virtual_key()),
+        (_jwt_user(), _jwt_user()),
+        (_agent_with({"authenticated_by_custom_auth": True}), _agent_with({"authenticated_by_custom_auth": True})),
+        (_agent(object_permission=_permission_row()), _agent(object_permission=_permission_row())),
+        (_agent(object_permission_id="p"), _agent(object_permission_id="p")),
+        (_with_a_changed_catalog_key(), _with_a_changed_catalog_key()),
+    ],
+    ids=[
+        "another-policy",
+        "another-team",
+        "other-claims",
+        "virtual-key",
+        "jwt-user",
+        "custom-auth",
+        "own-permission",
+        "own-permission-id",
+        "changed-catalog-key",
+    ],
+)
+async def test_a_caller_that_differs_reads_again(first: UserAPIKeyAuth, second: UserAPIKeyAuth) -> None:
+    server: Final = _server(profiles=())
+    source: Final = _Source((_grants(),))
+
+    async def request() -> None:
+        hold_last_grant_read(_Clock())
+        await _in_one_resolution(server, first, source)
+        await _in_one_resolution(server, second, source)
+
+    await asyncio.create_task(request())
+
+    assert len(source.calls) == 2
+
+
+@dataclass
+class _Reads:
+    """Answers each read with the next step, after the step's time has passed on the clock."""
+
+    steps: list[GrantOutcome | Exception | asyncio.Event]  # mutable-ok: consumed as reads arrive
+    clock: _Clock = field(default_factory=_Clock)
+    takes: float = 0.0
+    reads: int = 0
+
+    async def __call__(self, caller: UserAPIKeyAuth | None) -> GrantOutcome:
+        self.reads += 1
+        step: Final = self.steps.pop(0)
+        self.clock.now += self.takes
+        if isinstance(step, Exception):
+            raise step
+        if isinstance(step, asyncio.Event):
+            await step.wait()
+            return (_grants(),)
+        return step
+
+
+_DELETED: Final = (MappingProxyType({"tickets": "gone"}),)
+
+
+@pytest.mark.parametrize(("takes", "waited"), [(0.0, 1.001), (0.6, 0.6)], ids=["older", "slow-to-finish"])
+async def test_an_older_read_is_not_reused(takes: float, waited: float) -> None:
+    server: Final = _server(profiles=())
+    clock: Final = _Clock()
+    source: Final = _Reads([(_grants(),), _DELETED], clock, takes)
+
+    async def request() -> MCPServer | UnusableProfile:
+        hold_last_grant_read(clock)
+        await _in_one_resolution(server, _agent(), source)
+        clock.now += waited
+        return await _in_one_resolution(server, _agent(), source)
+
+    assert await asyncio.create_task(request()) == MissingProfile("tickets", "gone")
+    assert source.reads == 2
+
+
+@pytest.mark.parametrize(
+    "first",
+    [UnreadableGrants(), OmittedCustomAuthGrants(other_carriers=()), asyncio.Event()],
+    ids=["unreadable", "omitted-custom-auth", "hung"],
+)
+async def test_a_failed_first_read_does_not_decide_the_operation(first: GrantOutcome | asyncio.Event) -> None:
+    server: Final = _server(profiles=())
+    release: Final = first if isinstance(first, asyncio.Event) else asyncio.Event()
+    source: Final = _Reads([first, _DELETED])
+
+    async def request() -> tuple[MCPServer | UnusableProfile, MCPServer | UnusableProfile]:
+        hold_last_grant_read(_Clock())
+        return (
+            await _in_one_resolution(server, _agent(), source),
+            await _in_one_resolution(server, _agent(), source),
+        )
+
+    outcomes: Final = await asyncio.create_task(request())
+    release.set()
+
+    assert outcomes == (server, MissingProfile("tickets", "gone"))
+    assert source.reads == 2
+
+
+async def test_a_raised_first_read_does_not_decide_the_operation() -> None:
+    server: Final = _server(profiles=())
+    source: Final = _Reads([RuntimeError("down"), _DELETED])
+
+    async def request() -> MCPServer | UnusableProfile:
+        hold_last_grant_read(_Clock())
+        with pytest.raises(RuntimeError):
+            await _in_one_resolution(server, _agent(), source)
+        return await _in_one_resolution(server, _agent(), source)
+
+    assert await asyncio.create_task(request()) == MissingProfile("tickets", "gone")
+    assert source.reads == 2
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [(None, _Audit()), (_Audit(), None), (_Audit(), _Audit())],
+    ids=["audit-began", "audit-ended", "another-audit"],
+)
+async def test_a_read_under_another_cache_audit_is_not_reused(
+    first: CacheAudit | None, second: CacheAudit | None
+) -> None:
+    server: Final = _server(profiles=())
+    source: Final = _Source((_grants(),))
+
+    async def request() -> None:
+        hold_last_grant_read(_Clock())
+        with _audited(first):
+            await _in_one_resolution(server, _agent(), source)
+        with _audited(second):
+            await _in_one_resolution(server, _agent(), source)
+
+    await asyncio.create_task(request())
+
+    assert len(source.calls) == 2
+
+
+async def test_only_one_request_and_one_source_share_a_read() -> None:
+    server: Final = _server(profiles=())
+    both: Final = (_Source((_grants(),)), _Source((_grants(),)))
+
+    async def request() -> None:
+        hold_last_grant_read(_Clock())
+        for source in both:
+            await _in_one_resolution(server, _agent(), source)
+
+    await asyncio.create_task(request())
+    await asyncio.create_task(request())
+
+    assert (len(both[0].calls), len(both[1].calls)) == (2, 2)
+
+
+@pytest.mark.parametrize(
+    "scopes",
+    [
+        (("plain",), ("profiled",), ("profiled",)),
+        (("plain",), ("plain", "profiled"), ("profiled", "plain")),
+    ],
+    ids=["alone", "mixed"],
+)
+async def test_a_server_with_profiles_always_reads_the_store(scopes: tuple[tuple[str, ...], ...]) -> None:
+    servers: Final = {"plain": _server("wiki", profiles=()), "profiled": _server()}
+    source: Final = _Source((_grants(),))
+
+    async def request() -> None:
+        hold_last_grant_read(_Clock())
+        for scope in scopes:
+            await resolve_effective_servers([servers[name] for name in scope], _agent(), source)
+
+    await asyncio.create_task(request())
+
+    assert len(source.calls) == len(scopes)
+
+
+async def test_a_plain_server_beside_one_with_profiles_takes_the_scopes_read() -> None:
+    plain: Final = _server("wiki", profiles=())
+    source: Final = _Reads([(_grants(),), (MappingProxyType({"wiki": "gone"}),)])
+
+    async def request() -> ServerResolutions:
+        hold_last_grant_read(_Clock())
+        await _in_one_resolution(plain, _agent(), source)
+        return await resolve_effective_servers([plain, _server()], _agent(), source)
+
+    resolutions: Final = await asyncio.create_task(request())
+
+    assert [unusable for _, unusable in resolutions.left_out] == [MissingProfile("wiki", "gone")]
+    assert source.reads == 2
+
+
+async def test_a_task_that_outlives_the_request_reads_again() -> None:
+    server: Final = _server(profiles=())
+    source: Final = _Source((_grants(),))
+    clock: Final = _Clock()
+    started: Final = asyncio.Event()
+    request_ended: Final = asyncio.Event()
+
+    async def outliving() -> None:
+        await _in_one_resolution(server, _agent(), source)
+        started.set()
+        await request_ended.wait()
+        await _in_one_resolution(server, _agent(), source)
+
+    async def request() -> asyncio.Task[None]:
+        hold_last_grant_read(clock)
+        child: Final = asyncio.create_task(outliving())
+        await started.wait()
+        return child
+
+    child: Final = await asyncio.create_task(request())
+    assert len(source.calls) == 1
+    clock.now = 1.001
+    request_ended.set()
+    await child
+
+    assert len(source.calls) == 2
+
+
+async def test_reusing_a_read_does_not_make_it_younger() -> None:
+    server: Final = _server(profiles=())
+    clock: Final = _Clock()
+    source: Final = _Source((_grants(),))
+
+    async def request() -> None:
+        hold_last_grant_read(clock)
+        for now in (0.0, 0.6, 1.2, 1.8):
+            clock.now = now
+            await _in_one_resolution(server, _agent(), source)
+
+    await asyncio.create_task(request())
+
+    assert len(source.calls) == 2
+
+
+@pytest.mark.parametrize("memo_closed", [False, True], ids=["no-memo", "closed-memo"])
+async def test_a_read_outside_an_open_memo_serves_the_next_resolution(memo_closed: bool) -> None:
+    source: Final = _Source((_grants(),))
+    caller: Final = _agent()
+
+    async def request() -> None:
+        hold_last_grant_read(_Clock())
+        profiled: Final = resolve_effective_server(_server(), caller, source, preflight_token=False)
+        if memo_closed:
+            with shared_grant_memo():
+                late: Final = asyncio.create_task(profiled)
+            await late
+        else:
+            await profiled
+        await resolve_usable_server(_server(profiles=()), caller, source)
+
+    await asyncio.create_task(request())
+
+    assert len(source.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "first",
+    [UnreadableGrants(), OmittedCustomAuthGrants(other_carriers=()), RuntimeError("down")],
+    ids=["unreadable", "omitted-custom-auth", "raised"],
+)
+async def test_servers_of_one_scope_share_a_failed_read(first: GrantOutcome | Exception) -> None:
+    servers: Final = tuple(_server(f"server-{index}", profiles=()) for index in range(3))
+    source: Final = _Reads([first, _DELETED])
+
+    async def request() -> None:
+        hold_last_grant_read(_Clock())
+        if isinstance(first, Exception):
+            with pytest.raises(RuntimeError):
+                await resolve_effective_servers(servers, _agent(), source)
+        else:
+            assert (await resolve_effective_servers(servers, _agent(), source)).left_out == ()
+
+    await asyncio.create_task(request())
+
+    assert source.reads == 1
+
+
+async def test_an_older_read_does_not_replace_a_newer_one() -> None:
+    server: Final = _server(profiles=())
+    clock: Final = _Clock()
+    older_may_finish: Final = asyncio.Event()
+    source: Final = _Reads([older_may_finish, _DELETED, _DELETED], clock)
+
+    async def request() -> MCPServer | UnusableProfile:
+        hold_last_grant_read(clock)
+        older: Final = asyncio.create_task(_in_one_resolution(server, _agent(), source))
+        while source.reads == 0:
+            await asyncio.sleep(0)
+        clock.now = 0.5
+        await _in_one_resolution(server, _agent(), source)
+        older_may_finish.set()
+        await older
+        return await _in_one_resolution(server, _agent(), source)
+
+    assert await asyncio.create_task(request()) == MissingProfile("tickets", "gone")
+
+
+def _linked_grants() -> UserAPIKeyAuth:
+    permission: Final = _permission_row().model_copy(update={"mcp_auth_profiles": MappingProxyType({})})
+    return _agent_with({"object_permission": permission, "authenticated_by_custom_auth": True})
+
+
+def _array_metadata() -> UserAPIKeyAuth:
+    return _agent_with({"metadata": {"embedding": numpy.array([0.1, 0.2])}, "authenticated_by_custom_auth": True})
+
+
+@pytest.mark.parametrize("built", [_linked_grants, _array_metadata], ids=["uncopyable-grants", "array-metadata"])
+async def test_custom_auth_values_are_never_copied_or_compared(built: Callable[[], UserAPIKeyAuth]) -> None:
+    server: Final = _server(profiles=())
+    source: Final = _Source((_grants(),))
+    callers: Final = (built(), built())
+
+    async def request() -> None:
+        hold_last_grant_read(_Clock())
+        for caller in callers:
+            assert await resolve_usable_server(server, caller, source) is server
+
+    await asyncio.create_task(request())
+
+    assert len(source.calls) == 2
