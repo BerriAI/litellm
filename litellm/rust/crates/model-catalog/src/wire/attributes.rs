@@ -64,6 +64,8 @@ attributes! {
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    /// Whether Bedrock Converse serves the ultrafast service tier for this model.
+    bedrock_supports_converse_ultrafast_service_tier: bool,
     bedrock_supports_tool_call_streaming: bool,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
@@ -360,6 +362,7 @@ provider_config! {
         supports_converse_cache_point: bool,
         supports_converse_reasoning_effort_block: bool,
         supports_converse_tool_result_images: bool,
+        supports_converse_ultrafast_service_tier: bool,
         supports_embedding_image_input: bool,
         supports_image_input: bool,
         supports_invoke_messages: bool,

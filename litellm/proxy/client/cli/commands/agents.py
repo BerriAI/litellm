@@ -8,7 +8,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -55,6 +55,7 @@ from .claude_settings import (
 from .cmd_quoting import quote_for_cmd
 from .config import pkce_default, subscription_default
 from .pi import (
+    ALL_PROXY_MODELS,
     LITELLM_PROXY_API_KEY_ENV,
     PI_PROVIDER_NAME,
     ListingFailure,
@@ -81,17 +82,33 @@ OPENCODE_CONFIG_CONTENT_ENV: Final = "OPENCODE_CONFIG_CONTENT"
 OPENCODE_PROVIDER_ID: Final = "litellm"
 OPENCODE_PROVIDER_NAME: Final = "LiteLLM"
 OPENCODE_PROVIDER_NPM: Final = "@ai-sdk/openai-compatible"
+COPILOT_PROVIDER_BASE_URL_ENV: Final = "COPILOT_PROVIDER_BASE_URL"
+COPILOT_PROVIDER_TYPE_ENV: Final = "COPILOT_PROVIDER_TYPE"
+COPILOT_PROVIDER_API_KEY_ENV: Final = "COPILOT_PROVIDER_API_KEY"
+COPILOT_PROVIDER_BEARER_TOKEN_ENV: Final = "COPILOT_PROVIDER_BEARER_TOKEN"
+COPILOT_MODEL_ENV: Final = "COPILOT_MODEL"
+COPILOT_HOME_ENV: Final = "COPILOT_HOME"
+COPILOT_PROVIDERS_CONFIG_ENV: Final = "COPILOT_PROVIDERS_CONFIG"
+COPILOT_PROVIDER_ENV_PREFIX: Final = "COPILOT_PROVIDER_"
+COPILOT_PROVIDER_NAME: Final = "litellm"
+COPILOT_PROVIDERS_FILE_PREFIX: Final = "litellm-providers-"
+COPILOT_MODEL_FLAG: Final = "--model"
+COPILOT_PROVIDER_ANTHROPIC: Final = "anthropic"
+COPILOT_PROVIDER_OPENAI: Final = "openai"
+_COPILOT_SETTINGS_THAT_OUTRANK_THE_PROXY: Final = ("COPILOT_PROVIDER_API_KEY_COMMAND", COPILOT_PROVIDERS_CONFIG_ENV)
 
 _SKIP_VERIFY_FLAG: Final = "--skip-verify"
 
 PROFILE_ANTHROPIC: Final = "anthropic"
 PROFILE_OPENAI: Final = "openai"
 PROFILE_LITELLM: Final = "litellm"
+PROFILE_COPILOT: Final = "copilot"
 
 _KNOWN_AGENTS: Final[dict[str, tuple[str, frozenset[str]]]] = {
     "claude": ("Claude Code", frozenset({PROFILE_ANTHROPIC})),
     "codex": ("Codex", frozenset({PROFILE_OPENAI})),
     "opencode": ("OpenCode", frozenset({PROFILE_OPENAI})),
+    "copilot": ("Copilot CLI", frozenset({PROFILE_COPILOT})),
     "pi": ("pi", frozenset({PROFILE_LITELLM})),
 }
 
@@ -99,6 +116,7 @@ _INSTALL_DOCS: Final[dict[str, str]] = {
     "claude": "https://docs.claude.com/en/docs/claude-code/setup",
     "codex": "https://developers.openai.com/codex/cli",
     "opencode": "https://opencode.ai/docs",
+    "copilot": "https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli",
     "pi": "https://pi.dev",
 }
 
@@ -172,6 +190,12 @@ def build_agent_env(
     LITELLM_PROXY_API_KEY, which Codex sends in the x-litellm-api-key header, and OPENAI_API_KEY and
     OPENAI_BASE_URL are left exactly as the caller had them, so the key is never offered to Codex as an
     OpenAI credential and a child process never pairs the caller's own OpenAI key with the proxy URL.
+    Copilot CLI takes the proxy as its COPILOT_PROVIDER_* provider, which needs no GitHub login. It speaks
+    chat completions at /v1 unless the caller exported COPILOT_PROVIDER_TYPE=anthropic, which keeps it on
+    /v1/messages from the bare proxy root. The key is exported as both the provider API key and its bearer
+    token, so it reaches the proxy in the Authorization header on either wire format. A key command or
+    providers file already in the environment is dropped, since Copilot CLI would use either one in place
+    of the proxy and its key.
     """
     env: Final = dict(base_env)
     root: Final = base_url.rstrip("/")
@@ -199,6 +223,14 @@ def build_agent_env(
             env[OPENAI_API_KEY_ENV] = api_key
     if PROFILE_LITELLM in profiles:
         env[LITELLM_PROXY_API_KEY_ENV] = api_key
+    if PROFILE_COPILOT in profiles:
+        speaks_anthropic: Final = env.get(COPILOT_PROVIDER_TYPE_ENV) == COPILOT_PROVIDER_ANTHROPIC
+        env[COPILOT_PROVIDER_TYPE_ENV] = COPILOT_PROVIDER_ANTHROPIC if speaks_anthropic else COPILOT_PROVIDER_OPENAI
+        env[COPILOT_PROVIDER_BASE_URL_ENV] = root if speaks_anthropic else root + "/v1"
+        env[COPILOT_PROVIDER_API_KEY_ENV] = api_key
+        env[COPILOT_PROVIDER_BEARER_TOKEN_ENV] = api_key
+        for outranking in _COPILOT_SETTINGS_THAT_OUTRANK_THE_PROXY:
+            env.pop(outranking, None)
     return env
 
 
@@ -546,7 +578,10 @@ _NO_EXTRA_ENV: Final[Mapping[str, str]] = MappingProxyType({})
 
 @dataclass(frozen=True, slots=True)
 class ModelSyncSkipped:
+    """Why the model list was not synced, plus any env the launch still needs without it."""
+
     reason: str
+    env: Mapping[str, str] = field(default_factory=lambda: _NO_EXTRA_ENV)
 
 
 @dataclass(frozen=True, slots=True)
@@ -556,7 +591,15 @@ class ModelSyncArgs:
     args: tuple[str, ...]
 
 
-ModelSyncResult: TypeAlias = Mapping[str, str] | ModelSyncArgs | ModelSyncSkipped
+@dataclass(frozen=True, slots=True)
+class ModelSyncLaunch:
+    """Env that hands an agent the synced model list, plus the user's own args naming models the way that list does."""
+
+    env: Mapping[str, str]
+    args: tuple[str, ...]
+
+
+ModelSyncResult: TypeAlias = Mapping[str, str] | ModelSyncArgs | ModelSyncLaunch | ModelSyncSkipped
 
 
 def _chat_models(models: Sequence[ListedModel]) -> tuple[ListedModel, ...]:
@@ -580,7 +623,7 @@ def _fetch_model_listing(
         listing: Final = _MODEL_LISTING.validate_json(resp.content)
     except ValidationError:
         return ModelSyncSkipped(f"{url} returned an unexpected body")
-    return listing.data
+    return tuple(m for m in listing.data if m.id != ALL_PROXY_MODELS)
 
 
 class _DeploymentParams(LiteLLMBaseModel):
@@ -641,7 +684,6 @@ class ConfiguredModelInfo:
 
 _UNCONFIGURED: Final = ConfiguredModelInfo()
 _NO_CONFIGURED: Final[Mapping[str, ConfiguredModelInfo]] = MappingProxyType({})
-_ALL_PROXY_MODELS: Final = "all-proxy-models"
 _Pinned = TypeVar("_Pinned", bound=Hashable)
 _Fetched = TypeVar("_Fetched", bound=LiteLLMBaseModel)
 
@@ -754,9 +796,7 @@ def _fetch_configured(
     prioritized: Final = frozenset(
         _public_name(d) for d in deployments if d.model_info is not None and d.model_info.codex_priority is not None
     )
-    undeployed: Final = frozenset(m.id for m in models if m.id != _ALL_PROXY_MODELS) - frozenset(
-        _public_name(d) for d in deployments
-    )
+    undeployed: Final = frozenset(m.id for m in models) - frozenset(_public_name(d) for d in deployments)
     if not named | tiered | prioritized | undeployed:
         return _NO_CONFIGURED
     if client_version is None:
@@ -818,11 +858,29 @@ class _OpenCodeProvider(LiteLLMBaseModel):
     models: Mapping[str, _OpenCodeModel]
 
 
-class _OpenCodeConfig(LiteLLMBaseModel):
-    provider: Mapping[str, _OpenCodeProvider]
-
-
 _NO_GROUPS: Final[Mapping[str, ModelLimits]] = MappingProxyType({})
+_OPENCODE_CONFIG_ADAPTER: Final = TypeAdapter(Mapping[str, JsonValue])
+_NO_OPENCODE_CONFIG: Final[Mapping[str, JsonValue]] = MappingProxyType({})
+
+
+def _inherited_opencode_config(base_env: Mapping[str, str]) -> Mapping[str, JsonValue] | ModelSyncSkipped:
+    """The OPENCODE_CONFIG_CONTENT to add the proxy's provider to, or why it has to stay as it is."""
+    content: Final = base_env.get(OPENCODE_CONFIG_CONTENT_ENV, "")
+    if not content.strip():
+        return _NO_OPENCODE_CONFIG
+    try:
+        config: Final = _OPENCODE_CONFIG_ADAPTER.validate_json(content)
+    except ValidationError:
+        return ModelSyncSkipped(f"{OPENCODE_CONFIG_CONTENT_ENV} is already set and is not a plain JSON object")
+    for key in ("provider", "providers"):
+        providers = config.get(key, {})
+        if not isinstance(providers, dict):
+            return ModelSyncSkipped(f"{OPENCODE_CONFIG_CONTENT_ENV} is already set and its `{key}` is not an object")
+        if OPENCODE_PROVIDER_ID in providers:
+            return ModelSyncSkipped(
+                f"{OPENCODE_CONFIG_CONTENT_ENV} already defines the `{OPENCODE_PROVIDER_ID}` provider"
+            )
+    return config
 
 
 def _reasoning_efforts(model_id: str, groups: Mapping[str, ModelLimits]) -> tuple[str, ...] | None:
@@ -857,7 +915,10 @@ def _opencode_model_entry(model: ListedModel, groups: Mapping[str, ModelLimits])
 
 
 def opencode_provider_config(
-    base_url: str, models: Sequence[ListedModel], groups: Mapping[str, ModelLimits] = _NO_GROUPS
+    base_url: str,
+    models: Sequence[ListedModel],
+    groups: Mapping[str, ModelLimits] = _NO_GROUPS,
+    inherited: Mapping[str, JsonValue] = _NO_OPENCODE_CONFIG,
 ) -> str:
     """OPENCODE_CONFIG_CONTENT declaring the proxy as OpenCode provider `litellm`.
 
@@ -867,6 +928,7 @@ def opencode_provider_config(
     it never lands in the config text. OpenCode merges this inline config over
     the user's own files, leaving unrelated keys and providers untouched.
     `groups` is /model_group/info by model group, where the reasoning efforts come from.
+    `inherited` is the inline config the launch already had, whose settings and other providers are kept.
     """
     chat_models: Final = _chat_models(models)
     provider: Final = _OpenCodeProvider(
@@ -878,8 +940,12 @@ def opencode_provider_config(
         ),
         models=MappingProxyType({m.id: _opencode_model_entry(m, groups) for m in chat_models}),
     )
-    config: Final = _OpenCodeConfig(provider=MappingProxyType({OPENCODE_PROVIDER_ID: provider}))
-    return config.model_dump_json(exclude_none=True)
+    inherited_providers: Final = inherited.get("provider")
+    providers: Final = {
+        **(inherited_providers if isinstance(inherited_providers, dict) else {}),
+        OPENCODE_PROVIDER_ID: provider.model_dump(mode="json", exclude_none=True),
+    }
+    return json.dumps({**inherited, "provider": providers}, separators=(",", ":"), ensure_ascii=False)
 
 
 def opencode_model_sync_env(
@@ -893,17 +959,175 @@ def opencode_model_sync_env(
 
     Fetches /v1/models with the key, and /model_group/info for each model's reasoning
     efforts, and packs them into OPENCODE_CONFIG_CONTENT.
-    An OPENCODE_CONFIG_CONTENT already in the environment is left alone, and a
+    An OPENCODE_CONFIG_CONTENT already in the environment keeps its settings and gains
+    the provider, unless it defines `litellm` itself or is not plain JSON, and a
     failed fetch is reported rather than raised: OpenCode still launches on the
     plain OPENAI_* env, just without a synced model list.
     """
-    if OPENCODE_CONFIG_CONTENT_ENV in base_env:
-        return ModelSyncSkipped(f"{OPENCODE_CONFIG_CONTENT_ENV} is already set")
+    inherited: Final = _inherited_opencode_config(base_env)
+    if isinstance(inherited, ModelSyncSkipped):
+        return inherited
     listing: Final = _fetch_model_listing(base_url, api_key, get=get)
     if isinstance(listing, ModelSyncSkipped):
         return listing
     groups: Final = fetch_model_limits(base_url, api_key, get=get)
-    return MappingProxyType({OPENCODE_CONFIG_CONTENT_ENV: opencode_provider_config(base_url, listing, groups)})
+    return MappingProxyType(
+        {OPENCODE_CONFIG_CONTENT_ENV: opencode_provider_config(base_url, listing, groups, inherited)}
+    )
+
+
+class _CopilotProvider(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    type: str
+    baseUrl: str
+    apiKeyCommand: str
+
+
+class _CopilotModel(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    provider: str
+    maxPromptTokens: int | None = None
+    maxOutputTokens: int | None = None
+
+
+class _CopilotProviders(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    providers: tuple[_CopilotProvider, ...]
+    models: tuple[_CopilotModel, ...]
+
+
+_COPILOT_MODEL_PREFIX: Final = COPILOT_PROVIDER_NAME + "/"
+_COPILOT_MODEL_FLAG_WITH_VALUE: Final = COPILOT_MODEL_FLAG + "="
+
+
+def copilot_providers_path(env: Mapping[str, str], config: str, *, home: Callable[[], Path] = Path.home) -> Path:
+    """Named from its contents, so a launch against another proxy or key never rewrites a file a session reads."""
+    override: Final = env.get(COPILOT_HOME_ENV)
+    root: Final = Path(override) if override else home() / ".copilot"
+    return root / f"{COPILOT_PROVIDERS_FILE_PREFIX}{hashlib.sha256(config.encode()).hexdigest()[:16]}.json"
+
+
+def copilot_providers_config(base_url: str, models: Sequence[ListedModel]) -> str:
+    """The providers file that lists the proxy's models in Copilot CLI's /model picker.
+
+    Copilot CLI runs apiKeyCommand for the key, so the file holds no secret: the command prints the key
+    `lite copilot` already exports for the session.
+    """
+    config: Final = _CopilotProviders(
+        providers=(
+            _CopilotProvider(
+                name=COPILOT_PROVIDER_NAME,
+                type=COPILOT_PROVIDER_OPENAI,
+                baseUrl=base_url.rstrip("/") + "/v1",
+                apiKeyCommand=f"printenv {COPILOT_PROVIDER_API_KEY_ENV}",
+            ),
+        ),
+        models=tuple(
+            _CopilotModel(
+                id=m.id,
+                provider=COPILOT_PROVIDER_NAME,
+                maxPromptTokens=m.max_input_tokens,
+                maxOutputTokens=m.max_output_tokens,
+            )
+            for m in models
+        ),
+    )
+    return config.model_dump_json(exclude_none=True)
+
+
+def _copilot_provider_model(model: str, listed: frozenset[str]) -> str:
+    """A proxy model name the way Copilot CLI names a providers-file model. One already written that way is kept."""
+    if model.startswith(_COPILOT_MODEL_PREFIX) and model not in listed:
+        return model
+    return _COPILOT_MODEL_PREFIX + model
+
+
+def _copilot_models_named(args: Sequence[str]) -> tuple[str, ...]:
+    after_flag: Final = tuple(value for flag, value in zip(args, args[1:]) if flag == COPILOT_MODEL_FLAG)
+    joined: Final = tuple(
+        arg.removeprefix(_COPILOT_MODEL_FLAG_WITH_VALUE)
+        for arg in args
+        if arg.startswith(_COPILOT_MODEL_FLAG_WITH_VALUE)
+    )
+    return (*after_flag, *joined)
+
+
+def _copilot_arg(previous: str | None, arg: str, listed: frozenset[str]) -> str:
+    if previous == COPILOT_MODEL_FLAG:
+        return _copilot_provider_model(arg, listed)
+    if arg.startswith(_COPILOT_MODEL_FLAG_WITH_VALUE):
+        model: Final = arg.removeprefix(_COPILOT_MODEL_FLAG_WITH_VALUE)
+        return _COPILOT_MODEL_FLAG_WITH_VALUE + _copilot_provider_model(model, listed)
+    return arg
+
+
+def copilot_model_sync_env(
+    base_env: Mapping[str, str],
+    base_url: str,
+    api_key: str,
+    args: Sequence[str] = (),
+    *,
+    get: Callable[..., requests.Response] = requests.get,
+    home: Callable[[], Path] = Path.home,
+    os_name: str = os.name,
+) -> Mapping[str, str] | ModelSyncLaunch | ModelSyncSkipped:
+    """What starts Copilot CLI with the proxy's chat models in its /model picker, or why it could not.
+
+    The models go into a providers file under Copilot CLI's home, named in COPILOT_PROVIDERS_CONFIG, and
+    Copilot CLI then names each one litellm/<model>. A model the user named the proxy's way, in COPILOT_MODEL
+    or after --model, is rewritten to that form, and added to the file when the listing lacks it, as a
+    model behind a wildcard route does. Without one, Copilot CLI starts on the first chat model the key can
+    see, since it refuses to start on a custom provider without a model.
+
+    A COPILOT_PROVIDER_* setting the user exported keeps the launch on the environment provider those
+    settings tune, since Copilot CLI ignores them all once a providers file is named. So does Windows,
+    which has no printenv for the key command. There the picker stays empty and only the starting model
+    is set, unless COPILOT_MODEL already names one.
+    """
+    pinned: Final = base_env.get(COPILOT_MODEL_ENV)
+    tuned_by_env: Final = any(
+        name.startswith(COPILOT_PROVIDER_ENV_PREFIX) and name not in _COPILOT_SETTINGS_THAT_OUTRANK_THE_PROXY
+        for name in base_env
+    )
+    on_env_provider: Final = os_name == "nt" or tuned_by_env
+    if on_env_provider and pinned is not None:
+        return _NO_EXTRA_ENV
+    listing: Final = _fetch_model_listing(base_url, api_key, get=get)
+    if isinstance(listing, ModelSyncSkipped):
+        return listing
+    chat_models: Final = _chat_models(listing)
+    if not chat_models:
+        return ModelSyncSkipped(f"{base_url.rstrip('/')}/v1/models lists no chat model for this key")
+    if on_env_provider:
+        return MappingProxyType({COPILOT_MODEL_ENV: chat_models[0].id})
+    listed: Final = frozenset(m.id for m in chat_models)
+    named: Final = (*((pinned,) if pinned is not None else ()), *_copilot_models_named(args))
+    named_ids: Final = dict.fromkeys(
+        _copilot_provider_model(name, listed).removeprefix(_COPILOT_MODEL_PREFIX) for name in named
+    )
+    unlisted: Final = tuple(ListedModel(id=model_id) for model_id in named_ids if model_id not in listed)
+    starting_model: Final = pinned if pinned is not None else chat_models[0].id
+    config: Final = copilot_providers_config(base_url, (*chat_models, *unlisted))
+    path: Final = copilot_providers_path(base_env, config, home=home)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _replace_file(path, config)
+    except OSError as e:
+        return ModelSyncSkipped(f"could not write {path}: {e}", MappingProxyType({COPILOT_MODEL_ENV: starting_model}))
+    return ModelSyncLaunch(
+        MappingProxyType(
+            {
+                COPILOT_PROVIDERS_CONFIG_ENV: str(path),
+                COPILOT_MODEL_ENV: _copilot_provider_model(starting_model, listed),
+            }
+        ),
+        tuple(_copilot_arg(previous, arg, listed) for previous, arg in zip((None, *args), args)),
+    )
 
 
 def _codex_row(
@@ -1137,6 +1361,7 @@ def agent_model_sync_env(
     base_url: str,
     api_key: str,
     skip_verify: bool,
+    args: Sequence[str] = (),
     *,
     get: Callable[..., requests.Response] = requests.get,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -1145,18 +1370,21 @@ def agent_model_sync_env(
 
     binary is the resolved path the launch will run (`codex.cmd` on a Windows
     npm install). OpenCode takes the list as env, Codex as a `-c` override that
-    binary has read back first; Claude Code discovers models itself through
-    CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY. skip_verify means the caller
+    binary has read back first, and Copilot CLI as a providers file named in env, with `args`, the
+    user's own, rewritten to name models the way that file does; Claude Code
+    discovers models itself through CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY. skip_verify means the caller
     wants no pre-launch proxy call at all, so the listing is skipped too rather
     than hanging on an offline proxy.
     """
     agent: Final = os.path.splitext(os.path.basename(binary))[0]
-    if agent not in ("opencode", "codex"):
+    if agent not in ("opencode", "codex", "copilot"):
         return _NO_EXTRA_ENV
     if skip_verify:
         return ModelSyncSkipped(f"{_SKIP_VERIFY_FLAG} was passed")
     if agent == "codex":
         return codex_model_sync_args(base_env, base_url, api_key, binary=binary, get=get, run=run)
+    if agent == "copilot":
+        return copilot_model_sync_env(base_env, base_url, api_key, args, get=get)
     return opencode_model_sync_env(base_env, base_url, api_key, get=get)
 
 
@@ -1285,6 +1513,12 @@ def _restore_controlling_terminal() -> None:
         os.close(fd)
 
 
+def _synced_env(synced: ModelSyncResult) -> Mapping[str, str]:
+    if isinstance(synced, ModelSyncLaunch | ModelSyncSkipped):
+        return synced.env
+    return synced if isinstance(synced, Mapping) else _NO_EXTRA_ENV
+
+
 def run_agent(
     base_url: str,
     api_key: str,
@@ -1296,7 +1530,9 @@ def run_agent(
     which: Callable[[str], str | None] = shutil.which,
     verify: Callable[[str, str], None] = verify_proxy_key,
     verify_subscription: Callable[[str, str], None] = verify_subscription_key,
-    sync_models: Callable[[str, Mapping[str, str], str, str, bool], ModelSyncResult] = agent_model_sync_env,
+    sync_models: Callable[
+        [str, Mapping[str, str], str, str, bool, Sequence[str]], ModelSyncResult
+    ] = agent_model_sync_env,
     warn: Callable[[str], None] = _warn,
     launcher: Callable[[str, Sequence[str], Mapping[str, str]], None] = _hand_off,
     reattach_terminal: Callable[[], None] | None = None,
@@ -1347,7 +1583,9 @@ def run_agent(
         )
     )
     synced: Final = (
-        _NO_EXTRA_ENV if subscription else sync_models(binary, env_before_sync, base_url, api_key, skip_verify)
+        _NO_EXTRA_ENV
+        if subscription
+        else sync_models(binary, env_before_sync, base_url, api_key, skip_verify, tuple(command[1:]))
     )
     if isinstance(synced, ModelSyncSkipped):
         warn(f"litellm: not syncing {display_name} models from the proxy: {synced.reason}")
@@ -1365,7 +1603,7 @@ def run_agent(
                 subscription=subscription,
                 helper_renews_key=helper_renews_key,
             ),
-            **(synced if isinstance(synced, Mapping) else _NO_EXTRA_ENV),
+            **_synced_env(synced),
         }
     )
     synced_args: Final = synced.args if isinstance(synced, ModelSyncArgs) else ()
@@ -1387,7 +1625,8 @@ def run_agent(
     )
     if reattach_terminal is not None:
         reattach_terminal()
-    launcher(binary, [command[0], *extra_args, *settings_args, *forwarded], env)
+    user_args: Final = synced.args if isinstance(synced, ModelSyncLaunch) else forwarded
+    launcher(binary, [command[0], *extra_args, *settings_args, *user_args], env)
 
 
 def _is_interactive() -> bool:
@@ -1471,22 +1710,52 @@ def _subscription_option(binary: str) -> Callable[[_Decorated], _Decorated]:
     return click.option("--subscription/--no-subscription", default=None, help=_SUBSCRIPTION_HELP[binary])
 
 
+def _user_connection_option(binary: str) -> Callable[[_Decorated], _Decorated]:
+    if binary != "claude":
+        return lambda func: func
+    return click.option(
+        "--user-connection", help="Send one prompt from stdin to your connected local Claude Code login."
+    )
+
+
 def _make_agent_command(binary: str, display_name: str) -> click.Command:
     @click.command(
         name=binary,
         context_settings={"ignore_unknown_options": True},
-        short_help=f"Run {display_name} through your LiteLLM proxy",
+        short_help="Run Claude Code through LiteLLM or with a local connection"
+        if binary == "claude"
+        else f"Run {display_name} through your LiteLLM proxy",
         hidden=binary in _HIDDEN_AGENTS,
     )
     @click.option("--skip-verify", is_flag=True, default=False, help=_SKIP_VERIFY_HELP)
     @_subscription_option(binary)
+    @_user_connection_option(binary)
     @click.argument("args", nargs=-1, type=click.UNPROCESSED)
     @click.pass_context
-    def _command(ctx: click.Context, skip_verify: bool, args: Sequence[str], subscription: bool | None = None) -> None:
+    def _command(
+        ctx: click.Context,
+        skip_verify: bool,
+        args: Sequence[str],
+        subscription: bool | None = None,
+        user_connection: str | None = None,
+    ) -> None:
+        if user_connection is not None:
+            from ...credentials import CredentialsManagementClient
+            from .claude_connection import run_claude_code
+
+            if not user_connection or args or (skip_verify, subscription) != (False, None):
+                raise click.UsageError("Use --user-connection NAME alone and supply one prompt on stdin.")
+            client: Final = CredentialsManagementClient(cli_context_obj(ctx)["base_url"], resolve_api_key(ctx))
+            click.echo(run_claude_code(client, user_connection, sys.stdin.read()))
+            return
         _launch(ctx, binary, list(args), skip_verify=skip_verify, subscription=subscription)
 
     _command.help = (
-        f"Run {display_name} routed through your LiteLLM proxy.\n\n"
+        "By default, route Claude Code through your LiteLLM proxy and forward arguments to claude. "
+        "With --user-connection, LiteLLM checks your linked account and Claude Code sends a single prompt "
+        "directly to Anthropic. Supply it on stdin without other options or arguments."
+        if binary == "claude"
+        else f"Run {display_name} routed through your LiteLLM proxy.\n\n"
         f"Logs in with LiteLLM if needed, verifies your key against the proxy, "
         f"exports the env vars {binary} reads, then hands off. Any arguments are "
         f"forwarded to `{binary}`."
@@ -1502,6 +1771,7 @@ def agent_commands() -> tuple[click.Command, ...]:
 __all__ = [
     "AgentRunError",
     "ListedModel",
+    "ModelSyncLaunch",
     "ModelSyncSkipped",
     "agent_commands",
     "agent_launch_args",
@@ -1509,6 +1779,7 @@ __all__ = [
     "agent_profile",
     "build_agent_env",
     "claude_settings_files",
+    "copilot_model_sync_env",
     "opencode_model_sync_env",
     "opencode_provider_config",
     "prepare_pi",

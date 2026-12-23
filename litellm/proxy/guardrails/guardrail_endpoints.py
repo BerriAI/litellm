@@ -64,6 +64,7 @@ from litellm.proxy.guardrails.guardrail_hooks.custom_code.sandbox import (
 )
 from litellm.proxy.guardrails.guardrail_registry import (
     GuardrailChangedMeanwhileError,
+    GuardrailNotFoundError,
     GuardrailRegistry,
     MountedGuardrailError,
     configured_event_hooks,
@@ -1584,6 +1585,16 @@ async def reject_guardrail_submission(
         raise HTTPException(status_code=500, detail=_reason(e, user_api_key_dict))
 
 
+def _refused_conditional_save(
+    refusal: GuardrailChangedMeanwhileError | GuardrailNotFoundError, guardrail_id: str
+) -> HTTPException:
+    if isinstance(refusal, GuardrailNotFoundError):
+        return HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
+    return HTTPException(
+        status_code=409, detail="This guardrail changed while you were editing it. Reload it and try again."
+    )
+
+
 @router.patch(
     "/guardrails/{guardrail_id}",
     tags=["Guardrails"],
@@ -1804,8 +1815,10 @@ async def patch_guardrail(
                     prisma_client=prisma_client,
                     expected_updated_at=saved_at,
                 )
-            except GuardrailChangedMeanwhileError:
-                verbose_proxy_logger.warning("Guardrail %s was saved again, so it is left as it is", guardrail_id)
+            except (GuardrailChangedMeanwhileError, GuardrailNotFoundError):
+                verbose_proxy_logger.warning(
+                    "Guardrail %s was saved again or deleted, so it is left as it is", guardrail_id
+                )
             raise HTTPException(
                 status_code=422,
                 detail=f"Invalid guardrail configuration, update rejected: {_reason(update_error, user_api_key_dict)}",
@@ -1826,10 +1839,8 @@ async def patch_guardrail(
             after=result,
         )
         return _written_guardrail(result, user_api_key_dict)
-    except GuardrailChangedMeanwhileError:
-        raise HTTPException(
-            status_code=409, detail="This guardrail changed while you were editing it. Reload it and try again."
-        )
+    except (GuardrailChangedMeanwhileError, GuardrailNotFoundError) as exc:
+        raise _refused_conditional_save(exc, guardrail_id)
     except MountedGuardrailError as exc:
         raise HTTPException(
             status_code=422,
@@ -2615,7 +2626,6 @@ class TestCustomCodeGuardrailResponse(LiteLLMBaseModel):
     tags=["Guardrails"],
     response_model=TestCustomCodeGuardrailResponse,
 )
-@role_route(Permission.GUARDRAIL_TEST)
 async def test_custom_code_guardrail(
     request: TestCustomCodeGuardrailRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -2693,7 +2703,7 @@ async def test_custom_code_guardrail(
     ```
     """
 
-    if not may(user_api_key_dict, Permission.GUARDRAIL_TEST):
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
         raise HTTPException(
             status_code=403,
             detail="Admin access required to test custom code guardrails",

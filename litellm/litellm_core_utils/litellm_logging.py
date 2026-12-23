@@ -112,6 +112,7 @@ from litellm.cost.shared.zero_cost_diagnostic import (
     zero_cost_warning,
 )
 from litellm.exceptions import (
+    CONTEXT_LENGTH_EXCEEDED_CODE,
     BudgetExceededError,
     logged_class_name,
     validate_rate_limit_category,
@@ -1552,6 +1553,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._pending_retried_request_body: Mapping[str, object] | None = None
         self.passthrough_stream: bool | None = None
         self.applied_timeout: float | Timeout | None = None
+        self.service_tier_dropped_before_sending: bool = False
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
         self.recorded_batch_cost: RecordedBatchCost | None = None
@@ -2078,6 +2080,7 @@ class Logging(LiteLLMLoggingBaseClass):
         logged_provider: Final = _text(self.model_call_details.get("custom_llm_provider"))
         params_provider: Final = _text(self._litellm_params_view.get("custom_llm_provider"))
         self.optional_params = optional_params
+        self.service_tier_dropped_before_sending = False
         if model is not None:
             self.model = model
         self.user = user
@@ -2165,6 +2168,9 @@ class Logging(LiteLLMLoggingBaseClass):
         if is_str_keyed_dict(params):
             params.pop("service_tier", None)
             params.pop("serviceTier", None)
+
+    def record_service_tier_dropped_before_sending(self) -> None:
+        self.service_tier_dropped_before_sending = True
 
     def record_client_disconnect(self) -> None:
         litellm_params: Final[object] = self.model_call_details.get("litellm_params")
@@ -3967,7 +3973,7 @@ class Logging(LiteLLMLoggingBaseClass):
         recorded_cache_hit: Final[object] = self.model_call_details.get("cache_hit")
         deferred: Final = self.deferred_success_result
         observed_response: Final = _LITELLM_PARAMS.validate_python(
-            _extract_response_obj_and_hidden_params(deferred[0] if deferred else response, None)[0]
+            _response_obj_for_usage(deferred[0] if deferred else response)
         )
         self.model_call_details["_accounting_usage_observed"] = (
             UsageObservation.KNOWN
@@ -4000,7 +4006,7 @@ class Logging(LiteLLMLoggingBaseClass):
             else _systemone_usage(prepared[2])
         )
         usage: Final = StandardLoggingPayloadSetup.get_usage_from_response_obj(
-            _extract_response_obj_and_hidden_params(prepared[2], None)[0],
+            _response_obj_for_usage(prepared[2]),
             combined_usage_object=normalized_usage,
         ).model_copy(deep=True)
         self.prepared_cost = PreparedCost(
@@ -9667,9 +9673,11 @@ class StandardLoggingPayloadSetup:
 
         # ProxyException uses .code, LiteLLM exceptions use .status_code,
         # httpx.HTTPStatusError exposes status only as .response.status_code.
+        # ContextWindowExceededError's .code is the "context_length_exceeded" clients
+        # read, not a status, so it logs its HTTP status like it did before it had one.
         # Stringified for Prisma JSON compatibility.
         error_code_attr: Final[object] = getattr(original_exception, "code", None)
-        if error_code_attr is not None and str(error_code_attr) not in ("", "None"):
+        if error_code_attr is not None and str(error_code_attr) not in ("", "None", CONTEXT_LENGTH_EXCEEDED_CODE):
             error_status: str = str(error_code_attr)
         else:
             status_code_attr: object = getattr(original_exception, "status_code", None)
@@ -9989,6 +9997,12 @@ def _get_status_fields(
 def _served_from_cache_at_no_charge(result: object) -> bool:
     hidden_params: Final = get_hidden_params(result)
     return served_from_cache(result) and hidden_params is not None and hidden_params.get("response_cost") == 0
+
+
+def _response_obj_for_usage(response: object) -> Mapping[str, object]:
+    if isinstance(response, EmbeddingResponse):
+        return response.model_dump(exclude={"data"})
+    return _LITELLM_PARAMS.validate_python(_extract_response_obj_and_hidden_params(response, None)[0])
 
 
 def _extract_response_obj_and_hidden_params(

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/go-cty/cty"
@@ -1785,6 +1786,85 @@ func TestResourceLiteLLMModelRecreateSendsOnlyConfiguredAccessGroups(t *testing.
 			}
 			if got := created["model_info"].(map[string]interface{})["access_groups"]; !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("recreate sent access_groups %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMModelPlansAccessGroupsOnStateWrittenBeforeTheAttribute(t *testing.T) {
+	groupsType := cty.Set(cty.String)
+	unset, teamA := cty.NullVal(groupsType), cty.SetVal([]cty.Value{cty.StringVal("team-a")})
+	cases := map[string]struct {
+		state, config cty.Value
+		tpm           int64
+		secret        bool
+		wantChanged   []string
+	}{
+		"omitted, nothing else changed": {state: unset, config: unset, tpm: 1000, wantChanged: []string{}},
+		"omitted, write-only key set":   {state: unset, config: unset, tpm: 1000, secret: true, wantChanged: []string{"model_api_key_wo"}},
+		"omitted, tpm changed":          {state: unset, config: unset, tpm: 2000, wantChanged: []string{"access_groups", "tpm"}},
+		"omitted, groups already read":  {state: teamA, config: unset, tpm: 1000, wantChanged: []string{}},
+		"configured":                    {state: unset, config: teamA, tpm: 1000, wantChanged: []string{"access_groups"}},
+		"configured, not known yet":     {state: unset, config: cty.UnknownVal(groupsType), tpm: 1000, wantChanged: []string{"access_groups"}},
+	}
+
+	res := resourceLiteLLMModel()
+	block := res.CoreConfigSchema()
+	model := func(tpm int64, groups cty.Value) cty.Value {
+		vals := map[string]cty.Value{}
+		for name, attrType := range block.ImpliedType().AttributeTypes() {
+			vals[name] = cty.NullVal(attrType)
+		}
+		maps.Copy(vals, map[string]cty.Value{
+			"id":                     cty.StringVal("model-123"),
+			"model_name":             cty.StringVal("sonnet-4-5-anthropic"),
+			"custom_llm_provider":    cty.StringVal("anthropic"),
+			"base_model":             cty.StringVal("claude-sonnet-4-5"),
+			"tier":                   cty.StringVal("free"),
+			"thinking_enabled":       cty.False,
+			"thinking_budget_tokens": cty.NumberIntVal(1024),
+			"tpm":                    cty.NumberIntVal(tpm),
+			"access_groups":          groups,
+		})
+		return cty.ObjectVal(vals)
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			prior, config := model(1000, tc.state), model(tc.tpm, tc.config)
+			proposed := config
+			if tc.config.IsKnown() && tc.config.IsNull() {
+				proposed = model(tc.tpm, tc.state)
+			}
+			if tc.secret {
+				withSecret := func(v cty.Value) cty.Value {
+					vals := v.AsValueMap()
+					vals["model_api_key_wo"] = cty.StringVal("<API_KEY>")
+					vals["model_api_key_wo_version"] = cty.NumberIntVal(1)
+					return cty.ObjectVal(vals)
+				}
+				vals := prior.AsValueMap()
+				vals["model_api_key_wo_version"] = cty.NumberIntVal(1)
+				prior, config, proposed = cty.ObjectVal(vals), withSecret(config), withSecret(proposed)
+			}
+			state, err := res.ShimInstanceStateFromValue(prior)
+			if err != nil {
+				t.Fatalf("state failed: %v", err)
+			}
+			state.RawState, state.RawConfig, state.RawPlan = prior, config, proposed
+
+			diff, err := res.SimpleDiff(context.Background(), state, terraform.NewResourceConfigShimmed(proposed, block), nil)
+			if err != nil {
+				t.Fatalf("diff failed: %v", err)
+			}
+			changed := map[string]bool{}
+			if diff != nil {
+				for key := range diff.Attributes {
+					attr, _, _ := strings.Cut(key, ".")
+					changed[attr] = true
+				}
+			}
+			if got := slices.Sorted(maps.Keys(changed)); !slices.Equal(got, tc.wantChanged) {
+				t.Errorf("planned changes %v, want %v", got, tc.wantChanged)
 			}
 		})
 	}

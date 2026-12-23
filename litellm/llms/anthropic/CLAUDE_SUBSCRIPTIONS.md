@@ -121,3 +121,31 @@ claude --model claude-sonnet-5-5
 The gateway key authenticates Claude Code to LiteLLM. Each deployment's OAuth token authenticates LiteLLM to Anthropic. Only the configured subscription accounts can receive upstream requests
 
 Live validation used the official Claude Code client through the Messages endpoint. The same accounts rejected plain OAuth API probes with HTTP 429 while accepting the actual client. Protocol compatibility does not establish that an arbitrary third-party client is eligible for subscription inference
+
+## Connect your own Claude Code login
+
+For single prompts on a private device, an administrator can make a personal connection available in **Your connections**. Configure a name with no API key. Keep this entry out of `model_list`. The proxy only matches the account, and the unmodified Claude Code client runs the prompt directly
+
+```yaml
+credential_list:
+  - credential_name: personal
+    credential_info:
+      custom_llm_provider: anthropic
+    credential_values:
+      anthropic_auth_type: claude_code_per_user
+```
+
+Use a LiteLLM login or key that identifies you individually. Sign in to Claude Code on your own device. Check the account and organization before linking them
+
+```bash
+claude auth login
+claude auth status
+lite credentials connect --claude-code personal
+printf '%s' 'Reply with exactly the single word pong' | lite claude --user-connection personal
+```
+
+The proxy stores an encrypted fingerprint of the email and organization under your authenticated LiteLLM user ID and the credential name. It receives neither the Claude token nor the prompt. The fingerprint detects account changes. It cannot authenticate you to Anthropic. Anyone with access to the same operating system account may already have access to its Claude login. Never run this with a shared home directory or a shared gateway identity
+
+The command checks the binding before and after each prompt. It accepts a result only when the client reports no API key, positive output usage, and no overage. Claude reports overage after inference, so disable paid extra usage in Claude before use if you need a hard limit. There is no gateway inference, failover, or metered retry. Gateway spend logs and guardrails do not cover these direct calls
+
+To change accounts, sign in to Claude Code again and repeat the connect command. **Disconnect** in **Your connections** removes your LiteLLM binding. Run `claude auth logout` separately to sign out of the local client
