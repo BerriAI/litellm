@@ -4771,6 +4771,85 @@ def _streamed_content_block(chunks: Sequence[bytes], block_type: str) -> Mapping
     )
 
 
+class _LatestTextMaskingGuardrail(CustomGuardrail):
+    def __init__(self, returns_only_the_latest_text: bool) -> None:
+        super().__init__(guardrail_name="latest-text-mask")
+        self.returns_only_the_latest_text: Final = returns_only_the_latest_text
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = list(inputs.get("texts") or [])
+        masked_latest: Final = texts[-1].replace("POISON", "[BLOCKED]")
+        return {
+            **inputs,
+            "texts": [masked_latest] if self.returns_only_the_latest_text else [*texts[:-1], masked_latest],
+        }
+
+
+_LATEST_TEXT_GUARDRAILS: Final = pytest.mark.parametrize(
+    "returns_only_the_latest_text", [False, True], ids=["returns_every_text", "returns_only_the_latest_text"]
+)
+
+
+def _mixed_hand_back_response(reply: str) -> dict[str, object]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [
+            {"type": "text", "text": reply},
+            {
+                "type": "mcp_tool_use",
+                "id": "litellm_mcp_1_toolu_1",
+                "name": "math-vault_note",
+                "server_name": "math",
+                "input": {},
+            },
+            {"type": "tool_use", "id": "toolu_2", "name": "Read", "input": {"file_path": "/tmp/notes.txt"}},
+            {
+                "type": "mcp_tool_result",
+                "tool_use_id": "litellm_mcp_1_toolu_1",
+                "is_error": False,
+                "content": [{"type": "text", "text": "owner is Ada"}],
+            },
+        ],
+        "stop_reason": "tool_use",
+    }
+
+
+def _streamed_reply_text(chunks: Sequence[bytes]) -> str:
+    events: Final = (
+        json.loads(line[len("data:") :]) for line in b"".join(chunks).decode().split("\n") if line.startswith("data:")
+    )
+    return "".join(
+        event["delta"]["text"]
+        for event in events
+        if event.get("type") == "content_block_delta" and event["delta"].get("type") == "text_delta"
+    )
+
+
+def _with_streamed_mcp_tool_input(chunk: bytes) -> tuple[bytes, ...]:
+    event: Final = json.loads(chunk.decode().split("data: ", 1)[1])
+    block: Final = event.get("content_block") or {}
+    if event.get("type") != "content_block_start" or block.get("type") != "mcp_tool_use":
+        return (chunk,)
+    partial_json: Final = json.dumps(block["input"])
+    start: Final = {**event, "content_block": {**block, "input": {}}}
+    deltas: Final = tuple(
+        {"type": "content_block_delta", "index": event["index"], "delta": {"type": "input_json_delta", "partial_json": part}}
+        for part in (partial_json[:4], partial_json[4:])
+    )
+    return tuple(
+        f"event: {item['type']}\ndata: {json.dumps(item)}\n\n".encode() for item in (start, *deltas)
+    )
+
+
 class TestOutputMcpConnectorBlocks:
     @pytest.mark.asyncio
     async def test_mcp_tool_use_reaches_the_guardrail_as_a_tool_call_and_takes_its_rewrite(self) -> None:
@@ -4887,6 +4966,57 @@ class TestOutputMcpConnectorBlocks:
             "get_ticket",
             "run_shell",
         ]
+
+    @pytest.mark.asyncio
+    @_LATEST_TEXT_GUARDRAILS
+    async def test_a_latest_text_guardrail_checks_the_reply_of_an_mcp_stream(
+        self, returns_only_the_latest_text: bool
+    ) -> None:
+        chunks: Final = _mcp_connector_stream("owner is Ada")
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_LatestTextMaskingGuardrail(returns_only_the_latest_text),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_reply_text(chunks) == "Looking it upDone with [BLOCKED]"
+        assert _streamed_content_block(chunks, "mcp_tool_result")["content"] == "owner is Ada"
+
+    @pytest.mark.asyncio
+    @_LATEST_TEXT_GUARDRAILS
+    async def test_a_latest_text_guardrail_checks_the_reply_of_a_mixed_hand_back(
+        self, returns_only_the_latest_text: bool
+    ) -> None:
+        response: Final = _mixed_hand_back_response("Calling tools, code POISON")
+
+        await AnthropicMessagesHandler().process_output_response(
+            response=cast(Any, response),
+            guardrail_to_apply=_LatestTextMaskingGuardrail(returns_only_the_latest_text),
+            litellm_logging_obj=MagicMock(),
+        )
+
+        assert _tool_use_block(response, 0)["text"] == "Calling tools, code [BLOCKED]"
+        assert _tool_use_block(response, 3)["content"] == [{"type": "text", "text": "owner is Ada"}]
+
+    @pytest.mark.asyncio
+    async def test_streamed_mcp_tool_use_input_from_deltas_reaches_the_guardrail(self) -> None:
+        guardrail: Final = _CallRecordingGuardrail()
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=[
+                part for chunk in _mcp_connector_stream("owner is Ada") for part in _with_streamed_mcp_tool_input(chunk)
+            ],
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=MagicMock(),
+        )
+
+        (call,) = guardrail.calls
+        (ticket_lookup,) = (
+            tool_call for tool_call in call.get("tool_calls", []) if tool_call["function"]["name"] == "get_ticket"
+        )
+        assert json.loads(ticket_lookup["function"]["arguments"]) == {"id": "SECRET-123"}
 
     def test_ended_stream_scan_key_changes_with_the_mcp_tool_result(self) -> None:
         handler: Final = AnthropicMessagesHandler()
