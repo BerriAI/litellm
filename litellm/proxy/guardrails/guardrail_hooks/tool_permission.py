@@ -245,8 +245,22 @@ def _code_execution_call_names(tool: object) -> tuple[tuple[str, str], ...]:
 
 
 def _code_execution_judged_calls(sent_tools: Sequence[object]) -> _JudgedCalls:
-    pairs: Final = chain.from_iterable(map(_code_execution_call_names, sent_tools))
-    return _grouped_values((call_name, (declared, call_name)) for declared, call_name in pairs)
+    pairs: Final = tuple(chain.from_iterable(map(_code_execution_call_names, sent_tools)))
+    return _grouped_values(
+        chain(
+            ((call_name, (declared, call_name)) for declared, call_name in pairs),
+            ((call_name, (call_name, call_name)) for _, call_name in pairs),
+        )
+    )
+
+
+def _with_code_execution_calls(code_execution_calls: _JudgedCalls, calls: _JudgedCalls) -> _JudgedCalls:
+    return MappingProxyType(
+        {
+            **code_execution_calls,
+            **{name: (*code_execution_calls.get(name, ()), *pairs) for name, pairs in calls.items()},
+        }
+    )
 
 
 def _declaration_targets(declaration: object) -> tuple[_ToolTarget, ...]:
@@ -1100,7 +1114,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         code_execution_calls: Final = _code_execution_judged_calls(sent_tools)
         member_names: Final = tuple(chain.from_iterable(map(self._bare_member_names, sent_tools)))
         if not member_names:
-            return MappingProxyType({**code_execution_calls, **bridged_calls})
+            return _with_code_execution_calls(code_execution_calls, bridged_calls)
         top_level_tools: Final = (tool for tool in sent_tools if not _is_namespace(tool))
         top_level_names: Final = frozenset(name for name in map(declared_function_name, top_level_tools) if name)
         listed: Final = frozenset(name for name, _ in self._collect_request_tools(data) if name is not None)
@@ -1111,15 +1125,17 @@ class ToolPermissionGuardrail(CustomGuardrail):
                 ((name, (name, bare)) for name, bare in member_names if name not in top_level_names),
             )
         )
-        return MappingProxyType(
-            {
-                **code_execution_calls,
-                **{
-                    name: (*members, *(((name, name),) if name in own_names else ()))
-                    for name, members in returned_members.items()
-                },
-                **bridged_calls,
-            }
+        return _with_code_execution_calls(
+            code_execution_calls,
+            MappingProxyType(
+                {
+                    **{
+                        name: (*members, *(((name, name),) if name in own_names else ()))
+                        for name, members in returned_members.items()
+                    },
+                    **bridged_calls,
+                }
+            ),
         )
 
     def _judged_name(self, tool_call: ChatCompletionMessageToolCall, qualified: str, bare: str) -> str:
