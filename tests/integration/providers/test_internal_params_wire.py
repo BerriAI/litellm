@@ -610,12 +610,12 @@ EMBEDDING_ROUTES: Final = MappingProxyType(
         **{
             provider: Route(f"{provider}/wire-model")
             for provider in (
-                "azure_ai", "cohere", "cohere_chat", "cometapi", "dashscope", "databricks", "edenai", "empiriolabs",
-                "fireworks_ai", "gemini", "hosted_vllm", "hostinger_router", "infinity", "jina_ai", "litellm_proxy",
-                "llamafile", "lm_studio", "lyceum", "mistral", "nebius", "nvidia_nim", "ollama", "oobabooga", "openai",
-                "openai_like", "openrouter", "ovhcloud", "perplexity", "qwen_ai_platform", "qwencloud", "sambanova",
-                "snowflake", "together_ai", "triton", "vercel_ai_gateway", "volcengine", "voyage", "wandb",
-                "xinference",
+                "azure_ai", "bineric", "cohere", "cohere_chat", "cometapi", "dashscope", "databricks", "edenai",
+                "empiriolabs", "fireworks_ai", "gemini", "hosted_vllm", "hostinger_router", "infinity", "jina_ai",
+                "litellm_proxy", "llamafile", "lm_studio", "lyceum", "mistral", "nebius", "nvidia_nim", "ollama",
+                "oobabooga", "openai", "openai_like", "openrouter", "ovhcloud", "perplexity", "qwen_ai_platform",
+                "qwencloud", "sambanova", "snowflake", "together_ai", "triton", "vercel_ai_gateway", "volcengine",
+                "voyage", "wandb", "xinference",
             )
         },
         "azure": Route("azure/wire-model", AZURE_CONNECTION),

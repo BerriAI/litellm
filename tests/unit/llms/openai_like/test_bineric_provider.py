@@ -323,6 +323,16 @@ def test_bineric_embeddings_bill_the_cost_bineric_reports(
     )
 
 
+def test_bineric_embeddings_without_a_reported_cost_bill_the_cost_row_price():
+    _, response = _embed({})
+
+    row_price: Final = litellm.model_cost["bineric/text-embedding-3-small"]["input_cost_per_token"]
+    assert row_price > 0
+    assert litellm.completion_cost(completion_response=response, model="bineric/text-embedding-3-small") == (
+        pytest.approx(5 * row_price)
+    )
+
+
 @pytest.mark.parametrize(
     "model", tuple(name for name in BINERIC_MODELS if litellm.model_cost[name]["mode"] == "decisions")
 )
