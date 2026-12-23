@@ -4237,6 +4237,27 @@ class TestTokenMapReplies:
         assert not _streamed_tool_call_arguments(served[: -len(block_frames)])
 
     @pytest.mark.asyncio
+    async def test_a_stream_a_block_only_guardrail_checks_along_the_way_is_restored_without_repeating_text(
+        self,
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        words: Final = [f"word{number} " for number in range(12)]
+
+        async def provider() -> AsyncGenerator[ModelResponseStream, None]:
+            for text in (*words, PLACEHOLDER):
+                yield _stream_chunk(text)
+            yield _stream_chunk("", finish_reason="stop")
+
+        checked: Final = UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=CHAT_KEY,
+            response=provider(),
+            request_data={"guardrail_to_apply": _ScanCountingGuardrail(), "model": "gpt-4"},
+        )
+        served: Final = [item async for item in UnifiedLLMGuardrails().restored_stream(checked, request, CHAT_KEY)]
+
+        assert "".join(map(_delta_text, served)) == "".join(words) + EMAIL
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("read_to_the_end", [True, False], ids=["stream_ends", "client_disconnects"])
     async def test_the_token_map_is_gone_and_the_provider_stream_closed_when_the_stream_is_over(
         self, read_to_the_end: bool

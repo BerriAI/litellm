@@ -246,7 +246,6 @@ def _guardrail(
             "api_base": api_base,
             "api_key": "synthetic-guardrail-key",
             "fail_on_error": fail_on_error,
-            "streaming_sampling_rate": 1,
             "streaming_transform_mode": "incremental_diff" if incremental else "block_only",
             "additional_provider_specific_params": service,
         },
@@ -765,6 +764,19 @@ def test_the_logs_of_a_restored_reply_keep_what_another_guardrail_hid_wherever_i
     logs: Final = _spend_rows(rig, marker)
     assert f"{HIDDEN_WORD} to {EMAIL_PLACEHOLDER}." in logs
     assert "Writing to" not in logs and EMAIL not in logs, logs
+
+
+def test_a_stream_another_guardrail_checks_half_way_is_restored_without_repeating_text(rig: Rig) -> None:
+    served: Final = _chat(
+        rig,
+        _marker(),
+        f"Email {EMAIL} and {OTHER_EMAIL}",
+        [REPLY_BLOCKER, TOKEN_MAP],
+        stream=True,
+        response_format={"type": "json_object"},
+    )
+
+    assert served.text == json.dumps({"recipients": [EMAIL, OTHER_EMAIL]}), served.raw
 
 
 def test_a_stream_another_guardrail_blocks_half_way_ends_with_its_message(rig: Rig) -> None:

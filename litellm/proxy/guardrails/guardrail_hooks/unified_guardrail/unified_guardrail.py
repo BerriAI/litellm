@@ -511,7 +511,8 @@ class UnifiedLLMGuardrails(CustomLogger):
                 if isinstance(item, (str, bytes)):
                     block_frames.append(item)
                 else:
-                    yield item
+                    # A block_only guardrail writes its text into chunks it already passed on
+                    yield copy.deepcopy(item)
 
         restored_items: Final = self._run_incremental_transform_stream(
             guardrail_to_apply=_REPLY_RESTORER,
