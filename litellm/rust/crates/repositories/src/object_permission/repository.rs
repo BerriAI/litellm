@@ -4,6 +4,7 @@
 use litellm_db::Call;
 
 use super::queries::{self, ObjectPermission};
+use crate::database::DefaultSchema;
 
 use crate::{Database, Side};
 
@@ -30,9 +31,11 @@ impl ObjectPermissionRepository {
         side: Side,
     ) -> Result<Option<ObjectPermission>, litellm_db::Error> {
         self.database
-            .run(FIND_OBJECT_PERMISSION, || async {
-                let mut session = self.database.open_session(side).await?;
-                queries::find_object_permission(session.executor(), object_permission_id).await
+            .run(FIND_OBJECT_PERMISSION, || {
+                self.database
+                    .query(side, DefaultSchema::Public, async |db| {
+                        queries::find_object_permission(db, object_permission_id).await
+                    })
             })
             .await
     }

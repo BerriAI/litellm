@@ -3,6 +3,7 @@ import React, { useState } from "react";
 import { useWatch } from "react-hook-form";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { useTranslation } from "react-i18next";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ChevronDown, Info } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -30,6 +31,7 @@ import {
   CLEARED_ON_INVALIDATION,
   isHeldOAuthTokenStale,
   preservedAdminCredentials,
+  preservedFormCredentials,
   preservedDeclaredAppCredentials,
 } from "@/components/mcp_tools/types";
 import {
@@ -59,6 +61,7 @@ import EnvVarsSection from "./EnvVarsSection";
 import { isAdminRole } from "@/utils/roles";
 import { validateMCPServerUrl, validateMCPServerName } from "./utils";
 import { toast } from "@/lib/toast";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { useMcpOAuthFlow, type McpDcrCredentials } from "@/hooks/useMcpOAuthFlow";
 import { useTestMCPConnection } from "@/hooks/useTestMCPConnection";
 import {
@@ -116,6 +119,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const authTypeItems = mcpAuthTypeItems(t);
   const { schema, registerValidation } = useMcpFormSchema();
   const form = useZodForm(schema, { mode: "onChange", defaultValues: CREATE_DEFAULTS });
@@ -136,6 +140,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
   const [keyTools, setKeyTools] = useState<OpenAPIKeyTool[]>([]);
   const [oauthAccessToken, setOauthAccessToken] = useState<string | null>(null);
   const [logoUrl, setLogoUrl] = useState<string | undefined>(undefined);
+  const [logoPending, setLogoPending] = useState(false);
   const [oauthDocsUrl, setOauthDocsUrl] = useState<string | null>(null);
   // The OAuth authorization identity (see getOAuthAuthorizationIdentity) captured at the moment a token
   // was fetched; undefined when no valid token is held. If any mint-relevant field diverges from this,
@@ -164,7 +169,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     accessToken,
     oauthAccessToken,
     formValues,
-    enabled: true,
+    enabled: !controlPlane,
   });
 
   const authSectionMounted = transportType !== "stdio" && transportType !== "";
@@ -267,7 +272,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
 
       const current = (allFieldsValue(form).credentials as Record<string, unknown> | undefined) ?? {};
       const nextCredentials = {
-        ...(preservedAdminCredentials(current) ?? {}),
+        ...(preservedFormCredentials(current) ?? {}),
         ...(current.scopes !== undefined && { scopes: current.scopes }),
         access_token: token.access_token,
         ...(token.refresh_token && { refresh_token: token.refresh_token }),
@@ -302,7 +307,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     // Capture the admin-typed app before resetFields destroys it, then re-apply it: the app is
     // upstream-scoped config, not minted material, so it survives every invalidation (the token is
     // what gets discarded). Token-shaped keys are excluded by the helper's key filter.
-    const keptAdminCredentials = preservedAdminCredentials(allFieldsValue(form).credentials);
+    const keptAdminCredentials = preservedFormCredentials(allFieldsValue(form).credentials);
     resetFields(form, [...CLEARED_ON_INVALIDATION]);
     if (keptAdminCredentials) {
       setFieldsValue(form, { credentials: keptAdminCredentials });
@@ -405,6 +410,8 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     } else {
       if (prefillData.url) prefillValues.url = prefillData.url;
       prefillValues.auth_type = prefillData.auth_type || null;
+      const method = prefillData.oauth_client?.token_endpoint_auth_method;
+      if (method) prefillValues.credentials = { token_endpoint_auth_method: method };
     }
 
     setFieldsValue(form, prefillValues);
@@ -414,8 +421,14 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (logoPending) return;
+    const isSameSession = captureProxySession();
     const isValid = await form.trigger(mountedPaths(registry) as string[]);
     if (!isValid) {
+      return;
+    }
+    if (!isSameSession()) {
+      toast.error(t("controlPlane.dataplaneChanged"));
       return;
     }
     await handleCreate(projectMountedValues(registry, form.getValues));
@@ -448,6 +461,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     }
     const payload = built.payload;
 
+    const isSameSession = captureProxySession();
     setIsLoading(true);
     try {
       if (accessToken != null) {
@@ -460,6 +474,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
         // backend, so write it to the DB (has_credentials=True). Passthrough
         // forwards a browser-held token, so it stays in sessionStorage only.
         if (oauthTokenResponse?.access_token && response?.server_id) {
+          if (!isSameSession()) throw new Error(t("controlPlane.dataplaneChanged"));
           const oauthMode = getMcpOAuthMode({
             auth_type: values.auth_type as string | undefined,
             oauth2_flow: values.oauth_flow_type === OAUTH_FLOW.M2M ? MCP_OAUTH2_FLOW_M2M : null,
@@ -576,6 +591,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     wasModalVisibleRef.current = isModalVisible;
     if (!isModalVisible && wasVisible) {
       form.reset(CREATE_DEFAULTS);
+      setLogoUrl(undefined);
       setFormValues({});
       setOauthAccessToken(null);
       clearTools();
@@ -731,7 +747,9 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                     )}
                   </MountedFormField>
 
-                  <MCPLogoSelector value={logoUrl} onChange={setLogoUrl} />
+                  {isModalVisible && (
+                    <MCPLogoSelector value={logoUrl} onChange={setLogoUrl} onPendingChange={setLogoPending} />
+                  )}
 
                   <MountedFormField
                     label={
@@ -982,41 +1000,45 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                 </div>
 
                 {/* Connection Status Section */}
-                <div className="mt-8 pt-6 border-t border-border">
-                  <MCPConnectionStatus
-                    formValues={formValues}
-                    tools={tools}
-                    isLoadingTools={isLoadingTools}
-                    toolsError={toolsError}
-                    toolsErrorStatus={toolsErrorStatus}
-                    toolsErrorStackTrace={toolsErrorStackTrace}
-                    canFetchTools={canFetchTools}
-                    fetchTools={fetchTools}
-                  />
-                </div>
+                {!controlPlane && (
+                  <div className="mt-8 pt-6 border-t border-border">
+                    <MCPConnectionStatus
+                      formValues={formValues}
+                      tools={tools}
+                      isLoadingTools={isLoadingTools}
+                      toolsError={toolsError}
+                      toolsErrorStatus={toolsErrorStatus}
+                      toolsErrorStackTrace={toolsErrorStackTrace}
+                      canFetchTools={canFetchTools}
+                      fetchTools={fetchTools}
+                    />
+                  </div>
+                )}
 
                 {/* Tool Configuration Section */}
-                <div className="mt-6">
-                  <MCPToolConfiguration
-                    accessToken={accessToken}
-                    formValues={formValues}
-                    allowedTools={allowedTools}
-                    existingAllowedTools={null}
-                    onAllowedToolsChange={setAllowedTools}
-                    hasToolAllowlistInteraction={hasToolAllowlistInteraction}
-                    onToolAllowlistInteraction={() => setHasToolAllowlistInteraction(true)}
-                    toolNameToDisplayName={toolNameToDisplayName}
-                    toolNameToDescription={toolNameToDescription}
-                    onToolNameToDisplayNameChange={setToolNameToDisplayName}
-                    onToolNameToDescriptionChange={setToolNameToDescription}
-                    keyTools={keyTools}
-                    externalTools={tools}
-                    externalIsLoading={isLoadingTools}
-                    externalError={toolsError}
-                    externalErrorStatus={toolsErrorStatus}
-                    externalCanFetch={canFetchTools}
-                  />
-                </div>
+                {!controlPlane && (
+                  <div className="mt-6">
+                    <MCPToolConfiguration
+                      accessToken={accessToken}
+                      formValues={formValues}
+                      allowedTools={allowedTools}
+                      existingAllowedTools={null}
+                      onAllowedToolsChange={setAllowedTools}
+                      hasToolAllowlistInteraction={hasToolAllowlistInteraction}
+                      onToolAllowlistInteraction={() => setHasToolAllowlistInteraction(true)}
+                      toolNameToDisplayName={toolNameToDisplayName}
+                      toolNameToDescription={toolNameToDescription}
+                      onToolNameToDisplayNameChange={setToolNameToDisplayName}
+                      onToolNameToDescriptionChange={setToolNameToDescription}
+                      keyTools={keyTools}
+                      externalTools={tools}
+                      externalIsLoading={isLoadingTools}
+                      externalError={toolsError}
+                      externalErrorStatus={toolsErrorStatus}
+                      externalCanFetch={canFetchTools}
+                    />
+                  </div>
+                )}
 
                 {/* Cost Configuration Section */}
                 <div className="mt-6">
@@ -1032,7 +1054,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                   <Button variant="secondary" onClick={handleCancel}>
                     {t("mcpServers.createMcpServer.actions.cancel")}
                   </Button>
-                  <Button type="submit" disabled={isLoading} aria-busy={isLoading}>
+                  <Button type="submit" disabled={isLoading || logoPending} aria-busy={isLoading || logoPending}>
                     {isLoading && <UiLoadingSpinner className="size-4" />}
                     {isLoading
                       ? t("mcpServers.createMcpServer.actions.creating")

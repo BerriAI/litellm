@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 
 use litellm_env::Lookup;
 use litellm_python_compat::{
-    lenient::{FloatOrUnset, LaxBool, LimitOrUnset, UintOrUnset},
+    lenient::{FloatOrUnset, LaxBool, LaxInt, LimitOrUnset, UintOrUnset},
     unicode::isspace,
 };
 use serde::{Deserialize, Deserializer};
@@ -58,6 +58,10 @@ pub struct Environment {
     pub spend_log_write_batch_max_bytes: Option<u64>,
     #[serde_as(as = "UintOrUnset")]
     pub spend_log_write_batch_max_rows: Option<u64>,
+    #[serde_as(as = "LaxInt")]
+    pub redis_transaction_buffer_max_len: Option<i64>,
+    #[serde_as(as = "LaxInt")]
+    pub redis_transaction_buffer_ttl_seconds: Option<i64>,
     pub litellm_local_model_cost_map: Flag,
     pub litellm_offline_mode: Flag,
     #[serde_as(as = "UintOrUnset")]

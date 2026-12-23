@@ -3,6 +3,7 @@
 //! router.
 
 pub mod admission_control;
+mod authenticate;
 pub mod body_limit;
 mod call_id;
 pub mod cors;
@@ -26,6 +27,8 @@ use axum::{
     middleware::{from_fn, from_fn_with_state},
 };
 use litellm_license::Entitlements;
+
+pub(crate) use authenticate::{ModelRefused, authenticate};
 
 use crate::{callbacks::parallel_request_limiter::KeyLimiter, gateway_requests::GatewayRequests};
 use tower::ServiceBuilder;

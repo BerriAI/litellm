@@ -6,7 +6,7 @@
 
 use std::{error::Error as StdError, str::FromStr, sync::Arc, time::SystemTime};
 
-use litellm_db::{Endpoint, Observer, PoolLimits, Pools, QueryEvent, SslMode};
+use litellm_db::{ConnectOptions, Observer, PoolLimits, Pools, QueryEvent, SslMode};
 use litellm_repositories::SpendLogRepository;
 use litellm_secret_value::SecretValue;
 use litellm_spend_log_writer::{
@@ -23,10 +23,10 @@ impl Observer for Ignored {
     fn record(&self, _event: QueryEvent) {}
 }
 
-fn endpoint() -> Result<Endpoint, Box<dyn StdError>> {
+fn endpoint() -> Result<ConnectOptions, Box<dyn StdError>> {
     let database_url = std::env::var("DATABASE_URL")?;
     let options = PgConnectOptions::from_str(&database_url)?;
-    Ok(Endpoint {
+    Ok(ConnectOptions {
         host: options.get_host().to_owned(),
         port: options.get_port(),
         socket: None,
@@ -39,6 +39,7 @@ fn endpoint() -> Result<Endpoint, Box<dyn StdError>> {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {

@@ -6,15 +6,15 @@ import { useController } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
-import { resolveThemeImages, useTheme } from "@/contexts/ThemeContext";
+import { isUploadedThemeImage, resolveThemeImages, useTheme } from "@/contexts/ThemeContext";
+import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import { getProxyBaseUrl, getGlobalLitellmHeaderName } from "@/components/networking";
 import { toast } from "@/lib/toast";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toUIThemeFields, toUIThemeUpdate } from "./mapper";
 import { uiThemeSchema } from "./schema";
+import ThemeImageField from "./ThemeImageField";
 
 interface UIThemeSettingsProps {
   userID: string | null;
@@ -22,14 +22,23 @@ interface UIThemeSettingsProps {
   accessToken: string | null;
 }
 
+const keepUploadPreview = (shown: string | null, savedValue: string | null, servedUrl: string | null) =>
+  isUploadedThemeImage(savedValue) && shown?.startsWith("data:") ? shown : servedUrl;
+
 const UIThemeSettings: React.FC<UIThemeSettingsProps> = ({ userID, userRole, accessToken }) => {
   const { t } = useTranslation();
-  const { setLogoUrl, setLogoUrlDark, setFaviconUrl } = useTheme();
+  const theme = useTheme();
+  const { setLogoUrl, setLogoUrlDark, setFaviconUrl } = theme;
   const { control, getValues, reset } = useZodForm(uiThemeSchema, { defaultValues: toUIThemeFields() });
   const { field: logoUrl } = useController({ control, name: "logoUrl" });
   const { field: logoUrlDark } = useController({ control, name: "logoUrlDark" });
   const { field: faviconUrl } = useController({ control, name: "faviconUrl" });
   const [loading, setLoading] = useState(false);
+  const [uploadsInFlight, setUploadsInFlight] = useState(0);
+  const trackUpload = (uploading: boolean) => setUploadsInFlight((count) => count + (uploading ? 1 : -1));
+  const busy = loading || uploadsInFlight > 0;
+  const { data: uiSettings } = useUISettings();
+  const uploadsAvailable = uiSettings?.ui_theme_image_uploads_available === true;
 
   useEffect(() => {
     if (accessToken) {
@@ -79,9 +88,16 @@ const UIThemeSettings: React.FC<UIThemeSettingsProps> = ({ userID, userRole, acc
       });
       if (response.ok) {
         toast.success(t("uiTheme.settings.toasts.updated"));
-        setLogoUrl(payload.logo_url);
-        setLogoUrlDark(payload.logo_url_dark);
-        setFaviconUrl(payload.favicon_url);
+        const savedSettings = {
+          values: payload,
+          logo_url_via_proxy: isUploadedThemeImage(payload.logo_url),
+          logo_url_dark_via_proxy: isUploadedThemeImage(payload.logo_url_dark),
+          favicon_url_via_proxy: isUploadedThemeImage(payload.favicon_url),
+        };
+        const saved = resolveThemeImages(savedSettings, proxyBaseUrl);
+        setLogoUrl(keepUploadPreview(theme.logoUrl, payload.logo_url, saved.logoUrl));
+        setLogoUrlDark(keepUploadPreview(theme.logoUrlDark, payload.logo_url_dark, saved.logoUrlDark));
+        setFaviconUrl(keepUploadPreview(theme.faviconUrl, payload.favicon_url, saved.faviconUrl));
       } else {
         throw new Error("Failed to update settings");
       }
@@ -139,57 +155,57 @@ const UIThemeSettings: React.FC<UIThemeSettingsProps> = ({ userID, userRole, acc
       </PageHeader>
       <Card className="w-full max-w-4xl">
         <CardContent className="space-y-6">
-          <div>
-            <Label htmlFor="ui-theme-logo-url" className="mb-2">
-              {t("uiTheme.settings.logoUrl.label")}
-            </Label>
-            <Input
-              id="ui-theme-logo-url"
-              placeholder="https://example.com/logo.png"
-              value={logoUrl.value}
-              onChange={(event) => {
-                logoUrl.onChange(event);
-                setLogoUrl(event.target.value || null);
-              }}
-            />
-            <p className="mt-1 text-xs text-muted-foreground">{t("uiTheme.settings.logoUrl.hint")}</p>
-          </div>
-          <div>
-            <Label htmlFor="ui-theme-logo-url-dark" className="mb-2">
-              {t("uiTheme.settings.logoUrlDark.label")}
-            </Label>
-            <Input
-              id="ui-theme-logo-url-dark"
-              placeholder="https://example.com/logo-dark.png"
-              value={logoUrlDark.value}
-              onChange={(event) => {
-                logoUrlDark.onChange(event);
-                setLogoUrlDark(event.target.value || null);
-              }}
-            />
-            <p className="mt-1 text-xs text-muted-foreground">{t("uiTheme.settings.logoUrlDark.hint")}</p>
-          </div>
-          <div>
-            <Label htmlFor="ui-theme-favicon-url" className="mb-2">
-              {t("uiTheme.settings.faviconUrl.label")}
-            </Label>
-            <Input
-              id="ui-theme-favicon-url"
-              placeholder="https://example.com/favicon.ico"
-              value={faviconUrl.value}
-              onChange={(event) => {
-                faviconUrl.onChange(event);
-                setFaviconUrl(event.target.value || null);
-              }}
-            />
-            <p className="mt-1 text-xs text-muted-foreground">{t("uiTheme.settings.faviconUrl.hint")}</p>
-          </div>
+          <ThemeImageField
+            id="ui-theme-logo-url"
+            label={t("uiTheme.settings.logoUrl.label")}
+            hint={t("uiTheme.settings.logoUrl.hint")}
+            placeholder="https://example.com/logo.png"
+            value={logoUrl.value}
+            accessToken={accessToken}
+            uploadsAvailable={uploadsAvailable}
+            disabled={loading}
+            onUploadingChange={trackUpload}
+            onValueChange={(value, previewUrl) => {
+              logoUrl.onChange(value);
+              setLogoUrl(previewUrl);
+            }}
+          />
+          <ThemeImageField
+            id="ui-theme-logo-url-dark"
+            label={t("uiTheme.settings.logoUrlDark.label")}
+            hint={t("uiTheme.settings.logoUrlDark.hint")}
+            placeholder="https://example.com/logo-dark.png"
+            value={logoUrlDark.value}
+            accessToken={accessToken}
+            uploadsAvailable={uploadsAvailable}
+            disabled={loading}
+            onUploadingChange={trackUpload}
+            onValueChange={(value, previewUrl) => {
+              logoUrlDark.onChange(value);
+              setLogoUrlDark(previewUrl);
+            }}
+          />
+          <ThemeImageField
+            id="ui-theme-favicon-url"
+            label={t("uiTheme.settings.faviconUrl.label")}
+            hint={t("uiTheme.settings.faviconUrl.hint")}
+            placeholder="https://example.com/favicon.ico"
+            value={faviconUrl.value}
+            accessToken={accessToken}
+            uploadsAvailable={uploadsAvailable}
+            disabled={loading}
+            onUploadingChange={trackUpload}
+            onValueChange={(value, previewUrl) => {
+              faviconUrl.onChange(value);
+              setFaviconUrl(previewUrl);
+            }}
+          />
           <div className="flex gap-3 pt-4">
-            <Button onClick={handleSave} disabled={loading}>
+            <Button onClick={handleSave} disabled={busy}>
               {loading && <UiLoadingSpinner className="size-4" />}
               {t("uiTheme.settings.saveButton")}
             </Button>
-            <Button variant="outline" onClick={handleReset} disabled={loading}>
+            <Button variant="outline" onClick={handleReset} disabled={busy}>
               {loading && <UiLoadingSpinner className="size-4" />}
               {t("uiTheme.settings.resetButton")}
             </Button>

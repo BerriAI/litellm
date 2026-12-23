@@ -1,5 +1,7 @@
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Event
 from typing import Final
 
 import pytest
@@ -7,9 +9,9 @@ import time_machine
 
 import litellm
 from litellm.cost.dispatch import cost_per_token
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
-from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish, write
+from litellm.litellm_core_utils.model_cost_table import VersionCached, changed_in_place, publish, write
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
@@ -482,7 +484,9 @@ def test_registered_flat_input_applies_below_the_first_priced_tier(
     with time_machine.travel(_SWITCH - timedelta(hours=1), tick=False):
         litellm.register_model({_MODEL: {"input_cost_per_token": 7.0}})
     with time_machine.travel(_SWITCH, tick=False):
-        billed: Final = generic_cost_per_token(_MODEL, Usage(prompt_tokens=prompt_tokens), "openai", current_time=_SWITCH)
+        billed: Final = generic_cost_per_token(
+            _MODEL, Usage(prompt_tokens=prompt_tokens), "openai", current_time=_SWITCH
+        )
 
     assert billed == (7.0 * prompt_tokens, 0.0)
 
@@ -497,7 +501,12 @@ def test_registered_flat_input_applies_below_the_first_priced_tier(
         pytest.param({"output_cost_per_token": 3.0}, {}, {}, 3, 12.0, 0.0, id="inherits-output-from-lower-tier"),
         pytest.param({}, {"output_cost_per_token": 0.0}, {}, 5, 30.0, 0.0, id="inherits-zero-from-middle-tier"),
         pytest.param(
-            {}, {"output_cost_per_token": 2.0}, {"output_cost_per_token": False}, 5, 30.0, 0.0,
+            {},
+            {"output_cost_per_token": 2.0},
+            {"output_cost_per_token": False},
+            5,
+            30.0,
+            0.0,
             id="invalid-upper-tier-output-keeps-inherited-rate",
         ),
         pytest.param({}, {}, {}, 5, 30.0, 9.0, id="input-only-tiers"),
@@ -830,3 +839,31 @@ def test_a_schedule_the_customer_registered_changes_the_prices_registered_with_i
         after: Final = _billed()
 
     assert (before, after) == (_PROMO, _REGULAR)
+
+
+def test_clearing_cache_prevents_an_older_lookup_from_serving_later_reads() -> None:
+    captured: Final = Event()
+    release: Final = Event()
+    values: Final = iter((1000, 2000))
+
+    def load() -> int:
+        value: Final = next(values)
+        if not captured.is_set():
+            captured.set()
+            assert release.wait(timeout=30), "Lookup was not released"
+        return value
+
+    cached: Final = VersionCached(load)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending: Final = executor.submit(cached)
+        try:
+            assert captured.wait(timeout=30), "Lookup did not start"
+            cached.cache_clear()
+        finally:
+            release.set()
+
+        assert pending.result(timeout=30) == 1000
+
+    assert cached() == 2000
+    assert cached() == 2000

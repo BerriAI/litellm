@@ -4,9 +4,7 @@ import asyncio
 from datetime import datetime
 from typing import Final
 
-import orjson
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.responses import ORJSONResponse
 from pydantic import TypeAdapter
 
 import litellm
@@ -18,6 +16,8 @@ from litellm.proxy.common_request_processing import (
     log_llm_api_exception,
     resolve_litellm_call_id,
 )
+from litellm.proxy.common_utils.http_parsing_utils import read_json_route_object
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     litellm_call_id_headers,
@@ -35,19 +35,19 @@ _DECODED_JSON: Final = TypeAdapter(object)
 @router.post(
     "/v2/rerank",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rerank"],
 )
 @router.post(
     "/v1/rerank",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rerank"],
 )
 @router.post(
     "/rerank",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rerank"],
 )
 async def rerank(
@@ -69,8 +69,8 @@ async def rerank(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data = {"litellm_call_id": litellm_call_id}
     try:
-        body: Final = await request.body()
-        data = orjson.loads(body) | data
+        parsed: Final = await read_json_route_object(request)
+        data = {**parsed, "litellm_call_id": litellm_call_id}  # rebind-ok: keep ID on error
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -158,6 +158,8 @@ async def rerank(
                 message=getattr(e, "message", error_msg),
                 type=openai_error_type(e, error_status_code(e, 500)),
                 param=openai_error_param(e),
-                headers=litellm_call_id_headers(litellm_call_id),
+                headers=under_caller_headers(
+                    relayable_raised_headers(e), litellm_call_id_headers(litellm_call_id) or {}
+                ),
                 code=error_status_code(e, 500),
             )

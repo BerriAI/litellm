@@ -146,13 +146,24 @@ _CONTEXT_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _CONTEXT_TIME: Final = TypeAdapter(datetime)
 
 
+def _as_utc(moment: datetime) -> datetime:
+    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
+
+
 def creator_billing_context(auth: UserAPIKeyAuth) -> Mapping[str, object] | None:
-    credential_context: Final = {"via_oauth2_introspection": True} if auth.via_oauth2_introspection else {}
+    request_started_at: Final = auth.customer_hierarchy_started_at
+    team_seen_at: Final = max(
+        (_as_utc(seen) for seen in (request_started_at, auth.team_created_at) if seen is not None), default=None
+    )
+    creator_context: Final[Mapping[str, object]] = {
+        **({"via_oauth2_introspection": True} if auth.via_oauth2_introspection else {}),
+        **({"team_auth_started_at": team_seen_at.isoformat()} if auth.team_id and team_seen_at else {}),
+    }
     if auth.customer_hierarchy is None:
-        return credential_context or None
-    started_at: Final = auth.customer_hierarchy_started_at or datetime.now(timezone.utc)
+        return creator_context or None
+    started_at: Final = request_started_at or datetime.now(timezone.utc)
     return {
-        **credential_context,
+        **creator_context,
         "hierarchy": auth.customer_hierarchy.model_dump(mode="json"),
         "started_at": started_at.isoformat(),
     }
@@ -165,6 +176,11 @@ def _billing_context(job: ManagedObjectRow) -> Mapping[str, object]:
 
 def creator_used_oauth2_introspection(job: ManagedObjectRow) -> bool:
     return _billing_context(job).get("via_oauth2_introspection") is True
+
+
+def creator_team_auth_started_at(job: ManagedObjectRow) -> datetime | None:
+    value: Final = _billing_context(job).get("team_auth_started_at")
+    return _CONTEXT_TIME.validate_python(value) if value is not None else None
 
 
 def creator_billing_started_at(job: ManagedObjectRow) -> datetime | None:
@@ -215,7 +231,7 @@ class ManagedObjectCreatorAttribution:
 
     async def batch_metadata(self, job: ManagedObjectRow, object_id: str) -> Mapping[str, object]:
         rows: Final = await self._rows(job, object_id)
-        return {"user_api_key_user_id": job.created_by, **_shared_metadata(job, rows)}
+        return {"user_api_key_user_id": job.created_by, **_shared_metadata(job, rows), **_end_user_metadata(job)}
 
     async def response_creator(self, job: ManagedObjectRow, object_id: str) -> ResponseCreator:
         try:
@@ -238,7 +254,7 @@ class ManagedObjectCreatorAttribution:
         team_id: Final = getattr(job, "team_id", None)
         rows: Final = _CreatorRows(
             key=await self._live_key_row(api_key, job.created_by),
-            team=await self._live_team_row(team_id, job.created_at),
+            team=await self.live_team_row(team_id, job.created_at),
             user=await self._user_row(object_id, _creator_user_id(job.created_by)),
         )
         return ResponseCreator(
@@ -370,28 +386,33 @@ class ManagedObjectCreatorAttribution:
 
     async def _team_row(self, object_id: str, team_id: str | None) -> prisma_models.LiteLLM_TeamTable | None:
         try:
-            return await self._live_team_row(team_id)
+            return await self.live_team_row(team_id)
         except Exception as e:
             verbose_proxy_logger.error(f"{self._poller_name}: could not look up team {team_id} for {object_id}: {e}")
             return None
 
-    async def _live_team_row(
+    async def live_team_row(
         self, team_id: str | None, created_before: datetime | None = None
     ) -> prisma_models.LiteLLM_TeamTable | None:
         if not team_id:
             return None
         team: Final = await _team_table(self._prisma_client).find_unique(where={"team_id": team_id})
-        if team is not None and created_before is not None and team.created_at > created_before:
+        created_at: Final = team.created_at if team is not None and hasattr(team, "created_at") else None
+        if created_at is not None and created_before is not None and created_at > created_before:
             return None
         return team
 
 
-def _response_creator_metadata(job: ManagedObjectRow, rows: _CreatorRows) -> Mapping[str, object]:
+def _end_user_metadata(job: ManagedObjectRow) -> Mapping[str, object]:
     end_user_id: Final = getattr(job, "end_user_id", None)
+    return {"user_api_key_end_user_id": end_user_id} if end_user_id else {}
+
+
+def _response_creator_metadata(job: ManagedObjectRow, rows: _CreatorRows) -> Mapping[str, object]:
     return {
         "user_api_key_user_id": _creator_user_id(job.created_by),
         **_shared_metadata(job, rows),
-        **({"user_api_key_end_user_id": end_user_id} if end_user_id else {}),
+        **_end_user_metadata(job),
         **_key_budget_fields(rows.key),
         **_budget_fields(
             rows.team,

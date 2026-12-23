@@ -85,6 +85,11 @@ _H3_MAX_PROFILE: Final[_ModelProfile] = _ModelProfile(
     reference_key="image_url",
     reference_as_list=False,
 )
+_H3_MAX_TURBO_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
+    _H3_MAX_PROFILE,
+    reference_key="reference_image_urls",
+    reference_as_list=True,
+)
 _LUMA_RAY_PROFILE: Final[_ModelProfile] = _ModelProfile(
     resolutions=frozenset({"540p", "720p", "1080p"}),
     resolution_tiers=((540, "540p"), (720, "720p"), (sys.maxsize, "1080p")),
@@ -98,6 +103,7 @@ _SEEDANCE_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
     reference_key="image_urls",
     reference_as_list=True,
 )
+_COST_MAP_RESOLUTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({"1440p": "2k", "2160p": "4k"})
 _QUEUE_NAMESPACES: Final[frozenset[str]] = frozenset(("workflows", "comfy"))
 _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -106,6 +112,8 @@ _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
         "COMPLETED": "completed",
     }
 )
+# https://fal.ai/models/mirelo-ai/sfx2.0/video-to-video/api (2026-12-13)
+_MIRELO_DEFAULT_NUM_SAMPLES: Final[int] = 2
 _FAL_AI_PROVIDER: Final[str] = LlmProviders.FAL_AI.value
 _SupportedParams: TypeAlias = list[str]
 _VideoParams: TypeAlias = dict[str, object]
@@ -136,12 +144,22 @@ def _profile_for_model(model: str) -> _ModelProfile:
         return _PIXVERSE_PROFILE
     if model.startswith("minimax/h3/"):
         return _H3_PROFILE
+    if model == "minimax/h3-max-turbo/reference-to-video":
+        return _H3_MAX_TURBO_REFERENCE_PROFILE
     if model.startswith("minimax/h3-max"):
         return _H3_MAX_PROFILE
     if model.startswith("luma/agent/ray/"):
         return _LUMA_RAY_PROFILE
-    is_seedance_reference: Final = model.startswith("bytedance/seedance-") and model.endswith("/reference-to-video")
-    return _SEEDANCE_REFERENCE_PROFILE if is_seedance_reference else _SEEDANCE_PROFILE
+    takes_reference_list: Final = model.startswith(("bytedance/seedance-", "blackforestlabs/flux-3.1/")) and (
+        model.endswith("/reference-to-video")
+    )
+    return _SEEDANCE_REFERENCE_PROFILE if takes_reference_list else _SEEDANCE_PROFILE
+
+
+def _billed_resolution(resolution: object, profile: _ModelProfile) -> str | None:
+    if not isinstance(resolution, str):
+        return profile.default_resolution
+    return _COST_MAP_RESOLUTION_LABELS.get(resolution.lower(), resolution)
 
 
 def _resolution_for_short_side(short_side: int, profile: _ModelProfile) -> str:
@@ -201,6 +219,17 @@ def _numeric_duration(value: object) -> float | None:
     if duration is None or duration == "auto":
         return None
     return float(duration)
+
+
+def _is_mirelo_sfx(model: str) -> bool:
+    return model.removeprefix("fal_ai/").removeprefix("fal-ai/").startswith("mirelo-ai/sfx")
+
+
+def _billed_video_count(model: str, request_params: Mapping[str, object]) -> int | None:
+    if not _is_mirelo_sfx(model):
+        return None
+    num_samples: Final[object] = request_params.get("num_samples", _MIRELO_DEFAULT_NUM_SAMPLES)
+    return num_samples if type(num_samples) is int and num_samples > 1 else None
 
 
 def _response_data(raw_response: httpx.Response) -> Mapping[str, object]:
@@ -468,10 +497,8 @@ class FalAIVideoConfig(BaseVideoConfig):
             key: value
             for key, value in (
                 ("duration_seconds", duration),
-                (
-                    "video_resolution",
-                    resolution if isinstance(resolution, str) else profile.default_resolution,
-                ),
+                ("video_resolution", _billed_resolution(resolution, profile)),
+                ("video_count", _billed_video_count(model, request_params)),
             )
             if value is not None
         }

@@ -21,7 +21,18 @@ from fnmatch import fnmatchcase
 from functools import partial
 from json import JSONDecodeError
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Final,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeVar,
+    cast,
+    final,
+    runtime_checkable,
+)
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
@@ -29,20 +40,26 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
-from litellm.constants import LITELLM_PROXY_ADMIN_NAME, TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS
-from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object, require_attributes
+from litellm.constants import (
+    FLEET_MODEL_OWNERSHIP_FIELD,
+    LITELLM_PROXY_ADMIN_NAME,
+    TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS,
+)
+from litellm.cost.shared.model_resolution import provider_base_model_key
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    decoded_json_object,
+    require_attributes,
+)
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.ptu_pricing import (
-    CUSTOM_PRICING_FIELDS,
-    PTU_EMPTIED_PRICING_FIELDS,
     PTU_MODEL_INFO_FIELDS,
-    PTU_ZEROED_PRICING_FIELDS,
-    PTU_ZEROED_TABLE_FIELDS,
-    SEARCH_CONTEXT_SIZES,
     parsed_ptu_shares,
     ptu_config_error,
 )
+from litellm.litellm_core_utils.routing_metrics import routing_metric_error
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.proxy._types import (
@@ -66,6 +83,7 @@ from litellm.proxy.auth.model_checks import (
     GLOBAL_ALIASES_ONLY,
     OtherDeploymentsBill,
     WildcardDeployment,
+    deployment_model_info,
     model_info_cost_map_entry,
     wildcard_deployment_priced_model,
     wildcard_row_filled_model,
@@ -110,10 +128,12 @@ from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
 from litellm.proxy.management_helpers.auto_router_permissions import (
     MemberAutoRouterWrite,
     StoredAutoRouterIdentity,
+    authorize_auto_router_dependencies,
     authorize_member_auto_router_dependencies,
     authorize_member_auto_router_team,
     authorize_member_auto_router_write,
     auto_router_environment_reference_error,
+    member_may_manage_auto_routers,
     raise_auto_router_environment_reference_error,
 )
 from litellm.proxy.management_helpers.model_allowlist_rename_sync import sync_model_allowlists_for_renamed_model
@@ -179,11 +199,18 @@ from litellm.router_strategy.complexity_router import (
 from litellm.router_strategy.complexity_router.config import resolve_complexity_router_config_write
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AwsSessionTag
+from litellm.types.proxy.control_plane.fleet_models import (
+    ModelComparison,
+    ModelComparisonRequest,
+    TeamModelRenameInfo,
+    model_public_name,
+)
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
     AutoRouterClassifierDefaultPromptResponse,
     PatchModelRequest,
     UpdateUsefulLinksRequest,
 )
+from litellm.types.proxy.public_endpoints.public_endpoints import ProviderCreateInfo, ProviderCredentialField
 from litellm.types.router import (
     SPECIAL_MODEL_INFO_PARAMS,
     Deployment,
@@ -197,6 +224,7 @@ from litellm.types.router import (
 from litellm.types.utils import (
     COST_MAP_LOOKUP_KEY,
     OIDC_SECRET_REFERENCE_PREFIX,
+    PRICING_OVERRIDES_KEY,
     echoed_cost_map_fields,
     echoed_cost_map_pricing_fields,
     is_server_derived_pricing_key,
@@ -207,6 +235,8 @@ from litellm.utils import get_utc_datetime
 if TYPE_CHECKING:
     from prisma import models as prisma_models
     from prisma import types as prisma_types
+
+    from litellm.provider_plugins import ProviderMetadata
 
 router: Final = APIRouter()
 
@@ -222,7 +252,9 @@ class KubernetesPodsResponse(BaseModel):
     error: str | None
 
 
-CLEARABLE_LITELLM_PARAMS: Final = frozenset({"cache_control_injection_points", "litellm_credential_name"})
+CLEARABLE_LITELLM_PARAMS: Final = frozenset(
+    {"cache_control_injection_points", "keepalive_timeout", "litellm_credential_name"}
+)
 NULL_CLEARABLE_LITELLM_PARAMS: Final = frozenset((*SPECIAL_MODEL_INFO_PARAMS, *CLEARABLE_LITELLM_PARAMS))
 _STR_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
 _OBJECT_LIST: Final = TypeAdapter(list[object])
@@ -369,13 +401,6 @@ class _TransactionClient:
 _RowT = TypeVar("_RowT")
 
 
-class _ExistingModelRow(Protocol):
-    @property
-    def litellm_params(self) -> Mapping[str, object]: ...
-
-    def model_dump_json(self, *, exclude_none: bool = False) -> str: ...
-
-
 class _TeamRow(Protocol):
     @property
     def team_id(self) -> str: ...
@@ -430,13 +455,39 @@ class _DumpedModelRow:
     deployment: Deployment
 
 
+def _stored_deployment(fields: Mapping[str, object]) -> Deployment:
+    """A stored row holds every string param as ciphertext, which a format check rejects, so a string param
+    that fails validation is held out and put back as stored."""
+    try:
+        return Deployment.model_validate(fields)
+    except ValidationError as error:
+        stored_params: Final = as_str_mapping(fields.get("litellm_params")) or {}
+        rejected: Final = {
+            name
+            for location in (failure["loc"] for failure in error.errors())
+            if len(location) == 2 and location[0] == "litellm_params" and isinstance(name := location[1], str)
+        }
+        as_stored: Final = {name: value for name in rejected if isinstance(value := stored_params.get(name), str)}
+        if not as_stored:
+            raise
+    validated: Final = Deployment.model_validate(
+        {**fields, "litellm_params": {name: value for name, value in stored_params.items() if name not in as_stored}}
+    )
+    return validated.model_copy(update={"litellm_params": validated.litellm_params.model_copy(update=as_stored)})
+
+
 def _dump_model_row(row: BaseModel, *, exclude_none: bool = False) -> _DumpedModelRow:
     fields: Final = row.model_dump(exclude_none=True) if exclude_none else row.model_dump()
-    return _DumpedModelRow(fields=fields, deployment=Deployment(**fields))
+    return _DumpedModelRow(fields=fields, deployment=_stored_deployment(fields))
 
 
-async def get_db_model(model_id: str, prisma_client: PrismaClient) -> Deployment | None:
-    db_model: Final = await _proxy_model_table(prisma_client).find_unique(where={"model_id": model_id})
+async def get_db_model(model_id: str, prisma_client: PrismaClient, *, from_writer: bool = False) -> Deployment | None:
+    table: Final = (
+        ModelRepository(WriterPinnedClient(prisma_client.db)).table
+        if from_writer
+        else _proxy_model_table(prisma_client)
+    )
+    db_model: Final = await table.find_unique(where={"model_id": model_id})
 
     if not db_model:
         return None
@@ -568,10 +619,7 @@ def _raise_on_strategy_router_write_violation(
     )
 
 
-def _reject_non_admin_blocked_flag_on_create(
-    blocked: bool | None,
-    user_api_key_dict: UserAPIKeyAuth,
-) -> None:
+def _blocked_flag_refusal_on_create(blocked: bool | None, user_api_key_dict: UserAPIKeyAuth) -> ProxyException | None:
     """Same proxy-admin-only rule patch_model applies to the blocked flag: a team admin passed
     the team-scoped auth check above, but must not be able to create a model already paused out
     from under the proxy admin.
@@ -580,13 +628,25 @@ def _reject_non_admin_blocked_flag_on_create(
     every create already lands in, and dashboards and SDKs send the whole model shape on every
     create, so refusing the flag's presence would turn a working non-admin create into a 403.
     """
-    if blocked and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-        raise ProxyException(
-            message="Only proxy admins can set a model's blocked flag.",
-            type=ProxyErrorTypes.auth_error.value,
-            code=status.HTTP_403_FORBIDDEN,
-            param="blocked",
-        )
+    if not blocked or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return None
+    return ProxyException(
+        message="Only proxy admins can set a model's blocked flag.",
+        type=ProxyErrorTypes.auth_error.value,
+        code=status.HTTP_403_FORBIDDEN,
+        param="blocked",
+    )
+
+
+def _blocked_flag_refusal_on_patch(blocked: bool | None, user_api_key_dict: UserAPIKeyAuth) -> ProxyException | None:
+    if blocked is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return None
+    return ProxyException(
+        message="Only proxy admins can change a model's blocked flag.",
+        type=ProxyErrorTypes.auth_error.value,
+        code=status.HTTP_403_FORBIDDEN,
+        param="blocked",
+    )
 
 
 def _stored_credential_name(existing_litellm_params: GenericLiteLLMParams | None) -> str | None:
@@ -684,8 +744,10 @@ def _dump_without_none(model: BaseModel) -> Mapping[str, object]:
     return model.model_dump(exclude_none=True)
 
 
-def _decrypted_litellm_params(litellm_params: GenericLiteLLMParams) -> Mapping[str, object]:
-    dumped: Final = _dump_without_none(litellm_params)
+def _decrypted_litellm_params(
+    litellm_params: GenericLiteLLMParams, *, exclude_unset: bool = False
+) -> Mapping[str, object]:
+    dumped: Final = litellm_params.model_dump(exclude_none=True, exclude_unset=exclude_unset)
     return MappingProxyType(
         {
             name: (
@@ -727,6 +789,24 @@ def _effective_complexity_router_params(
             "complexity_router_config": _effective_complexity_router_config(incoming_params, existing_params),
         }
     )
+
+
+def _effective_strategy_router_params(
+    incoming_params: GenericLiteLLMParams | None,
+    existing_params: GenericLiteLLMParams | None,
+    removed_fields: tuple[str, ...],
+) -> Mapping[str, object]:
+    remaining: Final = (
+        existing_params.model_copy(update=dict.fromkeys(removed_fields)) if existing_params is not None else None
+    )
+    stored: Final[Mapping[str, object]] = _decrypted_litellm_params(remaining) if remaining is not None else {}
+    incoming: Final[Mapping[str, object]] = _dump_without_none(incoming_params) if incoming_params is not None else {}
+    complexity_config: Final = (
+        {"complexity_router_config": _effective_complexity_router_config(incoming_params, remaining)}
+        if is_complexity_router_model(_effective_model(incoming_params, remaining))
+        else {}
+    )
+    return MappingProxyType({**stored, **incoming, **complexity_config})
 
 
 def _member_auto_router_marker_for_update(
@@ -977,9 +1057,7 @@ async def _auto_router_capability_slot(
                     if current_row is not None
                     else None
                 )
-                current_model: Final = (
-                    Deployment.model_validate(current_row.model_dump()) if current_row is not None else None
-                )
+                current_model: Final = _dump_model_row(current_row).deployment if current_row is not None else None
                 if (
                     current_identity is None
                     or current_identity.created_by != member_write.actor.user_id
@@ -1330,14 +1408,10 @@ def _raise_if_ptu_cost_attribution_disabled(incoming_model_info: Mapping[str, ob
     )
 
 
-_ACCESS_GROUPS: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
-
-
-def _raise_if_access_groups_malformed(model_info_writes: Mapping[str, object]) -> None:
-    try:
-        _ACCESS_GROUPS.validate_python(model_info_writes.get("access_groups"))
-    except ValidationError:
-        raise HTTPException(status_code=400, detail="model_info.access_groups must be a list of strings") from None
+def _raise_if_routing_metric_invalid(litellm_params: Mapping[str, object]) -> None:
+    error: Final = routing_metric_error(litellm_params)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=f"litellm_params.{error}")
 
 
 def _validate_ptu_model_info(model_info: Mapping[str, object]) -> None:
@@ -1371,192 +1445,46 @@ async def _raise_if_ptu_share_teams_missing(
     raise HTTPException(status_code=400, detail={"error": f"Team id={', '.join(missing)} does not exist in db"})
 
 
-# The mirrored per-token pricing fields plus the remaining rates the public cost map or a
-# provider default would otherwise supply (the cache back-fills, the Maps grounding rate). An
-# unset field falls back to those sources, so a field left out here is one a PTU deployment
-# still bills.
-# tiered_pricing is the one mirrored field that is a table of ranges, not a rate, so it is stored
-# empty (see _PTU_EMPTIED_PRICING_FIELDS): its tiers outrank the zeros written beside them, so
-# dropping it would leave the cost map's tiers billing the traffic the reserved capacity covers.
-_PTU_ZEROED_PRICING_FIELDS: Final = PTU_ZEROED_PRICING_FIELDS
-_PTU_EMPTIED_PRICING_FIELDS: Final = PTU_EMPTIED_PRICING_FIELDS
-_PTU_ZEROED_PRICING: Final[Mapping[str, float | tuple[()]]] = MappingProxyType(
-    {
-        **dict.fromkeys(_PTU_ZEROED_PRICING_FIELDS, 0.0),
-        **dict.fromkeys(_PTU_EMPTIED_PRICING_FIELDS, ()),
-    }
-)
-_NO_PRICING_OVERRIDE: Final[Mapping[str, float | tuple[()]]] = MappingProxyType({})
-_EMPTY_MODEL_INFO: Final[Mapping[str, object]] = _NO_PRICING_OVERRIDE
-# Rate fields only. CustomPricingLiteLLMParams also carries settings that are not charges
-# (an embedding's output_vector_size, the regional uplift multipliers), and zeroing one of
-# those would destroy the deployment's configuration rather than stop a charge.
-_CUSTOM_PRICING_FIELDS: Final = CUSTOM_PRICING_FIELDS
-# search_context_cost_per_query holds its rates in a table keyed by context size, and an absent
-# table means the provider's own default rate rather than free (litellm/llms/gemini/cost_calculator
-# falls back to $0.035), so it is zeroed in place rather than emptied like tiered_pricing, and
-# written on every PTU deployment rather than only where a table is already stored.
-_PTU_ZEROED_TABLE_FIELDS: Final = PTU_ZEROED_TABLE_FIELDS
-_SEARCH_CONTEXT_SIZES: Final = SEARCH_CONTEXT_SIZES
+_EMPTY_MODEL_INFO: Final[Mapping[str, object]] = MappingProxyType({})
 
 
-def _is_nonzero_rate(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value != 0
-
-
-def _is_nonzero_price(value: object) -> bool:
-    if isinstance(value, dict):  # an all-zero table is how a rate is expressed as free
-        return any(_is_nonzero_rate(rate) for rate in value.values())
-    return _is_nonzero_rate(value)
+def _is_zero_rate(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
 
 
 def _is_zero_price(value: object) -> bool:
     if isinstance(value, dict):
-        return bool(value) and not _is_nonzero_price(value)
+        rates: Final[tuple[object, ...]] = tuple(value.values())
+        return bool(rates) and all(_is_zero_rate(rate) for rate in rates)
     if isinstance(value, (list, tuple)):
         return not value
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
+    return _is_zero_rate(value)
 
 
-def _raise_if_ptu_deployment_is_priced(*, model_info: Mapping[str, object], supplied: Mapping[str, object]) -> None:
-    """Refuse a rate the caller supplies for a deployment that bills reserved capacity.
-
-    Separate from the zeroing so the team-model path can run it before it touches the team, whose
-    ACL write autocommits: a refusal raised after it would leave the team changed and the
-    deployment row never written.
-    """
-    if not is_ptu_cost_attribution_enabled():
-        return
-    if model_info.get("ptu_count") is None or model_info.get("cost_per_ptu_per_hour") is None:
-        return
-    priced: Final = tuple(
-        sorted(
-            tuple(field for field in _CUSTOM_PRICING_FIELDS if _is_nonzero_price(supplied.get(field)))
-            + tuple(field for field in _PTU_EMPTIED_PRICING_FIELDS if supplied.get(field))
-        )
-    )
-    if not priced:
-        return
-    raise HTTPException(
-        status_code=400,
-        detail=(
-            f"A PTU deployment bills by reserved capacity, so {', '.join(priced)} cannot be charged on "
-            "top of it. Send 0 or no value, or remove ptu_count and cost_per_ptu_per_hour to bill per token."
-        ),
-    )
+def _is_price_field(field: str) -> bool:
+    return field not in PTU_MODEL_INFO_FIELDS and ("cost" in field or field == "tiered_pricing")
 
 
-def _ptu_zeroed_pricing(
-    *,
-    model_info: Mapping[str, object],
-    litellm_params: Mapping[str, object],
-    supplied: Mapping[str, object],
-) -> Mapping[str, float | tuple[()] | Mapping[str, float]]:
-    """The pricing a PTU deployment must carry, empty unless one is being stored.
-
-    Reserved capacity is already billed by the flat cost the rollup writes, so charging the
-    traffic it serves bills the same tokens twice. Left unset the rate falls back to the public
-    cost map, which makes the double charge the default rather than an opt-in.
-
-    Only a price the caller supplies is refused. A non-zero price already on the row is zeroed
-    instead, so a deployment priced through a path this rule does not cover heals on its next
-    save rather than rejecting every later edit of a field that has nothing to do with pricing.
-
-    ``supplied`` is the caller's litellm_params alone, because that is the blob a price is
-    authored on. model_info's copy is written by the server, both by the mirror in
-    ``Deployment.__init__`` and by the cost-map defaults /model/info fills in, so a client that
-    round-trips a model_info blob sends back prices it never chose.
-    """
-    if not is_ptu_cost_attribution_enabled():
-        return _NO_PRICING_OVERRIDE
-    if model_info.get("ptu_count") is None or model_info.get("cost_per_ptu_per_hour") is None:
-        return _NO_PRICING_OVERRIDE
-    _raise_if_ptu_deployment_is_priced(model_info=model_info, supplied=supplied)
-    stored: Final = frozenset(
-        field
-        for field in _CUSTOM_PRICING_FIELDS
-        if _is_nonzero_price(model_info.get(field)) or _is_nonzero_price(litellm_params.get(field))
-    )
-    return MappingProxyType(
-        {
-            **_PTU_ZEROED_PRICING,
-            **dict.fromkeys(_PTU_ZEROED_TABLE_FIELDS, dict.fromkeys(_SEARCH_CONTEXT_SIZES, 0.0)),
-            **dict.fromkeys(stored - _PTU_ZEROED_TABLE_FIELDS, 0.0),
-        }
-    )
-
-
-def _ptu_pricing_delta(
+def _released_ptu_zeros(
     *,
     stored_model_info: Mapping[str, object],
-    stored_litellm_params: Mapping[str, object],
     model_info: Mapping[str, object],
     litellm_params: Mapping[str, object],
     patch: updateDeployment,
-) -> tuple[Mapping[str, float | tuple[()] | Mapping[str, float]], frozenset[str]]:
-    """The pricing a patch must write into both blobs, and the pricing it must drop from them.
+) -> frozenset[str]:
+    """The zero prices a patch that takes the deployment off PTU must drop from both blobs.
 
-    A patch that takes the deployment off PTU takes the zeroed pricing with it, since the zeros
-    exist only to stop the double charge. Left behind they would serve the deployment for free.
-    Reading the stored row rather than the patch alone keeps that release off a deployment that
-    never carried PTU config, whose zero price is a rate its operator chose. A zero the patch
-    itself carries is released with the rest, because the dashboard echoes the whole stored
-    blob on every save, so a supplied zero cannot be told apart from the one this rule wrote.
-
-    The release spans every field the zeroing could have written, not just the mirrored ones, or
-    a rate zeroed on the way in (per-second, per-character tiers) would bill nothing forever.
+    Releases before PTU became a whole-cost level wrote a zero into every price field of a PTU
+    deployment. Left behind once the reservation is gone, they would serve it for free.
     """
-    supplied: Final = patch.litellm_params.model_dump(exclude_none=True) if patch.litellm_params else _EMPTY_MODEL_INFO
-    zeroed: Final = _ptu_zeroed_pricing(model_info=model_info, litellm_params=litellm_params, supplied=supplied)
-    if zeroed:
-        retains_ptu: Final = all(stored_model_info.get(field) is not None for field in _PTU_PRICED_PAIR)
-        protected_pricing: Final = frozenset(
-            field
-            for field in _CUSTOM_PRICING_FIELDS
-            if retains_ptu
-            and (stored_litellm_params.get(field) is not None or stored_model_info.get(field) is not None)
-        ).union(zeroed)
-        removed_ptu_pricing: Final = tuple(
-            field for field in _param_keys_to_remove(patch) if field in protected_pricing
-        )
-        if removed_ptu_pricing:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"PTU billing requires {', '.join(removed_ptu_pricing)}, so these pricing parameters cannot be removed. "
-                    "Keep them when enabling PTU, or clear ptu_count and cost_per_ptu_per_hour together to disable it."
-                ),
-            )
-        return zeroed, frozenset()
     was_ptu: Final = any(stored_model_info.get(field) is not None for field in _PTU_PRICED_PAIR)
     if not was_ptu or not _explicitly_cleared_ptu_fields(patch.model_info) & _PTU_PRICED_PAIR:
-        return _NO_PRICING_OVERRIDE, frozenset()
-    return _NO_PRICING_OVERRIDE, frozenset(
+        return frozenset()
+    return frozenset(
         field
-        for field in _CUSTOM_PRICING_FIELDS.union(_PTU_ZEROED_PRICING_FIELDS, _PTU_EMPTIED_PRICING_FIELDS)
-        if _is_zero_price(model_info.get(field)) or _is_zero_price(litellm_params.get(field))
-    )
-
-
-def _ptu_priced_deployment(model_params: Deployment) -> Deployment:
-    """``model_params`` with PTU pricing applied, or itself when it configures no PTU."""
-    model_info: Final = model_params.model_info.model_dump(exclude_none=True)
-    litellm_params: Final = model_params.litellm_params.model_dump(exclude_none=True)
-    override: Final = _ptu_zeroed_pricing(model_info=model_info, litellm_params=litellm_params, supplied=litellm_params)
-    if not override:
-        return model_params
-    # model_copy validates nothing, so the emptied tier table has to arrive as the list the field
-    # declares or Pydantic warns on every later dump of it
-    stored: Final = MappingProxyType(
-        {key: [] if isinstance(value, tuple) else value for key, value in override.items()}
-    )
-    return model_params.model_copy(
-        update=MappingProxyType(
-            {
-                "litellm_params": model_params.litellm_params.model_copy(update=stored),
-                "model_info": model_params.model_info.model_copy(update=stored),
-            }
-        )
+        for field in frozenset(model_info).union(litellm_params)
+        if _is_price_field(field)
+        and (_is_zero_price(model_info.get(field)) or _is_zero_price(litellm_params.get(field)))
     )
 
 
@@ -1579,12 +1507,41 @@ def _live_cost_map_model(db_model: Deployment, listed_row: _ListedRow) -> str | 
     )
 
 
+def _served_litellm_params(db_model: Deployment, llm_router: Router | None) -> Mapping[str, object]:
+    live: Final = llm_router.registry().deployment(db_model.model_info.id or "") if llm_router is not None else None
+    return (
+        _decrypted_litellm_params(db_model.litellm_params) if live is None else _dump_without_none(live.litellm_params)
+    )
+
+
+def _looked_up_model(
+    db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow
+) -> str | None:
+    base_model: Final = incoming_model_info.get("base_model")
+    if not isinstance(base_model, str):
+        return _live_cost_map_model(db_model, listed_row)
+    served: Final = _served_litellm_params(db_model, listed_row.llm_router)
+    return provider_base_model_key(base_model, served.get("model"), served.get("custom_llm_provider")) or base_model
+
+
 def _cost_map_entry(
     db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow = _NO_LISTED_ROW
 ) -> Mapping[str, object]:
-    base_model: Final = incoming_model_info.get("base_model")
-    lookup: Final = base_model if isinstance(base_model, str) else _live_cost_map_model(db_model, listed_row)
+    lookup: Final = _looked_up_model(db_model, incoming_model_info, listed_row)
     return MappingProxyType({}) if lookup is None else model_info_cost_map_entry(lookup)
+
+
+def _displayed_entry(
+    db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow
+) -> Mapping[str, object]:
+    """What ``/model/info`` showed for the deployment, when the body is that response sent back."""
+    lookup: Final = _looked_up_model(db_model, incoming_model_info, listed_row)
+    if lookup is None or COST_MAP_LOOKUP_KEY not in incoming_model_info:
+        return MappingProxyType({})
+    try:
+        return deployment_model_info(lookup, _served_litellm_params(db_model, listed_row.llm_router))
+    except Exception:  # noqa: BLE001  # the lookup raises bare Exception for unmapped models
+        return MappingProxyType({})
 
 
 def _discovered_limits(
@@ -1620,6 +1577,55 @@ def _routed_cost_map_entry(db_model: Deployment, listed_row: _ListedRow) -> Mapp
 LoadedCatalog: TypeAlias = Callable[[], Mapping[str, Mapping[str, object]]]
 
 
+def _unlisted_wildcard_entries(
+    db_model: Deployment, listed_row: _ListedRow, loaded_catalog: LoadedCatalog
+) -> tuple[Mapping[str, object], ...]:
+    """Every cost map entry a wildcard deployment can show, for a save that does not say which row it showed."""
+    stored_model: Final = _decrypted_model(db_model.litellm_params.model)
+    if stored_model is None or "*" not in stored_model or listed_row.name is not None:
+        return ()
+    provider, _, pattern = stored_model.partition("/")
+    return tuple(
+        entry
+        for key, entry in loaded_catalog().items()
+        if fnmatchcase(key, stored_model) or (entry.get("litellm_provider") == provider and fnmatchcase(key, pattern))
+    )
+
+
+def _requested_model_entry(litellm_params: BaseModel | None) -> Mapping[str, object]:
+    """The cost map entry of a model the same request moves the deployment to, whose prices a client also shows."""
+    model: Final = getattr(litellm_params, "model", None)
+    return model_info_cost_map_entry(model) if isinstance(model, str) and "*" not in model else MappingProxyType({})
+
+
+def _prices_typed_on_model_info(
+    incoming_model_info: Mapping[str, object],
+    cost_map_entries: Sequence[Mapping[str, object]],
+    sent_litellm_params: Mapping[str, object],
+) -> Mapping[str, int | float]:
+    """Prices a caller set on ``model_info``, which stay there for the runtime hierarchy to price from.
+
+    Only ``/model/info`` emits ``key`` and ``pricing_overrides``, so a body carrying either is that response
+    sent back, whose prices nobody typed and may be stale by the save. A value equal to a cost map entry is the
+    same display value from a client that dropped the markers. Storing either would freeze the deployment at
+    that day's price. A field the request also sets on ``litellm_params`` is left to that price, which wins
+    at runtime, so the caller writes an edit to a field already priced on ``litellm_params`` there.
+    """
+    if COST_MAP_LOOKUP_KEY in incoming_model_info or PRICING_OVERRIDES_KEY in incoming_model_info:
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            k: v
+            for k, v in incoming_model_info.items()
+            if is_server_derived_pricing_key(k)
+            and isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and k not in sent_litellm_params
+            and not any(k in entry and entry[k] == v for entry in cost_map_entries)
+        }
+    )
+
+
 def _loaded_catalog_entry(
     incoming_model_info: Mapping[str, object], loaded_catalog: LoadedCatalog
 ) -> Mapping[str, object]:
@@ -1627,106 +1633,6 @@ def _loaded_catalog_entry(
     if not isinstance(catalog_key, str):
         return MappingProxyType({})
     return loaded_catalog().get(catalog_key, MappingProxyType({}))
-
-
-_LEGACY_UPDATE_IGNORED_MODEL_INFO_FIELDS: Final = frozenset(
-    {
-        "id",
-        "db_model",
-        "created_at",
-        "created_by",
-        "updated_at",
-        "updated_by",
-        "blocked",
-        "member_auto_router",
-        "team_id",
-        "team_public_model_name",
-        "direct_access",
-        "access_via_team_ids",
-        COST_MAP_LOOKUP_KEY,
-        *PTU_MODEL_INFO_FIELDS,
-    }
-)
-
-
-def legacy_update_model_info_changes(
-    db_model: Deployment,
-    incoming_model_info: ModelInfo,
-    loaded_catalog: LoadedCatalog = GetModelCostMap.loaded_model_cost_map,
-    listed_row: _ListedRow = _NO_LISTED_ROW,
-) -> Mapping[str, object]:
-    """The ``model_info`` fields ``POST /model/update`` persists from its request.
-
-    Only fields the caller sent with a value count, so ``ModelInfo`` defaults and the blank
-    strings typed clients send for unset fields never overwrite stored values. Server-owned,
-    display-only, team, PTU and pricing fields keep their dedicated write paths. As on
-    ``update_db_model``, only a body carrying the ``key`` that ``/model/info`` emits is an echo:
-    its values equal to the cost map entry of the base model the row has after the write, the
-    entry ``key`` names, or a limit discovered from the upstream stay display-only, and an echoed
-    value that differs from the stored override resets that override (``None``).
-    """
-    stored: Final = db_model.model_info.model_dump(exclude_none=True)
-    requested: Final = _STR_OBJECT_DICT.validate_python(
-        incoming_model_info.model_dump(exclude_unset=True, exclude_none=True)
-    )
-    sent: Final = {k: v for k, v in requested.items() if k not in _LEGACY_UPDATE_IGNORED_MODEL_INFO_FIELDS and v != ""}
-    echoed: Final = frozenset(
-        echoed_cost_map_fields(
-            requested,
-            _cost_map_entry(db_model, {**stored, **sent}, listed_row),
-            _routed_cost_map_entry(db_model, listed_row),
-            _loaded_catalog_entry(requested, loaded_catalog),
-            *_discovered_limits(db_model, requested, listed_row),
-        )
-    )
-    kept: Final[Mapping[str, object]] = without_server_derived_pricing(sent)
-    return MappingProxyType(
-        {
-            **{k: getattr(incoming_model_info, k) for k in kept if k not in echoed},
-            **{k: None for k, v in kept.items() if k in echoed and stored.get(k) not in (None, v)},
-        }
-    )
-
-
-def _legacy_update_model_info_writes(
-    current: Deployment,
-    incoming_model_info: ModelInfo,
-    member_marker: bool | None,
-    listed_row: _ListedRow,
-) -> Mapping[str, object]:
-    changes: Final = {
-        **legacy_update_model_info_changes(current, incoming_model_info, listed_row=listed_row),
-        **({"member_auto_router": member_marker} if member_marker is not None else {}),
-    }
-    return MappingProxyType({k: v for k, v in changes.items() if getattr(current.model_info, k, None) != v})
-
-
-async def _locked_legacy_update_model_info_json(
-    table: _ProxyModelTable,
-    model_id: str,
-    incoming_model_info: ModelInfo,
-    member_marker: bool | None,
-    listed_row: _ListedRow,
-) -> str | None:
-    row: Final = await table.find_unique(where={"model_id": model_id})
-    if row is None:
-        return None
-    dumped: Final = _dump_model_row(row)
-    writes: Final = _legacy_update_model_info_writes(dumped.deployment, incoming_model_info, member_marker, listed_row)
-    if not writes:
-        return None
-    stored_model_info: Final[object] = dumped.fields.get("model_info")
-    stored: Final = (
-        _STR_OBJECT_DICT.validate_json(stored_model_info)
-        if isinstance(stored_model_info, str)
-        else _STR_OBJECT_DICT.validate_python(stored_model_info or {})
-    )
-    return _STR_OBJECT_DICT.dump_json(
-        {
-            **{k: v for k, v in stored.items() if k not in writes},
-            **{k: v for k, v in writes.items() if v is not None},
-        }
-    ).decode()
 
 
 def _param_keys_to_remove(patch: updateDeployment) -> tuple[str, ...]:
@@ -1743,6 +1649,8 @@ def update_db_model(
 ) -> PrismaCompatibleUpdateDBModel:
     if updated_patch.model_info is not None:
         _raise_if_ptu_cost_attribution_disabled(updated_patch.model_info.model_dump(exclude_none=True))
+    if updated_patch.litellm_params is not None:
+        _raise_if_routing_metric_invalid(updated_patch.litellm_params.model_dump(exclude_none=True))
     merged_model_name: Final = updated_patch.model_name or db_model.model_name
     stored_litellm_params: Final = db_model.litellm_params.model_dump(exclude_none=True, exclude_unset=True)
     merged_litellm_params: Final = dict(stored_litellm_params)
@@ -1767,13 +1675,14 @@ def update_db_model(
     if updated_patch.model_info:
         incoming_model_info: Final = updated_patch.model_info.model_dump(exclude_none=True)
         listed_row: Final = _ListedRow(listed_name or updated_patch.model_name, llm_router, caller_aliases)
-        echoed_fields: Final = echoed_cost_map_fields(
-            incoming_model_info,
+        cost_map_entries: Final = (
             _cost_map_entry(db_model, incoming_model_info, listed_row),
             _routed_cost_map_entry(db_model, listed_row),
+            _displayed_entry(db_model, incoming_model_info, listed_row),
             _loaded_catalog_entry(incoming_model_info, loaded_catalog),
             *_discovered_limits(db_model, incoming_model_info, listed_row),
         )
+        echoed_fields: Final = echoed_cost_map_fields(incoming_model_info, *cost_map_entries)
         stored_model_info_fields: Final[Mapping[str, object]] = without_server_derived_pricing(incoming_model_info)
         merged_model_info.update(
             MappingProxyType(dict((k, v) for k, v in stored_model_info_fields.items() if k not in echoed_fields))
@@ -1781,6 +1690,20 @@ def update_db_model(
         for k in echoed_fields:
             if k in merged_model_info and merged_model_info[k] != incoming_model_info[k]:
                 del merged_model_info[k]
+        typed_prices: Final = _prices_typed_on_model_info(
+            incoming_model_info,
+            (
+                *cost_map_entries,
+                _cost_map_entry(db_model, {**stored_model_info, **incoming_model_info}, listed_row),
+                *_unlisted_wildcard_entries(db_model, listed_row, loaded_catalog),
+                _requested_model_entry(updated_patch.litellm_params),
+            ),
+            updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else {},
+        )
+        for k, v in typed_prices.items():
+            (merged_litellm_params if k in merged_litellm_params else merged_model_info)[k] = v
+        if any(is_server_derived_pricing_key(k) for k in merged_model_info):
+            merged_model_info.pop(COST_MAP_LOOKUP_KEY, None)
 
     # Honor explicit-null clears LAST, after both merges, so a model_info blob a client
     # passes through cannot silently undo a litellm_params clear via .update().
@@ -1806,7 +1729,9 @@ def update_db_model(
                 merged_litellm_params.pop(field, None)
     if updated_patch.model_info:
         for field in updated_patch.model_info.model_fields_set:
-            if field not in SPECIAL_MODEL_INFO_PARAMS or getattr(updated_patch.model_info, field) is not None:
+            if getattr(updated_patch.model_info, field) is not None or not (
+                field in SPECIAL_MODEL_INFO_PARAMS or is_server_derived_pricing_key(field)
+            ):
                 continue
             merged_model_info.pop(field, None)
             if updated_patch.litellm_params is None or field not in updated_patch.litellm_params.model_fields_set:
@@ -1820,18 +1745,14 @@ def update_db_model(
             merged_model_info.pop(field, None)
 
     _validate_ptu_model_info(merged_model_info)
-    ptu_pricing, ptu_released = _ptu_pricing_delta(
+    for field in _released_ptu_zeros(
         stored_model_info=db_model.model_info.model_dump(exclude_none=True)
         if db_model.model_info
         else _EMPTY_MODEL_INFO,
-        stored_litellm_params=stored_litellm_params,
         model_info=merged_model_info,
         litellm_params=merged_litellm_params,
         patch=updated_patch,
-    )
-    merged_model_info.update(ptu_pricing)
-    merged_litellm_params.update(ptu_pricing)
-    for field in ptu_released:
+    ):
         merged_model_info.pop(field, None)
         merged_litellm_params.pop(field, None)
 
@@ -1847,6 +1768,46 @@ def update_db_model(
         prisma_compatible_model_dict["blocked"] = updated_patch.blocked
 
     return prisma_compatible_model_dict
+
+
+class PluginProviderInfo(ProviderCreateInfo):
+    model_config = ConfigDict(frozen=True)
+
+    logo: str | None
+    models: tuple[str, ...]
+
+
+def _plugin_provider_info(prefix: str, metadata: "ProviderMetadata") -> PluginProviderInfo:
+    return PluginProviderInfo(
+        provider=prefix,
+        litellm_provider=prefix,
+        provider_display_name=metadata.display_name or prefix,
+        logo=metadata.logo,
+        models=tuple(f"{prefix}/{name}" for name in metadata.models),
+        default_model_placeholder=f"{prefix}/model",
+        credential_fields=[
+            ProviderCredentialField(
+                key="api_key", label="API Key", field_type="password", required=metadata.api_key_required
+            )
+        ],
+    )
+
+
+@router.get(
+    "/model/provider_plugins",
+    tags=["model management"],
+    dependencies=[Depends(user_api_key_auth)],
+)
+async def get_provider_plugins() -> tuple[PluginProviderInfo, ...]:
+    """List enabled provider plugins and their Add Model fields."""
+    from litellm.llms.custom_llm import CustomLLM
+    from litellm.provider_plugins import plugin_metadata
+
+    return tuple(
+        _plugin_provider_info(entry["provider"], plugin_metadata(entry["custom_handler"]))
+        for entry in litellm.custom_provider_map
+        if entry.get("is_plugin") and isinstance(entry["custom_handler"], CustomLLM)
+    )
 
 
 @router.get(
@@ -1920,6 +1881,71 @@ async def get_kubernetes_pods(
     )
 
 
+_fleet_compare_auth: Final = Depends(
+    cast(Callable[..., Awaitable[UserAPIKeyAuth]], user_api_key_auth)  # cast-ok: tracer preserves callable signature
+)
+
+
+@router.post(
+    "/model/{model_id}/fleet/compare",
+    include_in_schema=False,
+    tags=["model management"],
+)
+async def compare_fleet_model(
+    model_id: str,
+    request: ModelComparisonRequest,
+    user_api_key_dict: UserAPIKeyAuth = _fleet_compare_auth,
+) -> ModelComparison:
+    from litellm.proxy.proxy_server import llm_router, prisma_client, store_model_in_db
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy administrators can compare fleet deployments.")
+    if prisma_client is None or not store_model_in_db:
+        raise HTTPException(status_code=503, detail="Database-backed model management is required.")
+    row: Final = await ModelRepository(WriterPinnedClient(prisma_client.db)).table.find_unique(
+        where={"model_id": model_id}
+    )
+    if row is None:
+        if llm_router is not None and llm_router.registry().deployment(model_id) is not None:
+            raise HTTPException(status_code=409, detail="The deployment is not stored in the database.")
+        return ModelComparison(exists=False)
+    model: Final = _dump_model_row(row).deployment
+    ownership_matches: Final = (
+        request.ownership_marker is not None
+        and (model.model_info.model_extra or {}).get(FLEET_MODEL_OWNERSHIP_FIELD) == request.ownership_marker
+    )
+    if request.desired is None:
+        return ModelComparison(exists=True, ownership_matches=ownership_matches)
+    actual: Final = _decrypted_litellm_params(model.litellm_params, exclude_unset=True)
+    info: Final = model.model_info
+    team_id: Final = info.team_id
+    name_differs: Final = (
+        model_public_name(model.model_name, team_id, info.team_public_model_name) != request.desired.model_name
+    )
+    return ModelComparison(
+        exists=True,
+        ownership_matches=ownership_matches,
+        name_differs=name_differs,
+        team_id=team_id,
+        team_model_info=(
+            TeamModelRenameInfo(id=info.id, db_model=info.db_model, member_auto_router=info.member_auto_router)
+            if name_differs and team_id is not None
+            else None
+        ),
+        differing_params=tuple(
+            key for key, value in request.desired.managed_params().items() if actual.get(key) != value
+        ),
+    )
+
+
+@final
+class _ModelRowChangedBeforeLock:
+    __slots__ = ()
+
+
+_PATCH_MODEL_ATTEMPTS: Final = 10
+
+
 @router.patch(
     "/model/{model_id}/update",
     tags=["model management"],
@@ -1947,6 +1973,23 @@ async def patch_model(
     Raises:
         ProxyException: For various error conditions including authentication and database errors
     """
+    for _ in range(_PATCH_MODEL_ATTEMPTS):
+        outcome = await _patch_model_once(model_id, patch_data, user_api_key_dict)
+        if not isinstance(outcome, _ModelRowChangedBeforeLock):
+            return outcome
+    raise ProxyException(
+        message=f"Model {model_id} kept changing while this update was being applied. Send the update again.",
+        type=ProxyErrorTypes.validation_error.value,
+        code=status.HTTP_409_CONFLICT,
+        param=None,
+    )
+
+
+async def _patch_model_once(
+    model_id: str, patch_data: PatchModelRequest, user_api_key_dict: UserAPIKeyAuth
+) -> _ProxyModelRow | Mapping[str, object] | _ModelRowChangedBeforeLock:
+    """One read, check, and write of the row. Returns `_ModelRowChangedBeforeLock` when another writer committed
+    between the read the checks ran on and the row lock, so the caller repeats the checks on the new row."""
     from litellm.proxy.proxy_server import (
         general_settings_view,
         litellm_proxy_admin_name,
@@ -1975,7 +2018,7 @@ async def patch_model(
             )
 
         # Fetch existing model
-        db_model: Final = await get_db_model(model_id=model_id, prisma_client=prisma_client)
+        db_model: Final = await get_db_model(model_id=model_id, prisma_client=prisma_client, from_writer=True)
 
         if db_model is None:
             # Check if model exists in config but not DB
@@ -2005,6 +2048,8 @@ async def patch_model(
             else patch_data.litellm_params
         )
         remaining_params: Final = db_model.litellm_params.model_copy(update=dict.fromkeys(removals))
+        destination_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
+        blocked_flag_refusal: Final = _blocked_flag_refusal_on_patch(patch_data.blocked, user_api_key_dict)
         write_authorization: Final = await ModelManagementAuthChecks.can_user_make_model_call(
             model_params=db_model,
             user_api_key_dict=user_api_key_dict,
@@ -2013,6 +2058,8 @@ async def patch_model(
             incoming_params=submitted_litellm_params(incoming_params),
             member_operation="update",
             incoming_model_params=patch_data,
+            destination_team_id=destination_team_id,
+            blocked_flag_refusal=blocked_flag_refusal,
         )
         member_write: Final = write_authorization if isinstance(write_authorization, MemberAutoRouterWrite) else None
         member_marker: Final = (
@@ -2048,13 +2095,8 @@ async def patch_model(
         # Pause/resume (`blocked`) is a proxy-admin-only privilege. Team admins
         # passed the auth check above for team-scoped models, but they must not
         # be able to unblock (or block) a model their proxy admin has paused.
-        if patch_data.blocked is not None and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-            raise ProxyException(
-                message="Only proxy admins can change a model's blocked flag.",
-                type=ProxyErrorTypes.auth_error.value,
-                code=status.HTTP_403_FORBIDDEN,
-                param="blocked",
-            )
+        if blocked_flag_refusal is not None:
+            raise blocked_flag_refusal
 
         ModelManagementAuthChecks.can_user_attach_credential(
             litellm_params=incoming_params,
@@ -2078,9 +2120,7 @@ async def patch_model(
             removed_fields=frozenset(removals),
         )
 
-        written_team_id: Final = (
-            patch_data.model_info.team_id if patch_data.model_info else None
-        ) or db_model.model_info.team_id
+        written_team_id: Final = destination_team_id or db_model.model_info.team_id
         written_name: Final = _get_public_model_name(effective_patch, db_model)
         _raise_if_model_update_adds_missing_rate_limits(
             existing=db_model,
@@ -2105,7 +2145,9 @@ async def patch_model(
         requested_model_name: Final = patch_data.model_name
         stored_model_name: str | None = None
 
-        async def write_row(update_data: PrismaCompatibleUpdateDBModel) -> _ProxyModelRow | None:
+        async def write_row(
+            update_data: PrismaCompatibleUpdateDBModel,
+        ) -> _ProxyModelRow | _ModelRowChangedBeforeLock | None:
             nonlocal stored_model_name
             stored_model_name = update_data.get("model_name")
             update_data["updated_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
@@ -2121,7 +2163,11 @@ async def patch_model(
                     effective_params.get("model"),
                     written_litellm_params.get("tags"),
                 ),
+                lock_model_row=True,
             ) as table:
+                locked_row: Final = await table.find_unique(where={"model_id": model_id})
+                if locked_row is not None and _dump_model_row(locked_row, exclude_none=True).deployment != db_model:
+                    return _ModelRowChangedBeforeLock()
                 return await table.update(where={"model_id": model_id}, data=update_data)
 
         # Handle team model updates with proper alias management
@@ -2133,7 +2179,11 @@ async def patch_model(
             write_row=write_row,
             llm_router=llm_router,
             caller_aliases=await request_caller_aliases(user_api_key_dict),
+            authorized_destination=write_authorization if isinstance(write_authorization, LiteLLM_TeamTable) else None,
         )
+
+        if isinstance(updated_model, _ModelRowChangedBeforeLock):
+            return updated_model
 
         if updated_model is None:
             raise ProxyException(
@@ -2490,6 +2540,8 @@ async def _update_team_model_in_db(
     write_row: Callable[[PrismaCompatibleUpdateDBModel], Awaitable[_RowT]],
     llm_router: Router | None = None,
     caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY,
+    *,
+    authorized_destination: LiteLLM_TeamTable | None = None,
 ) -> _RowT:
     """
     Handle team model updates with proper alias management.
@@ -2505,12 +2557,14 @@ async def _update_team_model_in_db(
     # Validate team_id if present in patch_data
     from litellm.proxy.proxy_server import premium_user
 
-    await ModelManagementAuthChecks.allow_team_model_action(
-        model_params=patch_data,
-        user_api_key_dict=user_api_key_dict,
-        prisma_client=prisma_client,
-        premium_user=premium_user,
-    )
+    patch_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
+    if authorized_destination is None or authorized_destination.team_id != patch_team_id:
+        await ModelManagementAuthChecks.allow_team_model_action(
+            model_params=patch_data,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+            premium_user=premium_user,
+        )
 
     # Validated before the row write, beside the premium check the create path already runs here.
     #
@@ -2523,14 +2577,6 @@ async def _update_team_model_in_db(
         _raise_if_ptu_cost_attribution_disabled(incoming_model_info)
         _validate_ptu_model_info(_merged_ptu_model_info(db_model=db_model, patch_data=patch_data))
         await _raise_if_ptu_share_teams_missing(incoming_model_info, partial(_repo_team_table, prisma_client))
-    _raise_if_ptu_deployment_is_priced(
-        model_info=_merged_ptu_model_info(db_model=db_model, patch_data=patch_data),
-        supplied=(
-            patch_data.litellm_params.model_dump(exclude_none=True) if patch_data.litellm_params else _EMPTY_MODEL_INFO
-        ),
-    )
-
-    patch_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
 
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
@@ -2568,6 +2614,8 @@ async def _update_team_model_in_db(
             listed_name=patch_data.model_name,
         )
     )
+    if isinstance(row, _ModelRowChangedBeforeLock):
+        return row
 
     if is_new_team_assignment:
         await _setup_new_team_model_assignment(
@@ -2911,6 +2959,30 @@ class ModelManagementAuthChecks:
     """
 
     @staticmethod
+    async def _authorize_team_model_action(
+        team_id: str,
+        user_api_key_dict: UserAPIKeyAuth,
+        prisma_client: PrismaClient,
+        premium_user: bool,
+    ) -> LiteLLM_TeamTable:
+        if premium_user is not True:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": CommonProxyErrors.not_premium_user.value},
+            )
+        row: Final = await _repo_team_table(prisma_client).find_unique(where={"team_id": team_id})
+        if row is None:
+            raise HTTPException(status_code=400, detail={"error": f"Team id={team_id} does not exist in db"})
+        team: Final = LiteLLM_TeamTable.model_validate(row.model_dump())
+        ModelManagementAuthChecks.can_user_make_team_model_call(
+            team_id=team_id,
+            user_api_key_dict=user_api_key_dict,
+            team_obj=team,
+            premium_user=premium_user,
+        )
+        return team
+
+    @staticmethod
     def can_user_make_team_model_call(
         team_id: str,
         user_api_key_dict: UserAPIKeyAuth,
@@ -2993,27 +3065,10 @@ class ModelManagementAuthChecks:
     ) -> Literal[True]:
         if model_params.model_info is None or model_params.model_info.team_id is None:
             return True
-        if model_params.model_info.team_id is not None and premium_user is not True:
-            raise HTTPException(
-                status_code=403,
-                detail={"error": CommonProxyErrors.not_premium_user.value},
-            )
-
-        _existing_team_row: Final = await _repo_team_table(prisma_client).find_unique(
-            where={"team_id": model_params.model_info.team_id}
-        )
-
-        if _existing_team_row is None:
-            raise HTTPException(
-                status_code=400,
-                detail={"error": f"Team id={model_params.model_info.team_id} does not exist in db"},
-            )
-        existing_team_row: Final = LiteLLM_TeamTable.model_validate(_existing_team_row.model_dump())
-
-        ModelManagementAuthChecks.can_user_make_team_model_call(
+        await ModelManagementAuthChecks._authorize_team_model_action(
             team_id=model_params.model_info.team_id,
             user_api_key_dict=user_api_key_dict,
-            team_obj=existing_team_row,
+            prisma_client=prisma_client,
             premium_user=premium_user,
         )
         return True
@@ -3115,7 +3170,9 @@ class ModelManagementAuthChecks:
         allow_missing_team: bool = False,
         member_operation: Literal["create", "update"] | None = None,
         incoming_model_params: updateDeployment | None = None,
-    ) -> Literal[True] | MemberAutoRouterWrite:
+        destination_team_id: str | None = None,
+        blocked_flag_refusal: ProxyException | None = None,
+    ) -> Literal[True] | MemberAutoRouterWrite | LiteLLM_TeamTable:
         if user_api_key_dict.user_role in (
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
             LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
@@ -3169,6 +3226,12 @@ class ModelManagementAuthChecks:
 
             caller_is_admin: Final = await get_team_access().allows(user_api_key_dict, team_obj, TEAM_ADMIN_ONLY)
             if member_operation is not None and not caller_is_admin:
+                if (
+                    blocked_flag_refusal is not None
+                    and premium_user
+                    and not member_may_manage_auto_routers(user_api_key_dict=user_api_key_dict, team=team_obj)
+                ):
+                    raise blocked_flag_refusal
                 from litellm.proxy.proxy_server import llm_router
 
                 if llm_router is None or (member_operation == "update" and incoming_model_params is None):
@@ -3198,6 +3261,40 @@ class ModelManagementAuthChecks:
                     user_api_key_dict=user_api_key_dict,
                 )
             )
+            if member_operation is not None and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+                written: Final = (
+                    model_params.litellm_params
+                    if member_operation == "create"
+                    else incoming_model_params.litellm_params
+                    if incoming_model_params is not None
+                    else None
+                )
+                stored: Final = model_params.litellm_params if member_operation == "update" else None
+                if classify_strategy_router_model(_effective_model(written, stored) or "") is not None:
+                    from litellm.proxy.proxy_server import llm_router as catalog
+
+                    if catalog is None:
+                        raise HTTPException(status_code=400, detail="An auto-router model catalog is required.")
+                    destination: Final = (
+                        await ModelManagementAuthChecks._authorize_team_model_action(
+                            destination_team_id, user_api_key_dict, prisma_client, premium_user
+                        )
+                        if destination_team_id is not None and destination_team_id != team_obj.team_id
+                        else None
+                    )
+                    await authorize_auto_router_dependencies(
+                        litellm_params=_effective_strategy_router_params(
+                            written,
+                            stored,
+                            _param_keys_to_remove(incoming_model_params) if incoming_model_params else (),
+                        ),
+                        user_api_key_dict=user_api_key_dict,
+                        team=destination if destination is not None else team_obj,
+                        prisma_client=prisma_client,
+                        llm_router=catalog,
+                    )
+                    if destination is not None:
+                        return destination
             return team_write
         ## Check non-team model auth
         elif user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
@@ -3472,6 +3569,7 @@ async def add_new_model(
                 status_code=403,
                 detail="Model creation is disabled for internal users by disable_model_add_for_internal_users.",
             )
+        blocked_flag_refusal: Final = _blocked_flag_refusal_on_create(model_params.blocked, user_api_key_dict)
         write_authorization: Final = await ModelManagementAuthChecks.can_user_make_model_call(
             model_params=model_params,
             user_api_key_dict=user_api_key_dict,
@@ -3479,10 +3577,12 @@ async def add_new_model(
             premium_user=premium_user,
             incoming_params=submitted_litellm_params(model_params.litellm_params),
             member_operation="create",
+            blocked_flag_refusal=blocked_flag_refusal,
         )
         member_write: Final = write_authorization if isinstance(write_authorization, MemberAutoRouterWrite) else None
 
-        _reject_non_admin_blocked_flag_on_create(model_params.blocked, user_api_key_dict)
+        if blocked_flag_refusal is not None:
+            raise blocked_flag_refusal
 
         ModelManagementAuthChecks.can_user_attach_credential(
             litellm_params=model_params.litellm_params,
@@ -3516,8 +3616,19 @@ async def add_new_model(
             written_params=_written_routing_params(model_params.litellm_params, None),
         )
 
+        new_model_info: Final = model_params.model_info.model_dump(exclude_none=True)
         clean_model_info: Final = ModelInfo.model_validate(
-            dict(without_server_derived_pricing(model_params.model_info.model_dump(exclude_none=True)))
+            {
+                **without_server_derived_pricing(new_model_info),
+                **_prices_typed_on_model_info(
+                    new_model_info,
+                    (
+                        _cost_map_entry(model_params, new_model_info),
+                        _loaded_catalog_entry(new_model_info, GetModelCostMap.loaded_model_cost_map),
+                    ),
+                    model_params.litellm_params.model_dump(exclude_none=True),
+                ),
+            }
         )
         model_params.model_info = (  # rebind-ok: downstream team-model handling mutates this same object
             clean_model_info.model_copy(update=MappingProxyType({"member_auto_router": True}))
@@ -3528,10 +3639,10 @@ async def add_new_model(
         model_response: prisma_models.LiteLLM_ProxyModelTable | LiteLLM_ProxyModelTable | None = None
         # update DB
         incoming_model_info: Final = model_params.model_info.model_dump(exclude_none=True)
+        _raise_if_routing_metric_invalid(model_params.litellm_params.model_dump(exclude_none=True))
         _raise_if_ptu_cost_attribution_disabled(incoming_model_info)
         _validate_ptu_model_info(incoming_model_info)
         await _raise_if_ptu_share_teams_missing(incoming_model_info, partial(_repo_team_table, prisma_client))
-        priced_model_params: Final = _ptu_priced_deployment(model_params)
 
         if store_model_in_db is True:
             """
@@ -3545,21 +3656,21 @@ async def add_new_model(
                 _original_litellm_model_name: Final = model_params.model_name
                 add_model: Final = add_model_to_db if model_params.model_info.team_id is None else add_team_model_to_db
                 model_response = await add_model(
-                    model_params=priced_model_params,
+                    model_params=model_params,
                     user_api_key_dict=user_api_key_dict,
                     prisma_client=prisma_client,
                     slot=_auto_router_capability_slot(
                         prisma_client,
                         effective_params=_effective_complexity_router_params(
-                            priced_model_params.litellm_params,
+                            model_params.litellm_params,
                             None,
                         ),
-                        model_id=priced_model_params.model_info.id,
+                        model_id=model_params.model_info.id,
                         member_write=member_write,
                         router_identity=(
                             None
-                            if priced_model_params.model_info.team_id is not None
-                            else _deployment_router_identity(priced_model_params)
+                            if model_params.model_info.team_id is not None
+                            else _deployment_router_identity(model_params)
                         ),
                     ),
                 )
@@ -3573,9 +3684,9 @@ async def add_new_model(
                 if "slack" in _alerting:
                     # send notification - new model added
                     await proxy_logging_obj.slack_alerting_instance.model_added_alert(
-                        model_name=priced_model_params.model_name,
+                        model_name=model_params.model_name,
                         litellm_model_name=_original_litellm_model_name,
-                        passed_model_info=priced_model_params.model_info,
+                        passed_model_info=model_params.model_info,
                     )
             except Exception as e:
                 if isinstance(e, HTTPException):
@@ -3634,235 +3745,28 @@ async def add_new_model(
     dependencies=[Depends(user_api_key_auth)],
 )
 async def update_model(
-    model_params: updateDeployment,
+    model_params: PatchModelRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
-    Old endpoint for model update. Makes a PUT request.
+    Old endpoint for model update. Runs `PATCH /model/{model_id}/update` on the model named by `model_info.id`
+    with the same body.
 
     Use `/model/{model_id}/update` to PATCH the stored model in db.
     """
-    from litellm.proxy.proxy_server import (
-        LITELLM_PROXY_ADMIN_NAME,
-        general_settings_view,
-        llm_router,
-        premium_user,
-        prisma_client,
-        request_caller_aliases,
-        store_model_in_db,
-        user_api_key_cache,
+    model_id: Final = model_params.model_info.id if model_params.model_info is not None else None
+    if model_id is None:
+        raise ProxyException(
+            message="model_info.id not provided",
+            type=ProxyErrorTypes.validation_error.value,
+            code=status.HTTP_400_BAD_REQUEST,
+            param="model_info.id",
+        )
+    return await patch_model(
+        model_id=model_id,
+        patch_data=model_params,
+        user_api_key_dict=user_api_key_dict,
     )
-
-    try:
-        if prisma_client is None:
-            raise HTTPException(
-                status_code=500,
-                detail={
-                    "error": "No DB Connected. Here's how to do it - https://docs.litellm.ai/docs/proxy/virtual_keys"
-                },
-            )
-
-        _model_id: str | None = None
-        _model_info: Final[ModelInfo | None] = getattr(model_params, "model_info", None)
-        if _model_info is None:
-            raise Exception("model_info not provided")
-
-        _model_id = _model_info.id
-        if _model_id is None:
-            raise Exception("model_info.id not provided")
-
-        _existing_litellm_params = await ModelRepository(prisma_client).table.find_unique(where={"model_id": _model_id})
-
-        if _existing_litellm_params is None:
-            if llm_router is not None and llm_router.registry().deployment(_model_id) is not None:
-                raise HTTPException(
-                    status_code=400,
-                    detail={"error": "Can't edit model. Model in config. Store model in db via `/model/new`. to edit."},
-                )
-            else:
-                raise Exception("model not found")
-        deployment: Final = _dump_model_row(_existing_litellm_params).deployment
-
-        write_authorization: Final = await ModelManagementAuthChecks.can_user_make_model_call(
-            model_params=deployment,
-            user_api_key_dict=user_api_key_dict,
-            prisma_client=prisma_client,
-            premium_user=premium_user,
-            incoming_params=submitted_litellm_params(model_params.litellm_params),
-            member_operation="update",
-            incoming_model_params=model_params,
-        )
-        member_write: Final = write_authorization if isinstance(write_authorization, MemberAutoRouterWrite) else None
-
-        ModelManagementAuthChecks.can_user_attach_credential(
-            litellm_params=model_params.litellm_params,
-            user_api_key_dict=user_api_key_dict,
-            existing_litellm_params=deployment.litellm_params,
-        )
-
-        ModelManagementAuthChecks.can_user_set_aws_session_tags(
-            litellm_params=model_params.litellm_params,
-            user_api_key_dict=user_api_key_dict,
-            existing_litellm_params=deployment.litellm_params,
-        )
-
-        _raise_on_strategy_router_write_violation(
-            incoming_params=model_params.litellm_params,
-            existing_params=deployment.litellm_params,
-            model_name=model_params.model_name or deployment.model_name,
-        )
-        renamed_to: Final = (
-            model_params.model_name
-            if model_params.model_name not in (None, deployment.model_name) and deployment.model_info.team_id is None
-            else None
-        )
-        written_name: Final = renamed_to or deployment.model_info.team_public_model_name or deployment.model_name
-        _raise_if_model_update_adds_missing_rate_limits(
-            existing=deployment,
-            written_name=written_name,
-            written_team_model=deployment.model_info.team_id is not None,
-            incoming_params=model_params.litellm_params,
-            remaining_params=deployment.litellm_params,
-            policy=_quota_policy(general_settings_view(), ENFORCE_RPM_TPM_ON_MODEL_ADD_SETTING),
-        )
-        await _raise_if_team_update_leaves_projects_short(
-            prisma_client=prisma_client,
-            general_settings=general_settings_view(),
-            llm_router=llm_router,
-            existing=deployment,
-            written_team_id=deployment.model_info.team_id,
-            written_name=written_name,
-            incoming_params=model_params.litellm_params,
-            remaining_params=deployment.litellm_params,
-        )
-        effective_params: Final = _effective_complexity_router_params(
-            model_params.litellm_params, deployment.litellm_params
-        )
-        member_marker: Final = _member_auto_router_marker_for_update(
-            incoming_params=model_params.litellm_params, existing=deployment, member_write=member_write
-        )
-
-        # update DB
-        if store_model_in_db is True:
-            existing_model_row: Final = cast(  # cast-ok: prisma types Json columns as `str`; the driver parses them
-                "_ExistingModelRow", _existing_litellm_params
-            )
-            _existing_litellm_params_dict: Final = dict(existing_model_row.litellm_params)
-
-            if model_params.litellm_params is None:
-                raise Exception("litellm_params not provided")
-
-            _new_litellm_params_dict: Final = model_params.litellm_params.dict(exclude_none=True)
-
-            ### ENCRYPT PARAMS ###
-            encrypted_params: Final = MappingProxyType(
-                _encrypted_litellm_params(
-                    _new_litellm_params_dict, model_params.litellm_params, deployment.litellm_params
-                )
-            )
-
-            ### MERGE WITH EXISTING DATA ###
-            _mp: Final[dict[str, object]] = model_params.litellm_params.dict()
-            merged_dictionary: Final = {
-                key: _existing_litellm_params_dict[key] if value is None else encrypted_params[key]
-                for key, value in _mp.items()
-                if value is not None or _existing_litellm_params_dict.get(key) is not None
-            }
-
-            base_update: Final[PrismaCompatibleUpdateDBModel] = {
-                "litellm_params": json.dumps(merged_dictionary),
-                "updated_by": user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
-            }
-            renamed_update: Final[PrismaCompatibleUpdateDBModel] = (
-                {**base_update, "model_name": renamed_to} if renamed_to is not None else base_update
-            )
-            listed_row: Final = _ListedRow(
-                model_params.model_name, llm_router, await request_caller_aliases(user_api_key_dict)
-            )
-            requested_model_info: Final = _legacy_update_model_info_writes(
-                deployment, _model_info, member_marker, listed_row
-            )
-            _raise_if_access_groups_malformed(requested_model_info)
-            async with _auto_router_capability_slot(
-                prisma_client,
-                effective_params=effective_params,
-                model_id=_model_id,
-                member_write=member_write,
-                lock_model_row=bool(requested_model_info),
-                router_identity=_strategy_router_identity(
-                    renamed_to, effective_params.get("model"), merged_dictionary.get("tags")
-                ),
-            ) as table:
-                model_info_json: Final = (
-                    await _locked_legacy_update_model_info_json(
-                        table, _model_id, _model_info, member_marker, listed_row
-                    )
-                    if requested_model_info
-                    else None
-                )
-                _data: Final[PrismaCompatibleUpdateDBModel] = (
-                    {**renamed_update, "model_info": model_info_json} if model_info_json is not None else renamed_update
-                )
-                model_response: Final = await table.update(
-                    where={"model_id": _model_id},
-                    data=_data,
-                )
-            if renamed_to is not None:
-                await sync_access_groups_for_renamed_model(
-                    prisma_client=prisma_client,
-                    model_id=_model_id,
-                    old_name=deployment.model_name,
-                    new_name=renamed_to,
-                    llm_router=llm_router,
-                )
-                await sync_model_allowlists_for_renamed_model(
-                    prisma_client=prisma_client,
-                    model_id=_model_id,
-                    old_name=deployment.model_name,
-                    new_name=renamed_to,
-                    llm_router=llm_router,
-                    user_api_key_cache=user_api_key_cache,
-                )
-
-            # Clear cache and reload models (uses config setting or defaults to preserving config models for DB updates)
-            live_before_reload: Final = live_model_ids_snapshot()
-            reload_outcome: Final = await clear_cache()
-            ## CREATE AUDIT LOG ##
-            asyncio.create_task(
-                create_object_audit_log(
-                    object_id=_model_id,
-                    action="updated",
-                    user_api_key_dict=user_api_key_dict,
-                    table_name=LitellmTableNames.PROXY_MODEL_TABLE_NAME,
-                    before_value=(
-                        existing_model_row.model_dump_json(exclude_none=True)
-                        if isinstance(existing_model_row, BaseModel)
-                        else None
-                    ),
-                    after_value=(
-                        model_response.model_dump_json(exclude_none=True)
-                        if isinstance(model_response, BaseModel)
-                        else None
-                    ),
-                    litellm_changed_by=user_api_key_dict.user_id,
-                    litellm_proxy_admin_name=LITELLM_PROXY_ADMIN_NAME,
-                )
-            )
-
-            raise_if_reload_degraded_serving(
-                before=live_before_reload,
-                written_models=[(_model_id, getattr(model_response, "model_info", None))],
-                action="update",
-                still_desired=reload_outcome.still_desired,
-                live_after=reload_outcome.live_after,
-            )
-
-            return None if model_response is None else _model_write_response(model_response, member_write)
-    except Exception as e:
-        verbose_proxy_logger.exception("litellm.proxy.proxy_server.update_model(): Exception occured - %s", e)
-        if isinstance(e, ProxyException):
-            raise
-        raise proxy_exception_for(e, default_status_code=status.HTTP_400_BAD_REQUEST) from e
 
 
 @router.post(
