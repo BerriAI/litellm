@@ -13448,10 +13448,14 @@ async def _record_passthrough_block(
 
 
 async def _stream_chat_passthrough_block(
-    e: ModifyResponseException, user_api_key_dict: UserAPIKeyAuth, request: Request
+    e: ModifyResponseException,
+    user_api_key_dict: UserAPIKeyAuth,
+    request: Request,
+    processor: ProxyBaseLLMRequestProcessing,
 ) -> StreamingResponse:
+    data: Final = cast("Mapping[str, object]", processor.data)  # cast-ok: the request body is an untyped JSON dict
     # Read before post_call_failure_hook, which pops it from the request data.
-    logging_obj: Final = e.request_data.get("litellm_logging_obj")
+    logging_obj: Final = e.request_data.get("litellm_logging_obj") or data.get("litellm_logging_obj")
     # The stream wrapper below logs this reply as a success event once it has been sent.
     await _record_passthrough_block(e, user_api_key_dict, reply_logs_success=True)
     streaming_response: Final = litellm.CustomStreamWrapper(
@@ -13586,7 +13590,9 @@ async def chat_completion(
             user_max_tokens=user_max_tokens,
             user_api_base=user_api_base,
             version=version,
-            on_passthrough_block=lambda block: _stream_chat_passthrough_block(block, user_api_key_dict, request),
+            on_passthrough_block=lambda block: _stream_chat_passthrough_block(
+                block, user_api_key_dict, request, base_llm_response_processor
+            ),
         )
         if isinstance(result, BaseModel):
             return model_dump_with_preserved_fields(result, exclude_unset=True)
@@ -13594,7 +13600,7 @@ async def chat_completion(
             return result
     except ModifyResponseException as e:
         if data.get("stream") is True:
-            return await _stream_chat_passthrough_block(e, user_api_key_dict, request)
+            return await _stream_chat_passthrough_block(e, user_api_key_dict, request, base_llm_response_processor)
         await _record_passthrough_block(e, user_api_key_dict)
         return _passthrough_block_response(e)
     except RejectedRequestError as e:

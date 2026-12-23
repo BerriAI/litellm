@@ -5709,6 +5709,8 @@ class _Driver:
         retry: Final = step.get("retry")
         if isinstance(retry, int) and retry > 0:
             self._chain_to_hop_first(error, level)
+            if isinstance(error, Exception) and is_guardrail_intervention(error):
+                self._ending_error = error
         self._level_errors[level] = error
         attempted_on: Final = step.get("deployment_id")
         if isinstance(attempted_on, str):
