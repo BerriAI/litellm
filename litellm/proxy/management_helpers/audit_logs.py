@@ -7,6 +7,7 @@ import contextlib
 import functools
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -513,6 +514,11 @@ async def create_audit_log_for_update(request_data: LiteLLM_AuditLogs):
     if not is_audit_logging_enabled():
         return
 
+    batch: Final = _audit_log_batch.get()
+    if batch is not None and batch.open:
+        batch.rows.append(request_data)
+        return
+
     from litellm.proxy.proxy_server import premium_user, prisma_client
 
     if premium_user is not True:
@@ -534,6 +540,28 @@ async def create_audit_log_for_update(request_data: LiteLLM_AuditLogs):
             name=_audit_task_name(encoded, "the database"),
         )
     )
+
+
+_audit_log_batch: Final[ContextVar["batched_audit_logs | None"]] = ContextVar("_audit_log_batch", default=None)
+
+
+class batched_audit_logs:
+    """Write the update audit logs created inside the `async with` block with one insert when it exits."""
+
+    def __init__(self) -> None:
+        self.rows: Final[list[LiteLLM_AuditLogs]] = []  # mutable-ok: audit hooks append rows while the block is open
+        self.open = True
+        self._token: Token[batched_audit_logs | None] | None = None
+
+    async def __aenter__(self) -> None:
+        self._token = _audit_log_batch.set(self)
+
+    async def __aexit__(self, *_: object) -> None:
+        if self._token is not None:
+            _audit_log_batch.reset(self._token)
+        await asyncio.sleep(0)
+        self.open = False
+        await create_audit_logs_for_updates(self.rows)
 
 
 async def create_audit_logs_for_updates(rows: Sequence[LiteLLM_AuditLogs]) -> None:

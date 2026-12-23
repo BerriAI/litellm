@@ -1659,7 +1659,12 @@ async def _schedule_user_update_audit_log(
     if prisma_client is None:
         return
     try:
-        updated_user_row: Final = await _user_table(prisma_client).find_first(where={"user_id": response["user_id"]})
+        written_row: Final = response.get("data")
+        updated_user_row: Final = (
+            written_row
+            if isinstance(written_row, BaseModel)
+            else await _user_table(prisma_client).find_first(where={"user_id": response["user_id"]})
+        )
         if updated_user_row:
             user_row_typed: Final = LiteLLM_UserTable.model_validate(updated_user_row.model_dump(exclude_none=True))
             asyncio.create_task(
@@ -1806,6 +1811,7 @@ async def _update_single_user_helper(
     litellm_changed_by: str | None = None,
     password_prevalidated: bool = False,
     hibp_client: AsyncHTTPHandler | None = None,
+    prefetched_user_row: BaseModel | None = None,
 ) -> Mapping[str, object]:
     """
     Helper function to update a single user.
@@ -1837,7 +1843,11 @@ async def _update_single_user_helper(
 
     existing_user_row: BaseModel | None = None
     if user_request.user_id:
-        existing_user_row = await _user_table(prisma_client).find_first(where={"user_id": user_request.user_id})
+        existing_user_row = (
+            prefetched_user_row
+            if prefetched_user_row is not None
+            else await _user_table(prisma_client).find_first(where={"user_id": user_request.user_id})
+        )
     elif user_request.user_email:
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_email": user_request.user_email})
 
@@ -2162,59 +2172,75 @@ async def bulk_update_processed_users(
         client=hibp_client,
     )
 
+    from litellm.proxy.management_helpers.audit_logs import batched_audit_logs
+    from litellm.proxy.proxy_server import prisma_client
+
+    prefetched_user_rows: Final[dict[str, BaseModel]] = (  # mutable-ok: each row is taken out as its user is updated
+        {
+            row.user_id: row
+            for row in await find_many_in(
+                _user_table(prisma_client), "user_id", sorted({u.user_id for u in users_to_update if u.user_id})
+            )
+        }
+        if prisma_client is not None
+        else {}
+    )
+
     # Process each user update independently
     try:
-        for user_request in users_to_update:
-            try:
-                if (
-                    user_request.password is not None
-                    and (password_error := password_verdicts.get(user_request.password)) is not None
-                ):
-                    raise password_error
-                response = await _update_single_user_helper(
-                    user_request=user_request,
-                    user_api_key_dict=user_api_key_dict,
-                    litellm_changed_by=litellm_changed_by,
-                    password_prevalidated=True,
-                )
-                # Record success
-                results.append(
-                    UserUpdateResult.model_validate(
-                        {
-                            "user_id": (response.get("user_id") if response else user_request.user_id),
-                            "user_email": user_request.user_email,
-                            "success": True,
-                            "updated_user": response,
-                        }
+        async with batched_audit_logs():
+            for user_request in users_to_update:
+                try:
+                    if (
+                        user_request.password is not None
+                        and (password_error := password_verdicts.get(user_request.password)) is not None
+                    ):
+                        raise password_error
+                    response = await _update_single_user_helper(
+                        user_request=user_request,
+                        user_api_key_dict=user_api_key_dict,
+                        litellm_changed_by=litellm_changed_by,
+                        password_prevalidated=True,
+                        prefetched_user_row=prefetched_user_rows.pop(user_request.user_id or "", None),
                     )
-                )
-                successful_updates += 1
-            except Exception as e:
-                verbose_proxy_logger.exception(
-                    "Failed to update user %s: %s", user_request.user_id or user_request.user_email, e
-                )
-                # Record failure
-                error_message = str(e)
-                verbose_proxy_logger.error(
-                    "Failed to update user %s: %s", user_request.user_id or user_request.user_email, error_message
-                )
-
-                results.append(
-                    UserUpdateResult(
-                        user_id=user_request.user_id,
-                        user_email=user_request.user_email,
-                        success=False,
-                        error=error_message,
+                    # Record success
+                    results.append(
+                        UserUpdateResult.model_validate(
+                            {
+                                "user_id": (response.get("user_id") if response else user_request.user_id),
+                                "user_email": user_request.user_email,
+                                "success": True,
+                                "updated_user": response,
+                            }
+                        )
                     )
-                )
-                failed_updates += 1
+                    successful_updates += 1
+                except Exception as e:
+                    verbose_proxy_logger.exception(
+                        "Failed to update user %s: %s", user_request.user_id or user_request.user_email, e
+                    )
+                    # Record failure
+                    error_message = str(e)
+                    verbose_proxy_logger.error(
+                        "Failed to update user %s: %s", user_request.user_id or user_request.user_email, error_message
+                    )
 
-        return BulkUpdateUserResponse(
-            results=results,
-            total_requested=len(users_to_update),
-            successful_updates=successful_updates,
-            failed_updates=failed_updates,
-        )
+                    results.append(
+                        UserUpdateResult(
+                            user_id=user_request.user_id,
+                            user_email=user_request.user_email,
+                            success=False,
+                            error=error_message,
+                        )
+                    )
+                    failed_updates += 1
+
+            return BulkUpdateUserResponse(
+                results=results,
+                total_requested=len(users_to_update),
+                successful_updates=successful_updates,
+                failed_updates=failed_updates,
+            )
     except Exception as e:
         verbose_proxy_logger.exception("Failed to update users: %s", e)
         raise HTTPException(status_code=500, detail={"error": str(e)})

@@ -43,6 +43,7 @@ from starlette.datastructures import URL
 from litellm.proxy.management_helpers.audit_logs import (
     _AUDIT_WRITE_RETRY_BUDGET_SECONDS,
     _AUDIT_WRITE_RETRY_DELAYS_SECONDS,
+    batched_audit_logs,
     create_audit_log_for_update,
     create_audit_logs_for_updates,
     create_object_audit_log,
@@ -826,6 +827,36 @@ async def test_an_audit_log_is_inserted_with_its_time_in_utc_and_its_values_as_j
             "updated_values": '{"members": ["u1"]}',
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_audit_logs_created_inside_a_batch_are_stored_with_one_insert_and_later_ones_on_their_own(
+    audit_log_store: FakeAuditLogStore,
+) -> None:
+    now: Final = datetime.now(timezone.utc)
+    rows: Final = tuple(
+        _audit_log(now, {"members": [name]}).model_copy(update={"id": f"audit-{name}"}) for name in ("a", "b", "c")
+    )
+    with (
+        patch("litellm.store_audit_logs", True),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock(db=MagicMock(litellm_auditlog=AsyncMock()))),
+    ):
+        async with batched_audit_logs():
+            await create_audit_log_for_update(rows[0])
+            scheduled: Final = asyncio.create_task(create_audit_log_for_update(rows[1]))
+            assert audit_log_store.attempts == 0
+        await scheduled
+        await drain_audit_tasks()
+        assert ([row["id"] for row in audit_log_store.rows], audit_log_store.attempts) == (["audit-a", "audit-b"], 1)
+
+        await create_audit_log_for_update(rows[2])
+        await drain_audit_tasks()
+
+    assert ([row["id"] for row in audit_log_store.rows], audit_log_store.attempts) == (
+        ["audit-a", "audit-b", "audit-c"],
+        2,
+    )
 
 
 @pytest.mark.asyncio

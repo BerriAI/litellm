@@ -19,6 +19,7 @@ import re
 import secrets
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -192,7 +193,12 @@ from litellm.proxy.management_helpers.access_group_key_sync import (
     sync_key_regeneration_access_group_membership,
     sync_key_update_access_group_membership,
 )
-from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, track_audit_task, with_audit_actor
+from litellm.proxy.management_helpers.audit_logs import (
+    batched_audit_logs,
+    create_object_audit_log,
+    track_audit_task,
+    with_audit_actor,
+)
 from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_windows, build_budget_limits_usage
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.management_helpers.managed_resource_owner_sync import repoint_key_owned_managed_resources
@@ -4258,6 +4264,39 @@ def _general_settings() -> Mapping[str, object]:
     return _GENERAL_SETTINGS.validate_python(general_settings)
 
 
+_BulkTeamRows: TypeAlias = dict[str, LiteLLM_TeamTableCachedObj]
+_bulk_update_team_rows: Final[ContextVar[_BulkTeamRows | None]] = ContextVar("_bulk_update_team_rows", default=None)
+
+
+class _batched_key_updates(batched_audit_logs):
+    """Read each team once and write the audit logs with one insert for the key updates inside the block."""
+
+    async def __aenter__(self) -> None:
+        self._team_rows_token = _bulk_update_team_rows.set({})
+        await super().__aenter__()
+
+    async def __aexit__(self, *_: object) -> None:
+        _bulk_update_team_rows.reset(self._team_rows_token)
+        await super().__aexit__()
+
+
+async def _team_object_from_db(
+    team_id: str, prisma_client: PrismaClient, user_api_key_cache: UserApiKeyCache
+) -> LiteLLM_TeamTableCachedObj:
+    team_rows: Final = _bulk_update_team_rows.get()
+    if team_rows is not None and team_id in team_rows:
+        return team_rows[team_id]
+    team: Final = await get_team_object(
+        team_id=team_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        check_db_only=True,
+    )
+    if team_rows is not None:
+        team_rows[team_id] = team
+    return team
+
+
 async def _acting_as_team_admin_for_key_update(
     data: UpdateKeyRequest,
     existing_key_row: LiteLLM_VerificationToken,
@@ -4278,11 +4317,8 @@ async def _acting_as_team_admin_for_key_update(
         or existing_key_row.user_id == user_api_key_dict.user_id
     ):
         return False
-    team_for_grant: Final = await get_team_object(
-        team_id=existing_key_row.team_id,
-        prisma_client=checked_prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        check_db_only=True,
+    team_for_grant: Final = await _team_object_from_db(
+        existing_key_row.team_id, checked_prisma_client, user_api_key_cache
     )
     if not is_team_admin(user_api_key_dict=user_api_key_dict, team_obj=team_for_grant):
         return False
@@ -4589,12 +4625,7 @@ async def _validate_update_key_data(
     team_obj: LiteLLM_TeamTableCachedObj | None = None
     _team_id_to_check: Final = data.team_id or getattr(existing_key_row, "team_id", None)
     if _team_id_to_check is not None:
-        team_obj = await get_team_object(
-            team_id=_team_id_to_check,
-            prisma_client=checked_prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            check_db_only=True,
-        )
+        team_obj = await _team_object_from_db(_team_id_to_check, checked_prisma_client, user_api_key_cache)
 
         # Validate team exists when non-admin sets a new team_id (LIT-1884)
         if team_obj is None and data.team_id is not None and not _is_proxy_admin:
@@ -5244,64 +5275,74 @@ async def bulk_update_keys(
     successful_updates: Final[list[SuccessfulKeyUpdate]] = []
     failed_updates: Final[list[FailedKeyUpdate]] = []
 
-    for key_update_item in data.keys:
-        try:
-            updated_key_info = await _process_single_key_update(
-                update_key_request=UpdateKeyRequest.model_validate(key_update_item.model_dump(exclude_unset=True)),
-                user_api_key_dict=user_api_key_dict,
-                litellm_changed_by=litellm_changed_by,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                proxy_logging_obj=proxy_logging_obj,
-                llm_router=llm_router,
-                user_custom_key_update=custom_key_update_hook,
-                user_custom_key_policy=custom_key_policy_hook,
-            )
+    prefetched_key_rows: Final = {
+        row.token: row
+        for row in await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
+            where={"token": {"in": sorted({hash_token_if_needed(item.key) for item in data.keys})}},
+            include={"object_permission": True},
+        )
+    }
 
-            successful_updates.append(
-                SuccessfulKeyUpdate(
-                    key=key_update_item.key,
-                    key_info=updated_key_info,
-                )
-            )
-
-        except Exception as e:
-            verbose_proxy_logger.exception("Failed to update key %s: %s", key_update_item.key, e)
-
-            if isinstance(e, HTTPException):
-                error_detail = e.detail
-                if isinstance(error_detail, dict):
-                    error_message = error_detail.get("error", str(e))
-                else:
-                    error_message = str(error_detail)
-            elif isinstance(e, ProxyException):
-                error_message = e.message
-            else:
-                error_message = str(e)
-
-            key_info = None
+    async with _batched_key_updates():
+        for key_update_item in data.keys:
             try:
-                existing_key_row: object = await prisma_client.get_data(
-                    token=key_update_item.key,
-                    table_name="key",
-                    query_type="find_unique",
+                updated_key_info = await _process_single_key_update(
+                    update_key_request=UpdateKeyRequest.model_validate(key_update_item.model_dump(exclude_unset=True)),
+                    user_api_key_dict=user_api_key_dict,
+                    litellm_changed_by=litellm_changed_by,
+                    prisma_client=prisma_client,
+                    user_api_key_cache=user_api_key_cache,
+                    proxy_logging_obj=proxy_logging_obj,
+                    llm_router=llm_router,
+                    user_custom_key_update=custom_key_update_hook,
+                    user_custom_key_policy=custom_key_policy_hook,
+                    existing_key_row=prefetched_key_rows.pop(hash_token_if_needed(key_update_item.key), None),
                 )
-                if has_attributes(existing_key_row, SupportsModelDump, "model_dump"):
-                    key_info = existing_key_row.model_dump()
-                elif has_attributes(existing_key_row, SupportsDict, "dict"):
-                    key_info = existing_key_row.dict()
-                if key_info:
-                    key_info.pop("token", None)
-            except Exception:
-                pass
 
-            failed_updates.append(
-                FailedKeyUpdate(
-                    key=key_update_item.key,
-                    key_info=key_info,
-                    failed_reason=error_message,
+                successful_updates.append(
+                    SuccessfulKeyUpdate(
+                        key=key_update_item.key,
+                        key_info=updated_key_info,
+                    )
                 )
-            )
+
+            except Exception as e:
+                verbose_proxy_logger.exception("Failed to update key %s: %s", key_update_item.key, e)
+
+                if isinstance(e, HTTPException):
+                    error_detail = e.detail
+                    if isinstance(error_detail, dict):
+                        error_message = error_detail.get("error", str(e))
+                    else:
+                        error_message = str(error_detail)
+                elif isinstance(e, ProxyException):
+                    error_message = e.message
+                else:
+                    error_message = str(e)
+
+                key_info = None
+                try:
+                    existing_key_row: object = await prisma_client.get_data(
+                        token=key_update_item.key,
+                        table_name="key",
+                        query_type="find_unique",
+                    )
+                    if has_attributes(existing_key_row, SupportsModelDump, "model_dump"):
+                        key_info = existing_key_row.model_dump()
+                    elif has_attributes(existing_key_row, SupportsDict, "dict"):
+                        key_info = existing_key_row.dict()
+                    if key_info:
+                        key_info.pop("token", None)
+                except Exception:
+                    pass
+
+                failed_updates.append(
+                    FailedKeyUpdate(
+                        key=key_update_item.key,
+                        key_info=key_info,
+                        failed_reason=error_message,
+                    )
+                )
 
     return BulkUpdateKeyResponse(
         total_requested=len(data.keys),
@@ -5742,48 +5783,51 @@ async def bulk_update_team_keys(
     successful_updates: Final[list[SuccessfulKeyUpdate]] = []
     failed_updates: Final[list[FailedKeyUpdate]] = []
 
-    for token in requested_tokens:
-        db_token = hash_token_if_needed(token)
-        try:
-            if db_token not in existing_by_token:
-                raise HTTPException(
-                    status_code=404,
-                    detail={"error": f"Key not found in team {data.team_id}"},
+    async with _batched_key_updates():
+        for token in requested_tokens:
+            db_token = hash_token_if_needed(token)
+            try:
+                if db_token not in existing_by_token:
+                    raise HTTPException(
+                        status_code=404,
+                        detail={"error": f"Key not found in team {data.team_id}"},
+                    )
+
+                # team_id from validated scope, never user payload — drives _check_team_key_limits.
+                update_key_request = UpdateKeyRequest.model_validate(
+                    {
+                        "key": token,
+                        "team_id": data.team_id,
+                        **update_field_dict,
+                    }
+                )
+                updated_key_info = await _process_single_key_update(
+                    update_key_request=update_key_request,
+                    user_api_key_dict=user_api_key_dict,
+                    litellm_changed_by=litellm_changed_by,
+                    prisma_client=prisma_client,
+                    user_api_key_cache=user_api_key_cache,
+                    proxy_logging_obj=proxy_logging_obj,
+                    llm_router=llm_router,
+                    user_custom_key_update=custom_key_update_hook,
+                    user_custom_key_policy=custom_key_policy_hook,
+                    existing_key_row=existing_by_token[db_token],
                 )
 
-            # team_id from validated scope, never user payload — drives _check_team_key_limits.
-            update_key_request = UpdateKeyRequest.model_validate(
-                {
-                    "key": token,
-                    "team_id": data.team_id,
-                    **update_field_dict,
-                }
-            )
-            updated_key_info = await _process_single_key_update(
-                update_key_request=update_key_request,
-                user_api_key_dict=user_api_key_dict,
-                litellm_changed_by=litellm_changed_by,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
-                proxy_logging_obj=proxy_logging_obj,
-                llm_router=llm_router,
-                user_custom_key_update=custom_key_update_hook,
-                user_custom_key_policy=custom_key_policy_hook,
-                existing_key_row=existing_by_token[db_token],
-            )
+                successful_updates.append(SuccessfulKeyUpdate(key=token, key_info=updated_key_info))
 
-            successful_updates.append(SuccessfulKeyUpdate(key=token, key_info=updated_key_info))
-
-        except Exception as e:
-            # Log the hashed prefix — `token` may be a raw sk-... and ERROR logs persist.
-            verbose_proxy_logger.exception("Failed to update key %s... in team %s: %s", db_token[:12], data.team_id, e)
-            failed_updates.append(
-                _build_failed_team_key_update(
-                    token=token,
-                    exception=e,
-                    existing_key_row=existing_by_token.get(db_token),
+            except Exception as e:
+                # Log the hashed prefix — `token` may be a raw sk-... and ERROR logs persist.
+                verbose_proxy_logger.exception(
+                    "Failed to update key %s... in team %s: %s", db_token[:12], data.team_id, e
                 )
-            )
+                failed_updates.append(
+                    _build_failed_team_key_update(
+                        token=token,
+                        exception=e,
+                        existing_key_row=existing_by_token.get(db_token),
+                    )
+                )
 
     return BulkUpdateKeyResponse(
         total_requested=len(requested_tokens),
