@@ -360,6 +360,18 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
     def _model_map_lookup_name(model: str) -> str:
         return model.split("/")[-1].removeprefix("openai.")
 
+    @staticmethod
+    def _effort_level_is_disabled(model: str, level: str) -> bool:
+        """Mantle's own row refuses a level too: it can turn off a level the bare OpenAI row
+        (the one `model` names here) leaves unset, as the cyber models do for none and minimal."""
+        from litellm.utils import is_explicitly_disabled_factory
+
+        return is_explicitly_disabled_factory(
+            model=f"openai.{model}",
+            custom_llm_provider=LlmProviders.BEDROCK_MANTLE.value,
+            key=f"supports_{level}_reasoning_effort",
+        ) or OpenAIResponsesAPIConfig._effort_level_is_disabled(model, level)
+
     def map_openai_params(
         self,
         response_api_optional_params: ResponsesAPIOptionalRequestParams,

@@ -1,8 +1,8 @@
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final, Literal, TypeAlias
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 from .base import GuardrailConfigModel
 
@@ -16,14 +16,12 @@ class HeadroomGatewayTurn:
     """A gateway turn Headroom may ask LiteLLM to call the model again for, and the round the next answer is.
 
     ``tools`` are the tools the turn was sent with, as the caller sent them and as Headroom rewrote them; a
-    re-drive may offer the model only these. ``guardrail_name`` names the guardrail that opened the turn, the only
-    one that answers it.
+    re-drive may offer the model only these.
     """
 
     turn_id: str
     round: int = 0
     tools: tuple[Mapping[str, object], ...] = ()
-    guardrail_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +29,9 @@ class HeadroomRequestContext:
     issued_hashes: frozenset[str]
     affinity: str | None
     expires_at: float
+    owner: str = field(repr=False)
+    api_base: str = field(repr=False)
+    api_key: SecretStr | None = field(repr=False)
     gateway_turn: HeadroomGatewayTurn | None = None
 
 

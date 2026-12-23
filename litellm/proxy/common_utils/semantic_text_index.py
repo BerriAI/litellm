@@ -14,11 +14,13 @@ from fastapi import HTTPException
 from openai import OpenAIError
 from pydantic import ConfigDict
 
+from litellm.constants import ROUTING_REQUEST_TAGS_METADATA_KEY
 from litellm.exceptions import BudgetExceededError, ContextWindowExceededError
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.host.facts import EndUserParams
     from litellm.proxy.utils import ProxyLogging
     from litellm.router import Router
 
@@ -81,33 +83,51 @@ def cosine_similarity(left: Vector, right: Vector) -> float:
 def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, object]:  # mutable-ok: router mutates it
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
+    tags: Final = LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)
     return {
+        **({"tags": list(tags)} if tags else {}),
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
         "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
     }
 
 
+def _without_tag_routing(metadata: dict[str, object]) -> dict[str, object]:  # mutable-ok: router mutates it
+    return {**metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: ()} if "tags" in metadata else metadata
+
+
 def router_embedder(
-    router: Router, embedding_model: str, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: ProxyLogging
+    router: Router,
+    embedding_model: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: ProxyLogging,
+    *,
+    check_model: Callable[[str], Awaitable[None]] | None = None,
 ) -> Embedder:
-    """Embeds through the router after the same key rate-limit, budget and guardrail pre-call hooks /embeddings runs."""
+    """Run embedding pre-call hooks and route within the caller's allowed region."""
 
     async def embed(texts: Sequence[str]) -> Sequence[Vector]:
+        if check_model is not None:
+            await check_model(embedding_model)
         request: Final = {
             "model": embedding_model,
             "input": list(texts),
-            "metadata": embedding_spend_metadata(user_api_key_dict),
+            "metadata": _without_tag_routing(embedding_spend_metadata(user_api_key_dict)),
         }
         processed: Final = _EmbeddingRequest.model_validate(
             await proxy_logging_obj.pre_call_hook(
                 user_api_key_dict=user_api_key_dict, data=request, call_type="aembedding"
             )
         )
+        if check_model is not None and processed.model != embedding_model:
+            await check_model(processed.model)
+        region: Final = user_api_key_dict.allowed_model_region
+        routing: Final[EndUserParams] = {} if region is None else {"allowed_model_region": region}
         response: Final = await router.aembedding(
             model=processed.model,
             input=list(processed.input),
             metadata=processed.metadata,
+            **routing,
         )
         return tuple(item.embedding for item in _EmbeddingData.model_validate(response.model_dump()).data)
 

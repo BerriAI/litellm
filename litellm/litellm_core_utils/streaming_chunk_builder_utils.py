@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,  # pyright: ignore[reportUnknownVariableType]  # response param accepts an untyped dict
 )
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.redact_messages import drop_token_ids
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.types.llms.openai import (
@@ -320,6 +321,7 @@ class _ToolCallAccumulator:
     id: str | None = None
     type: str | None = None
     provider_specific_fields: Mapping[str, object] | None = None
+    caller: Mapping[str, object] | None = None
 
 
 _NamePieces: TypeAlias = dict[tuple[_ToolCallKey, Literal["name", "custom_name"]], list[str]]
@@ -809,7 +811,7 @@ class ChunkProcessor:
                     if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
                         name_pieces.pop((index, "name"), None)
                         name_pieces.pop((index, "custom_name"), None)
-                        tool_call_map[index] = replace(tool_call_map[index], type=None)
+                        tool_call_map[index] = replace(tool_call_map[index], type=None, caller=None)
                     for name_kind, piece in delta_names:
                         name_pieces.setdefault((index, name_kind), []).append(piece)
 
@@ -823,6 +825,9 @@ class ChunkProcessor:
                             tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
                         if hasattr(tool_call, "type") and tool_call.type:
                             tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
+
+                    if (fragment_caller := _code_execution_caller(_field_of(tool_call, "caller"))) is not None:
+                        tool_call_map[index] = replace(tool_call_map[index], caller=fragment_caller)
 
                     # Preserve provider_specific_fields from streaming chunks
                     provider_fields: object = None
@@ -891,6 +896,7 @@ class ChunkProcessor:
                         if tool_call_data.provider_specific_fields
                         else {}
                     ),
+                    **({"caller": dict(tool_call_data.caller)} if tool_call_data.caller is not None else {}),
                 )
                 tool_calls_list.append(tool_call)
 
@@ -1704,6 +1710,11 @@ def _field_of(value: object, name: str) -> object:
     return getattr(value, name, None)
 
 
+def _code_execution_caller(caller: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(caller)
+    return fields if fields is not None and isinstance(fields.get("tool_id"), str) else None
+
+
 def _first_streamed_value(chunks: Sequence[object], field: str) -> object:
     return next((value for chunk in chunks if (value := _field_of(chunk, field)) is not None), None)
 
@@ -1808,6 +1819,34 @@ def _chunk_reasoning_items(chunk: object) -> Sequence[object]:
 def _chunk_refusal(chunk: object) -> str:
     refusal: Final = _field_of(_chunk_first_delta(chunk), "refusal")
     return refusal if isinstance(refusal, str) else ""
+
+
+def _without_thought_signature(
+    call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall,
+) -> ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall:
+    call_id: Final = _field_of(call, "id")
+    if not isinstance(call_id, str) or THOUGHT_SIGNATURE_SEPARATOR not in call_id:
+        return call
+    return call.model_copy(update={"id": call_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0]})
+
+
+def _locally_counted_output(response: ModelResponse) -> str:
+    from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls  # noqa: PLC0415  # import cycle
+
+    return "".join(
+        (choice.message.content or "")
+        + (choice.message.function_call.model_dump_json() if choice.message.function_call else "")
+        + "".join(
+            _without_thought_signature(call).model_dump_json(
+                exclude={
+                    "provider_specific_fields": {"thought_signature"},
+                    "function": {"provider_specific_fields": {"thought_signature"}},
+                }
+            )
+            for call in tool_calls_with_server_tool_calls(choice.message)
+        )
+        for choice in response.choices
+    )
 
 
 def _message_refusal(choice: object) -> str:
@@ -2172,7 +2211,7 @@ def _assembled_stream_response(
             for field, value in _assembled_message_fields(processor, choice_chunks):
                 choice.message[field] = value
 
-        completion_output = get_content_from_model_response(response) + "".join(map(_message_refusal, response.choices))
+        completion_output = _locally_counted_output(response) + "".join(map(_message_refusal, response.choices))
 
         reasoning_tokens: Final = processor.count_reasoning_tokens(response)
 

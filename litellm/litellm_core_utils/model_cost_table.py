@@ -295,7 +295,7 @@ class VersionCached(Generic[P, R]):
             except Failed as failed:
                 failures.pop(key, None)
                 failures[key] = _Failure(failed.value, time.monotonic())
-                if len(failures) > DEFAULT_MAX_LRU_CACHE_SIZE:
+                if len(failures) > maxsize:
                     failures.popitem(last=False)
                 return failed.value
 

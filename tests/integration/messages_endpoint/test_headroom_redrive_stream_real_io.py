@@ -118,11 +118,16 @@ async def test_redriven_streaming_messages_turn_keeps_streaming_and_continues_th
             max_tokens=256,
             stream=True,
             **{
-                HEADROOM_REQUEST_CONTEXT_KEY: HeadroomRequestContext(
-                    frozenset(),
-                    "turn-affinity",
-                    time.monotonic() + 600,
-                    HeadroomGatewayTurn("turn-1", 0, (RETRIEVE_TOOL,), guardrail_name="headroom"),
+                HEADROOM_REQUEST_CONTEXT_KEY: (
+                    HeadroomRequestContext(
+                        frozenset(),
+                        "turn-affinity",
+                        time.monotonic() + 600,
+                        owner=guardrail.request_context_owner,
+                        api_base=headroom.base_url,
+                        api_key=None,
+                        gateway_turn=HeadroomGatewayTurn("turn-1", 0, (RETRIEVE_TOOL,)),
+                    ),
                 )
             },
         )

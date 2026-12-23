@@ -5,14 +5,14 @@ import json
 import math
 import re
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypeGuard
 
 import httpx
 from fastapi import HTTPException
 from httpx import Response as HttpxResponse
-from pydantic import TypeAdapter
+from pydantic import SecretStr, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -107,6 +107,7 @@ _GATEWAY_TURN_RETRY_SECONDS: Final = 300.0
 # untranslated messages can be read with concrete types (values pass through by
 # reference, so this is a shallow top-level reconstruction).
 _REQUEST_DATA_ADAPTER: Final = TypeAdapter(dict[str, object])
+_OBJECT_TUPLE_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -402,23 +403,11 @@ class _Redrive:
     The loop fingerprints what the gate returns with ``str``; this keeps the request out of it.
     """
 
-    context: HeadroomRequestContext
     turn: HeadroomGatewayTurn
     request: RedriveRequest
 
     def __str__(self) -> str:
         return f"headroom-gateway-turn:{self.turn.turn_id}:{self.turn.round}"
-
-
-def _gateway_turn(params: Mapping[str, object]) -> HeadroomRequestContext | None:
-    context: Final = params.get(HEADROOM_REQUEST_CONTEXT_KEY)
-    return context if isinstance(context, HeadroomRequestContext) and context.gateway_turn is not None else None
-
-
-def _gateway_turn_of(params: Mapping[str, object], guardrail_name: str | None) -> HeadroomRequestContext | None:
-    context: Final = _gateway_turn(params)
-    turn: Final = context.gateway_turn if context is not None else None
-    return context if turn is not None and turn.guardrail_name == guardrail_name else None
 
 
 def _inspects_input_after(callback: object, headroom: CustomGuardrail, request_data: Mapping[str, object]) -> bool:
@@ -441,6 +430,16 @@ def _inspects_input_after(callback: object, headroom: CustomGuardrail, request_d
 def _plain_response(response: object) -> Mapping[str, object] | None:
     dumped: Final = response.model_dump() if has_attributes(response, _Dumpable, "model_dump") else response
     return dumped if _is_str_object_dict(dumped) else None
+
+
+@dataclass(frozen=True, slots=True)
+class _Retrieved:
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class _RetrieveFailed:
+    text: str
 
 
 def _build_headroom_retrieve_tool() -> dict[str, object]:
@@ -506,6 +505,28 @@ def _json_or_none(response: HttpxResponse) -> object:
         return _json_body(response)
     except ValueError:
         return None
+
+
+def _request_contexts(request_data: object) -> tuple[HeadroomRequestContext, ...]:
+    stored: Final = request_data.get(HEADROOM_REQUEST_CONTEXT_KEY) if _is_str_object_dict(request_data) else None
+    if not isinstance(stored, tuple):
+        return ()
+    return tuple(c for c in _OBJECT_TUPLE_ADAPTER.validate_python(stored) if isinstance(c, HeadroomRequestContext))
+
+
+def _store_request_contexts(
+    request_data: MutableMapping[str, object], contexts: tuple[HeadroomRequestContext, ...]
+) -> None:
+    if contexts:
+        request_data[HEADROOM_REQUEST_CONTEXT_KEY] = contexts
+        return
+    request_data.pop(HEADROOM_REQUEST_CONTEXT_KEY, None)
+
+
+def _retrieve_hash(tool_call: Mapping[str, object]) -> str:
+    arguments: Final = tool_call.get("arguments", {})
+    raw_hash: Final = arguments.get("hash", "") if _is_str_object_dict(arguments) else ""
+    return str(raw_hash).lower()
 
 
 def has_headroom_retrieve_tool(tools: object) -> bool:
@@ -650,6 +671,7 @@ class HeadroomGuardrail(CustomGuardrail):
         gateway_turn_redrive: bool = False,
         async_handler: AsyncHTTPHandler | None = None,
         clock: Callable[[], float] = time.monotonic,
+        guardrail_id: str | None = None,
     ):
         self.headroom_api_base = (api_base or get_secret_str("HEADROOM_API_BASE") or "").rstrip("/")
         if not self.headroom_api_base:
@@ -684,6 +706,7 @@ class HeadroomGuardrail(CustomGuardrail):
             default_on=default_on,
             supported_event_hooks=list(self.get_supported_event_hooks()),
         )
+        self.request_context_owner: Final = guardrail_id or f"{self.guardrail_name}:{self.headroom_api_base}"
         self.timeout = self._resolve_timeout(timeout)
 
     def _should_bypass(self, request_data: Mapping[str, object]) -> bool:
@@ -696,10 +719,11 @@ class HeadroomGuardrail(CustomGuardrail):
         value: Final = headers.get(BYPASS_HEADER)
         return str(value).lower() == "true"
 
-    def _request_headers(self, affinity: str | None) -> dict[str, str]:
+    @staticmethod
+    def _request_headers(affinity: str | None, api_key: str | None) -> dict[str, str]:
         headers: Final[dict[str, str]] = {"Content-Type": "application/json"}
-        if self.headroom_api_key:
-            headers["Authorization"] = f"Bearer {self.headroom_api_key}"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         if affinity is not None:
             headers["x-headroom-affinity"] = affinity
         return headers
@@ -853,7 +877,7 @@ class HeadroomGuardrail(CustomGuardrail):
             sent: Final[HttpxResponse] = await self.async_handler.post(  # pyright: ignore[reportUnknownMemberType]  # AsyncHTTPHandler.post is untyped
                 url=f"{self.headroom_api_base}{path}",
                 json=dict(payload),
-                headers=self._request_headers(affinity),
+                headers=self._request_headers(affinity, self.headroom_api_key),
                 timeout=self.timeout,
             )
         except httpx.HTTPStatusError as e:
@@ -972,12 +996,14 @@ class HeadroomGuardrail(CustomGuardrail):
                     turn: Final = HeadroomGatewayTurn(
                         turn_id,
                         tools=turn_tools(payload.get("tools"), rewrites.get("tools")),
-                        guardrail_name=self.guardrail_name,
                     )
-                    context: Final = HeadroomRequestContext(
-                        frozenset(), affinity, time.monotonic() + _HASH_CACHE_TTL_SECONDS, turn
+                    _store_request_contexts(
+                        request_data,
+                        (
+                            *_request_contexts(request_data),
+                            self._new_context(frozenset(), affinity, turn),
+                        ),
                     )
-                    request_data[HEADROOM_REQUEST_CONTEXT_KEY] = context  # rebind-ok: the loop reads the turn here
                 extra_headers: Final = extra_headers_with_beta(request_data.get("extra_headers"), anthropic_beta)
                 for key in dropped:
                     _ = request_data.pop(key, None)
@@ -1056,24 +1082,42 @@ class HeadroomGuardrail(CustomGuardrail):
         )
         add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
 
-    async def _call_retrieve(self, hash_value: str, affinity: str | None, query: str | None = None) -> str:
-        params: Final[dict[str, str]] = {}
-        if query:
-            params["query"] = query
+    def _retrieve_key(self, context: HeadroomRequestContext) -> str | None:
+        if context.owner == self.request_context_owner and context.api_base == self.headroom_api_base:
+            return self.headroom_api_key
+        return context.api_key.get_secret_value() if context.api_key is not None else None
 
+    async def _call_retrieve(self, hash_value: str, context: HeadroomRequestContext, query: str | None = None) -> str:
+        at_compress_address: Final = await self._fetch_retrieve(
+            context.api_base, self._retrieve_key(context), context.affinity, hash_value, query
+        )
+        if (
+            isinstance(at_compress_address, _RetrieveFailed)
+            and context.owner == self.request_context_owner
+            and context.api_base != self.headroom_api_base
+        ):
+            at_current_address: Final = await self._fetch_retrieve(
+                self.headroom_api_base, self.headroom_api_key, context.affinity, hash_value, query
+            )
+            return at_current_address.text
+        return at_compress_address.text
+
+    async def _fetch_retrieve(
+        self, api_base: str, api_key: str | None, affinity: str | None, hash_value: str, query: str | None
+    ) -> _Retrieved | _RetrieveFailed:
         try:
             raw_response: HttpxResponse = await self.async_handler.get(  # pyright: ignore[reportUnknownMemberType]  # AsyncHTTPHandler.get is untyped
-                url=f"{self.headroom_api_base}/v1/retrieve/{hash_value}",
-                params=params,
-                headers=self._request_headers(affinity),
+                url=f"{api_base}/v1/retrieve/{hash_value}",
+                params={"query": query} if query else {},
+                headers=self._request_headers(affinity, api_key),
                 timeout=self.timeout,
             )
         except (httpx.ConnectError, httpx.TimeoutException, httpx.TransportError, litellm.Timeout) as e:
             verbose_proxy_logger.warning("Headroom: retrieve failed for hash=%s: %s", hash_value, e)
-            return f"[Headroom: retrieval failed for hash={hash_value}]"
+            return _RetrieveFailed(f"[Headroom: retrieval failed for hash={hash_value}]")
 
         if raw_response.status_code == 404:
-            return f"[Headroom: hash={hash_value} not found or expired]"
+            return _RetrieveFailed(f"[Headroom: hash={hash_value} not found or expired]")
 
         if raw_response.status_code != 200:
             verbose_proxy_logger.warning(
@@ -1081,19 +1125,19 @@ class HeadroomGuardrail(CustomGuardrail):
                 raw_response.status_code,
                 hash_value,
             )
-            return f"[Headroom: retrieval error {raw_response.status_code} for hash={hash_value}]"
+            return _RetrieveFailed(f"[Headroom: retrieval error {raw_response.status_code} for hash={hash_value}]")
 
         try:
             body: Final = _json_body(raw_response)
         except ValueError:
-            return raw_response.text
+            return _Retrieved(raw_response.text)
 
         if _is_str_object_dict(body):
             original_content: Final = body.get("original_content")
             if isinstance(original_content, str):
-                return original_content
+                return _Retrieved(original_content)
 
-        return str(body)
+        return _Retrieved(str(body))
 
     @log_guardrail_information
     async def apply_guardrail(
@@ -1106,7 +1150,10 @@ class HeadroomGuardrail(CustomGuardrail):
         if input_type != "request":
             return inputs
 
-        request_data.pop(HEADROOM_REQUEST_CONTEXT_KEY, None)
+        other_contexts: Final = tuple(
+            c for c in _request_contexts(request_data) if c.owner != self.request_context_owner
+        )
+        _store_request_contexts(request_data, other_contexts)
         if self._should_bypass(request_data):
             verbose_proxy_logger.debug("Headroom: %s header set; skipping compression", BYPASS_HEADER)
             return inputs
@@ -1186,8 +1233,12 @@ class HeadroomGuardrail(CustomGuardrail):
         if not hashes:
             return {**inputs, "structured_messages": compressed}  # pyright: ignore[reportReturnType]
 
-        request_data[HEADROOM_REQUEST_CONTEXT_KEY] = HeadroomRequestContext(
-            frozenset(hashes), affinity, time.monotonic() + _HASH_CACHE_TTL_SECONDS
+        _store_request_contexts(
+            request_data,
+            (
+                *other_contexts,
+                self._new_context(hashes, affinity),
+            ),
         )
 
         existing_tools: Final = inputs.get("tools")
@@ -1214,10 +1265,76 @@ class HeadroomGuardrail(CustomGuardrail):
             return base_result
         if (
             not has_headroom_retrieve_tool(effective.get("tools"))
-            and _gateway_turn_of(effective, self.guardrail_name) is None
+            and self._open_turn(_request_contexts(effective)) is None
         ):
             return base_result
         return as_converted_stream(effective, HEADROOM_INTERCEPTION_PREFIX)
+
+    def _new_context(
+        self, hashes: frozenset[str], affinity: str | None, gateway_turn: HeadroomGatewayTurn | None = None
+    ) -> HeadroomRequestContext:
+        return HeadroomRequestContext(
+            hashes,
+            affinity,
+            time.monotonic() + _HASH_CACHE_TTL_SECONDS,
+            owner=self.request_context_owner,
+            api_base=self.headroom_api_base,
+            api_key=SecretStr(self.headroom_api_key) if self.headroom_api_key else None,
+            gateway_turn=gateway_turn,
+        )
+
+    def _open_turn(self, contexts: tuple[HeadroomRequestContext, ...]) -> HeadroomGatewayTurn | None:
+        own: Final = self._own_context(contexts)
+        return None if own is None else own.gateway_turn
+
+    def _with_own_turn(
+        self, contexts: tuple[HeadroomRequestContext, ...], turn: HeadroomGatewayTurn | None
+    ) -> tuple[HeadroomRequestContext, ...]:
+        return tuple(replace(c, gateway_turn=turn) if c.owner == self.request_context_owner else c for c in contexts)
+
+    def _own_context(self, contexts: tuple[HeadroomRequestContext, ...]) -> HeadroomRequestContext | None:
+        return next((c for c in contexts if c.owner == self.request_context_owner), None)
+
+    def _issuer_of(self, context: HeadroomRequestContext) -> HeadroomGuardrail | None:
+        if context.owner == self.request_context_owner:
+            return self
+        registered: Final[Sequence[object]] = litellm.callbacks
+        return next(
+            (
+                callback
+                for callback in registered
+                if isinstance(callback, HeadroomGuardrail) and callback.request_context_owner == context.owner
+            ),
+            None,
+        )
+
+    async def _answer_retrieve(
+        self, tool_call: Mapping[str, object], live_contexts: tuple[HeadroomRequestContext, ...]
+    ) -> str:
+        hash_value: Final = _retrieve_hash(tool_call)
+        context: Final = next((c for c in live_contexts if hash_value in c.issued_hashes), None)
+        if context is None:
+            verbose_proxy_logger.warning(
+                "Headroom CCR: rejecting hash=%s not produced by current request compression",
+                hash_value,
+            )
+            return f"[Headroom: hash={hash_value} was not produced by the current request]"
+        arguments: Final = tool_call.get("arguments", {})
+        query: Final = arguments.get("query") if _is_str_object_dict(arguments) else None
+        answerer: Final = self._issuer_of(context) or self
+        content: Final = await answerer._call_retrieve(
+            hash_value=hash_value, context=context, query=str(query) if query else None
+        )
+        verbose_proxy_logger.debug("Headroom CCR: retrieved hash=%s (%d chars)", hash_value, len(content))
+        return content
+
+    def _claims_retrieve(self, contexts: tuple[HeadroomRequestContext, ...], called_hashes: frozenset[str]) -> bool:
+        own: Final = self._own_context(contexts)
+        if own is not None and own.issued_hashes & called_hashes:
+            return True
+        if any(c.gateway_turn is not None and c is not own and self._issuer_of(c) is not None for c in contexts):
+            return False
+        return not any(c.issued_hashes & called_hashes and self._issuer_of(c) is not None for c in contexts)
 
     async def async_should_run_agentic_loop(
         self,
@@ -1229,18 +1346,23 @@ class HeadroomGuardrail(CustomGuardrail):
         custom_llm_provider: str,
         kwargs: object,
     ) -> tuple[bool, dict[str, object]]:
-        request_data: Final = _REQUEST_DATA_ADAPTER.validate_python(kwargs)
-        context: Final = _gateway_turn_of(request_data, self.guardrail_name)
-        if context is not None:
-            redrive: Final = await self._answer_gateway_turn(response, tools, stream, context)
+        contexts: Final = _request_contexts(kwargs)
+        own: Final = self._own_context(contexts)
+        turn: Final = None if own is None else own.gateway_turn
+        if own is not None and turn is not None:
+            redrive: Final = await self._answer_gateway_turn(response, tools, stream, turn, own.affinity)
             if redrive is None:
                 return False, {}
             return True, {"tool_calls": _extract_headroom_tool_calls(response), "headroom_redrive": redrive}
-        if _gateway_turn(request_data) is not None or not has_headroom_retrieve_tool(tools):
+        if not has_headroom_retrieve_tool(tools):
             return False, {}
 
         tool_calls: Final = _extract_headroom_tool_calls(response)
         if not tool_calls:
+            return False, {}
+
+        called_hashes: Final = frozenset(_retrieve_hash(tc) for tc in tool_calls)
+        if not self._claims_retrieve(contexts, called_hashes):
             return False, {}
 
         return True, {"tool_calls": tool_calls}
@@ -1258,36 +1380,18 @@ class HeadroomGuardrail(CustomGuardrail):
         kwargs: dict,
     ) -> AgenticLoopPlan:
         redrive: Final = _REQUEST_DATA_ADAPTER.validate_python(tools).get("headroom_redrive")
+        contexts: Final = _request_contexts(_REQUEST_DATA_ADAPTER.validate_python(kwargs))
         if isinstance(redrive, _Redrive):
-            return self._gateway_redrive_plan(redrive, model, logging_obj)
+            return self._gateway_redrive_plan(
+                redrive.request, self._with_own_turn(contexts, redrive.turn), model, logging_obj
+            )
         tool_calls: Final[list[dict[str, object]]] = tools.get("tool_calls", [])
 
-        context: Final = _REQUEST_DATA_ADAPTER.validate_python(kwargs).get(HEADROOM_REQUEST_CONTEXT_KEY)
-        valid_context: Final = (
-            context if isinstance(context, HeadroomRequestContext) and context.expires_at > time.monotonic() else None
-        )
-        valid_hashes: Final[frozenset[str]] = valid_context.issued_hashes if valid_context is not None else frozenset()
-
-        retrieved: Final[list[tuple[dict[str, object], str]]] = []
-        for tc in tool_calls:
-            arguments = tc.get("arguments", {})
-            raw_hash = arguments.get("hash", "") if _is_str_object_dict(arguments) else ""
-            hash_value = str(raw_hash).lower()
-            query = arguments.get("query") if _is_str_object_dict(arguments) else None
-            if hash_value not in valid_hashes:
-                verbose_proxy_logger.warning(
-                    "Headroom CCR: rejecting hash=%s not produced by current request compression",
-                    hash_value,
-                )
-                content = f"[Headroom: hash={hash_value} was not produced by the current request]"
-            else:
-                content = await self._call_retrieve(
-                    hash_value=hash_value,
-                    affinity=valid_context.affinity if valid_context is not None else None,
-                    query=str(query) if query else None,
-                )
-            verbose_proxy_logger.debug("Headroom CCR: retrieved hash=%s (%d chars)", hash_value, len(content))
-            retrieved.append((tc, content))
+        now: Final = time.monotonic()
+        live_contexts: Final = tuple(c for c in self._with_own_turn(contexts, None) if c.expires_at > now)
+        retrieved: Final[list[tuple[dict[str, object], str]]] = [
+            (tc, await self._answer_retrieve(tc, live_contexts)) for tc in tool_calls
+        ]
 
         if _is_responses_api_response(response):
             follow_up_messages = list(messages) + _build_responses_followup_items(response, retrieved)
@@ -1320,7 +1424,7 @@ class HeadroomGuardrail(CustomGuardrail):
                         for k, v in _REQUEST_DATA_ADAPTER.validate_python(kwargs).items()
                         if not k.startswith("_headroom") and k != "litellm_logging_obj"
                     },
-                    **({HEADROOM_REQUEST_CONTEXT_KEY: valid_context} if valid_context is not None else {}),
+                    **({HEADROOM_REQUEST_CONTEXT_KEY: live_contexts} if live_contexts else {}),
                 },
             ),
             metadata={"tool_type": "headroom_ccr"},
@@ -1328,7 +1432,12 @@ class HeadroomGuardrail(CustomGuardrail):
         )
 
     async def _answer_gateway_turn(
-        self, response: object, tools: object, stream: bool, context: HeadroomRequestContext
+        self,
+        response: object,
+        tools: object,
+        stream: bool,
+        turn: HeadroomGatewayTurn,
+        affinity: str | None,
     ) -> _Redrive | None:
         """Hand Headroom the model's answer on /v1/compress/response and say whether it wants another call.
 
@@ -1336,9 +1445,8 @@ class HeadroomGuardrail(CustomGuardrail):
         without it the client already has the whole message, so Headroom is not asked. Any failure to reach
         Headroom, or a re-drive request that is not a list of rows, returns the answer as it is.
         """
-        turn: Final = context.gateway_turn
         plain: Final = _plain_response(response)
-        if turn is None or plain is None:
+        if plain is None:
             return None
         if stream and not has_headroom_retrieve_tool(tools):
             verbose_proxy_logger.warning(
@@ -1347,7 +1455,7 @@ class HeadroomGuardrail(CustomGuardrail):
             )
             return None
         sent: Final = await self._post_compress(
-            response_half_payload(turn.turn_id, turn.round, plain), context.affinity, "/v1/compress/response"
+            response_half_payload(turn.turn_id, turn.round, plain), affinity, "/v1/compress/response"
         )
         if isinstance(sent, str) or sent.status_code != 200:
             verbose_proxy_logger.warning(
@@ -1360,17 +1468,22 @@ class HeadroomGuardrail(CustomGuardrail):
         request: Final = redrive_request(_json_or_none(sent), turn.tools)
         if request is None:
             return None
-        return _Redrive(context, replace(turn, round=request.round), request)
+        return _Redrive(replace(turn, round=request.round), request)
 
     @staticmethod
-    def _gateway_redrive_plan(redrive: _Redrive, model: str, logging_obj: LiteLLMLoggingObj | None) -> AgenticLoopPlan:
+    def _gateway_redrive_plan(
+        request: RedriveRequest,
+        contexts: tuple[HeadroomRequestContext, ...],
+        model: str,
+        logging_obj: LiteLLMLoggingObj | None,
+    ) -> AgenticLoopPlan:
         return AgenticLoopPlan(
             run_agentic_loop=True,
             request_patch=AgenticLoopRequestPatch(
                 model=_agentic_model_name(model, logging_obj),
-                messages=redrive.request.messages,
-                tools=None if redrive.request.tools is None else [dict(tool) for tool in redrive.request.tools],
-                kwargs={HEADROOM_REQUEST_CONTEXT_KEY: replace(redrive.context, gateway_turn=redrive.turn)},
+                messages=request.messages,
+                tools=None if request.tools is None else [dict(tool) for tool in request.tools],
+                kwargs={HEADROOM_REQUEST_CONTEXT_KEY: contexts},
             ),
             metadata={"tool_type": "headroom_gateway_redrive"},
             bills_every_round=True,

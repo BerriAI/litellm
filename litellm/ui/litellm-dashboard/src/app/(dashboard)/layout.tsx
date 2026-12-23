@@ -126,6 +126,7 @@ const FULL_BLEED_SEGMENTS = new Set(["logs"]);
 
 const PAGE_FRAME_CLASS_NAMES = {
   default: "",
+  usage: "sm:p-8",
   fill: "h-full",
   fixed: "h-full overflow-hidden pb-0 sm:pb-0",
 } as const;
@@ -166,7 +167,7 @@ const FRAMED_SEGMENTS: ReadonlyMap<string, keyof typeof PAGE_FRAME_CLASS_NAMES> 
   ["telemetry", "default"],
   ["tool-policies", "default"],
   ["ui-theme", "default"],
-  ["usage", "default"],
+  ["usage", "usage"],
   ["users", "default"],
   ["vector-stores", "default"],
   ["workflows", "default"],
