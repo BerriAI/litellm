@@ -234,6 +234,7 @@ class _OpenAIRealtimeClientEvent(TypedDict, total=False):
     audio: ReadOnly[Required[str]]
     session: ReadOnly[dict[str, object]]
     item: ReadOnly[dict[str, object]]
+    turn_complete: ReadOnly[bool]
 
 
 def _parse_setup(session_configuration_request: str) -> BidiGenerateContentSetup:
@@ -352,6 +353,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         super().__init__()
         self.drop_params = drop_params
         self._tool_call_id_to_name: OrderedDict[str, str] = OrderedDict()
+        # the last client frame already asked Gemini for a generation
+        self._generation_requested: bool = False
         # Gemini Live sometimes emits usageMetadata in a standalone frame between
         # turns; buffer it here so the next response.done carries the token counts.
         self._pending_usage_metadata: Mapping[str, object] | None = None
@@ -507,6 +510,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if self._manual_activity_open or not self._manual_turn_detection_enabled(session_configuration_request):
             return ()
         self._manual_activity_open = True
+        self._generation_requested = False  # a new audio turn: nothing is pending from the last one
         activity_start: Final[BidiGenerateContentRealtimeInput] = {"activityStart": {}}
         return (json.dumps({"realtimeInput": activity_start}),)
 
@@ -516,6 +520,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._manual_activity_open = False
         self._awaiting_response = True
         self._note_user_turn()
+        self._generation_requested = True  # activityEnd makes Gemini answer: swallow the response.create that follows
         activity_end: Final[BidiGenerateContentRealtimeInput] = {"activityEnd": {}}
         return (json.dumps({"realtimeInput": activity_end}),)
 
@@ -523,8 +528,18 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         match client_event.get("type"):
             case "conversation.item.create":
                 item: Final = as_str_mapping(client_event.get("item"))
-                return item is not None and item.get("type") != "function_call_output"
-            case "response.create" | "input_audio_buffer.commit" | "input_audio_buffer.end":
+                # turn_complete=False only appends the item: the response.create that follows answers it
+                return (
+                    item is not None
+                    and item.get("type") != "function_call_output"
+                    and bool(client_event.get("turn_complete", True))
+                )
+            case "response.create":
+                # Ends a manual activity or sends turnComplete, unless an earlier frame already asked
+                # Gemini to answer. Frames held for a deferred setup or refused by the limit make that
+                # unknowable on arrival, so every response.create is checked: a check only reads the limits.
+                return True
+            case "input_audio_buffer.commit" | "input_audio_buffer.end":
                 return self._manual_activity_open
             case _:
                 return False
@@ -1069,8 +1084,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         item_type: Final = item.get("type")
 
         if item_type == "function_call_output":
+            self._generation_requested = True
             return self._handle_function_call_output(item)
-        return self._handle_user_text_content(item, model)
+        turn_complete: Final = bool(json_message["turn_complete"]) if "turn_complete" in json_message else True
+        frames: Final = self._handle_user_text_content(item, model, turn_complete=turn_complete)
+        self._generation_requested = turn_complete  # after the handler: a refused item changes nothing
+        return frames
 
     def _handle_function_call_output(self, item: dict) -> list[str]:
         """Transform function_call_output to Gemini toolResponse format."""
@@ -1107,8 +1126,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
         return [json.dumps(tool_response_message)]
 
-    def _handle_user_text_content(self, item: dict, model: str) -> list[str]:
-        """Transform user text content to Gemini clientContent format."""
+    def _handle_user_text_content(self, item: dict, model: str, turn_complete: bool = True) -> list[str]:
+        """Transform user text content to Gemini clientContent format.
+
+        turn_complete=False appends the turn without asking for a generation; a later
+        response.create then requests exactly one answer.
+        """
         content_list: Final = item.get("content", [])
         text_parts = [c.get("text", "") for c in content_list if isinstance(c, dict) and c.get("type") == "input_text"]
         text: Final = " ".join(filter(None, text_parts))
@@ -1124,7 +1147,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         client_content_message: Final = {
             "clientContent": {
                 "turns": [{"role": "user", "parts": [{"text": text}]}],
-                "turnComplete": True,
+                "turnComplete": turn_complete,
             }
         }
 
@@ -1152,7 +1175,16 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             return self._handle_session_update(json_message, model, session_configuration_request)
 
         if msg_type == "response.create":
-            return list(self._end_manual_activity())
+            # a manual-activity turn is answered by ending its activity
+            if ended_activity := self._end_manual_activity():
+                self._generation_requested = False
+                return list(ended_activity)
+            # an item that completed the turn, or a tool response, already asked Gemini
+            # to answer; a bare turnComplete would start a second generation
+            if self._generation_requested:
+                self._generation_requested = False
+                return []
+            return [json.dumps({"clientContent": {"turnComplete": True}})]
 
         if msg_type == "conversation.item.create":
             return self._handle_conversation_item(json_message, model)
@@ -2119,6 +2151,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             self._awaiting_response = False
         server_content: Final = json_message.get("serverContent")
         if isinstance(server_content, dict):
+            if "turnComplete" in server_content:
+                self._generation_requested = False
             # Live Avatar video flows continuously, outside any turn: a video-only model
             # turn must not open a response; the spoken turn is opened by its transcript
             _avatar_parts: Final = self._model_turn_parts(
