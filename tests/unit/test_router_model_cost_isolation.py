@@ -34,7 +34,7 @@ import time_machine
 import litellm
 from litellm import Router
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap, model_cost_inputs
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -50,6 +50,7 @@ from litellm.types.router import (
     ModelInfo,
 )
 from litellm.utils import (
+    get_model_cost_key,
     reapply_runtime_model_cost_registrations,
 )
 
@@ -1025,6 +1026,56 @@ async def test_openrouter_wildcard_listing_info_keeps_the_operator_limit(openrou
 
     listing_info: Final = router.registry().group("openrouter/vendor/capped", field="listing_info")
     assert listing_info == DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=4096, max_output_tokens=50)
+
+
+def _priced_deployment(model_id: str, provider: str | None) -> dict[str, object]:
+    return {
+        "model_name": "lit-priced-group",
+        "litellm_params": {"model": "openai/lit-priced-backend", "api_key": "fake-key"},
+        "model_info": {"id": model_id, "input_cost_per_token": 1e-6}
+        | ({} if provider is None else {"litellm_provider": provider}),
+    }
+
+
+def test_a_model_list_build_keeps_the_name_index_through_its_deployments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    removed, *_ = litellm.model_cost
+    register_model: Final = litellm.register_model
+    found_after_a_deployment_registers: Final[dict[str, str | None]] = {}
+
+    def swap_a_key_in_by_hand_after_the_first_deployment_registers(
+        model_cost: Mapping[str, object], **kwargs: object
+    ) -> object:
+        if "lit-build-first" in litellm.model_cost and removed in litellm.model_cost:
+            assert get_model_cost_key(removed.upper()) == removed
+            del litellm.model_cost[removed]
+            *_, last = litellm.model_cost
+            last_row: Final = litellm.model_cost.pop(last)
+            litellm.model_cost["Lit-Swapped-During-The-Build"] = {"litellm_provider": "openai", "mode": "chat"}
+            litellm.model_cost[last] = last_row
+        registered: Final = register_model(model_cost=model_cost, **kwargs)
+        found: Final = get_model_cost_key("lit-swapped-during-the-build")
+        found_after_a_deployment_registers.update({key: found for key in model_cost if key.startswith("lit-build-")})
+        return registered
+
+    monkeypatch.setattr(litellm, "register_model", swap_a_key_in_by_hand_after_the_first_deployment_registers)
+
+    Router(model_list=[_priced_deployment("lit-build-first", None), _priced_deployment("lit-build-second", None)])
+
+    assert get_model_cost_key("LIT-BUILD-SECOND") == "lit-build-second"
+    assert found_after_a_deployment_registers == {"lit-build-first": None, "lit-build-second": None}
+    register_model({"lit-registered-after-the-build": {"litellm_provider": "openai", "mode": "chat"}})
+    assert get_model_cost_key("lit-swapped-during-the-build") == "Lit-Swapped-During-The-Build"
+
+
+def test_a_deployment_that_drops_its_provider_on_a_model_list_replace_leaves_that_providers_keys() -> None:
+    registered_first: Final = _priced_deployment("lit-provider-kept", "azure")
+    router: Final = Router(model_list=[registered_first, _priced_deployment("lit-provider-dropped", "azure")])
+    assert "lit-provider-dropped" in model_cost_inputs.keys_in(litellm.model_cost, "azure")
+
+    router.set_model_list([registered_first, _priced_deployment("lit-provider-dropped", None)])
+
+    assert "lit-provider-dropped" not in model_cost_inputs.keys_in(litellm.model_cost, "azure")
 
 
 def test_should_not_pollute_shared_key_with_zero_cost_pricing():
@@ -4330,7 +4381,10 @@ def test_a_custom_priced_chat_pin_request_leaves_its_unpinned_sibling_on_respons
     assert (chat_route.call_count, responses_route.call_count) == (1, 1)
 
 
-def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("provider", ["openai", "azure_ai"])
+def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
     """A deployment that names its provider twice, in ``custom_llm_provider`` and in the model, registers
     under its own key, so its ``max_input_tokens`` override stays off the row its siblings read."""
     _register_routing_test_row(monkeypatch, "responses")
@@ -4341,8 +4395,8 @@ def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monke
             {
                 "model_name": "small-window",
                 "litellm_params": {
-                    "model": "openai/routing-test-model",
-                    "custom_llm_provider": "openai",
+                    "model": f"{provider}/routing-test-model",
+                    "custom_llm_provider": provider,
                     "api_key": "sk-test",
                 },
                 "model_info": {"id": "small-window-id", "max_input_tokens": 10},
@@ -4351,6 +4405,53 @@ def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monke
     )
 
     assert litellm.model_cost["routing-test-model"] == shared_before
+
+
+def test_a_served_id_deployments_window_stays_off_the_wildcard_request_for_that_id() -> None:
+    """An OpenAI-compatible server's own ``openai/`` id is what ``openai/*`` lists and routes, so a separate
+    deployment of that id capping its window keeps the cap to itself."""
+    catalog_window: Final = 1000
+    litellm.register_model(
+        {
+            "routing-test-model": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "max_input_tokens": catalog_window,
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+            }
+        }
+    )
+    served_id: Final = "openai/openai/routing-test-model"
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "<API_KEY>"},
+                "model_info": {"id": "wildcard-id"},
+            },
+            {
+                "model_name": "small-window",
+                "litellm_params": {"model": served_id, "api_key": "<API_KEY>"},
+                "model_info": {"id": "small-window-id", "max_input_tokens": 10},
+            },
+        ]
+    )
+
+    assert litellm.get_model_info(served_id)["max_input_tokens"] == catalog_window
+    assert (
+        router.get_router_model_info(id="wildcard-id", deployment=None, received_model_name=served_id)[
+            "max_input_tokens"
+        ]
+        == catalog_window
+    )
+    assert (
+        router.get_router_model_info(id="small-window-id", deployment=None, received_model_name="small-window")[
+            "max_input_tokens"
+        ]
+        == 10
+    )
 
 
 @pytest.mark.parametrize("pins", [("chat", "responses"), ("responses", "chat")], ids=["chat first", "responses first"])

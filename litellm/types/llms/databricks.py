@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Literal
 
 from pydantic import BaseModel
@@ -62,7 +63,7 @@ class DatabricksTool(TypedDict):
 
 class DatabricksMessage(TypedDict, total=False):
     role: Required[str]
-    content: Required[AllDatabricksContentValues]
+    content: ReadOnly[AllDatabricksContentValues | None]
     tool_calls: list[DatabricksTool] | None
     reasoning_content: ReadOnly[str | None]
     reasoning: ReadOnly[str | None]
@@ -78,6 +79,7 @@ class DatabricksChoice(TypedDict, total=False):
     index: Required[int]
     message: Required[DatabricksMessage]
     finish_reason: Required[str | None]
+    logprobs: ReadOnly[Mapping[str, object] | None]
     extra_fields: str
 
 

@@ -229,6 +229,23 @@ pub(crate) const REDACTED_REQUEST_FIELDS: [&str; 5] = [
     "retrieval_query",
 ];
 
+/// `_RERANK_CALL_TYPES` from `redact_messages.py`.
+pub(crate) const RERANK_CALL_TYPES: [&str; 2] = ["arerank", "rerank"];
+
+/// `_REDACTED_RERANK_REQUEST_FIELDS` from `redact_messages.py`.
+pub(crate) const REDACTED_RERANK_REQUEST_FIELDS: [&str; 10] = [
+    "query",
+    "queries",
+    "documents",
+    "texts",
+    "passages",
+    "inputs",
+    "records",
+    "sources",
+    "instruction",
+    "task",
+];
+
 /// `_NESTED_REQUEST_FIELDS` from `redact_messages.py`.
 pub(crate) const NESTED_REQUEST_FIELDS: [&str; 3] =
     ["extra_body", "additional_args", "complete_input_dict"];
@@ -341,6 +358,11 @@ mod tests {
     #[case::spend_logs_metadata_fields("SpendLogsMetadata", &SPEND_LOGS_METADATA_FIELDS)]
     #[case::customer_identity_fields("_CustomerIdentityMetadata", &CUSTOMER_IDENTITY_FIELDS)]
     #[case::redacted_request_fields("_REDACTED_REQUEST_FIELDS", &REDACTED_REQUEST_FIELDS)]
+    #[case::rerank_call_types("_RERANK_CALL_TYPES", &RERANK_CALL_TYPES)]
+    #[case::redacted_rerank_request_fields(
+        "_REDACTED_RERANK_REQUEST_FIELDS",
+        &REDACTED_RERANK_REQUEST_FIELDS
+    )]
     #[case::nested_request_fields("_NESTED_REQUEST_FIELDS", &NESTED_REQUEST_FIELDS)]
     #[case::web_action_text_fields("_WEB_ACTION_TEXT_FIELDS", &WEB_ACTION_TEXT_FIELDS)]
     #[case::web_action_list_fields("_WEB_ACTION_LIST_FIELDS", &WEB_ACTION_LIST_FIELDS)]
