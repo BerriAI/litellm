@@ -42,8 +42,8 @@ use crate::{
         is_anthropic_tool_use_id_pattern_error, is_claude_strict_tools_rejection,
         is_tool_search_used, map_messages, merge_beta_headers, messages_with_renamed_tool_use_ids,
         minted_oauth_environment, optionally_handle_anthropic_oauth,
-        requires_native_compaction_beta, strip_advisor_blocks,
-        strip_encrypted_reasoning_blocks_restoring_redacted_data,
+        raw_final_turn_opens_with_claude_thinking, requires_native_compaction_beta,
+        strip_advisor_blocks, strip_encrypted_reasoning_blocks_restoring_redacted_data,
         strip_invalid_thinking_blocks_from_anthropic_messages_request, strip_raw_advisor_blocks,
         strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
         strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
@@ -51,12 +51,9 @@ use crate::{
     },
     base_llm::{
         auth::AuthScheme,
-        messages::{
-            final_turn::raw_final_turn_opens_with_thinking,
-            transformation::{
-                FederatedEnvironment, Headers, MessagesAuth, MessagesDialect, MessagesEndpoint,
-                MessagesReply, ValidatedEnvironment,
-            },
+        messages::transformation::{
+            FederatedEnvironment, Headers, MessagesAuth, MessagesDialect, MessagesEndpoint,
+            MessagesReply, ValidatedEnvironment,
         },
     },
 };
@@ -311,7 +308,7 @@ pub fn should_retry_anthropic_messages_on_http_error(
         is_anthropic_missing_leading_thinking_error(error_text)
             && request_body.get("thinking").is_some()
             && context.caller_final_turn_opens_with_thinking
-            && !raw_final_turn_opens_with_thinking(request_body.get("messages"));
+            && !raw_final_turn_opens_with_claude_thinking(request_body.get("messages"));
     let strips_an_invalid_thinking_block = is_anthropic_thinking_strip_error(error_text)
         && strip_invalid_thinking_blocks_from_anthropic_messages_request(
             request_body.clone(),
@@ -340,7 +337,7 @@ pub fn transform_anthropic_messages_request_on_http_error(
         && is_anthropic_missing_leading_thinking_error(error_text))
         || (final_retry
             && rejected_thinking
-            && raw_final_turn_opens_with_thinking(request_body.get("messages")));
+            && raw_final_turn_opens_with_claude_thinking(request_body.get("messages")));
     let mut body = if turns_thinking_off {
         reasons.push(RetryReason::ThinkingSignature);
         strip_thinking_blocks_from_anthropic_messages_request(without_clear_thinking_edits(
@@ -923,8 +920,8 @@ mod tests {
 
     use super::*;
     use crate::anthropic::common_utils::ENCRYPTED_REASONING_SIGNATURE_PREFIX;
+    use crate::anthropic::common_utils::final_turn_opens_with_claude_thinking;
     use crate::base_llm::messages::context::SupportedEffortTiers;
-    use crate::base_llm::messages::final_turn::final_turn_opens_with_thinking;
     use litellm_http::request::header_values;
 
     type Env = &'static [(&'static str, &'static str)];
@@ -2691,7 +2688,7 @@ mod tests {
                 )
                 .unwrap();
                 let context = MessagesTransformContext {
-                    caller_final_turn_opens_with_thinking: final_turn_opens_with_thinking(
+                    caller_final_turn_opens_with_thinking: final_turn_opens_with_claude_thinking(
                         &caller_messages,
                     ),
                     ..MessagesTransformContext::default()
