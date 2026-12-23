@@ -1325,3 +1325,41 @@ async fn a_call_admitted_while_redis_was_too_slow_to_answer_is_counted_once() {
         None
     );
 }
+
+#[rstest]
+#[tokio::test]
+async fn a_worker_at_its_limit_still_refuses_after_redis_loses_its_slots() {
+    let server = RedisServer::start().await.unwrap();
+    let remote = Remote {
+        client: client_of(&server),
+        default_ttl: Duration::from_secs(60),
+    };
+    let worker = limiter_over(true, |_| RateLimits::new(Some(remote), None)).0;
+    let held: [LimiterState; 2] = Default::default();
+    assert_eq!(
+        worker
+            .pre_call(&held[0], parallel_call(2, false), None)
+            .await,
+        None
+    );
+    assert_eq!(
+        worker
+            .pre_call(&held[1], parallel_call(2, false), None)
+            .await,
+        None
+    );
+
+    server.cli(&["FLUSHALL"]).await.unwrap();
+    let over = worker
+        .pre_call(&LimiterState::default(), parallel_call(2, false), None)
+        .await;
+    assert_eq!(over.map(|abort| abort.status), Some(429));
+
+    worker.release_on_disconnect(&held[0]).await;
+    assert_eq!(
+        worker
+            .pre_call(&LimiterState::default(), parallel_call(2, false), None)
+            .await,
+        None
+    );
+}
