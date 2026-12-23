@@ -409,9 +409,16 @@ async def test_execute_search_inherits_parent_request_session_and_trace(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("trace_header", "expected"), [("session-abc", None), ("another-trace", "session-abc")])
+@pytest.mark.parametrize(
+    ("trace_header", "beside_it", "expected"),
+    [
+        ("session-abc", {}, None),
+        ("another-trace", {}, "session-abc"),
+        ("session-abc", {"litellm_caller_session_id": "conversation"}, "conversation"),
+    ],
+)
 async def test_execute_search_does_not_take_the_parents_trace_header_for_a_session(
-    monkeypatch: pytest.MonkeyPatch, trace_header: str, expected: str | None
+    monkeypatch: pytest.MonkeyPatch, trace_header: str, beside_it: dict[str, str], expected: str | None
 ) -> None:
     import litellm
     from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
@@ -434,6 +441,7 @@ async def test_execute_search_does_not_take_the_parents_trace_header_for_a_sessi
             "metadata": {
                 "user_api_key_auth": UserAPIKeyAuth(api_key="hashed-sk-9876"),
                 "headers": {"x-litellm-trace-id": trace_header},
+                **beside_it,
             },
         },
     )

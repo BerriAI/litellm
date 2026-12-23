@@ -22,7 +22,7 @@ import litellm
 from litellm._internal_context import billed_separately
 from litellm._logging import verbose_logger
 from litellm.anthropic_interface import messages as anthropic_messages
-from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
+from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.tools import (
     get_litellm_web_search_tool,
@@ -376,6 +376,7 @@ class _ParentRequestCorrelation:
     parent_request_id: str | None
     parent_otel_span: object | None
     trace_header: str | None = None
+    caller_session_id: str | None = None
 
     def as_search_metadata(self) -> Mapping[str, object]:
         return MappingProxyType(
@@ -387,6 +388,7 @@ class _ParentRequestCorrelation:
                     ("parent_request_id", self.parent_request_id),
                     ("litellm_parent_otel_span", self.parent_otel_span),
                     ("headers", {"x-litellm-trace-id": self.trace_header} if self.trace_header else None),
+                    (CALLER_SESSION_ID_METADATA_KEY, self.caller_session_id),
                 )
                 if value is not None
             }
@@ -2247,6 +2249,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             parent_request_id=first_str("litellm_call_id", None),
             parent_otel_span=parent_otel_span,
             trace_header=next((header for metadata in metadatas if (header := get_trace_header(metadata))), None),
+            caller_session_id=first_str(None, CALLER_SESSION_ID_METADATA_KEY),
         )
 
     @staticmethod
