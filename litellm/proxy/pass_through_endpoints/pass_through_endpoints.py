@@ -123,7 +123,6 @@ from litellm.proxy._types import (
     PassThroughGenericEndpoint,
     ProxyErrorTypes,
     ProxyException,
-    TeamCallbackMetadata,
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import (
@@ -191,9 +190,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     prepare_custom_guardrail_billing,
     redact_credential_headers,
     resolve_customer_request_usage,
-    stamped_callback_vars,
     strip_client_guardrail_information,
-    with_org_s3_logging,
 )
 from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     PASSTHROUGH_FALLBACK_STATE,
@@ -229,7 +226,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 )
 from litellm.types.proxy.auth.user_api_key_auth import COMMITTED_BUDGET_SPEND_PARAM
 from litellm.types.proxy.carried_budget_state import CommittedBudgetSpend
-from litellm.types.utils import CallTypes, Usage
+from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, CallTypes, Usage
 
 from .llm_provider_handlers.gemini_passthrough_logging_handler import is_code_assist_generation
 from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
@@ -1218,23 +1215,6 @@ class TeamCallbackWiring:
     logging_kwargs: dict[str, str | dict[str, str]] | None = None  # mutable-ok: Logging.__init__ arg
 
 
-def _passthrough_callback_settings(
-    user_api_key_dict: UserAPIKeyAuth, proxy_config: "ProxyConfig", route_description: str
-) -> TeamCallbackMetadata | None:
-    try:
-        settings: Final = get_dynamic_logging_metadata(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config)
-        if settings and settings.callback_vars:
-            for item in settings.callback_vars.items():
-                validate_no_callback_env_reference(item[0], item[1], source="key/team callback metadata")
-    except Exception:  # noqa: BLE001 - a broken logging config must never fail the passthrough request
-        verbose_proxy_logger.exception(
-            "%s: failed to resolve team logging callbacks, continuing without them",
-            route_description,
-        )
-        return with_org_s3_logging(None, user_api_key_dict)
-    return settings
-
-
 def resolve_team_callback_wiring(
     user_api_key_dict: UserAPIKeyAuth,
     proxy_config: "ProxyConfig",
@@ -1254,7 +1234,19 @@ def resolve_team_callback_wiring(
     branch skips AddTeamCallback validation, and Logging.__init__ would
     otherwise reject the vars mid-request.
     """
-    callback_settings_obj: Final = _passthrough_callback_settings(user_api_key_dict, proxy_config, route_description)
+    try:
+        callback_settings_obj: Final = get_dynamic_logging_metadata(
+            user_api_key_dict=user_api_key_dict, proxy_config=proxy_config
+        )
+        if callback_settings_obj and callback_settings_obj.callback_vars:
+            for item in callback_settings_obj.callback_vars.items():
+                validate_no_callback_env_reference(item[0], item[1], source="key/team callback metadata")
+    except Exception:  # noqa: BLE001 - a broken logging config must never fail the passthrough request
+        verbose_proxy_logger.exception(
+            "%s: failed to resolve team logging callbacks, continuing without them",
+            route_description,
+        )
+        return TeamCallbackWiring()
     if callback_settings_obj is None:
         return TeamCallbackWiring()
     callback_vars: Final = callback_settings_obj.callback_vars
@@ -1264,7 +1256,8 @@ def resolve_team_callback_wiring(
         None
         if not callback_vars
         else {
-            **stamped_callback_vars(callback_vars),
+            **callback_vars,
+            TRUSTED_CALLBACK_VARS_FIELD: callback_vars,
             "metadata": {},
             "model_info": {},
         }

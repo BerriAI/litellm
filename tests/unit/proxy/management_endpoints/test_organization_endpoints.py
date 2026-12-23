@@ -1176,7 +1176,11 @@ async def test_v2_serializes_model_max_budget_on_budget_write(monkeypatch):
 
 
 async def _run_legacy_update_organization(
-    monkeypatch: pytest.MonkeyPatch, *, body: dict[str, object], existing_budget_id: str
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    body: dict[str, object],
+    existing_budget_id: str,
+    existing_metadata: Mapping[str, object] = MappingProxyType({}),
 ) -> AsyncMock:
     from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.management_endpoints import organization_endpoints
@@ -1188,7 +1192,7 @@ async def _run_legacy_update_organization(
 
     existing_org = MagicMock()
     existing_org.budget_id = existing_budget_id
-    existing_org.metadata = {}
+    existing_org.metadata = dict(existing_metadata)
     mock_prisma_client.db.litellm_organizationtable.find_unique = AsyncMock(return_value=existing_org)
     mock_prisma_client.db.litellm_organizationtable.update = AsyncMock(return_value=MagicMock())
     mock_prisma_client.db.litellm_budgettable.update = AsyncMock()
@@ -2789,7 +2793,63 @@ def test_org_logging_names_the_field_it_refuses_without_its_value(callback_vars:
         },
     ],
 )
-def test_org_metadata_without_a_problem_is_accepted(metadata: dict[str, object] | None) -> None:
-    from litellm.proxy.management_endpoints.organization_endpoints import _org_logging_error
+@pytest.mark.asyncio
+async def test_org_metadata_without_a_problem_is_saved(
+    monkeypatch: pytest.MonkeyPatch, metadata: dict[str, object] | None
+) -> None:
+    prisma: Final = await _run_update_organization_v2(
+        monkeypatch, body={"metadata": metadata}, existing_budget_id="budget-1", existing_metadata={"stale": "value"}
+    )
+    write: Final = prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]
+    assert json.loads(write["metadata"]) == (metadata or {})
 
-    assert _org_logging_error(metadata) is None
+
+async def _save_org_metadata(
+    monkeypatch: pytest.MonkeyPatch, route: str, stored: dict[str, object], sent: dict[str, object]
+) -> AsyncMock:
+    if route == "v2":
+        return await _run_update_organization_v2(
+            monkeypatch, body={"metadata": sent}, existing_budget_id="budget-1", existing_metadata=stored
+        )
+    return await _run_legacy_update_organization(
+        monkeypatch,
+        body={"organization_id": "org-1", "metadata": sent},
+        existing_budget_id="budget-1",
+        existing_metadata=stored,
+    )
+
+
+_ORG_S3_ENTRY: Final = {"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "org-logs"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["legacy", "v2"])
+@pytest.mark.parametrize(
+    "logging",
+    [{"level": "debug"}, "splunk", ["splunk"], [{"callback_name": "langfuse"}], [_ORG_S3_ENTRY, _ORG_S3_ENTRY]],
+    ids=["object", "text", "list-of-text", "other-callback", "two-entries"],
+)
+async def test_an_org_that_kept_its_own_data_under_logging_can_still_save_its_metadata(
+    monkeypatch: pytest.MonkeyPatch, route: str, logging: object
+) -> None:
+    sent: Final = {"cost_center": "cc-2", "logging": logging}
+    prisma: Final = await _save_org_metadata(
+        monkeypatch, route, stored={"cost_center": "cc-1", "logging": logging}, sent=sent
+    )
+    write: Final = prisma.db.litellm_organizationtable.update.await_args.kwargs["data"]
+    assert json.loads(write["metadata"]) == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route, status_code", [("legacy", 400), ("v2", 422)])
+@pytest.mark.parametrize("stored", [{}, {"logging": {"level": "debug"}}, {"logging": [_ORG_S3_ENTRY]}])
+@pytest.mark.parametrize("logging", [{"level": "info"}, [_ORG_S3_ENTRY, _ORG_S3_ENTRY]], ids=["object", "two-entries"])
+async def test_a_new_org_logging_value_must_be_one_s3_entry(
+    monkeypatch: pytest.MonkeyPatch, route: str, status_code: int, stored: dict[str, object], logging: object
+) -> None:
+    from litellm.proxy import proxy_server
+
+    with pytest.raises(HTTPException) as refused:
+        await _save_org_metadata(monkeypatch, route, stored=stored, sent={"logging": logging})
+    assert refused.value.status_code == status_code
+    proxy_server.prisma_client.db.litellm_organizationtable.update.assert_not_awaited()
