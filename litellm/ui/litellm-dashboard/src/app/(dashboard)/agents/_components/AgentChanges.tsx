@@ -1,17 +1,18 @@
-import { History, Inbox } from "lucide-react";
+import { History, Inbox, Plus } from "lucide-react";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ChangeList } from "./ChangeList";
+import { ChangeProposal } from "./ChangeProposal";
 import { ChangeReview } from "./ChangeReview";
-import type { AgentName, TeamName } from "./changeRequests";
+import type { AgentName, ChangeDetail, TeamName } from "./changeRequests";
 
 const statuses = ["proposed", "deployed", "rejected", "withdrawn", "all"] as const;
 
 const params = {
-  changes: parseAsStringLiteral(["queue", "history"] as const),
+  changes: parseAsStringLiteral(["queue", "history", "propose"] as const),
   changeId: parseAsString,
   historyAgent: parseAsString,
   changeStatus: parseAsStringLiteral(statuses),
@@ -20,16 +21,19 @@ const params = {
 type AgentChangesProps = {
   /** A full admin reviews everyone's changes and can restore versions. Anyone else sees their own. */
   admin: boolean;
+  userId: string;
   agents: readonly AgentName[];
   /** Names for the teams on screen; a team that is not listed shows its ID. */
   teams?: readonly TeamName[];
   onDeployed: (agentId: string) => void;
 };
 
-export default function AgentChanges({ admin, agents, teams, onDeployed }: AgentChangesProps) {
+export default function AgentChanges({ admin, userId, agents, teams, onDeployed }: AgentChangesProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const [{ changes, changeId, changeStatus, historyAgent }, update] = useQueryStates(params);
   const [returnTo, setReturnTo] = useState<string>();
+  const [earlier, setEarlier] = useState<ChangeDetail>();
+  const proposing = changes === "propose";
   const history = admin && changes === "history";
   const status = changeStatus ?? (admin ? "proposed" : "all");
   const open = (id: string) => void update({ changeId: id });
@@ -41,20 +45,36 @@ export default function AgentChanges({ admin, agents, teams, onDeployed }: Agent
     setReturnTo(from);
     void update({ changeId: null });
   };
+  const propose = (from?: ChangeDetail) => {
+    setEarlier(from);
+    void update({ changes: "propose", changeId: null });
+  };
+  const sent = (id: string) => void update({ changes: "queue", changeId: id });
+  const listTitle = admin ? t("queue") : t("mine");
+  const listHint = admin ? t("queueHint") : t("mineHint");
   const list = { focusId: returnTo, onSelect: open };
   return (
     <>
       <Button variant="outline" onClick={() => show("queue")}>
         <Inbox />
-        {admin ? t("queue") : t("mine")}
+        {listTitle}
       </Button>
-      <Dialog open={changes !== null} onOpenChange={(next) => !next && void update(null)}>
+      <Button variant="outline" onClick={() => propose()}>
+        <Plus />
+        {t("propose")}
+      </Button>
+      <Dialog
+        open={changes !== null}
+        onOpenChange={(next) => !next && void update(null)}
+        disablePointerDismissal={proposing}
+      >
         <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-auto p-4 sm:max-w-2xl sm:p-6">
           <DialogHeader className="min-w-0 pr-8">
-            <DialogTitle>{admin ? t("queue") : t("mine")}</DialogTitle>
-            <DialogDescription>{admin ? t("queueHint") : t("mineHint")}</DialogDescription>
+            <DialogTitle>{proposing ? t("propose") : listTitle}</DialogTitle>
+            <DialogDescription>{proposing ? t("proposeHint") : listHint}</DialogDescription>
           </DialogHeader>
-          {changeId ? (
+          {proposing && <ChangeProposal userId={userId} earlier={earlier} onSent={sent} />}
+          {!proposing && changeId && (
             <>
               <Button autoFocus variant="link" className="w-fit px-0" onClick={() => back(changeId)}>
                 {t("back")}
@@ -67,9 +87,11 @@ export default function AgentChanges({ admin, agents, teams, onDeployed }: Agent
                 teams={teams}
                 onOpen={open}
                 onAgentChanged={onDeployed}
+                onEdit={propose}
               />
             </>
-          ) : (
+          )}
+          {!proposing && !changeId && (
             <div className="grid min-w-0 gap-3">
               {admin && (
                 <div className="flex gap-2">
