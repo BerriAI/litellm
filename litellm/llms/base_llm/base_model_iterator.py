@@ -1,5 +1,5 @@
 from abc import abstractmethod
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -86,6 +86,12 @@ class _StreamedChoice(BaseModel):
 class _StreamedChunk(BaseModel):
     model_config = ConfigDict(frozen=True)
     choices: tuple[_StreamedChoice, ...] | None = None
+
+
+@runtime_checkable
+class ReportsStreamCacheHit(Protocol):
+    @property
+    def streamed_from_cache(self) -> bool: ...
 
 
 class UpstreamAbortError(BaseLLMException):

@@ -9,9 +9,9 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import Future, wait
-from itertools import accumulate, chain
+from itertools import accumulate, chain, count
 from pathlib import Path
 from typing import Final
 from unittest.mock import MagicMock
@@ -39,7 +39,7 @@ from litellm.litellm_core_utils.token_counter import (
     offload_token_count,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
-from litellm.types.llms.openai import AllMessageValues
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
 from tests.large_text import text
 from tests.unit.litellm_core_utils.event_loop_lag import (
     assert_loop_stayed_free,
@@ -544,6 +544,105 @@ def test_token_counter_skips_non_mapping_tools():
     )
 
     assert mixed_tokens == valid_tokens
+
+
+class _OneTokenPerCharacter:
+    def __init__(self) -> None:
+        self.counted_texts: tuple[str, ...] = ()
+
+    def encode_batch_fast(self, texts: list[str]) -> list[list[int]]:
+        self.counted_texts = (*self.counted_texts, *texts)
+        return [[0] * len(text) for text in texts]
+
+
+def test_token_counter_formats_required_and_optional_tool_properties_at_every_depth() -> None:
+    tool: Final[ChatCompletionToolParam] = {
+        "type": "function",
+        "function": {
+            "name": "plan_trip",
+            "description": "Plan a trip",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "Destination city"},
+                    "units": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                    "nights": {"type": "integer"},
+                    "stops": {"type": "array", "items": {"type": "string"}},
+                    "traveler": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}, "age": {"type": "number"}},
+                        "required": ["name"],
+                    },
+                },
+                "required": ["city", ["units"], "stops", {"traveler": True}],
+            },
+        },
+    }
+    tokenizer: Final = _OneTokenPerCharacter()
+
+    counted: Final = token_counter_new(
+        model="",
+        custom_tokenizer={"type": "huggingface_tokenizer", "tokenizer": tokenizer},
+        messages=[{"role": "user", "content": "Plan it."}],
+        tools=[tool],
+    )
+
+    assert (counted, tokenizer.counted_texts) == (
+        274,
+        (
+            "user",
+            "Plan it.",
+            "namespace functions {\n"
+            "\n"
+            "// Plan a trip\n"
+            "type plan_trip = (_: {\n"
+            "// Destination city\n"
+            "city: string,\n"
+            'units?: "celsius" | "fahrenheit",\n'
+            "nights?: number,\n"
+            "stops: string[],\n"
+            "traveler?: {\n"
+            "  name: string,\n"
+            "  age?: number,\n"
+            "},\n"
+            "}) => any;\n"
+            "\n"
+            "} // namespace functions",
+        ),
+    )
+
+
+def _property_keys_counting_comparisons(names: Sequence[str], comparisons: Iterator[int]) -> tuple[str, ...]:
+    class _CountingKey(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            _ = next(comparisons)
+            return str.__eq__(self, other)
+
+    return tuple(map(_CountingKey, names))
+
+
+def test_token_counter_compares_each_required_tool_property_a_bounded_number_of_times() -> None:
+    names: Final = tuple(f"field_{index}" for index in range(500))
+    comparisons: Final = count()
+    keys: Final = _property_keys_counting_comparisons(names, comparisons)
+    tool: Final[ChatCompletionToolParam] = {
+        "type": "function",
+        "function": {
+            "name": "wide_form",
+            "parameters": {
+                "type": "object",
+                "properties": dict.fromkeys(keys, {"type": "string"}),
+                "required": list(names),
+            },
+        },
+    }
+
+    _ = token_counter_new(model="gpt-4o", messages=[{"role": "user", "content": "Fill it."}], tools=[tool])
+
+    compared: Final = next(comparisons)
+    assert compared <= 2 * len(names), f"{compared} key comparisons for {len(names)} required properties"
 
 
 class NeedsToleranceUpdateError(Exception):

@@ -4,6 +4,8 @@ import os
 IGNORE_FUNCTIONS = [
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
+    "partial_usage_recorder",  # one call per stream wrapper on the response, each built around an older stream.
+    "stream_served_from_cache",  # one call per stream wrapper on the response, each built around an older stream.
     "_without_path",  # depth is len(loc) of a ResponseAPIUsage validation error, at most its three nesting levels.
     "_format_type",
     "remove_additional_properties",

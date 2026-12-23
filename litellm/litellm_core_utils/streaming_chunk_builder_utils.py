@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 from litellm.types.llms.openai import (
     ChatCompletionAssistantContentValue,
     ChatCompletionAudioDelta,
+    ChatCompletionToolParam,
 )
 from litellm.types.utils import (
     CacheCreationTokenDetails,
@@ -243,6 +244,17 @@ def apply_grounding_request_counts(
         return prompt_tokens_details
     counted: Final = prompt_tokens_details if prompt_tokens_details is not None else PromptTokensDetailsWrapper()
     return counted.model_copy(update=updates)
+
+
+def _count_prompt_tokens(
+    count: Callable[[Sequence[ChatCompletionToolParam]], int], tools: Sequence[ChatCompletionToolParam]
+) -> int:
+    if tools:
+        try:
+            return count(tools)
+        except (KeyError, AttributeError, TypeError, ValueError):
+            print_verbose("token_counter could not count the request's tools, counting the messages only")
+    return count(())
 
 
 class ChunkProcessor:
@@ -1094,6 +1106,7 @@ class ChunkProcessor:
         messages: Sequence | None = None,
         reasoning_tokens: int | None = None,
         count_prompt_tokens: Callable[[], int] | None = None,
+        tools: Sequence[ChatCompletionToolParam] = (),
     ) -> Usage:
         """
         Calculate usage for the given chunks.
@@ -1121,7 +1134,14 @@ class ChunkProcessor:
             returned_usage.prompt_tokens = (
                 prompt_tokens
                 if prompt_tokens is not None
-                else (count_prompt_tokens() if count_prompt_tokens else token_counter(model=model, messages=messages))
+                else (
+                    count_prompt_tokens()
+                    if count_prompt_tokens
+                    else _count_prompt_tokens(
+                        lambda tool_list: token_counter(model=model, messages=messages, tools=list(tool_list) or None),
+                        tools,
+                    )
+                )
             )
         except Exception:  # don't allow this failing to block a complete streaming response from being returned
             print_verbose("token_counter failed, assuming prompt tokens is 0")
@@ -1430,6 +1450,7 @@ def stream_chunk_builder(
     end_time=None,
     logging_obj: Optional["Logging"] = None,
     count_prompt_tokens: Callable[[], int] | None = None,
+    tools: Sequence[ChatCompletionToolParam] = (),
 ) -> ModelResponse | TextCompletionResponse | None:
     try:
         if chunks is None:
@@ -1484,6 +1505,7 @@ def stream_chunk_builder(
                 messages=messages,
                 reasoning_tokens=0,
                 count_prompt_tokens=count_prompt_tokens,
+                tools=tools,
             )
             setattr(response, "usage", usage)
 
@@ -1671,6 +1693,7 @@ def stream_chunk_builder(
             messages=messages,
             reasoning_tokens=reasoning_tokens,
             count_prompt_tokens=count_prompt_tokens,
+            tools=tools,
         )
 
         setattr(response, "usage", usage)
