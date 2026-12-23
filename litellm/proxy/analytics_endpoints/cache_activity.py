@@ -102,7 +102,11 @@ CACHE_ACTIVITY_SQL: Final = """
                 OR sl."team_id" IN (SELECT jsonb_array_elements_text($8::jsonb)))
     ) scoped_logs
     GROUP BY GROUPING SETS ((call_type), (call_type, error_code, error_class), (key_alias), (model))
-    ORDER BY grouping_id, matched_requests DESC, key_alias, model
+    ORDER BY
+        grouping_id,
+        CASE WHEN GROUPING(key_alias, model) = 3 THEN COUNT(*) FILTER (WHERE matches) END DESC,
+        key_alias,
+        model
 """
 
 
