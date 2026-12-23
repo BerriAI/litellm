@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import binascii
+import datetime
 import itertools
 import json
 import logging
@@ -33,6 +34,7 @@ from litellm.llms.bedrock.chat.inference_profile_pricing import (
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock_mantle.common_utils import BedrockMantleAuthError
 from litellm.types.utils import CredentialItem
+from litellm.utils import Rules, function_setup
 from tests.test_litellm_rust.messages.data import MESSAGES, MESSAGES_EVENTS, MESSAGES_RESPONSE, RATE_LIMITED
 from tests.test_litellm_rust.support.isolation import rebound
 from tests.test_litellm_rust.support.recording_server import (
@@ -988,6 +990,68 @@ async def test_bedrock_invoke_profile_lookups_for_many_aws_sessions_never_run_mo
 
     assert stalled_lookups == INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT
     assert_served_natively(server, count=len(tokens) + 1)
+
+
+_FALLBACK_MODEL: Final = "anthropic.claude-haiku-4-5-20251001-v1:0"
+
+
+def _proxy_logger(**asked: object) -> object:
+    started: Final = datetime.datetime.now()
+    return function_setup("aanthropic_messages", Rules(), started, litellm_call_id=str(uuid.uuid4()), **asked)[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lookup_answers", (True, False), ids=("looked-up-profile-then-model-id", "model-id-then-unpriced-profile")
+)
+async def test_bedrock_invoke_fallback_sharing_the_proxys_logger_costs_what_its_own_deployment_costs(
+    server: RecordingServer, lookup_answers: bool
+) -> None:
+    billing: Final = _Billing()
+    asked: Final[dict[str, object]] = {"model": "profile", "messages": list(MESSAGES), "max_tokens": 64}
+
+    with (
+        recording_service() as control_plane,
+        rebound(litellm, "callbacks", [billing]),
+        _lookups_wait_for_their_release(),
+    ):
+        control_plane.expected_requests = None
+        control_plane.default_response = (
+            _profile_running(_PROFILE_MODEL)
+            if lookup_answers
+            else ResponseSpec(body={"message": "not authorized"}, status=403)
+        )
+        profile: Final = {
+            "model": f"bedrock/invoke/anthropic/{_fresh_profile_arn()}",
+            "aws_bedrock_control_plane_endpoint": control_plane.base_url,
+        }
+        by_model_id: Final = {
+            "model": f"bedrock/invoke/anthropic/my-claude-{uuid.uuid4().hex}",
+            "model_id": _FALLBACK_MODEL,
+        }
+        failing, fallback = (profile, by_model_id) if lookup_answers else (by_model_id, profile)
+        await _answer(server, False, **failing)
+        await billing.wait_for(1)
+        await _answer(server, False, **fallback)
+        await billing.wait_for(2)
+        if lookup_answers:
+            await _until(lambda: _settled(profile["model"], profile))
+        server.enqueue(ResponseSpec(body=RATE_LIMITED, status=429))
+        router: Final = litellm.Router(
+            model_list=[
+                {"model_name": "profile", "litellm_params": {"api_base": server.base_url, **AWS, **failing}},
+                {"model_name": "fallback", "litellm_params": {"api_base": server.base_url, **AWS, **fallback}},
+            ],
+            fallbacks=[{"profile": ["fallback"]}],
+            num_retries=0,
+        )
+        await router.aanthropic_messages(**asked, litellm_logging_obj=_proxy_logger(**asked))
+        await billing.wait_for(3)
+
+    alone, routed = (float(str(billed["response_cost"])) for billed in billing.billed[1:])
+    assert math.isclose(routed, alone), f"the fallback cost {routed}, while its deployment alone costs {alone}"
+    assert [sent.path for sent in server.requests[2:]] == [sent.path for sent in server.requests[:2]]
+    assert_served_natively(server, count=4)
 
 
 _ROW_RATES: Final = {"input_cost_per_token": 1e-03, "output_cost_per_token": 2e-03}

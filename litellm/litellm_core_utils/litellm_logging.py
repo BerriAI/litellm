@@ -1430,6 +1430,8 @@ class Logging(LiteLLMLoggingBaseClass):
     custom_model_info: ModelInfo | None = None
     prices_set_by_request: bool = False
     price_region: str | None = None
+    _invoked_model_id: str | None = None
+    _looked_up_base_model: str | None = None
     a2a_agent_billing: A2AAgentBilling | None = None
     a2a_agent_cost_per_query: object = None
     a2a_agent_id: str | None = None
@@ -3731,9 +3733,22 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def set_per_call_pricing(self, custom_model_info: ModelInfo | None, prices_set_by_request: bool) -> None:
         """Price this call from its own full price entry instead of ``litellm.model_cost``. A route that applies request
-        prices also says whether the request sent any, since that price beats the provider's total."""
+        prices also says whether the request sent any, since that price beats the provider's total. A retry or fallback
+        reuses the proxy's logger, so this also drops the model an earlier attempt's profile lookup or ``model_id``
+        priced it as."""
         self.custom_model_info = custom_model_info
         self.prices_set_by_request = prices_set_by_request
+        self._forget_attempt_priced_models()
+
+    def _forget_attempt_priced_models(self) -> None:
+        invoked: Final = self._invoked_model_id
+        looked_up: Final = self._looked_up_base_model
+        self._invoked_model_id = None
+        self._looked_up_base_model = None
+        if invoked is not None and self.model_call_details.get("model_id") == invoked:
+            _ = self.model_call_details.pop("model_id")
+        if looked_up is not None and self._litellm_params_view.get("base_model") == looked_up:
+            self._set_base_model(None)
 
     def set_price_region(self, region: str | None) -> None:
         self.price_region = region
@@ -3744,9 +3759,14 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
     def price_as_invoked_model(self, model_id: str) -> None:
+        self._invoked_model_id = model_id
         self.model_call_details["model_id"] = model_id
 
     def price_as_base_model(self, base_model: str) -> None:
+        self._looked_up_base_model = base_model
+        self._set_base_model(base_model)
+
+    def _set_base_model(self, base_model: str | None) -> None:
         own: Final = self._litellm_params_view
         logged: Final[object] = self.model_call_details.get("litellm_params")
         if isinstance(own, dict):
