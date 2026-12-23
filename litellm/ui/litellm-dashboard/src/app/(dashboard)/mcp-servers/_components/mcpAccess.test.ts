@@ -40,11 +40,24 @@ describe("mcpPageAccess", () => {
     ["mcp.toolset.write", "canWriteToolsets"],
     ["mcp.logs.read", "canViewActivity"],
   ])("lets %s open only %s", (permission, action) => {
-    expect(mcpPageAccess("Internal User", [permission])).toEqual({ ...NOTHING, [action]: true });
+    expect(mcpPageAccess("Internal User", [permission], { rolesEnabled: true })).toEqual({
+      ...NOTHING,
+      [action]: true,
+    });
+  });
+
+  it.each([
+    ["Admin", false, true],
+    ["Admin", true, true],
+    ["org_admin", false, true],
+    ["Internal User", false, false],
+    ["Internal Viewer", true, false],
+  ])("with roles off lets %s (view only: %s) add a server: %s", (role, isViewOnly, canAddServer) => {
+    expect(mcpPageAccess(role, [], { isViewOnly }).canAddServer).toBe(canAddServer);
   });
 
   it("keeps the admin viewer's read access and limits creation to the delegated form", () => {
-    const viewer = mcpPageAccess("Admin", ["mcp.server.create"], true);
+    const viewer = mcpPageAccess("Admin", ["mcp.server.create"], { isViewOnly: true, rolesEnabled: true });
     expect(viewer.canReadServers).toBe(true);
     expect(viewer.canAddServer).toBe(true);
     expect(groupsForNewServer(viewer).has("proxy_admin")).toBe(false);
@@ -66,6 +79,24 @@ describe("editableGroups", () => {
     [["mcp.server.read", "mcp.server.config.read"], []],
   ])("turns %j into %j", (permissions, groups) => {
     expect([...editableGroups(false, permissions)]).toEqual(groups);
+  });
+
+  it.each([
+    ["a machine-to-machine OAuth server", { auth_type: "oauth2", oauth2_flow: "client_credentials" }, false],
+    ["a server that signs in with the gateway's AWS identity", { auth_type: "aws_sigv4" }, false],
+    ["a server that runs a program on the gateway", { transport: "stdio" }, false],
+    ["a remote server with a bearer token", { transport: "http", auth_type: "bearer_token" }, true],
+    ["an interactive OAuth server", { transport: "sse", auth_type: "oauth2", oauth2_flow: "authorization_code" }, true],
+  ])("answers for %s whether a role may edit its connection settings", (_, server, expected) => {
+    const every = [
+      ...["mcp.server.limits.update", "mcp.server.metadata.update", "mcp.server.connection.update"],
+      ...["mcp.server.read", "mcp.server.config.read"],
+    ];
+    const groups = editableGroups(false, every, server);
+    expect(groups.has("connection")).toBe(expected);
+    expect(groups.has("limits")).toBe(true);
+    expect(groups.has("metadata")).toBe(true);
+    expect(editableGroups(true, [], server)).toBe(EVERY_GROUP);
   });
 
   it("keeps some settings for a proxy admin whatever a role holds", () => {
@@ -110,6 +141,11 @@ describe("canDecideSubmission", () => {
     ["a rejected one", { ...pending, approval_status: "rejected" as const }, false],
   ])("answers a reviewer about %s", (_, server, expected) => {
     expect(canDecideSubmission(server, reviewer, "bob")).toBe(expected);
+  });
+
+  it("offers a reviewer no decision before their own user id is known", () => {
+    expect(canDecideSubmission(pending, reviewer, null)).toBe(false);
+    expect(canDecideSubmission(pending, { isFullAdmin: true, canDecideSubmissions: true }, null)).toBe(true);
   });
 
   it("leaves a proxy admin every decision and a reader none", () => {

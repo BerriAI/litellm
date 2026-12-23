@@ -1055,6 +1055,11 @@ PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO: Final = frozenset(
 
 PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({"ollama", "ollama_chat", "lemonade"})
 FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS: Final = 60
+RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS: Final = 2.0
+RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS: Final = 1.0
+RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS: Final = 32
+RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE: Final = 1024
+MODEL_INFO_CACHE_SIZE: Final = get_env_int("MODEL_INFO_CACHE_SIZE", 8192)
 
 SUBSCRIPTION_BACKED_PROVIDERS: Final = frozenset({"chatgpt"})
 PROVIDERS_WHOSE_ROW_DESCRIBES_AN_UNPREFIXED_BASE_MODEL: Final = frozenset({"github_copilot"})
@@ -1362,6 +1367,7 @@ openai_compatible_providers: Final[list[str]] = [
     "wally",
     "huawei_maas",
     "lyceum",
+    "coreweave",
 ]
 
 OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS: Final = frozenset({"openai"} | frozenset(openai_compatible_providers))
@@ -1865,6 +1871,7 @@ SYSTEM_TAG_PREFIXES: Final = ("litellm:", "LITELLM_AI_TOOL:")
 ROUTING_REQUEST_TAGS_METADATA_KEY: Final = "_routing_request_tags"
 BAGGAGE_MAPPED_TAGS_METADATA_KEY: Final = "_baggage_mapped_tags"
 VECTOR_STORE_CALLER_METADATA_KWARG: Final = "litellm_vector_store_caller_metadata"
+GOOGLE_DECISIONS_REQUEST_KWARG: Final = "litellm_google_decisions_request"
 ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: Final = "_litellm_router_usage_counted_tokens"
 USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY: Final = "_litellm_usage_based_routing_counted_tokens"
 INTERNAL_CALL_ORIGIN_METADATA_KEY: Final = "internal_call_origin"
@@ -2070,6 +2077,7 @@ CP_RETURN_TO_COOKIE_PREFIX: Final = "return_to.v1."
 CLI_SSO_SESSION_CACHE_KEY_PREFIX: Final = "cli_sso_session"
 CLI_SSO_SESSION_TTL_SECONDS: Final = 600
 CLI_SESSION_KEY_PREFIX: Final = "cli-session"
+JWT_SESSION_KEY_PREFIX: Final = "jwt-session"
 # Support both CLI_JWT_EXPIRATION_HOURS and LITELLM_CLI_JWT_EXPIRATION_HOURS for backwards compatibility
 CLI_JWT_EXPIRATION_HOURS: Final = get_env_int(
     "CLI_JWT_EXPIRATION_HOURS", get_env_int("LITELLM_CLI_JWT_EXPIRATION_HOURS", 24)

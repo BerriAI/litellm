@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.utils import ModelResponse, ModelResponseStream, TextCompletionResponse
+from litellm.types.utils import EmbeddingResponse, ModelResponse, ModelResponseStream, TextCompletionResponse
 
 SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 
@@ -132,6 +132,8 @@ def _chat_dict_texts(response: dict[str, object]) -> ServedTexts | None:
 def served_output_texts(response: object) -> ServedTexts | None:
     if isinstance(response, ModelResponse):
         return _chat_texts(response)
+    if isinstance(response, EmbeddingResponse):
+        return None
     mapping: Final = _as_json_object(response)
     if mapping is None:
         return None

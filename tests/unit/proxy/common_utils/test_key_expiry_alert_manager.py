@@ -4,6 +4,7 @@ import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -499,9 +500,28 @@ async def test_a_general_settings_edit_applies_without_a_restart(monkeypatch: py
     assert windows == (timedelta(days=7), timedelta(days=3))
 
 
-def test_startup_expiry_setup_failure_returns_none_instead_of_raising(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_startup_expiry_setup_failure_is_logged_as_an_error_instead_of_raising(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     from litellm.proxy.proxy_server import ProxyStartupEvent
 
     _email_enabled_proxy(monkeypatch, {})
     monkeypatch.setitem(sys.modules, "litellm_enterprise.enterprise_callbacks.send_emails.base_email", None)
-    assert ProxyStartupEvent._build_key_expiry_alert_manager() is None
+    with caplog.at_level("DEBUG"):
+        assert ProxyStartupEvent._build_key_expiry_alert_manager() is None
+    assert [record.levelname for record in caplog.records if "key expiry alert" in record.getMessage()] == ["ERROR"]
+
+
+def test_startup_without_the_enterprise_package_skips_expiry_alerts_at_debug(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+
+    _email_enabled_proxy(monkeypatch, {})
+    for name in tuple(sys.modules):
+        if name.partition(".")[0] == "litellm_enterprise":
+            monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path if not Path(entry, "litellm_enterprise").is_dir()])
+    with caplog.at_level("DEBUG"):
+        assert ProxyStartupEvent._build_key_expiry_alert_manager() is None
+    assert [record.levelname for record in caplog.records if "key expiry alert" in record.getMessage()] == ["DEBUG"]

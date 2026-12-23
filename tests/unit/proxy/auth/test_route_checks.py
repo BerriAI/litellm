@@ -3496,6 +3496,7 @@ def test_org_admin_of_multiple_orgs_can_operate_on_both():
 from litellm.proxy.auth.auth_checks_organization import (
     add_team_org_context_to_request_body,
 )
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 
 @pytest.mark.asyncio
@@ -5499,6 +5500,7 @@ def _internal_user_check(route: str, method: str, role: LitellmUserRoles = Litel
         ("GET", "/credentials/user_connections"),
         ("POST", "/credentials/x/user_connection/start"),
         ("POST", "/credentials/x/user_connection/poll"),
+        ("POST", "/credentials/x/user_connection/claude_code"),
         ("DELETE", "/credentials/x/user_connection"),
         ("DELETE", "/credentials/a/b/user_connection"),
     ],
@@ -5514,6 +5516,7 @@ def test_internal_user_credential_connection_routes_allowed(method: str, route: 
         ("GET", "/credentials/by_name/x/user_connection"),
         ("PATCH", "/credentials/x/user_connection/start"),
         ("GET", "/credentials/x/user_connection/poll"),
+        ("GET", "/credentials/x/user_connection/claude_code"),
         ("DELETE", "/credentials/user_connections"),
         ("PATCH", "/credentials/user_connections"),
     ],
@@ -5531,6 +5534,7 @@ def test_internal_user_credential_connection_route_collisions_denied(method: str
         ("GET", "/credentials/user_connections"),
         ("POST", "/credentials/x/user_connection/start"),
         ("POST", "/credentials/x/user_connection/poll"),
+        ("POST", "/credentials/x/user_connection/claude_code"),
         ("DELETE", "/credentials/x/user_connection"),
     ],
 )
@@ -5542,6 +5546,7 @@ def test_view_only_user_denied_credential_connection_routes(method: str, route: 
 _SELF_SCOPED_CREDENTIAL_WRITES = (
     ("POST", "/credentials/x/user_connection/start"),
     ("POST", "/credentials/x/user_connection/poll"),
+    ("POST", "/credentials/x/user_connection/claude_code"),
     ("DELETE", "/credentials/x/user_connection"),
     ("POST", "/v1/mcp/server/oauth/srv-1/register"),
     ("POST", "/v1/mcp/server/srv-1/oauth-user-credential"),
@@ -5596,6 +5601,7 @@ def test_user_connection_route_registration_order_wins_over_generic_credential_r
     for method, path, expected in (
         ("DELETE", "/credentials/foo/user_connection", credential_endpoints.delete_user_connection),
         ("POST", "/credentials/foo/user_connection/start", credential_endpoints.start_user_connection),
+        ("POST", "/credentials/foo/user_connection/claude_code", credential_endpoints.claude_code_connection),
     ):
         scope = {"type": "http", "method": method, "path": path}
         match = next(
@@ -5752,11 +5758,11 @@ def test_internal_users_can_discover_plugins_for_add_model_but_viewers_cannot() 
 
 
 @pytest.mark.parametrize("action", ["decide", "withdraw"])
-@pytest.mark.parametrize("switch", ["true", "false"])
+@pytest.mark.parametrize("switch", [True, False])
 def test_a_viewer_learns_nothing_about_a_change_it_cannot_decide(
-    monkeypatch: pytest.MonkeyPatch, action: str, switch: str
+    monkeypatch: pytest.MonkeyPatch, action: str, switch: bool
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", switch)
+    switch_change_requests(monkeypatch, switch)
     with pytest.raises((HTTPException, ProxyException)) as refused:
         RouteChecks._check_proxy_admin_viewer_access(
             route=f"/v1/change_requests/any-id/{action}",
@@ -5764,7 +5770,7 @@ def test_a_viewer_learns_nothing_about_a_change_it_cannot_decide(
             request_data={},
             request=Request({"type": "http", "method": "POST", "path": "/", "headers": []}),
         )
-    if switch == "true":
+    if switch:
         assert isinstance(refused.value, ProxyException)
         assert (refused.value.code, refused.value.param) == ("404", "change_request")
     else:  # as for any other write a viewer may not make
@@ -5772,13 +5778,16 @@ def test_a_viewer_learns_nothing_about_a_change_it_cannot_decide(
         assert refused.value.status_code == 403
 
 
-@pytest.mark.parametrize("action", ["decide", "withdraw"])
-@pytest.mark.parametrize("switch", ["true", "false"])
+@pytest.mark.parametrize(
+    "route",
+    ["/v1/change_requests/any-id/decide", "/v1/change_requests/any-id/withdraw", "/v1/agents/any-id/rollback"],
+    ids=["decide", "withdraw", "rollback"],
+)
+@pytest.mark.parametrize("switch", [True, False])
 def test_an_internal_viewer_learns_nothing_about_a_change_it_cannot_decide(
-    monkeypatch: pytest.MonkeyPatch, action: str, switch: str
+    monkeypatch: pytest.MonkeyPatch, route: str, switch: bool
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", switch)
-    route: Final = f"/v1/change_requests/any-id/{action}"
+    switch_change_requests(monkeypatch, switch)
 
     def check() -> None:
         RouteChecks.non_proxy_admin_allowed_routes_check(
@@ -5790,7 +5799,7 @@ def test_an_internal_viewer_learns_nothing_about_a_change_it_cannot_decide(
             request_data={},
         )
 
-    if switch == "false":
+    if not switch:
         check()
         return
     with pytest.raises(ProxyException) as refused:

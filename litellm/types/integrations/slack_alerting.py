@@ -227,8 +227,8 @@ class AlertType(str, Enum):
 
 
 class AgentChangeAlertType(str, Enum):
-    """Alerts for agent change requests. Not members of AlertType while the feature is unreleased, because every
-    member of that enum is listed in the API's published schema."""
+    """Alerts for agent change requests. Not members of AlertType, because the settings APIs take these only while
+    change requests are on."""
 
     agent_change_proposed = "agent_change_proposed"
     agent_change_decided = "agent_change_decided"
@@ -413,6 +413,7 @@ class WebhookEvent(CallInfo):
     ]
     event_message: str  # human-readable description of event
     event_group: Litellm_EntityType
+    invited_by_proxy_admin: str | None = Field(default=None, exclude=True, repr=False)
 
 
 class InvitationNew(LiteLLMPydanticObjectBase):
