@@ -103,3 +103,7 @@ def test_budget_list_pages_shared_budgets_and_never_lists_the_rules_one_entity_o
         assert sorted(budget_id for budget_id in listed if run in budget_id) == shared, listed
         assert [row["budget_id"] for row in page["budgets"] if run in row["budget_id"]] == shared, page
         assert (page["total"], page["page"], page["page_size"]) == (len(listed), 1, 500), page
+        dashboard: Final = gateway.request("GET", f"/management/v1/budgets?q={run}", None)
+        assert dashboard.status_code == 200, dashboard.text
+        assert sorted(row["budget_id"] for row in dashboard.json()["data"]) == shared, dashboard.text
+        assert dashboard.json()["meta"]["total_count"] == len(shared), dashboard.text

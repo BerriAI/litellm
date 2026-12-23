@@ -17,4 +17,5 @@ export const nextModes = (migration: AppliedBudgetsMigration): AppliedBudgetsMod
   return migration.phase === "done" ? ["on", "off"] : [];
 };
 
-export const isMigrating = (migration: AppliedBudgetsMigration): boolean => migration.phase !== "done";
+export const isMigrating = (migration: AppliedBudgetsMigration): boolean =>
+  migration.phase !== "done" || migration.workers_not_caught_up > 0;

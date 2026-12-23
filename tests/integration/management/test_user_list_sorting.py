@@ -5,7 +5,7 @@ from uuid import uuid4
 import pytest
 
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
-from tests.integration._support.client import Gateway, Scenario
+from tests.integration._support.client import Gateway, Scenario, object_value
 from tests.integration._support.database import write_rows
 
 
@@ -268,3 +268,18 @@ def test_computed_user_sorts_preserve_org_admin_scope(
         for org in orgs:
             write_rows('DELETE FROM "LiteLLM_OrganizationMembership" WHERE organization_id = %s', (org,))
             write_rows('DELETE FROM "LiteLLM_OrganizationTable" WHERE organization_id = %s', (org,))
+
+
+def test_user_info_reports_the_same_period_spend_as_the_user_list(gateway: Gateway, scenario: Scenario) -> None:
+    user_id: Final = scenario.user(user_role="internal_user", max_budget=100)
+    write_rows('UPDATE "LiteLLM_UserTable" SET spend = 3 WHERE user_id = %s', (user_id,))
+    write_rows(
+        """UPDATE "LiteLLM_AppliedBudget" SET spend = 4 WHERE entity_type = 'user' AND entity_id = %s""", (user_id,)
+    )
+
+    listed: Final = gateway.get("/user/list", {"user_ids": user_id})["users"]
+    info: Final = object_value(gateway.get("/user/info", {"user_id": user_id})["user_info"])
+    v2: Final = gateway.get("/v2/user/info", {"user_id": user_id})
+
+    assert [user["spend"] for user in listed] in ([3.0], [7.0]), listed
+    assert (info["spend"], v2["spend"]) == (listed[0]["spend"], listed[0]["spend"]), (info, v2)

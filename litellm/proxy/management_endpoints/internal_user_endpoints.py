@@ -35,8 +35,13 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy._types import *
+from litellm.proxy.applied_budgets.entities import USER
 from litellm.proxy.applied_budgets.limits import apply_user_limits
-from litellm.proxy.applied_budgets.spend import flush_decides_destination, user_period_spend
+from litellm.proxy.applied_budgets.spend import (
+    flush_decides_destination,
+    rows_with_period_spend,
+    user_period_spend,
+)
 from litellm.proxy.auth.auth_checks import (
     escape_ilike,
     evict_budget_windows_absent_marker,
@@ -1169,6 +1174,10 @@ async def user_info(
         user_info = None
         if user_id is not None:
             user_info = await _get_user_info_row(prisma_client, user_id)
+            if user_info is not None:
+                user_info = (
+                    await rows_with_period_spend(prisma_client.db, USER, [user_info], lambda user: user.user_id)
+                )[0]
 
         if user_info is None:
             raise HTTPException(
@@ -1379,6 +1388,7 @@ async def user_info_v2(
             )
 
         user_dump: Final = user_row.model_dump()
+        user_dump["spend"] = (await user_period_spend(prisma_client.db, [user_id])).get(user_id, user_row.spend)
         user_data: Final = require_get(user_dump)
         row_user_id: Final = user_data.get("user_id", user_id)
         row_user_key: Final = None if row_user_id is None else f"{row_user_id}"

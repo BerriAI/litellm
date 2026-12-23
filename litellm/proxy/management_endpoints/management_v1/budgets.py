@@ -105,6 +105,13 @@ _BUDGET_DURATION_SECONDS: Final = f"""(
 )"""
 
 
+_SHARED_RULES: Final = "NOT starts_with(budget_id, 'applied-own:') AND NOT starts_with(budget_id, 'applied-window:')"
+
+
+def _shared_rules(clauses: str) -> str:
+    return f" WHERE {_SHARED_RULES}" + (f" AND {clauses}" if clauses else "")
+
+
 @dataclass(frozen=True, slots=True)
 class PrismaBudgetListExecutor:
     """The database half of the budgets list. Every caller-supplied value is bound to a
@@ -114,7 +121,7 @@ class PrismaBudgetListExecutor:
 
     async def count(self, where: tuple[Predicate, ...]) -> int:
         clauses, params = where_sql(where)
-        sql: Final = f"SELECT COUNT(*) AS count FROM {BUDGET_TABLE}" + (f" WHERE {clauses}" if clauses else "")
+        sql: Final = f"SELECT COUNT(*) AS count FROM {BUDGET_TABLE}" + _shared_rules(clauses)
         counted: Final = _ROW_COUNTS.validate_python(await query_raw_rows(self.prisma_client.db, sql, *params))
         return counted[0].count if counted else 0
 
@@ -128,7 +135,7 @@ class PrismaBudgetListExecutor:
         ).replace('"budget_duration"', _BUDGET_DURATION_SECONDS)
         sql: Final = (
             f"SELECT {SELECTED_COLUMNS} FROM {BUDGET_TABLE}"
-            + (f" WHERE {clauses}" if clauses else "")
+            + _shared_rules(clauses)
             + f" ORDER BY {ordering}"
             + f" LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
         )

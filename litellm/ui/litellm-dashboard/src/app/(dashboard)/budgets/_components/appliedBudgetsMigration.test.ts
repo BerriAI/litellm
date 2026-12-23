@@ -21,7 +21,11 @@ describe("nextModes", () => {
 });
 
 describe("isMigrating", () => {
-  it("is true until the job reports done", () => {
-    expect([isMigrating(migration("on", "moving_spend")), isMigrating(migration("on", "done"))]).toEqual([true, false]);
+  it.each([
+    ["moving_spend", 0, true],
+    ["done", 2, true],
+    ["done", 0, false],
+  ] as const)("while %s with %i workers behind is %s", (phase, behind, expected) => {
+    expect(isMigrating({ ...migration("on", phase), workers_not_caught_up: behind })).toBe(expected);
   });
 });
