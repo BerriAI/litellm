@@ -1367,6 +1367,49 @@ async def test_an_opaque_bearer_token_is_never_stored_in_a_delivery(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rust", [False, True], ids=["python", "rust"])
+async def test_queued_request_detail_respects_the_policy_at_flush(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, rust: bool,
+) -> None:
+    from litellm.accounting.worker import flush_accounting_deliveries
+    from litellm.proxy.db.native_database import ServiceLoggingEvents
+    from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
+    from litellm.proxy.utils import update_spend_logs_job
+    from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase
+
+    async with _ledger_client(parity_database, monkeypatch) as client:
+        writer = DBSpendUpdateWriter()
+        native = None
+        if rust:
+            native = await RustDatabase.connect(
+                ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: None),
+                await DatabaseEndpoint.resolve(parity_database, 1),
+                None,
+            )
+        try:
+            if native is not None:
+                await install_rust_spend_log_writer(client, native, {"use_spend_logs_ledger": True})
+            await _record_call(writer, "queued-before-toggle")
+            monkeypatch.setattr(proxy_server, "disable_spend_logs", True)
+
+            await update_spend_logs_job(
+                prisma_client=client, db_writer_client=None, proxy_logging_obj=proxy_server.proxy_logging_obj,
+            )
+            await flush_accounting_deliveries(writer, client, proxy_server.proxy_logging_obj)
+
+            assert _key_spend(parity_database) == (0.25,)
+            with psycopg.connect(parity_database) as connection:
+                assert connection.execute(
+                    'SELECT request_id, state::text FROM "LiteLLM_SpendLogDelivery"'
+                ).fetchall() == [("queued-before-toggle", "applied")]
+                assert connection.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLogs"').fetchone() == (0,)
+        finally:
+            if native is not None:
+                await uninstall_rust_spend_log_writer(client)
+                await native.close()
+
+
+@pytest.mark.asyncio
 async def test_an_evicted_spend_log_still_charges_its_request(parity_database: str, monkeypatch: pytest.MonkeyPatch):
     from litellm.proxy.utils import enqueue_spend_logs
 
@@ -1963,3 +2006,24 @@ async def test_customer_budget_reset_is_not_undone_by_an_organization_alias_load
     finally:
         release.set()
         await client.db.disconnect()
+
+
+@pytest.mark.parametrize("ledger_enabled", [False, True])
+@pytest.mark.asyncio
+async def test_spend_flush_drains_deliveries_stored_by_this_process_even_after_disabling_the_ledger(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, ledger_enabled: bool
+):
+    from litellm.proxy.utils import ProxyUpdateSpend
+
+    writer: Final = DBSpendUpdateWriter()
+    async with _ledger_client(parity_database, monkeypatch) as client:
+        await _record_call(writer, "queued-before-flag-change")
+        await ProxyUpdateSpend.update_spend_logs(
+            0, client, None, proxy_server.proxy_logging_obj, _wire(client.spend_log_transactions)
+        )
+        monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": ledger_enabled})
+        await writer.db_update_spend_transaction_handler(client, 0, proxy_server.proxy_logging_obj)
+    with psycopg.connect(parity_database) as connection:
+        deliveries: Final = connection.execute('SELECT state::text FROM "LiteLLM_SpendLogDelivery"').fetchall()
+    assert deliveries == [("applied",)]
+    assert _key_spend(parity_database) == (0.25,)

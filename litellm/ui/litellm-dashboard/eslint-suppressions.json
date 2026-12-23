@@ -581,7 +581,7 @@
       "count": 1
     },
     "local/no-complex-jsx-arrow": {
-      "count": 3
+      "count": 2
     },
     "no-nested-ternary": {
       "count": 1
@@ -809,7 +809,7 @@
       "count": 1
     },
     "local/no-complex-jsx-arrow": {
-      "count": 3
+      "count": 2
     },
     "max-lines": {
       "count": 1
@@ -1156,11 +1156,6 @@
       "count": 1
     }
   },
-  "src/components/AIHub/forms/MakeAgentPublicForm.tsx": {
-    "react-hooks/set-state-in-effect": {
-      "count": 1
-    }
-  },
   "src/components/AIHub/forms/MakeMCPPublicForm.tsx": {
     "react-hooks/set-state-in-effect": {
       "count": 1
@@ -1183,11 +1178,6 @@
   },
   "src/components/GuardrailsMonitor/LogViewer.tsx": {
     "no-nested-ternary": {
-      "count": 1
-    }
-  },
-  "src/components/ModelInfoEditForm.tsx": {
-    "max-lines": {
       "count": 1
     }
   },
@@ -1399,9 +1389,6 @@
   "src/components/alerting/dynamic_form.tsx": {
     "local/filename-pascal-case": {
       "count": 1
-    },
-    "no-nested-ternary": {
-      "count": 1
     }
   },
   "src/components/bulk_create_users_button.tsx": {
@@ -1430,11 +1417,6 @@
       "count": 4
     }
   },
-  "src/components/chat/MCPConnectPicker.tsx": {
-    "no-nested-ternary": {
-      "count": 1
-    }
-  },
   "src/components/chat/MCPCredentialsTab.tsx": {
     "no-nested-ternary": {
       "count": 1
@@ -1447,11 +1429,6 @@
   },
   "src/components/chat_ui/mode_endpoint_mapping.tsx": {
     "local/filename-pascal-case": {
-      "count": 1
-    }
-  },
-  "src/components/claude_code_plugins/MakeSkillPublicForm.tsx": {
-    "react-hooks/set-state-in-effect": {
       "count": 1
     }
   },
@@ -1550,9 +1527,6 @@
   },
   "src/components/email_settings.tsx": {
     "local/filename-pascal-case": {
-      "count": 1
-    },
-    "prefer-const": {
       "count": 1
     }
   },
@@ -1687,7 +1661,7 @@
       "count": 1
     },
     "prefer-const": {
-      "count": 3
+      "count": 2
     },
     "react-hooks/set-state-in-effect": {
       "count": 1

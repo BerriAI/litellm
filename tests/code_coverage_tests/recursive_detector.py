@@ -8,10 +8,14 @@ NON_SDK_SOURCE_DIRS: Final = frozenset(
 )
 
 IGNORE_FUNCTIONS = [
+    "_with_turns_before_missed_lookups",  # DEFAULT_MAX_RECURSE_DEPTH bound, and each call grows the path it has read.
     "_with_original_numbers",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values keep the guardrail's decoded JSON.
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
+    "_with_setting",  # depth is len(path), a literal tuple of at most four keys in zoom_ai's _ZOOM_SETTINGS.
     "check_opaque_inference_controls",  # DEFAULT_MAX_RECURSE_DEPTH bound, rejects unchecked nesting with HTTP 403.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
+    "_without_path",  # depth is len(loc) of a ResponseAPIUsage validation error, at most its three nesting levels.
+    "_usage_keeping_valid_fields",  # each call drops at least one key the usage mapping holds, so it ends once valid.
     "_ids_to_walk",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
     "_level_holds_large_str",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
     "_compact_actor_value",
@@ -43,15 +47,20 @@ IGNORE_FUNCTIONS = [
     "_node_blocks",  # bedrock tool call arguments, bounded by MAX_STRUCTURED_CONTENT_SCAN_DEPTH.
     "_json_text_with_masks",  # walks a tree _node_blocks already admitted within the depth bound.
     "_value_with_masks",  # walks a tree _node_blocks already admitted within the depth bound.
+    "_extract_media_nodes",  # max depth set (_MAX_DEPTH, 10).
     "remove_json_schema_refs",  # max depth set.,
-    "_convert_schema_types",  # max depth set.,
+    "_convert_schema_types_within",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH) and anyOf merge growth capped.
+    "_narrowed_schema",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH).
     "_fix_enum_empty_strings",  # max depth set.,
     "get_access_token",  # max depth set.,
     "_redact_base64",  # max depth set.
     "_contains_vision_content",  # max depth set.
     "_read_all_bytes",  # max depth set.
     "_fix_enum_types",  # max depth set.
+    "_without_credential_fields",  # DEFAULT_MAX_RECURSE_DEPTH bound, drops the containers past it from the span.
+    "_without_nul",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values reach CrowdStrike AIDR unchanged.
     "_pin_scalar_consts",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); leaves the subtree past the cap untouched.
+    "_replace_boolean_subschemas",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); leaves the subtree past the cap untouched.
     "_collect_argument_paths",  # max depth set.
     "_split_text",  # max depth set.
     "_mask_sequence",  # max depth set.
@@ -60,8 +69,10 @@ IGNORE_FUNCTIONS = [
     "contains_encrypted_marker",  # max depth set.
     "_rotate_guardrail_row",  # bounded by attempts_left.
     "_responses_dropping_refused_fields",  # bounded by _REFUSED_FIELDS, each retry drops a field it sent.
+    "initialize_callbacks_on_proxy",  # recurses once, retrying a non-list value as a one-item list.
     "_delete_nested_value_custom",  # max depth set (bounded by number of path segments).
     "_filter_exceptions_from_params",  # max depth set (default 20) to prevent infinite recursion.
+    "_without_null_schema_keywords",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values pass through unchanged.
     "__getattr__",  # lazy loading pattern in litellm/__init__.py with proper caching to prevent infinite recursion.
     "_validate_inheritance_chain",  # max depth set (default 100) to prevent infinite recursion in policy inheritance validation.
     "_basic_json_schema_validate",  # max depth set.
@@ -96,6 +107,7 @@ IGNORE_FUNCTIONS = [
     "_flatten_form_data_field",  # bounded by the nesting depth of the already-parsed request body (a finite JSON tree, no cycles possible).
     "_json_safe",  # max depth set (_MAX_DEPTH) plus a seen-ids cycle guard for self-referential input.
     "_redact_agent_params_tree",  # max depth set (default 10), same shape as _redact_sensitive_litellm_params.
+    "_stored_unless_changed",  # DEFAULT_MAX_RECURSE_DEPTH bound, mirrors get_masked_values on the guardrail write side.
     "_restore_redacted_nested_value",  # max depth set (default 10), mirrors _redact_agent_params_tree on the write side.
     "_unqualified",  # bounded by the qualifier depth of a static TypedDict annotation (Annotated, Required/NotRequired, ReadOnly around one type, no cycles possible).
     "_render_json",  # bounded by the nesting depth of a pydantic-validated JsonValue from the operator's config (a finite JSON tree, no cycles possible).
@@ -117,8 +129,15 @@ IGNORE_FUNCTIONS = [
     "_gemini_wire_value",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns the subtree as plain JSON at the cap.
     "_cause_chain",  # openai common_utils: max depth set (_LONGEST_CAUSE_CHAIN links of __cause__ / __context__).
     "_context_chain",  # router_rust core: max depth set (_LONGEST_CONTEXT_CHAIN links of __context__).
-    "_schema_rejection",  # cohere v2 response_format schema check: max depth set (_SCHEMA_DEPTH_CHECKED); returns a rejection at the cap.
+    "_checked_schema_nodes",  # cohere v2 schema checks: max depth set (_SCHEMA_DEPTH_CHECKED); stops walking at the cap.
+    "_data_holds_ref",  # cohere v2 schema inlining: max depth set (_SCHEMA_DEPTH_CHECKED); counts as holding a $ref past the cap.
     "_without_token_data",  # guardrail fingerprint: max depth set (DEFAULT_MAX_RECURSE_DEPTH); hashes the subtree as is at the cap.
+    "_nests_deeper_than",  # vertex batch json_schema depth check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
+    "_schema_json_bytes",  # vertex batch json_schema filler size: walks a filler copied from a schema _nests_deeper_than already capped.
+    "_holds_schema_lists",  # vertex batch json_schema union check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
+    "_filler_skeleton",  # vertex batch json_schema filler: copies part of a schema _nests_deeper_than already capped at DEFAULT_MAX_RECURSE_DEPTH.
+    "_fits_schema",  # bedrock json_schema answer check: max depth set (DEFAULT_MAX_RECURSE_DEPTH calls), plus levels, a step budget and a seen-$ref cycle guard; fits at each cap.
+    "_frozen",  # agent_snapshot: max depth set (MAX_NESTING_DEPTH=128); fails closed by raising ValueError at the cap.
 ]
 
 
@@ -146,13 +165,8 @@ class RecursiveFunctionFinder(ast.NodeVisitor):
             return True
 
         # Case 2: Method call with self (e.g., self.my_func())
-        if isinstance(call_node.func, ast.Attribute) and isinstance(
-            call_node.func.value, ast.Name
-        ):
-            return (
-                call_node.func.value.id == "self"
-                and call_node.func.attr == func_node.name
-            )
+        if isinstance(call_node.func, ast.Attribute) and isinstance(call_node.func.value, ast.Name):
+            return call_node.func.value.id == "self" and call_node.func.attr == func_node.name
 
         return False
 
@@ -189,9 +203,7 @@ if __name__ == "__main__":
     # this is used in the CI/CD pipeline to prevent recursive functions from being merged
 
     directory_path = "./litellm"
-    recursive_functions, ignored_recursive_functions = (
-        find_recursive_functions_in_directory(directory_path)
-    )
+    recursive_functions, ignored_recursive_functions = find_recursive_functions_in_directory(directory_path)
     print("UNIGNORED RECURSIVE FUNCTIONS: ", recursive_functions)
     print("IGNORED RECURSIVE FUNCTIONS: ", ignored_recursive_functions)
 

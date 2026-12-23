@@ -360,8 +360,9 @@ def test_a_malformed_choice_is_refused_before_any_request(
     "tool_choice",
     [_EMPTY_ALLOWED_TOOLS, {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "mcp", "name": ["get_time"]}]}],
 )
+@pytest.mark.parametrize("flag", ["drop_params", "best_effort"])
 def test_a_malformed_choice_under_drop_params_runs_the_loop_as_if_never_sent(
-    tool_choice: dict[str, object], respx_mock: respx.MockRouter
+    flag: str, tool_choice: dict[str, object], respx_mock: respx.MockRouter
 ) -> None:
     respx_mock.post(OPENAI_CHAT_COMPLETIONS_URL).mock(
         side_effect=[
@@ -381,8 +382,8 @@ def test_a_malformed_choice_under_drop_params_runs_the_loop_as_if_never_sent(
         tools=WEATHER_TOOLS,
         execute_tool=execute,
         tool_choice=tool_choice,
-        drop_params=True,
-        api_key="sk-test",
+        api_key="<API_KEY>",
+        **{flag: True},
     )
 
     assert (answer, executed) == ("done", ["get_time"])
@@ -882,6 +883,6 @@ def test_responses_bridge_replays_commentary_reasoning_and_tool_call_in_order(re
         {
             "type": "function_call_output",
             "call_id": "call_weather_paris",
-            "output": [{"type": "input_text", "text": '{"temp": "72F"}'}],
+            "output": '{"temp": "72F"}',
         },
     ]

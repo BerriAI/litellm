@@ -26,11 +26,15 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 )
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
-    responses_reasoning_items_from_thinking_blocks,
+    responses_input_items_from_thinking_blocks,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
+    ANTHROPIC_DEFAULT_EFFORT,
+    is_hosted_clock_tool,
+    persistent_reasoning_item,
+    persistent_reasoning_items,
     reasoning_effort_from_thinking,
-    reasoning_effort_within_thinking_budget,
+    requested_reasoning_effort_or,
 )
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_parts
@@ -52,6 +56,7 @@ from litellm.llms.anthropic.messages.utils import (
     json_copy_or_original,
     openai_strict_json_schema,
     prompt_cache_key_from_user_id,
+    reject_malformed_anthropic_tool_choice,
     requested_reasoning_summary,
 )
 from litellm.llms.base_llm.base_utils import as_json_object
@@ -359,6 +364,26 @@ def _output_item_mapping(item: object) -> Mapping[str, object]:
     return as_str_mapping(item) or MappingProxyType({})
 
 
+def _persistent_run_before(
+    output_items: Sequence[Mapping[str, object]], position: int
+) -> tuple[Mapping[str, object], ...]:
+    breaks: Final = (index for index in range(position) if persistent_reasoning_item(output_items[index]) is None)
+    start: Final = max(breaks, default=-1) + 1
+    return persistent_reasoning_items(output_items[start:position])
+
+
+def _persistent_run_without_reasoning(
+    output_items: Sequence[Mapping[str, object]], position: int
+) -> tuple[Mapping[str, object], ...]:
+    following: Final = output_items[position + 1 : position + 2]
+    run_goes_on: Final = any(
+        item.get("type") == "reasoning" or persistent_reasoning_item(item) is not None for item in following
+    )
+    if run_goes_on or persistent_reasoning_item(output_items[position]) is None:
+        return ()
+    return _persistent_run_before(output_items, position + 1)
+
+
 def _tool_input(arguments: object) -> object:
     try:
         return _DECODED_JSON.validate_python(json.loads(str(arguments or "{}")))
@@ -471,6 +496,10 @@ class ToolSearchReplay:
                 if name in self.loadable
             ],
         }
+
+
+def _default_request_effort(deployment_effort: str | None, unset_effort: str) -> str | None:
+    return unset_effort if deployment_effort is None else requested_reasoning_effort_or(None, deployment_effort)
 
 
 class LiteLLMAnthropicToResponsesAPIAdapter:
@@ -652,6 +681,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         cls,
         summary: Iterable[object],
         encrypted_content: object,
+        carried: Sequence[Mapping[str, object]] = (),
     ) -> dict[str, object] | None:  # mutable-ok: API message payload
         """The one Anthropic block for a Responses reasoning item.
 
@@ -663,14 +693,27 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         text: Final = REASONING_SUMMARY_PART_SEPARATOR.join(
             part_text for part in summary if (part_text := cls._summary_part_text(part))
         )
-        if not isinstance(encrypted_content, str) or not encrypted_content:
-            if not text:
-                return None
-            return AnthropicResponseContentBlockThinking(type="thinking", thinking=text, signature="").model_dump()
-        signature: Final = encrypted_reasoning_signature(encrypted_content)
-        if not text:
-            return AnthropicResponseContentBlockRedactedThinking(type="redacted_thinking", data=signature).model_dump()
-        return AnthropicResponseContentBlockThinking(type="thinking", thinking=text, signature=signature).model_dump()
+        signature: Final = cls.reasoning_signature(encrypted_content, carried)
+        if text:
+            return AnthropicResponseContentBlockThinking(
+                type="thinking", thinking=text, signature=signature
+            ).model_dump()
+        if not signature:
+            return None
+        return AnthropicResponseContentBlockRedactedThinking(type="redacted_thinking", data=signature).model_dump()
+
+    @staticmethod
+    def reasoning_signature(encrypted_content: object, carried: Sequence[Mapping[str, object]]) -> str:
+        encrypted: Final = encrypted_content if isinstance(encrypted_content, str) else ""
+        return encrypted_reasoning_signature(encrypted, carried) if encrypted or carried else ""
+
+    @staticmethod
+    def persistent_reasoning_carrier_block(
+        carried: Sequence[Mapping[str, object]],
+    ) -> dict[str, object]:  # mutable-ok: API message payload
+        return AnthropicResponseContentBlockRedactedThinking(
+            type="redacted_thinking", data=encrypted_reasoning_signature("", carried)
+        ).model_dump()
 
     @staticmethod
     def _assistant_block_group_key(indexed_block: tuple[int, Mapping[str, object]]) -> str:
@@ -706,7 +749,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         first: Final = group[0]
         btype: Final = first.get("type")
         if btype in ("thinking", "redacted_thinking"):
-            replayed: Final = responses_reasoning_items_from_thinking_blocks(group)
+            replayed: Final = responses_input_items_from_thinking_blocks(group)
             return tuple(dict(item) for item in replayed)
         if btype == "tool_use" and tool_search is not None and tool_search.replays(first.get("id")):
             return (tool_search.call_item(first),)
@@ -932,6 +975,8 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
     def _translate_tool_to_responses_api(tool_dict: Mapping[str, object]) -> dict[str, object]:
         if _is_web_search_tool(tool_dict):
             return _web_search_tool(tool_dict)
+        if is_hosted_clock_tool(tool_dict):
+            return {"type": "clock"}
         tool_name: Final = tool_dict.get("name", "")
         # Responses turns strict mode on when `strict` is omitted, silently rewriting
         # `required` to every property. Anthropic tools are non-strict unless asked.
@@ -1036,14 +1081,16 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         tool_choice: AnthropicMessagesToolChoice,
     ) -> str | dict[str, object]:
         """Convert Anthropic tool_choice to Responses API tool_choice."""
-        tc_type: Final = tool_choice.get("type")
-        if tc_type == "any":
-            return "required"
-        elif tc_type == "tool":
-            return {"type": "function", "name": tool_choice.get("name", "")}
-        elif tc_type == "none":
-            return "none"
-        return "auto"
+        reject_malformed_anthropic_tool_choice(tool_choice)
+        match tool_choice["type"]:
+            case "any":
+                return "required"
+            case "tool":
+                return {"type": "function", "name": tool_choice.get("name", "")}
+            case "none":
+                return "none"
+            case "auto":
+                return "auto"
 
     @staticmethod
     def translate_context_management_to_responses_api(
@@ -1077,6 +1124,28 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         return result if result else None
 
     @staticmethod
+    def _takes_deployment_effort(
+        thinking: Mapping[str, object], configured_effort: object, *, between_tool_calls: bool
+    ) -> bool:
+        thinking_type: Final = thinking.get("type")
+        return not configured_effort and (
+            thinking_type == "adaptive" or (thinking_type == "between_tools" and between_tool_calls)
+        )
+
+    @classmethod
+    def withholds_deployment_effort(cls, anthropic_request: Mapping[str, object], default_effort: str | None) -> bool:
+        output_params: Final = as_str_mapping(anthropic_request.get("output_config"))
+        return (
+            default_effort is not None
+            and requested_reasoning_effort_or(None, default_effort) is None
+            and cls._takes_deployment_effort(
+                as_str_mapping(anthropic_request.get("thinking")) or {},
+                output_params.get("effort") if output_params is not None else None,
+                between_tool_calls=is_between_tool_calls(anthropic_request),
+            )
+        )
+
+    @staticmethod
     def _requested_effort(
         thinking: Mapping[str, object],
         configured_effort: object,
@@ -1084,18 +1153,24 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         model: str,
         drop_params: bool,
         between_tool_calls: bool,
+        default_effort: str | None,
+        unset_effort: str,
     ) -> object:
         match thinking.get("type"):
             case "adaptive":
-                return configured_effort or "medium"
+                return configured_effort or _default_request_effort(default_effort, unset_effort)
             case "enabled":
-                return reasoning_effort_within_thinking_budget(
-                    configured_effort, reasoning_effort_from_thinking(thinking, model=model, drop_params=drop_params)
+                return requested_reasoning_effort_or(
+                    reasoning_effort_from_thinking(thinking, model=model, drop_params=drop_params), configured_effort
                 )
             case "disabled":
                 return REASONING_EFFORT_OFF
             case "between_tools":
-                return (configured_effort or "medium") if between_tool_calls else REASONING_EFFORT_OFF
+                return (
+                    (configured_effort or _default_request_effort(default_effort, unset_effort))
+                    if between_tool_calls
+                    else REASONING_EFFORT_OFF
+                )
             case _:
                 return configured_effort or None
 
@@ -1118,6 +1193,8 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         model: str,
         drop_params: bool = True,
         between_tool_calls: bool = False,
+        default_effort: str | None = None,
+        unset_effort: str = ANTHROPIC_DEFAULT_EFFORT,
     ) -> dict[str, object] | None:
         """
         Convert Anthropic thinking and ``output_config.effort`` to the Responses API reasoning param.
@@ -1127,19 +1204,31 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         """
         thinking_params: Final[Mapping[str, object]] = as_str_mapping(thinking) or {}
         output_params: Final = as_str_mapping(output_config)
+        configured_effort: Final = output_params.get("effort") if output_params is not None else None
         effort: Final = cls._requested_effort(
             thinking_params,
-            output_params.get("effort") if output_params is not None else None,
+            configured_effort,
             model=model,
             drop_params=drop_params,
             between_tool_calls=between_tool_calls,
+            default_effort=default_effort,
+            unset_effort=unset_effort,
         )
-        if effort is None:
-            return None
         if effort == REASONING_EFFORT_OFF:
             return {"effort": effort}
-        summary: Final = cls._reasoning_summary(thinking_params, auto_summary_level)
-        return {"effort": effort} if summary is None else {"effort": effort, "summary": summary}
+        if effort is None and not cls._takes_deployment_effort(
+            thinking_params, configured_effort, between_tool_calls=between_tool_calls
+        ):
+            return None
+        fields: Final = {
+            key: value
+            for key, value in (
+                ("effort", effort),
+                ("summary", cls._reasoning_summary(thinking_params, auto_summary_level)),
+            )
+            if value is not None
+        }
+        return fields or None
 
     @classmethod
     def system_blocks_to_instructions(cls, system: object) -> str:
@@ -1164,6 +1253,8 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         drop_params: bool = True,
         preserve_system_instructions: bool = False,
         deferred_tools: DeferredToolsMode = "drop",
+        default_effort: str | None = None,
+        unset_effort: str = ANTHROPIC_DEFAULT_EFFORT,
     ) -> dict[str, object]:
         """
         Translate a full Anthropic /v1/messages request dict to
@@ -1265,6 +1356,8 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             model=model,
             drop_params=drop_params,
             between_tool_calls=is_between_tool_calls(anthropic_request),
+            default_effort=default_effort,
+            unset_effort=unset_effort,
         )
         if reasoning:
             responses_kwargs["reasoning"] = reasoning
@@ -1304,7 +1397,8 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             cast(Iterable[object], response.output)  # cast-ok: output items re-validated per item
         )
 
-        for item in map(_output_item_mapping, response.output):
+        output_items: Final = tuple(map(_output_item_mapping, response.output))
+        for position, item in enumerate(output_items):
             item_type = item.get("type")
             if item_type == "message":
                 for part in filter(None, map(as_str_mapping, iter_items(item.get("content") or ()))):
@@ -1325,9 +1419,12 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                 reasoning_block = self.thinking_block_from_reasoning_item(
                     iter_items(item.get("summary") or item.get("content") or ()),
                     item.get("encrypted_content"),
+                    _persistent_run_before(output_items, position),
                 )
                 if reasoning_block is not None:
                     content.append(reasoning_block)
+            elif carried := _persistent_run_without_reasoning(output_items, position):
+                content.append(self.persistent_reasoning_carrier_block(carried))
             elif item_type == "function_call":
                 content.append(
                     AnthropicResponseContentBlockToolUse.model_validate(

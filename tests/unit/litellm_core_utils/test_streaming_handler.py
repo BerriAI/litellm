@@ -8,13 +8,14 @@ import sys
 import threading
 import time
 from collections import OrderedDict, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain
+from itertools import chain, islice
 from types import CodeType, FrameType, MappingProxyType, TracebackType
-from typing import AsyncIterator, Callable, Final, Iterator, Literal, NoReturn, Optional, cast
+from typing import AsyncIterator, Callable, Final, Iterator, Literal, NoReturn, Optional, Tuple, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import anyio
 import httpx
 import pytest
 import respx
@@ -22,13 +23,14 @@ from openai import AsyncOpenAI, AsyncStream, OpenAI, Stream
 from openai.types.chat import ChatCompletionChunk, ChatCompletionStreamOptionsParam
 from openai.types.completion import Completion
 from pydantic import BaseModel, ConfigDict, TypeAdapter
+
 import litellm
-from litellm import verbose_logger
+from litellm import completion, verbose_logger
 from litellm._logging import session_id_var, trace_id_var
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
-from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend, Logging
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     convert_to_streaming_response,
     convert_to_streaming_response_async,
@@ -58,19 +60,18 @@ from litellm.types.utils import (
     ChatCompletionTokenLogprob,
     ChoiceLogprobs,
     CompletionTokensDetailsWrapper,
+    CostBreakdown,
     Delta,
     GenericStreamingChunk,
     ModelResponse,
     ModelResponseStream,
     PromptTokensDetailsWrapper,
-    StreamingChoices,
     StandardLoggingPayload,
+    StreamingChoices,
     Usage,
 )
 from litellm.utils import ModelResponseListIterator
 from tests.unit.litellm_core_utils.weakly_parked_logger import weakly_parked_logger
-from litellm import completion
-from typing import Tuple
 
 
 @pytest.mark.parametrize("async_stream", [False, True])
@@ -687,6 +688,67 @@ async def test_merged_reasoning_stream_cut_mid_reasoning_fails_instead_of_closin
         await _collect(response, sync_mode)
 
     assert excinfo.value.generated_content == "<think>Still thinking"
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        (_stream_chunk({"content": ""}, "stop"),),
+        (_stream_chunk({"content": "Hi"}), _stream_chunk({"content": ""}, "stop")),
+    ],
+    ids=["no_content_before_finish", "content_before_finish"],
+)
+def test_stream_sends_the_assistant_role_exactly_once(
+    logging_obj: Logging, chunks: tuple[ModelResponseStream, ...]
+) -> None:
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(model_responses=[chunk.model_copy(deep=True) for chunk in chunks]),
+        model="grok-4.20-non-reasoning",
+        logging_obj=logging_obj,
+    )
+
+    emitted: Final = tuple(response)
+
+    assert [chunk.choices[0].delta.role for chunk in emitted if chunk.choices] == ["assistant"] + [None] * (
+        len(chunks) - 1
+    ), emitted
+    assert emitted[-1].choices[0].finish_reason == "stop", emitted
+
+
+def test_finish_chunk_of_another_choice_leaves_the_role_for_the_first_content_chunk(logging_obj: Logging) -> None:
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(choices=[{"index": 1, "delta": {"content": "A"}, "finish_reason": None}]),
+                ModelResponseStream(choices=[{"index": 1, "delta": {"content": ""}, "finish_reason": "stop"}]),
+                ModelResponseStream(choices=[{"index": 0, "delta": {"content": "B"}, "finish_reason": None}]),
+            ]
+        ),
+        model="gpt-4.1-mini",
+        logging_obj=logging_obj,
+    )
+
+    emitted: Final = tuple(response)
+
+    assert [
+        (chunk.choices[0].delta.content, chunk.choices[0].delta.role) for chunk in emitted if chunk.choices
+    ] == [("A", "assistant"), (None, None), ("B", "assistant"), (None, None)], emitted
+
+
+def test_finish_only_stream_keeps_mcp_list_tools_next_to_the_assistant_role(logging_obj: Logging) -> None:
+    mcp_list_tools: Final = [{"name": "get_weather"}]
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(model_responses=[_stream_chunk({"content": ""}, "stop")]),
+        model="grok-4.20-non-reasoning",
+        logging_obj=logging_obj,
+    )
+    response._hidden_params = {"mcp_metadata": {"mcp_list_tools": mcp_list_tools}}
+
+    emitted: Final = tuple(response)
+
+    assert [chunk.choices[0].delta.model_dump(exclude_none=True) for chunk in emitted if chunk.choices] == [
+        {"role": "assistant", "provider_specific_fields": {"mcp_list_tools": mcp_list_tools}}
+    ], emitted
 
 
 def test_strip_sse_data_from_chunk():
@@ -1308,7 +1370,12 @@ async def test_bridged_stream_mid_stream_fallback_error_is_rebuilt_around_the_pr
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("merge_reasoning", [True, False], ids=["merged_into_content", "kept_as_reasoning"])
-async def test_mid_stream_break_after_reasoning_disqualifies_continuation(logging_obj: Logging, merge_reasoning: bool):
+@pytest.mark.parametrize(
+    "leading_delta", [{"reasoning_content": "Let me think"}, {"refusal": "I can't"}], ids=["reasoning", "refusal"]
+)
+async def test_mid_stream_break_after_reasoning_or_refusal_disqualifies_continuation(
+    logging_obj: Logging, merge_reasoning: bool, leading_delta: dict[str, str]
+):
     import httpx
 
     from litellm.exceptions import MidStreamFallbackError
@@ -1317,7 +1384,7 @@ async def test_mid_stream_break_after_reasoning_disqualifies_continuation(loggin
         def __init__(self) -> None:
             self.chunks = iter(
                 (
-                    ModelResponseStream(choices=[{"index": 0, "delta": {"reasoning_content": "Let me think"}}]),
+                    ModelResponseStream(choices=[{"index": 0, "delta": leading_delta}]),
                     ModelResponseStream(choices=[{"index": 0, "delta": {"content": "The answer"}}]),
                 )
             )
@@ -2130,6 +2197,101 @@ async def test_stopped_text_completion_stream_finishes_normally(async_stream: bo
     assert [choice.finish_reason for choice in streamed_choices if choice.finish_reason] == ["stop"]
 
 
+_REFUSAL_PIECES: Final = ("I'm", " sorry", ", but", " I can't", " help", " with", " that", ".")
+_REFUSAL_STREAMS: Final = MappingProxyType(
+    {
+        "refusal_only": (
+            ({"role": "assistant", "content": None, "refusal": ""}, None),
+            *(({"refusal": piece}, None) for piece in _REFUSAL_PIECES),
+            ({}, "stop"),
+        ),
+        "empty_refusal_beside_text": (
+            ({"role": "assistant", "content": "", "refusal": ""}, None),
+            ({"content": "", "refusal": ""}, None),
+            ({"content": "Hi", "refusal": ""}, None),
+            ({"content": "", "refusal": ""}, None),
+            ({}, "stop"),
+        ),
+    }
+)
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("transport", ["sdk", "http_handler"])
+@pytest.mark.parametrize(
+    "stream_name,expected_refusal,expected_content",
+    [("refusal_only", "".join(_REFUSAL_PIECES), ""), ("empty_refusal_beside_text", "", "Hi")],
+)
+async def test_stream_forwards_refusal_text_without_empty_chunks(
+    async_stream: bool,
+    transport: str,
+    stream_name: str,
+    expected_refusal: str,
+    expected_content: str,
+    logging_obj: Logging,
+) -> None:
+    deltas: Final = _REFUSAL_STREAMS[stream_name]
+    body: Final = (
+        "".join(
+            "data: "
+            + json.dumps(
+                {
+                    "id": "chatcmpl-refusal",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "test-model",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+                }
+            )
+            + "\n\n"
+            for delta, finish_reason in deltas
+        )
+        + "data: [DONE]\n\n"
+    )
+    raw_response: Final = httpx.Response(
+        200,
+        content=body,
+        headers={"content-type": "text/event-stream"},
+        request=httpx.Request("POST", "https://provider.example/v1/chat/completions"),
+    )
+    client: Final = AsyncOpenAI(api_key="unused") if async_stream else OpenAI(api_key="unused")
+    stream: Final = (
+        (
+            AsyncStream(cast_to=ChatCompletionChunk, response=raw_response, client=client)
+            if isinstance(client, AsyncOpenAI)
+            else Stream(cast_to=ChatCompletionChunk, response=raw_response, client=client)
+        )
+        if transport == "sdk"
+        else OpenAIChatCompletionStreamingHandler(
+            streaming_response=raw_response.aiter_lines() if async_stream else raw_response.iter_lines(),
+            sync_stream=not async_stream,
+        )
+    )
+    response: Final = CustomStreamWrapper(
+        completion_stream=stream,
+        model="test-model",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai" if transport == "sdk" else "hosted_vllm",
+    )
+
+    try:
+        chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+    finally:
+        if isinstance(client, AsyncOpenAI):
+            await client.close()
+        else:
+            client.close()
+
+    streamed_choices: Final = tuple(itertools.chain.from_iterable(chunk.choices for chunk in chunks))
+    assert "".join(getattr(choice.delta, "refusal", None) or "" for choice in streamed_choices) == expected_refusal
+    assert "".join(choice.delta.content or "" for choice in streamed_choices) == expected_content
+    assert [choice.finish_reason for choice in streamed_choices if choice.finish_reason] == ["stop"]
+    assert all(
+        choice.delta.role or choice.delta.content or getattr(choice.delta, "refusal", None) or choice.finish_reason
+        for choice in streamed_choices
+    )
+
+
 def _token_logprobs(token: str) -> dict[str, object]:
     return {
         "content": [{"token": token, "logprob": -0.5, "bytes": list(token.encode()), "top_logprobs": []}],
@@ -2574,6 +2736,103 @@ async def test_async_streaming_read_timeout_after_first_chunk_surfaces_timeout(
     assert excinfo.value.original_exception.status_code == 408
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("applied_timeout", "silence"),
+    [(35, " for 35s"), (httpx.Timeout(600, read=2.5), " for 2.5s"), (None, "")],
+    ids=["seconds", "httpx_timeout", "not_recorded"],
+)
+async def test_a_stalled_stream_timeout_names_the_deployment_and_the_silence_it_allowed(
+    logging_obj: Logging, applied_timeout: float | httpx.Timeout | None, silence: str
+):
+    async def _one_chunk_then_stall() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(choices=[{"index": 0, "delta": {"content": "hello"}}])
+        raise httpx.ReadTimeout("Timeout on reading data from socket")
+
+    if applied_timeout is not None:
+        logging_obj.record_applied_timeout(applied_timeout)
+    response: Final = CustomStreamWrapper(
+        completion_stream=_one_chunk_then_stall(),
+        model="z-ai/glm-5.3-flash",
+        logging_obj=logging_obj,
+        custom_llm_provider="nvidia_nim",
+    )
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        async for _ in response:
+            pass
+
+    assert str(excinfo.value.original_exception) == (
+        "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Timeout on reading data from socket. "
+        f"The stream from nvidia_nim/z-ai/glm-5.3-flash sent no data{silence}, the longest silence this request "
+        "allows. Raise `stream_timeout` on the model to allow longer pauses between chunks."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transport_error", "explanation"),
+    [
+        (
+            httpx.ReadTimeout("Timeout on reading data from socket"),
+            ". The stream from openai/gpt-5 sent no data for 35s, the longest silence this request allows. "
+            "Raise `stream_timeout` on the model to allow longer pauses between chunks.",
+        ),
+        (httpx.ConnectTimeout("Timeout connecting to the provider"), ""),
+    ],
+    ids=["read_timeout", "connect_timeout"],
+)
+async def test_a_timeout_an_inner_stream_already_mapped_is_explained_only_when_the_stream_stalled(
+    logging_obj: Logging, transport_error: httpx.TimeoutException, explanation: str
+):
+    async def _stall_mapped_by_an_inner_stream() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(choices=[{"index": 0, "delta": {"content": "hello"}}])
+        raise litellm.Timeout(
+            message="APITimeoutError - Request timed out", model="gpt-5", llm_provider="openai"
+        ) from transport_error
+
+    logging_obj.record_applied_timeout(35)
+    response: Final = CustomStreamWrapper(
+        completion_stream=_stall_mapped_by_an_inner_stream(),
+        model="gpt-5",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        async for _ in response:
+            pass
+
+    assert str(excinfo.value.original_exception) == (
+        f"litellm.Timeout: APITimeoutError - Request timed out{explanation}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_stalls_while_it_opens_is_explained_once(logging_obj: Logging):
+    async def _stall_while_opening(client: object) -> NoReturn:
+        raise httpx.ReadTimeout("Timeout on reading data from socket")
+
+    logging_obj.record_applied_timeout(35)
+    response: Final = CustomStreamWrapper(
+        completion_stream=None,
+        model="gemini-2.5-flash",
+        logging_obj=logging_obj,
+        custom_llm_provider="gemini",
+        make_call=_stall_while_opening,
+    )
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        async for _ in response:
+            pass
+
+    assert str(excinfo.value.original_exception) == (
+        "litellm.Timeout: APITimeoutError - Request timed out. Error_str: Timeout on reading data from socket. "
+        "The stream from gemini/gemini-2.5-flash sent no data for 35s, the longest silence this request allows. "
+        "Raise `stream_timeout` on the model to allow longer pauses between chunks."
+    )
+
+
 def _stall_before_the_answer(request: httpx.Request) -> NoReturn:
     raise httpx.ReadTimeout("no answer in time", request=request)
 
@@ -2748,6 +3007,104 @@ def _incomplete_openai_chat_chunk() -> ModelResponseStream:
             )
         ],
     )
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai"])
+@pytest.mark.parametrize(
+    ("upstream_finish_reason", "expected"),
+    [("repetition", "stop"), ("eos", "stop"), ("max_tokens", "length"), ("length", "length")],
+)
+def test_finish_reason_sent_with_the_last_content_delta_reaches_the_caller_as_an_openai_value(
+    logging_obj: Logging, custom_llm_provider: str, upstream_finish_reason: str, expected: str
+) -> None:
+    logging_obj.model_call_details["custom_llm_provider"] = custom_llm_provider
+    last_content_chunk: Final = ModelResponseStream(
+        id="chatcmpl-finish-with-content",
+        created=1742056047,
+        model="qwen",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices.model_construct(
+                index=0, delta=Delta(content=" loop", role="assistant"), finish_reason=upstream_finish_reason
+            )
+        ],
+    )
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter([last_content_chunk]),
+        model="qwen",
+        logging_obj=logging_obj,
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    streamed: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) for chunk in response]
+
+    assert streamed == [(" loop", None), (None, expected)]
+
+
+@pytest.mark.parametrize(
+    ("upstream_finish_reason", "expected"),
+    [("stop", "tool_calls"), ("eos", "tool_calls"), ("repetition", "tool_calls"), ("max_tokens", "length")],
+)
+def test_finish_reason_sent_with_the_last_tool_call_delta_reaches_the_caller_as_an_openai_value(
+    logging_obj: Logging, upstream_finish_reason: str, expected: str
+) -> None:
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    last_tool_call_chunk: Final = ModelResponseStream(
+        id="chatcmpl-finish-with-tool-arguments",
+        created=1742056047,
+        model="qwen",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices.model_construct(
+                index=0,
+                delta=Delta(
+                    role="assistant",
+                    tool_calls=[
+                        {
+                            "index": 0,
+                            "id": "call_echo",
+                            "type": "function",
+                            "function": {"name": "echo", "arguments": '{"text": "ha ha'},
+                        }
+                    ],
+                ),
+                finish_reason=upstream_finish_reason,
+            )
+        ],
+    )
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter([last_tool_call_chunk]),
+        model="qwen",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+    assert [chunk.choices[0].finish_reason for chunk in response] == [None, expected]
+
+
+@pytest.mark.parametrize(
+    ("registered_custom_providers", "expected"),
+    [
+        pytest.param(["my-custom-llm"], "my_reason", id="registered-custom-provider-keeps-its-own-reason"),
+        pytest.param([], "stop", id="built-in-provider-reason-is-mapped"),
+    ],
+)
+def test_finish_reason_sent_with_the_last_generic_text_chunk_is_mapped_unless_a_custom_provider_sent_it(
+    monkeypatch: pytest.MonkeyPatch, registered_custom_providers: list[str], expected: str
+) -> None:
+    monkeypatch.setattr(litellm, "_custom_providers", registered_custom_providers)
+    response: Final = CustomStreamWrapper(
+        completion_stream=iter(
+            [GenericStreamingChunk(text=" loop", is_finished=True, finish_reason="my_reason", usage=None, index=0)]
+        ),
+        model="custom-model",
+        logging_obj=MagicMock(),
+        custom_llm_provider="my-custom-llm",
+    )
+
+    streamed: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) for chunk in response]
+
+    assert streamed == [(" loop", None), (None, expected)]
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["openai", "azure", "hosted_vllm"])
@@ -3856,7 +4213,7 @@ def test_openrouter_streaming_cost_propagates_to_hidden_params():
     )
 
     # Verify the cost calculator would pick this up
-    from litellm.cost_calculator import get_response_cost_from_hidden_params
+    from litellm.cost.entry import get_response_cost_from_hidden_params
 
     provider_cost = get_response_cost_from_hidden_params(
         complete_response._hidden_params
@@ -3866,10 +4223,8 @@ def test_openrouter_streaming_cost_propagates_to_hidden_params():
 
 def test_perplexity_streaming_dict_cost_bills_through_its_own_calculator():
     import litellm
-    from litellm.cost_calculator import (
-        get_response_cost_from_hidden_params,
-        response_cost_calculator,
-    )
+    from litellm.cost.entry import get_response_cost_from_hidden_params
+    from litellm.cost.entry import response_cost_calculator
 
     chunks = [
         ModelResponseStream(
@@ -3935,10 +4290,8 @@ def test_perplexity_streaming_dict_cost_bills_through_its_own_calculator():
 
 def test_openai_compatible_streaming_reported_cost_is_billed_instead_of_the_cost_map():
     import litellm
-    from litellm.cost_calculator import (
-        get_response_cost_from_hidden_params,
-        response_cost_calculator,
-    )
+    from litellm.cost.entry import get_response_cost_from_hidden_params
+    from litellm.cost.entry import response_cost_calculator
 
     model = "openai/streams-cost-in-nanodollars"
     litellm.register_model(
@@ -3972,10 +4325,8 @@ def test_openai_compatible_streaming_reported_cost_is_billed_instead_of_the_cost
 
 def test_xai_streaming_reported_cost_still_takes_the_margin(monkeypatch):
     import litellm
-    from litellm.cost_calculator import (
-        get_response_cost_from_hidden_params,
-        response_cost_calculator,
-    )
+    from litellm.cost.entry import get_response_cost_from_hidden_params
+    from litellm.cost.entry import response_cost_calculator
 
     complete_response = ModelResponse(
         id="chatcmpl-xai",
@@ -5748,6 +6099,91 @@ async def test_cached_response_without_choices_streams_a_single_stop_chunk(
     assert all(choice.delta.content in (None, "") for chunk in chunks for choice in chunk.choices)
 
 
+@pytest.mark.parametrize("opening_chunk_sizes", [(1, 1), (2,)], ids=["separate-chunks", "one-shared-chunk"])
+@pytest.mark.parametrize(
+    ("tool_calling_choices", "expected"),
+    [
+        pytest.param((0, 1), [(0, "tool_calls"), (1, "tool_calls")], id="both-call-tools"),
+        pytest.param((0,), [(0, "tool_calls"), (1, "stop")], id="only-choice-0-calls-tools"),
+        pytest.param((1,), [(0, "stop"), (1, "tool_calls")], id="only-choice-1-calls-tools"),
+    ],
+)
+def test_openai_stream_reports_tool_calls_only_for_a_later_choice_that_called_tools(
+    logging_obj: Logging,
+    opening_chunk_sizes: tuple[int, ...],
+    tool_calling_choices: tuple[int, ...],
+    expected: list[tuple[int, str]],
+) -> None:
+    opening_choices: Final = iter(
+        [
+            {
+                "index": index,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": f"call_{index}",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": "{}"},
+                        }
+                    ],
+                }
+                if index in tool_calling_choices
+                else {"role": "assistant", "content": "Hi"},
+                "finish_reason": None,
+            }
+            for index in (0, 1)
+        ]
+    )
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(_openai_chat_chunk(list(islice(opening_choices, size))) for size in opening_chunk_sizes),
+            *(_openai_chat_chunk([{"index": index, "delta": {}, "finish_reason": "stop"}]) for index in (0, 1)),
+        ),
+    )
+
+    assert sorted(
+        (choice.index, choice.finish_reason)
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.finish_reason
+    ) == expected, emitted
+
+
+@pytest.mark.parametrize("replay_order", [(0, 1), (1, 0)], ids=["zero-then-one", "one-then-zero"])
+def test_cached_stream_with_two_choices_finishes_each_choice_once_with_its_own_reason(
+    logging_obj: Logging, replay_order: tuple[int, int]
+) -> None:
+    cached_reasons: Final = {0: "stop", 1: "length"}
+    emitted: Final = tuple(
+        CustomStreamWrapper(
+            completion_stream=iter(
+                [
+                    ModelResponseStream(
+                        id="chatcmpl-cache-two-choices",
+                        choices=[
+                            StreamingChoices(
+                                index=index, delta=Delta(content="Hi"), finish_reason=cached_reasons[index]
+                            )
+                        ],
+                    )
+                    for index in replay_order
+                ]
+            ),
+            model="test-model",
+            logging_obj=logging_obj,
+            custom_llm_provider="cached_response",
+        )
+    )
+
+    assert sorted(
+        (choice.index, choice.finish_reason)
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.finish_reason
+    ) == [(0, "stop"), (1, "length")], emitted
+
+
 def test_dispatch_vertex_ai_legacy_text_and_finish_reason(
     initialized_custom_stream_wrapper: CustomStreamWrapper,
 ):
@@ -6845,7 +7281,7 @@ async def test_log_stream_failure_bills_the_dropped_attempt_even_after_the_route
     ]
 
     with pytest.raises(MidStreamFallbackError):
-        wrapper._log_stream_failure_and_raise(httpx.ReadError("connection dropped"))
+        await wrapper._log_stream_failure_and_raise(httpx.ReadError("connection dropped"))
     logging_obj.carry_failed_attempt_usage()
     await asyncio.wait_for(recorder.logged.wait(), timeout=10)
 
@@ -6884,7 +7320,8 @@ def _wrapper_with_partial_chunks(
     usage: Optional[Usage] = None,
     model: str = "gpt-4o-mini",
     custom_llm_provider: str = "openai",
-) -> tuple:
+    failure_callbacks: Optional[list[str | Callable[..., object] | CustomLogger]] = None,
+) -> tuple[CustomStreamWrapper, Logging]:
     logging_obj = Logging(
         model=model,
         messages=[{"role": "user", "content": "Tell me a long story"}],
@@ -6893,6 +7330,7 @@ def _wrapper_with_partial_chunks(
         start_time=time.time(),
         litellm_call_id="partial-usage-alias",
         function_id="1245",
+        dynamic_async_failure_callbacks=failure_callbacks,
     )
     logging_obj.model_call_details["custom_llm_provider"] = custom_llm_provider
     logging_obj.optional_params = {}
@@ -6921,6 +7359,338 @@ def _wrapper_with_partial_chunks(
         )
     ]
     return wrapper, logging_obj
+
+
+def _recorded_token_counts(logging_obj: Logging) -> tuple[int, int, int] | None:
+    recorded: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    if not isinstance(recorded, Usage):
+        return None
+    return (recorded.prompt_tokens, recorded.completion_tokens, recorded.total_tokens)
+
+
+@pytest.mark.parametrize("margin", ({}, {"global": {"fixed_amount": 0.001}}))
+@pytest.mark.parametrize("provider", ("openai", "anthropic"))
+def test_interrupted_stream_without_reported_usage_logs_the_usage_a_zero_usage_report_logs_when_counting_disabled(
+    monkeypatch: pytest.MonkeyPatch, margin: dict[str, dict[str, float]], provider: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", margin)
+    unreported, unreported_logging = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini", custom_llm_provider=provider)
+    reported, reported_logging = _wrapper_with_partial_chunks(
+        chunk_model="gpt-4o-mini",
+        usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+        custom_llm_provider=provider,
+    )
+
+    unreported._record_partial_usage_for_failure()
+    reported._record_partial_usage_for_failure()
+
+    logged: Final = tuple(
+        (logging.model_call_details.get("combined_usage_object"), logging.model_call_details.get("response_cost"))
+        for logging in (unreported_logging, reported_logging)
+    )
+    assert all(isinstance(usage, Usage) for usage, _ in logged)
+    assert logged[0] == logged[1]
+
+
+@pytest.mark.parametrize(
+    "expected_tokens",
+    (
+        None,
+        5,
+        0,
+    ),
+)
+@pytest.mark.parametrize("provider", ("openai", "anthropic", "bedrock"))
+def test_interrupted_chat_stream_only_recovers_available_usage_when_counting_is_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    expected_tokens: int | None,
+    provider: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    reported: Final = (
+        Usage(prompt_tokens=0, completion_tokens=expected_tokens, total_tokens=expected_tokens)
+        if expected_tokens is not None
+        else None
+    )
+    wrapper, logging_obj = _wrapper_with_partial_chunks(
+        chunk_model="gpt-4o-mini",
+        usage=reported,
+        custom_llm_provider=provider,
+    )
+
+    wrapper._record_partial_usage_for_failure()
+
+    recovered: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    assert isinstance(recovered, Usage)
+    assert recovered.completion_tokens == (expected_tokens or 0)
+
+
+@pytest.mark.parametrize("has_placeholder", (False, True))
+@pytest.mark.parametrize("disable_counting", (False, True))
+def test_interrupted_chat_preserves_provider_usage_kept_in_chunk_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    has_placeholder: bool,
+    disable_counting: bool,
+) -> None:
+    from litellm.litellm_core_utils.hidden_params import set_hidden_param
+    from litellm.types.utils import UnreportedUsage
+
+    monkeypatch.setattr(litellm, "disable_token_counter", disable_counting)
+    wrapper, logging_obj = _wrapper_with_partial_chunks(
+        chunk_model="gpt-4o-mini",
+        custom_llm_provider="anthropic",
+    )
+    chunk: Final = wrapper.chunks[0]
+    chunk.usage = UnreportedUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0) if has_placeholder else None
+    set_hidden_param(chunk, "usage", Usage(prompt_tokens=4, completion_tokens=6, total_tokens=10))
+
+    wrapper._record_partial_usage_for_failure()
+
+    recovered: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    assert isinstance(recovered, Usage)
+    assert (recovered.prompt_tokens, recovered.completion_tokens, recovered.total_tokens) == (4, 6, 10)
+
+
+@pytest.mark.parametrize(
+    "delta_kwargs",
+    (
+        {"reasoning_content": "step by step"},
+        {"tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}]},
+    ),
+)
+def test_interrupted_chat_skips_rebuild_for_reasoning_and_tool_streams_when_counting_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    delta_kwargs: dict[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    wrapper, logging_obj = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini", custom_llm_provider="openai")
+    wrapper._accumulate_streamed_delta(delta_kwargs)
+    assert wrapper._emitted_disqualifying_content is True
+
+    def fail_builder(*_args: object, **_kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        raise AssertionError("stream_chunk_builder should not run without provider usage")
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", fail_builder)
+    wrapper._record_partial_usage_for_failure()
+
+    assert _recorded_token_counts(logging_obj) == (0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("margin_scope", "expected_cost", "call_type"),
+    (("openai", 0.001, "acompletion"), ("anthropic", 0.0, "aresponses"), ("global", 0.001, "anthropic_messages")),
+)
+def test_interrupted_stream_bills_the_fixed_margin_without_rebuilding_when_counting_disabled(
+    monkeypatch: pytest.MonkeyPatch, margin_scope: str, expected_cost: float, call_type: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", {margin_scope: {"fixed_amount": 0.001}})
+    wrapper, logging_obj = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini", custom_llm_provider="openai")
+    logging_obj.call_type = call_type
+
+    def fail_builder(*_args: object, **_kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        raise AssertionError("stream_chunk_builder should not run without provider usage")
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", fail_builder)
+    wrapper._record_partial_usage_for_failure()
+
+    assert _recorded_token_counts(logging_obj) == (0, 0, 0)
+    assert logging_obj.model_call_details.get("response_cost") == pytest.approx(expected_cost)
+
+
+@pytest.mark.parametrize(
+    ("source", "pricing_entry", "expects_cost"),
+    (
+        ("custom_model_info", {"input_cost_per_second": 0.05}, True),
+        ("custom_model_info", {"input_cost_per_token": 0.001, "input_cost_per_second": 0.05}, False),
+        ("catalog", {"output_cost_per_second": 0.02, "mode": "chat"}, True),
+        ("pricing_provider", {"output_cost_per_second": 0.05, "mode": "chat"}, True),
+        ("character_catalog", {"input_cost_per_character": 0.001, "output_cost_per_character": 0.002, "mode": "chat"}, True),
+    ),
+)
+def test_interrupted_chat_preserves_per_second_model_pricing_when_counting_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    pricing_entry: dict[str, object],
+    expects_cost: bool,
+) -> None:
+    model_name: Final = "per-second-test-model"
+    provider: Final = "vertex_ai" if source == "character_catalog" else "openai"
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    wrapper, logging_obj = _wrapper_with_partial_chunks(
+        chunk_model=model_name,
+        model=model_name,
+        custom_llm_provider=provider,
+    )
+    logging_obj.model_call_details.update(start_time=1.0, end_time=3.0)
+    if source == "custom_model_info":
+        logging_obj.set_per_call_pricing(pricing_entry, False)  # pyright: ignore[reportArgumentType]  # partial test ModelInfo
+        logging_obj.litellm_params = {"metadata": {"model_info": pricing_entry}}
+    elif source == "pricing_provider":
+        monkeypatch.setitem(litellm.model_cost, f"custom_provider/{model_name}", pricing_entry)
+        logging_obj.litellm_params = {"metadata": {"model_info": {"pricing_provider": "custom_provider"}}}
+    elif source == "character_catalog":
+        monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model_name}", pricing_entry)
+    else:
+        monkeypatch.setitem(litellm.model_cost, model_name, pricing_entry)
+
+    wrapper._record_partial_usage_for_failure()
+
+    cost: Final = logging_obj.model_call_details.get("response_cost")
+    if expects_cost:
+        assert isinstance(cost, float) and cost > 0
+    else:
+        assert cost == 0
+
+
+@pytest.mark.parametrize("as_dict_chunk", (False, True))
+def test_interrupted_chat_preserves_citation_search_cost_without_web_search_options(
+    monkeypatch: pytest.MonkeyPatch, as_dict_chunk: bool
+) -> None:
+    model_name: Final = "default-search-test-model"
+    expected_search_cost: Final = 0.025
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", {})
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model_name,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "search_context_cost_per_query": {"search_context_size_medium": expected_search_cost},
+        },
+    )
+    wrapper, logging_obj = _wrapper_with_partial_chunks(
+        chunk_model=model_name,
+        model=model_name,
+        custom_llm_provider="openai",
+    )
+    annotations: Final = [
+        {
+            "type": "url_citation",
+            "url_citation": {"url": "https://example.com", "title": "Example", "start_index": 0, "end_index": 7},
+        }
+    ]
+    if as_dict_chunk:
+        wrapper.chunks = [
+            {
+                "id": "chatcmpl-test",
+                "created": 1,
+                "model": model_name,
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "finish_reason": None, "delta": {"content": "Example", "annotations": annotations}}],
+            }
+        ]
+    else:
+        wrapper.chunks[0].choices[0].delta.annotations = annotations
+
+    wrapper._record_partial_usage_for_failure()
+
+    assert logging_obj.model_call_details.get("response_cost") == pytest.approx(expected_search_cost)
+
+
+def test_interrupted_chat_uses_local_pricing_for_a_catalog_model(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    model: Final = "stream-model-info-test/catalog-model"
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setitem(litellm.model_cost, f"huggingface/{model}", {"litellm_provider": "huggingface", "mode": "chat"})
+    wrapper, logging_obj = _wrapper_with_partial_chunks(
+        chunk_model=model, model=model, custom_llm_provider="huggingface"
+    )
+    remote_config: Final = respx_mock.get(f"https://huggingface.co/{model}/raw/main/config.json").respond(
+        json={"max_position_embeddings": 512}
+    )
+
+    wrapper._record_partial_usage_for_failure()
+
+    assert _recorded_token_counts(logging_obj) == (0, 0, 0)
+    assert not remote_config.called
+
+
+async def test_async_chat_stream_failure_keeps_cold_model_info_http_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    model: Final = "stream-model-info-test/cold-chat"
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", {})
+    wrapper, logging_obj = _wrapper_with_partial_chunks(
+        chunk_model=model, model=model, custom_llm_provider="huggingface"
+    )
+    event_loop_thread: Final = threading.get_ident()
+    fetch_threads: Final = queue.SimpleQueue[int]()
+
+    def fetch_model_config(_request: httpx.Request) -> httpx.Response:
+        fetch_threads.put(threading.get_ident())
+        return httpx.Response(200, json={"max_position_embeddings": 512})
+
+    route: Final = respx_mock.get(f"https://huggingface.co/{model}/raw/main/config.json").mock(
+        side_effect=fetch_model_config
+    )
+
+    async def interrupted_stream() -> AsyncIterator[None]:
+        yield None
+        raise httpx.ReadError("upstream stream closed")
+
+    wrapper.completion_stream = interrupted_stream()
+    with pytest.raises(MidStreamFallbackError):
+        await anext(wrapper)
+    await wrapper.wait_for_failure_logging(timeout=10)
+
+    assert route.called
+    assert fetch_threads.get_nowait() != event_loop_thread
+
+
+async def _cancel_with_task_cancel(dispatch: Callable[[], Awaitable[None]], building: threading.Event) -> None:
+    request: Final = asyncio.create_task(dispatch())
+    assert await asyncio.to_thread(building.wait, 10)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+
+
+async def _cancel_with_cancel_scope(dispatch: Callable[[], Awaitable[None]], building: threading.Event) -> None:
+    async with anyio.create_task_group() as request:
+        request.start_soon(dispatch)
+        assert await asyncio.to_thread(building.wait, 10)
+        request.cancel_scope.cancel()
+
+
+@pytest.mark.parametrize(
+    "cancel_request",
+    (_cancel_with_task_cancel, _cancel_with_cancel_scope),
+    ids=("task-cancel", "anyio-cancel-scope"),
+)
+async def test_client_cancel_during_threaded_partial_usage_logs_the_failure_with_its_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_request: Callable[[Callable[[], Awaitable[None]], threading.Event], Awaitable[None]],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    recorder: Final = _FailureRecorder()
+    wrapper, _logging_obj = _wrapper_with_partial_chunks(
+        chunk_model="gpt-4o-mini",
+        usage=Usage(prompt_tokens=11, completion_tokens=1, total_tokens=12),
+        failure_callbacks=[recorder],
+    )
+    building: Final = threading.Event()
+    build_chunks: Final = litellm.stream_chunk_builder
+
+    def slow_builder(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        building.set()
+        time.sleep(0.3)
+        return build_chunks(*args, **kwargs)
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", slow_builder)
+
+    await cancel_request(
+        lambda: wrapper._dispatch_stream_failure(httpx.ReadError("upstream stream closed"), "traceback"), building
+    )
+    await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+    assert recorder.failures == ((11, 1),)
 
 
 def test_record_partial_usage_for_failure_prices_alias_restamped_chunks_at_real_model():
@@ -9198,6 +9968,37 @@ def test_openai_chunk_creator_dumps_special_delta_attributes_like_other_deltas(
     ]
 
 
+@pytest.mark.parametrize(
+    "special_delta",
+    [
+        pytest.param({"audio": {"id": "audio_1", "data": "AAAA", "transcript": "hi"}}, id="audio"),
+        pytest.param({"images": [{"type": "image_url", "image_url": {"url": "data:,"}, "index": 0}]}, id="images"),
+    ],
+)
+def test_chunk_creator_keeps_provider_specific_fields_on_special_delta_chunks(
+    logging_obj: Logging, special_delta: dict[str, object]
+) -> None:
+    provider_specific_fields: Final = {"thought_signatures": ["image-thought-signature"]}
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter(()),
+        model="gemini-3.1-flash-image-preview",
+        custom_llm_provider="gemini",
+        logging_obj=logging_obj,
+    )
+    chunk: Final = ModelResponseStream(
+        choices=[
+            StreamingChoices(index=0, delta=Delta(provider_specific_fields=provider_specific_fields, **special_delta))
+        ]
+    )
+
+    output: Final = wrapper.chunk_creator(chunk=chunk)
+
+    assert output is not None
+    delta: Final = output.choices[0].delta.model_dump()
+    assert {key: delta[key] for key in special_delta} == special_delta
+    assert delta["provider_specific_fields"] == provider_specific_fields
+
+
 def test_openai_chunk_creator_keeps_custom_tool_name_key_on_later_chunks(
     logging_obj: Logging,
 ) -> None:
@@ -11473,17 +12274,26 @@ def test_chunk_creator_usage_only_chunk_with_dict_usage_keeps_details(
 
 
 @pytest.mark.asyncio
-async def test_a_socket_waits_for_the_success_logging_of_a_stream_it_consumed(monkeypatch):
-    from litellm.integrations.custom_logger import CustomLogger
+async def test_a_socket_waits_for_its_token_limiters_logging_of_a_stream_it_consumed_but_not_for_slower_loggers(
+    monkeypatch,
+):
     from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 
-    logging_may_finish: Final = asyncio.Event()
+    limiter_may_log: Final = asyncio.Event()
+    slow_logger_may_finish: Final = asyncio.Event()
 
     class _SlowLogger(CustomLogger):
         async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-            await logging_may_finish.wait()
+            await slow_logger_may_finish.wait()
 
-    monkeypatch.setattr(litellm, "callbacks", [_SlowLogger()])
+    class _TokenLimiter(CustomLogger):
+        async def reserve_token_limits_for_turn(self, user_api_key_dict, requested_model, turn, history):
+            return None
+
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            await limiter_may_log.wait()
+
+    monkeypatch.setattr(litellm, "callbacks", [_SlowLogger(), _TokenLimiter()])
     with collect_socket_logging() as socket_logging:
         stream: Final = await litellm.acompletion(
             model="gpt-4o-mini",
@@ -11495,11 +12305,12 @@ async def test_a_socket_waits_for_the_success_logging_of_a_stream_it_consumed(mo
             pass
         settled: Final = asyncio.create_task(socket_logging.finished())
         await asyncio.sleep(0.05)
-        waited_for_the_success_logging: Final = not settled.done()
-        logging_may_finish.set()
-        await asyncio.wait_for(settled, timeout=5)
+        waited_for_the_limiter: Final = not settled.done()
+        limiter_may_log.set()
+        logged: Final = await asyncio.wait_for(settled, timeout=30)
+    slow_logger_may_finish.set()
 
-    assert waited_for_the_success_logging
+    assert (waited_for_the_limiter, logged) == (True, True)
 
 
 def _stream_of(chunks: Sequence[object], sync_mode: bool) -> Iterator[object] | AsyncIterator[object]:
@@ -11768,7 +12579,7 @@ def test_openai_chunk_finishing_two_choices_closes_the_stream_with_the_closing_c
         for choice in chain.from_iterable(chunk.choices for chunk in emitted)
         if choice.finish_reason
     ]
-    assert finished == [(0, {"native_finish_reason": "length_zero"})]
+    assert finished == [(1, {"native_finish_reason": "length_one"}), (0, {"native_finish_reason": "length_zero"})]
 
 
 def test_openai_stream_keeps_the_choice_fields_of_chunks_that_finish_nothing_where_they_are(
@@ -11843,6 +12654,762 @@ def test_openai_stream_with_two_choices_keeps_the_other_choices_reason_on_the_wi
     } == {(0, "eos_zero"), (1, "eos_one")}
 
 
+@pytest.mark.parametrize(
+    "finishing_chunks",
+    [
+        pytest.param(((0,), (1,)), id="zero-then-one"),
+        pytest.param(((1,), (0,)), id="one-then-zero"),
+        pytest.param(((0, 1),), id="same-chunk-zero-first"),
+        pytest.param(((1, 0),), id="same-chunk-one-first"),
+    ],
+)
+def test_openai_stream_with_two_choices_finishes_each_choice_once_with_its_own_reason(
+    logging_obj: Logging, finishing_chunks: tuple[tuple[int, ...], ...]
+) -> None:
+    upstream_reasons: Final = {0: "stop", 1: "length"}
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {}, "finish_reason": upstream_reasons[index]} for index in indices]
+                )
+                for indices in finishing_chunks
+            ),
+        ),
+    )
+
+    assert sorted(
+        (choice.index, choice.finish_reason)
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.finish_reason
+    ) == [(0, "stop"), (1, "length")], emitted
+
+
+@pytest.mark.parametrize(
+    ("silent_first_choice", "sibling_delta", "choice_zero_finishes_first"),
+    [
+        pytest.param(0, {}, False, id="beside-unfinished-choice-0"),
+        pytest.param(0, {"content": "!"}, False, id="beside-unfinished-choice-0-with-text"),
+        pytest.param(1, {}, False, id="beside-another-later-choice"),
+        pytest.param(1, {}, True, id="beside-another-later-choice-after-choice-0-finished"),
+    ],
+)
+def test_openai_stream_finishes_a_later_choice_packed_behind_a_choice_with_nothing_to_say(
+    logging_obj: Logging, silent_first_choice: int, sibling_delta: dict[str, str], choice_zero_finishes_first: bool
+) -> None:
+    choice_zero_finish: Final = _openai_chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}])
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1, 2)
+            ),
+            *([choice_zero_finish] if choice_zero_finishes_first else []),
+            _openai_chat_chunk(
+                [
+                    {"index": silent_first_choice, "delta": {}, "finish_reason": None},
+                    {"index": 2, "delta": sibling_delta, "finish_reason": "length"},
+                ]
+            ),
+            *([] if choice_zero_finishes_first else [choice_zero_finish]),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": "stop"}]),
+        ),
+    )
+
+    assert sorted(
+        (choice.index, choice.finish_reason)
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.finish_reason
+    ) == [(0, "stop"), (1, "stop"), (2, "length")], emitted
+    assert "".join(
+        choice.delta.content or ""
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.index == 2
+    ) == "Hi" + sibling_delta.get("content", ""), emitted
+
+
+@pytest.mark.parametrize(
+    ("choice_zero_final_content", "packed_chunk_usage"),
+    [
+        pytest.param("!", None, id="while-choice-0-waits-for-its-closing-chunk"),
+        pytest.param("", {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}, id="on-a-usage-chunk"),
+    ],
+)
+def test_openai_stream_finishes_a_later_choice_packed_behind_a_silent_choice_once_choice_0_has_finished(
+    logging_obj: Logging, choice_zero_final_content: str, packed_chunk_usage: dict[str, int] | None
+) -> None:
+    packed_choices: Final = [
+        {"index": 1, "delta": {}, "finish_reason": None},
+        {"index": 2, "delta": {"content": "?"}, "finish_reason": "length"},
+    ]
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1, 2)
+            ),
+            _openai_chat_chunk(
+                [{"index": 0, "delta": {"content": choice_zero_final_content}, "finish_reason": "stop"}]
+            ),
+            ChatCompletionChunk.model_validate(
+                {**_openai_chat_chunk(packed_choices).model_dump(), "usage": packed_chunk_usage}
+            ),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": "stop"}]),
+        ),
+    )
+
+    assert sorted(
+        (choice.index, choice.finish_reason)
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.finish_reason
+    ) == [(0, "stop"), (1, "stop"), (2, "length")], emitted
+    assert "".join(
+        choice.delta.content or ""
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.index == 2
+    ) == "Hi?", emitted
+
+
+@pytest.mark.parametrize(
+    "first_listed_choice",
+    [
+        pytest.param({"index": 0, "delta": {}, "finish_reason": None}, id="behind-a-silent-choice-0"),
+        pytest.param({"index": 0, "delta": {"content": ""}, "finish_reason": None}, id="behind-an-empty-choice-0"),
+        pytest.param({"index": 0, "delta": {}, "finish_reason": "stop"}, id="behind-choice-0-finishing"),
+        pytest.param({"index": 1, "delta": {}, "finish_reason": None}, id="behind-a-silent-later-choice"),
+        pytest.param({"index": 1, "delta": {}, "finish_reason": "stop"}, id="behind-a-later-choice-finishing"),
+    ],
+)
+def test_openai_stream_keeps_the_text_of_a_later_choice_packed_behind_a_choice_without_text(
+    logging_obj: Logging, first_listed_choice: Mapping[str, object]
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1, 2)
+            ),
+            _openai_chat_chunk(
+                [first_listed_choice, {"index": 2, "delta": {"content": " there"}, "finish_reason": None}]
+            ),
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {}, "finish_reason": "stop"}])
+                for index in (0, 1, 2)
+                if (index, "stop") != (first_listed_choice["index"], first_listed_choice["finish_reason"])
+            ),
+        ),
+    )
+
+    emitted_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert {
+        index: "".join(choice.delta.content or "" for choice in emitted_choices if choice.index == index)
+        for index in (0, 1, 2)
+    } == {0: "Hi", 1: "Hi", 2: "Hi there"}, emitted
+    assert sorted((choice.index, choice.finish_reason) for choice in emitted_choices if choice.finish_reason) == [
+        (0, "stop"),
+        (1, "stop"),
+        (2, "stop"),
+    ], emitted
+
+
+@pytest.mark.parametrize(
+    "first_listed_choice",
+    [
+        pytest.param({"index": 0, "delta": {}, "finish_reason": None}, id="behind-a-silent-choice-0"),
+        pytest.param({"index": 0, "delta": {}, "finish_reason": "stop"}, id="behind-choice-0-finishing"),
+    ],
+)
+def test_openai_stream_finishes_a_later_choice_in_the_chunk_that_packs_its_last_text_behind_a_choice_without_text(
+    logging_obj: Logging, first_listed_choice: Mapping[str, object]
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [first_listed_choice, {"index": 1, "delta": {"content": " there"}, "finish_reason": "length"}]
+            ),
+            *(
+                (_openai_chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),)
+                if first_listed_choice["finish_reason"] is None
+                else ()
+            ),
+        ),
+    )
+
+    assert [
+        [(choice.index, choice.delta.content, choice.finish_reason) for choice in chunk.choices] for chunk in emitted
+    ] == [
+        [(0, "Hi", None)],
+        [(1, "Hi", None)],
+        *(
+            [[(1, " there", "length")], [(0, None, "stop")]]
+            if first_listed_choice["finish_reason"] is None
+            else [[(0, None, "stop"), (1, " there", "length")]]
+        ),
+    ], emitted
+
+
+def test_openai_stream_keeps_the_text_of_a_finishing_later_choice_packed_behind_a_choice_with_only_token_ids(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None, "token_ids": [1, 2]},
+                    {"index": 1, "delta": {"content": " there"}, "finish_reason": "length"},
+                ]
+            ),
+            _openai_chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+        ),
+    )
+
+    emitted_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert "".join(choice.delta.content or "" for choice in emitted_choices if choice.index == 1) == "Hi there", emitted
+    assert sorted((choice.index, choice.finish_reason) for choice in emitted_choices if choice.finish_reason) == [
+        (0, "stop"),
+        (1, "length"),
+    ], emitted
+
+
+@pytest.mark.parametrize("last_text", ["t2b", ""])
+def test_openai_stream_keeps_a_packed_finish_when_releasing_another_choices_token_ids(
+    logging_obj: Logging, last_text: str
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {"content": f"t{index}"}, "finish_reason": None}])
+                for index in (0, 1, 2)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": "stop"},
+                    {"index": 2, "delta": {"content": "t2a "}, "finish_reason": None},
+                ]
+            ),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": None, "token_ids": [12, 13]}]),
+            _openai_chat_chunk(
+                [
+                    {"index": 1, "delta": {}, "finish_reason": None},
+                    {
+                        "index": 2,
+                        "delta": {"content": last_text},
+                        "finish_reason": "length",
+                        "token_ids": [99],
+                        "logprobs": {"content": [{"token": "z", "logprob": -0.5, "bytes": None, "top_logprobs": []}]},
+                    },
+                ]
+            ),
+            _openai_chat_chunk([{"index": 1, "delta": {"content": "x"}, "finish_reason": None}]),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": "stop"}]),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert {
+        index: "".join(choice.delta.content or "" for choice in choices if choice.index == index) for index in (0, 1, 2)
+    } == {0: "t0", 1: "t1x", 2: f"t2t2a {last_text}"}, emitted
+    assert sorted((choice.index, choice.finish_reason) for choice in choices if choice.finish_reason) == [
+        (0, "stop"),
+        (1, "stop"),
+        (2, "length"),
+    ], emitted
+    assert [(choice.index, ids) for choice in choices if (ids := choice.model_dump().get("token_ids"))] == [
+        (1, [12, 13]),
+        (2, [99]),
+    ], emitted
+    assert [
+        (choice.index, [entry["token"] for entry in logprobs["content"]])
+        for choice in choices
+        if (logprobs := choice.model_dump().get("logprobs"))
+    ] == [(2, ["z"])], emitted
+
+
+def test_openai_stream_keeps_a_later_choices_packed_finish_and_token_ids_behind_a_choice_with_only_token_ids(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {"content": f"t{index}"}, "finish_reason": None}])
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None, "token_ids": [12, 13]},
+                    {
+                        "index": 1,
+                        "delta": {},
+                        "finish_reason": "length",
+                        "token_ids": [99],
+                        "logprobs": {"content": [{"token": "z", "logprob": -0.5, "bytes": None, "top_logprobs": []}]},
+                    },
+                ]
+            ),
+            _openai_chat_chunk([{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop"}]),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert sorted((choice.index, choice.finish_reason) for choice in choices if choice.finish_reason) == [
+        (0, "stop"),
+        (1, "length"),
+    ], emitted
+    assert [(choice.index, ids) for choice in choices if (ids := choice.model_dump().get("token_ids"))] == [
+        (0, [12, 13]),
+        (1, [99]),
+    ], emitted
+    assert [
+        (choice.index, [entry["token"] for entry in logprobs["content"]])
+        for choice in choices
+        if (logprobs := choice.model_dump().get("logprobs"))
+    ] == [(1, ["z"])], emitted
+
+
+def _packed_logprobs(token: str) -> Mapping[str, object]:
+    return {"content": [{"token": token, "logprob": -0.5, "bytes": None, "top_logprobs": []}]}
+
+
+@pytest.mark.parametrize(
+    "later_chunks, text, finishes, token_ids, logprobs",
+    [
+        (
+            [
+                [
+                    {"index": 1, "delta": {}, "finish_reason": None, "token_ids": [21]},
+                    {
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": "stop",
+                        "token_ids": [11],
+                        "logprobs": _packed_logprobs("a"),
+                    },
+                ],
+                [{"index": 1, "delta": {"content": "x"}, "finish_reason": "stop"}],
+            ],
+            {0: "t0", 1: "t1x"},
+            [(0, "stop"), (1, "stop")],
+            [(0, [11]), (1, [21])],
+            [(0, ["a"])],
+        ),
+        (
+            [
+                [
+                    {"index": 0, "delta": {}, "finish_reason": "stop", "token_ids": [11]},
+                    {
+                        "index": 1,
+                        "delta": {},
+                        "finish_reason": None,
+                        "token_ids": [21],
+                        "logprobs": _packed_logprobs("q"),
+                    },
+                ],
+                [{"index": 1, "delta": {"content": "x"}, "finish_reason": "stop", "token_ids": [22]}],
+            ],
+            {0: "t0", 1: "t1x"},
+            [(0, "stop"), (1, "stop")],
+            [(0, [11]), (1, [21]), (1, [22])],
+            [(1, ["q"])],
+        ),
+        (
+            [
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None, "token_ids": [12]},
+                    {"index": 1, "delta": {}, "finish_reason": None, "token_ids": [7]},
+                ],
+                [{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop"}],
+                [{"index": 1, "delta": {"content": "y"}, "finish_reason": "stop"}],
+            ],
+            {0: "t0x", 1: "t1y"},
+            [(0, "stop"), (1, "stop")],
+            [(0, [12]), (1, [7])],
+            [],
+        ),
+        (
+            [
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None, "token_ids": [12]},
+                    {"index": 1, "delta": {}, "finish_reason": "length", "token_ids": None},
+                ],
+                [{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop"}],
+            ],
+            {0: "t0x", 1: "t1"},
+            [(0, "stop"), (1, "length")],
+            [(0, [12])],
+            [],
+        ),
+    ],
+    ids=[
+        "choice-0-finishing-behind-another-choice",
+        "unfinished-choice-beside-choice-0s-finish",
+        "two-choices-with-only-token-ids",
+        "finishing-choice-with-null-token-ids",
+    ],
+)
+def test_openai_stream_relays_every_packed_choices_own_token_ids_and_logprobs(
+    logging_obj: Logging,
+    later_chunks: Sequence[Sequence[Mapping[str, object]]],
+    text: Mapping[int, str],
+    finishes: Sequence[tuple[int, str]],
+    token_ids: Sequence[tuple[int, list[int] | None]],
+    logprobs: Sequence[tuple[int, list[str]]],
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {"content": f"t{index}"}, "finish_reason": None}])
+                for index in (0, 1)
+            ),
+            *map(_openai_chat_chunk, later_chunks),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert {
+        index: "".join(choice.delta.content or "" for choice in choices if choice.index == index) for index in (0, 1)
+    } == text, emitted
+    assert (
+        sorted((choice.index, choice.finish_reason) for choice in choices if choice.finish_reason) == finishes
+    ), emitted
+    assert sorted(
+        ((choice.index, choice.model_dump()["token_ids"]) for choice in choices if "token_ids" in choice.model_dump()),
+        key=lambda pair: pair[0],
+    ) == token_ids, emitted
+    assert [
+        (choice.index, [entry["token"] for entry in dumped_logprobs["content"]])
+        for choice in choices
+        if (dumped_logprobs := choice.model_dump().get("logprobs"))
+    ] == logprobs, emitted
+
+
+def test_openai_stream_treats_the_text_free_logprobs_of_every_packed_choice_alike(logging_obj: Logging) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {"content": f"t{index}"}, "finish_reason": None}])
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 1, "delta": {}, "finish_reason": None, "logprobs": _packed_logprobs("r1")},
+                    {"index": 0, "delta": {}, "finish_reason": None, "logprobs": _packed_logprobs("r0")},
+                ]
+            ),
+            *(_openai_chat_chunk([{"index": index, "delta": {}, "finish_reason": "stop"}]) for index in (0, 1)),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    entry_counts: Final = {
+        index: sum(
+            len((choice.model_dump().get("logprobs") or {}).get("content", []))
+            for choice in choices
+            if choice.index == index
+        )
+        for index in (0, 1)
+    }
+    assert entry_counts[0] == entry_counts[1], emitted
+
+
+def test_openai_stream_relays_token_ids_held_behind_choice_0s_finish_when_their_choice_comes_packed_second(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [
+                        {
+                            "index": index,
+                            "delta": {"content": f"t{index}"},
+                            "finish_reason": None,
+                            "token_ids": [100 + index],
+                        }
+                    ]
+                )
+                for index in (0, 1, 2)
+            ),
+            _openai_chat_chunk([{"index": 0, "delta": {"content": "f0"}, "finish_reason": "stop", "token_ids": [103]}]),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": None, "token_ids": [105, 106]}]),
+            _openai_chat_chunk(
+                [
+                    {"index": 2, "delta": {}, "finish_reason": None, "token_ids": [110]},
+                    {"index": 1, "delta": {}, "finish_reason": "stop", "token_ids": [107]},
+                ]
+            ),
+            _openai_chat_chunk([{"index": 2, "delta": {}, "finish_reason": "length"}]),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert list(
+        chain.from_iterable(choice.model_dump().get("token_ids") or [] for choice in choices if choice.index == 1)
+    ) == [101, 105, 106, 107], emitted
+
+
+def test_openai_stream_sends_no_empty_choice_for_packed_token_ids_under_post_call_rules(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "post_call_rules", [_rejects_a_two])
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {"content": f"t{index}"}, "finish_reason": None}])
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None, "token_ids": [12]},
+                    {"index": 1, "delta": {}, "finish_reason": None, "token_ids": [21]},
+                ]
+            ),
+            *(
+                _openai_chat_chunk([{"index": index, "delta": {"content": "x"}, "finish_reason": "stop"}])
+                for index in (0, 1)
+            ),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert [
+        choice.index
+        for choice in choices
+        if not choice.delta.content and choice.delta.role is None and choice.finish_reason is None
+    ] == [], emitted
+
+
+@pytest.mark.parametrize(
+    ("upstream_chunks", "choices_with_text"),
+    [
+        pytest.param(
+            (
+                [{"index": 0, "delta": {"role": "assistant", "content": "t0"}, "finish_reason": None}],
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None, "token_ids": [11]},
+                    {"index": 1, "delta": {"role": "assistant"}, "finish_reason": None, "token_ids": [20]},
+                ],
+                [{"index": 1, "delta": {"content": "b"}, "finish_reason": None, "token_ids": [21]}],
+                [{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop", "token_ids": [12]}],
+                [{"index": 1, "delta": {}, "finish_reason": "stop", "token_ids": [22]}],
+            ),
+            (0, 1),
+            id="later_choice_packed_second",
+        ),
+        pytest.param(
+            (
+                [
+                    {"index": 1, "delta": {}, "finish_reason": "stop", "token_ids": [1002]},
+                    {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None, "token_ids": [1000]},
+                ],
+                [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None, "token_ids": [1001]}],
+                [{"index": 0, "delta": {}, "finish_reason": "stop", "token_ids": [1003]}],
+            ),
+            (0,),
+            id="choice_0_packed_behind_a_later_finish",
+        ),
+    ],
+)
+def test_openai_stream_gives_a_packed_choice_its_role_once(
+    logging_obj: Logging, upstream_chunks: tuple[list[dict[str, object]], ...], choices_with_text: tuple[int, ...]
+) -> None:
+    emitted: Final = _openai_chat_stream(logging_obj, tuple(_openai_chat_chunk(chunk) for chunk in upstream_chunks))
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    role_carriers: Final = [choice.index for choice in choices if choice.delta.role == "assistant"]
+    assert len(role_carriers) == len(set(role_carriers)), emitted
+    assert set(choices_with_text) <= set(role_carriers), emitted
+
+
+def test_openai_stream_finishes_choice_0_in_the_chunk_that_packs_its_token_ids_before_a_finishing_later_choice(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": "stop", "token_ids": [1, 2]},
+                    {"index": 1, "delta": {"content": " there"}, "finish_reason": "length"},
+                ]
+            ),
+        ),
+    )
+
+    assert [
+        (choice.index, choice.delta.content, choice.finish_reason) for choice in emitted[-1].choices
+    ] == [(0, None, "stop"), (1, " there", "length")], emitted
+
+
+def test_openai_stream_keeps_the_last_text_of_choice_0_packed_behind_a_choice_without_text(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 1, "delta": {}, "finish_reason": "length"},
+                    {"index": 0, "delta": {"content": " there"}, "finish_reason": "stop"},
+                ]
+            ),
+        ),
+    )
+
+    emitted_choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in emitted))
+    assert {
+        index: "".join(choice.delta.content or "" for choice in emitted_choices if choice.index == index)
+        for index in (0, 1)
+    } == {0: "Hi there", 1: "Hi"}, emitted
+    assert sorted((choice.index, choice.finish_reason) for choice in emitted_choices if choice.finish_reason) == [
+        (0, "stop"),
+        (1, "length"),
+    ], emitted
+
+
+def test_openai_stream_keeps_the_tool_call_of_a_later_choice_packed_behind_a_choice_without_text(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {}, "finish_reason": None},
+                    {
+                        "index": 1,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": '{"city"'},
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    },
+                ]
+            ),
+            _openai_chat_chunk(
+                [
+                    {"index": 0, "delta": {"content": "Hi"}, "finish_reason": None},
+                    {
+                        "index": 1,
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": ': "Paris"}'}}]},
+                        "finish_reason": None,
+                    },
+                ]
+            ),
+            _openai_chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+            _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": "tool_calls"}]),
+        ),
+    )
+
+    later_choice_deltas: Final = tuple(
+        choice.delta for choice in chain.from_iterable(chunk.choices for chunk in emitted) if choice.index == 1
+    )
+    later_choice_tool_calls: Final = tuple(chain.from_iterable(delta.tool_calls or () for delta in later_choice_deltas))
+    assert [tool_call.function.name for tool_call in later_choice_tool_calls if tool_call.function.name] == [
+        "get_weather"
+    ], emitted
+    assert (
+        "".join(tool_call.function.arguments or "" for tool_call in later_choice_tool_calls) == '{"city": "Paris"}'
+    ), emitted
+
+
+def test_openai_stream_keeps_the_first_choices_own_reason_when_it_finishes_behind_another_choice(
+    logging_obj: Logging,
+) -> None:
+    emitted: Final = tuple(
+        CustomStreamWrapper(
+            completion_stream=iter(
+                (
+                    *(
+                        _openai_chat_chunk(
+                            [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                        )
+                        for index in (0, 1)
+                    ),
+                    _openai_chat_chunk(
+                        [
+                            {"index": 1, "delta": {}, "finish_reason": None},
+                            {"index": 0, "delta": {}, "finish_reason": "length"},
+                        ]
+                    ),
+                    _openai_chat_chunk([{"index": 1, "delta": {}, "finish_reason": "length"}]),
+                    GenericStreamingChunk(
+                        text="", is_finished=True, finish_reason="stop", usage=None, index=0, tool_use=None
+                    ),
+                )
+            ),
+            model="gpt-4o",
+            custom_llm_provider="openai",
+            logging_obj=logging_obj,
+        )
+    )
+
+    assert sorted(
+        (choice.index, choice.finish_reason)
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.finish_reason
+    ) == [(0, "length"), (1, "length")], emitted
+
+
 def _completion_chunk(
     text: str, finish_reason: str | None, choice_extras: Mapping[str, object] = MappingProxyType({})
 ) -> Completion:
@@ -11909,3 +13476,307 @@ def test_text_completion_stream_carries_the_finish_chunks_choice_fields_only_on_
         (choice.finish_reason, getattr(choice, "provider_specific_fields", None))
         for choice in chain.from_iterable(chunk.choices for chunk in emitted)
     ] == [(None, None), *([(None, None)] if final_text else []), ("stop", _UPSTREAM_REASON_FIELDS)]
+
+
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+class _PricingThreadRecordingLogging(Logging):
+    pricing_on_event_loop: tuple[bool, ...] = ()
+
+    def response_cost_calculator(
+        self,
+        result: object,
+        cache_hit: bool | None = None,
+        litellm_model_name: str | None = None,
+        router_model_id: str | None = None,
+        ignore_stamped_cost: bool = False,
+    ) -> float | None:
+        self.pricing_on_event_loop = (*self.pricing_on_event_loop, _on_event_loop())
+        return super().response_cost_calculator(
+            result=result,
+            cache_hit=cache_hit,
+            litellm_model_name=litellm_model_name,
+            router_model_id=router_model_id,
+            ignore_stamped_cost=ignore_stamped_cost,
+        )
+
+
+@pytest.mark.asyncio
+async def test_async_stream_end_prices_a_provider_billed_stream_off_the_event_loop() -> None:
+    model: Final = "grok-unpriced-stream-model"
+    logging_obj: Final = _PricingThreadRecordingLogging(
+        model=model,
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="unpriced-stream-end",
+        function_id="unpriced-stream-end",
+    )
+    logging_obj.update_environment_variables(
+        model=model, optional_params={}, litellm_params={}, custom_llm_provider="xai"
+    )
+    stream: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(
+                    id="chatcmpl-unpriced", model=model, choices=[StreamingChoices(delta=Delta(content="hi"))]
+                ),
+                ModelResponseStream(
+                    id="chatcmpl-unpriced",
+                    model=model,
+                    choices=[StreamingChoices(finish_reason="stop", delta=Delta())],
+                    usage=Usage(prompt_tokens=7, completion_tokens=4, total_tokens=11),
+                ),
+            ]
+        ),
+        model=model,
+        custom_llm_provider="xai",
+        logging_obj=logging_obj,
+        stream_options={"include_usage": True},
+    )
+    stream.defer_response_cost_to_stream_end()
+
+    pricing_by_delivered_chunk: Final = [logging_obj.pricing_on_event_loop async for _ in stream]
+
+    assert pricing_by_delivered_chunk[-1], "the stream end never priced the response"
+    assert not any(pricing_by_delivered_chunk[-1])
+    assert stream._hidden_params["response_cost"] is None
+
+
+@dataclass(frozen=True, slots=True)
+class _ClientDisconnect:
+    loop: asyncio.AbstractEventLoop
+    scope: anyio.CancelScope
+    delivered: threading.Event
+
+    def from_worker_thread(self) -> None:
+        self.loop.call_soon_threadsafe(self._cancel)
+        self.delivered.wait(timeout=5)
+
+    def _cancel(self) -> None:
+        self.scope.cancel()
+        self.delivered.set()
+
+
+class _DisconnectsWhileTheStreamEndIsBuiltLogging(Logging):
+    def __init__(self, disconnect: _ClientDisconnect, recorder: CustomLogger, model: str) -> None:
+        super().__init__(
+            model=model,
+            messages=[{"role": "user", "content": "Hey"}],
+            stream=True,
+            call_type="acompletion",
+            start_time=time.time(),
+            litellm_call_id="disconnect-at-stream-end",
+            function_id="disconnect-at-stream-end",
+            dynamic_async_success_callbacks=[recorder],
+        )
+        self.client_disconnect: Final = disconnect
+
+    def response_cost_calculator(
+        self,
+        result: object,
+        cache_hit: bool | None = None,
+        litellm_model_name: str | None = None,
+        router_model_id: str | None = None,
+        ignore_stamped_cost: bool = False,
+    ) -> float | None:
+        if not self.client_disconnect.delivered.is_set():
+            self.client_disconnect.from_worker_thread()
+        return None
+
+
+@pytest.mark.asyncio
+async def test_async_stream_end_logs_a_provider_billed_stream_when_the_client_disconnects_while_it_is_built() -> None:
+    model: Final = "grok-unpriced-stream-model"
+    client_scope: Final = anyio.CancelScope()
+    recorder: Final = _LoggedResponseRecorder()
+    logging_obj: Final = _DisconnectsWhileTheStreamEndIsBuiltLogging(
+        _ClientDisconnect(loop=asyncio.get_running_loop(), scope=client_scope, delivered=threading.Event()),
+        recorder,
+        model,
+    )
+    logging_obj.update_environment_variables(
+        model=model, optional_params={}, litellm_params={}, custom_llm_provider="xai"
+    )
+    stream: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(
+                    id="chatcmpl-disconnect", model=model, choices=[StreamingChoices(delta=Delta(content="hi"))]
+                ),
+                ModelResponseStream(
+                    id="chatcmpl-disconnect",
+                    model=model,
+                    choices=[StreamingChoices(finish_reason="stop", delta=Delta())],
+                    usage=Usage(prompt_tokens=7, completion_tokens=4, total_tokens=11),
+                ),
+            ]
+        ),
+        model=model,
+        custom_llm_provider="xai",
+        logging_obj=logging_obj,
+    )
+    stream.defer_response_cost_to_stream_end()
+
+    with client_scope:
+        async for _ in stream:
+            pass
+    await drain_logging_tasks()
+
+    assert client_scope.cancel_called
+    assert len(recorder.responses) == 1
+
+
+_FAILED_RESPONSES_API_BASE: Final = "https://bridged-failed-response.test/v1"
+
+
+class _FailureBillingRecorder(CustomLogger):
+    billed: tuple[tuple[int, int, float], ...] = ()
+
+    async def async_log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        payload: Final = TypeAdapter(StandardLoggingPayload).validate_python(kwargs["standard_logging_object"])
+        self.billed = (*self.billed, (payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]))
+
+
+def _responses_stream_that_fails(usage: Mapping[str, object]) -> httpx.Response:
+    response: Final = {"id": "resp_failed", "object": "response", "created_at": 1, "model": "gpt-5.6", "output": []}
+    failed: Final = {
+        **response,
+        "status": "failed",
+        "usage": dict(usage),
+        "error": {"code": "server_error", "message": "The model failed to finish the response."},
+    }
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "hello there",
+        },
+        {"type": "response.failed", "sequence_number": 2, "response": failed},
+    )
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in events).encode(),
+    )
+
+
+async def _bill_a_bridged_chat_stream_that_fails(
+    usage: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    earlier_rounds: BilledRoundsSpend | None = None,
+) -> tuple[_FailureBillingRecorder, tuple[int, int, float]]:
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(f"{_FAILED_RESPONSES_API_BASE}/responses").mock(return_value=_responses_stream_that_fails(usage))
+    recorder: Final = _FailureBillingRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    stream: Final = await litellm.acompletion(
+        model="openai/responses/gpt-5.6",
+        api_base=_FAILED_RESPONSES_API_BASE,
+        api_key="sk-test",
+        stream=True,
+        stream_options={"include_usage": True},
+        messages=[{"role": "user", "content": "Reply with exactly these two words: hello there"}],
+    )
+    assert isinstance(stream, CustomStreamWrapper)
+    if earlier_rounds is not None:
+        stream.bill_failure_after_earlier_rounds(earlier_rounds)
+    with pytest.raises(MidStreamFallbackError):
+        async for _ in stream:
+            pass
+    await drain_logging_tasks()
+    row: Final = _failure_fields_to_lift({"litellm_logging_obj": stream.logging_obj})
+    row_usage: Final = row["combined_usage_object"]
+    assert isinstance(row_usage, Usage)
+    return recorder, (row_usage.prompt_tokens, row_usage.completion_tokens, cast(float, row["response_cost"]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "usage",
+    [
+        pytest.param({"input_tokens": 15, "output_tokens": None, "total_tokens": None}, id="output_count_missing"),
+        pytest.param({"input_tokens": 15, "output_tokens": 2, "total_tokens": 17}, id="counted"),
+    ],
+)
+async def test_a_chat_stream_bridged_to_a_failed_response_bills_its_failure_row_what_its_callback_logged(
+    usage: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder, row = await _bill_a_bridged_chat_stream_that_fails(usage, respx_mock, monkeypatch)
+
+    assert recorder.billed == (pytest.approx(row),)
+    assert row[0] == usage["input_tokens"]
+
+
+def test_a_stream_that_breaks_bills_its_own_chunks_over_usage_recorded_before_it_started() -> None:
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="partial-usage-after-an-earlier-attempt",
+        function_id="partial-usage-after-an-earlier-attempt",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+    logging_obj.model_call_details["combined_usage_object"] = Usage(prompt_tokens=7, completion_tokens=7, total_tokens=14)
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=None, model="gpt-4o-mini", logging_obj=logging_obj, custom_llm_provider="openai"
+    )
+    wrapper.chunks = [
+        ModelResponseStream(
+            id="chatcmpl-partial-after-earlier-attempt",
+            created=1742056047,
+            model="gpt-4o-mini",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content="The Roman", role="assistant"))],
+            usage=Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31),
+        )
+    ]
+
+    wrapper._record_partial_usage_for_failure()
+
+    billed: Final = logging_obj.model_call_details["combined_usage_object"]
+    assert isinstance(billed, Usage)
+    assert (billed.prompt_tokens, billed.completion_tokens) == (30, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_chat_follow_up_round_that_fails_drops_the_fixed_margin_its_earlier_rounds_paid(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixed_margin: Final = 0.001
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": fixed_margin}})
+    earlier: Final = BilledRoundsSpend(
+        Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+        0.01,
+        CostBreakdown(total_cost=0.01, margin_fixed_amount=fixed_margin),
+    )
+
+    recorder, row = await _bill_a_bridged_chat_stream_that_fails(
+        {"input_tokens": 15, "output_tokens": 2, "total_tokens": 17}, respx_mock, monkeypatch, earlier
+    )
+
+    (logged_prompt, logged_completion, logged_cost), = recorder.billed
+    assert row == pytest.approx((logged_prompt, logged_completion, logged_cost - fixed_margin))

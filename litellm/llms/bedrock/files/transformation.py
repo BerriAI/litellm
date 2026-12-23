@@ -60,6 +60,7 @@ from litellm.llms.base_llm.files.transformation import (
     BaseFilesConfig,
     LiteLLMLoggingObj,
 )
+from litellm.llms.bedrock.common_utils import bedrock_service_tier_name
 from litellm.llms.bedrock.web_identity_session_policy import BEDROCK_FILES_SESSION_POLICY, WebIdentitySessionPolicy
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -439,8 +440,6 @@ def _check_batch_record_service_tier(
 
 
 def _openai_format_batch_record_service_tier(value: object, model: str, drop_params: bool) -> Mapping[str, str]:
-    from litellm.llms.bedrock.chat.converse_transformation import bedrock_service_tier_name
-
     tier: Final = bedrock_service_tier_name(value) if isinstance(value, str) else None
     if tier in _OPENAI_FORMAT_INVOKE_SERVICE_TIERS:
         return MappingProxyType({"service_tier": tier})

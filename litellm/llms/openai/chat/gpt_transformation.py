@@ -25,14 +25,18 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+    decoded_json,
     extract_reasoning_content,
     handle_invalid_parallel_tool_calls,
     should_convert_tool_call_to_json_mode,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     drop_tool_reference_parts_from_tool_messages,
+    fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
+    strip_litellm_response_only_fields,
+    strip_replayed_tool_call_response_only_fields,
     system_messages_first,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
@@ -57,6 +61,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     without_prompt_cache_breakpoints,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.base_utils import (
     BaseLLMModelInfo,
@@ -164,6 +169,7 @@ def translate_developer_role_for_openai_compatible_endpoint(
 _OBJECT_MAPPING: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _CHOICE_MAPPINGS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _DECODED_JSON: Final = TypeAdapter(object)
+_OBJECTS: Final = TypeAdapter(tuple[object, ...])
 
 
 class _ModelResponseStreamFields(TypedDict, total=False, extra_items=object):
@@ -183,7 +189,7 @@ def _drops_params(litellm_params: Mapping[str, object]) -> bool:
     return drops_unsupported_params(litellm_params.get("drop_params"))
 
 
-def _names_claude(model: str, litellm_params: Mapping[str, object]) -> bool:
+def names_claude(model: str, litellm_params: Mapping[str, object]) -> bool:
     base_model: Final = litellm_params.get("base_model")
     return "claude" in model.lower() or (isinstance(base_model, str) and "claude" in base_model.lower())
 
@@ -195,11 +201,20 @@ def _claude_messages_within_cache_control_cap(
     litellm_params: Mapping[str, object],
     request_params: Mapping[str, object],
 ) -> Sequence[AllMessageValues]:
-    if not _names_claude(model, litellm_params) or not _drops_params(litellm_params):
+    if not names_claude(model, litellm_params) or not _drops_params(litellm_params):
         return messages
     from litellm.integrations.anthropic_cache_control_hook import messages_within_cache_control_cap
 
     return list(messages_within_cache_control_cap(messages, tools, request_params.get("cache_control"), request_params))
+
+
+def _tools_without_prompt_cache_breakpoints(tools: object) -> object:
+    if not isinstance(tools, list):
+        return tools
+    return [
+        without_prompt_cache_breakpoints(_OBJECT_MAPPING.validate_python(tool)) if isinstance(tool, dict) else tool
+        for tool in _OBJECTS.validate_python(tools)
+    ]
 
 
 def _prompt_cache_options(optional_params: Mapping[str, object]) -> object | None:
@@ -208,6 +223,62 @@ def _prompt_cache_options(optional_params: Mapping[str, object]) -> object | Non
     except ValidationError:
         return None
     return extra_body.get("prompt_cache_options")
+
+
+def _models_url(api_base: str | None) -> str:
+    base_url: Final = httpx.URL((api_base.strip() if api_base else None) or "https://api.openai.com/v1")
+    path: Final = base_url.path.rstrip("/").removesuffix("/chat/completions")
+    models_path: Final = path if path.endswith("/models") else f"{path}/models" if path else "/v1/models"
+    return str(base_url.copy_with(path=models_path))
+
+
+def _litellm_params_mapping(litellm_params: Mapping[str, object] | None, key: str) -> Mapping[str, object] | None:
+    if litellm_params is None:
+        return None
+    value: Final = litellm_params.get(key)
+    if value is None:
+        return None
+    try:
+        return _OBJECT_MAPPING.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _litellm_params_ssl_verify(litellm_params: Mapping[str, object] | None) -> bool | str | None:
+    value: Final = litellm_params.get("ssl_verify") if litellm_params is not None else None
+    return value if isinstance(value, (bool, str)) else None
+
+
+def _deployment_headers(litellm_params: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    headers: Final = _litellm_params_mapping(litellm_params, "headers") or {}
+    extra_headers: Final = _litellm_params_mapping(litellm_params, "extra_headers") or {}
+    if not headers and not extra_headers:
+        return _OBJECT_MAPPING.validate_python(litellm.headers) if litellm.headers else None
+    overridden: Final = frozenset(name.lower() for name in extra_headers)
+    kept: Final = {name: value for name, value in headers.items() if name.lower() not in overridden}
+    return MappingProxyType({**kept, **extra_headers})
+
+
+def _without_authorization(headers: Mapping[str, object] | None) -> Mapping[str, object]:
+    return MappingProxyType({name: value for name, value in (headers or {}).items() if name.lower() != "authorization"})
+
+
+def _discovery_headers(
+    bearer_token: str | None, extra_headers: Mapping[str, object] | None = None
+) -> MappingProxyType[str, str]:
+    custom: Final = {key: value for key, value in (extra_headers or {}).items() if isinstance(value, str)}
+    if any(key.lower() == "authorization" for key in custom):
+        return MappingProxyType(custom)
+    return MappingProxyType({**custom, "Authorization": f"Bearer {bearer_token}"})
+
+
+def _http_get_with_ssl_verify(url: str, headers: Mapping[str, str], ssl_verify: bool | str) -> httpx.Response:
+    from litellm.llms.custom_httpx.http_handler import (
+        get_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # legacy dict param lacks type args
+    )
+
+    client: Final = get_httpx_client(params={"ssl_verify": ssl_verify})
+    return client.client.get(url=url, headers=headers, timeout=litellm.request_timeout)
 
 
 class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
@@ -485,12 +556,27 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
     # fmt: on
 
+    @staticmethod
+    def _without_litellm_reply_fields(message: AllMessageValues) -> AllMessageValues:
+        stripped: Final = strip_replayed_tool_call_response_only_fields(strip_litellm_response_only_fields(message))
+        return message if stripped == message else stripped
+
+    def _forwards_litellm_reply_fields(self, custom_llm_provider: str | None, api_base: str | None) -> bool:
+        """
+        A custom OpenAI-compatible endpoint can be another LiteLLM proxy, which needs a
+        replayed Claude turn's signed thinking_blocks, so only those routes keep them.
+        """
+        return custom_llm_provider == "custom_openai" or (
+            custom_llm_provider == "openai" and not self._targets_openai_hosted_endpoint(custom_llm_provider, api_base)
+        )
+
     def _transform_messages(
         self, messages: list[AllMessageValues], model: str, is_async: bool = False
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
         """OpenAI no longer supports image_url as a string, so we need to convert it to a dict"""
         stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(messages)
-        hoisted_messages: Final = hoist_images_from_tool_messages(stripped_messages)
+        filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
+        hoisted_messages: Final = hoist_images_from_tool_messages(filled_messages)
 
         async def _async_transform():
             return [await self._async_user_message_for_openai(message) for message in hoisted_messages]
@@ -595,6 +681,33 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         ``prompt_cache_breakpoint`` under drop_params."""
         return False
 
+    def translates_prompt_cache_breakpoint_to_cache_control(
+        self, model: str, litellm_params: Mapping[str, object]
+    ) -> bool:
+        return False
+
+    def _prompt_cache_breakpoints_as_cache_control(
+        self,
+        model: str,
+        messages: Sequence[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> Sequence[AllMessageValues]:
+        if not self.translates_prompt_cache_breakpoint_to_cache_control(model, litellm_params):
+            return messages
+        from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook, cache_control_count
+
+        sent_tool_params: Final = {
+            **optional_params,
+            "tools": _tools_without_prompt_cache_breakpoints(optional_params.get("tools")),
+        }
+        return AnthropicCacheControlHook.prompt_cache_breakpoints_as_capped_cache_control(
+            messages,
+            _drops_params(litellm_params),
+            cache_control_count,
+            lambda: AnthropicCacheControlHook.count_chat_external_cache_breakpoints(sent_tool_params),
+        )
+
     def _messages_and_tools_in_cache_mark_dialect(
         self,
         model: str,
@@ -611,10 +724,25 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         Anthropic ``cache_control`` mark rewritten in place, and under drop_params each
         content part's ``prompt_cache_breakpoint`` cut down to what chat completions
         accepts. Any other endpoint keeps or strips the marks as before, and under
-        drop_params also loses every ``prompt_cache_breakpoint`` it cannot read.
+        drop_params also loses every ``prompt_cache_breakpoint`` it cannot read. A target that translates the marker
+        to Claude's ``cache_control`` keeps every ``cache_control`` and loses every marker left untranslated.
         """
         from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook, routed_model_info
 
+        if self.translates_prompt_cache_breakpoint_to_cache_control(model, litellm_params):
+            unmarked_tools: Final = (
+                None if tools is None else [without_prompt_cache_breakpoints(tool) for tool in tools]
+            )
+            return (
+                _claude_messages_within_cache_control_cap(
+                    model,
+                    [without_prompt_cache_breakpoints(message) for message in messages],
+                    unmarked_tools,
+                    litellm_params,
+                    request_params,
+                ),
+                unmarked_tools,
+            )
         custom_llm_provider: Final = _litellm_params_str(litellm_params, "custom_llm_provider")
         api_base: Final = _litellm_params_str(litellm_params, "api_base")
         reads_breakpoints: Final = AnthropicCacheControlHook.targets_openai_prompt_cache_breakpoint(
@@ -718,15 +846,33 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         Returns:
             dict: The transformed request. Sent as the body of the API call.
         """
+        request_params: Final = _OBJECT_MAPPING.validate_python(optional_params)
+        request_litellm_params: Final = _OBJECT_MAPPING.validate_python(litellm_params)
+        raw_transformed_messages: Final = self._transform_messages(
+            messages=list(
+                self._prompt_cache_breakpoints_as_cache_control(
+                    model,
+                    self._prompt_cache_ordered_messages(messages, request_litellm_params),
+                    request_params,
+                    request_litellm_params,
+                )
+            ),
+            model=model,
+        )
+        custom_llm_provider: Final = _litellm_params_str(request_litellm_params, "custom_llm_provider")
+        api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
+        cleaned_messages: Final = (
+            raw_transformed_messages
+            if self._forwards_litellm_reply_fields(custom_llm_provider, api_base)
+            else [self._without_litellm_reply_fields(message) for message in raw_transformed_messages]
+        )
         transformed_messages, tools = self._messages_and_tools_in_cache_mark_dialect(
             model=model,
-            messages=self._transform_messages(
-                messages=self._prompt_cache_ordered_messages(messages, litellm_params), model=model
-            ),
+            messages=cleaned_messages,
             tools=optional_params.get("tools", []),
-            prompt_cache_options=_prompt_cache_options(optional_params),
-            litellm_params=litellm_params,
-            request_params=optional_params,
+            prompt_cache_options=_prompt_cache_options(request_params),
+            litellm_params=request_litellm_params,
+            request_params=request_params,
         )
         if tools is not None and len(tools) > 0:
             optional_params["tools"] = tools
@@ -921,7 +1067,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
         ## RESPONSE OBJECT
         try:
-            completion_response: Final[dict[str, object]] = raw_response.json()
+            completion_response: Final = decoded_json(raw_response)
         except Exception as e:
             response_headers: Final = getattr(raw_response, "headers", None)
             raise OpenAIError(
@@ -1008,24 +1154,45 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             return super().discover_models(litellm_params)
         api_key: Final = _litellm_params_str(litellm_params, "api_key")
         api_base: Final = _litellm_params_str(litellm_params, "api_base")
+        resolved_api_base: Final = self.get_api_base(api_base)
+        extra_headers: Final = _deployment_headers(litellm_params)
+        ssl_verify: Final = _litellm_params_ssl_verify(litellm_params)
         workload_identity_config: Final = resolve_openai_workload_identity_config(
             api_key=api_key, api_base=api_base, litellm_params=litellm_params
         )
-        if workload_identity_config is None:
-            return self.get_models(api_key=api_key, api_base=api_base)
+        if workload_identity_config is not None:
+            return self._fetch_model_ids(
+                api_base=resolved_api_base,
+                bearer_token=get_workload_identity_bearer_token(workload_identity_config),
+                extra_headers=_without_authorization(extra_headers),
+                ssl_verify=ssl_verify,
+            )
+        oauth_token: Final = provider_oauth_token(
+            litellm_params or {},
+            api_base=api_base,
+            provider="openai",
+            model=_litellm_params_str(litellm_params, "model") or "openai",
+        )
         return self._fetch_model_ids(
-            api_base=api_base, bearer_token=get_workload_identity_bearer_token(workload_identity_config)
+            api_base=resolved_api_base,
+            bearer_token=oauth_token or self.get_api_key(api_key),
+            extra_headers=extra_headers if oauth_token is None else oauth_credential_free_headers(extra_headers),
+            ssl_verify=ssl_verify,
         )
 
     @staticmethod
     def _fetch_model_ids(
-        api_base: str | None, bearer_token: str | None
+        api_base: str | None,
+        bearer_token: str | None,
+        extra_headers: Mapping[str, object] | None = None,
+        ssl_verify: bool | str | None = None,
     ) -> list[str]:  # mutable-ok: matches get_models' list[str] contract shared by every provider override
-        parsed_url: Final = httpx.URL(api_base or "https://api.openai.com")
-        port_suffix: Final = f":{parsed_url.port}" if parsed_url.port else ""
-        response: Final = litellm.module_level_client.get(
-            url=f"{parsed_url.scheme}://{parsed_url.host}{port_suffix}/v1/models",
-            headers={"Authorization": f"Bearer {bearer_token}"},
+        headers: Final = _discovery_headers(bearer_token=bearer_token, extra_headers=extra_headers)
+        url: Final = _models_url(api_base)
+        response: Final = (
+            _http_get_with_ssl_verify(url=url, headers=headers, ssl_verify=ssl_verify)
+            if ssl_verify is not None
+            else litellm.module_level_client.get(url=url, headers=headers)
         )
         if response.status_code != 200:
             raise Exception(f"Failed to get models: {response.text}")

@@ -12,7 +12,7 @@ use crate::errors::{RustDocumentFetchError, by_fault, upstream_error};
 const REQUEST_FORMAT_ERROR: &str = "ocr_request_format_error";
 
 pub(super) fn to_pyerr(error: Error) -> PyErr {
-    Python::attach(|py| native(py, error).unwrap_or_else(std::convert::identity))
+    Python::attach(|py| rust(py, error).unwrap_or_else(std::convert::identity))
 }
 
 /// Maps an OCR route failure once. A Python exception raised inside the call is returned as it
@@ -24,13 +24,15 @@ pub(super) fn route_failure(
 ) -> PyResult<PyErr> {
     match crate::secrets::python_error(py, &error) {
         Some(raised) => Ok(raised),
-        None => public(native(py, error)?),
+        None => public(rust(py, error)?),
     }
 }
 
-fn native(py: Python<'_>, error: Error) -> PyResult<PyErr> {
+fn rust(py: Python<'_>, error: Error) -> PyResult<PyErr> {
     let mapped = match (&error, error.upstream_response()) {
-        (_, Some((status, body, headers))) => upstream_error(py, status, body, headers)?,
+        (_, Some(response)) => {
+            upstream_error(py, response.status, response.body, response.headers)?
+        }
         (Error::RequestFormat, None) => {
             let mapped = by_fault(true, &error);
             mapped.value(py).setattr(REQUEST_FORMAT_ERROR, true)?;

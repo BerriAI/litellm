@@ -33,7 +33,7 @@ from litellm.redis.stores.spend_counters.types import (
     user_counter,
     user_window_counter,
 )
-from litellm.rust_bridge._native import NativeSpendCounters
+from litellm.rust_bridge._rust import SpendCounters
 
 if TYPE_CHECKING:
     from litellm.redis.stores.connection import RedisStores
@@ -91,10 +91,10 @@ class SpendCounterStore:
         return self._handle.redis_ttl_seconds
 
     @property
-    def native(self) -> NativeSpendCounters:
+    def native(self) -> SpendCounters:
         """The native store behind this one, which the native invalidation channel applies broadcasts to. Raises for
         any other handle, such as a test double, since broadcasts would never reach it."""
-        if not isinstance(self._handle, NativeSpendCounters):
+        if not isinstance(self._handle, SpendCounters):
             raise TypeError(f"the spend counters are backed by {type(self._handle).__name__}, not the native store")
         return self._handle
 

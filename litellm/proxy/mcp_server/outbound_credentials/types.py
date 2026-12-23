@@ -109,6 +109,11 @@ class Unauthorized:
     claims: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class OAuthEndpointRefusal:
+    field: str
+
+
 @tagged_union(frozen=True)
 class CredError:
     """Why a credential could not be produced. Fail-closed: an arm yields this or an `httpx2.Auth`.
@@ -130,7 +135,7 @@ class CredError:
     unauthorized: Unauthorized = case()  # no usable credential for this (subject, server) -> 401 challenge
     misconfigured: str = case()  # the declared mode is missing required config -> 5xx (operator)
     url_credentials_not_allowed: None = case()
-    upstream_unavailable: str = case()  # the IdP / token endpoint could not be reached -> 503
+    upstream_unavailable: str | OAuthEndpointRefusal = case()
     unsupported_mode: str = case()  # a raw mode string did not parse into AuthSpecKind (boundary)
     precondition_required: str = case()  # a required per-user value (e.g. an env var) has not been provided -> 412
     not_implemented: str = case()  # the declared mode's resolver arm is not built yet -> 501 (not operator error)
@@ -161,8 +166,12 @@ class CredError:
         return CredError(url_credentials_not_allowed=None)
 
     @staticmethod
-    def of_upstream_unavailable(detail: str) -> CredError:
+    def of_upstream_unavailable(detail: str | OAuthEndpointRefusal) -> CredError:
         return CredError(upstream_unavailable=detail)
+
+    @staticmethod
+    def of_oauth_endpoint_refused(field: str) -> CredError:
+        return CredError.of_upstream_unavailable(OAuthEndpointRefusal(field))
 
     @staticmethod
     def of_unsupported_mode(detail: str) -> CredError:
@@ -192,7 +201,10 @@ class CredError:
                     "auth_value: username:password"
                 )
             case "upstream_unavailable":
-                return f"upstream unavailable: {self.upstream_unavailable}"
+                failure: Final = self.upstream_unavailable
+                if isinstance(failure, OAuthEndpointRefusal):
+                    return f"OAuth {failure.field} was refused"
+                return f"upstream unavailable: {failure}"
             case "unsupported_mode":
                 return self.unsupported_mode
             case "precondition_required":
@@ -247,6 +259,13 @@ class HeaderCarrier(LiteLLMBaseModel):
         return self.header_name, formatted
 
 
+class OAuthEndpointTrust(LiteLLMBaseModel):
+    """Immutable admin-approved destination trust for an OAuth token endpoint."""
+
+    model_config = ConfigDict(frozen=True)
+    configured_urls: tuple[str, ...] = ()
+
+
 class AuthorizationCodeConfig(HeaderCarrier):
     """Per-user 3LO; the gateway is the OAuth client and stores the user's token.
 
@@ -288,6 +307,7 @@ class ClientCredentialsConfig(HeaderCarrier):
     audience: str | None = None
     upstream_resource: str | None = None
     token_endpoint_auth_method: Literal["client_secret_post", "client_secret_basic"] | None = None
+    endpoint_trust: OAuthEndpointTrust = OAuthEndpointTrust()
 
 
 class TokenExchangeConfig(HeaderCarrier):
@@ -297,19 +317,17 @@ class TokenExchangeConfig(HeaderCarrier):
 
     `profile` selects the wire dialect, since not every IdP speaks RFC 8693:
       - `rfc8693` (default) is the standard token-exchange grant: the inbound token is the
-        `subject_token` (typed by `subject_token_type`), the target is the optional `audience`.
+        `subject_token` (typed by `subject_token_type`), the target is the optional `audience` and/or `resource`.
       - `entra_obo` is Microsoft Entra On-Behalf-Of, which is the RFC 7523 `jwt-bearer` grant rather
         than 8693: the inbound token rides as `assertion`, the target resource is carried in `scopes`
         (`api://<app-id>/.default`, since Entra has no audience parameter), and the Microsoft-only
         `requested_token_use=on_behalf_of` extension makes the jwt-bearer grant a delegation.
-        `subject_token_type` and `audience` are unused in this profile.
+        `subject_token_type`, `audience` and `resource` are unused in this profile.
 
-    `audience` (rfc8693 only) is optional and sent only when the operator configured one, since both
-    `audience` and `resource` are optional in RFC 8693 and the authorization server applies its own
-    default when neither is sent (fabricating one risks `invalid_target`).
+    Omit unconfigured targets so the authorization server can apply its own default.
 
-    `requested_token_type` (rfc8693 only) is optional in RFC 8693 and sent only when configured, since
-    some token services, such as Google STS, reject an exchange without it.
+    `requested_token_type` (rfc8693 only) is sent only when configured. Some token services, such as
+    Google STS, reject an exchange without it.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -318,11 +336,14 @@ class TokenExchangeConfig(HeaderCarrier):
     subject_token_type: str = DEFAULT_SUBJECT_TOKEN_TYPE
     requested_token_type: str | None = None
     token_exchange_endpoint: str | None = None
+    token_exchange_endpoint_field: Literal["token_exchange_endpoint", "token_url"] = "token_exchange_endpoint"
     audience: str | None = None
+    resource: str | None = None
     client_id: str | None = None
     client_secret: SecretStr | None = None
     token_endpoint_auth_method: Literal["client_secret_basic", "client_secret_post"] | None = None
     scopes: tuple[str, ...] = ()
+    endpoint_trust: OAuthEndpointTrust = OAuthEndpointTrust()
 
 
 class PrivateKeyJwtAuth(LiteLLMBaseModel):
@@ -382,6 +403,7 @@ class IdJagConfig(HeaderCarrier):
     resource_client: IdJagResourceClient
     subject_token_type: str = "urn:ietf:params:oauth:token-type:id_token"
     subject_source: IdJagSubjectSource = IdJagSubjectSource.login_assertion
+    endpoint_trust: OAuthEndpointTrust = OAuthEndpointTrust()
     audience: str | None = None
     resource: str | None = None
     scopes: tuple[str, ...] = ()

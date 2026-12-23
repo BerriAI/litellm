@@ -5,14 +5,16 @@ import itertools
 import json
 import os
 import queue
+import threading
 import unittest
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, List, Literal, Optional, Tuple, cast, get_args
 from unittest.mock import ANY, MagicMock, Mock, patch
 
 import httpx
+import openai
 import pytest
 import respx
 from openai.types.responses import (
@@ -32,7 +34,8 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponsesAPIResponse
+from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator, _estimate_usage_safely
+from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, StandardLoggingPayload, TextCompletionResponse
 
 if TYPE_CHECKING:
@@ -240,9 +243,7 @@ class _LoggedCallTypes(CustomLogger):
         start_time: datetime.datetime,
         end_time: datetime.datetime,
     ) -> None:
-        self.seen_by_caller["acompletion"].put(
-            self._logged(kwargs, response_obj, "async_complete_streaming_response")
-        )
+        self.seen_by_caller["acompletion"].put(self._logged(kwargs, response_obj, "async_complete_streaming_response"))
 
 
 _GET_WEATHER_TOOL: Final = {
@@ -296,7 +297,10 @@ def _searched_responses_body(model: str) -> Mapping[str, object]:
 
 def _responses_sse(response_body: Mapping[str, object]) -> str:
     events: Final = (
-        {"type": "response.created", "response": {**response_body, "status": "in_progress", "output": [], "usage": None}},
+        {
+            "type": "response.created",
+            "response": {**response_body, "status": "in_progress", "output": [], "usage": None},
+        },
         {
             "type": "response.output_text.delta",
             "item_id": "msg_logged_call_type",
@@ -393,6 +397,578 @@ async def test_bridged_chat_stream_is_logged_as_the_chat_completion_it_streamed(
     )
 
 
+@pytest.mark.parametrize(
+    "background_kwargs",
+    [
+        {"background": True},
+        {"extra_body": {"background": True}},
+        {"background": "true"},
+        {"background": 0},
+        {"background": True, "stream": True, "fake_stream": True},
+        {"background": True, "stream": True, "extra_body": {"stream": False}},
+    ],
+    ids=["top-level", "extra-body", "truthy-string", "falsy-int", "faked-stream", "stream-turned-off-in-extra-body"],
+)
+@_BRIDGED_PROVIDERS
+def test_bridged_chat_rejects_background_before_any_upstream_call(
+    monkeypatch: pytest.MonkeyPatch,
+    background_kwargs: Mapping[str, object],
+    model: str,
+    url: str,
+    provider_kwargs: Mapping[str, object],
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    request: Final = {**_bridged_request(model, provider_kwargs, stream=False), **background_kwargs}
+
+    with respx.mock(assert_all_called=False) as router:
+        upstream: Final = router.post(url__startswith=url).mock(
+            return_value=httpx.Response(200, json=_searched_responses_body(model))
+        )
+        with pytest.raises(litellm.UnsupportedParamsError) as raised:
+            litellm.completion(**request)
+
+    assert raised.value.status_code == 400
+    assert "background" in raised.value.message
+    assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("global_drop_params", "background_kwargs"),
+    [
+        (False, {"background": True, "drop_params": True}),
+        (False, {"extra_body": {"background": True}, "drop_params": True}),
+        (False, {"background": True, "additional_drop_params": ["background"]}),
+        (False, {"extra_body": {"background": True}, "additional_drop_params": ["background"]}),
+        (True, {"background": True}),
+    ],
+    ids=[
+        "drop-params",
+        "drop-params-extra-body",
+        "additional-drop-params",
+        "additional-drop-params-extra-body",
+        "global-drop-params",
+    ],
+)
+@_BRIDGED_PROVIDERS
+def test_bridged_chat_serves_a_foreground_run_when_background_is_dropped_or_off(
+    monkeypatch: pytest.MonkeyPatch,
+    global_drop_params: bool,
+    background_kwargs: Mapping[str, object],
+    model: str,
+    url: str,
+    provider_kwargs: Mapping[str, object],
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+    request: Final = {**_bridged_request(model, provider_kwargs, stream=False), **background_kwargs}
+
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith=url).mock(
+            return_value=httpx.Response(200, json=_searched_responses_body(model))
+        )
+        response: Final = litellm.completion(**request)
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "pong"
+    assert "background" not in json.loads(upstream.calls.last.request.content)
+
+
+@pytest.mark.parametrize(
+    "background_kwargs",
+    [{"background": False}, {"extra_body": {"background": False}}],
+    ids=["top-level", "extra-body"],
+)
+@_BRIDGED_PROVIDERS
+def test_bridged_chat_sends_background_false_as_the_caller_set_it(
+    monkeypatch: pytest.MonkeyPatch,
+    background_kwargs: Mapping[str, object],
+    model: str,
+    url: str,
+    provider_kwargs: Mapping[str, object],
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    request: Final = {**_bridged_request(model, provider_kwargs, stream=False), **background_kwargs}
+
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith=url).mock(
+            return_value=httpx.Response(200, json=_searched_responses_body(model))
+        )
+        response: Final = litellm.completion(**request)
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "pong"
+    assert json.loads(upstream.calls.last.request.content)["background"] is False
+
+
+@pytest.mark.parametrize(
+    ("model", "url", "provider_kwargs", "streams_upstream"),
+    [
+        ("chatgpt/gpt-5.5", "https://chatgpt.com/backend-api/codex/responses", {}, True),
+        (
+            "bedrock/in.openai.gpt-5.6-luna",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses",
+            {"aws_region_name": "us-east-1"},
+            False,
+        ),
+    ],
+    ids=["chatgpt", "bedrock-runtime"],
+)
+def test_bridged_chat_keeps_serving_background_on_a_provider_that_never_sends_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: "os.PathLike[str]",
+    model: str,
+    url: str,
+    provider_kwargs: Mapping[str, object],
+    streams_upstream: bool,
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    for chatgpt_env in ("CHATGPT_AUTH_FILE", "CHATGPT_API_BASE", "OPENAI_CHATGPT_API_BASE"):
+        monkeypatch.delenv(chatgpt_env, raising=False)
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", os.fspath(tmp_path))
+    with open(os.path.join(tmp_path, "auth.json"), "w") as auth_file:
+        json.dump({"access_token": "token", "account_id": "acct", "expires_at": 4102444800}, auth_file)
+    request: Final = {**_bridged_request(model, provider_kwargs, stream=False), "background": True}
+
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith=url).mock(
+            return_value=(
+                httpx.Response(
+                    200,
+                    text=_responses_sse(_searched_responses_body(model)),
+                    headers={"content-type": "text/event-stream"},
+                )
+                if streams_upstream
+                else httpx.Response(200, json=_searched_responses_body(model))
+            )
+        )
+        response: Final = litellm.completion(**request)
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "pong"
+    assert "background" not in json.loads(upstream.calls.last.request.content)
+
+
+def test_bridged_chat_rejects_background_on_a_model_the_provider_cannot_stream_live(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_cost: Final = cast(MutableMapping[str, object], litellm.model_cost)  # cast-ok: litellm.model_cost is untyped
+    monkeypatch.setitem(
+        model_cost,
+        "faked-stream-responses-model",
+        {"litellm_provider": "openai", "mode": "responses", "supports_native_streaming": False},
+    )
+
+    with respx.mock(assert_all_called=False) as router:
+        upstream: Final = router.post(url__startswith="https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=_searched_responses_body("faked-stream-responses-model"))
+        )
+        with pytest.raises(litellm.UnsupportedParamsError) as raised:
+            litellm.completion(
+                model="openai/faked-stream-responses-model",
+                messages=[{"role": "user", "content": "ping"}],
+                api_key="test-key",
+                stream=True,
+                background=True,
+            )
+
+    assert raised.value.status_code == 400
+    assert "background" in raised.value.message
+    assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://api.openai.com/v1",
+        "https://eu.api.openai.com/v1",
+        "https://my-resource.openai.azure.com/openai/v1",
+        "https://my-resource.cognitiveservices.azure.com/openai/v1",
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["not-streamed", "stream-the-model-cannot-serve-live"])
+def test_bridged_chat_rejects_background_on_a_pass_through_deployment_openai_serves(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, api_base: str
+) -> None:
+    model_cost: Final = cast(MutableMapping[str, object], litellm.model_cost)  # cast-ok: litellm.model_cost is untyped
+    monkeypatch.setitem(
+        model_cost,
+        "custom_openai/passthrough-model",
+        {"litellm_provider": "custom_openai", "mode": "responses", "supports_native_streaming": False},
+    )
+
+    with respx.mock(assert_all_called=False) as router:
+        upstream: Final = router.post(url__startswith=api_base).mock(
+            return_value=httpx.Response(200, json=_searched_responses_body("passthrough-model"))
+        )
+        with pytest.raises(litellm.UnsupportedParamsError) as raised:
+            litellm.completion(
+                model="custom_openai/passthrough-model",
+                messages=[{"role": "user", "content": "ping"}],
+                api_base=api_base,
+                api_key="test-key",
+                stream=stream,
+                background=True,
+                model_info={"mode": "responses", "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]},
+            )
+
+    assert raised.value.status_code == 400
+    assert "background" in raised.value.message
+    assert upstream.call_count == 0
+
+
+_PASS_THROUGH_MODEL_INFO: Final[Mapping[str, object]] = MappingProxyType(
+    {"mode": "responses", "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]}
+)
+
+_INLINE_SERVERS: Final = pytest.mark.parametrize(
+    "model",
+    [
+        "openai/self-hosted-model",
+        "openai/responses/self-hosted-model",
+        "custom_openai/self-hosted-model",
+        "hosted_vllm/self-hosted-model",
+        "litellm_proxy/self-hosted-model",
+        "openrouter/openai/gpt-5.3-codex",
+        "refuseless/deepseek-v4.1-flash-fast",
+        "openinfer/@oi/Qwen3.5-9B",
+        "zerogpu/meta-llama/llama-3.1-8b-instruct",
+        "edenai/google/gemma-4-31b-it",
+        "edenai/google-model-without-a-prefix",
+    ],
+)
+
+
+def _inline_request(model: str) -> Mapping[str, object]:
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "api_base": "https://inline-server.invalid/v1",
+        "api_key": "test-key",
+        "background": True,
+        "model_info": dict(_PASS_THROUGH_MODEL_INFO),
+    }
+
+
+@_INLINE_SERVERS
+def test_bridged_chat_sends_background_to_a_server_not_known_to_start_a_run(model: str) -> None:
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__regex=r"https://inline-server\.invalid/.*/responses").mock(
+            return_value=httpx.Response(200, json=_searched_responses_body("self-hosted-model"))
+        )
+        response: Final = litellm.completion(**_inline_request(model))
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "pong"
+    assert json.loads(upstream.calls.last.request.content)["background"] is True
+
+
+def test_bridged_chat_keeps_serving_a_faked_stream_with_background_on_a_server_not_known_to_start_a_run() -> None:
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith="https://inline-server.invalid/v1/responses").mock(
+            return_value=httpx.Response(200, json=_searched_responses_body("self-hosted-model"))
+        )
+        stream: Final = litellm.completion(**_inline_request("openai/self-hosted-model"), stream=True)
+        assert isinstance(stream, CustomStreamWrapper)
+        text: Final = "".join(chunk.choices[0].delta.content or "" for chunk in stream if chunk.choices)
+
+    assert text == "pong"
+    assert json.loads(upstream.calls.last.request.content)["background"] is True
+
+
+def test_bridged_chat_sends_background_to_the_server_a_supplied_client_points_at() -> None:
+    request: Final = {
+        key: value for key, value in _inline_request("openai/self-hosted-model").items() if key != "api_base"
+    }
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith="https://inline-server.invalid/v1/responses").mock(
+            return_value=httpx.Response(200, json=_searched_responses_body("self-hosted-model"))
+        )
+        response: Final = litellm.completion(
+            **request, client=openai.OpenAI(base_url="https://inline-server.invalid/v1", api_key="test-key")
+        )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "pong"
+    assert json.loads(upstream.calls.last.request.content)["background"] is True
+
+
+@pytest.mark.parametrize(
+    "drop_kwargs",
+    [{"drop_params": True}, {"additional_drop_params": ["background"]}],
+    ids=["drop-params", "additional-drop-params"],
+)
+@_INLINE_SERVERS
+def test_bridged_chat_drops_background_on_any_server_when_the_caller_asks_to(
+    drop_kwargs: Mapping[str, object], model: str
+) -> None:
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith="https://inline-server.invalid/").mock(
+            return_value=httpx.Response(200, json=_searched_responses_body("self-hosted-model"))
+        )
+        response: Final = litellm.completion(**_inline_request(model), **drop_kwargs)
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "pong"
+    assert "background" not in json.loads(upstream.calls.last.request.content)
+
+
+def _unfinished_run_body(status: str) -> Mapping[str, object]:
+    return {
+        "id": "resp_unfinished_run",
+        "object": "response",
+        "created_at": 1789788253,
+        "status": status,
+        "background": True,
+        "model": "self-hosted-model",
+        "output": [],
+        "usage": None,
+    }
+
+
+async def _background_call_to_a_retried_queueing_server(caller: str) -> object:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "queueing-server",
+                "litellm_params": {
+                    "model": "openai/self-hosted-model",
+                    "api_base": "https://queueing-server.invalid/v1",
+                    "api_key": "test-key",
+                },
+                "model_info": {"mode": "responses"},
+            }
+        ],
+        num_retries=2,
+        retry_after=0,
+    )
+    request: Final = {
+        "model": "queueing-server",
+        "messages": [{"role": "user", "content": "ping"}],
+        "background": True,
+    }
+    if caller == "acompletion":
+        return await router.acompletion(**request)
+    return router.completion(**request)
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress"])
+@pytest.mark.parametrize("caller", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_bridged_chat_answers_400_after_one_run_when_an_unknown_server_starts_it(
+    monkeypatch: pytest.MonkeyPatch, caller: str, status: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith="https://queueing-server.invalid/v1/responses").mock(
+            return_value=httpx.Response(200, json=_unfinished_run_body(status))
+        )
+        with pytest.raises(litellm.UnsupportedParamsError) as raised:
+            await _background_call_to_a_retried_queueing_server(caller)
+
+    assert raised.value.status_code == 400
+    assert "background" in raised.value.message
+    assert "started a background run" in raised.value.message
+    assert upstream.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        ("edenai/openai/gpt-5.3-codex", "https://run-starter.invalid/v3"),
+        ("edenai/azure/gpt-5.3-codex", "https://run-starter.invalid/v3"),
+        ("edenai/microsoft/mai-model", "https://run-starter.invalid/v3"),
+        ("edenai/meta/muse-model", "https://run-starter.invalid/v3"),
+        ("edenai/gpt-5.3-codex", "https://run-starter.invalid/v3"),
+        ("sail/any-model", "https://run-starter.invalid/v1"),
+        ("neosantara/any-model", "https://run-starter.invalid/v1"),
+        ("meta/any-model", "https://run-starter.invalid/v1"),
+        ("manus/any-model", "https://run-starter.invalid"),
+        ("perplexity/any-model", "https://run-starter.invalid"),
+        ("azure_ai/any-model", "https://my-resource.services.ai.azure.com"),
+        ("openai/any-model", "https://my-resource.openai.azure.com/openai/v1"),
+        ("openai/any-model", "https://my-resource.services.ai.azure.com/openai/v1"),
+        ("openai/any-model", "https://my-resource.cognitiveservices.azure.com/openai/v1"),
+        ("openai/responses/any-model", "https://api.openai.com/v1"),
+    ],
+)
+def test_bridged_chat_rejects_background_on_a_provider_that_starts_a_run(model: str, api_base: str) -> None:
+    with respx.mock(assert_all_called=False) as router:
+        upstream: Final = router.post(url__startswith=api_base).mock(
+            return_value=httpx.Response(200, json=_searched_responses_body(model.split("/", 1)[1]))
+        )
+        with pytest.raises(litellm.UnsupportedParamsError) as raised:
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "ping"}],
+                api_base=api_base,
+                api_key="test-key",
+                background=True,
+                allowed_openai_params=["background"],
+                model_info={"mode": "responses"},
+            )
+
+    assert raised.value.status_code == 400
+    assert "background" in raised.value.message
+    assert upstream.call_count == 0
+
+
+_FUNCTION_TOOL: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "function",
+        "function": {"name": "lookup", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}},
+    }
+)
+
+
+@pytest.mark.parametrize("deployment", ["gpt-5.5-demo1", "gpt-5.5-o4"])
+def test_bridged_chat_streams_the_run_of_an_azure_deployment_bridged_for_its_tools(deployment: str) -> None:
+    api_base: Final = "https://my-resource.openai.azure.com"
+
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith=f"{api_base}/openai/responses").mock(
+            return_value=httpx.Response(
+                200,
+                text=_responses_sse(_searched_responses_body(deployment)),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        stream: Final = litellm.completion(
+            model=f"azure/{deployment}",
+            messages=[{"role": "user", "content": "ping"}],
+            api_base=api_base,
+            api_key="test-key",
+            api_version="2025-04-01-preview",
+            tools=[dict(_FUNCTION_TOOL)],
+            reasoning_effort="low",
+            stream=True,
+            background=True,
+        )
+        assert isinstance(stream, CustomStreamWrapper)
+        text: Final = "".join(chunk.choices[0].delta.content or "" for chunk in stream if chunk.choices)
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert text == "pong"
+    assert (sent["stream"], sent["background"]) == (True, True)
+
+
+def test_bridged_chat_rejects_background_on_a_model_bridged_for_its_tools_that_cannot_stream_live(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_cost: Final = cast(MutableMapping[str, object], litellm.model_cost)  # cast-ok: litellm.model_cost is untyped
+    monkeypatch.setitem(
+        model_cost,
+        "gpt-5.5-faked-stream",
+        {"litellm_provider": "openai", "mode": "chat", "supports_native_streaming": False},
+    )
+
+    with respx.mock(assert_all_called=False) as router:
+        upstream: Final = router.post(url__startswith="https://api.openai.com/v1/").mock(
+            return_value=httpx.Response(200, json=_searched_responses_body("gpt-5.5-faked-stream"))
+        )
+        with pytest.raises(litellm.UnsupportedParamsError) as raised:
+            litellm.completion(
+                model="openai/gpt-5.5-faked-stream",
+                messages=[{"role": "user", "content": "ping"}],
+                api_key="test-key",
+                tools=[dict(_FUNCTION_TOOL)],
+                reasoning_effort="low",
+                stream=True,
+                background=True,
+            )
+
+    assert raised.value.status_code == 400
+    assert "background" in raised.value.message
+    assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("model", "sent_background"),
+    [("volcengine/seed-2-0-mini-260428", None), ("bigmodel/glm-5.3-flash", True)],
+)
+def test_bridged_chat_keeps_serving_allowed_background_on_a_provider_that_starts_no_run(
+    model: str, sent_background: bool | None
+) -> None:
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith="https://inline-provider.invalid/").mock(
+            return_value=httpx.Response(200, json=_searched_responses_body(model.split("/", 1)[1]))
+        )
+        response: Final = litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "ping"}],
+            api_base="https://inline-provider.invalid/v1",
+            api_key="test-key",
+            background=True,
+            allowed_openai_params=["background"],
+            model_info={"mode": "responses"},
+        )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "pong"
+    assert json.loads(upstream.calls.last.request.content).get("background") is sent_background
+
+
+def test_bridged_chat_keeps_serving_background_on_a_deployment_that_falls_back_to_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_cost: Final = cast(MutableMapping[str, object], litellm.model_cost)  # cast-ok: litellm.model_cost is untyped
+    monkeypatch.setitem(
+        model_cost, "azure_ai/serverless-responses-model", {"litellm_provider": "azure_ai", "mode": "responses"}
+    )
+    api_base: Final = "https://serverless-endpoint.eastus2.models.ai.azure.com"
+
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith=api_base).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-serverless",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "serverless-responses-model",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+        )
+        response: Final = litellm.completion(
+            model="azure_ai/serverless-responses-model",
+            messages=[{"role": "user", "content": "ping"}],
+            api_base=api_base,
+            api_key="test-key",
+            background=True,
+        )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "pong"
+    assert "background" not in json.loads(upstream.calls.last.request.content)
+
+
+@_BRIDGED_PROVIDERS
+def test_bridged_chat_stream_forwards_background_and_streams_the_run(
+    monkeypatch: pytest.MonkeyPatch, model: str, url: str, provider_kwargs: Mapping[str, object]
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    request: Final = {**_bridged_request(model, provider_kwargs, stream=True), "background": True}
+
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith=url).mock(
+            return_value=httpx.Response(
+                200,
+                text=_responses_sse(_searched_responses_body(model)),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        stream: Final = litellm.completion(**request)
+        assert isinstance(stream, CustomStreamWrapper)
+        text: Final = "".join(chunk.choices[0].delta.content or "" for chunk in stream if chunk.choices)
+
+    assert text == "pong"
+    assert json.loads(upstream.calls.last.request.content)["background"] is True
+
+
 def _json_message(item_id: str, document: Mapping[str, object]) -> Mapping[str, object]:
     return {
         "type": "message",
@@ -424,7 +1000,9 @@ async def test_bridged_structured_output_call_is_logged_with_the_json_document_t
         router.post(url__startswith="https://api.openai.com/v1/responses").mock(
             return_value=httpx.Response(200, json=response_body)
         )
-        served: Final = await litellm.acompletion(**request) if caller == "acompletion" else litellm.completion(**request)
+        served: Final = (
+            await litellm.acompletion(**request) if caller == "acompletion" else litellm.completion(**request)
+        )
         logged: Final = await asyncio.to_thread(recorder.seen_by_caller[caller].get, timeout=10)
 
     assert isinstance(served, ModelResponse)
@@ -462,7 +1040,9 @@ async def _logged_text_completion(
     return served, logged, response_body
 
 
-@pytest.mark.parametrize(("caller", "call_type"), [("completion", "text_completion"), ("acompletion", "atext_completion")])
+@pytest.mark.parametrize(
+    ("caller", "call_type"), [("completion", "text_completion"), ("acompletion", "atext_completion")]
+)
 @pytest.mark.asyncio
 async def test_bridged_text_completion_is_logged_and_priced_under_the_callers_call_type(
     monkeypatch: pytest.MonkeyPatch, caller: str, call_type: str
@@ -492,7 +1072,9 @@ async def test_bridged_text_completion_is_logged_as_the_text_completion_it_serve
 def _served_message_start_id(events: Sequence[bytes]) -> object:
     lines: Final = b"".join(events).decode().splitlines()
     starts: Final = tuple(
-        json.loads(line.removeprefix("data:")) for line in lines if line.startswith("data:") and '"message_start"' in line
+        json.loads(line.removeprefix("data:"))
+        for line in lines
+        if line.startswith("data:") and '"message_start"' in line
     )
     assert len(starts) == 1
     return starts[0]["message"]["id"]
@@ -807,19 +1389,6 @@ def test_convert_chat_completion_messages_to_responses_api_tool_result_with_imag
 
 
 def test_convert_chat_completion_messages_to_responses_api_tool_result_with_text():
-    """
-    Test that tool messages with text content are correctly transformed to Responses API format.
-
-    This is a regression test for the issue where tool results were being transformed
-    with type='output_text' instead of type='input_text', which caused OpenAI's Responses API
-    to reject the request with "Invalid value: 'output_text'".
-
-    Chat Completion format:
-        {"role": "tool", "tool_call_id": "call_abc123", "content": "15 degrees"}
-
-    Responses API format should use input_text, not output_text:
-        {"type": "function_call_output", "call_id": "call_abc123", "output": [{"type": "input_text", "text": "15 degrees"}]}
-    """
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         LiteLLMResponsesTransformationHandler,
     )
@@ -855,29 +1424,8 @@ def test_convert_chat_completion_messages_to_responses_api_tool_result_with_text
 
     response, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
 
-    # Find the function_call_output item
-    function_call_output = None
-    for item in response:
-        if item.get("type") == "function_call_output":
-            function_call_output = item
-            break
-
-    assert function_call_output is not None, "function_call_output not found in response"
-    assert function_call_output["call_id"] == "call_abc123"
-
-    # Check that the output is correctly transformed to use input_text, not output_text
-    output = function_call_output["output"]
-    assert isinstance(output, list), "output should be a list"
-    assert len(output) == 1, "output should have one item"
-
-    text_item = output[0]
-    # Should be transformed to use input_text for tool results in Responses API format
-    assert text_item["type"] == "input_text", (
-        f"Expected type 'input_text' for tool result, got '{text_item.get('type')}'"
-    )
-    assert text_item["text"] == "15 degrees", f"Expected text '15 degrees', got '{text_item.get('text')}'"
-
-    print("✓ Tool result with text correctly transformed to use input_text for Responses API format")
+    function_call_output = next(item for item in response if item.get("type") == "function_call_output")
+    assert function_call_output == {"type": "function_call_output", "call_id": "call_abc123", "output": "15 degrees"}
 
 
 def test_openai_responses_chunk_parser_reasoning_summary():
@@ -949,6 +1497,105 @@ def test_bridged_reasoning_summary_parts_rebuild_into_the_one_choice_they_stream
     assert [(choice.index, choice.message.reasoning_content, choice.message.content) for choice in rebuilt.choices] == [
         (0, "First part. Second part. Next item.", "Answer")
     ]
+
+
+def _cited_message(item_id: str, text: str, cited: str, url: str) -> Mapping[str, object]:
+    start: Final = text.index(cited)
+    citation: Final = {
+        "type": "url_citation",
+        "url": url,
+        "title": cited,
+        "start_index": start,
+        "end_index": start + len(cited),
+    }
+    return {
+        "type": "message",
+        "id": item_id,
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": [citation]}],
+    }
+
+
+def _cited_message_events(output_index: int, message: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+    part: Final = cast(Sequence[Mapping[str, object]], message["content"])[0]
+    address: Final = {"output_index": output_index, "item_id": message["id"], "content_index": 0}
+    return (
+        {"type": "response.output_text.delta", **address, "delta": part["text"], "logprobs": []},
+        *(
+            {"type": "response.output_text.annotation.added", **address, "annotation_index": index, "annotation": cite}
+            for index, cite in enumerate(cast(Sequence[object], part["annotations"]))
+        ),
+    )
+
+
+@pytest.mark.parametrize("response_format", [None, {"type": "json_object"}])
+def test_bridged_chat_stream_carries_the_annotations_the_non_stream_reply_has(
+    monkeypatch: pytest.MonkeyPatch, response_format: Mapping[str, object] | None
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    messages: Final = (
+        _cited_message("msg_1", "Sunny in Paris. ", "Paris", "https://a.example"),
+        _cited_message("msg_2", "Rain in Oslo.", "Oslo", "https://b.example"),
+    )
+    reply: Final = {
+        "id": "resp_cited",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "model": "gpt-5-mini",
+        "output": messages,
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+    events: Final = (
+        {"type": "response.created", "response": {**reply, "status": "in_progress", "output": []}},
+        *itertools.chain.from_iterable(
+            (
+                *_cited_message_events(index, message),
+                {
+                    "type": "response.output_text.annotation.added",
+                    "output_index": index,
+                    "item_id": message["id"],
+                    "content_index": 0,
+                    "annotation_index": 1,
+                    "annotation": {"type": "file_citation", "file_id": "file_1", "filename": "a.txt", "index": 0},
+                },
+                {"type": "response.output_item.done", "output_index": index, "item": message},
+            )
+            for index, message in enumerate(messages)
+        ),
+        {"type": "response.completed", "response": reply},
+    )
+    sse: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    request: Final = {
+        "model": "openai/responses/gpt-5-mini",
+        "api_key": "test-key",
+        "messages": [{"role": "user", "content": "weather?"}],
+        **({"response_format": response_format} if response_format else {}),
+    }
+
+    def respond(http_request: httpx.Request) -> httpx.Response:
+        if json.loads(http_request.content).get("stream"):
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json=reply)
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(url__startswith="https://api.openai.com/v1/responses").mock(side_effect=respond)
+        whole: Final = litellm.completion(**request).choices[0].message
+        chunks: Final = list(litellm.completion(**request, stream=True))
+
+    deltas: Final = [choice.delta for choice in itertools.chain.from_iterable(chunk.choices for chunk in chunks)]
+    streamed: Final = list(
+        itertools.chain.from_iterable(getattr(delta, "annotations", None) or () for delta in deltas)
+    )
+    streamed_text: Final = "".join(delta.content or "" for delta in deltas)
+    rebuilt: Final = litellm.stream_chunk_builder(chunks=chunks).choices[0].message
+
+    assert streamed_text == whole.content
+    assert streamed == whole.annotations
+    assert [streamed_text[a["start_index"] : a["end_index"]] for a in streamed] == [a["title"] for a in streamed]
+    assert len(streamed) == (1 if response_format else 2)
+    assert rebuilt.annotations == whole.annotations
 
 
 def test_chunk_parser_string_output_text_delta_produces_text():
@@ -1123,7 +1770,7 @@ def test_shared_converter_leaves_tool_search_items_and_namespace_out_by_default(
     assert input_items == [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "weather in Paris"}]},
         {"type": "function_call", "call_id": "call-ns", "name": "get_weather", "arguments": "{}"},
-        {"type": "function_call_output", "call_id": "call-ns", "output": [{"type": "input_text", "text": "sunny"}]},
+        {"type": "function_call_output", "call_id": "call-ns", "output": "sunny"},
     ]
 
 
@@ -1858,6 +2505,68 @@ def test_transform_request_drops_defer_loading_beside_client_tool_search(deferre
     assert "defer_loading" not in lookup_tool
 
 
+@pytest.mark.parametrize("extra_body", ["abc", ["x"]], ids=["string", "list"])
+def test_transform_request_rejects_a_non_object_extra_body_without_drop_params(extra_body, monkeypatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"extra_body.*drop_params"):
+        LiteLLMResponsesTransformationHandler().transform_request(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+            optional_params={"reasoning_effort": "low", "extra_body": extra_body},
+            litellm_params={},
+            headers={},
+            litellm_logging_obj=Mock(),
+        )
+
+
+@pytest.mark.parametrize("extra_body", ["abc", ["x"]], ids=["string", "list"])
+@pytest.mark.parametrize(
+    ("global_drop_params", "litellm_params"),
+    [(False, {"drop_params": True}), (True, {})],
+    ids=["request-drop-params", "global-drop-params"],
+)
+def test_transform_request_drops_a_non_object_extra_body_under_drop_params(
+    extra_body, global_drop_params, litellm_params, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+    logging_obj: Final = Mock()
+
+    def request(optional_params: dict[str, object]) -> dict[str, object]:
+        return LiteLLMResponsesTransformationHandler().transform_request(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+            optional_params=optional_params,
+            litellm_params=dict(litellm_params),
+            headers={},
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert request({"reasoning_effort": "low", "extra_body": extra_body}) == request({"reasoning_effort": "low"})
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [None, "", [], 0, False],
+    ids=["null", "empty-string", "empty-list", "zero", "false"],
+)
+def test_transform_request_reads_an_empty_extra_body_as_absent_without_drop_params(extra_body, monkeypatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    logging_obj: Final = Mock()
+
+    def request(optional_params: dict[str, object]) -> dict[str, object]:
+        return LiteLLMResponsesTransformationHandler().transform_request(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert request({"reasoning_effort": "low", "extra_body": extra_body}) == request({"reasoning_effort": "low"})
+
+
 @pytest.mark.parametrize(
     "deferred_tool",
     [
@@ -1951,6 +2660,80 @@ def test_extract_extra_body_params_reasoning_effort_override():
 
     # extra_body should no longer be in optional_params (it was popped)
     assert "extra_body" not in result
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "expected_reasoning", "expected_sent_effort"),
+    [
+        pytest.param({}, None, None, id="no-reasoning"),
+        pytest.param({"reasoning_effort": "low"}, {"effort": "low"}, "low", id="effort"),
+        pytest.param(
+            {"reasoning_effort": "low", "reasoning": {"effort": "high"}},
+            {"effort": "high"},
+            "high",
+            id="reasoning-object-after-effort",
+        ),
+        pytest.param(
+            {"reasoning": {"effort": "high"}, "reasoning_effort": "low"},
+            {"effort": "low"},
+            "low",
+            id="effort-after-reasoning-object",
+        ),
+        pytest.param(
+            {"reasoning_effort": "low", "reasoning": None}, {"effort": "low"}, "low", id="unset-reasoning-object"
+        ),
+        pytest.param(
+            {
+                "reasoning_effort": {"effort": "low", "summary": "auto"},
+                "extra_body": {"reasoning": {"summary": "auto"}},
+            },
+            {"summary": "auto"},
+            None,
+            id="summary-only-reasoning-object-in-extra-body",
+        ),
+        pytest.param(
+            {"reasoning_effort": "low", "extra_body": {"reasoning_effort": "high", "reasoning": {"effort": "medium"}}},
+            {"effort": "medium"},
+            "medium",
+            id="reasoning-object-after-effort-in-extra-body",
+        ),
+        pytest.param(
+            {"extra_body": {"reasoning": {"effort": "medium"}, "reasoning_effort": "high"}},
+            {"effort": "high"},
+            "high",
+            id="effort-after-reasoning-object-in-extra-body",
+        ),
+        pytest.param(
+            {"reasoning_effort": {"summary": "auto"}, "extra_body": {"reasoning_effort": "high"}},
+            {"effort": "high", "summary": "auto"},
+            "high",
+            id="effort-in-extra-body-keeps-the-requested-summary",
+        ),
+        pytest.param({"extra_body": {"reasoning": "high"}}, "high", None, id="reasoning-that-is-not-an-object"),
+    ],
+)
+def test_sent_reasoning_effort_is_the_effort_transform_request_sends(
+    optional_params: Mapping[str, object],
+    expected_reasoning: object,
+    expected_sent_effort: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    bridge_params: Final = copy.deepcopy(dict(optional_params))
+
+    sent_effort: Final = handler.sent_reasoning_effort(bridge_params)
+    request: Final = handler.transform_request(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hello"}],
+        optional_params=bridge_params,
+        litellm_params={},
+        headers={},
+        litellm_logging_obj=Mock(),
+    )
+
+    assert request.get("reasoning") == expected_reasoning
+    assert sent_effort == expected_sent_effort
 
 
 def test_transform_request_system_only_message_maps_to_system_input_item():
@@ -2152,6 +2935,174 @@ def test_response_completed_emits_is_finished():
     # response.completed should emit finish_reason='stop'
     assert len(result.choices) > 0, "result should have choices"
     assert result.choices[0].finish_reason == "stop", "response.completed should emit finish_reason='stop'"
+
+
+_BRIDGED_PROMPT: Final = "What is the capital of France?"
+_BRIDGED_REPLY: Final = "The capital of France is Paris."
+
+
+def _bridged_responses_sse(
+    usage: Mapping[str, object],
+    early_usage: Mapping[str, object] | None = None,
+    terminal_type: str = "response.completed",
+) -> bytes:
+    response: Final = {
+        "id": "resp_bridged",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-4o-mini",
+        "output": [],
+    }
+    in_progress: Final = {
+        **response,
+        "status": "in_progress",
+        **({} if early_usage is None else {"usage": early_usage}),
+    }
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": in_progress},
+        {"type": "response.in_progress", "sequence_number": 1, "response": in_progress},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 2,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": _BRIDGED_REPLY,
+        },
+        {
+            "type": terminal_type,
+            "sequence_number": 3,
+            "response": {**response, "status": terminal_type.removeprefix("response."), "usage": usage},
+        },
+    )
+    return b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
+
+
+class _ThreadRecordingEstimator:
+    def __init__(self) -> None:
+        self.threads: tuple[int, ...] = ()
+
+    def __call__(
+        self,
+        model: str,
+        request_input: object,
+        responses_api_request: Mapping[str, object],
+        generated_text: str,
+        *,
+        generated_reasoning: str,
+        use_default_image_token_count: bool,
+    ) -> ResponseAPIUsage | None:
+        self.threads = (*self.threads, threading.get_ident())
+        return _estimate_usage_safely(
+            model,
+            request_input,
+            responses_api_request,
+            generated_text,
+            generated_reasoning=generated_reasoning,
+            use_default_image_token_count=use_default_image_token_count,
+        )
+
+
+async def _relayed(stream: AsyncIterator[object]) -> AsyncIterator[object]:
+    async for event in stream:
+        yield event
+
+
+def _served_by_router(served: BaseResponsesAPIStreamingIterator, primary: BaseResponsesAPIStreamingIterator) -> object:
+    from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper
+
+    wrapper: Final = FallbackResponsesStreamWrapper(
+        async_generator=_relayed(served), attempt=Mock(), source_iterator=primary
+    )
+    if served is not primary:
+        wrapper.adopt_fallback_headers(served)
+    return wrapper
+
+
+@pytest.mark.parametrize(
+    "router", [None, "primary", "fallback"], ids=["direct", "router_served_primary", "router_served_fallback"]
+)
+@pytest.mark.parametrize("terminal_type", ["response.completed", "response.incomplete"])
+@pytest.mark.parametrize(
+    "early_usage",
+    [None, {"input_tokens": None, "output_tokens": None, "total_tokens": None}],
+    ids=["early_events_without_usage", "early_events_with_null_counts"],
+)
+@pytest.mark.parametrize(
+    ("usage", "served", "estimates"),
+    [
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30}, lambda estimated_output: (12, 18, 30), 0),
+        ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30}, lambda estimated_output: (24, 6, 30), 0),
+        (
+            {"input_tokens": 12, "output_tokens": 2.5, "total_tokens": None},
+            lambda estimated_output: (12, estimated_output, 12 + estimated_output),
+            1,
+        ),
+    ],
+    ids=["null_output_with_total", "unparseable_input_with_total", "fractional_output_without_total"],
+)
+async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_counts_filled(
+    usage: Mapping[str, object],
+    served: Callable[[int], tuple[int, int, int]],
+    estimates: int,
+    early_usage: Mapping[str, object] | None,
+    terminal_type: str,
+    router: str | None,
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+
+    estimated_output: Final = litellm.token_counter(
+        model="gpt-4o-mini", text=_BRIDGED_REPLY, count_response_tokens=True
+    )
+    estimator: Final = _ThreadRecordingEstimator()
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="bridged-chat-usage",
+        function_id="bridged-chat-usage",
+    )
+    responses_stream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=_bridged_responses_sse(usage, early_usage, terminal_type)),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+        estimate_usage=estimator,
+    )
+    failed_primary: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=b""),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
+        custom_llm_provider="openai",
+    )
+    bridge: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=(
+            responses_stream
+            if router is None
+            else _served_by_router(responses_stream, responses_stream if router == "primary" else failed_primary)
+        ),
+        sync_stream=False,
+    )
+
+    served_usages: Final = [chunk.usage async for chunk in bridge if getattr(chunk, "usage", None) is not None]
+
+    assert estimated_output > 0
+    assert [(chunk.prompt_tokens, chunk.completion_tokens, chunk.total_tokens) for chunk in served_usages] == [
+        served(estimated_output)
+    ]
+    assert len(estimator.threads) == estimates
+    assert threading.get_ident() not in estimator.threads
 
 
 def test_response_completed_with_function_calls_emits_tool_calls_finish_reason():
@@ -2442,6 +3393,39 @@ _PATCH: Final = "*** Begin Patch\n*** End Patch"
             {0: _PATCH},
             id="custom_tool_streamed_input_is_not_repeated_by_done_events",
         ),
+        pytest.param(
+            [
+                _tool_added(0),
+                _tool_arguments_delta(0, ""),
+                _tool_arguments_delta(0, '{"a":5,'),
+                _tool_arguments_delta(0, '"b":7}'),
+                _tool_arguments_done(0, _ADD_5_7),
+                _tool_item_done(0, _ADD_5_7),
+            ],
+            {0: _ADD_5_7},
+            id="empty_arguments_delta_before_streamed_deltas",
+        ),
+        pytest.param(
+            [
+                _tool_added(0),
+                _tool_arguments_delta(0, ""),
+                _tool_arguments_done(0, _ADD_5_7),
+                _tool_item_done(0, _ADD_5_7),
+            ],
+            {0: _ADD_5_7},
+            id="empty_arguments_delta_before_arguments_only_in_done_events",
+        ),
+        pytest.param(
+            [
+                _custom_tool_added(0),
+                _custom_tool_input_delta(0, ""),
+                _custom_tool_input_delta(0, _PATCH),
+                _custom_tool_input_done(0, _PATCH),
+                _custom_tool_item_done(0, _PATCH),
+            ],
+            {0: _PATCH},
+            id="empty_custom_tool_input_delta_before_streamed_input",
+        ),
     ],
 )
 def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_them(
@@ -2462,6 +3446,21 @@ def test_streamed_tool_call_arguments_match_upstream_whichever_event_carries_the
         for index in {tc.index for tc in tool_call_deltas}
     }
     assert assembled == expected_arguments
+
+
+@pytest.mark.parametrize(
+    "event_type", ["response.function_call_arguments.delta", "response.custom_tool_call_input.delta"]
+)
+def test_tool_arguments_delta_event_without_a_delta_is_rejected(event_type: str) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    iterator.chunk_parser(_tool_added(0))
+
+    with pytest.raises(ValueError, match="Invalid function argument delta"):
+        iterator.chunk_parser({"type": event_type, "output_index": 0})
 
 
 def test_text_plus_tool_calls_sequence():
@@ -2556,23 +3555,23 @@ def test_developer_message_content_uses_input_text():
     ]
 
 
-def test_tool_message_output_uses_input_text_not_output_text():
-    """
-    Test that tool message content uses input_text type, not output_text.
-
-    This is a regression test for a bug where tool results were transformed to:
-        {"type": "function_call_output", "output": [{"type": "output_text", "text": "..."}]}
-
-    But the Responses API expects input_text for tool results:
-        {"type": "function_call_output", "output": [{"type": "input_text", "text": "..."}]}
-
-    The incorrect format caused OpenAI to reject with:
-        "Invalid value: 'output_text'. Supported values are: 'input_text', 'input_image', and 'input_file'."
-    """
-    from litellm.completion_extras.litellm_responses_transformation.transformation import (
-        LiteLLMResponsesTransformationHandler,
-    )
-
+@pytest.mark.parametrize(
+    ("tool_content", "expected_output"),
+    [
+        pytest.param('{"temperature": 15}', '{"temperature": 15}', id="string"),
+        pytest.param("", "", id="empty-string"),
+        pytest.param(None, "", id="none"),
+        pytest.param(15, "15", id="non-string-scalar"),
+        pytest.param(
+            [{"type": "text", "text": "15 degrees"}],
+            [{"type": "input_text", "text": "15 degrees"}],
+            id="content-parts",
+        ),
+    ],
+)
+def test_tool_message_output_stays_a_string_unless_it_is_content_parts(
+    tool_content: str | int | list[dict[str, str]] | None, expected_output: str | list[dict[str, str]]
+) -> None:
     handler = LiteLLMResponsesTransformationHandler()
 
     messages = [
@@ -2584,40 +3583,17 @@ def test_tool_message_output_uses_input_text_not_output_text():
                 {
                     "id": "call_abc123",
                     "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "arguments": '{"location": "Paris"}',
-                    },
+                    "function": {"name": "get_weather", "arguments": '{"location": "Paris"}'},
                 }
             ],
         },
-        {
-            "role": "tool",
-            "tool_call_id": "call_abc123",
-            "content": '{"temperature": 15, "condition": "sunny"}',
-        },
+        {"role": "tool", "tool_call_id": "call_abc123", "content": tool_content},
     ]
 
     response, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
 
-    # Find the function_call_output item
-    function_call_output = None
-    for item in response:
-        if item.get("type") == "function_call_output":
-            function_call_output = item
-            break
-
-    assert function_call_output is not None, "function_call_output not found"
-    assert function_call_output["call_id"] == "call_abc123"
-
-    # The output should be a list with input_text type
-    output = function_call_output["output"]
-    assert isinstance(output, list), f"output should be a list, got {type(output)}"
-    assert len(output) == 1
-    assert output[0]["type"] == "input_text", f"Expected input_text, got {output[0].get('type')}"
-    assert output[0]["text"] == '{"temperature": 15, "condition": "sunny"}'
-
-    print("✓ Tool message output correctly uses input_text type")
+    function_call_output = next(item for item in response if item.get("type") == "function_call_output")
+    assert function_call_output["output"] == expected_output
 
 
 def test_multiple_tool_calls_in_single_choice():
@@ -4225,9 +5201,13 @@ async def test_streamed_reasoning_signature_reaches_messages_clients_and_never_c
         )
         sse: Final = b"".join([chunk async for chunk in messages_stream]).decode()
 
-    assert [getattr(delta, "thinking_blocks", None) for delta in chat_deltas if getattr(delta, "thinking_blocks", None)] == []
+    assert [
+        getattr(delta, "thinking_blocks", None) for delta in chat_deltas if getattr(delta, "thinking_blocks", None)
+    ] == []
     assert "".join(delta.content or "" for delta in chat_deltas) == "pong"
-    messages_events: Final = [json.loads(line[len("data: ") :]) for line in sse.splitlines() if line.startswith("data: ")]
+    messages_events: Final = [
+        json.loads(line[len("data: ") :]) for line in sse.splitlines() if line.startswith("data: ")
+    ]
     started: Final = [event["content_block"] for event in messages_events if event.get("type") == "content_block_start"]
     assert [block["type"] for block in started] == ["redacted_thinking", "text"]
     assert started[0]["data"] == encrypted_reasoning_signature("gAAAA_consumer")
@@ -4420,6 +5400,90 @@ def test_transform_response_hands_encrypted_reasoning_to_messages_clients_only()
     content: Final = anthropic_response["content"]
     assert [block["type"] for block in content] == ["redacted_thinking", "tool_use"]
     assert content[0]["data"] == encrypted_reasoning_signature(encrypted)
+
+
+@pytest.mark.parametrize(
+    ("call_type", "raw_content"),
+    [
+        pytest.param(
+            "anthropic_messages", [{"type": "reasoning_text", "text": "17 * 23 is 391."}], id="messages_client"
+        ),
+        pytest.param("acompletion", [], id="chat_client_reasoning_items_unchanged"),
+    ],
+)
+def test_transform_response_hands_raw_reasoning_text_to_messages_clients_as_thinking(
+    call_type: str, raw_content: list[dict[str, str]]
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from litellm.litellm_core_utils.prompt_templates.common_utils import encrypted_reasoning_signature
+    from litellm.llms.anthropic.messages.adapters.transformation import (
+        LiteLLMAnthropicMessagesAdapter,
+    )
+    from litellm.types.llms.openai import ResponsesAPIResponse
+    from litellm.types.utils import ModelResponse, Usage
+
+    encrypted: Final = "opaque-reasoning-handle"
+    reasoning: Final = ResponseReasoningItem.model_validate(
+        {
+            "id": "rs_raw",
+            "type": "reasoning",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "17 * 23 is 391."}],
+            "encrypted_content": encrypted,
+        }
+    )
+    answer: Final = ResponseOutputMessage.model_validate(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "391", "annotations": []}],
+        }
+    )
+    raw: Final = ResponsesAPIResponse.model_construct(
+        id="resp_raw",
+        created_at=1,
+        error=None,
+        incomplete_details=None,
+        model="deepseek-flash",
+        output=[reasoning, answer],
+        status="completed",
+        usage=None,
+    )
+    result: Final = LiteLLMResponsesTransformationHandler().transform_response(
+        model="deepseek-flash",
+        raw_response=raw,
+        model_response=ModelResponse(
+            id="chatcmpl-raw",
+            created=1,
+            model=None,
+            object="chat.completion",
+            system_fingerprint=None,
+            choices=[],
+            usage=Usage(completion_tokens=0, prompt_tokens=0, total_tokens=0),
+        ),
+        logging_obj=SimpleNamespace(call_type=call_type),
+        request_data={"model": "deepseek-flash"},
+        messages=[{"role": "user", "content": "What is 17 * 23?"}],
+        optional_params={},
+        litellm_params={},
+        encoding=Mock(),
+    )
+
+    assert list(result.choices[0].message.reasoning_items[0].get("content") or ()) == raw_content
+    if not raw_content:
+        return
+
+    anthropic_response: Final = LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(
+        response=result, tool_name_mapping=None
+    )
+    assert anthropic_response["content"] == [
+        {"type": "thinking", "thinking": "17 * 23 is 391.", "signature": encrypted_reasoning_signature(encrypted)},
+        {"type": "text", "text": "391"},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -5126,7 +6190,7 @@ def test_convert_chat_completion_messages_maps_custom_tool_call_history():
     assert {
         "type": "function_call_output",
         "call_id": "call_f",
-        "output": [{"type": "input_text", "text": "a.py"}],
+        "output": "a.py",
     } in input_items
 
 
@@ -5664,6 +6728,51 @@ def test_transform_response_incomplete_partial_text_overrides_finish_reason_to_l
     assert choice.message.content == "partial answer"
 
 
+@pytest.mark.parametrize(
+    "fields_the_sdk_rejects",
+    [
+        pytest.param({"incomplete_details": {"reason": "context_limit"}}, id="unlisted_reason"),
+        pytest.param(
+            {"incomplete_details": {"reason": "context_limit"}, "truncation": "sliding"}, id="unlisted_truncation"
+        ),
+        pytest.param({"incomplete_details": {"reason": 5}}, id="non_string_reason"),
+    ],
+)
+def test_transform_response_incomplete_with_fields_outside_the_sdk_literals_maps_to_length(fields_the_sdk_rejects):
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+
+    upstream_body = {
+        "id": "resp_context_limit",
+        "object": "response",
+        "created_at": 1765800000,
+        "model": "llama-local",
+        "status": "incomplete",
+        **fields_the_sdk_rejects,
+        "output": [
+            {
+                "id": "msg_cut",
+                "type": "message",
+                "role": "assistant",
+                "status": "incomplete",
+                "content": [{"type": "output_text", "text": "The answer is cut right he", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 1200, "output_tokens": 360, "total_tokens": 1560},
+    }
+    raw_response = OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="llama-local",
+        raw_response=httpx.Response(status_code=200, content=json.dumps(upstream_body).encode()),
+        logging_obj=MagicMock(),
+    )
+
+    result = _call_transform_response(LiteLLMResponsesTransformationHandler(), raw_response)
+
+    assert [(choice.finish_reason, choice.message.content) for choice in result.choices] == [
+        ("length", "The answer is cut right he")
+    ]
+    assert (result.usage.prompt_tokens, result.usage.completion_tokens) == (1200, 360)
+
+
 def test_response_incomplete_stream_event_emits_length_and_usage():
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,
@@ -5802,6 +6911,118 @@ def test_assistant_thinking_blocks_become_a_reasoning_input_item():
     reasoning_item = next(item for item in input_items if item.get("type") == "reasoning")
     assert reasoning_item["summary"] == [{"type": "summary_text", "text": "August in Denver is dry."}]
     assert "id" not in reasoning_item
+
+
+@pytest.mark.parametrize("signature", ["", "sig1"])
+@pytest.mark.parametrize(
+    "tool_calls",
+    [None, [{"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}]],
+)
+def test_thinking_parts_in_assistant_content_become_a_reasoning_input_item(
+    signature: str, tool_calls: list[dict[str, object]] | None
+) -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {"role": "user", "content": "What is the weather in Denver?"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "August in Denver is dry.", "signature": signature},
+                {"type": "redacted_thinking", "data": "REDACTED"},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            **({"tool_calls": tool_calls} if tool_calls else {}),
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items[1:3] == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_blocks_win_over_thinking_parts_in_assistant_content() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Denver gets snow in August.", "signature": "sig1"},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "August in Denver is dry.", "signature": "sig2"}],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_parts_in_content_replay_when_thinking_blocks_hold_nothing_readable() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "August in Denver is dry.", "signature": ""},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            "thinking_blocks": [{"type": "redacted_thinking", "data": "REDACTED"}],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_part_with_text_chunks_replays_their_text_as_reasoning() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": [{"type": "text", "text": "August in Denver "}, {"type": "text", "text": "is dry."}],
+                },
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_part_holding_its_words_under_text_stays_assistant_text() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {"role": "assistant", "content": [{"type": "thinking", "text": "August in Denver is dry."}]},
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "August in Denver is dry."}],
+        },
+    ]
 
 
 def test_thinking_only_assistant_turn_still_sends_its_reasoning():
@@ -6987,10 +8208,18 @@ def test_transform_request_leaves_cache_control_off_the_wire_for_bedrock_mantle(
 @pytest.mark.parametrize("location", ["optional", "extra_body", "litellm", "litellm_extra_body"])
 def test_auto_truncation_keeps_system_prompt_in_instructions(location: str) -> None:
     truncation: Final = {"truncation": "auto"}
-    optional: Final = truncation if location == "optional" else {"extra_body": truncation} if location == "extra_body" else {}
+    optional: Final = (
+        truncation if location == "optional" else {"extra_body": truncation} if location == "extra_body" else {}
+    )
     params: Final = {
         "custom_llm_provider": "openai",
-        **(truncation if location == "litellm" else {"extra_body": truncation} if location == "litellm_extra_body" else {}),
+        **(
+            truncation
+            if location == "litellm"
+            else {"extra_body": truncation}
+            if location == "litellm_extra_body"
+            else {}
+        ),
     }
     request: Final = _bridged_transform_request(
         "gpt-6.2-sol",
@@ -7090,6 +8319,29 @@ def test_system_input_is_limited_to_openai_family_bridges(provider: str | None, 
     ]
 
 
+@pytest.mark.parametrize(
+    ("model", "base_model", "native"),
+    [
+        ("qa-native", None, True),
+        ("chat_completions/qa-native", None, True),
+        ("qa-chat-only", "qa-native", False),
+        ("qa-chat-only", None, False),
+    ],
+)
+def test_bedrock_system_prompt_follows_native_responses_capability(
+    model: str, base_model: str | None, native: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-chat-only", {"supported_endpoints": ["/v1/chat/completions"]})
+    request: Final = _bridged_transform_request(
+        model,
+        [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}],
+        {"custom_llm_provider": "bedrock", "base_model": base_model},
+    )
+    assert request.get("instructions") == (None if native else "Be brief.")
+    assert request["input"] == [*([_system_input_item("Be brief.")] if native else []), _USER_HI]
+
+
 def test_mid_conversation_system_reminder_as_string_and_as_text_block_produce_identical_input_items():
     handler: Final = LiteLLMResponsesTransformationHandler()
     reminder: Final = "<total_tokens>14982391 tokens left</total_tokens>"
@@ -7184,7 +8436,7 @@ def test_claude_code_shaped_history_keeps_a_stable_input_prefix_across_requests(
     assert json.dumps(second_input[: len(first_input)]) == json.dumps(first_input)
     assert second_input[len(first_input) :] == [
         {"type": "function_call", "call_id": "call_1", "name": "Read", "arguments": '{"file_path": "inventory.py"}'},
-        {"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_text", "text": "ITEMS = []"}]},
+        {"type": "function_call_output", "call_id": "call_1", "output": "ITEMS = []"},
         _system_input_item(second_reminder),
     ]
 
@@ -7943,9 +9195,7 @@ def test_transform_request_forwards_vertex_credentials_only_for_vertex_muse_mode
         litellm_logging_obj=Mock(),
     )
 
-    assert {key: request.get(key) for key in credentials} == (
-        credentials if forwards else dict.fromkeys(credentials)
-    )
+    assert {key: request.get(key) for key in credentials} == (credentials if forwards else dict.fromkeys(credentials))
 
 
 _USER_HI: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
@@ -7998,7 +9248,6 @@ async def test_truncation_auto_sends_a_system_prompt_too_long_for_instructions_a
     sent: Final = json.loads(call_sent.request.content)
     expected: Final = (None, [_system_input_item(prompt), _USER_HI]) if moves_to_input else (prompt, [_USER_HI])
     assert (sent.get("instructions"), sent["input"]) == expected
-
 
 
 def _tool_call(call_id: object, kind: Literal["function", "custom"]) -> dict[str, object]:
@@ -8152,3 +9401,33 @@ def test_bounded_call_id_fields_gives_a_long_id_repeated_across_items_one_replac
 
     assert len(set(sent_ids)) == 1 and sent_ids[0] != long_id, sent_ids
     assert isinstance(sent_ids[0], str) and len(sent_ids[0]) <= 64, sent_ids
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "adds_persistent_requirements"),
+    [("xai", "grok-4.20-multi-agent-latest", False), ("openai", "gpt-6.3-astra", True)],
+)
+def test_bridge_adds_the_clock_and_deadline_only_for_a_backend_that_takes_persistent_reasoning(
+    provider: str, model: str, adds_persistent_requirements: bool
+) -> None:
+    persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+    request: Final = LiteLLMResponsesTransformationHandler().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "and again"},
+        ],
+        optional_params={"reasoning_effort": persistent},
+        litellm_params={"custom_llm_provider": provider},
+        headers={},
+        litellm_logging_obj=Mock(),
+    )
+    sent_tools: Final = cast(list[Mapping[str, object]], request.get("tools") or [])
+    sent_input: Final = cast(list[Mapping[str, object]], request["input"])
+    timing_items: Final = [
+        item for item in sent_input if item.get("type") in ("reasoning_deadline", "current_time_reminder")
+    ]
+    assert cast(Mapping[str, object], request["reasoning"]).get("experimental") == persistent["experimental"]
+    assert any(tool.get("type") == "clock" for tool in sent_tools) is adds_persistent_requirements
+    assert bool(timing_items) is adds_persistent_requirements

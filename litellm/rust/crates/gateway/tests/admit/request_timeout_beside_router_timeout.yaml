@@ -1,5 +1,5 @@
 # Python reads request_timeout in place of the router's timeout when both are set, and so does the
-# native call.
+# Rust call.
 config:
   model_list:
     - model_name: claude

@@ -20,6 +20,11 @@ impl Settings {
         }
     }
 
+    /// The path the routes match for `path`, with its root path taken off.
+    pub fn route<'a>(&self, path: &'a str) -> &'a str {
+        route_path(path, self.root_path(path))
+    }
+
     /// `PerRequestRootPathMiddleware`: the longest `SERVER_ROOT_PATHS` entry the path sits under
     /// replaces `SERVER_ROOT_PATH` for that request.
     fn root_path(&self, path: &str) -> &str {
@@ -75,14 +80,14 @@ fn root_paths(raw: &str) -> Vec<String> {
         .split(',')
         .map(|item| item.trim_matches(isspace))
         .filter(|entry| !entry.is_empty())
-        .filter_map(normalized)
+        .filter_map(normalize_root_path)
         .collect();
     kept.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     kept.dedup();
     kept
 }
 
-fn normalized(entry: &str) -> Option<String> {
+fn normalize_root_path(entry: &str) -> Option<String> {
     if !entry.starts_with('/') {
         tracing::warn!(
             entry,

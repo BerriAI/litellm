@@ -5,13 +5,65 @@ Unit tests for OCR Guardrail Translation Handler
 import re
 
 import pytest
-
+from fastapi import HTTPException
+from opentelemetry.sdk.trace import TracerProvider
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.llms import get_guardrail_translation_mapping
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.mistral.ocr.guardrail_translation.handler import OCRHandler
-from litellm.types.utils import CallTypes
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_kind", ["model", "dict", "prefixed_dict"])
+@pytest.mark.parametrize("action", ["allow", "mask", "block"])
+async def test_ocr_guardrail_runs_when_auth_carries_a_live_otel_span(auth_kind: str, action: str) -> None:
+    class SpanFreeGuardrail(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict,
+            input_type: str,
+            logging_obj: object | None = None,
+        ) -> GenericGuardrailAPIInputs:
+            assert inputs.get("user_api_key_user_id") == "ocr-user"
+            assert inputs.get("user_api_key_team_id") == "ocr-team"
+            assert "user_api_key_parent_otel_span" not in inputs
+            if action == "block":
+                raise HTTPException(status_code=400, detail="blocked OCR text")
+            return {**inputs, "texts": ["[MASKED]"] if action == "mask" else inputs["texts"]}
+
+    provider = TracerProvider()
+    try:
+        with provider.get_tracer("ocr-test").start_as_current_span("POST /v1/ocr") as span:
+            auth = UserAPIKeyAuth(user_id="ocr-user", team_id="ocr-team", parent_otel_span=span)
+            auth_dict = auth.model_dump()
+            auth_input = {
+                "model": auth,
+                "dict": auth_dict,
+                "prefixed_dict": {f"user_api_key_{key}": value for key, value in auth_dict.items()},
+            }[auth_kind]
+            request_data: dict = {}
+            call = OCRHandler().process_output_response(
+                response=OCRResponse(pages=[OCRPage(index=0, markdown="OCR text")], model="ocr-test"),
+                guardrail_to_apply=SpanFreeGuardrail(guardrail_name="span-free"),
+                user_api_key_dict=auth_input,
+                request_data=request_data,
+            )
+            if action == "block":
+                with pytest.raises(HTTPException) as error:
+                    await call
+                assert error.value.status_code == 400
+            else:
+                result = await call
+                assert result.pages[0].markdown == ("[MASKED]" if action == "mask" else "OCR text")
+            entry = request_data["litellm_metadata"]["standard_logging_guardrail_information"][0]
+            assert entry["guardrail_status"] == ("guardrail_intervened" if action == "block" else "success")
+            assert auth.parent_otel_span is span
+    finally:
+        provider.shutdown()
 
 
 class MockGuardrail(CustomGuardrail):

@@ -1,20 +1,34 @@
+import datetime
+import json
 import sys
 import types
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent
 
 import litellm  # noqa: F401 - ensures litellm.responses.main is registered in sys.modules
+from litellm._logging import turn_on_json
+from litellm.completion_extras.litellm_responses_transformation.transformation import (
+    OpenAiResponsesToChatCompletionStreamIterator,
+)
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.responses.mcp.mcp_streaming_iterator import (
     MCPEnhancedStreamingIterator,
+    create_mcp_list_tools_events,
 )
+from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
     ResponsesAPIResponse,
@@ -92,6 +106,7 @@ def _mock_mcp_environment(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
         catalog=types.SimpleNamespace(operation=nullcontext),
         get_registry=MagicMock(return_value={}),
         call_tool=call_tool,
+        guardrails_for_tool_call=MagicMock(return_value=()),
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
     )
@@ -343,6 +358,110 @@ async def test_follow_up_call_failure_emits_terminal_error_event(monkeypatch):
     assert len(error_events) == 1
     assert error_events[0].error.type == "mcp_gateway_error"
     assert "boom from provider" in error_events[0].error.message
+
+
+def _logged_stacktraces(capfd: pytest.CaptureFixture[str], message_prefix: str) -> list[str]:
+    records: Final = [json.loads(line) for line in capfd.readouterr().err.splitlines() if line.strip()]
+    return [str(record.get("stacktrace", "")) for record in records if str(record["message"]).startswith(message_prefix)]
+
+
+def _starts_a_traceback(stacktrace: str) -> bool:
+    return stacktrace.startswith("Traceback (most recent call last)")
+
+
+class _UnreadableLabel:
+    def __str__(self) -> str:
+        raise RuntimeError("server label cannot be read")
+
+
+@pytest.mark.asyncio
+async def test_follow_up_call_failure_logs_one_json_record_with_its_traceback(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """With JSON logs on, a failed follow-up call logs one JSON record carrying the traceback, never a plain
+    multi-line traceback on stderr that a log shipper would split into one error per line."""
+    turn_on_json()
+    _mock_mcp_environment(monkeypatch)
+    monkeypatch.setattr(responses_main_module, "aresponses", AsyncMock(side_effect=RuntimeError("boom from provider")))
+    iterator: Final = _make_iterator(
+        [_output_item_added_chunk(), _completed_chunk([_function_call("call_1", "read_wiki_contents")])]
+    )
+    capfd.readouterr()
+
+    _ = [chunk async for chunk in iterator]
+
+    assert [_starts_a_traceback(trace) for trace in _logged_stacktraces(capfd, "Error creating follow-up")] == [True]
+
+
+@pytest.mark.asyncio
+async def test_initial_call_failure_logs_one_json_record_with_its_traceback(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    turn_on_json()
+    _mock_mcp_environment(monkeypatch)
+    monkeypatch.setattr(responses_main_module, "aresponses", AsyncMock(side_effect=RuntimeError("boom from provider")))
+    iterator: Final = _make_iterator([_output_item_added_chunk()])
+    capfd.readouterr()
+
+    await iterator._create_initial_response_iterator()
+
+    assert [_starts_a_traceback(trace) for trace in _logged_stacktraces(capfd, "Error creating initial")] == [True]
+
+
+@pytest.mark.asyncio
+async def test_list_tools_failure_logs_one_json_record_with_its_traceback(capfd: pytest.CaptureFixture[str]) -> None:
+    turn_on_json()
+    capfd.readouterr()
+
+    events: Final = await create_mcp_list_tools_events(
+        mcp_tools_with_litellm_proxy=[{"server_label": _UnreadableLabel()}],
+        user_api_key_auth=None,
+        base_item_id="mcp_1",
+        pre_processed_mcp_tools=[],
+    )
+
+    assert ResponsesAPIStreamEvents.MCP_LIST_TOOLS_FAILED in [event.type for event in events]
+    assert [_starts_a_traceback(trace) for trace in _logged_stacktraces(capfd, "Error creating MCP list")] == [True]
+
+
+@pytest.mark.asyncio
+async def test_tool_execution_failure_logs_one_json_record_with_its_traceback(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    turn_on_json()
+    _mock_mcp_environment(monkeypatch)
+    monkeypatch.setattr(responses_main_module, "aresponses", AsyncMock(return_value=_text_only_stream("done")))
+    tool_use_with_object_input: Final = {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "read_wiki_contents",
+        "input": {"repo": "berriai/litellm"},
+    }
+    iterator: Final = _make_iterator([_completed_chunk([tool_use_with_object_input])])
+    capfd.readouterr()
+
+    _ = [chunk async for chunk in iterator]
+
+    assert [_starts_a_traceback(trace) for trace in _logged_stacktraces(capfd, "Error in tool execution")] == [True]
+
+
+@pytest.mark.asyncio
+async def test_guardrail_block_logs_one_json_record_without_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    turn_on_json()
+    call_tool: Final = _mock_mcp_environment(monkeypatch)
+    callback: Final = CustomGuardrail(guardrail_name="blocked")
+    callback.mcp_block_behavior = "raise"
+    error: Final = HTTPException(status_code=400, detail={"error": "guardrail denied", "guardrail_name": "blocked"})
+    enrich_http_exception_with_guardrail_context(error, callback)
+    call_tool.side_effect = error
+    iterator: Final = _make_iterator([_completed_chunk([_function_call("call_1", "read_wiki_contents")])])
+    capfd.readouterr()
+
+    _ = [chunk async for chunk in iterator]
+
+    assert _logged_stacktraces(capfd, "Error in tool execution") == [""]
 
 
 @pytest.mark.asyncio
@@ -605,3 +724,69 @@ async def test_stream_without_auto_execute_is_forwarded_unchanged(monkeypatch):
     assert [c.output_index for c in chunks if hasattr(c, "output_index")] == [0, 0]
     assert [c.sequence_number for c in chunks if hasattr(c, "sequence_number")] == [0, 1, 2]
     aresponses_mock.assert_not_called()
+
+
+_UNCOUNTED_PROMPT: Final = "Reply with periwinkle"
+_UNCOUNTED_REPLY: Final = "periwinkle"
+
+
+def _only_round_without_an_output_count() -> ResponsesAPIStreamingIterator:
+    response: Final = {"id": "resp_uncounted", "object": "response", "created_at": 1, "model": "gpt-4o-mini", "output": []}
+    usage: Final = {"input_tokens": 12, "output_tokens": None, "total_tokens": None}
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {"type": "response.output_text.delta", "sequence_number": 1, "item_id": "msg_1", "output_index": 0,
+         "content_index": 0, "delta": _UNCOUNTED_REPLY},
+        {"type": "response.completed", "sequence_number": 2,
+         "response": {**response, "status": "completed", "usage": usage}},
+    )
+    return ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)),
+        model="gpt-4o-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=Logging(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": _UNCOUNTED_PROMPT}],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime.datetime(2026, 1, 1),
+            litellm_call_id="mcp-uncounted-output",
+            function_id="mcp-uncounted-output",
+        ),
+        request_data={"model": "gpt-4o-mini", "input": _UNCOUNTED_PROMPT},
+        custom_llm_provider="openai",
+    )
+
+
+async def _served_through_messages(stream: MCPEnhancedStreamingIterator) -> tuple[tuple[object, object], ...]:
+    bridge: Final = AnthropicResponsesStreamWrapper(responses_stream=stream, model="gpt-4o-mini")
+    usages: Final = [as_str_mapping(chunk.get("usage")) or {} async for chunk in bridge if chunk.get("type") == "message_delta"]
+    return tuple((usage.get("input_tokens"), usage.get("output_tokens")) for usage in usages)
+
+
+async def _served_through_chat(stream: MCPEnhancedStreamingIterator) -> tuple[tuple[object, object], ...]:
+    bridge: Final = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=stream, sync_stream=False)
+    usages: Final = [chunk.usage async for chunk in bridge if getattr(chunk, "usage", None) is not None]
+    return tuple((usage.prompt_tokens, usage.completion_tokens) for usage in usages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("served_through", (_served_through_messages, _served_through_chat), ids=("messages", "chat"))
+async def test_auto_execute_stream_whose_only_round_omits_output_count_reaches_a_bridged_client_filled(
+    served_through: Callable[[MCPEnhancedStreamingIterator], Awaitable[tuple[tuple[object, object], ...]]],
+) -> None:
+    estimated_output: Final = litellm.token_counter(
+        model="gpt-4o-mini", text=_UNCOUNTED_REPLY, count_response_tokens=True
+    )
+    stream: Final = MCPEnhancedStreamingIterator(
+        base_iterator=_only_round_without_an_output_count(),
+        mcp_events=[],
+        tool_server_map={},
+        mcp_tools_with_litellm_proxy=[{"require_approval": "never"}],
+        user_api_key_auth=None,
+        original_request_params={"model": "gpt-4o-mini", "input": _UNCOUNTED_PROMPT, "tools": [{"type": "mcp"}]},
+    )
+
+    assert estimated_output > 0
+    assert await served_through(stream) == ((12, estimated_output),)
+

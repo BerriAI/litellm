@@ -18,6 +18,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 import litellm
 from litellm.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.model_cost_table import write
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_TeamTableCachedObj, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import cache_key_object, cache_team_object
@@ -53,6 +54,19 @@ class Proxy:
 
 @pytest.fixture
 def proxy(monkeypatch: pytest.MonkeyPatch) -> Iterator[Proxy]:
+    write(
+        litellm.model_cost,
+        {
+            "gemini/gemini-2.5-pro": {
+                "litellm_provider": "gemini",
+                "mode": "chat",
+                "max_input_tokens": 1048576,
+                "max_output_tokens": 65536,
+                "input_cost_per_token": 0.00000125,
+                "output_cost_per_token": 0.00001,
+            }
+        },
+    )
     store: Final = SpendCounterStore(connect(None).spend_counters())
     cache: Final = UserApiKeyCache()
     logging: Final = ProxyLogging(user_api_key_cache=cache)

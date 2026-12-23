@@ -18,8 +18,8 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
+from litellm.cost.shared.guardrail_cost import billed_guardrail_cost_by_unit
 from litellm.litellm_core_utils.core_helpers import require_attributes
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import billed_guardrail_cost_by_unit
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES
 from litellm.proxy.db.spend_log_batching import spend_log_write_batches
 from litellm.proxy.utils import PrismaClient
@@ -90,13 +90,13 @@ class PendingRollups:
 
     def __init__(self) -> None:
         self.lock: Final = asyncio.Lock()
-        self.metrics: Mapping[_MetricsKey, Mapping[str, int]] = MappingProxyType({})
+        self.metrics: Mapping[_MetricsKey, Mapping[str, float]] = MappingProxyType({})
         self.units: Mapping[UsageUnitKey, UsageUnitIncrement] = MappingProxyType({})
 
 
 _PENDING_ROLLUPS: Final = PendingRollups()
 
-_NO_COUNTERS: Final[Mapping[str, int]] = MappingProxyType({})
+_NO_COUNTERS: Final[Mapping[str, float]] = MappingProxyType({})
 _NO_INCREMENT: Final = UsageUnitIncrement(units=0, cost=0.0, untracked_units=0)
 
 
@@ -125,14 +125,14 @@ def _merged_unit_rows(
 
 
 def _merged_metric_rows(
-    base: Mapping[_MetricsKey, Mapping[str, int]], extra: Mapping[_MetricsKey, Mapping[str, int]]
-) -> Mapping[_MetricsKey, Mapping[str, int]]:
-    def merged_counters(key: _MetricsKey) -> Mapping[str, int]:
+    base: Mapping[_MetricsKey, Mapping[str, float]], extra: Mapping[_MetricsKey, Mapping[str, float]]
+) -> Mapping[_MetricsKey, Mapping[str, float]]:
+    def merged_counters(key: _MetricsKey) -> Mapping[str, float]:
         base_counters: Final = base.get(key, _NO_COUNTERS)
         extra_counters: Final = extra.get(key, _NO_COUNTERS)
         return MappingProxyType(
             {
-                counter: int(base_counters.get(counter, 0)) + int(extra_counters.get(counter, 0))
+                counter: base_counters.get(counter, 0) + extra_counters.get(counter, 0)
                 for counter in _merged_keys(base_counters, extra_counters)
             }
         )
@@ -336,7 +336,7 @@ async def upsert_usage_unit_row(
     await table.upsert(where=where, data=data)
 
 
-async def _upsert_metrics_row(prisma_client: PrismaClient, key: _MetricsKey, agg: Mapping[str, int]) -> None:
+async def _upsert_metrics_row(prisma_client: PrismaClient, key: _MetricsKey, agg: Mapping[str, float]) -> None:
     n: Final = int(agg["requests_evaluated"])
     await DailyGuardrailMetricsRepository(prisma_client).table.upsert(
         where={"guardrail_id_date": {"guardrail_id": key.guardrail_id, "date": key.date}},
@@ -348,12 +348,16 @@ async def _upsert_metrics_row(prisma_client: PrismaClient, key: _MetricsKey, agg
                 "passed_count": int(agg["passed_count"]),
                 "blocked_count": int(agg["blocked_count"]),
                 "flagged_count": int(agg["flagged_count"]),
+                "total_latency_ms": agg["total_latency_ms"],
+                "latency_count": int(agg["latency_count"]),
             },
             "update": {
                 "requests_evaluated": {"increment": n},
                 "passed_count": {"increment": int(agg["passed_count"])},
                 "blocked_count": {"increment": int(agg["blocked_count"])},
                 "flagged_count": {"increment": int(agg["flagged_count"])},
+                "total_latency_ms": {"increment": agg["total_latency_ms"]},
+                "latency_count": {"increment": int(agg["latency_count"])},
             },
         },
     )
@@ -390,13 +394,14 @@ async def _record_guardrail_usage(
     sleep: Callable[[float], Awaitable[None]],
     pending: PendingRollups,
 ) -> None:
-    # Aggregate daily metrics by (guardrail_id, date). Latency/score metrics dropped.
-    daily_guardrail: Final[dict[_MetricsKey, dict[str, int]]] = defaultdict(
+    daily_guardrail: Final[dict[_MetricsKey, dict[str, float]]] = defaultdict(
         lambda: {
             "requests_evaluated": 0,
             "passed_count": 0,
             "blocked_count": 0,
             "flagged_count": 0,
+            "total_latency_ms": 0.0,
+            "latency_count": 0,
         }
     )
     index_rows_by_key: Final[dict[tuple[str, str], dict[str, object]]] = {}
@@ -432,6 +437,9 @@ async def _record_guardrail_usage(
                     daily_guardrail[key]["blocked_count"] += 1
                 else:
                     daily_guardrail[key]["flagged_count"] += 1
+                if isinstance(duration := entry.get("duration"), int | float) and 0 <= duration < float("inf"):
+                    daily_guardrail[key]["total_latency_ms"] += duration * 1000
+                    daily_guardrail[key]["latency_count"] += 1
             policy_id = entry.get("policy_id")
             prior = index_rows_by_key.get((request_id, guardrail_id))
             if prior is None or (prior["policy_id"] is None and policy_id is not None):
@@ -449,7 +457,6 @@ async def _record_guardrail_usage(
         pending.metrics = MappingProxyType({})
         pending.units = MappingProxyType({})
 
-    # Upsert daily guardrail metrics (counts only; latency/score dropped)
     evaluated_metrics: Final = MappingProxyType(
         {key: agg for key, agg in daily_guardrail.items() if int(agg["requests_evaluated"]) > 0}
     )

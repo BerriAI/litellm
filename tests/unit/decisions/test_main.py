@@ -25,7 +25,7 @@ from respx.models import Call
 import litellm
 from litellm._version import version as litellm_version
 from litellm.constants import AWS_SIGNING_MAX_THREADS
-from litellm.cost_calculator import get_response_cost_from_hidden_params
+from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.get_model_cost_map import ModelCostMapReloaded, install_model_cost_map
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -404,7 +404,7 @@ def test_decisions_cost_uses_litellm_token_pricing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_openai_decisions_uses_evaluation_pricing_and_explicit_base_model(
+async def test_openai_decisions_uses_decisions_pricing_and_explicit_base_model(
     respx_mock: respx.MockRouter,
     decisions_pricing_fields: None,
 ) -> None:
@@ -436,7 +436,7 @@ async def test_openai_decisions_uses_evaluation_pricing_and_explicit_base_model(
 
 
 @pytest.mark.asyncio
-async def test_systemone_uses_evaluation_pricing(respx_mock: respx.MockRouter, decisions_pricing_fields: None) -> None:
+async def test_systemone_uses_decisions_pricing(respx_mock: respx.MockRouter, decisions_pricing_fields: None) -> None:
     route: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_OPENAI_RESPONSE)
     response: Final = await litellm.asystemone(
         model="openai/gpt-6-luna",
@@ -716,6 +716,35 @@ async def test_litellm_proxy_decisions_bill_the_model_price_without_a_usable_cos
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prices", [{}, {"input_cost_per_token": 0.5}, {"input_cost_per_token": 0.001}])
+async def test_router_decisions_bill_the_cost_the_proxy_reports_whatever_prices_the_request_sends(
+    respx_mock: respx.MockRouter,
+    prices: Mapping[str, float],
+) -> None:
+    respx_mock.post("https://proxy.example/v1/decisions").respond(
+        json=_OPENAI_PREDICATE_RESPONSE, headers={"x-litellm-response-cost": "0.00042"}
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-decisions",
+                "litellm_params": {
+                    "model": "litellm_proxy/openai/gpt-6-luna",
+                    "api_base": "https://proxy.example/v1",
+                    "api_key": "proxy-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            }
+        ]
+    )
+
+    response: Final = await router.adecisions(model="priced-decisions", **_PROXY_COST_REQUEST, **prices)
+
+    assert response._hidden_params["response_cost"] == pytest.approx(0.00042)
+
+
+@pytest.mark.asyncio
 async def test_litellm_proxy_systemone_goes_to_the_proxy_systemone_endpoint_unchanged(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -752,7 +781,10 @@ async def test_litellm_proxy_systemone_goes_to_the_proxy_systemone_endpoint_unch
     [
         (
             "decisions",
-            {"input": "review", "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}]},
+            {
+                "input": "review",
+                "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            },
             _OPENAI_PREDICATE_RESPONSE,
         ),
         ("systemone", {"state": "review", "questions": _QUESTIONS}, _RESPONSE),
@@ -786,6 +818,105 @@ async def test_litellm_proxy_calls_pass_on_only_the_callers_own_drop_params(
 
 
 @pytest.mark.asyncio
+async def test_litellm_proxy_systemone_leaves_a_null_where_drop_params_dropped_an_image(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://proxy.example/v1/systemone").respond(json=_RESPONSE)
+
+    await litellm.asystemone(
+        model="litellm_proxy/gemini/gemini-decision-1",
+        state="review",
+        questions=_QUESTIONS,
+        images=[None, _PNG_DATA_URL, "not-an-image-url", _GIF_DATA_URL, {}],
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        drop_params=True,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["images"] == [None, _PNG_DATA_URL, None, _GIF_DATA_URL, None]
+    assert sent["drop_params"] is True
+
+
+@pytest.mark.asyncio
+async def test_litellm_proxy_decisions_leave_an_empty_image_where_drop_params_dropped_one(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://proxy.example/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+
+    await litellm.adecisions(
+        model="litellm_proxy/gemini/gemini-decision-1",
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": "not-an-image-url"},
+                    {"type": "input_text", "text": "compare"},
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                ],
+            },
+            {"role": "user", "content": [{"type": "input_image", "image_url": "not-an-image-url"}]},
+        ],
+        questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        drop_params=True,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert [message["content"] for message in sent["input"]] == [
+        [
+            {"type": "input_text", "text": "compare"},
+            {"type": "input_image", "image_url": ""},
+            {"type": "input_image", "image_url": _PNG_DATA_URL},
+            {"type": "input_image", "image_url": ""},
+        ]
+    ]
+    assert sent["drop_params"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api", "request_kwargs", "proxy_response"),
+    [
+        (
+            "decisions",
+            {
+                "input": "review",
+                "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            },
+            _OPENAI_PREDICATE_RESPONSE,
+        ),
+        ("systemone", {"state": "review", "questions": _QUESTIONS}, _RESPONSE),
+    ],
+    ids=("decisions", "systemone"),
+)
+async def test_litellm_proxy_calls_pass_on_bivia_request_options(
+    api: str,
+    request_kwargs: dict[str, object],
+    proxy_response: dict[str, object],
+    respx_mock: respx.MockRouter,
+) -> None:
+    options: Final = {
+        "mode": "deep",
+        "documents": [{"b64": "SGVsbG8=", "filename": "note.txt", "mime": "text/plain"}],
+        "signals": [{"name": "heart_rate", "data": [72, 75], "fs": 1}],
+    }
+    route: Final = respx_mock.post(f"https://proxy.example/v1/{api}").respond(json=proxy_response)
+
+    await getattr(litellm, f"a{api}")(
+        model="litellm_proxy/bivia/dec-1",
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        **request_kwargs,
+        **options,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert {name: sent.get(name) for name in options} == options
+
+
+@pytest.mark.asyncio
 async def test_litellm_proxy_calls_pass_on_answers_the_proxy_returns_without_confidence(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -797,7 +928,10 @@ async def test_litellm_proxy_calls_pass_on_answers_the_proxy_returns_without_con
                     "type": "choice",
                     "name": "sentiment",
                     "choice": "positive",
-                    "probabilities": [{"value": "positive", "probability": 0.8}, {"value": "negative", "probability": 0.2}],
+                    "probabilities": [
+                        {"value": "positive", "probability": 0.8},
+                        {"value": "negative", "probability": 0.2},
+                    ],
                 }
             ],
         }
@@ -806,7 +940,11 @@ async def test_litellm_proxy_calls_pass_on_answers_the_proxy_returns_without_con
         json={
             **_RESPONSE,
             "answers": {
-                "sentiment": {"type": "choice", "choice": "positive", "probabilities": {"positive": 0.8, "negative": 0.2}}
+                "sentiment": {
+                    "type": "choice",
+                    "choice": "positive",
+                    "probabilities": {"positive": 0.8, "negative": 0.2},
+                }
             },
         }
     )
@@ -1135,8 +1273,83 @@ async def test_provider_without_decisions_support_is_rejected_before_http(
         )
 
     supported: Final = str(error.value).split("Supported providers: ", 1)[1].split(", ")
-    assert {"ollama", "ollama_chat"} <= set(supported)
+    assert {"ollama", "ollama_chat", "vertex_ai"} <= set(supported)
     assert len(respx_mock.calls) == 0
+
+
+_VERTEX_GLOBAL_DECISIONS: Final = "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/decisions"
+_VERTEX_ANSWER: Final[Mapping[str, object]] = {
+    "answers": {"is_defect": {"type": "noul", "noul": 0.9, "confidence": 0.9}},
+    "usage": {"total_input_tokens": 10, "total_output_tokens": 0, "total_tokens": 10},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["example-chat", "example-chat-newer-than-the-catalog"])
+async def test_a_vertex_model_that_is_not_a_decisions_model_is_refused_before_http(
+    model: str, respx_mock: respx.MockRouter, load_catalog_with: CatalogLoader
+) -> None:
+    await load_catalog_with({"vertex_ai/example-chat": {"litellm_provider": "vertex_ai", "mode": "chat"}})
+    route: Final = respx_mock.post(_VERTEX_GLOBAL_DECISIONS).respond(json=_VERTEX_ANSWER)
+
+    with pytest.raises(litellm.BadRequestError, match=f"'{model}' is not a Decisions model on 'vertex_ai'"):
+        await litellm.adecisions(
+            model=f"vertex_ai/{model}",
+            input="review",
+            questions=_PREDICATE_QUESTIONS,
+            api_key="caller-token",
+            vertex_project="my-project",
+        )
+
+    assert not route.called
+
+
+@pytest.mark.asyncio
+async def test_a_vertex_decision_model_newer_than_the_catalog_reaches_vertex(
+    respx_mock: respx.MockRouter, load_catalog_with: CatalogLoader
+) -> None:
+    await load_catalog_with({"vertex_ai/example-chat": {"litellm_provider": "vertex_ai", "mode": "chat"}})
+    route: Final = respx_mock.post(_VERTEX_GLOBAL_DECISIONS).respond(json=_VERTEX_ANSWER)
+
+    await litellm.adecisions(
+        model="vertex_ai/gemini-decision-next",
+        input="review",
+        questions=_PREDICATE_QUESTIONS,
+        api_key="caller-token",
+        vertex_project="my-project",
+    )
+
+    assert json.loads(route.calls.last.request.content)["model"] == "gemini-decision-next"
+
+
+@pytest.mark.asyncio
+async def test_a_group_mixing_vertex_chat_and_decisions_models_sends_decisions_only_to_decisions_models(
+    respx_mock: respx.MockRouter, load_catalog_with: CatalogLoader
+) -> None:
+    await load_catalog_with(
+        {f"vertex_ai/example-{mode}": {"litellm_provider": "vertex_ai", "mode": mode} for mode in ("chat", "decisions")}
+    )
+    route: Final = respx_mock.post(_VERTEX_GLOBAL_DECISIONS).respond(json=_VERTEX_ANSWER)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "reviewer",
+                "litellm_params": {
+                    "model": f"vertex_ai/example-{name}",
+                    "api_key": "caller-token",
+                    "vertex_project": "my-project",
+                },
+            }
+            for name in ("chat", "decisions", "chat-newer-than-the-catalog")
+        ]
+    )
+
+    for _ in range(12):
+        await router.adecisions(model="reviewer", input="review", questions=_PREDICATE_QUESTIONS)
+
+    sent_models: Final = frozenset(json.loads(call.request.content)["model"] for call in route.calls)
+    assert len(route.calls) == 12
+    assert sent_models == {"example-decisions"}
 
 
 @pytest.mark.asyncio
@@ -2103,15 +2316,13 @@ _DEDICATED_DECIDER_PROVIDERS: Final[tuple[str, ...]] = tuple(
 
 @pytest.mark.parametrize("provider", _DEDICATED_DECIDER_PROVIDERS)
 def test_every_dedicated_decider_provider_ships_a_decisions_mode_cost_map_entry(provider: str) -> None:
-    evaluation_entries: Final = tuple(
+    decisions_entries: Final = tuple(
         name
         for name, info in litellm.model_cost.items()
-        if isinstance(info, Mapping)
-        and info.get("litellm_provider") == provider
-        and info.get("mode") in ("evaluation", "decisions")
+        if isinstance(info, Mapping) and info.get("litellm_provider") == provider and info.get("mode") == "decisions"
     )
 
-    assert evaluation_entries, f"a {provider} decider would be health-checked as chat without a Decisions mode entry"
+    assert decisions_entries, f"a {provider} decider would be health-checked as chat without a Decisions mode entry"
 
 
 @pytest.mark.asyncio
@@ -2221,6 +2432,43 @@ def test_openai_decisions_use_the_same_settings_as_other_openai_calls(
 
     assert route.call_count == 1
     assert route.calls[0].request.headers["authorization"] == authorization
+
+
+@pytest.mark.asyncio
+async def test_input_images_reach_typesafe_as_assets_and_a_repeated_image_is_sent_once(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+
+    await litellm.adecisions(
+        model="typesafe/jev-1.13",
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                    {"type": "input_text", "text": "and again"},
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                ],
+            }
+        ],
+        questions=[
+            {"type": "predicate", "name": "is_defect", "instructions": "Is litellm_image_1 a defect?"},
+            {
+                "type": "choice",
+                "name": "sentiment",
+                "instructions": "Tone?",
+                "choices": [{"value": "positive"}, {"value": "negative"}],
+            },
+        ],
+        extra_headers={"TypeSafe-Danger-Zone-Images": "true"},
+        api_key="caller-key",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    png: Final = {"type": "image", "format": "png", "data_base64": "AA=="}
+    assert sent["assets"] == {"litellm_image_1": png}
+    assert sent["state"] == "litellm_image_1\n\nand again\n\nlitellm_image_1"
 
 
 @pytest.mark.asyncio
@@ -4609,7 +4857,7 @@ async def test_a_malformed_clip_for_a_model_that_takes_media_is_refused_even_und
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ("evaluation", "decisions"))
+@pytest.mark.parametrize("mode", ("decisions", "evaluation"), ids=("decisions", "legacy-evaluation"))
 async def test_media_support_is_read_per_kind_from_the_cost_map(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, mode: str
 ) -> None:
@@ -5375,7 +5623,7 @@ async def test_a_group_sends_clips_to_a_deployment_that_takes_them_and_refuses_o
     monkeypatch.setitem(
         litellm.model_cost,
         "cloudflare/@cf/cloudflare/clef-omni",
-        {"litellm_provider": "cloudflare", "mode": "evaluation", "supports_audio_input": True},
+        {"litellm_provider": "cloudflare", "mode": "decisions", "supports_audio_input": True},
     )
     respx_mock.post("https://openrouter.ai/api/alpha/decisions").respond(json=_RESPONSE)
     respx_mock.post("https://api.cloudflare.com/client/v4/accounts/acct/ai/run/@cf/cloudflare/clef-omni").respond(
@@ -5459,8 +5707,9 @@ async def test_clips_to_a_group_whose_only_taker_is_cooling_down_are_refused_rat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", tuple(_MEDIA_SURFACES))
+@pytest.mark.parametrize("flag", ("drop_params", "best_effort"))
 async def test_a_router_default_drop_params_overrides_a_deployment_when_choosing_who_takes_clips(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, surface: str
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, surface: str, flag: str
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     respx_mock.post("https://openrouter.ai/api/alpha/decisions").respond(json=_RESPONSE)
@@ -5470,7 +5719,7 @@ async def test_a_router_default_drop_params_overrides_a_deployment_when_choosing
             _group_member("g", unlisted, "drops", 1, {}, drop_params=True),
             _group_member("g", unlisted, "takes", 0, {"supports_audio_input": True}),
         ],
-        default_litellm_params={"drop_params": False},
+        default_litellm_params={flag: False},
     )
     call: Final = getattr(router, surface)
 
@@ -5482,7 +5731,7 @@ async def test_a_router_default_drop_params_overrides_a_deployment_when_choosing
     assert respx_mock.calls.last.request.headers["authorization"] == "Bearer takes"
     assert json.loads(respx_mock.calls.last.request.content)["audio"] == list(_AUDIO_CLIPS)
 
-    await send(drop_params=True)
+    await send(**{flag: True})
     assert respx_mock.calls.last.request.headers["authorization"] == "Bearer drops"
     assert "audio" not in json.loads(respx_mock.calls.last.request.content)
 
@@ -5619,7 +5868,7 @@ async def test_decision_hosts_preserve_drex_model_routing_credentials_and_return
         f"{provider}/{model}",
         {
             "litellm_provider": provider,
-            "mode": "evaluation",
+            "mode": "decisions",
             "input_cost_per_token": 0.001,
             "output_cost_per_token": 0,
         },
@@ -5629,7 +5878,7 @@ async def test_decision_hosts_preserve_drex_model_routing_credentials_and_return
         f"{provider}/drex-test-resolved",
         {
             "litellm_provider": provider,
-            "mode": "evaluation",
+            "mode": "decisions",
             "input_cost_per_token": 0.002,
             "output_cost_per_token": 0,
         },
@@ -5668,7 +5917,7 @@ async def test_decision_hosts_preserve_drex_model_routing_credentials_and_return
     (
         pytest.param({}, id="empty"),
         pytest.param(
-            {"litellm_provider": "typesafe", "mode": "evaluation", "input_cost_per_token": None},
+            {"litellm_provider": "typesafe", "mode": "decisions", "input_cost_per_token": None},
             id="metadata_and_null_rate",
         ),
     ),
@@ -5682,7 +5931,7 @@ async def test_a_returned_model_registered_without_prices_is_billed_at_the_reque
         "typesafe/jev-test-alias",
         {
             "litellm_provider": "typesafe",
-            "mode": "evaluation",
+            "mode": "decisions",
             "input_cost_per_token": 0.001,
             "output_cost_per_token": 0,
         },

@@ -1247,6 +1247,21 @@ class TestTranslateToolChoiceToResponsesAPI:
         result = _ADAPTER.translate_tool_choice_to_responses_api({"type": "tool", "name": "get_weather"})
         assert result == {"type": "function", "name": "get_weather"}
 
+    @pytest.mark.parametrize(
+        ("tool_choice", "expected_message"),
+        [
+            ({"name": "get_weather"}, "tool_choice.type: Field required"),
+            ({"type": "web_search"}, "Input tag 'web_search' found using 'type'"),
+            ("auto", "tool_choice: Input should be a valid dictionary"),
+        ],
+    )
+    def test_malformed_choice_is_rejected_with_400_instead_of_becoming_auto(self, tool_choice, expected_message):
+        with pytest.raises(litellm.MalformedRequestFieldError) as raised:
+            _ADAPTER.translate_tool_choice_to_responses_api(tool_choice)
+
+        assert raised.value.status_code == 400
+        assert expected_message in raised.value.message
+
 
 # ---------------------------------------------------------------------------
 # translate_thinking_to_reasoning
@@ -1435,7 +1450,7 @@ _MEDIUM_BUDGET: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASONING_E
             {"type": "between_tools"},
             None,
             _TOOL_CALL_TURNS,
-            {"effort": "medium", "summary": "auto"},
+            {"effort": "high", "summary": "auto"},
             id="between-default",
         ),
         pytest.param(
@@ -1455,8 +1470,10 @@ _MEDIUM_BUDGET: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASONING_E
         pytest.param(None, {"effort": "low"}, _FRESH_TURN, {"effort": "low"}, id="output-effort-alone"),
         pytest.param({"type": "future"}, {"effort": "low"}, _FRESH_TURN, {"effort": "low"}, id="unknown-type-effort"),
         pytest.param({"type": "adaptive"}, {"effort": "xhigh"}, _FRESH_TURN, {"effort": "xhigh"}, id="adaptive-effort"),
-        pytest.param({"type": "adaptive"}, None, _FRESH_TURN, {"effort": "medium"}, id="adaptive-default"),
-        pytest.param(_LOW_BUDGET, {"effort": "high"}, _FRESH_TURN, {"effort": "low"}, id="enabled-budget-wins"),
+        pytest.param({"type": "adaptive"}, None, _FRESH_TURN, {"effort": "high"}, id="adaptive-default"),
+        pytest.param(
+            _LOW_BUDGET, {"effort": "high"}, _FRESH_TURN, {"effort": "high"}, id="enabled-stronger-effort-wins"
+        ),
         pytest.param(
             _MEDIUM_BUDGET, {"effort": "low"}, _FRESH_TURN, {"effort": "low"}, id="enabled-lower-effort-wins"
         ),
@@ -1491,29 +1508,29 @@ def test_translate_request_turns_thinking_and_output_effort_into_reasoning(
             False,
             {"type": "adaptive", "display": "summarized"},
             None,
-            {"effort": "medium", "summary": "auto"},
+            {"effort": "high", "summary": "auto"},
             id="summarized",
         ),
         pytest.param(
             False,
             {"type": "adaptive", "display": "updates"},
             None,
-            {"effort": "medium", "summary": "auto"},
+            {"effort": "high", "summary": "auto"},
             id="updates",
         ),
         pytest.param(
             False, {**_LOW_BUDGET, "display": "summarized"}, None, {"effort": "low", "summary": "auto"}, id="enabled"
         ),
-        pytest.param(True, {"type": "adaptive", "display": "omitted"}, None, {"effort": "medium"}, id="omitted"),
+        pytest.param(True, {"type": "adaptive", "display": "omitted"}, None, {"effort": "high"}, id="omitted"),
         pytest.param(
             True,
             {"type": "adaptive", "summary": "detailed", "display": "summarized"},
             None,
-            {"effort": "medium", "summary": "detailed"},
+            {"effort": "high", "summary": "detailed"},
             id="summary-beats-display",
         ),
-        pytest.param(True, {"type": "adaptive"}, None, {"effort": "medium", "summary": "concise"}, id="auto-summary"),
-        pytest.param(False, {"type": "adaptive"}, None, {"effort": "medium"}, id="no-summary-asked"),
+        pytest.param(True, {"type": "adaptive"}, None, {"effort": "high", "summary": "concise"}, id="auto-summary"),
+        pytest.param(False, {"type": "adaptive"}, None, {"effort": "high"}, id="no-summary-asked"),
         pytest.param(True, None, {"effort": "low"}, {"effort": "low", "summary": "concise"}, id="output-effort-alone"),
         pytest.param(True, {"type": "disabled", "display": "summarized"}, None, {"effort": "none"}, id="disabled"),
         pytest.param(

@@ -626,7 +626,7 @@ async fn polling_does_not_follow_redirects() {
         .unwrap_err();
 
     assert_eq!(
-        error.upstream_response().map(|(status, ..)| status),
+        error.upstream_response().map(|response| response.status),
         Some(302),
         "{error}"
     );

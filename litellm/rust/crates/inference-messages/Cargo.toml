@@ -34,6 +34,7 @@ litellm-tracing.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
+strum.workspace = true
 tokio.workspace = true
 tokio-util = { version = "0.7", features = ["codec"] }
 tracing.workspace = true
@@ -44,9 +45,10 @@ litellm-cost = { workspace = true, features = ["serde", "test-support"] }
 litellm-error.workspace = true
 litellm-auth-gcp = { workspace = true, features = ["test-support"] }
 litellm-cache-memory.workspace = true
-litellm-host-native.workspace = true
+litellm-host-rust.workspace = true
 litellm-http = { workspace = true, features = ["test-support"] }
 litellm-inference-testing.workspace = true
+litellm-model-catalog.workspace = true
 regex.workspace = true
 rstest.workspace = true
 thiserror.workspace = true

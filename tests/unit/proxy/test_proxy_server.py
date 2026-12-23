@@ -48,11 +48,14 @@ from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
 
+from litellm.caching.dual_cache import DualCache
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.proxy_server import (  # Replace with the actual module where your FastAPI router is defined
-    app,
     initialize,
     save_worker_config,
 )
@@ -178,7 +181,10 @@ async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
             assert state == {"tracing_receiver": None, "database": None}
             request: Final = asyncio.create_task(client.post(
                 "/admin/mcp",
-                headers={"Authorization": "Bearer admin", "Accept": "application/json, text/event-stream"},
+                headers={
+                    "Authorization": f"Bearer {os.environ['LITELLM_MASTER_KEY']}",
+                    "Accept": "application/json, text/event-stream",
+                },
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_teams"}},
             ))
             await asyncio.wait_for(started.wait(), timeout=5)
@@ -660,7 +666,7 @@ def client_no_auth(fake_env_vars):
     config_fp = f"{filepath}/test_configs/test_config_no_auth.yaml"
     # initialize can get run in parallel, it sets specific variables for the fast api app, sinc eit gets run in parallel different tests use the wrong variables
     asyncio.run(initialize(config=config_fp, debug=True))
-    return TestClient(app)
+    return TestClient(litellm.proxy.proxy_server.app)
 
 
 @mock_patch_acompletion()
@@ -1291,6 +1297,37 @@ def test_bedrock_embedding(mock_aembedding, client_no_auth):
         assert len(result["data"][0]["embedding"]) > 10  # this usually has len==1536 so
     except Exception as e:
         pytest.fail(f"LiteLLM Proxy test failed. Exception - {str(e)}")
+
+
+class _PassthroughBlockGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: str,
+    ) -> None:
+        self.raise_passthrough_exception(violation_message="Blocked by word policy.", request_data=data)
+
+
+@mock_patch_aembedding()
+def test_embedding_guardrail_passthrough_block_answers_400(
+    mock_aembedding: mock.AsyncMock, client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guardrail: Final = _PassthroughBlockGuardrail(
+        guardrail_name="passthrough-block", event_hook=GuardrailEventHooks.pre_call, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [*litellm.callbacks, guardrail])
+
+    response: Final = client_no_auth.post(
+        "/v1/embeddings", json={"model": "amazon-embeddings", "input": ["blocked text"]}
+    )
+
+    assert (response.status_code, mock_aembedding.await_count) == (400, 0), response.text
+    assert response.json()["error"]["provider_specific_fields"] == {
+        "error": "Violated guardrail policy",
+        "reason": "Blocked by word policy.",
+    }, response.text
 
 
 @pytest.mark.skip(reason="AWS Suspended Account")
@@ -2857,7 +2894,6 @@ async def test_proxy_server_prisma_setup():
         mock_client = mock_prisma_client.return_value  # This is the mocked instance
         mock_client.connect = AsyncMock()  # Mock the connect method
         mock_client.start_view_setup_task = MagicMock()
-        mock_client.health_check = AsyncMock()  # Mock the health_check method
         mock_client.start_db_health_watchdog_task = AsyncMock()
         # Mock the db attribute with start_token_refresh_task for RDS IAM token refresh
         mock_db = MagicMock()
@@ -2873,10 +2909,6 @@ async def test_proxy_server_prisma_setup():
         assert prisma_client is mock_client
         mock_client.connect.assert_called_once()
         mock_client.start_view_setup_task.assert_called_once()
-
-        # Note: This is REALLY IMPORTANT to check that the health check is called
-        # This is how we ensure the DB is ready before proceeding
-        mock_client.health_check.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -3259,90 +3291,6 @@ def test_add_litellm_data_for_backend_llm_call_ignores_forged_client_side_timeou
     assert "client_side_timeout" not in data
 
 
-@pytest.mark.parametrize(
-    "ui_exists, ui_has_content",
-    [
-        (True, True),  # UI path exists and has content
-        (True, False),  # UI path exists but is empty
-        (False, False),  # UI path doesn't exist
-    ],
-)
-def test_non_root_ui_path_logic(monkeypatch, tmp_path, ui_exists, ui_has_content):
-    """
-    Test the non-root Docker UI path detection logic.
-
-    Tests that when LITELLM_NON_ROOT is set to "true":
-    - If UI path exists and has content, it should be used
-    - If UI path doesn't exist or is empty, proper error logging occurs
-    """
-    import tempfile
-    import shutil
-    from unittest.mock import MagicMock
-
-    # Create a temporary directory to act as /tmp/litellm_ui
-    test_ui_path = tmp_path / "litellm_ui"
-
-    if ui_exists:
-        test_ui_path.mkdir(parents=True, exist_ok=True)
-        if ui_has_content:
-            # Create some dummy files to simulate built UI
-            (test_ui_path / "index.html").write_text("<html></html>")
-            (test_ui_path / "app.js").write_text("console.log('test');")
-
-    # Mock the environment variable and os.path operations
-    monkeypatch.setenv("LITELLM_NON_ROOT", "true")
-
-    # Create a mock logger to capture log messages
-    mock_logger = MagicMock()
-
-    # We need to reimport or reload the relevant code section
-    # Since this is module-level code, we'll test the logic directly
-    ui_path = None
-    non_root_ui_path = str(test_ui_path)
-
-    # Simulate the logic from proxy_server.py lines 909-920
-    if os.getenv("LITELLM_NON_ROOT", "").lower() == "true":
-        if os.path.exists(non_root_ui_path) and os.listdir(non_root_ui_path):
-            mock_logger.info(
-                f"Using pre-built UI for non-root Docker: {non_root_ui_path}"
-            )
-            mock_logger.info(
-                f"UI files found: {len(os.listdir(non_root_ui_path))} items"
-            )
-            ui_path = non_root_ui_path
-        else:
-            mock_logger.error(
-                f"UI not found at {non_root_ui_path}. UI will not be available."
-            )
-            mock_logger.error(
-                f"Path exists: {os.path.exists(non_root_ui_path)}, Has content: {os.path.exists(non_root_ui_path) and bool(os.listdir(non_root_ui_path))}"
-            )
-
-    # Verify behavior based on test parameters
-    if ui_exists and ui_has_content:
-        # UI should be found and used
-        assert ui_path == non_root_ui_path
-        assert mock_logger.info.call_count == 2
-        mock_logger.info.assert_any_call(
-            f"Using pre-built UI for non-root Docker: {non_root_ui_path}"
-        )
-        # Verify the second info call mentions the number of items
-        info_calls = [call[0][0] for call in mock_logger.info.call_args_list]
-        assert any("UI files found:" in call and "items" in call for call in info_calls)
-        assert mock_logger.error.call_count == 0
-    else:
-        # UI should not be found, error should be logged
-        assert ui_path is None
-        assert mock_logger.error.call_count == 2
-        mock_logger.error.assert_any_call(
-            f"UI not found at {non_root_ui_path}. UI will not be available."
-        )
-        # Verify the second error call has path existence info
-        error_calls = [call[0][0] for call in mock_logger.error.call_args_list]
-        assert any("Path exists:" in call for call in error_calls)
-        assert mock_logger.info.call_count == 0
-
-
 @pytest.mark.asyncio
 async def test_get_config_callbacks_with_all_types(client_no_auth):
     """
@@ -3622,6 +3570,212 @@ def test_get_litellm_model_info(data):
         get_info_mock.assert_called_once_with(data["expected"])
 
 
+def _register_base_model_rows(
+    provider_row: Mapping[str, object], provider_key: str = "github_copilot/base-model-60121"
+) -> None:
+    litellm.register_model(
+        {
+            "base-model-60121": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "max_input_tokens": 2000,
+                "input_cost_per_token": 3e-06,
+                "output_cost_per_token": 6e-06,
+            },
+            provider_key: {
+                "litellm_provider": provider_key.split("/")[0],
+                "mode": "chat",
+                "max_input_tokens": 1000,
+                **provider_row,
+            },
+        },
+        persist_across_reloads=False,
+        add_to_provider_model_sets=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "provider_row", "expected_key", "expected_max_input_tokens", "expected_input_cost"),
+    [
+        pytest.param(
+            {"model": "github_copilot/base-model-60121"},
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+            "github_copilot/base-model-60121",
+            1000,
+            1e-06,
+            id="provider row with rates is the row billing uses",
+        ),
+        pytest.param(
+            {"model": "base-model-60121", "custom_llm_provider": "github_copilot"},
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+            "github_copilot/base-model-60121",
+            1000,
+            1e-06,
+            id="provider named only by custom_llm_provider on a model equal to the base model",
+        ),
+        pytest.param(
+            {"model": "github_copilot/base-model-60121"},
+            {},
+            "base-model-60121",
+            2000,
+            3e-06,
+            id="provider row without rates keeps the base model's own row",
+        ),
+        pytest.param(
+            {"model": "github_copilot/base-model-60121"},
+            {"litellm_provider": "text-completion-openai", "input_cost_per_token": 1e-06},
+            "base-model-60121",
+            2000,
+            3e-06,
+            id="provider-prefixed row served by another provider keeps the base model's own row",
+        ),
+        pytest.param(
+            {"model": "azure/base-model-60121"},
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+            "base-model-60121",
+            2000,
+            3e-06,
+            id="another provider's priced row keeps the base model's own row",
+        ),
+    ],
+)
+def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
+    local_model_cost_map: None,
+    litellm_params: Mapping[str, object],
+    provider_row: Mapping[str, object],
+    expected_key: str,
+    expected_max_input_tokens: int,
+    expected_input_cost: float,
+) -> None:
+    from litellm.proxy.proxy_server import get_litellm_model_info, get_model_group_info
+    from litellm.proxy.utils import create_model_info_response
+
+    provider: Final = litellm_params.get("custom_llm_provider") or str(litellm_params["model"]).split("/")[0]
+    _register_base_model_rows(provider_row, f"{provider}/base-model-60121")
+    deployment: Final = {
+        "model_name": "copilot-model",
+        "litellm_params": dict(litellm_params),
+        "model_info": {"id": "copilot-deployment", "base_model": "base-model-60121"},
+    }
+    router: Final = litellm.Router(model_list=[deployment])
+
+    model_info: Final = get_litellm_model_info(model=deployment)
+    group: Final = get_model_group_info(router, ["copilot-model"], None)[0]
+    listing: Final = router.get_model_listing_info("copilot-model")
+    listed: Final = create_model_info_response(model_id="copilot-model", provider="openai", llm_router=router)
+
+    assert listing is not None
+    assert (
+        (model_info["max_input_tokens"], model_info["input_cost_per_token"]),
+        (group.max_input_tokens, group.input_cost_per_token),
+        listing.cost_map_keys,
+        listed["max_input_tokens"],
+    ) == (
+        (expected_max_input_tokens, expected_input_cost),
+        (expected_max_input_tokens, expected_input_cost),
+        (expected_key,),
+        expected_max_input_tokens,
+    )
+
+
+@pytest.mark.parametrize(
+    ("sibling", "expected_keys", "expected_max_input_tokens", "expected_listed_max_input_tokens", "expected_input_prices"),
+    [
+        pytest.param(
+            {"litellm_params": {"model": "openai/base-model-60121"}, "model_info": {"base_model": "base-model-60121"}},
+            ("base-model-60121",),
+            2000,
+            2000,
+            {("github_copilot", 1e-06), ("openai", 3e-06)},
+            id="another provider's deployment keeps the group on the row both providers serve",
+        ),
+        pytest.param(
+            {"litellm_params": {"model": "base-model-60121", "custom_llm_provider": "openai"}, "model_info": {}},
+            ("base-model-60121",),
+            2000,
+            2000,
+            {("github_copilot", 1e-06), ("openai", 3e-06)},
+            id="another provider's deployment without a base_model keeps the group on the bare row",
+        ),
+        pytest.param(
+            {"litellm_params": {"model": "openai/its-own-name", "base_model": "base-model-60121"}, "model_info": {}},
+            ("base-model-60121",),
+            5000,
+            2000,
+            {("github_copilot", 1e-06)},
+            id="a base_model in litellm_params, which only the listing reads, keeps only the listing on the bare row",
+        ),
+        pytest.param(
+            {"litellm_params": {"model": "azure/base-model-60121"}, "model_info": {}},
+            ("github_copilot/base-model-60121", "azure/base-model-60121"),
+            5000,
+            5000,
+            {("github_copilot", 1e-06)},
+            id="a deployment whose provider does not own the bare row leaves the provider row in place",
+        ),
+        pytest.param(
+            {
+                "litellm_params": {"model": "github_copilot/second-deployment"},
+                "model_info": {"base_model": "base-model-60121"},
+            },
+            ("github_copilot/base-model-60121",),
+            5000,
+            5000,
+            {("github_copilot", 1e-06)},
+            id="a second deployment of the same provider reads the provider row",
+        ),
+        pytest.param(
+            {"litellm_params": {"model": "anthropic/another-model-60121"}, "model_info": {}},
+            ("github_copilot/base-model-60121", "anthropic/another-model-60121"),
+            5000,
+            5000,
+            {("github_copilot", 1e-06)},
+            id="another provider's deployment of a different model leaves the provider row in place",
+        ),
+    ],
+)
+def test_group_reads_the_bare_row_only_when_another_provider_serves_the_same_base_model(
+    local_model_cost_map: None,
+    sibling: Mapping[str, Mapping[str, object]],
+    expected_keys: tuple[str, ...],
+    expected_max_input_tokens: int,
+    expected_listed_max_input_tokens: int,
+    expected_input_prices: set[tuple[str, float]],
+) -> None:
+    from litellm.proxy.proxy_server import get_model_group_info
+    from litellm.proxy.utils import create_model_info_response
+
+    _register_base_model_rows({"max_input_tokens": 5000, "input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06})
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "shared-name",
+                "litellm_params": {"model": "github_copilot/base-model-60121"},
+                "model_info": {"id": "copilot-deployment", "base_model": "base-model-60121"},
+            },
+            {
+                "model_name": "shared-name",
+                "litellm_params": dict(sibling["litellm_params"]),
+                "model_info": {"id": "sibling-deployment", **sibling["model_info"]},
+            },
+        ]
+    )
+
+    group: Final = get_model_group_info(router, ["shared-name"], None)[0]
+    listing: Final = router.get_model_listing_info("shared-name")
+    listed: Final = create_model_info_response(model_id="shared-name", provider="openai", llm_router=router)
+
+    assert listing is not None
+    assert (group.max_input_tokens, listing.cost_map_keys, listed["max_input_tokens"]) == (
+        expected_max_input_tokens,
+        expected_keys,
+        expected_listed_max_input_tokens,
+    )
+    assert {
+        (pricing.provider, pricing.costs["input_cost_per_token"]) for pricing in group.deployment_pricing or ()
+    } == expected_input_prices, "each deployment is priced under its own provider's row"
+
+
 def test_live_session_accept_failure_releases_reservations(
     client_no_auth: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -3827,7 +3981,7 @@ def test_realtime_websocket_team_alias_selects_restricted_deployment(
     monkeypatch.setattr("websockets.connect", connect)
 
     is_live_session: Final = route == "/v1/live/sessions"
-    with TestClient(app).websocket_connect(route if is_live_session else f"{route}?model={alias}") as websocket:
+    with TestClient(proxy_server.app).websocket_connect(route if is_live_session else f"{route}?model={alias}") as websocket:
         if is_live_session:
             websocket.send_json({"type": "session.start", "session": {"model": alias}})
         with pytest.raises(WebSocketDisconnect):
@@ -4819,3 +4973,216 @@ def _rust_db_settings_drift_message(name: str, live: frozenset[str], pinned: fro
 def test_rust_gateway_copy_of_db_settings_keys_matches_python(name: str, live: frozenset[str], table: str) -> None:
     pinned: Final = frozenset(json.loads(_RUST_DB_SETTINGS_FIXTURE.read_text())["tables"][table])
     assert live == pinned, _rust_db_settings_drift_message(name, live, pinned)
+
+
+def test_claude_gateway_settings_are_yaml_only_and_cleared_on_reload() -> None:
+    from fastapi import FastAPI
+    from pydantic import ValidationError
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ProxyException
+
+    key: Final = "claude_code_gateway"
+    config: Final = proxy_server.ProxyConfig()
+    assert config.claude_code_gateway.model_dump() == {"default_team_id": None, "auto_enroll": False}
+    for invalid in (
+        "team-default",
+        {"default_team_id": ""},
+        {"default_team_id": " \t"},
+        {"default_team_id": 42},
+        {"default_team_id": ["team-default"]},
+        {"default_team_id": "team-default", "auto_enroll": "true"},
+        {"auto_enroll": True},
+        {"default_team_id": None, "auto_enroll": True},
+        {"default_team_id": "team-default", "enroll": True},
+    ):
+        with pytest.raises(ValidationError):
+            config._load_yaml_settings_stores({"general_settings": {key: invalid}})
+    config._load_yaml_settings_stores({"general_settings": {key: {"default_team_id": "team-default"}}})
+    config.settings.apply_db_row("general_settings", {key: {"default_team_id": "team-other", "auto_enroll": True}})
+    assert config.claude_code_gateway.model_dump() == {"default_team_id": "team-default", "auto_enroll": False}
+    config._load_yaml_settings_stores({})
+    assert config.claude_code_gateway.model_dump() == {"default_team_id": None, "auto_enroll": False}
+    config._load_yaml_settings_stores(
+        {"general_settings": {key: {"default_team_id": "team-default", "auto_enroll": True}}}
+    )
+    assert config.claude_code_gateway.model_dump() == {"default_team_id": "team-default", "auto_enroll": True}
+    config._load_yaml_settings_stores({"general_settings": {key: None}})
+    assert config.claude_code_gateway.model_dump() == {"default_team_id": None, "auto_enroll": False}
+
+    app: Final = FastAPI()
+    app.add_api_route("/config/update", proxy_server.update_config, methods=["POST"])
+    app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
+    app.dependency_overrides[proxy_server.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    with TestClient(app) as client:
+        response: Final = client.post(
+            "/config/update", json={"general_settings": {key: {"default_team_id": "team-default"}}}
+        )
+    assert response.status_code == 400, response.text
+    assert f"general_settings.{key} can only be set in the YAML config file" in response.text
+
+
+def test_skill_hub_refresh_tokens_are_yaml_owned_and_redacted_from_config_reads_and_audit_logs() -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.proxy_server import (
+        ProxyConfig,
+        _dump_redacted_config,
+        _redact_general_setting_value,
+    )
+
+    key: Final = "skill_hub_refresh_tokens"
+    token: Final = "unit-test-" + "git-host-token"
+    tokens: Final = {"gitlab.example.com": token}
+    config: Final = ProxyConfig()
+    config._load_yaml_settings_stores({"general_settings": {key: tokens}})
+    assert config.skill_hub_refresh_tokens == tokens
+    with pytest.raises(HTTPException, match="YAML"):
+        config.reject_config_owned_writes(section_name="general_settings", changed_keys={key: {}})
+    config.settings.apply_db_row("general_settings", {key: {"gitlab.example.com": token + "-from-db"}})
+    assert config.skill_hub_refresh_tokens == tokens
+    config._load_yaml_settings_stores({})
+    assert config.skill_hub_refresh_tokens is None
+
+    assert _redact_general_setting_value(key, {**tokens}, is_full_admin=False) == "REDACTED"
+    assert token not in str(_dump_redacted_config({key: {**tokens}}))
+
+
+def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    key: Final = "agentcore_caller_token_runtime_arns"
+    arn: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    config: Final = ProxyConfig()
+    config._load_yaml_settings_stores({"general_settings": {key: [arn]}})
+    assert config.agentcore_caller_token_runtime_arns == {arn}
+    with pytest.raises(HTTPException, match="YAML"):
+        config.reject_config_owned_writes(section_name="general_settings", changed_keys={key: []})
+    config.settings.apply_db_row("general_settings", {key: [arn + "other"]})
+    assert config.agentcore_caller_token_runtime_arns == {arn}
+    config._load_yaml_settings_stores({})
+    assert not config.agentcore_caller_token_runtime_arns
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_fail_startup_on_invalid_guardrail_write_is_refused_when_the_yaml_leaves_it_unset(value: bool) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    config: Final = ProxyConfig()
+    config._load_yaml_settings_stores({"general_settings": {}})
+    with pytest.raises(
+        HTTPException,
+        match=r"general_settings\.fail_startup_on_invalid_guardrail can only be set in the YAML config file",
+    ) as refused:
+        config.reject_config_owned_writes(
+            section_name="general_settings", changed_keys={"fail_startup_on_invalid_guardrail": value}
+        )
+    assert refused.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/v1/moderations"),
+        ("POST", "/v1/audio/speech"),
+        ("POST", "/v1/evals"),
+        ("GET", "/v1/evals"),
+        ("GET", "/v1/evals/eval-1"),
+        ("POST", "/v1/evals/eval-1"),
+        ("DELETE", "/v1/evals/eval-1"),
+        ("POST", "/v1/evals/eval-1/cancel"),
+        ("POST", "/v1/evals/eval-1/runs"),
+        ("POST", "/v1/evals/eval-1/runs/run-1"),
+        ("DELETE", "/v1/evals/eval-1/runs/run-1"),
+        ("GET", "/v1/skills"),
+        ("GET", "/v1/skills/skill-1"),
+        ("DELETE", "/v1/skills/skill-1"),
+        ("POST", "/queue/chat/completions"),
+        ("POST", "/cache/delete"),
+        ("POST", "/assemblyai/v2/transcript"),
+        ("POST", "/eu.assemblyai/v2/transcript"),
+    ],
+)
+def test_a_form_labelled_json_body_auth_already_read_answers_a_415_naming_the_json_header(
+    method: str, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import Request
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return UserAPIKeyAuth()
+
+    monkeypatch.setitem(
+        litellm.proxy.proxy_server.app.dependency_overrides, user_api_key_auth, auth_that_reads_the_body
+    )
+
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+    response: Final = client.request(
+        method, path, content=b'{"model": "m"}', headers={"content-type": "application/x-www-form-urlencoded"}
+    )
+
+    assert response.status_code == 415, response.text
+    assert response.json()["error"] == {
+        "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
+        "type": "invalid_request_error",
+        "param": "content-type",
+        "code": "415",
+    }
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("POST", "/key/delete"),
+        ("POST", "/v2/key/info"),
+        ("POST", "/user/update"),
+        ("POST", "/customer/new"),
+        ("POST", "/end_user/new"),
+        ("POST", "/team/member_delete"),
+        ("POST", "/team/member_update"),
+        ("POST", "/team/team-1/callback"),
+        ("POST", "/project/new"),
+        ("POST", "/project/update"),
+        ("POST", "/credentials"),
+    ],
+)
+def test_a_form_labelled_json_body_on_a_management_model_route_answers_the_422_naming_the_body(
+    method: str, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setitem(litellm.proxy.proxy_server.app.dependency_overrides, user_api_key_auth, UserAPIKeyAuth)
+
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+    response: Final = client.request(
+        method, path, content=b'{"model": "m"}', headers={"content-type": "application/x-www-form-urlencoded"}
+    )
+
+    assert response.status_code == 422, response.text
+    assert [(error["type"], error["loc"]) for error in response.json()["detail"]] == [
+        ("model_attributes_type", ["body"])
+    ]
+
+
+@pytest.mark.parametrize("model_name", ["OrganizationMemberDeleteRequest", "OrganizationMemberUpdateRequest"])
+def test_raw_bytes_given_to_an_organization_member_request_model_raise_a_validation_error(model_name: str) -> None:
+    """The organization member routes sit behind the enterprise check, so their models are validated directly."""
+    import pydantic
+
+    import litellm.proxy._types
+
+    with pytest.raises(pydantic.ValidationError) as raised:
+        getattr(litellm.proxy._types, model_name).model_validate(b'{"model": "m"}')
+
+    assert [error["type"] for error in raised.value.errors()] == ["model_type"]

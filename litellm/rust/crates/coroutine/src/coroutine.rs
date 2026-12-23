@@ -23,7 +23,7 @@ enum Step<Y, C> {
     Complete(C),
 }
 
-fn queued<Y>(
+fn poll_yield<Y>(
     yields: &mut mpsc::UnboundedReceiver<Request<Y>>,
     context: &mut Context<'_>,
 ) -> Option<Request<Y>> {
@@ -58,17 +58,17 @@ impl<Y, C> Coroutine<Y, C> {
             return Err(ResumeError::Finished);
         };
         if self.outstanding.strong_count() > 0 {
-            return Err(ResumeError::Unanswered);
+            return Err(ResumeError::NoResponse);
         }
         let yields = &mut self.yields;
         let step = poll_fn(|context| {
-            if let Some(request) = queued(yields, context) {
+            if let Some(request) = poll_yield(yields, context) {
                 return Poll::Ready(Step::Yielded(request));
             }
             if let Poll::Ready(output) = body.as_mut().poll(context) {
                 return Poll::Ready(Step::Complete(output));
             }
-            queued(yields, context)
+            poll_yield(yields, context)
                 .map_or(Poll::Pending, |request| Poll::Ready(Step::Yielded(request)))
         })
         .await;

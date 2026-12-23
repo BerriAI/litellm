@@ -208,17 +208,14 @@ def test_langfuse_otel_v2_mapper_redacts_user_api_key_fields(gateway: Gateway, t
         ) as rig,
         rig.candidate.scenario() as scenario,
     ):
-        key: Final = scenario.key(
-            key_alias="lf-v2-redact-" + uuid.uuid4().hex,
-            metadata={"spend_logs_metadata": {"ticket": "LIT-8283"}},
-        )
-        model: Final = scenario.model(api_base=rig.provider.url + "/v1")
+        key, identity = scenario_identity(scenario, rig.provider)
         response: Final = rig.candidate.request(
             "POST",
             "/v1/chat/completions",
             {
-                "model": model,
+                "model": identity["model"],
                 "messages": [{"role": "user", "content": marker}],
+                "user": identity["end_user"],
                 "cache": {"no-cache": True},
             },
             key=key,
@@ -233,6 +230,8 @@ def test_langfuse_otel_v2_mapper_redacts_user_api_key_fields(gateway: Gateway, t
         attrs: Final = next(s for s in observed if s.get("gen_ai.response.id") == response.json()["id"])
         assert "langfuse.observation.metadata" not in attrs, attrs["langfuse.observation.metadata"]
         assert not [name for name in attrs if name.startswith("langfuse.trace.metadata.user_api_key_")], sorted(attrs)
+        team_values: Final = (identity["team_id"], identity["team_alias"], identity["key_alias"])
+        assert not [name for name, value in attrs.items() if value in team_values], sorted(attrs)
 
 
 def test_langfuse_otel_v2_mapper_teamless_key_emits_no_team_identity(gateway: Gateway, tmp_path: Path) -> None:

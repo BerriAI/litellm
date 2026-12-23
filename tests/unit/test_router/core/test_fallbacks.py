@@ -1,5 +1,6 @@
 """Cross-group fallbacks of a router core: where the chain comes from, how it is walked, and what is raised."""
 
+import logging
 from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Final
@@ -8,13 +9,21 @@ import httpx
 import pytest
 
 import litellm
-from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException, UnresolvablePreviousResponseError
-from litellm.responses.litellm_completion_transformation.transformation import previous_response_not_found
+from litellm.exceptions import (
+    BlockedPiiEntityError,
+    GuardrailRaisedException,
+    UnresolvablePreviousResponseError,
+)
+from litellm.responses.litellm_completion_transformation.transformation import (
+    _redacted_history_error,
+    previous_response_not_found,
+)
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
 from litellm.types.utils import Usage
 from tests.unit.test_router.core.construction_precall_helpers import windowed
+from tests.unit.test_router.core.retries_health_helpers import attempt_sync
 from tests.unit.test_router.core.scripted_host import (
     ScriptedHost,
     agentic_followup_failure,
@@ -26,7 +35,7 @@ from tests.unit.test_router.core.scripted_host import (
     server_error,
     timeout,
 )
-from tests.unit.test_router.core.streaming_helpers import request_logging
+from tests.unit.test_router.core.streaming_helpers import chat_stream, collect_texts_sync, request_logging
 
 MakeCore = Callable[..., RouterCore]
 
@@ -317,6 +326,38 @@ async def test_a_fallback_that_cannot_find_the_previous_response_ends_the_walk_w
 
     assert raised.value.message == refusal.message
     assert host.deployments_called("acompletion") == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_that_cannot_replay_turns_stored_redacted_ends_the_walk_with_its_own_400(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = build(make_core, fallbacks=[{"a": ["b", "c"]}])
+    bridged_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id("openai", "b-1", "chatcmpl-abc")
+    refusal: Final = _redacted_history_error((bridged_id,), "b", "openai")
+    host.answer("openai/a", server_error())
+    host.answer("openai/b", refusal)
+
+    with pytest.raises(UnresolvablePreviousResponseError) as raised:
+        await complete(core)
+
+    assert raised.value.message == refusal.message
+    assert host.deployments_called("acompletion") == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_that_cannot_replay_turns_stored_redacted_hands_a_response_a_provider_holds_to_the_next_fallback(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = build(make_core, fallbacks=[{"a": ["b", "c"]}])
+    held_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id("openai", "a-1", "resp_abc")
+    host.answer("openai/a", server_error())
+    host.answer("openai/b", _redacted_history_error((held_id,), "b", "openai"))
+
+    response: Final = await complete(core)
+
+    assert host.deployments_called("acompletion") == ["a", "b", "c"]
+    assert headers(response)["x-litellm-model-group"] == "c"
 
 
 @pytest.mark.asyncio
@@ -748,15 +789,136 @@ async def test_a_failed_order_chain_raises_by_the_error_that_started_it(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_order_chain_appends_no_outcome_message(make_core: MakeCore, host: ScriptedHost) -> None:
-    show_router_debug(host)
+@pytest.mark.parametrize("debug", [True, False], ids=["debug-on", "debug-off"])
+@pytest.mark.parametrize("keep_first", [True, False], ids=["context-window", "later-status"])
+async def test_a_failed_order_chain_reports_both_errors_only_with_debug(
+    make_core: MakeCore, host: ScriptedHost, debug: bool, keep_first: bool
+) -> None:
+    host.set_dynamic(expose_router_debug_in_errors=debug)
     core: Final = build(make_core, model_list=TIERED_A)
-    host.answer("openai/a1", context_window())
+    first: Final = context_window() if keep_first else server_error()
+    host.answer("openai/a1", first)
     host.answer("openai/a2", rate_limit())
 
-    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+    with pytest.raises(litellm.ContextWindowExceededError if keep_first else litellm.RateLimitError) as raised:
         await complete(core)
 
+    assert raised.value.status_code == (400 if keep_first else 429)
+    assert host.deployments_called("acompletion") == ["a1", "a2"]
+    message: Final = str(raised.value)
+    first_marker: Final = "too long" if keep_first else "boom"
+    markers: Final = (
+        first_marker,
+        "LiteLLM: model group 'a'",
+        "Deployment at order 2 in model group 'a' also failed:",
+        "slow down",
+    )
+    expected: Final = list(markers) if debug else [first_marker if keep_first else "slow down"]
+    assert sorted((marker for marker in markers if marker in message), key=message.index) == expected, message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_scoped", [True, False], ids=["request-credentials", "before-provider"])
+async def test_order_diagnostics_do_not_depend_on_deployment_accounting(
+    make_core: MakeCore, host: ScriptedHost, request_scoped: bool
+) -> None:
+    show_router_debug(host)
+    core: Final = build(make_core, model_list=TIERED_A)
+    terminal: Final = (
+        rate_limit(message="terminal failure")
+        if request_scoped
+        else litellm.UnsupportedParamsError(message="terminal failure", llm_provider="openai", model="a")
+    )
+    request: Final = {"api_key": "<API_KEY>"} if request_scoped else {}
+    host.answer("openai/a1", rate_limit(message="first failure"))
+    host.answer("openai/a2", terminal)
+
+    with pytest.raises(type(terminal)) as raised:
+        await complete(core, **request)
+
+    assert raised.value.status_code == terminal.status_code
+    assert [call.model for call in host.calls_to("acompletion")] == ["openai/a1", "openai/a2"]
+    assert str(raised.value).startswith("litellm.RateLimitError: first failure\n\n")
+    assert "Deployment at order 2 in model group 'a' also failed:" in str(raised.value)
+    assert str(raised.value).endswith("terminal failure")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fallbacks", "terminal_label", "terminal_id"),
+    [
+        ([], "Deployment at order 7 in model group 'a' also failed:", "a3"),
+        ([{"a": ["b"]}], "Fallback to model group 'b' also failed:", "b"),
+    ],
+    ids=["later-order", "cross-group-after-orders"],
+)
+async def test_an_exhausted_order_chain_names_the_terminal_hop_without_intermediate_errors(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    fallbacks: list[dict[str, list[str]]],
+    terminal_label: str,
+    terminal_id: str,
+) -> None:
+    show_router_debug(host)
+    models: Final = [*TIERED_A, deployment("a", "a3", order=7)] if not fallbacks else TIERED_A
+    core: Final = build(make_core, model_list=models, fallbacks=fallbacks)
+    host.answer("openai/a1", rate_limit(message="first failure"))
+    host.answer("openai/a2", rate_limit(message="intermediate failure"))
+    host.answer(f"openai/{terminal_id}", rate_limit(message="terminal failure"))
+
+    with pytest.raises(litellm.RateLimitError) as raised:
+        await complete(core)
+
+    assert host.deployments_called("acompletion") == ["a1", "a2", terminal_id]
+    message: Final = str(raised.value)
+    assert message.index("first failure") < message.index(terminal_label) < message.index("terminal failure")
+    assert "intermediate failure" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("orders", [2, 3], ids=["two-orders", "three-orders"])
+async def test_an_exhausted_order_chain_keeps_the_first_attempt_when_retried(
+    make_core: MakeCore, host: ScriptedHost, orders: int
+) -> None:
+    show_router_debug(host)
+    core: Final = build(
+        make_core,
+        model_list=[deployment("a", f"a{order}", order=order) for order in range(1, orders + 1)],
+        num_retries=1,
+        disable_cooldowns=orders == 2,
+    )
+    host.answer("openai/a1", rate_limit(message="first attempt"), rate_limit(message="retry attempt"))
+    if orders == 3:
+        host.answer("openai/a2", rate_limit(message="retry attempt"))
+    host.answer(f"openai/a{orders}", rate_limit(message="terminal attempt"), rate_limit(message="terminal attempt"))
+
+    with pytest.raises(litellm.RateLimitError) as raised:
+        await complete(core)
+
+    assert raised.value.status_code == 429
+    assert host.deployments_called("acompletion") == (["a1", "a1", "a2", "a2"] if orders == 2 else ["a1", "a2", "a3"])
+    terminal_retry_note: Final = " LiteLLM Retried: 1 times, LiteLLM Max Retries: 1" if orders == 2 else ""
+    assert raised.value.message == (
+        "litellm.RateLimitError: first attempt\n\n"
+        "LiteLLM: model group 'a' failed with the error above. "
+        f"Deployment at order {orders} in model group 'a' also failed: litellm.RateLimitError: terminal attempt"
+        f"{terminal_retry_note}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_depth_limited_order_chain_does_not_report_a_later_failure(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    show_router_debug(host)
+    core: Final = build(make_core, model_list=TIERED_A, max_fallbacks=0)
+    host.answer("openai/a1", server_error())
+    host.answer("openai/a2", rate_limit())
+
+    with pytest.raises(litellm.InternalServerError) as raised:
+        await complete(core)
+
+    assert host.deployments_called("acompletion") == ["a1"]
     assert "LiteLLM: model group" not in str(raised.value)
 
 
@@ -782,6 +944,7 @@ async def test_an_unmatched_error_specific_list_reports_the_general_chain_it_fel
 async def test_a_pre_call_context_window_error_is_kept_when_its_order_chain_fails(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
+    show_router_debug(host)
     core: Final = build(
         make_core,
         model_list=[windowed("a", "a1", 1, order=1), windowed("a", "a2", 1, order=2), deployment("b", "b")],
@@ -791,10 +954,11 @@ async def test_a_pre_call_context_window_error_is_kept_when_its_order_chain_fail
     )
     host.answer("openai/b", rate_limit())
 
-    with pytest.raises(litellm.ContextWindowExceededError):
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
         await complete(core)
 
     assert host.deployments_called("acompletion") == ["b"]
+    assert "LiteLLM: model group" not in str(raised.value)
 
 
 @pytest.mark.asyncio
@@ -1146,3 +1310,92 @@ def test_sync_completion_falls_back_like_async(make_core: MakeCore, host: Script
 
     assert host.deployments_called("completion") == ["a", "b"]
     assert headers(response)["x-litellm-attempted-fallbacks"] == 1
+
+
+@pytest.mark.parametrize(
+    ("budget", "model_list", "deployments_called", "outcome_type"),
+    [
+        (5, [deployment("a", "a"), deployment("b", "b")], ["a"], litellm.RateLimitError),
+        (5, [deployment("a", "a"), deployment("b", "b", stream=True)], ["a"], litellm.RateLimitError),
+        (5, [deployment("a", "a", stream=True), deployment("b", "b")], ["a"], litellm.RateLimitError),
+        (100, [deployment("a", "a"), deployment("b", "b")], ["a", "b"], litellm.ModelResponse),
+    ],
+    ids=[
+        "fallback_past_the_budget",
+        "streaming_fallback_past_the_budget",
+        "fallback_past_the_budget_after_a_streaming_attempt",
+        "fallback_within_the_budget",
+    ],
+)
+def test_a_sync_fallback_starts_only_while_the_total_timeout_has_time_left(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    budget: float,
+    model_list: list[Mapping[str, object]],
+    deployments_called: list[str],
+    outcome_type: type,
+) -> None:
+    core = build(make_core, model_list=model_list, fallbacks=[{"a": ["b"]}])
+
+    def rate_limited_after_ten_seconds(**_: object) -> litellm.RateLimitError:
+        host.sleep_sync(10)
+        return rate_limit()
+
+    host.answer("openai/a", rate_limited_after_ten_seconds)
+
+    outcome: Final = attempt_sync(core, model="a", total_timeout=budget)
+
+    assert host.deployments_called("completion") == deployments_called
+    assert isinstance(outcome, outcome_type)
+
+
+def stream_failing_before_content(make_core: MakeCore, host: ScriptedHost) -> RouterCore:
+    host.answer("openai/a", chat_stream(error=rate_limit(), leading_role_chunk=True, sync=True))
+    host.answer("openai/b", chat_stream("from b", model="b", sync=True))
+    return build(make_core, model_list=[deployment("a", "a", stream=True), deployment("b", "b")], fallbacks=[{"a": ["b"]}])
+
+
+def test_a_sync_stream_failing_before_content_starts_no_fallback_past_the_total_timeout(
+    make_core: MakeCore, host: ScriptedHost, caplog: pytest.LogCaptureFixture
+) -> None:
+    core: Final = stream_failing_before_content(make_core, host)
+    stream: Final = core.completion(model="a", messages=MESSAGES, total_timeout=5)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    host.sleep_sync(10)
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Router"), pytest.raises(litellm.RateLimitError):
+        collect_texts_sync(stream)
+    assert host.deployments_called("completion") == ["a"]
+    assert [record for record in caplog.records if "Fallback also failed" in record.getMessage()] == []
+
+
+def test_a_sync_stream_whose_fallback_fails_as_the_total_timeout_runs_out_still_logs_that_the_fallback_failed(
+    make_core: MakeCore, host: ScriptedHost, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fails_as_the_budget_runs_out(**_: object) -> BaseException:
+        host.sleep_sync(3)
+        return server_error()
+
+    host.answer("openai/a", chat_stream(error=rate_limit(), leading_role_chunk=True, sync=True))
+    host.answer("openai/b", fails_as_the_budget_runs_out)
+    core: Final = build(
+        make_core, model_list=[deployment("a", "a", stream=True), deployment("b", "b")], fallbacks=[{"a": ["b"]}]
+    )
+    stream: Final = core.completion(model="a", messages=MESSAGES, total_timeout=5)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    host.sleep_sync(2)
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Router"), pytest.raises(litellm.RateLimitError):
+        collect_texts_sync(stream)
+    assert host.deployments_called("completion") == ["a", "b"]
+    assert [record for record in caplog.records if "Fallback also failed" in record.getMessage()] != []
+
+
+def test_a_sync_stream_failing_before_content_falls_back_within_what_is_left_of_the_total_timeout(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = stream_failing_before_content(make_core, host)
+    stream: Final = core.completion(model="a", messages=MESSAGES, total_timeout=5)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    host.sleep_sync(2)
+
+    assert collect_texts_sync(stream) == "from b"
+    assert host.deployments_called("completion") == ["a", "b"]
+    assert host.calls_to("completion")[1].kwargs["timeout"] == 3

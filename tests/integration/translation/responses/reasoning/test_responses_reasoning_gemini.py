@@ -323,7 +323,7 @@ GEMINI_3_8_FLASH_THOUGHTS_OFF_TEST_CASE: Final = replace(
             "output_tokens": 436,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 366, "text_tokens": 70},
             "total_tokens": 790,
-            "cost": None,
+            "cost": 0.0019004999999999998,
         },
     },
 )

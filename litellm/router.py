@@ -27,7 +27,6 @@ from litellm.types.litellm_params import RoutingStrategyName
 from litellm.types.router import (
     AlertingConfig,
     AllowedFailsPolicy,
-    AssistantsTypedDict,
     AutoRouterCapabilityLimit,
     CustomRoutingStrategyBase,
     Deployment,
@@ -58,8 +57,8 @@ if TYPE_CHECKING:
 def _router_init(
     self: object,
     model_list: list[DeploymentTypedDict] | Sequence[Mapping[str, object]] | None = None,
-    ## ASSISTANTS API ##
-    assistants_config: AssistantsTypedDict | None = None,
+    # TODO: drop this ignored slot once positional Router(...) arguments are no longer supported
+    assistants_config: Mapping[str, object] | None = None,
     ## SEARCH API ##
     search_tools: list[SearchToolTypedDict] | None = None,
     ## GUARDRAIL API ##
@@ -165,7 +164,8 @@ def _router_init(
         provider_budget_config (ProviderBudgetConfig): Provider budget configuration. Use this to set llm_provider budget limits. example $100/day to OpenAI, $100/day to Azure, etc. Defaults to None.
         deployment_affinity_ttl_seconds (int): TTL for user-key -> deployment affinity mapping. Defaults to 3600.
         session_affinity_repin_on_failover (bool): After a successful replacement response, move a session pin
-            whose deployment is in cooldown or removed. Async routes only. Defaults to False. Applied at startup.
+            whose deployment is in cooldown or removed, or that latency-based routing skipped for this request
+            because its deployment reached its rpm/tpm limit. Async routes only. Defaults to False. Applied at startup.
         ignore_invalid_deployments (bool): Ignores invalid deployments, and continues with other deployments. Default is to raise an error.
         enable_weighted_failover (bool): When True and the routing strategy is "simple-shuffle", a retryable failure on one deployment causes the request to re-pick (weighted) across the other deployments in the same model group before any cross-group fallback runs. Bounded by `max_fallbacks`. Async-only: currently honored by `router.acompletion()` and other async entrypoints. The sync `router.completion()` path falls back to the regular fallback flow. Defaults to False.
         enable_cross_model_group_collision_check (Optional[bool]): When True, a request naming a raw `litellm_params.model` string (with or without `specific_deployment`) whose eligible deployments belong to more than one model group is refused with a 400 instead of load-balanced across those groups. When None, read from the `LITELLM_ENABLE_CROSS_MODEL_GROUP_COLLISION_CHECK` environment variable. Defaults to off.
@@ -242,10 +242,6 @@ if TYPE_CHECKING:
     from typing import ParamSpec, overload
 
     import httpx
-    from openai.pagination import AsyncCursorPage
-    from openai.types.beta.assistant import Assistant
-    from openai.types.beta.assistant_deleted import AssistantDeleted
-    from openai.types.beta.threads.message import Message as OpenAIMessage
     from openai.types.file_deleted import FileDeleted
 
     from litellm.files.types import FileContentStreamingResult
@@ -257,7 +253,6 @@ if TYPE_CHECKING:
         HttpxBinaryResponseContent,
         OpenAIFileObject,
         ResponsesAPIResponse,
-        Thread,
     )
     from litellm.types.utils import EmbeddingResponse, LiteLLMBatch, LiteLLMFineTuningJob, ModelResponse
     from litellm.types.vector_stores import VectorStoreCreateResponse
@@ -304,14 +299,6 @@ if TYPE_CHECKING:
         async def acreate_batch(self, model: str, **kwargs: object) -> LiteLLMBatch: ...  # pyright: ignore[reportIncompatibleMethodOverride]  # see acompletion
         async def aretrieve_batch(self, model: str | None = None, **kwargs: object) -> LiteLLMBatch: ...  # pyright: ignore[reportIncompatibleMethodOverride]  # see acompletion
 
-        aget_assistants: Callable[..., Awaitable[AsyncCursorPage[Assistant]]]
-        acreate_assistants: Callable[..., Awaitable[Assistant]]
-        adelete_assistant: Callable[..., Awaitable[AssistantDeleted]]
-        acreate_thread: Callable[..., Awaitable[Thread]]
-        aget_thread: Callable[..., Awaitable[Thread]]
-        a_add_message: Callable[..., Awaitable[OpenAIMessage]]
-        aget_messages: Callable[..., Awaitable[AsyncCursorPage[OpenAIMessage]]]
-        arun_thread: Callable[..., Awaitable[object]]
         adecisions: Callable[..., Awaitable[OpenAIDecisionResponse | DecisionsResponse]]
         acreate_fine_tuning_job: Callable[..., Awaitable[LiteLLMFineTuningJob]]
         aretrieve_fine_tuning_job: Callable[..., Awaitable[LiteLLMFineTuningJob]]
@@ -495,7 +482,6 @@ else:
 
 __all__ = [
     "AllowedFailsPolicy",
-    "AssistantsTypedDict",
     "CustomRoutingStrategyBase",
     "Deployment",
     "LiteLLM_Params",

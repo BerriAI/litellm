@@ -41,6 +41,10 @@ class RouterCooldownStore:
     def __init__(self, handle: RouterCooldownsHandle) -> None:
         self._handle: Final = handle
 
+    def flush_local(self) -> None:
+        """Drops everything this process holds in memory and leaves Redis alone, for test harnesses that reuse a process."""
+        self._handle.flush_local()
+
     @property
     def has_redis(self) -> bool:
         return self._handle.has_redis
@@ -84,7 +88,7 @@ class RouterCooldownStore:
 
     @with_service_target(ROUTER_COOLDOWNS_TARGET)
     def minimum(self, model_ids: Sequence[str], default: float) -> float:
-        return self._handle.minimum(model_ids) or default
+        return self._handle.get_min_cooldown(model_ids) or default
 
     def evict_local(self, model_id: str) -> None:
         self._handle.delete_local(model_id)
