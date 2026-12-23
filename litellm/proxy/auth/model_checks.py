@@ -16,7 +16,7 @@ from typing import Final, TypeAlias, TypeVar
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS
+from litellm.constants import CREDENTIAL_HEADER_NAMES, RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS
 from litellm.cost.shared.batch_rates import with_batch_rates
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
@@ -111,7 +111,20 @@ _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
 
 
 _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
-_OWN_CREDENTIAL_FIELDS: Final = frozenset((*CredentialLiteLLMParams.model_fields, "litellm_credential_name"))
+_OWN_CREDENTIAL_FIELDS: Final = frozenset(
+    (
+        "api_base",
+        "aws_profile_name",
+        "aws_role_name",
+        "litellm_credential_name",
+        *(
+            field
+            for field in CredentialLiteLLMParams.model_fields
+            if any(word in field for word in ("key", "secret", "token", "password", "credential"))
+        ),
+    )
+)
+_HEADER_FIELDS: Final = ("headers", "extra_headers")
 
 _MODEL_LISTING_POOL: Final = ThreadPoolExecutor(thread_name_prefix="litellm-model-listing")
 
@@ -168,12 +181,19 @@ def get_provider_models(provider: str, litellm_params: LiteLLM_Params | None = N
 
 
 def _carries_own_credentials(litellm_params: LiteLLM_Params) -> bool:
-    return bool(litellm_params.model_dump(exclude_none=True).keys() & _OWN_CREDENTIAL_FIELDS)
+    values: Final = as_str_mapping(litellm_params.model_dump(exclude_none=True)) or {}
+    header_names: Final = frozenset(
+        str(name).lower()
+        for name in itertools.chain.from_iterable(as_str_mapping(values.get(field)) or {} for field in _HEADER_FIELDS)
+    )
+    return any(values.get(field) for field in _OWN_CREDENTIAL_FIELDS) or bool(header_names & CREDENTIAL_HEADER_NAMES)
 
 
-def _unpinned_catch_all_listing_provider(name_pattern: str, litellm_params: LiteLLM_Params) -> str | None:
+def _catch_all_listing_provider(name_pattern: str, litellm_params: LiteLLM_Params) -> str | None:
     if not (_carries_own_credentials(litellm_params) and resolve_check_provider_endpoint(None, litellm_params)):
         return "*"
+    if litellm_params.custom_llm_provider:
+        return litellm_params.custom_llm_provider
     name_provider, has_provider_prefix, _ = name_pattern.partition("/")
     return name_provider if has_provider_prefix and name_provider in LLM_PROVIDER_PREFIXES else None
 
@@ -183,10 +203,7 @@ def _listing_provider(name_pattern: str, name_provider: str, litellm_params: Lit
         return name_provider
     if litellm_params.model != "*":
         return litellm_params.model.split("/", 1)[0]
-    pinned_provider: Final = litellm_params.custom_llm_provider
-    if pinned_provider is None:
-        return _unpinned_catch_all_listing_provider(name_pattern, litellm_params)
-    return pinned_provider if resolve_check_provider_endpoint(None, litellm_params) else "*"
+    return _catch_all_listing_provider(name_pattern, litellm_params)
 
 
 def _env_credentials_listing_params(litellm_params: LiteLLM_Params | None) -> LiteLLM_Params | None:
@@ -700,7 +717,7 @@ def _ids_routing_through_catch_all(
 def _catch_all_catalog(name_pattern: str, litellm_params: LiteLLM_Params | None) -> Sequence[str]:
     pinned_provider: Final = litellm_params.custom_llm_provider if litellm_params is not None else None
     listing_provider: Final = pinned_provider or (
-        _unpinned_catch_all_listing_provider(name_pattern, litellm_params) if litellm_params is not None else "*"
+        _catch_all_listing_provider(name_pattern, litellm_params) if litellm_params is not None else "*"
     )
     if listing_provider is None:
         return ()
@@ -916,8 +933,6 @@ def _known_models_from_wildcard(
     if not has_provider_prefix and deployment_pattern_naming_listed_ids is None and not pins_a_catch_all:
         return ()
 
-    # Use provider from litellm_params when available, otherwise from wildcard prefix
-    # (e.g., "openai" from "openai/*" - needed for BYOK where wildcard isn't in router)
     provider: Final = _listing_provider(wildcard_model, wildcard_provider_prefix, litellm_params)
     if provider is None:
         return ()

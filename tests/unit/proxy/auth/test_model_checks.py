@@ -3105,8 +3105,20 @@ def _env_provider_listing_routes() -> tuple[respx.Route, respx.Route]:
 
 @respx.mock
 @pytest.mark.usefixtures("fresh_available_models_cache")
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},
+        {"aws_region_name": "us-west-2"},
+        {"api_version": "2024-10-21"},
+        {"api_base": ""},
+        {"extra_headers": {"X-Trace-Id": "trace-own"}},
+        {"custom_llm_provider": "anthropic"},
+    ],
+    ids=["nothing", "region", "api-version", "empty-api-base", "non-auth-header", "pinned"],
+)
 def test_bare_catch_all_without_its_own_key_lists_each_env_provider_with_its_env_key(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, settings: Mapping[str, object]
 ) -> None:
     from litellm.types.router import LiteLLM_Params
 
@@ -3115,13 +3127,10 @@ def test_bare_catch_all_without_its_own_key_lists_each_env_provider_with_its_env
     openai_route, anthropic_route = _env_provider_listing_routes()
 
     listed: Final = get_known_models_from_wildcard(
-        "openai/*",
-        LiteLLM_Params(
-            model="*", extra_headers={"Authorization": "Bearer sk-header-own"}, check_provider_endpoint=True
-        ),
+        "openai/*", LiteLLM_Params(model="*", check_provider_endpoint=True, **settings)
     )
 
-    assert _hosts_sent("sk-header-own") == frozenset()
+    assert _hosts_sent("trace-own") == frozenset()
     assert openai_route.calls.last.request.headers["authorization"] == "Bearer sk-env-openai"
     assert anthropic_route.calls.last.request.headers["x-api-key"] == "sk-env-anthropic"
     assert "openai/gpt-listed" in listed
@@ -3134,11 +3143,15 @@ def test_bare_catch_all_without_its_own_key_lists_each_env_provider_with_its_env
 )
 @pytest.mark.parametrize(
     "own_credentials",
-    [{"api_key": "sk-deployment-own"}, {"litellm_credential_name": "own-credential"}],
-    ids=["api_key", "credential_name"],
+    [
+        {"api_key": "sk-deployment-own"},
+        {"litellm_credential_name": "own-credential"},
+        {"extra_headers": {"Authorization": "Bearer sk-deployment-own"}},
+    ],
+    ids=["api_key", "credential_name", "auth_header"],
 )
 def test_bare_catch_all_with_its_own_key_lists_only_the_provider_its_name_names_with_that_key(
-    monkeypatch: pytest.MonkeyPatch, name_pattern: str, listed_id: str, own_credentials: Mapping[str, str]
+    monkeypatch: pytest.MonkeyPatch, name_pattern: str, listed_id: str, own_credentials: Mapping[str, object]
 ) -> None:
     from litellm.types.router import LiteLLM_Params
     from litellm.types.utils import CredentialItem
@@ -3171,7 +3184,14 @@ def test_bare_catch_all_with_its_own_key_lists_only_the_provider_its_name_names_
 
 @respx.mock
 @pytest.mark.usefixtures("fresh_available_models_cache")
-def test_bare_catch_all_with_its_own_key_and_api_base_lists_only_that_server(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("own_key", "sent_key"),
+    [("sk-deployment-own", "sk-deployment-own"), (None, "sk-env-openai")],
+    ids=["own-key", "env-key"],
+)
+def test_bare_catch_all_with_its_own_api_base_lists_only_that_server(
+    monkeypatch: pytest.MonkeyPatch, own_key: str | None, sent_key: str
+) -> None:
     from litellm.types.router import LiteLLM_Params
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
@@ -3184,15 +3204,12 @@ def test_bare_catch_all_with_its_own_key_and_api_base_lists_only_that_server(mon
     listed: Final = get_known_models_from_wildcard(
         "openai/*",
         LiteLLM_Params(
-            model="*",
-            api_key="sk-deployment-own",
-            api_base="http://deployment-own.test/v1",
-            check_provider_endpoint=True,
+            model="*", api_key=own_key, api_base="http://deployment-own.test/v1", check_provider_endpoint=True
         ),
     )
 
     assert [str(call.request.url) for call in respx.calls] == ["http://deployment-own.test/v1/models"]
-    assert server_route.calls.last.request.headers["authorization"] == "Bearer sk-deployment-own"
+    assert server_route.calls.last.request.headers["authorization"] == f"Bearer {sent_key}"
     assert "openai/served-by-own-base" in listed
 
 
