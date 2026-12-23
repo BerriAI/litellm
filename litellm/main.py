@@ -197,7 +197,7 @@ from litellm.llms.openai.chat.gpt_reasoning_transformation import (
     DeferredReasoningDropWarnings,
     OpenAIGPT5Config,
 )
-from litellm.llms.openai.common_utils import get_openai_credentials, resolve_openai_compatible_api_key
+from litellm.llms.openai.common_utils import get_openai_credentials
 from litellm.llms.openai_like.common_utils import (
     accepts_openai_key,
     missing_json_provider_key_error,
@@ -7723,7 +7723,7 @@ def _moderation_api_key(
     if accepts_openai_key(custom_llm_provider):
         return api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
     if custom_llm_provider == "hosted_vllm":
-        return resolve_openai_compatible_api_key(api_key, custom_llm_provider, api_base)
+        return api_key or litellm.api_key or (dynamic_api_key if api_base else None)
     return api_key or dynamic_api_key or litellm.api_key
 
 

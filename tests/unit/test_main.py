@@ -18004,6 +18004,10 @@ def test_moderation_sends_each_provider_its_own_key(
     assert route.calls.last.request.headers["authorization"] == expected_authorization
 
 
+def _finished(result: object) -> object:
+    return asyncio.run(result) if asyncio.iscoroutine(result) else result
+
+
 @pytest.mark.parametrize("moderate_without_a_base", (litellm.moderation, litellm.amoderation), ids=("sync", "async"))
 def test_moderation_sends_a_provider_key_only_to_that_providers_base(
     monkeypatch: pytest.MonkeyPatch, only_the_openai_key_is_set: str, moderate_without_a_base: Callable[..., object]
@@ -18016,9 +18020,7 @@ def test_moderation_sends_a_provider_key_only_to_that_providers_base(
             200, json=dict(_MODERATION_RESPONSE)
         )
         elsewhere: Final = upstream.route().respond(200, json=dict(_MODERATION_RESPONSE))
-        result: Final = moderate_without_a_base(input="hi", model="cerebras/some-model")
-        if asyncio.iscoroutine(result):
-            asyncio.run(result)
+        _finished(moderate_without_a_base(input="hi", model="cerebras/some-model"))
 
     assert elsewhere.call_count == 0
     assert cerebras.calls.last.request.headers["authorization"] == "Bearer cerebras-own-key"
@@ -18038,3 +18040,19 @@ def test_hosted_vllm_moderation_prefers_the_global_key_over_its_stub_key(
         moderate("hosted_vllm/some-model")
 
     assert route.calls.last.request.headers["authorization"] == "Bearer global-own-key"
+
+
+@pytest.mark.parametrize("moderate_without_a_base", (litellm.moderation, litellm.amoderation), ids=("sync", "async"))
+def test_hosted_vllm_moderation_without_a_hosted_vllm_base_never_sends_its_env_key(
+    monkeypatch: pytest.MonkeyPatch, only_the_openai_key_is_set: str, moderate_without_a_base: Callable[..., object]
+):
+    monkeypatch.delenv("HOSTED_VLLM_API_BASE", raising=False)
+    monkeypatch.setenv("HOSTED_VLLM_API_KEY", "vllm-own-key")
+    monkeypatch.setattr(litellm, "api_base", "https://global-base.unit-test/v1")
+
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.route().respond(200, json=dict(_MODERATION_RESPONSE))
+        with pytest.raises(litellm.AuthenticationError, match="No API key found for hosted_vllm"):
+            _finished(moderate_without_a_base(input="hi", model="hosted_vllm/some-model"))
+
+    assert route.call_count == 0
