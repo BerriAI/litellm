@@ -36,7 +36,9 @@ _HTML_SAFE: Final = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026
 _VALUES: Final = TypeAdapter(dict[Annotated[str, Field(min_length=1)], str], config=ConfigDict(strict=True))
 _JSON_STRINGS: Final = re.compile(r'("(?:[^"\\]+|\\.)*(?:"|\\?\Z))', re.DOTALL)
 _JSON_STRING: Final = TypeAdapter(str)
-_JSON_DOCUMENT: Final[TypeAdapter[dict[str, object] | list[object]]] = TypeAdapter(dict[str, object] | list[object])
+_JSON_DOCUMENT: Final[TypeAdapter[Mapping[str, object] | tuple[object, ...]]] = TypeAdapter(
+    Mapping[str, object] | tuple[object, ...]
+)
 
 
 class RefusedTokenMap(GuardrailRaisedException):

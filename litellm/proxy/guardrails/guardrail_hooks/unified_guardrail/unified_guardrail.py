@@ -207,14 +207,16 @@ def _function_tool_call_fragments(
                     yield (choice.index, tool_call.index), tool_call
 
 
-def _give_every_tool_call_an_id(chunks: Iterable[object]) -> None:
+def _copied_with_tool_call_ids(chunks: Sequence[object]) -> Sequence[object]:
     """The reply rebuilt from a stream leaves out a call without an id, so its arguments would keep their
     placeholders. A complete reply gets the missing id the same way."""
-    fragments: Final = tuple(_function_tool_call_fragments(chunks))
+    copied: Final = copy.deepcopy(chunks)
+    fragments: Final = tuple(_function_tool_call_fragments(copied))
     identified: Final = frozenset(key for key, fragment in fragments if fragment.id)
     opening: Final = {key: fragment for key, fragment in reversed(fragments) if key not in identified}
     for fragment in opening.values():
         fragment.id = str(uuid.uuid4())
+    return copied
 
 
 def _runs_or_hides_tool_calls(data: Mapping[str, object]) -> bool:
@@ -1219,9 +1221,8 @@ class UnifiedLLMGuardrails(CustomLogger):
         its chunks, then the raw tool-call chunks a tool-call hold kept back for that verdict and the refusal as the
         guardrail rewrote it in that copy. A block ends the stream first, so neither is ever released."""
         holds_refusal: Final = any(self._chunk_has_refusal(item) for item in responses_so_far)
-        inspected: Final = copy.deepcopy(responses_so_far) if inspect or holds_refusal else ()
-        if rewrites_tool_calls:
-            _give_every_tool_call_an_id(inspected)
+        copied: Final = _copied_with_tool_call_ids if rewrites_tool_calls else copy.deepcopy
+        inspected: Final = copied(responses_so_far) if inspect or holds_refusal else ()
         if inspected:
             async for out in self._inspect_full_response_for_block(
                 endpoint_translation=endpoint_translation,
