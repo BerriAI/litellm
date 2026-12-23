@@ -451,6 +451,39 @@ class TestOllamaGetModelInfo:
         assert env_server_requests_before_the_call == 0
         assert authorizations == (chat_authorization, chat_authorization)
 
+    @pytest.mark.respx(assert_all_called=False)
+    def test_ollama_route_lookups_and_listing_keep_asking_the_ollama_api_base_server(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        from litellm.utils import _model_cache, cached_get_model_info_helper
+
+        monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-env.test:11434")
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+        monkeypatch.setattr(litellm, "api_base", "http://ollama-global.test:11434")
+        monkeypatch.setattr(litellm, "api_key", "global-provider-key")
+        monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
+        global_server: Final = respx_mock.route(host="ollama-global.test").respond(200, json={})
+        show: Final = respx_mock.post("http://ollama-env.test:11434/api/show").respond(
+            200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+        )
+        tags: Final = respx_mock.get("http://ollama-env.test:11434/api/tags").respond(
+            200, json={"models": [{"name": "key-probe"}]}
+        )
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+        _model_cache.flush_cache()
+        try:
+            info: Final = litellm.get_model_info("ollama/key-probe")
+            models: Final = litellm.get_valid_models(check_provider_endpoint=True, custom_llm_provider="ollama")
+        finally:
+            litellm.get_model_info.cache_clear()
+            cached_get_model_info_helper.cache_clear()
+            _model_cache.flush_cache()
+
+        assert info["max_input_tokens"] == 8192
+        assert models == ["ollama/key-probe"]
+        assert (show.call_count, tags.call_count, global_server.call_count) == (1, 1, 0)
+
     def test_get_model_info_uses_explicit_api_key_for_provided_api_base(
         self, monkeypatch
     ):

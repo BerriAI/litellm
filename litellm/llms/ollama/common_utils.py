@@ -189,9 +189,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
         """
 
         passed_api_base: Final = api_base
-        follows_ollama_chat_calls: Final = self.custom_llm_provider == "ollama_chat"
-        base: Final = self.get_server_api_base(api_base or (litellm.api_base if follows_ollama_chat_calls else None))
-        route_key: Final = self._route_api_key(self.custom_llm_provider)
+        default_base, route_key = self._ollama_chat_call_defaults(self.custom_llm_provider)
+        base: Final = self.get_server_api_base(api_base or default_base)
         api_key = self.get_api_key(api_key or route_key) if passed_api_base is None or api_key else None
         headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
@@ -229,8 +228,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return result
 
     @staticmethod
-    def _route_api_key(route: str) -> str | None:
-        return litellm.ollama_key if route == "ollama_chat" else None
+    def _ollama_chat_call_defaults(route: str) -> tuple[str | None, str | None]:
+        return (litellm.api_base, litellm.ollama_key) if route == "ollama_chat" else (None, None)
 
     @staticmethod
     def _strip_ollama_model_prefix(model: str) -> str:
@@ -315,10 +314,10 @@ class OllamaModelInfo(BaseLLMModelInfo):
         route: Final = (
             model.partition("/")[0] if model.startswith(("ollama/", "ollama_chat/")) else self.custom_llm_provider
         )
-        route_key: Final = self._route_api_key(route)
+        default_base, route_key = self._ollama_chat_call_defaults(route)
         model = self._strip_ollama_model_prefix(model)
         passed_api_base: Final = api_base
-        api_base = self.get_server_api_base(api_base or litellm.api_base)
+        api_base = self.get_server_api_base(api_base or default_base)
         api_key = self.get_api_key(api_key or route_key) if passed_api_base is None or api_key else None
         headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
