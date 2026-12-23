@@ -6,7 +6,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.guardrail_token_map import TokenMap, restored_text, token_maps_of
 from litellm.types.utils import GenericGuardrailAPIInputs
 
-_JSON_REPLY_FORMATS: Final = frozenset({"json_object", "json_schema"})
+_JSON_REPLY_FORMATS: Final = ("json_object", "json_schema")
 
 
 def _asks_for_a_json_reply(request_data: Mapping[str, object]) -> bool:

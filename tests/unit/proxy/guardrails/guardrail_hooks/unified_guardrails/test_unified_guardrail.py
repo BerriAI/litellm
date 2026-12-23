@@ -4066,6 +4066,27 @@ class TestTokenMapReplies:
         assert texts == {0: f"first {EMAIL}", 1: f"second {EMAIL}"}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("response_format", "served_value"),
+        [
+            ({"type": "json_schema", "json_schema": {"name": "customer"}}, json.dumps(QUOTED_NAME)[1:-1]),
+            ({"type": "text"}, QUOTED_NAME),
+            ({"type": ["json_object"]}, QUOTED_NAME),
+            ("json", QUOTED_NAME),
+        ],
+        ids=["json_schema", "text", "type_is_a_list", "not_an_object"],
+    )
+    async def test_a_value_is_escaped_only_when_the_request_asked_for_a_json_reply(
+        self, response_format: object, served_value: str
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: QUOTED_NAME}, response_format=response_format)
+
+        served: Final = await UnifiedLLMGuardrails().restored_reply(_reply(f'"{PLACEHOLDER}"'), request, CHAT_KEY)
+
+        assert isinstance(served, ModelResponse)
+        assert served.choices[0].message.content == f'"{served_value}"'
+
+    @pytest.mark.asyncio
     async def test_a_streamed_json_reply_stays_valid_json_once_restored(self) -> None:
         _, request = _restoring_request(
             {PLACEHOLDER: QUOTED_NAME}, stream=True, response_format={"type": "json_object"}

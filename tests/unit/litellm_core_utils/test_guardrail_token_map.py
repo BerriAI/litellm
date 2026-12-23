@@ -291,11 +291,12 @@ def test_dropping_leaves_the_reply_to_a_guardrail_that_returned_no_token_map() -
     assert not token_maps.answered("unused")
 
 
-def test_dropping_the_maps_also_drops_them_from_a_copy_of_the_request() -> None:
+def test_a_copy_of_the_request_shares_its_token_maps_until_they_are_dropped() -> None:
     request: Final = _Request(_open_for("pii"))
-    assert _park(request.guardrail_token_maps, "pii", {"<EMAIL_1>": EMAIL}) is None
     copied: Final = copy.deepcopy(request)
+    assert _park(copied.guardrail_token_maps, "pii", {"<EMAIL_1>": EMAIL}) is None
 
+    assert _values(request.guardrail_token_maps) == {"<EMAIL_1>": EMAIL}
     request.guardrail_token_maps.drop()
 
     assert _values(copied.guardrail_token_maps) == {}
