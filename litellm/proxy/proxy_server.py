@@ -6201,6 +6201,34 @@ def _fingerprints_by_id(fingerprints: Iterable[tuple[str, str] | None]) -> Mappi
     return MappingProxyType(dict(pair for pair in fingerprints if pair is not None))
 
 
+def _raw_fingerprint(raw_entry: object) -> str | None:
+    fingerprinted: Final = _explicit_config_model_fingerprint(raw_entry)
+    return None if fingerprinted is None else fingerprinted[1]
+
+
+def _raw_fingerprints_by_id(config: _ConfigWithBaseline) -> Mapping[str, str | None]:
+    return MappingProxyType(
+        {
+            fingerprinted[0]: _raw_fingerprint(raw_entry)
+            for fingerprinted, raw_entry in zip(
+                config.explicit_config_model_fingerprints, _aligned_raw_config_model_entries(config)
+            )
+            if fingerprinted is not None
+        }
+    )
+
+
+def _config_models_rebuilt(
+    loaded_ids: Sequence[str | None],
+    served_ids: Sequence[str | None],
+    loaded_fingerprints: Mapping[str, str],
+    served_fingerprints: Mapping[str, str],
+) -> bool:
+    return tuple(loaded_ids) != tuple(served_ids) or any(
+        loaded_fingerprints.get(model_id) != fingerprint for model_id, fingerprint in served_fingerprints.items()
+    )
+
+
 _CONFIG_MODEL_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 
 
@@ -6624,6 +6652,7 @@ class ProxyConfig:
         self.config: Mapping[str, object] = MappingProxyType({})
         self._loaded_config_model_ids: Mapping[str, str] = MappingProxyType({})
         self._explicit_config_model_fingerprints: Mapping[str, str] = MappingProxyType({})
+        self._loaded_raw_config_model_fingerprints: Mapping[str, str | None] = MappingProxyType({})
         self.exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: object = None
@@ -8402,6 +8431,9 @@ class ProxyConfig:
         self._explicit_config_model_fingerprints = _fingerprints_by_id(
             config.explicit_config_model_fingerprints if isinstance(config, _ConfigWithBaseline) else ()
         )
+        self._loaded_raw_config_model_fingerprints = (
+            _raw_fingerprints_by_id(config) if isinstance(config, _ConfigWithBaseline) else MappingProxyType({})
+        )
         _bind_general_settings_store(self.settings)
         self._config_models_on_router = MappingProxyType(
             {model_id: model for model_id, model in config_models.items() if router.registry().has_deployment(model_id)}
@@ -8738,6 +8770,7 @@ class ProxyConfig:
     ) -> tuple[str | None, ...]:
         entries: Final = _config_model_entries(config.get("model_list"))
         raw_entries: Final = _aligned_raw_config_model_entries(config)
+        loaded_fingerprints: Final = self._explicit_config_model_fingerprints
         self._explicit_config_model_fingerprints = _fingerprints_by_id(
             self._served_explicit_id_fingerprints(entries, raw_entries, config.explicit_config_model_fingerprints)
         )
@@ -8752,6 +8785,10 @@ class ProxyConfig:
                 if key is not None and served_id is not None
             }
         )
+        if _config_models_rebuilt(
+            loaded_ids, served_ids, loaded_fingerprints, self._explicit_config_model_fingerprints
+        ):
+            ProxyStartupEvent.schedule_model_info_refresh()
         return served_ids
 
     def _served_explicit_id_fingerprints(
@@ -8760,8 +8797,9 @@ class ProxyConfig:
         raw_entries: Sequence[object],
         fingerprints: Sequence[tuple[str, str] | None],
     ) -> Iterator[tuple[str, str]]:
-        for entry, raw_entry, fingerprinted in zip(entries, raw_entries, fingerprints):
-            if fingerprinted is None:
+        served_entry_index: Final = {pair[0]: index for index, pair in enumerate(fingerprints) if pair is not None}
+        for index, (entry, raw_entry, fingerprinted) in enumerate(zip(entries, raw_entries, fingerprints)):
+            if fingerprinted is None or served_entry_index[fingerprinted[0]] != index:
                 continue
             model_id, fingerprint = fingerprinted
             if (loaded_fingerprint := self._explicit_config_model_fingerprints.get(model_id)) is not None:
@@ -8773,10 +8811,13 @@ class ProxyConfig:
     def _served_explicit_id_fingerprint(
         self, entry: object, raw_entry: object, model_id: str, fingerprint: str, loaded_fingerprint: str
     ) -> str:
-        if fingerprint == loaded_fingerprint:
-            return fingerprint
+        if fingerprint == loaded_fingerprint or self._config_entry_edited(raw_entry, model_id):
+            return loaded_fingerprint
         rebuilt: Final = self._rebuild_config_model(entry, raw_entry, served_id=model_id, model_id=model_id)
         return fingerprint if rebuilt is not None and any(rebuilt.upserted) else loaded_fingerprint
+
+    def _config_entry_edited(self, raw_entry: object, model_id: str) -> bool:
+        return _raw_fingerprint(raw_entry) != self._loaded_raw_config_model_fingerprints.get(model_id)
 
     def _served_config_model_id(self, entry: object, raw_entry: object, loaded_id: str) -> str:
         current_id: Final = _config_model_id(entry)

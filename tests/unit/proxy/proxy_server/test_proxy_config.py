@@ -566,6 +566,86 @@ async def test_config_models_sharing_params_under_explicit_ids_all_survive_the_d
 
 
 @pytest.mark.asyncio
+async def test_a_config_model_with_its_own_id_keeps_its_loaded_values_when_its_config_entry_is_edited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL + "    model_info: {id: azure-pinned}\n")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    loaded: Final = router.registry().deployment("azure-pinned")
+    assert loaded is not None
+
+    config_file.write_text(
+        "model_list:\n" + _AZURE_CONFIG_MODEL + "      rpm: 7\n" + "    model_info: {id: azure-pinned}\n"
+    )
+    await proxy_config._delete_deployment(db_models=[])
+
+    kept: Final = router.registry().deployment("azure-pinned")
+    assert kept is not None
+    assert kept.litellm_params == loaded.litellm_params
+
+
+@pytest.mark.asyncio
+async def test_config_entries_sharing_an_explicit_id_keep_serving_the_last_one_across_db_syncs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + _AZURE_CONFIG_MODEL.replace("azure-chat", "group-a")
+        + "    model_info: {id: shared}\n"
+        + _AZURE_CONFIG_MODEL.replace("azure-chat", "group-b")
+        + "    model_info: {id: shared}\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+
+    for api_version in ("2025-04-01-preview", "2025-04-01-preview", "2025-02-01-preview"):
+        monkeypatch.setenv("AZURE_API_VERSION", api_version)
+        await proxy_config._delete_deployment(db_models=[])
+
+        served = router.registry().deployment("shared")
+        assert served is not None
+        assert (served.model_name, served.litellm_params.api_version) == ("group-b", api_version)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_info", ["", "    model_info: {id: vllm-pinned}\n"], ids=["hashed-id", "own-id"])
+async def test_a_config_model_the_db_sync_rebuilds_keeps_its_backend_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, model_info: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.get("https://backend.invalid/v1/models").respond(
+        200, json={"data": [{"id": "local-model", "max_model_len": 8192}]}
+    )
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: local\n"
+        "    litellm_params:\n"
+        "      model: hosted_vllm/local-model\n"
+        "      api_base: https://backend.invalid/v1\n"
+        "      api_key: os.environ/QA_VLLM_KEY\n" + model_info
+    )
+    monkeypatch.setenv("QA_VLLM_KEY", "key-at-load")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    await proxy_server.ProxyStartupEvent.refresh_model_info()
+
+    monkeypatch.setenv("QA_VLLM_KEY", "rotated-key")
+    await proxy_config._delete_deployment(db_models=[])
+    pending: Final = asyncio.all_tasks() - {asyncio.current_task()}
+    if pending:
+        await asyncio.wait(pending, timeout=5)
+
+    (served_id,) = router.registry().names("local", kind="ids")
+    assert router.registry().discovered_model_info(served_id).get("max_input_tokens") == 8192
+
+
+@pytest.mark.asyncio
 async def test_a_complexity_router_with_a_routing_plugin_survives_the_db_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
