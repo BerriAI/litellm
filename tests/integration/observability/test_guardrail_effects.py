@@ -284,6 +284,9 @@ def test_panw_latest_role_message_only_scans_only_latest_turn_on_responses_input
         },
     }
 
+    replayed_tool_call: Final = [latest, "lookup\n{}"]
+    expected_scans: Final = {"function_call_output": replayed_tool_call, "tool_loop_after_latest": replayed_tool_call}
+
     def scanner(request: Request) -> Reply:
         assert request.target == "/v1/scan/sync/request"
         body: Final = json.loads(request.body)
@@ -353,7 +356,7 @@ def test_panw_latest_role_message_only_scans_only_latest_turn_on_responses_input
                 assert response.status_code == 200, response.text
                 assert response.json()["output"][0]["content"][0]["text"] == "permitted response"
                 scanned = [json.loads(scan.body)["contents"][0]["prompt"] for scan in policy.drain()]
-                assert scanned == [latest], f"{name}: latest-only scanned {scanned}"
+                assert scanned == expected_scans.get(name, [latest]), f"{name}: latest-only scanned {scanned}"
                 assert json.loads(upstream.drain()[0].body)["input"] == shape["input"]
 
 
@@ -683,6 +686,7 @@ def test_instructions_masking_lands_next_to_multimodal_and_tool_loop_input_items
             {"role": "user", "content": latest},
         ],
     }
+    tool_calls: Final = {"multimodal": [], "tool_loop": ["lookup\n{}"]}
     with wire_server(_panw_scanner) as policy, wire_server(_responses_provider) as upstream:
         config: Final = _panw_config(tmp_path, identity, policy.url, mask_request_content=True)
         with (
@@ -697,7 +701,7 @@ def test_instructions_masking_lands_next_to_multimodal_and_tool_loop_input_items
                     "POST", "/v1/responses", {"model": model, "instructions": instructions, "input": shape}
                 )
                 assert response.status_code == 200, f"{name}: {response.text}"
-                assert _scanned_prompts(policy.drain()) == [instructions, "first turn", latest], name
+                assert _scanned_prompts(policy.drain()) == [instructions, "first turn", latest, *tool_calls[name]], name
                 (sent,) = _forwarded_bodies(upstream.drain())
                 assert sent["instructions"] == instructions.replace(_SSN, _MASKED_SSN), f"{name}: sent {sent}"
                 expected = json.loads(json.dumps(shape).replace(latest, latest.replace(_SSN, _MASKED_SSN)))
