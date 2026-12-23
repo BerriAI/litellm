@@ -8,6 +8,7 @@ import litellm
 from litellm.proxy.mcp_server.mcp_catalog import (
     CatalogPreset,
     _read_catalog,
+    auth_method_for_new_client,
     mcp_url_key,
     missing_client_detail,
     one_click_refusal,
@@ -155,3 +156,23 @@ def test_a_client_is_missing_only_when_the_gateway_has_no_way_to_sign_users_in(
 
 def test_a_row_outside_the_registry_has_no_missing_client() -> None:
     assert missing_client_detail(None) is None
+
+
+ZOOM_URL: Final = next(preset["url"] for preset in HOSTED if preset["name"] == "zoom")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "submitted", "method"),
+    [
+        ({"url": ZOOM_URL}, {"client_id": "app"}, "client_secret_basic"),
+        ({"url": ZOOM_URL}, {"client_id": "app", "token_endpoint_auth_method": "client_secret_post"}, None),
+        ({"url": ZOOM_URL, "token_endpoint_auth_method": "client_secret_post"}, {"client_id": "app"}, None),
+        ({"url": ZOOM_URL, "client_id": "saved"}, {"client_id": "app"}, None),
+        ({"url": ZOOM_URL}, {"scopes": ["read"]}, None),
+        ({}, {"client_id": "app"}, None),
+    ],
+)
+def test_a_new_client_gets_the_auth_method_its_entry_asks_for(
+    overrides: dict[str, object], submitted: dict[str, object], method: str | None
+) -> None:
+    assert auth_method_for_new_client(_server(**overrides), submitted) == method
