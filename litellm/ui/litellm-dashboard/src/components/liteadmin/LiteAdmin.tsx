@@ -23,9 +23,20 @@ import { type LiteAdminSession } from "./useLiteAdmin";
 import { LiteAdminContext } from "./LiteAdminContext";
 
 const loadAriaSession = () => lazy(() => import("./AriaSession"));
-const firstAriaLoad = () => ({ Session: loadAriaSession(), attempt: 0, failed: false });
-const retryFailedAriaLoad = (load: ReturnType<typeof firstAriaLoad>) =>
-  load.failed ? { Session: loadAriaSession(), attempt: load.attempt + 1, failed: false } : load;
+const firstAriaLoad = (sessionKey: string | null) => ({
+  Session: loadAriaSession(),
+  attempt: 0,
+  failed: false,
+  sessionKey,
+});
+type AriaLoad = ReturnType<typeof firstAriaLoad>;
+const nextAriaLoad = (load: AriaLoad, sessionKey: string | null) => ({
+  ...firstAriaLoad(sessionKey),
+  attempt: load.attempt + 1,
+});
+const retryFailedAriaLoad = (load: AriaLoad) => (load.failed ? nextAriaLoad(load, load.sessionKey) : load);
+const failAriaLoad = (load: AriaLoad, sessionKey: string | null) =>
+  load.sessionKey === sessionKey ? { ...load, failed: true } : nextAriaLoad(load, sessionKey);
 
 class AriaLoadBoundary extends Component<
   { fallback: ReactNode; onError: () => void; children: ReactNode },
@@ -111,7 +122,7 @@ export function LiteAdminFrame({ children }: { children: ReactNode }) {
   const router = useRouter();
   const [started, setStarted] = useState(false);
   const [pageContainer, updatePageContainer] = useState<HTMLDivElement | null>(null);
-  const [aria, setAria] = useState(firstAriaLoad);
+  const [aria, setAria] = useState(() => firstAriaLoad(sessionKey));
   const setPageContainer = useCallback((container: HTMLDivElement | null) => {
     updatePageContainer(container);
     if (!container) return;
@@ -122,7 +133,7 @@ export function LiteAdminFrame({ children }: { children: ReactNode }) {
   if (openedSession !== sessionKey) {
     setOpenedSession(sessionKey);
     setStarted(Boolean(pageContainer));
-    setAria(retryFailedAriaLoad);
+    setAria((load) => (load.failed ? nextAriaLoad(load, sessionKey) : load));
   }
   useEffect(() => {
     if (sessionKey === null) return;
@@ -156,7 +167,7 @@ export function LiteAdminFrame({ children }: { children: ReactNode }) {
         <AriaLoadBoundary
           key={aria.attempt}
           fallback={<AriaPagePlaceholder container={pageContainer} failed />}
-          onError={() => setAria((load) => ({ ...load, failed: true }))}
+          onError={() => setAria((load) => failAriaLoad(load, sessionKey))}
         >
           <Suspense fallback={<AriaPagePlaceholder container={pageContainer} failed={false} />}>
             <aria.Session key={configured.key} session={configured.session} open={Boolean(pageContainer)} />

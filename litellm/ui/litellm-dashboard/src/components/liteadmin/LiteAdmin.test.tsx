@@ -2,7 +2,8 @@ import { render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { LiteAdminFrame, LiteAdminPage } from "./LiteAdmin";
 
-const { chunk } = vi.hoisted(() => ({
+const { chunk, auth } = vi.hoisted(() => ({
+  auth: { userId: "admin" },
   chunk: { load: (): Promise<{ default: () => string }> => new Promise(() => undefined) },
 }));
 
@@ -15,7 +16,7 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
     premiumUser: true,
     isViewOnly: false,
     userRole: "proxy_admin",
-    userId: "admin",
+    userId: auth.userId,
     token: "session-token",
     accessToken: "access-token",
   }),
@@ -34,6 +35,7 @@ const renderAriaPage = () =>
   );
 
 afterEach(() => {
+  auth.userId = "admin";
   vi.resetModules();
   vi.restoreAllMocks();
 });
@@ -75,6 +77,29 @@ it("loads Aria again when the page is reopened after a failed chunk load", async
   chunk.load = () => Promise.resolve({ default: () => "Aria conversation" });
   rerender(frame(false));
   rerender(frame(true));
+
+  expect(await screen.findByText("Aria conversation")).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("loads Aria again when the session changes while a chunk load is failing", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  let failChunk = (_: Error) => undefined;
+  chunk.load = () => new Promise((_, reject) => (failChunk = reject));
+  vi.resetModules();
+  const failing = await import("./LiteAdmin");
+  const frame = () => (
+    <failing.LiteAdminFrame>
+      <failing.LiteAdminPage />
+    </failing.LiteAdminFrame>
+  );
+  const { rerender } = render(frame());
+  expect(await screen.findByLabelText("Loading gateway settings")).toBeInTheDocument();
+
+  chunk.load = () => Promise.resolve({ default: () => "Aria conversation" });
+  auth.userId = "another-admin";
+  rerender(frame());
+  failChunk(new Error("ChunkLoadError"));
 
   expect(await screen.findByText("Aria conversation")).toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
