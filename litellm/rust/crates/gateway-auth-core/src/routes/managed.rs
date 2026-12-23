@@ -110,6 +110,8 @@ mod tests {
     #[case::google_model_in_body("/v1beta/models/:generateContent", Some(Method::POST), true)]
     #[case::google_decisions("/v1beta/decisions", Some(Method::POST), true)]
     #[case::google_decisions_get("/v1beta/decisions", Some(Method::GET), false)]
+    #[case::gemini_v1_verb("/v1/models/gemini:streamGenerateContent", Some(Method::POST), true)]
+    #[case::gemini_v1_count("/v1/models/gemini:countTokens", Some(Method::POST), true)]
     #[case::path_model_with_newline("/engines/a\nb/chat/completions", Some(Method::POST), true)]
     #[case::empty_path_model("/engines//completions", Some(Method::POST), false)]
     #[case::google_model_with_colon("/models/a:b:generateContent", Some(Method::POST), true)]
