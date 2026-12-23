@@ -11,6 +11,8 @@ import click
 import requests
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from litellm.models.credentials import ClaudeCodeConnectionRequest
+
 from ...credentials import CredentialsManagementClient
 from ...exceptions import UnauthorizedError
 
@@ -41,6 +43,7 @@ def _invoke(args: tuple[str, ...], prompt: str = "") -> bytes:
         "HOME": str(Path.home()),
         "PATH": os.defpath,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
         "DISABLE_AUTOUPDATER": "1",
         **{key: os.environ[key] for key in ("CLAUDE_CONFIG_DIR", "USERPROFILE", "SYSTEMROOT") if key in os.environ},
     }
@@ -74,7 +77,8 @@ def _verify(
     client: CredentialsManagementClient, name: str, action: Literal["connect", "check"], account: _Account
 ) -> None:
     try:
-        connected: Final = client.claude_code_connection(name, action, account.fingerprint())
+        body: Final = ClaudeCodeConnectionRequest(action=action, account_hash=account.fingerprint())
+        connected: Final = client.claude_code_connection(name, body)
     except (UnauthorizedError, requests.RequestException, ValidationError):
         raise click.ClickException("Could not verify your Claude Code connection with LiteLLM.") from None
     if not connected:
@@ -94,7 +98,9 @@ def _verified_output(raw: bytes) -> str | None:
         return None
     init: Final = next((f for f in frames if f.get("type") == "system" and f.get("subtype") == "init"), None)
     limits: Final = tuple(f.get("rate_limit_info") for f in frames if f.get("type") == "rate_limit_event")
-    if not init or init.get("apiKeySource") != "none" or not init.get("session_id") or init.get("tools") != []:
+    if not init or not init.get("session_id"):
+        return None
+    if init.get("apiKeySource") != "none" or init.get("tools") != []:
         return None
     if not limits or not all(isinstance(limit, dict) and limit.get("isUsingOverage") is False for limit in limits):
         return None

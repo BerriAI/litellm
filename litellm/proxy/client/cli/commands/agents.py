@@ -1537,7 +1537,7 @@ def _make_agent_command(binary: str, display_name: str) -> click.Command:
             from ...credentials import CredentialsManagementClient
             from .claude_connection import run_claude_code
 
-            if not user_connection or args or skip_verify or subscription is not None:
+            if not user_connection or args or (skip_verify, subscription) != (False, None):
                 raise click.UsageError("Use --user-connection NAME alone and supply one prompt on stdin.")
             client: Final = CredentialsManagementClient(cli_context_obj(ctx)["base_url"], resolve_api_key(ctx))
             click.echo(run_claude_code(client, user_connection, click.get_text_stream("stdin").read()))
