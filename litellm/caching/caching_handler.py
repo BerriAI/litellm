@@ -20,6 +20,7 @@ import inspect
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Final, Optional, Protocol, TypeVar
 
 from pydantic import ConfigDict, SkipValidation, TypeAdapter, ValidationError
@@ -1221,10 +1222,13 @@ class LLMCachingHandler:
         self.request_kwargs = _drop_logging_obj_from_kwargs(new_kwargs)
         if _is_response_cache_excluded(model=model, kwargs=new_kwargs):
             return None
+        is_embedding: Final = call_type == CallTypes.aembedding.value
+        if not is_embedding and litellm.cache.should_use_cache(**new_kwargs) is False:
+            return None
         if new_kwargs.get("stream") is True and "cache_key" not in new_kwargs:
             new_kwargs["cache_key"] = litellm.cache.get_cache_key(**new_kwargs)
         cached_result: object | None = None
-        if call_type == CallTypes.aembedding.value:
+        if is_embedding:
             scoped_controls: Final = (
                 {"cache": new_kwargs["cache"]}
                 if not litellm.cache.is_semantic_cache() and semantic_cache_policy(new_kwargs) is not None
@@ -1795,18 +1799,11 @@ def convert_args_to_kwargs(
     original_function: Callable[..., object],
     args: tuple[object, ...] | None = None,
 ) -> dict[str, object]:
-    # Get the signature of the original function
-    signature: Final = inspect.signature(original_function)
+    if not args:
+        return {}
+    return dict(zip(_positional_parameter_names(original_function), args))
 
-    # Get parameter names in the order they appear in the original function
-    param_names: Final = list(signature.parameters.keys())
 
-    # Create a mapping of positional arguments to parameter names
-    args_to_kwargs: Final[dict[str, object]] = {}
-    if args:
-        for index, arg in enumerate(args):
-            if index < len(param_names):
-                param_name = param_names[index]
-                args_to_kwargs[param_name] = arg
-
-    return args_to_kwargs
+@lru_cache(maxsize=256)
+def _positional_parameter_names(original_function: Callable[..., object]) -> tuple[str, ...]:
+    return tuple(inspect.signature(original_function).parameters)

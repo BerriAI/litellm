@@ -3457,6 +3457,9 @@ async def test_response_cache_lookup_and_write_declare_the_llm_response_target(m
         def get_cache_key(self, **kwargs):
             return "k"
 
+        def should_use_cache(self, **kwargs):
+            return True
+
         def supports_async(self):
             return True
 

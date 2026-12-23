@@ -334,10 +334,10 @@ def _replay_frame(
     keeps_choice_metadata: bool,
     prompt_fields: Mapping[str, object] = _NO_FIELDS,
 ) -> ModelResponseStream:
-    frame: Final = response.model_copy(deep=True, update=dict(prompt_fields))
-    choice: Final = frame.choices[0]
-    choice.delta = chunk.delta
-    choice.finish_reason = finish_reason
+    choice: Final = response.choices[0].model_copy(update={"delta": chunk.delta, "finish_reason": finish_reason})
+    frame: Final = response.model_copy(update={"choices": []}).model_copy(
+        deep=True, update={**prompt_fields, "choices": [choice]}
+    )
     if chunk.provider_specific_fields:
         frame.provider_specific_fields = {**(frame.provider_specific_fields or {}), **chunk.provider_specific_fields}
     if not keeps_choice_metadata:
