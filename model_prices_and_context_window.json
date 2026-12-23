@@ -35847,20 +35847,20 @@
         "supports_vision": true
     },
     "fastrun/deepseek/deepseek-v4.1-flash": {
-        "cache_read_input_token_cost": 3e-09,
-        "input_cost_per_token": 1.5e-07,
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
         "litellm_provider": "fastrun",
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 6e-07,
+        "output_cost_per_token": 1.2e-06,
         "reasoning_effort_levels": [
             "none",
             "low",
             "high",
             "max"
         ],
-        "source": "https://docs.fastrun.si/pricing",
+        "source": "https://fastrun.si/#pricing",
         "supported_modalities": [
             "text"
         ],
@@ -35876,20 +35876,20 @@
         "supports_vision": false
     },
     "fastrun/deepseek/deepseek-v4.1-flash-1017": {
-        "cache_read_input_token_cost": 3e-09,
-        "input_cost_per_token": 1.5e-07,
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
         "litellm_provider": "fastrun",
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 6e-07,
+        "output_cost_per_token": 1.2e-06,
         "reasoning_effort_levels": [
             "none",
             "low",
             "high",
             "max"
         ],
-        "source": "https://docs.fastrun.si/pricing",
+        "source": "https://fastrun.si/#pricing",
         "supported_modalities": [
             "text"
         ],
@@ -35918,7 +35918,7 @@
             "medium",
             "high"
         ],
-        "source": "https://docs.fastrun.si/pricing",
+        "source": "https://fastrun.si/#pricing",
         "supported_modalities": [
             "text"
         ],
@@ -35934,19 +35934,19 @@
         "supports_vision": false
     },
     "fastrun/z-ai/glm-5.3": {
-        "cache_read_input_token_cost": 2.6e-07,
-        "input_cost_per_token": 1.4e-06,
+        "cache_read_input_token_cost": 2.8e-07,
+        "input_cost_per_token": 1.5e-06,
         "litellm_provider": "fastrun",
         "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 4.4e-06,
+        "output_cost_per_token": 5e-06,
         "reasoning_effort_levels": [
             "low",
             "high",
             "max"
         ],
-        "source": "https://docs.fastrun.si/pricing",
+        "source": "https://fastrun.si/#pricing",
         "supported_modalities": [
             "text"
         ],
@@ -35974,7 +35974,7 @@
             "high",
             "max"
         ],
-        "source": "https://docs.fastrun.si/pricing",
+        "source": "https://fastrun.si/#pricing",
         "supported_modalities": [
             "text"
         ],
@@ -36002,7 +36002,7 @@
             "low",
             "high"
         ],
-        "source": "https://docs.fastrun.si/pricing",
+        "source": "https://fastrun.si/#pricing",
         "supported_modalities": [
             "text"
         ],
@@ -36031,7 +36031,7 @@
             "high",
             "max"
         ],
-        "source": "https://docs.fastrun.si/pricing",
+        "source": "https://fastrun.si/#pricing",
         "supported_modalities": [
             "text"
         ],
@@ -36060,7 +36060,7 @@
             "high",
             "xhigh"
         ],
-        "source": "https://docs.fastrun.si/pricing",
+        "source": "https://fastrun.si/#pricing",
         "supported_modalities": [
             "text"
         ],
