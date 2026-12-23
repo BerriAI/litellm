@@ -118,6 +118,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     _UNTRUSTED_ROOT_CONTROL_FIELDS,  # pyright: ignore[reportPrivateUsage]  # the HTTP path's own strip list
     ROUTER_RESERVED_METADATA_FIELDS,
     add_guardrails_from_policy_engine,
+    caller_alias_target,
     client_pricing_fields_stripped_for,
     is_chat_completions_body,
     request_routing_metadata,
@@ -2323,6 +2324,25 @@ def _responses_ws_failure_frame(failure: Exception) -> str:
     return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
 
 
+def _ws_pre_call_request(websocket: WebSocket, model: str) -> Request:
+    scope: Final[dict[str, object]] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/responses",
+        "headers": list(websocket.scope.get("headers") or []),
+        "client": websocket.scope.get("client"),
+    }
+    request: Final = Request(scope=scope)
+    request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
+    body: Final = json.dumps({"model": model}).encode()
+
+    async def return_body() -> bytes:
+        return body
+
+    request.body = return_body
+    return request
+
+
 async def _enforce_responses_ws_first_frame_model_auth(
     request: Request,
     model: str,
@@ -2593,18 +2613,25 @@ def _caller_model_group_alias(router_settings: Mapping[str, object] | None) -> M
     return _MODEL_GROUP_ALIAS_ADAPTER.validate_python(aliases) if isinstance(aliases, Mapping) else MappingProxyType({})
 
 
+def _has_string_target(aliases: Mapping[str, object], name: str) -> bool:
+    return isinstance(aliases.get(name, ""), str)
+
+
 def _served_group(
     name: str,
     user_api_key_dict: UserAPIKeyAuth,
     caller_group_alias: Mapping[str, object],
     router_aliases: Mapping[str, object],
     llm_router: Router | None,
-) -> str:
-    served: Final = request_served_model(name, user_api_key_dict, caller_group_alias, llm_router)
+) -> str | None:
+    staged: Final = resolve_model_group_alias(caller_group_alias, name) or name
+    if not _has_string_target(litellm.model_alias_map, caller_alias_target(staged, user_api_key_dict, llm_router)):
+        return None
+    served: Final = request_served_model(staged, user_api_key_dict, caller_group_alias, llm_router)
     return resolve_model_group_alias(router_aliases, served) or served
 
 
-def _socket_model_names(
+def _same_group_names(
     opened_as: str,
     routed_as: object,
     user_api_key_dict: UserAPIKeyAuth,
@@ -2614,8 +2641,15 @@ def _socket_model_names(
     router_aliases: Final[Mapping[str, object]] = (
         llm_router.registry().aliases() if llm_router is not None else MappingProxyType({})
     )
-    group: Final = _served_group(opened_as, user_api_key_dict, caller_group_alias, router_aliases, llm_router)
+    group: Final = (
+        resolve_model_group_alias(router_aliases, routed_as) or routed_as
+        if isinstance(routed_as, str)
+        else _served_group(opened_as, user_api_key_dict, caller_group_alias, router_aliases, llm_router)
+    )
+    if group is None:
+        return ()
     candidates: Final[tuple[object, ...]] = (
+        group,
         routed_as,
         *(key_model_aliases_for_auth_check(user_api_key_dict) or ()),
         *(team_model_aliases_for_auth_check(user_api_key_dict) or ()),
@@ -2628,9 +2662,40 @@ def _socket_model_names(
         for name in candidates
         if isinstance(name, str)
         and name
+        and name != opened_as
         and _served_group(name, user_api_key_dict, caller_group_alias, router_aliases, llm_router) == group
     )
-    return tuple(sorted({opened_as, group} | same_group))
+    return tuple(sorted(same_group))
+
+
+async def _turn_model_is_authorized(
+    websocket: WebSocket, model: str, user_api_key_dict: UserAPIKeyAuth, llm_router: Router | None
+) -> bool:
+    try:
+        await _enforce_responses_ws_first_frame_model_auth(
+            request=_ws_pre_call_request(websocket, model),
+            model=model,
+            user_api_key_dict=user_api_key_dict,
+            llm_router=llm_router,
+        )
+    except Exception:  # noqa: BLE001  # the shared auth checks refuse with plain Exception too, and any refusal keeps the name off the socket
+        return False
+    return True
+
+
+async def _socket_model_names(
+    websocket: WebSocket,
+    opened_as: str,
+    routed_as: object,
+    user_api_key_dict: UserAPIKeyAuth,
+    caller_group_alias: Mapping[str, object],
+    llm_router: Router | None,
+) -> tuple[str, ...]:
+    same_group: Final = _same_group_names(opened_as, routed_as, user_api_key_dict, caller_group_alias, llm_router)
+    authorized: Final = [
+        name for name in same_group if await _turn_model_is_authorized(websocket, name, user_api_key_dict, llm_router)
+    ]
+    return (opened_as, *authorized)
 
 
 def _socket_trace_id(socket: Mapping[str, object]) -> Mapping[str, str]:
@@ -2978,24 +3043,7 @@ async def _responses_websocket_session(
         "first_message": first_message,
     }
 
-    # Construct a synthetic Request for pre-call processing
-    headers_list: Final = list(websocket.scope.get("headers") or [])
-    scope: Final[dict[str, object]] = {
-        "type": "http",
-        "method": "POST",
-        "path": "/v1/responses",
-        "headers": headers_list,
-        "client": websocket.scope.get("client"),
-    }
-    request: Final = Request(scope=scope)
-    request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
-
-    _body_bytes: Final = json.dumps({"model": resolved_model}).encode()
-
-    async def return_body():
-        return _body_bytes
-
-    request.body = return_body
+    request: Final = _ws_pre_call_request(websocket, resolved_model)
 
     # Phase 1: pre-call processing (auth, guardrails, rate limits)
     base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
@@ -3025,6 +3073,17 @@ async def _responses_websocket_session(
             route_type="_aresponses_websocket",
             skip_guardrails=True,
         )
+        router_settings: Final = await proxy_config.get_hierarchical_router_settings(
+            user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
+        )
+        socket_model_names: Final = await _socket_model_names(
+            websocket,
+            resolved_model,
+            data.get("model"),
+            user_api_key_dict,
+            _caller_model_group_alias(router_settings),
+            llm_router,
+        )
     except RateLimitError as e:
         await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
         verbose_proxy_logger.info("Responses WebSocket refused at open by a rate limit: %s", e)
@@ -3046,9 +3105,6 @@ async def _responses_websocket_session(
         return
 
     proxy_logging_obj.leave_responses_websocket_reservation_to_close()
-    router_settings: Final = await proxy_config.get_hierarchical_router_settings(
-        user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
-    )
     refused_turns: Final = _RefusedTurns()
     unfinished_turn: Final = asyncio.Event()
     relay_crashed: Final = asyncio.Event()
@@ -3060,13 +3116,7 @@ async def _responses_websocket_session(
             data, user_api_key_dict, proxy_logging_obj, refused_turns.add
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
-        responses_ws_socket_model_names=_socket_model_names(
-            resolved_model,
-            data.get("model"),
-            user_api_key_dict,
-            _caller_model_group_alias(router_settings),
-            llm_router,
-        ),
+        responses_ws_socket_model_names=socket_model_names,
         **_routing_hints_from_first_ws_frame(first_message),
     )
 

@@ -3378,8 +3378,16 @@ class TestResponsesWSFirstFrameModelAuth:
         [
             (UserAPIKeyAuth(api_key="hashed-fixture-key"), "anthropic/claude-haiku-5-5"),
             (UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"other": "managed-backup"}), "other"),
+            (
+                UserAPIKeyAuth(
+                    api_key="hashed-fixture-key",
+                    aliases={"fast": "managed-group"},
+                    router_settings={"model_group_alias": {"fast": "managed-backup"}},
+                ),
+                "fast",
+            ),
         ],
-        ids=["raw-model", "key-alias-of-another-group"],
+        ids=["raw-model", "key-alias-of-another-group", "key-alias-its-router-settings-send-to-another-group"],
     )
     def test_managed_websocket_turn_naming_another_model_is_not_answered_by_the_sockets_model(
         self, monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, other_model: str
@@ -3401,6 +3409,65 @@ class TestResponsesWSFirstFrameModelAuth:
 
         assert first_turn == "response.completed"
         assert sent_models.count("claude-sonnet-5-6") == 1
+
+    def test_managed_websocket_turns_are_answered_when_model_alias_map_holds_a_non_string_target(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "model_alias_map", {"bad-target": ["managed-group"]})
+
+        _assert_managed_socket_answers_turns(
+            monkeypatch, UserAPIKeyAuth(api_key="hashed-fixture-key"), ("managed-group", "managed-group"), False
+        )
+
+    @pytest.mark.parametrize(
+        ("caller", "path", "turn_models", "socket_model"),
+        [
+            (
+                UserAPIKeyAuth(
+                    api_key="hashed-fixture-key",
+                    router_settings={"model_group_alias": {"managed-backup": "managed-group"}},
+                ),
+                "/v1/responses?model=managed-backup",
+                ("managed-backup", "managed-group"),
+                "claude-haiku-5-5",
+            ),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", models=["router-alias"]),
+                "/v1/responses",
+                ("router-alias", "managed-group"),
+                "claude-sonnet-5-6",
+            ),
+        ],
+        ids=["group-the-opening-routes-away-from", "group-the-key-cannot-call"],
+    )
+    def test_managed_websocket_later_turn_naming_a_group_http_would_not_serve_from_the_socket_is_not_answered(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caller: UserAPIKeyAuth,
+        path: str,
+        turn_models: tuple[str, str],
+        socket_model: str,
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        _serve_managed_fallback(
+            monkeypatch,
+            caller,
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect(path) as websocket:
+                first_turn: Final = _turn_ending(websocket, turn_models[0], "one")
+                _turn_ending(websocket, turn_models[1], "two")
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert first_turn == "response.completed"
+        assert sent_models == [socket_model]
 
     @pytest.mark.asyncio
     async def test_endpoint_enforces_auth_after_model_from_first_frame(self):
