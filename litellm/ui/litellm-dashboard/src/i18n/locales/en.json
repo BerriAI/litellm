@@ -14821,7 +14821,8 @@
         "toolSearch": "Tool Search",
         "networkSettings": "Network Settings",
         "submitted": "Submitted MCPs",
-        "liveConnections": "Live Connections"
+        "liveConnections": "Live Connections",
+        "activity": "Activity"
       },
       "searchPlaceholder": "Search by name, alias, URL, or ID",
       "resultCount": "{{shown}} of {{total}} servers",
@@ -15849,6 +15850,37 @@
       "changeToEveryone": "Change to everyone",
       "changeToGroups_one": "Change to {{count}} group",
       "changeToGroups_other": "Change to {{count}} groups"
+    },
+    "activityTab": {
+      "title": "Tool calls",
+      "description": "Every MCP tool call made through the gateway. Arguments and results are not shown.",
+      "refresh": "Refresh",
+      "loading": "Loading tool calls...",
+      "empty": "No tool calls to show.",
+      "loadMore": "Load more",
+      "range": {
+        "label": "Time range",
+        "days_one": "Last {{count}} day",
+        "days_other": "Last {{count}} days"
+      },
+      "status": {
+        "all": "All statuses",
+        "success": "Success",
+        "failure": "Failure"
+      },
+      "filters": {
+        "user": "User ID",
+        "server": "Server name or ID",
+        "tool": "Tool name"
+      },
+      "columns": {
+        "time": "Time",
+        "user": "User",
+        "server": "Server",
+        "tool": "Tool",
+        "status": "Status",
+        "error": "Error"
+      }
     }
   },
   "mcpTools": {

@@ -13589,8 +13589,11 @@ class ProxyStartupEvent:
                 default_days=lambda: configured_key_expiry_alert_days(current_general_settings()),
                 pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
             )
-        except Exception:  # noqa: BLE001  # a setup failure must not stop later background jobs registering
-            verbose_proxy_logger.exception("Failed to set up key expiry alert job")
+        except Exception as e:  # noqa: BLE001  # a setup failure must not stop later background jobs registering
+            if isinstance(e, ModuleNotFoundError) and e.name == "litellm_enterprise":
+                verbose_proxy_logger.debug("Enterprise package not installed, skipping key expiry alerts")
+            else:
+                verbose_proxy_logger.exception("Failed to set up key expiry alert job")
             return None
 
     @classmethod
