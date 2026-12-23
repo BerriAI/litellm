@@ -955,11 +955,23 @@ def _same_health_check_model(deployment_model: str | None, probe_params: Mapping
     return (deployment_name, deployment_provider) == (probe_name, probe_provider)
 
 
+def _health_check_model_routes(model: str, probe_params: Mapping[str, object]) -> tuple[str, ...]:
+    provider_param: Final = probe_params.get("custom_llm_provider")
+    try:
+        name, provider = resolve_model_and_provider_for_metadata(
+            model=model, custom_llm_provider=provider_param if isinstance(provider_param, str) else None
+        )
+    except litellm.exceptions.BadRequestError:
+        return (model,)
+    return (model, f"{provider}/{name}")
+
+
 def _deployment_serves_health_check_model(deployment_model: str | None, probe_params: Mapping[str, object]) -> bool:
     model: Final = probe_params.get("model")
     if deployment_model is None or "*" not in deployment_model or not isinstance(model, str):
         return _same_health_check_model(deployment_model, probe_params)
-    return re.match(PatternMatchRouter().pattern_to_regex(deployment_model), model) is not None
+    pattern: Final = PatternMatchRouter().pattern_to_regex(deployment_model)
+    return any(re.match(pattern, route) is not None for route in _health_check_model_routes(model, probe_params))
 
 
 def update_litellm_params_for_health_check(
