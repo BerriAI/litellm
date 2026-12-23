@@ -549,6 +549,21 @@ def test_a_custom_auth_user_with_only_a_token_is_logged_under_the_users_session_
         assert logged == f"jwt-session-{user}"
 
 
+def _chat_in_shared_rollups(proxy: Gateway, model: str, token: str, run: str) -> None:
+    sent: Final = proxy.request(
+        "POST",
+        "/v1/chat/completions",
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": f"shared rollup {uuid.uuid4().hex}"}],
+            "user": f"customer-{run}",
+            "metadata": {"tags": [f"tag-{run}"]},
+        },
+        key=token,
+    )
+    assert sent.status_code == 200, sent.text
+
+
 @pytest.mark.parametrize("keyless_proxy", ["custom_auth"], indirect=True)
 def test_shared_rollups_keep_users_whose_session_key_and_model_join_to_the_same_text_apart(
     keyless_proxy: CustomAuthProxy,
@@ -567,18 +582,7 @@ def test_shared_rollups_keep_users_whose_session_key_and_model_join_to_the_same_
         )
 
         for user, model in tuple(model_of.items()) * 3:
-            sent = proxy.request(
-                "POST",
-                "/v1/chat/completions",
-                {
-                    "model": model,
-                    "messages": [{"role": "user", "content": f"shared rollup {uuid.uuid4().hex}"}],
-                    "user": f"customer-{run}",
-                    "metadata": {"tags": [f"tag-{run}"]},
-                },
-                key=keyless_proxy.token(team, user),
-            )
-            assert sent.status_code == 200, sent.text
+            _chat_in_shared_rollups(proxy, model, keyless_proxy.token(team, user), run)
 
         rows: Final = eventually(
             lambda: proxy.rows(
@@ -594,7 +598,8 @@ def test_shared_rollups_keep_users_whose_session_key_and_model_join_to_the_same_
         )
 
         assert {(row["rollup"], row["api_key"], row["model"]): row["requests"] for row in rows} == {
-            (rollup, f"jwt-session-{user}", model): 3
-            for rollup in ("tag", "customer")
-            for user, model in ((jane, "claude_haiku"), (jane_claude, "haiku"))
+            ("tag", f"jwt-session-{jane}", "claude_haiku"): 3,
+            ("tag", f"jwt-session-{jane_claude}", "haiku"): 3,
+            ("customer", f"jwt-session-{jane}", "claude_haiku"): 3,
+            ("customer", f"jwt-session-{jane_claude}", "haiku"): 3,
         }
