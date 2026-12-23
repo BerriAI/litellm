@@ -36,8 +36,14 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 import litellm
 from litellm import Router
 from litellm.caching.caching import DualCache
-from litellm.proxy._types import AwsErrorTypeProxyException, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    AwsErrorTypeProxyException,
+    ModelAccessDeniedProxyException,
+    ProxyException,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.openai_error_payload import OverloadedProxyException
 from litellm.proxy.proxy_server import (
     ProxyConfig,
     _close_dangling_otel_server_span,
@@ -184,20 +190,8 @@ async def test_openai_exception_handler_returns_mapped_payload():
 
 
 @pytest.mark.asyncio
-async def test_openai_exception_handler_invalid_empty_code_defaults_to_500():
-    """openai_exception_handler falls back to 500 when ``code`` is falsy.
-
-    Constructing via __new__ bypasses __init__ — the production __init__ always
-    coerces None to the string "None", which is truthy. To exercise the falsy
-    fallback branch we hand-craft an exception with an empty code."""
-    exc = ProxyException.__new__(ProxyException)
-    exc.message = "boom"
-    exc.type = "server_error"
-    exc.param = None
-    exc.openai_code = None
-    exc.code = ""
-    exc.headers = {}
-    exc.provider_specific_fields = None
+async def test_openai_exception_handler_answers_an_error_raised_without_a_status_as_json_500():
+    exc = ProxyException(message="guardrail rejected the prompt", type="server_error", param=None)
     request = _make_request()
 
     response = await openai_exception_handler(request=request, exc=exc)
@@ -206,12 +200,63 @@ async def test_openai_exception_handler_invalid_empty_code_defaults_to_500():
     assert response.status_code == 500
     assert body == {
         "error": {
-            "message": "boom",
+            "message": "guardrail rejected the prompt",
             "type": "server_error",
             "param": None,
-            "code": "",
+            "code": "500",
         }
     }
+
+
+@pytest.mark.asyncio
+async def test_openai_exception_handler_keeps_a_redirect_a_guardrail_raised():
+    exc = ProxyException(
+        message="sign in first",
+        type="auth_error",
+        param=None,
+        code=302,
+        headers={"location": "https://sso.example.com/login"},
+    )
+
+    response = await openai_exception_handler(request=_make_request(), exc=exc)
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://sso.example.com/login"
+    assert json.loads(response.body)["error"]["code"] == "302"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [102, 204, 205, 304])
+async def test_openai_exception_handler_answers_500_for_a_code_no_error_body_can_carry(code):
+    exc = ProxyException(message="still working", type="server_error", param=None, code=code)
+
+    response = await openai_exception_handler(request=_make_request(), exc=exc)
+
+    assert response.status_code == 500
+    assert json.loads(response.body)["error"]["code"] == "500"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [" 429", "+429", "4_29", "429\n"])
+async def test_openai_exception_handler_reads_a_padded_code_the_way_int_does(code):
+    exc = ProxyException(message="slow down", type="rate_limit_error", param=None, code=code)
+
+    response = await openai_exception_handler(request=_make_request(), exc=exc)
+
+    assert response.status_code == 429
+    assert json.loads(response.body)["error"]["code"] == code
+
+
+@pytest.mark.asyncio
+async def test_openai_exception_handler_keeps_an_overloaded_errors_own_code():
+    exc = OverloadedProxyException(message="Overloaded", headers=None, provider_specific_fields=None)
+    request = _make_request()
+
+    response = await openai_exception_handler(request=request, exc=exc)
+    body = json.loads(response.body)
+
+    assert response.status_code == 503
+    assert body["error"]["code"] == "server_is_overloaded"
 
 
 def _call_id_exception(headers):
@@ -279,9 +324,10 @@ async def test_openai_exception_handler_never_fabricates_a_call_id(monkeypatch):
     assert "litellm_call_id" not in body["error"]
 
 
-def _model_access_denied_exception() -> ProxyException:
-    return ProxyException(
+def _model_access_denied_exception() -> ModelAccessDeniedProxyException:
+    return ModelAccessDeniedProxyException(
         message="Team not allowed to access model. Tried to access gpt-5.6",
+        internal_message="Team not allowed to access model. This team can only access models=['gpt-5.5']",
         type="team_model_access_denied",
         param="model",
         code=403,
@@ -303,17 +349,17 @@ _ANTHROPIC_PASS_THROUGH_ROUTES: Final = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", (*_MESSAGES_ROUTES, *_ANTHROPIC_PASS_THROUGH_ROUTES))
-async def test_openai_exception_handler_answers_the_anthropic_envelope_on_the_messages_routes(path: str) -> None:
+async def test_a_model_access_denial_answers_the_anthropic_not_found_error_on_the_messages_routes(path: str) -> None:
     response: Final = await openai_exception_handler(
         request=_make_request(path=path), exc=_model_access_denied_exception()
     )
     body: Final = json.loads(response.body)
 
-    assert response.status_code == 403
+    assert response.status_code == 404
     assert body == {
         "type": "error",
         "error": {
-            "type": "permission_error",
+            "type": "not_found_error",
             "message": "Team not allowed to access model. Tried to access gpt-5.6",
             "litellm_error_type": "team_model_access_denied",
         },
@@ -419,8 +465,10 @@ async def test_a_model_list_request_answers_errors_in_the_shape_its_listing_take
         request=_make_request(path=path), exc=_model_access_denied_exception()
     )
 
-    assert json.loads(anthropic.body)["error"]["type"] == "permission_error"
+    assert anthropic.status_code == 404
+    assert json.loads(anthropic.body)["error"]["type"] == "not_found_error"
     assert json.loads(anthropic.body)["type"] == "error"
+    assert openai.status_code == 403
     assert json.loads(openai.body)["error"]["type"] == "team_model_access_denied"
     assert "type" not in json.loads(openai.body)
 

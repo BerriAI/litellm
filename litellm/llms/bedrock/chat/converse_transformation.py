@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.core_helpers import (
     map_finish_reason,
     safe_deep_copy,
 )
+from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -73,6 +74,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_from_thinking_silently,
     warn_dropped_reasoning,
 )
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING,
@@ -121,6 +123,7 @@ from litellm.llms.bedrock.request_metadata import (
     merge_bedrock_invoke_headers,
     resolve_bedrock_request_metadata,
 )
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.anthropic import ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
@@ -151,6 +154,7 @@ from litellm.types.utils import (
     Message,
     ModelResponse,
     PromptTokensDetailsWrapper,
+    ServerToolUse,
     Usage,
 )
 from litellm.utils import (
@@ -164,6 +168,7 @@ from litellm.utils import (
     token_counter,
 )
 
+from ..application_inference_profile import found_claude_profile_model, rejects_budget_thinking
 from ..common_utils import (
     DROP_DISABLED_REASONING_EFFORT_WARNING,
     BedrockError,
@@ -187,6 +192,10 @@ from ..common_utils import (
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
+
+_LITELLM_ONLY_REQUEST_PARAMS: Final = frozenset(
+    (*AWS_AUTH_PARAM_KEYS, "aws_region_name", "aws_bedrock_runtime_endpoint", "stream")
+)
 
 UNRESOLVED_ARN_BASE_MODEL_EXAMPLE: Final = "us.anthropic.claude-fable-5-2"
 UNRESOLVED_ARN_BASE_MODEL_TARGET: Final = (
@@ -213,6 +222,12 @@ BEDROCK_COMPUTER_USE_TOOLS: Final = [
     "text_editor_",
 ]
 BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS: Final = 16
+NOVA_GROUNDING_TOOL_NAME: Final = "nova_grounding"
+
+
+def is_nova_grounding_tool_use(tool_use: ToolUseBlock | ToolUseBlockStartEvent) -> bool:
+    return tool_use["name"] == NOVA_GROUNDING_TOOL_NAME and "type" in tool_use
+
 
 # Beta header patterns that are not supported by Bedrock Converse API
 # These will be filtered out to prevent errors
@@ -707,6 +722,108 @@ class AmazonConverseConfig(BaseConfig):
     def custom_llm_provider(self) -> str | None:
         return "bedrock_converse"
 
+    @property
+    def supports_stream_param_in_request_body(self) -> bool:
+        return False
+
+    @property
+    def has_custom_stream_wrapper(self) -> bool:
+        return True
+
+    def get_complete_url(
+        self,
+        api_base: str | None,
+        api_key: str | None,
+        model: str,
+        optional_params: dict[str, object],  # mutable-ok: BaseConfig.get_complete_url takes dict
+        litellm_params: dict[str, object],  # mutable-ok: BaseConfig.get_complete_url takes dict
+        stream: bool | None = None,
+    ) -> str:
+        if api_base is None:
+            raise ValueError("api_base is required")
+        base, _, action = api_base.rstrip("/").rpartition("/")
+        if stream and action == "converse":
+            return f"{base}/converse-stream"
+        return api_base
+
+    async def get_async_custom_stream_wrapper(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        logging_obj: Logging,
+        api_base: str,
+        headers: dict[str, object],  # mutable-ok: mirrors override contract
+        data: dict[str, object],  # mutable-ok: mirrors override contract
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        client: AsyncHTTPHandler | None = None,
+        json_mode: bool | None = None,
+        signed_json_body: bytes | None = None,
+        *,
+        litellm_params: Mapping[str, object],
+        timeout: float | httpx.Timeout | None = None,
+    ) -> CustomStreamWrapper:
+        from litellm.llms.bedrock.chat.invoke_handler import make_call
+
+        completion_stream, response_headers = await make_call(
+            client=client,
+            api_base=api_base,
+            headers=headers,
+            data=json.dumps(data),
+            signed_json_body=signed_json_body,
+            model=model,
+            messages=messages,
+            logging_obj=logging_obj,
+            json_mode=json_mode,
+            stream_chunk_size=stored_control_options(litellm_params).stream_chunk_size,
+            timeout=timeout,
+        )
+        return CustomStreamWrapper(
+            completion_stream=completion_stream,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            logging_obj=logging_obj,
+            _response_headers=response_headers,
+        )
+
+    def get_sync_custom_stream_wrapper(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        logging_obj: Logging,
+        api_base: str,
+        headers: dict[str, object],  # mutable-ok: mirrors override contract
+        data: dict[str, object],  # mutable-ok: mirrors override contract
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        client: HTTPHandler | AsyncHTTPHandler | None = None,
+        json_mode: bool | None = None,
+        signed_json_body: bytes | None = None,
+        *,
+        litellm_params: Mapping[str, object],
+        timeout: float | httpx.Timeout | None = None,
+    ) -> CustomStreamWrapper:
+        from litellm.llms.bedrock.chat.invoke_handler import make_sync_call
+
+        completion_stream, response_headers = make_sync_call(
+            client=client if isinstance(client, HTTPHandler) else None,
+            api_base=api_base,
+            headers=headers,
+            data=json.dumps(data),
+            signed_json_body=signed_json_body,
+            model=model,
+            messages=messages,
+            logging_obj=logging_obj,
+            json_mode=json_mode,
+            stream_chunk_size=stored_control_options(litellm_params).stream_chunk_size,
+            timeout=timeout,
+        )
+        return CustomStreamWrapper(
+            completion_stream=completion_stream,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            logging_obj=logging_obj,
+            _response_headers=response_headers,
+        )
+
     @classmethod
     def get_config_blocks(
         cls,
@@ -1103,7 +1220,7 @@ class AmazonConverseConfig(BaseConfig):
 
         # Nova doesn't support search_context_size or user_location params
         # (unlike Anthropic), so we just enable grounding with no options
-        return BedrockToolBlock(systemTool={"name": "nova_grounding"})
+        return BedrockToolBlock(systemTool={"name": NOVA_GROUNDING_TOOL_NAME})
 
     def _transform_reasoning_effort_to_reasoning_config(self, reasoning_effort: str) -> dict[str, object]:
         """
@@ -2083,8 +2200,8 @@ class AmazonConverseConfig(BaseConfig):
                 model=model, custom_llm_provider=self.custom_llm_provider
             ) and AnthropicModelInfo.response_format_tool_can_be_forced(model, "bedrock", request_params)
             schema_description: Final = description if isinstance(description, str) else None
-            instructs_unforced_tool: Final = not tool_is_forced and BedrockModelInfo.get_base_model(model).startswith(
-                "anthropic"
+            instructs_unforced_tool: Final = not tool_is_forced and (
+                BedrockModelInfo.get_base_model(model).startswith("anthropic") or rejects_budget_thinking(model)
             )
             _tool: Final = self._create_json_tool_call_for_response_format(
                 json_schema=json_schema,
@@ -2138,7 +2255,7 @@ class AmazonConverseConfig(BaseConfig):
         self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
     ) -> bool:
         return bedrock_native_output_retry_requested(
-            bedrock_capability_model(model, litellm_params.get("base_model")),
+            bedrock_capability_model(model, litellm_params.get("base_model") or found_claude_profile_model(model)),
             optional_params,
             self.custom_llm_provider or "bedrock_converse",
             deployment_model_info(litellm_params),
@@ -2694,7 +2811,11 @@ class AmazonConverseConfig(BaseConfig):
             )
 
         # keep supported params in 'inference_params', and set all model-specific params in 'additional_request_params'
-        additional_request_params = {k: v for k, v in inference_params.items() if k not in total_supported_params}
+        additional_request_params = {
+            k: v
+            for k, v in inference_params.items()
+            if k not in total_supported_params and k not in _LITELLM_ONLY_REQUEST_PARAMS
+        }
         inference_params = {k: v for k, v in inference_params.items() if k in total_supported_params}
 
         # Handle parallel_tool_calls configuration
@@ -2801,10 +2922,9 @@ class AmazonConverseConfig(BaseConfig):
         thinking_betas: Final = AnthropicModelInfo().thinking_betas(
             additional_request_params.get("thinking"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
         )
+        fronts_claude: Final = base_model.startswith("anthropic") or rejects_budget_thinking(model)
         missing_thinking_betas: Final = (
-            tuple(beta for beta in thinking_betas if beta not in client_beta_list)
-            if base_model.startswith("anthropic")
-            else ()
+            tuple(beta for beta in thinking_betas if beta not in client_beta_list) if fronts_claude else ()
         )
         anthropic_beta_list: Final = [*client_beta_list, *eager_beta, *missing_thinking_betas]
 
@@ -2917,7 +3037,8 @@ class AmazonConverseConfig(BaseConfig):
 
         # Set anthropic_beta in additional_request_params if we have any beta features
         # ONLY apply to Anthropic/Claude models - other models (e.g., Qwen, Llama) don't support this field
-        if anthropic_beta_list and base_model.startswith("anthropic"):
+        sends_betas: Final = base_model.startswith("anthropic") or (fronts_claude and bool(thinking_betas))
+        if anthropic_beta_list and sends_betas:
             additional_request_params["anthropic_beta"] = anthropic_beta_list
 
         return bedrock_tools, anthropic_beta_list
@@ -3983,6 +4104,11 @@ class AmazonConverseConfig(BaseConfig):
                 completion_response.get("additionalModelResponseFields")
             ),
         )
+
+        if message is not None and any(
+            "toolUse" in block and is_nova_grounding_tool_use(block["toolUse"]) for block in message["content"]
+        ):
+            usage.server_tool_use = ServerToolUse(web_search_requests=1)
 
         ## HANDLE TOOL CALLS
         _message: Final = Message(**chat_completion_message)

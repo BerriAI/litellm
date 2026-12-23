@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock
@@ -44,9 +44,13 @@ def _repository(
     used: int = 0,
     enterprise: bool = False,
 ) -> tuple[PerformanceAlertRepository, AsyncMock, AsyncMock]:
-    query: Final = AsyncMock(side_effect=((), ({"enabled": enabled, "alerts_used": used},), rows))
+    query: Final = AsyncMock(side_effect=(({"enabled": enabled, "alerts_used": used},), rows))
     execute: Final = AsyncMock(return_value=1)
-    transaction: Final = MagicMock(query_raw=query, execute_raw=execute)
+
+    async def execute_raw(statement: str, *args: object) -> int:
+        return 0 if statement.startswith("SET LOCAL ") else await execute(statement, *args)
+
+    transaction: Final = MagicMock(query_raw=query, execute_raw=execute_raw)
     context: Final = MagicMock(__aenter__=AsyncMock(return_value=transaction), __aexit__=AsyncMock(return_value=False))
     client: Final = MagicMock(writer_db=MagicMock(tx=MagicMock(return_value=context)))
     client.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
@@ -169,7 +173,7 @@ async def test_skipping_an_unreadable_resource_saves_progress_without_counting_i
 async def test_stopped_monitoring_never_reads_usage_or_claims_work(enabled: bool, used: int) -> None:
     repository, query, execute = _repository((), enabled=enabled, used=used)
     await run_performance_alerts(repository, now=lambda: datetime(2026, 1, 9, tzinfo=timezone.utc))
-    assert query.await_count == 2
+    assert query.await_count == 1
     execute.assert_not_awaited()
 
 
@@ -178,7 +182,7 @@ async def test_stopped_monitoring_never_reads_usage_or_claims_work(enabled: bool
 async def test_first_read_initializes_the_allowance_once(enterprise: bool) -> None:
     repository, query, execute = _repository((), enterprise=enterprise)
     saved: Final = ({"enabled": True, "alerts_used": 3},)
-    query.side_effect = ((), (), ({"enabled": True, "alerts_used": None},), saved, (), saved)
+    query.side_effect = ((), ({"enabled": True, "alerts_used": None},), saved, saved)
     first: Final = await repository.monitoring()
     assert first.alerts_used == 3
     assert first.alert_limit == (None if enterprise else 5)
@@ -193,9 +197,7 @@ async def test_first_read_initializes_the_allowance_once(enterprise: bool) -> No
 async def test_admin_toggle_persists_the_requested_value(enabled: bool) -> None:
     repository, query, execute = _repository(())
     query.side_effect = (
-        (),
         ({"enabled": not enabled, "alerts_used": 2},),
-        (),
         ({"enabled": enabled, "alerts_used": 2},),
     )
     result: Final = await repository.set_enabled(enabled)
@@ -224,3 +226,31 @@ async def test_enterprise_keeps_saving_alerts_after_the_free_allowance(spend_win
     result: Final = await repository.evaluate_page("worker-a", state, 1)
     assert result == state.model_copy(update={"cursor": "model-a", "checked": 1})
     execute.assert_any_await(ANY, ANY, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run", "statement_limit", "lock_limit"),
+    (
+        (lambda repository: repository.monitoring(), "2s", "100ms"),
+        (lambda repository: repository.set_enabled(True), "6s", "5s"),
+        (lambda repository: repository.claim(timedelta(minutes=5)), "2s", "100ms"),
+    ),
+    ids=("monitoring", "set_enabled", "claim"),
+)
+async def test_every_monitoring_transaction_limits_its_time_and_lock_waits_before_it_touches_a_table(
+    run: Callable[[PerformanceAlertRepository], Awaitable[object]], statement_limit: str, lock_limit: str
+) -> None:
+    statements: Final = AsyncMock(return_value=({"enabled": True, "alerts_used": 5},))
+    transaction: Final = MagicMock(query_raw=statements, execute_raw=statements)
+    context: Final = MagicMock(__aenter__=AsyncMock(return_value=transaction), __aexit__=AsyncMock(return_value=False))
+    client: Final = MagicMock(writer_db=MagicMock(tx=MagicMock(return_value=context)))
+    client.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
+
+    await run(PerformanceAlertRepository(client))
+
+    sent: Final = tuple(call.args[0] for call in statements.await_args_list)
+    touched: Final = next(index for index, statement in enumerate(sent) if "LiteLLM_" in statement)
+    before: Final = sent[:touched]
+    assert f"SET LOCAL statement_timeout = '{statement_limit}'" in before
+    assert f"SET LOCAL lock_timeout = '{lock_limit}'" in before

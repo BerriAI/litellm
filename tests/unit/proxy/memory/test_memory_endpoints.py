@@ -31,6 +31,7 @@ def _make_row(
     """Build a Prisma-like row object."""
     now = datetime.now(timezone.utc)
     row = MagicMock()
+    row.scope = None
     row.memory_id = memory_id
     row.key = key
     row.value = value
@@ -257,6 +258,23 @@ def _patch_prisma(prisma: Any):
 class TestMemoryEndpoints:
     def setup_method(self):
         self.prisma = _make_prisma()
+
+    def test_mixed_scope_and_legacy_fields_cannot_silently_publish_personal_content(self) -> None:
+        client = _make_client(_user_auth())
+        with _patch_prisma(self.prisma):
+            for extra in ({"scope": "personal"}, {"content": "personal note"}, {"scope_id": "engineering"}):
+                body = {"key": "notes", "value": "personal note", **extra}
+                assert client.post("/v1/memory", json=body).status_code == 422
+                assert client.put("/v1/memory/notes", json=body).status_code == 422
+            assert client.get("/v1/memory").json() == {"memories": [], "total": 0}
+
+    def test_settings_remains_a_valid_legacy_key(self) -> None:
+        client = _make_client(_admin_auth())
+        with _patch_prisma(self.prisma):
+            assert client.post("/v1/memory", json={"key": "settings", "value": "legacy"}).status_code == 200
+            assert client.get("/v1/memory/settings").json()["value"] == "legacy"
+            assert client.get("/v1/memory", params={"search": "set"}).json()["total"] == 1
+            assert client.get("/v1/memory", params={"search": "leg"}).json()["total"] == 0
 
     def test_create_memory_defaults_scope_to_caller(self):
         client = _make_client(_user_auth("user-a", "team-a"))
@@ -1086,6 +1104,16 @@ class TestMemoryEndpoints:
 
         assert resp.status_code == 404, resp.text
         assert resp.json()["detail"] == "Memory with key 'notes' not found"
+
+    def test_legacy_api_does_not_expose_scoped_facts_even_to_dashboard_admins(self) -> None:
+        fact = _make_row(key="fact/example", user_id=None, team_id=None)
+        fact.scope = "personal"
+        self.prisma.db.litellm_memorytable.rows.append(fact)
+        client = _make_client(_admin_auth())
+        with _patch_prisma(self.prisma):
+            assert client.get("/v1/memory").json()["total"] == 0
+            assert client.get("/v1/memory/fact/example").status_code == 404
+            assert client.delete("/v1/memory/fact/example").status_code == 404
 
     def test_visibility_filter_unscoped_for_admin_viewer(self):
         """

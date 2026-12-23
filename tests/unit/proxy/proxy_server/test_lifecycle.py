@@ -28,8 +28,10 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
+import tzlocal
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pydantic import BaseModel
 from typing_extensions import TypedDict
@@ -419,14 +421,8 @@ async def test_flush_spend_counters_on_shutdown_commits_buffered_spend(monkeypat
         "commit_calls": commit.await_count,
         "commit_prisma": commit.await_args.kwargs["prisma_client"] is fake_prisma,
         "commit_proxy_logging": commit.await_args.kwargs["proxy_logging_obj"] is ps.proxy_logging_obj,
-        "commit_on_shutdown": commit.await_args.kwargs.get("on_shutdown"),
     }
-    assert observed == {
-        "commit_calls": 1,
-        "commit_prisma": True,
-        "commit_proxy_logging": True,
-        "commit_on_shutdown": True,
-    }
+    assert observed == {"commit_calls": 1, "commit_prisma": True, "commit_proxy_logging": True}
 
 
 @pytest.mark.asyncio
@@ -1007,7 +1003,7 @@ class _PromptCacheRegistration:
     def __init__(self) -> None:
         self.events: tuple[str, ...] = ()
 
-    def __call__(self, settings: object, prisma: object, resources: AsyncExitStack) -> None:
+    async def __call__(self, settings: object, prisma: object, resources: AsyncExitStack) -> None:
         self.events = (*self.events, "registered")
         resources.callback(self._released)
 
@@ -1064,6 +1060,52 @@ async def test_proxy_startup_event_honors_disable_model_info_refresh(
     assert (job is not None) is job_scheduled, (
         f"disable_model_info_refresh={disable_model_info_refresh} but refresh_model_info job is {job}"
     )
+
+
+class _RecordingSchedulerFactory:
+    def __init__(self) -> None:
+        self.built: tuple[AsyncIOScheduler, ...] = ()
+
+    def __call__(self, **options: object) -> AsyncIOScheduler:
+        built: Final = AsyncIOScheduler(**options)
+        self.built = (*self.built, built)
+        return built
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "just_before_the_change",
+    [
+        datetime(2026, 3, 29, 1, 59, 50, tzinfo=ZoneInfo("Europe/Paris")),
+        datetime(2026, 10, 25, 2, 59, 50, tzinfo=ZoneInfo("Europe/Paris")),
+    ],
+    ids=["spring_forward", "fall_back"],
+)
+async def test_a_proxy_without_a_database_on_a_dst_host_sleeps_exactly_until_its_next_model_info_refresh(
+    monkeypatch: pytest.MonkeyPatch, just_before_the_change: datetime
+) -> None:
+    monkeypatch.setenv("TZ", "Europe/Paris")
+    tzlocal.reload_localzone()
+    schedulers: Final = _RecordingSchedulerFactory()
+    clean_env: Final = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")} | {
+        "LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY": "true"
+    }
+    try:
+        with (
+            patch.dict(os.environ, clean_env, clear=True),
+            patch.object(ps, "scheduler", None),
+            patch.object(ps, "AsyncIOScheduler", schedulers),
+            patch.dict(ps.general_settings, {"disable_model_info_refresh": False}),
+        ):
+            async with proxy_startup_event(app=None):
+                (scheduler,) = schedulers.built
+                now: Final = just_before_the_change.astimezone(scheduler.timezone)
+                fire: Final = scheduler.get_job("refresh_model_info").trigger.get_next_fire_time(now, now)
+    finally:
+        monkeypatch.undo()
+        tzlocal.reload_localzone()
+
+    assert fire.astimezone(scheduler.timezone) - now == fire.astimezone(timezone.utc) - now.astimezone(timezone.utc)
 
 
 @pytest.mark.asyncio

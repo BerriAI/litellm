@@ -1,4 +1,5 @@
 import json
+import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -143,15 +144,6 @@ _BACKLOG: Final = """SELECT COUNT(*) FILTER (WHERE state = 'pending') AS pending
         AS oldest_pending_seconds
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state IN ('pending', 'parked')"""
-_EXPIRED_APPLIED: Final = """state = 'applied' AND NOT is_batch
-    AND applied_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => $1::integer)"""
-_DUE_DELIVERY_EXISTS: Final = """SELECT EXISTS (
-    SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE state = 'pending' AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
-) AS found"""
-_EXPIRED_APPLIED_EXISTS: Final = (
-    f"""SELECT EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE {_EXPIRED_APPLIED}) AS found"""
-)
-_EXISTS_ROWS: Final = TypeAdapter(tuple[dict[str, bool], ...])
 _STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHERE is_batch) AS batch_count,
     pg_total_relation_size('"LiteLLM_SpendLogDelivery"') AS table_bytes"""
 _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
@@ -222,10 +214,10 @@ def _decoded(delivery: _ClaimedDelivery) -> DeliveryProjection | None:
 
 
 async def _end_statements_after(transaction: LedgerTransaction, timeout: timedelta) -> None:
-    """A transaction's own timeout does not end a statement that is waiting on a row lock, so the database is told to."""
-    _ = await transaction.query_raw(
-        "SELECT set_config('statement_timeout', $1, true)", str(max(1, int(timeout.total_seconds() * 1000)))
-    )
+    """A transaction's own timeout does not end a statement that is waiting on a row lock, so the database is told to.
+    Whole seconds keep the number of distinct statement texts small, since Postgres tracks each one separately. They
+    are rounded up so that a limit above ``lock_timeout`` stays above it and a lock wait is still reported as one."""
+    _ = await transaction.execute_raw(f"SET LOCAL statement_timeout = '{math.ceil(timeout.total_seconds())}s'")
 
 
 def _is_lock_timeout(error: Exception) -> bool:
@@ -348,15 +340,6 @@ class AccountingDeliveryRepository:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG))[0])
 
-    async def has_due_delivery(self) -> bool:
-        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
-            return _EXISTS_ROWS.validate_python(await transaction.query_raw(_DUE_DELIVERY_EXISTS))[0]["found"]
-
-    async def has_expired_applied(self, *, retention_days: int) -> bool:
-        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
-            rows: Final = await transaction.query_raw(_EXPIRED_APPLIED_EXISTS, retention_days)
-            return _EXISTS_ROWS.validate_python(rows)[0]["found"]
-
     async def storage(self) -> DeliveryStorage:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return DeliveryStorage.model_validate((await transaction.query_raw(_STORAGE))[0])
@@ -367,7 +350,8 @@ class AccountingDeliveryRepository:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return await transaction.execute_raw(
                 'DELETE FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id IN ('
-                f'SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" WHERE {_EXPIRED_APPLIED} '
+                'SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" '
+                "WHERE state = 'applied' AND NOT is_batch AND applied_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => $1::integer) "
                 "ORDER BY applied_at, delivery_id LIMIT $2::integer FOR UPDATE SKIP LOCKED)",
                 retention_days,
                 batch_size,

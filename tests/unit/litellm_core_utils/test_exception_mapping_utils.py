@@ -1863,6 +1863,7 @@ PROVIDERS_WITH_A_HANDLER = (
 
 PROVIDER_ALIASES_WITH_A_HANDLER = (
     "aleph_alpha",
+    "anthropic_google_cloud",
     "anthropic_text",
     "azure_text",
     "bedrock_mantle",
@@ -3300,10 +3301,7 @@ def test_completion_perplexity_exception_on_openai_client(monkeypatch):
             model="perplexity/mistral-7b-instruct",
             messages=[{"role": "user", "content": "hello"}],
         )
-    assert (
-        "The api_key client option must be set either by passing api_key to the client or by setting the PERPLEXITY_API_KEY environment variable"
-        in str(exc_info.value)
-    )
+    assert "No API key found for perplexity" in str(exc_info.value)
 
 
 @pytest.mark.asyncio
