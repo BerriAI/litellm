@@ -39,7 +39,6 @@ import {
   Bell,
   Blocks,
   Bot,
-  AppWindow,
   Building2,
   Boxes,
   ChevronRight,
@@ -52,7 +51,6 @@ import {
   House,
   KeyRound,
   LayoutGrid,
-  Layers,
   Network,
   Palette,
   PiggyBank,
@@ -90,7 +88,6 @@ import {
   formatUserRole,
   internalUserRoles,
   isAdminRole,
-  isProxyAdminRole,
   isUserTeamAdminForAnyTeam,
   rolesAllowedToViewWriteScopedPages,
   rolesWithWriteAccess,
@@ -99,6 +96,7 @@ import {
 import { useGrantedApps } from "@/app/(dashboard)/apps/_components/useGrantedApps";
 import { useLensService } from "@/components/lens/useLensService";
 import { NavLeafLabel } from "@/components/NavLeafLabel";
+import { customerPortalGroups } from "@/components/CustomerPortalNav";
 import { useLensView } from "@/components/lens/lensView";
 import type { MenuVisibilityContext } from "@/components/menuVisibilityContext";
 
@@ -219,49 +217,6 @@ export const visibleMenuGroups = (groups: readonly MenuGroup[], context: MenuVis
 // Menu groups organized by category - defined outside component for export.
 // Shape (key/page/label/roles/children) is consumed by page_utils.ts; only the
 // icons changed to lucide as part of the sidebar redesign.
-const customerPortalGroups: MenuGroup[] = [
-  {
-    groupLabel: "CUSTOMER MANAGEMENT",
-    items: [
-      {
-        key: "customers",
-        page: "customers",
-        label: "shell.nav.items.customers",
-        icon: <Building2 {...ICON} />,
-        roles: all_admin_roles.filter(isProxyAdminRole),
-      },
-      {
-        key: "apps",
-        page: "apps",
-        label: "apps.title",
-        icon: <AppWindow {...ICON} />,
-        roles: all_admin_roles.filter(isProxyAdminRole),
-      },
-      {
-        key: "app-groups",
-        page: "app-groups",
-        label: "apps.groups.title",
-        icon: <Layers {...ICON} />,
-        roles: all_admin_roles.filter(isProxyAdminRole),
-      },
-      {
-        key: "customer-access",
-        page: "customers/access",
-        label: "apps.internalAccess.title",
-        icon: <ShieldCheck {...ICON} />,
-        roles: all_admin_roles.filter(isProxyAdminRole),
-      },
-      {
-        key: "customer-settings",
-        page: "customers/settings",
-        label: "customerPortal.budgetGroups.title",
-        icon: <SettingsIcon {...ICON} />,
-        roles: all_admin_roles.filter(isProxyAdminRole),
-      },
-    ],
-  },
-];
-
 const menuGroups: MenuGroup[] = [
   {
     groupLabel: "AI GATEWAY",
