@@ -2049,11 +2049,13 @@ def _carries_non_finite_number(cost: object) -> bool:
 
 
 UsageCount: TypeAlias = Literal["prompt_tokens", "completion_tokens", "total_tokens"]
+USAGE_COUNTS: Final[tuple[UsageCount, ...]] = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 
 @dataclass(frozen=True, slots=True)
 class _UsageProvenance:
     unreported_counts: frozenset[UsageCount] = dataclasses.field(default=frozenset(), compare=False)
+    beside_counts: Literal["read", "nothing"] = dataclasses.field(default="read", compare=False)
 
 
 _EMPTY_USAGE_PROVENANCE: Final = _UsageProvenance()
@@ -2213,6 +2215,14 @@ class Usage(SafeAttributeModel, CompletionUsage):
         marked._provenance = dataclasses.replace(
             self._provenance, unreported_counts=self._provenance.unreported_counts | counts
         )
+        return marked
+
+    def has_no_provider_counts(self) -> bool:
+        return self._provenance.beside_counts == "nothing"
+
+    def as_nothing_reported(self) -> "Usage":
+        marked: Final = super().model_copy()
+        marked._provenance = _UsageProvenance(unreported_counts=frozenset(USAGE_COUNTS), beside_counts="nothing")
         return marked
 
     def rebuilt(self) -> "Usage":

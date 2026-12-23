@@ -64,6 +64,72 @@ def test_gemini_stream_keeps_defaulted_zeros_distinct_from_reported_zeros(
         assert usage.is_unreported("total_tokens") is missing_total
 
 
+@pytest.mark.parametrize("native", [False, True], ids=["chat", "native-pass-through"])
+@pytest.mark.parametrize(
+    ("metadata", "no_counts"),
+    [
+        ({"promptTokensDetails": [{"modality": "TEXT"}]}, True),
+        ({"promptTokensDetails": [{"modality": "TEXT", "tokenCount": 0}]}, False),
+        ({"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0}, False),
+        ({"cachedContentTokenCount": 0}, False),
+        ({"toolUsePromptTokensDetails": [{"modality": "TEXT", "tokenCount": 0}]}, False),
+        ({"toolUsePromptTokensDetails": ["malformed"]}, True),
+        ({"toolUsePromptTokensDetails": 1}, True),
+    ],
+)
+def test_gemini_stream_uses_wire_counts_not_numeric_defaults(
+    native: bool, metadata: Mapping[str, object], no_counts: bool
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+        ModelResponseIterator as GeminiResponseIterator,
+    )
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
+        GeminiSseChunkParser,
+    )
+
+    wire: Final = {
+        "candidates": [{"content": {"parts": [{"text": "Hello"}], "role": "model"}, "finishReason": "STOP"}],
+        "usageMetadata": metadata,
+    }
+    if native:
+        sse: Final = GeminiSseChunkParser(streaming_response=[], sync_stream=True, logging_obj=MagicMock())
+        chunk: Final = sse.parse_sse_chunk(f"data: {json.dumps(wire)}")
+    else:
+        chat: Final = GeminiResponseIterator(streaming_response=[], sync_stream=True, logging_obj=MagicMock())
+        chunk: Final = chat.chunk_parser(wire)
+
+    assert chunk is not None and isinstance(chunk.usage, Usage)
+    assert chunk.usage.has_no_provider_counts() is no_counts
+
+
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+def test_native_gemini_stream_estimates_missing_input_from_its_request(provider: str) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.gemini_passthrough_logging_handler import (
+        GeminiPassthroughLoggingHandler,
+    )
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
+        VertexPassthroughLoggingHandler,
+    )
+
+    model: Final = f"{provider}/gemini-2.5-flash"
+    event: Final = {"candidates": [{"content": {"parts": [{"text": "Hello"}], "role": "model"}}]}
+    request: Final = {"contents": [{"role": "user", "parts": [{"text": "Tell me how clouds form."}]}]}
+    handler: Final = GeminiPassthroughLoggingHandler if provider == "gemini" else VertexPassthroughLoggingHandler
+    usage_response: Final = handler._build_complete_streaming_response(
+        all_chunks=[f"data: {json.dumps(event)}"],
+        litellm_logging_obj=MagicMock(),
+        model=model,
+        url_route="/models/gemini-2.5-flash:streamGenerateContent",
+        request_body=request,
+    )
+
+    assert isinstance(usage_response, litellm.ModelResponse)
+    assert usage_response.usage.prompt_tokens == litellm.token_counter(
+        model=model, messages=[{"role": "user", "content": "Tell me how clouds form."}]
+    )
+    assert usage_response.usage.prompt_tokens > 0
+
+
 def test_usage_ignores_private_provenance_from_the_wire() -> None:
     chunk: Final = ModelResponseStream(
         usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2, "_provenance": None}
@@ -2461,7 +2527,10 @@ def _usage_free_stream_completion_tokens(respx_mock: respx.MockRouter, field: st
             200,
             text=_openai_sse(
                 {"choices": [{"index": 0, "delta": {"role": "assistant", field: ""}, "finish_reason": None}]},
-                *({"choices": [{"index": 0, "delta": {field: piece}, "finish_reason": None}]} for piece in _REFUSAL_PIECES),
+                *(
+                    {"choices": [{"index": 0, "delta": {field: piece}, "finish_reason": None}]}
+                    for piece in _REFUSAL_PIECES
+                ),
                 {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
             ),
             headers={"content-type": "text/event-stream"},

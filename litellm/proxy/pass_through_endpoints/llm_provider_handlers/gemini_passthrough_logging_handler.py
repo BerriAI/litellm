@@ -23,6 +23,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attributio
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
     GeminiSseChunkParser,
     VertexPassthroughLoggingHandler,
+    gemini_native_prompt_counter,
 )
 from litellm.types.utils import (
     Choices,
@@ -302,6 +303,7 @@ class GeminiPassthroughLoggingHandler:
             litellm_logging_obj=litellm_logging_obj,
             model=resolved_model,
             url_route=url_route,
+            request_body=request_body,
         )
 
         if complete_streaming_response is None:
@@ -335,6 +337,7 @@ class GeminiPassthroughLoggingHandler:
         litellm_logging_obj: LiteLLMLoggingObj,
         model: str,
         url_route: str,
+        request_body: Mapping[str, object] | None = None,
     ) -> ModelResponse | TextCompletionResponse | None:
         if "generateContent" in url_route or "streamGenerateContent" in url_route:
             gemini_iterator: Final = GeminiSseChunkParser(
@@ -352,7 +355,9 @@ class GeminiPassthroughLoggingHandler:
 
         all_openai_chunks: Final = [parsed_chunk for parsed_chunk in parsed_chunks if parsed_chunk is not None]
 
-        complete_streaming_response: Final = litellm.stream_chunk_builder(chunks=all_openai_chunks)
+        complete_streaming_response: Final = litellm.stream_chunk_builder(
+            chunks=all_openai_chunks, count_prompt_tokens=gemini_native_prompt_counter(model, request_body)
+        )
 
         return complete_streaming_response
 

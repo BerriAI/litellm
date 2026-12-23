@@ -201,6 +201,23 @@ def _completed_interaction_audio_clips(chunks: Iterable[str]) -> Iterator[int]:
             yield pending.pop(index, 0)
 
 
+def gemini_native_prompt_counter(model: str, request_body: Mapping[str, object] | None) -> Callable[[], int] | None:
+    if request_body is None:
+        return None
+
+    def count() -> int:
+        from litellm.google_genai.adapters.transformation import generate_content_body_to_completion
+        from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_passthrough_logging_handler import (
+            count_relayed_prompt_tokens,
+        )
+
+        payload: Final = as_str_mapping(request_body.get("request")) or request_body
+        chat: Final = generate_content_body_to_completion(payload, model)
+        return 0 if chat is None else count_relayed_prompt_tokens(model, chat["messages"])
+
+    return count
+
+
 class GeminiSseChunkParser(VertexModelResponseIterator):
     def parse_sse_chunk(self, chunk: str) -> ModelResponseStream | None:
         return self._common_chunk_parsing_logic(chunk=chunk)
@@ -856,6 +873,7 @@ class VertexPassthroughLoggingHandler:
             litellm_logging_obj=litellm_logging_obj,
             model=model,
             url_route=url_route,
+            request_body=request_body,
         )
 
         if complete_streaming_response is None:
@@ -902,9 +920,12 @@ class VertexPassthroughLoggingHandler:
         litellm_logging_obj: LiteLLMLoggingObj,
         model: str,
         url_route: str,
+        request_body: Mapping[str, object] | None = None,
     ) -> ModelResponse | TextCompletionResponse | None:
         if "generateContent" in url_route or "streamGenerateContent" in url_route:
-            return VertexPassthroughLoggingHandler.build_gemini_stream_response(all_chunks, litellm_logging_obj)
+            return VertexPassthroughLoggingHandler.build_gemini_stream_response(
+                all_chunks, litellm_logging_obj, gemini_native_prompt_counter(model, request_body)
+            )
         if "rawPredict" in url_route or "streamRawPredict" in url_route:
             from litellm.llms.anthropic.chat.handler import ModelResponseIterator
             from litellm.llms.base_llm.base_model_iterator import (

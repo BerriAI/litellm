@@ -105,6 +105,7 @@ from litellm.types.llms.vertex_ai import (
     VertexToolName,
 )
 from litellm.types.utils import (
+    USAGE_COUNTS,
     ChatCompletionAudioResponse,
     ChatCompletionTokenLogprob,
     ChoiceLogprobs,
@@ -5259,6 +5260,32 @@ class ModelResponseIterator:
             return grounding_metadata
         return (*self._grounding_offset, *self._hop_grounding)
 
+    @staticmethod
+    def _has_wire_token_count(metadata: UsageMetadata) -> bool:
+        counts: Final = (
+            metadata.get("promptTokenCount"),
+            metadata.get("candidatesTokenCount"),
+            metadata.get("responseTokenCount"),
+            metadata.get("totalTokenCount"),
+            metadata.get("cachedContentTokenCount"),
+            metadata.get("thoughtsTokenCount"),
+            metadata.get("toolUsePromptTokenCount"),
+        )
+        if any(type(count) is int for count in counts):
+            return True
+        details: Final = chain(
+            metadata.get("promptTokensDetails") or (),
+            metadata.get("candidatesTokensDetails") or (),
+            metadata.get("responseTokensDetails") or (),
+            metadata.get("cacheTokensDetails") or (),
+            as_object_list(metadata.get("toolUsePromptTokensDetails")) or (),
+        )
+        return any(
+            type(fields.get("tokenCount", fields.get("token_count"))) is int
+            for detail in details
+            if (fields := as_str_mapping(detail)) is not None
+        )
+
     def _apply_stream_usage_metadata(
         self,
         processed_chunk: GenerateContentResponseBody,
@@ -5289,20 +5316,18 @@ class ModelResponseIterator:
             usage, self._grounding_through_this_hop(grounding_metadata), self._search_tool_call_queries
         )
 
-        unreported: Final[frozenset[UsageCount]] = frozenset(
-            count
-            for count, missing in (
-                ("prompt_tokens", usage.prompt_tokens == 0 and usage_metadata.get("promptTokenCount") is None),
-                (
-                    "completion_tokens",
-                    usage.completion_tokens == 0
-                    and usage_metadata.get("candidatesTokenCount") is None
-                    and usage_metadata.get("responseTokenCount") is None,
-                ),
-                ("total_tokens", usage.total_tokens == 0 and usage_metadata.get("totalTokenCount") is None),
-            )
-            if missing
+        missing_counts: Final = (
+            usage.prompt_tokens == 0 and usage_metadata.get("promptTokenCount") is None,
+            usage.completion_tokens == 0
+            and usage_metadata.get("candidatesTokenCount") is None
+            and usage_metadata.get("responseTokenCount") is None,
+            usage.total_tokens == 0 and usage_metadata.get("totalTokenCount") is None,
         )
+        unreported: Final = frozenset[UsageCount](
+            count for count, missing in zip(USAGE_COUNTS, missing_counts, strict=True) if missing
+        )
+        if len(unreported) == len(USAGE_COUNTS) and not self._has_wire_token_count(usage_metadata):
+            return usage.as_nothing_reported()
         return usage.with_unreported(unreported) if unreported else usage
 
     def chunk_parser(self, chunk: dict) -> Optional["ModelResponseStream"]:
