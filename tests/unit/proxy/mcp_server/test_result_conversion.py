@@ -2,7 +2,8 @@ import json
 from typing import Final, Literal
 
 import pytest
-from mcp.types import CallToolResult, ImageContent, InputRequiredResult, TextContent, Tool
+from mcp.shared.exceptions import MCPError
+from mcp.types import CallToolResult, ImageContent, InputRequiredResult, TextContent, Tool, ToolAnnotations
 from mcp_types.methods import serialize_server_result
 from mcp_types.version import KNOWN_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
 from pydantic import JsonValue, ValidationError
@@ -231,16 +232,59 @@ class TestToGatewayTool:
     def test_rename_is_a_deep_copy_that_keeps_every_other_field(self):
         tool = Tool(
             name="orig",
+            title="Original Tool",
             description="d",
             inputSchema={"type": "object", "properties": {"q": {"type": "string"}}},
+            outputSchema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
+            annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False),
             _meta={"owner": "x"},
         )
         renamed = to_gateway_tool(tool, "srv-orig")
         assert renamed.name == "srv-orig"
         assert tool.name == "orig"
+        assert renamed.title == "Original Tool"
         assert renamed.input_schema == tool.input_schema and renamed.input_schema is not tool.input_schema
+        assert renamed.output_schema == tool.output_schema and renamed.output_schema is not tool.output_schema
+        assert renamed.annotations == tool.annotations and renamed.annotations is not tool.annotations
         assert renamed.meta == {"owner": "x"}
         assert renamed.description == "d"
+
+
+class _WrappedErrorGroup(Exception):
+    def __init__(self, message: str, exceptions: tuple[BaseException, ...]) -> None:
+        super().__init__(message)
+        self.exceptions: Final = exceptions
+
+
+class TestErrorTextResultMCPError:
+    @pytest.mark.parametrize(
+        ("exc", "expected"),
+        [
+            (
+                MCPError(code=-32602, message="Invalid params", data={"field": "limit", "reason": "must be >= 1"}),
+                'MCPError (code -32602): Invalid params | data: {"field": "limit", "reason": "must be >= 1"}',
+            ),
+            (
+                MCPError(code=-32001, message="Rate limited", data="retry after 30s"),
+                "MCPError (code -32001): Rate limited | data: retry after 30s",
+            ),
+            (
+                MCPError(code=-32603, message="Internal error"),
+                "MCPError (code -32603): Internal error",
+            ),
+            (
+                _WrappedErrorGroup(
+                    "upstream task group",
+                    (MCPError(code=-32602, message="Bad filter", data={"param": "env"}),),
+                ),
+                'MCPError (code -32602): Bad filter | data: {"param": "env"}',
+            ),
+        ],
+    )
+    def test_preserves_mcp_error_code_and_data(self, exc: Exception, expected: str) -> None:
+        result: Final = error_text_result(exc)
+        assert result.is_error is True
+        assert result.content == [TextContent(type="text", text=expected)]
 
 
 @pytest.mark.parametrize("elapsed,expected", [(0, 1000), (0.0001, 999), (0.5, 500), (1, 0), (2, 0), (-1, 1000)])
