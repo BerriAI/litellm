@@ -32062,6 +32062,7 @@
         ]
     },
     "elevenlabs/eleven_v4_turbo": {
+        "elevenlabs_supports_realtime_dialogue": true,
         "input_cost_per_character": 4e-05,
         "litellm_provider": "elevenlabs",
         "metadata": {
@@ -148797,7 +148798,7 @@
         "input_cost_per_token": 1.5e-06,
         "input_cost_per_token_priority": 1.875e-06,
         "litellm_provider": "fireworks_ai",
-        "max_input_tokens": 262144,
+        "max_input_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 4.5e-06,
         "output_cost_per_token_priority": 5.625e-06,
@@ -150787,10 +150788,10 @@
         "alias_of": "anthropic_google_cloud/claude-fable-5-2"
     },
     "anthropic_google_cloud/claude-opus-latest": {
-        "alias_of": "anthropic_google_cloud/claude-opus-5-5"
+        "alias_of": "anthropic_google_cloud/claude-opus-5-6"
     },
     "anthropic_google_cloud/claude-sonnet-latest": {
-        "alias_of": "anthropic_google_cloud/claude-sonnet-5-5"
+        "alias_of": "anthropic_google_cloud/claude-sonnet-5-6"
     },
     "anthropic_google_cloud/claude-haiku-latest": {
         "alias_of": "anthropic_google_cloud/claude-haiku-5-5"
@@ -151975,7 +151976,7 @@
         "cache_read_input_token_cost": 3.75e-08,
         "input_cost_per_token": 7.5e-07,
         "litellm_provider": "fireworks_ai",
-        "max_input_tokens": 262144,
+        "max_input_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 2.25e-06,
         "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
@@ -154577,7 +154578,7 @@
         "thinking_always_on": true
     },
     "us-gov.anthropic.claude-sonnet-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-sonnet-5-5","region":"us-gov-west-1"}},
@@ -154597,7 +154598,6 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_bedrock_native_structured_output": true,
-        "supports_between_tools_thinking": true,
         "supports_computer_use": true,
         "supports_forced_tool_use": false,
         "supports_function_calling": true,
@@ -154620,7 +154620,7 @@
         "token_count_model": {"model":"anthropic.claude-sonnet-5-5","litellm_provider":"bedrock_mantle","region":"us-gov-west-1"}
     },
     "bedrock/us-gov-east-1/anthropic.claude-sonnet-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
@@ -154640,7 +154640,6 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_bedrock_native_structured_output": true,
-        "supports_between_tools_thinking": true,
         "supports_computer_use": true,
         "supports_forced_tool_use": false,
         "supports_function_calling": true,
@@ -154662,7 +154661,7 @@
         "thinking_always_on": true
     },
     "bedrock/us-gov-west-1/anthropic.claude-sonnet-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-sonnet-5-5","region":"us-gov-west-1"}},
@@ -154682,7 +154681,6 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_bedrock_native_structured_output": true,
-        "supports_between_tools_thinking": true,
         "supports_computer_use": true,
         "supports_forced_tool_use": false,
         "supports_function_calling": true,
@@ -154705,7 +154703,7 @@
         "token_count_model": {"model":"anthropic.claude-sonnet-5-5","litellm_provider":"bedrock_mantle","region":"us-gov-west-1"}
     },
     "in.anthropic.claude-sonnet-5-6": {
-        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000044,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000044,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
@@ -154726,7 +154724,6 @@
         "supports_adaptive_thinking": true,
         "supports_assistant_prefill": false,
         "supports_bedrock_native_structured_output": true,
-        "supports_between_tools_thinking": true,
         "supports_computer_use": true,
         "supports_forced_tool_use": false,
         "supports_function_calling": true,
@@ -155402,5 +155399,12 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "fal_ai/comfy-org/tatami/image-to-material": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image to PBR material maps (basecolor, normal, height, roughness, and ambient occlusion); fal bills $0.04 per megapixel of the input image, once for all five maps, and reports the megapixel count in the x-fal-billable-units header of the completed queue result; the count is whole megapixels with a minimum of 1 (512x512 and 1024x1024 are 1 unit, 1536x1024 is 2, 2048x2048 is 4, measured 2026-12-23); served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.04,
+        "source": "https://fal.ai/models/comfy-org/tatami/image-to-material"
     }
 }

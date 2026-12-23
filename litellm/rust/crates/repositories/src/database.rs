@@ -214,6 +214,14 @@ impl Connections for Transaction<'_> {
     }
 }
 
+/// `SET LOCAL` rather than `set_config(..., true)`, which pins the connection behind AWS RDS Proxy.
+fn search_path_statement(schema: &str) -> String {
+    format!(
+        r#"SET LOCAL search_path TO "{}""#,
+        schema.replace('"', r#""""#)
+    )
+}
+
 /// Runs `steps` in a transaction opened on `connection`, committed only when they return `Ok`.
 async fn in_transaction<T>(
     connection: &mut PgConnection,
@@ -230,12 +238,9 @@ async fn in_transaction<T>(
             clippy::disallowed_methods,
             reason = "A session setting is independent of the migrated tables"
         )]
-        sqlx::query(
-            "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)",
-        )
-        .bind(schema)
-        .execute(transaction.executor())
-        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(search_path_statement(schema)))
+            .execute(transaction.executor())
+            .await?;
     }
     let outcome = steps(&mut transaction).await?;
     transaction.inner.commit().await?;
@@ -305,6 +310,54 @@ mod tests {
             })
             .await?;
         assert_eq!(path, expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::plain("tenant")]
+    #[case::mixed_case_with_a_space("Other Schema")]
+    #[case::keyword("select")]
+    #[case::double_quote(r#"ten"ant"#)]
+    #[case::statement_break(r#"x"; DROP SCHEMA public; --"#)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_transaction_reads_the_named_schema_without_calling_set_config(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+        #[case] schema: &str,
+    ) -> Result<(), Box<dyn StdError>> {
+        use sqlx::{Executor, Row};
+        let pool = database_pool?;
+        let mut outer = pool.begin().await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "A scratch schema is not migrated"
+        )]
+        let create: String = sqlx::query_scalar("SELECT format('CREATE SCHEMA %I', $1::text)")
+            .bind(schema)
+            .fetch_one(&mut *outer)
+            .await?;
+        outer.execute(sqlx::AssertSqlSafe(create)).await?;
+
+        let current = in_transaction(&mut outer, true, Some(schema), async |transaction| {
+            Ok(transaction
+                .inner
+                .fetch_one("SELECT current_schema()::text")
+                .await?
+                .try_get::<String, _>(0)?)
+        })
+        .await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "pg_prepared_statements is not part of the compile-checked schema"
+        )]
+        let pinning: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE '%set_config(%' AND statement NOT LIKE '%pg_prepared_statements%'",
+        )
+        .fetch_one(&mut *outer)
+        .await?;
+
+        assert_eq!(current, schema);
+        assert_eq!(pinning, 0);
         Ok(())
     }
 

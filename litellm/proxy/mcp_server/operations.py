@@ -747,6 +747,10 @@ async def _dispatch_virtual_mcp_tool(
     )
 
 
+def _exact_id_first(servers: Sequence[MCPServer], name: str) -> tuple[MCPServer, ...]:
+    return tuple(sorted(servers, key=lambda server: server.server_id != name))
+
+
 async def _get_allowed_mcp_servers_from_mcp_server_names(
     mcp_servers: Sequence[str] | None,
     allowed_mcp_servers: list[MCPServer],
@@ -768,7 +772,7 @@ async def _get_allowed_mcp_servers_from_mcp_server_names(
         for server_or_group in mcp_servers:
             server_name_matched = False
 
-            for server in allowed_mcp_servers:
+            for server in _exact_id_first(allowed_mcp_servers, server_or_group):
                 if server and _server_answers_to(server, server_or_group):
                     filtered_server[server.server_id] = server
                     server_name_matched = True
