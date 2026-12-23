@@ -21072,10 +21072,12 @@
       "addSubmit": "Add Credential"
     },
     "userConnectionsPanel": {
-      "disconnected": "GitHub Copilot disconnected",
-      "disconnectFailed": "Failed to disconnect GitHub Copilot",
+      "claudeConnected": "Linked to Claude Code",
+      "claudeConnect": "Run lite credentials connect --claude-code with this credential name in your terminal.",
+      "disconnected": "Account disconnected",
+      "disconnectFailed": "Failed to disconnect account",
       "title": "Your connections",
-      "description": "Credentials that use your own account. Connect once, and your requests to models on that credential use your own access.",
+      "description": "Manage connections for your own account. Claude Code keeps its login on your device.",
       "credential": "Credential",
       "provider": "Provider",
       "status": "Status",

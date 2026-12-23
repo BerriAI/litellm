@@ -20664,10 +20664,12 @@
       "addSubmit": "添加凭据"
     },
     "userConnectionsPanel": {
-      "disconnected": "已断开 GitHub Copilot 连接",
-      "disconnectFailed": "断开 GitHub Copilot 连接失败",
+      "claudeConnected": "已关联 Claude Code",
+      "claudeConnect": "请在终端运行 lite credentials connect --claude-code，并附上此凭据名称。",
+      "disconnected": "已断开账号连接",
+      "disconnectFailed": "断开账号连接失败",
       "title": "您的连接",
-      "description": "使用您个人账号的凭据。连接一次后，对关联模型的请求将使用您的访问权限。",
+      "description": "管理个人账号连接。Claude Code 登录信息仅保存在您的设备上。",
       "credential": "凭据",
       "provider": "提供商",
       "status": "状态",
