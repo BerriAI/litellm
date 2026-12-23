@@ -3,7 +3,8 @@
 //! (`llms/anthropic/cost_calculation.py`), Bedrock multiplies geo when it looked the row up by name
 //! (`llms/bedrock/cost_calculation.py`), Vertex multiplies its regional endpoint uplift, Azure AI nothing. Bedrock
 //! Mantle has no branch of its own, so Python prices it with `generic_cost_per_token` alone and bills its web search per
-//! call, as Bedrock does for a row it did not look up by name
+//! call, as Bedrock does for a row it did not look up by name. MiniMax is priced the same way, through the fallback
+//! branch of `cost/dispatch.py` `_provider_cost`
 
 use std::num::NonZeroU64;
 
@@ -33,6 +34,8 @@ pub(super) enum Rule {
     },
     Vertex,
     AzureAi,
+    /// A provider Python prices with `generic_cost_per_token` alone, at the tier the call bills
+    Generic,
 }
 
 /// `vertex_ai/cost_calculator.py` `cost_router`: the models Vertex prices by token instead of by character
@@ -86,6 +89,7 @@ impl Rule {
                 Err(Kind::Tokens)
             }
             Provider::AzureAi => Ok(Self::AzureAi),
+            Provider::Minimax => Ok(Self::Generic),
             Provider::Other(_) => Err(Kind::Tokens),
         }
     }
@@ -126,7 +130,7 @@ impl Rule {
                 inference_geo: geo,
                 ..base
             }),
-            Self::Bedrock { geo: false } | Self::AzureAi => Some(base),
+            Self::Bedrock { geo: false } | Self::AzureAi | Self::Generic => Some(base),
             Self::Vertex => Some(CallContext {
                 non_global_endpoint: basis.non_global_endpoint(),
                 ..base
@@ -135,7 +139,7 @@ impl Rule {
     }
 
     /// The web search tool fee. Anthropic, Vertex and Azure AI bill each reported request at the medium context
-    /// price. Bedrock bills per call at the requested context size, and a response reporting zero requests still
+    /// price. Bedrock and a generic provider bill per call at the requested context size, and a response reporting zero requests still
     /// bills one. `Err` where Python would read the price off the served model's row instead
     pub(super) fn web_search_fee(self, quote: &Quote<'_>, usage: &TokenUsage) -> Result<Usd, Kind> {
         let Some(used) = usage.web_search else {
@@ -147,7 +151,7 @@ impl Rule {
                 .map(|rate| rate.unit_price)
         };
         match self {
-            Self::Bedrock { .. } => {
+            Self::Bedrock { .. } | Self::Generic => {
                 let size = used.context.unwrap_or(SearchContextSize::Medium);
                 let calls = used.requests.max(1);
                 Ok(rate(size).map_or(Usd::ZERO, |rate| rate * Quantity::Count(calls)))
@@ -247,6 +251,8 @@ mod tests {
     #[case::bedrock_requested_size(Rule::Bedrock { geo: true }, search(3, Some(SearchContextSize::High)), 15.0)]
     #[case::bedrock_defaults_to_medium(Rule::Bedrock { geo: true }, search(3, None), 6.0)]
     #[case::bedrock_bills_one_call_for_zero_requests(Rule::Bedrock { geo: false }, search(0, None), 2.0)]
+    #[case::generic_requested_size(Rule::Generic, search(3, Some(SearchContextSize::High)), 15.0)]
+    #[case::generic_bills_one_call_for_zero_requests(Rule::Generic, search(0, None), 2.0)]
     #[case::no_search(Rule::Anthropic, TokenUsage::default(), 0.0)]
     fn web_search_bills_by_provider(
         #[case] rule: Rule,
@@ -335,6 +341,12 @@ mod tests {
         "claude-opus-4-8",
         text_row(1.0, 1.0),
         Ok(Rule::Vertex)
+    )]
+    #[case::minimax(
+        Provider::Minimax,
+        "MiniMax-M2.5",
+        text_row(1.0, 1.0),
+        Ok(Rule::Generic)
     )]
     #[case::vertex_gemini_2(
         Provider::VertexAi,

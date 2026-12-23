@@ -204,12 +204,12 @@ RULES: Final[Rules] = (
         targets=frozenset({Target.CHAT_COMPLETIONS, Target.RESPONSES, Target.MESSAGES_PASSTHROUGH}),
     ),
     RouteRule(Route.MESSAGES, Rollout.PYTHON_ONLY, features=MESSAGES_PYTHON_FEATURES),
-    # Outside anthropic, these providers serve native Messages only for Claude, so the target, not the provider,
-    # decides: their other models translate on Python, also when `_rust_only_refusal` has no target.
+    # The clouds serve native Messages only for Claude, so the target, not the provider, decides: their other
+    # models translate on Python, also when `_rust_only_refusal` has no target.
     RouteRule(
         Route.MESSAGES,
         Rollout.RUST_REQUIRED,
-        providers=frozenset({"anthropic", "azure_ai", "bedrock", "bedrock_mantle", "vertex_ai"}),
+        providers=frozenset({"anthropic", "azure_ai", "bedrock", "bedrock_mantle", "minimax", "vertex_ai"}),
         targets=frozenset({Target.MESSAGES}),
     ),
     RouteRule(Route.MESSAGES, Rollout.PYTHON_ONLY),

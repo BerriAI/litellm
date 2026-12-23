@@ -1,9 +1,7 @@
 use crate::anthropic::messages::transformation::{
     ANTHROPIC_MESSAGES_CONFIG, retry_anthropic_messages_after_http_error,
 };
-use litellm_auth::CredentialPlacement;
 use litellm_host::interceptors::RetriedRequest;
-use litellm_secret_value::SecretValue;
 use serde_json::Value;
 
 use litellm_env::resolve_non_empty;
@@ -16,14 +14,14 @@ use litellm_router_types::LitellmParams;
 use crate::{
     Error,
     anthropic::{
-        common_utils::{has_anthropic_credential, strip_billing_metadata_from_system},
+        beta_headers::BetaPolicy,
+        common_utils::{ensure_api_route, keyed_environment, strip_billing_metadata_from_system},
         messages::{
-            handler::shape_anthropic_messages_request,
-            transformation::{transform_messages_request, update_headers_with_anthropic_beta},
+            handler::shape_anthropic_messages_request, transformation::transform_messages_request,
         },
     },
     base_llm::{
-        auth::{AuthScheme, Headers, ValidatedEnvironment},
+        auth::{Headers, ValidatedEnvironment},
         messages::{
             context::{MessagesShapeOptions, MessagesTransformContext},
             transformation::{MessagesAuth, MessagesDialect, MessagesEndpoint, MessagesReply},
@@ -49,11 +47,7 @@ impl MessagesEndpoint for MinimaxMessagesConfig {
     ) -> Result<String, Error> {
         let base = resolve_non_empty(api_base, env, &[API_BASE_ENV])
             .unwrap_or_else(|| DEFAULT_BASE.into());
-        let base = base.trim_end_matches('/');
-        if base.ends_with(MESSAGES_PATH) {
-            return Ok(base.into());
-        }
-        Ok(format!("{base}{MESSAGES_PATH}"))
+        Ok(ensure_api_route(&base, MESSAGES_PATH))
     }
     fn checks_claude_signatures(
         &self,
@@ -78,25 +72,22 @@ impl MessagesAuth for MinimaxMessagesConfig {
         _params: &LitellmParams,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ValidatedEnvironment, Error> {
-        if has_anthropic_credential(&headers) {
-            return Ok(ValidatedEnvironment {
-                headers,
-                auth: AuthScheme::Forwarded,
-            });
-        }
-        let key = resolve_non_empty(api_key, env, &[API_KEY_ENV]).ok_or(Error::Auth(
+        keyed_environment(
+            headers,
+            resolve_non_empty(api_key, env, &[API_KEY_ENV]),
             litellm_auth::Error::MissingApiKey {
                 provider: "MiniMax",
                 environment_variable: API_KEY_ENV,
             },
-        ))?;
-        Ok(ValidatedEnvironment {
-            headers,
-            auth: AuthScheme::Credential {
-                placement: CredentialPlacement::Header("x-api-key"),
-                secret: SecretValue::new(key),
-            },
-        })
+        )
+    }
+
+    fn skips_module_api_key(
+        &self,
+        _params: &LitellmParams,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        resolve_non_empty(None, env, &[API_KEY_ENV]).is_some()
     }
 }
 
@@ -145,8 +136,9 @@ impl MessagesDialect for MinimaxMessagesConfig {
         DEFAULT_HEADERS
     }
 
-    fn request_headers(&self, headers: Headers, request: &MessagesRequest) -> Headers {
-        update_headers_with_anthropic_beta(headers, request)
+    /// Python filters every beta out, since its beta config lists none for MiniMax.
+    fn request_headers(&self, headers: Headers, _request: &MessagesRequest) -> Headers {
+        BetaPolicy::Drop.apply(headers)
     }
 }
 
@@ -167,6 +159,8 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::base_llm::auth::AuthScheme;
+    use litellm_auth::CredentialPlacement;
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -183,6 +177,10 @@ mod tests {
     #[case::custom_path(
         "https://proxy.test/anthropic",
         "https://proxy.test/anthropic/v1/messages"
+    )]
+    #[case::endpoint_with_a_query(
+        "https://proxy.test/v1/messages?tenant=a",
+        "https://proxy.test/v1/messages?tenant=a"
     )]
     fn endpoint_is_appended_once(#[case] base: &str, #[case] expected: &str) {
         assert_eq!(
@@ -220,6 +218,7 @@ mod tests {
     #[case::explicit(Some("explicit"), Some("environment"), "explicit")]
     #[case::environment(None, Some("environment"), "environment")]
     #[case::blank_explicit(Some(" "), Some("environment"), "environment")]
+    #[case::environment_with_a_trailing_newline(None, Some(" environment\n"), "environment")]
     fn key_precedence(
         #[case] key: Option<&str>,
         #[case] env_key: Option<&str>,
@@ -246,6 +245,21 @@ mod tests {
                 placement: CredentialPlacement::Header("x-api-key"), ref secret
             } if secret.expose() == expected
         ));
+    }
+
+    #[rstest]
+    #[case::the_environment_has_a_key(Some("environment"), true)]
+    #[case::the_environment_key_is_blank(Some(" "), false)]
+    #[case::the_environment_has_none(None, false)]
+    fn the_module_key_is_read_only_without_an_environment_key(
+        #[case] env_key: Option<&str>,
+        #[case] skipped: bool,
+    ) {
+        let env = |name: &str| env_key.filter(|_| name == API_KEY_ENV).map(str::to_owned);
+        assert_eq!(
+            MINIMAX_MESSAGES_CONFIG.skips_module_api_key(&LitellmParams::default(), &env),
+            skipped
+        );
     }
 
     #[rstest]

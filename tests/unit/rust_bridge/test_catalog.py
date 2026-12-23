@@ -219,6 +219,9 @@ def test_only_claude_on_vertex_ai_messages_is_served_by_rust(model: str, target:
         ("bedrock", Target.CHAT_COMPLETIONS, Decision.PYTHON),
         ("bedrock_mantle", Target.RESPONSES, Decision.PYTHON),
         ("bedrock", Target.MESSAGES_PASSTHROUGH, Decision.PYTHON),
+        ("minimax", Target.MESSAGES, Decision.RUST_REQUIRED),
+        ("minimax", None, Decision.PYTHON),
+        ("minimax", Target.CHAT_COMPLETIONS, Decision.PYTHON),
         ("openai", Target.MESSAGES, Decision.PYTHON),
     ),
 )

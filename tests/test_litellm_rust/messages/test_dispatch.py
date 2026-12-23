@@ -851,9 +851,10 @@ async def test_anthropic_runs_on_rust_without_the_opt_in(
         pytest.param("bedrock/mantle/anthropic.claude-sonnet-5", id="mantle-route"),
         pytest.param("bedrock_mantle/anthropic.claude-sonnet-5", id="bedrock-mantle"),
         pytest.param("bedrock/claude_platform/claude-sonnet-4-5", id="claude-platform"),
+        pytest.param("minimax/MiniMax-M2.5", id="minimax"),
     ),
 )
-async def test_bedrock_messages_run_on_rust_without_the_opt_in(
+async def test_native_messages_run_on_rust_without_the_opt_in(
     monkeypatch: pytest.MonkeyPatch, shipped_native: list[str], asynchronous: bool, model: str
 ) -> None:
     monkeypatch.setenv("LITELLM_RUST", "0")
@@ -1125,6 +1126,7 @@ async def test_azure_ai_runs_on_rust_only_where_its_claude_config_serves_the_cal
         pytest.param("bedrock/claude_platform/claude-sonnet-4-5", {}, True, id="claude-platform"),
         pytest.param("bedrock_mantle/openai.gpt-oss-120b", {}, False, id="bedrock-mantle-non-claude"),
         pytest.param("bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0", {}, False, id="converse"),
+        pytest.param("minimax/MiniMax-M2.5", {}, True, id="minimax"),
         pytest.param("deepseek/deepseek-v4-flash", {}, False, id="deepseek"),
     ),
 )

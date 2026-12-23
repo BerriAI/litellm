@@ -212,6 +212,9 @@ const AZURE_AI_PROVIDER: &str = "azure_ai";
 const ENABLE_TOKEN_REFRESH: &str = "enable_azure_ad_token_refresh";
 
 const BEDROCK_PROVIDER: &str = "bedrock";
+
+/// The providers beside Azure AI whose Python Messages config reads `litellm.api_key`.
+const MODULE_API_KEY_PROVIDERS: [&str; 1] = ["minimax"];
 const BEDROCK_PASSTHROUGH_PARAMS: [&str; 2] = ["model_id", "guardrailConfig"];
 const BEDROCK_METADATA_PARAMS: [&str; 2] = ["metadata", "litellm_metadata"];
 const BEDROCK_SPEND_LOGS_METADATA: &str = "spend_logs_metadata";
@@ -501,6 +504,20 @@ fn azure_module_settings<'py>(
         api_key: api_key.map(SecretValue::new),
         token_refresh,
     })
+}
+
+/// `litellm.api_key`, for the providers whose Python Messages config falls back to it.
+fn module_api_key<'py>(
+    provider: Option<&str>,
+    global: impl Fn(&str) -> PyResult<Option<Bound<'py, PyAny>>>,
+) -> PyResult<Option<SecretValue>> {
+    if !provider.is_some_and(|provider| MODULE_API_KEY_PROVIDERS.contains(&provider)) {
+        return Ok(None);
+    }
+    Ok(global("api_key")?
+        .and_then(|value| value.extract::<String>().ok())
+        .filter(|key| !key.is_empty())
+        .map(SecretValue::new))
 }
 
 enum ResponseKind {
@@ -852,7 +869,12 @@ impl MessagesPythonHost {
                 presanitized,
                 intercepted: self.may_intercept(py)?,
                 unencodable_request_header,
-                module_api_key: azure.as_ref().and_then(|azure| azure.api_key.clone()),
+                module_api_key: match &azure {
+                    Some(azure) => azure.api_key.clone(),
+                    None => module_api_key(custom_llm_provider.as_deref(), |name| {
+                        module_global(py, name)
+                    })?,
+                },
                 global_drop_params: global_drop_params(py)?,
                 base_model,
                 ..settings.settings
@@ -1779,6 +1801,29 @@ mod tests {
             json!({}),
             expected,
         );
+    }
+
+    #[rstest]
+    #[case::a_provider_that_reads_it(Some("minimax"), json!({"api_key": "module"}), Some("module"))]
+    #[case::empty(Some("minimax"), json!({"api_key": ""}), None)]
+    #[case::unset(Some("minimax"), json!({}), None)]
+    #[case::a_provider_that_does_not(Some("anthropic"), json!({"api_key": "module"}), None)]
+    #[case::no_provider(None, json!({"api_key": "module"}), None)]
+    fn the_module_key_reaches_the_providers_whose_python_config_reads_it(
+        #[case] provider: Option<&str>,
+        #[case] globals: Value,
+        #[case] expected: Option<&str>,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = to_py(py, &globals)
+                .unwrap()
+                .into_bound(py)
+                .cast_into::<PyDict>()
+                .unwrap();
+            let key = module_api_key(provider, |name| globals.get_item(name)).unwrap();
+            assert_eq!(key.as_ref().map(SecretValue::expose), expected);
+        });
     }
 
     #[rstest]

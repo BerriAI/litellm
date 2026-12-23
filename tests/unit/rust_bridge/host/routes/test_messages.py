@@ -281,6 +281,22 @@ def test_a_rejection_before_the_send_names_the_resolved_provider_and_is_raised_a
     assert mapped.__traceback__ is not None
 
 
+@pytest.mark.parametrize(
+    ("provider", "model", "variable"),
+    (pytest.param("minimax", "MiniMax-M2.5", "MINIMAX_API_KEY", id="minimax"),),
+)
+def test_a_missing_provider_key_names_the_providers_variable(provider: str, model: str, variable: str) -> None:
+    missing: Final = ValueError("missing credential")
+    missing.messages_missing_credential = True  # pyright: ignore[reportAttributeAccessIssue]  # marker the native host sets
+
+    mapped: Final = messages_host.map_failure(missing, {"model": f"{provider}/{model}", "messages": []}, provider)
+
+    assert isinstance(mapped, litellm.AuthenticationError)
+    assert variable in mapped.message
+    assert "ANTHROPIC_API_KEY" not in mapped.message
+    assert mapped.model == model
+
+
 def test_stream_hidden_params_projects_upstream_headers_the_way_the_python_handler_does() -> None:
     hidden: Final = messages_host.stream_hidden_params(
         (("request-id", "req_upstream_123"), ("x-ratelimit-remaining-requests", "41"))

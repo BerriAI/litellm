@@ -229,7 +229,7 @@ pub(super) async fn provider_call(
             )?,
             configured_key: configured_key(
                 api_key.as_deref(),
-                if config.skips_module_api_key(&connection_params) {
+                if config.skips_module_api_key(&connection_params, &secret_lookup(secrets, None)) {
                     None
                 } else {
                     shaping.settings.module_api_key.as_ref()

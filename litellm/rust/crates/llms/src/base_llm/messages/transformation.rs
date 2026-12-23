@@ -109,7 +109,13 @@ pub trait MessagesAuth {
         .map(FederatedEnvironment::Validated)
     }
 
-    fn skips_module_api_key(&self, _litellm_params: &LitellmParams) -> bool {
+    /// Whether `litellm.api_key` is left out of this call because a credential the provider reads
+    /// before it is there.
+    fn skips_module_api_key(
+        &self,
+        _litellm_params: &LitellmParams,
+        _env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
         false
     }
 }

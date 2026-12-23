@@ -799,7 +799,6 @@ fn sent_betas(request: &wiremock::Request) -> BetaSet {
 #[tokio::test]
 async fn feature_betas_join_the_callers_betas_in_one_sorted_header(
     call: MessagesCall,
-    #[values("anthropic", "minimax")] provider: &str,
     #[case] fields: Value,
     #[case] features: &[AnthropicBeta],
 ) {
@@ -811,7 +810,7 @@ async fn feature_betas_join_the_callers_betas_in_one_sorted_header(
 
     run_message(with_fields(
         MessagesCall {
-            custom_llm_provider: Some(provider.into()),
+            custom_llm_provider: Some("anthropic".into()),
             api_key: Some("sk".into()),
             api_base: Some(upstream.uri()),
             extra_headers: headers([("Anthropic-Beta", "caller-beta-2025-01-01")]),
@@ -837,7 +836,6 @@ async fn feature_betas_join_the_callers_betas_in_one_sorted_header(
 #[rstest]
 #[case::anthropic("anthropic", &[AnthropicBeta::DangerousToolUse20260903])]
 #[case::deepseek("deepseek", &[])]
-#[case::minimax("minimax", &[])]
 #[tokio::test]
 async fn safeguards_add_the_dangerous_tool_use_beta_only_where_the_beta_map_has_a_column(
     call: MessagesCall,
@@ -872,11 +870,84 @@ async fn safeguards_add_the_dangerous_tool_use_beta_only_where_the_beta_map_has_
     );
 }
 
+/// Python's beta config has no column for these providers, so its filter keeps nothing.
+#[rstest]
+#[case::the_callers(json!({}), &[("Anthropic-Beta", "caller-beta-2025-01-01")])]
+#[case::a_features(json!({"output_format": {"type": "json_schema"}}), &[])]
+#[case::an_oauth_tokens(json!({}), &[("Authorization", concat!("Bearer sk-", "ant-oat01-caller"))])]
+#[tokio::test]
+async fn a_provider_without_a_beta_column_is_sent_no_beta(
+    call: MessagesCall,
+    #[values("minimax")] provider: &str,
+    #[case] fields: Value,
+    #[case] extra_headers: &[(&str, &str)],
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some(provider.into()),
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            extra_headers: headers(extra_headers.iter().copied()),
+            ..call
+        },
+        fields,
+    ))
+    .await;
+
+    let sent = only_request(&upstream)
+        .await
+        .header_values("anthropic-beta")
+        .len();
+    assert_eq!(sent, 0);
+}
+
+/// Python reads the provider's own variable before `litellm.api_key`.
+#[rstest]
+#[case::the_calls_key(Some("call-key"), &[("MINIMAX_API_KEY", "env-key")], "call-key")]
+#[case::the_environments(None, &[("MINIMAX_API_KEY", "env-key")], "env-key")]
+#[case::the_modules(None, &[], "module-key")]
+#[tokio::test]
+async fn the_module_key_is_the_last_one_minimax_is_sent(
+    call: MessagesCall,
+    #[case] api_key: Option<&str>,
+    #[case] secrets: &[(&str, &str)],
+    #[case] expected: &str,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_hosted_with(
+        Arc::new(RecordingSecrets::new(secrets.iter().copied())),
+        MessagesCall {
+            custom_llm_provider: Some("minimax".into()),
+            litellm_params: Default::default(),
+            api_key: api_key.map(Into::into),
+            api_base: Some(upstream.uri()),
+            shaping: MessagesShaping {
+                settings: MessagesSettings {
+                    module_api_key: Some(SecretValue::new("module-key")),
+                    ..MessagesSettings::default()
+                },
+                ..MessagesShaping::default()
+            },
+            ..call
+        },
+    )
+    .await
+    .expect("messages call succeeds");
+
+    assert_eq!(
+        only_request(&upstream).await.header_values("x-api-key"),
+        [expected]
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn null_safeguards_are_dropped_instead_of_sent_without_their_beta(
     call: MessagesCall,
-    #[values("anthropic", "azure_ai", "bedrock_mantle", "deepseek", "minimax")] provider: &str,
+    #[values("anthropic", "azure_ai", "bedrock_mantle", "deepseek")] provider: &str,
 ) {
     let upstream = upstream([message_response()]).await;
 
