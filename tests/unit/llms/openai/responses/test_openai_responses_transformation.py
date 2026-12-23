@@ -5535,3 +5535,55 @@ def test_a_system_first_openai_compatible_deployment_sends_sanitized_tools_besid
     )
 
     assert (request["instructions"], request["tools"]) == ("Answer in one word.\n\nReply in French.", [lookup_capital])
+
+
+class TestModelInfoForceStoreFalse:
+    @pytest.mark.parametrize(
+        "optional_params",
+        [
+            pytest.param({"store": True}, id="overrides-store-true"),
+            pytest.param({}, id="sets-store-false-when-omitted"),
+        ],
+    )
+    def test_enforces_store_false_without_leaking_flag(self, optional_params: dict[str, object]) -> None:
+        config: Final = OpenAIResponsesAPIConfig()
+        body: Final = config.transform_responses_api_request(
+            model="custom-model",
+            input="hello",
+            response_api_optional_request_params=dict(optional_params),
+            litellm_params=GenericLiteLLMParams(model_info={"force_store_false": True}),
+            headers={},
+        )
+
+        assert body["store"] is False
+        assert "force_store_false" not in body
+
+    @pytest.mark.parametrize(
+        "model_info",
+        [
+            pytest.param(None, id="no-model-info"),
+            pytest.param({}, id="empty-model-info"),
+            pytest.param({"force_store_false": False}, id="flag-false"),
+        ],
+    )
+    def test_leaves_store_untouched_when_not_enabled(self, model_info: dict[str, object] | None) -> None:
+        config: Final = OpenAIResponsesAPIConfig()
+        params: Final = GenericLiteLLMParams(model_info=model_info)
+
+        with_store: Final = config.transform_responses_api_request(
+            model="custom-model",
+            input="hello",
+            response_api_optional_request_params={"store": True},
+            litellm_params=params,
+            headers={},
+        )
+        assert with_store["store"] is True
+
+        without_store: Final = config.transform_responses_api_request(
+            model="custom-model",
+            input="hello",
+            response_api_optional_request_params={},
+            litellm_params=params,
+            headers={},
+        )
+        assert "store" not in without_store
