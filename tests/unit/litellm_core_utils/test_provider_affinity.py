@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from typing import Final
 
 import pytest
 
@@ -39,7 +40,7 @@ def test_get_stable_session_id_does_not_use_trace_id():
 def test_a_sub_call_does_not_take_its_parents_trace_header_for_a_session(
     metadata_key: str, session: str, expected: str | None
 ) -> None:
-    sub_call = {
+    sub_call: Final = {
         "litellm_session_id": session,
         metadata_key: {"session_id": session, "headers": {"x-litellm-trace-id": "trace"}},
         "proxy_server_request": {"body": {"model": "classifier"}},
