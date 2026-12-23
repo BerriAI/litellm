@@ -267,7 +267,7 @@ def _cost_request(
         if requested_model_info_override is None and call_type in SPEECH_CALL_TYPES
         else (frozenset[str](), frozenset[str]())
     )
-    # Speech is never billed per second, so a deployment that sets only prices speech cannot use is billed
+    # Speech is never billed per second, so a deployment whose own prices are all ones speech cannot use is billed
     # from the catalog: its declared base model first, then the model it called, then the model its id names.
     deployment_cannot_price_speech: Final = bool(registered_rates) and registered_rates.isdisjoint(_SPEECH_PRICE_FIELDS)
     id_names_a_speech_priced_model: Final = deployment_cannot_price_speech and not catalog_rates.isdisjoint(
