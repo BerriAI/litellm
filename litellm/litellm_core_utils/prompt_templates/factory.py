@@ -1432,6 +1432,14 @@ def get_dummy_thought_signature() -> str:
     return base64.b64encode(dummy_data).decode("utf-8")
 
 
+def _needs_dummy_thought_signature(model: str | None, custom_llm_provider: str | None) -> bool:
+    from litellm.llms.vertex_ai.common_utils import gemini_row_flag
+
+    return model is not None and gemini_row_flag(
+        model, "gemini_requires_thought_signature", custom_llm_provider=custom_llm_provider
+    )
+
+
 def convert_to_gemini_tool_call_invoke(
     message: ChatCompletionAssistantMessage,
     model: str | None = None,
@@ -1483,12 +1491,6 @@ def convert_to_gemini_tool_call_invoke(
         tool_calls: Final = message.get("tool_calls", None)
         function_call: Final = message.get("function_call", None)
 
-        from litellm.llms.vertex_ai.common_utils import gemini_row_flag
-
-        needs_dummy_signature: Final = model is not None and gemini_row_flag(
-            model, "gemini_requires_thought_signature", custom_llm_provider=custom_llm_provider
-        )
-
         if tool_calls is not None:
             for tool in tool_calls:
                 if "function" in tool:
@@ -1504,7 +1506,11 @@ def convert_to_gemini_tool_call_invoke(
                         # placeholder fallback to that part instead of fabricating one per sibling call:
                         # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking/thought-signatures#parallel_function_calling_example
                         is_first_function_call = len(_parts_list) == 0
-                        if not thought_signature and is_first_function_call and needs_dummy_signature:
+                        if (
+                            not thought_signature
+                            and is_first_function_call
+                            and _needs_dummy_thought_signature(model, custom_llm_provider)
+                        ):
                             thought_signature = get_dummy_thought_signature()
                         if thought_signature:
                             part_dict["thoughtSignature"] = thought_signature
@@ -1530,7 +1536,7 @@ def convert_to_gemini_tool_call_invoke(
                     thought_signature = provider_fields.get("thought_signature")
 
                 # If no signature found and model is gemini-3, use dummy signature
-                if not thought_signature and needs_dummy_signature:
+                if not thought_signature and _needs_dummy_thought_signature(model, custom_llm_provider):
                     thought_signature = get_dummy_thought_signature()
 
                 if thought_signature:

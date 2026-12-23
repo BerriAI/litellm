@@ -1294,6 +1294,8 @@ def messages_without_foreign_thought_signatures(
 
     if call_type not in _THOUGHT_SIGNATURE_CALL_TYPES or not isinstance(model, str):
         return None
+    if _keeps_thought_signatures(model, _target_provider(model, custom_llm_provider), base_model, model_group):
+        return None
     try:
         message_list: Final = _OBJECT_SEQUENCE.validate_python(messages, strict=True)
     except ValidationError:
@@ -1302,9 +1304,7 @@ def messages_without_foreign_thought_signatures(
         tool_call_id is not None and THOUGHT_SIGNATURE_SEPARATOR in tool_call_id
         for tool_call_id in itertools.chain.from_iterable(map(_tool_call_ids, message_list))
     )
-    if not signed or _keeps_thought_signatures(
-        model, _target_provider(model, custom_llm_provider), base_model, model_group
-    ):
+    if not signed:
         return None
     verbose_logger.debug("Removing thought signatures from tool call IDs for non-Gemini model %s", model)
     return [_unsigned_message(message, THOUGHT_SIGNATURE_SEPARATOR) for message in message_list]

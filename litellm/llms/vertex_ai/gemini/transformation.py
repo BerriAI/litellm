@@ -915,6 +915,8 @@ def _collect_tool_call_thought_signatures(
 def _server_side_invocations_joined_by_id(provider_specific_fields: object) -> Sequence[Mapping[str, object]]:
     """Gemini streams a server-side tool call and its response as separate entries with one id, and a client
     that collects the stream deltas sends both back, so join them into the single call Gemini expects."""
+    if not provider_specific_fields:
+        return ()
     fields: Final = object_mapping(provider_specific_fields) or {}
     halves: Final = tuple(filter(None, map(object_mapping, object_items(fields.get("server_side_tool_invocations")))))
     keys: Final = tuple(half.get("id") or index for index, half in enumerate(halves))
@@ -1525,7 +1527,10 @@ def gemini_convert_messages_with_history(
             if msg_i < len(messages) and messages[msg_i]["role"] in tool_call_message_roles:
                 if not tool_call_responses:
                     run_call_indexes = _answered_call_indexes(
-                        takewhile(lambda message: message["role"] in tool_call_message_roles, messages[msg_i:]),
+                        takewhile(
+                            lambda message: message["role"] in tool_call_message_roles,
+                            (messages[index] for index in range(msg_i, len(messages))),
+                        ),
                         last_message_with_tool_calls,
                     )
                 answered_call_index = run_call_indexes[len(tool_call_responses)]
