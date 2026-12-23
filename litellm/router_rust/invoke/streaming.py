@@ -1877,7 +1877,7 @@ class FallbackAwareAnthropicMessagesStream:
         return partial_responses_incomplete_event_on_disconnect(self._source_iterator)
 
     @contextlib.contextmanager
-    def opening_fallback(self) -> Iterator[None]:
+    def opening_fallback(self) -> Generator[None]:
         self._opens_fallback = True
         try:
             yield
