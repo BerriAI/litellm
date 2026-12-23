@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { useTheme } from "next-themes";
-import { parseAsString, useQueryStates } from "nuqs";
+import { useQueryStates } from "nuqs";
 import { useTranslation } from "react-i18next";
 import { getProxyBaseUrl } from "@/components/networking";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -15,41 +15,13 @@ import {
 import { serverRootPath } from "@/lib/serverRootPath";
 import { resolveApiBase } from "@/lib/http/resolveApiBase";
 import { LensIntroduction } from "./LensIntroduction";
+import { workspaceParsers } from "./lensUrlState";
 import { LENS_FRAME_CHANNEL, lensFrameMessage, useSetLensNavigation } from "./GatewayLensNavigation";
 
 type Workspace = { state: "checking" | "reconnecting" } | LensWorkspaceAvailability;
 
 const gatewayUrl = (path: string): string =>
   `${resolveApiBase({ explicitBase: getProxyBaseUrl(), serverRootPath })}${path}`;
-
-const workspaceParameters = [
-  "tab",
-  "company_scope",
-  "skill_date",
-  "days",
-  "start",
-  "end",
-  "group_by",
-  "match",
-  "from",
-  "to",
-  "trace",
-  "trace_ref",
-  "span",
-  "agent",
-  "signal",
-  "view",
-  "span_tab",
-  "experience",
-  "demo",
-  "demo_view",
-  "prompt",
-  "prompt_version",
-  "prompt_view",
-  "prompt_tab",
-] as const;
-
-const workspaceParsers = Object.fromEntries(workspaceParameters.map((key) => [key, parseAsString]));
 
 function LensFrame({ credentials, onRetry }: { credentials: LensCredentials | null; onRetry: () => void }) {
   const { t } = useTranslation();
@@ -85,7 +57,7 @@ function LensFrame({ credentials, onRetry }: { credentials: LensCredentials | nu
     if (!parsed.success) return;
     if (parsed.data.type === "location") {
       const search = new URLSearchParams(parsed.data.search);
-      void setWorkspaceLocation(Object.fromEntries(workspaceParameters.map((key) => [key, search.get(key)])));
+      void setWorkspaceLocation(Object.fromEntries(Object.keys(workspaceParsers).map((key) => [key, search.get(key)])));
       return;
     }
     setStartup("ready");
