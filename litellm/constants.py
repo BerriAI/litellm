@@ -1055,6 +1055,11 @@ PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO: Final = frozenset(
 
 PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({"ollama", "ollama_chat", "lemonade"})
 FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS: Final = 60
+RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS: Final = 2.0
+RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS: Final = 1.0
+RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS: Final = 32
+RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE: Final = 1024
+MODEL_INFO_CACHE_SIZE: Final = get_env_int("MODEL_INFO_CACHE_SIZE", 8192)
 
 SUBSCRIPTION_BACKED_PROVIDERS: Final = frozenset({"chatgpt"})
 PROVIDERS_WHOSE_ROW_DESCRIBES_AN_UNPREFIXED_BASE_MODEL: Final = frozenset({"github_copilot"})
@@ -1362,6 +1367,7 @@ openai_compatible_providers: Final[list[str]] = [
     "wally",
     "huawei_maas",
     "lyceum",
+    "coreweave",
 ]
 
 OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS: Final = frozenset({"openai"} | frozenset(openai_compatible_providers))
@@ -1878,7 +1884,6 @@ SESSION_ID_GENERATED_METADATA_KEY: Final = "litellm_session_id_generated"
 SESSION_SPEND_TOTAL_TTL_SECONDS: Final = 3600
 SESSION_ID_OMITTED_METADATA_KEY: Final = "litellm_session_id_omitted"
 CALLER_SESSION_ID_METADATA_KEY: Final = "litellm_caller_session_id"
-SENT_SESSION_ID_METADATA_KEY: Final = "litellm_sent_session_id"
 SESSION_ID_INHERITED_METADATA_KEY: Final = "litellm_session_id_inherited"
 PREVIOUS_RESPONSE_IDS_METADATA_KEY: Final = "litellm_previous_response_ids"
 COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY: Final = "_complexity_router_child_session_id"
@@ -1951,7 +1956,6 @@ TYPESAFE_DANGER_ZONE_HEADER_PREFIX: Final = "typesafe-danger-zone-"
 INTERNAL_KWARG_PREFIX: Final = "_litellm_"
 CONTROL_OPTIONS_KEY: Final = f"{INTERNAL_KWARG_PREFIX}control"
 SESSION_ID_FROM_TRACE_ID_PARAM_KEY: Final = f"{INTERNAL_KWARG_PREFIX}session_id_from_trace_id"
-SENT_SESSION_ID_PARAM_KEY: Final = f"{INTERNAL_KWARG_PREFIX}sent_session_id"
 
 AZURE_SPEECH_CUSTOM_LLM_PROVIDER: Final = "azure_speech"
 AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX: Final = "/azure_speech"

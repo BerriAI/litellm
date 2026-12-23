@@ -21,14 +21,9 @@ from openai.types.responses.response_function_web_search import (
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.constants import (
-    CALLER_SESSION_ID_METADATA_KEY,
-    PREVIOUS_RESPONSE_IDS_METADATA_KEY,
-    SENT_SESSION_ID_METADATA_KEY,
-)
+from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, PREVIOUS_RESPONSE_IDS_METADATA_KEY
 from litellm.integrations.anthropic_cache_control_hook import MAX_CACHE_CONTROL_BLOCKS, AnthropicCacheControlHook
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
-from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.litellm_core_utils.tool_fields import DeferredTopLevelTool, NamespaceMember, chat_member_name
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
@@ -8743,7 +8738,6 @@ def test_a_continued_chain_logs_its_spend_under_the_chain_session_with_request_c
     monkeypatch: pytest.MonkeyPatch, request_kwargs: Mapping[str, object], logged_metadata_key: str
 ):
     monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
-    sent: Final = request_kwargs[logged_metadata_key].get(CALLER_SESSION_ID_METADATA_KEY, "")
     request: Final = _continued_chain_request(request_kwargs)
 
     assert request["litellm_trace_id"] == "chain-session"
@@ -8751,30 +8745,8 @@ def test_a_continued_chain_logs_its_spend_under_the_chain_session_with_request_c
     assert request[logged_metadata_key] == {
         **TypeAdapter(dict[str, object]).validate_python(request_kwargs[logged_metadata_key]),
         CALLER_SESSION_ID_METADATA_KEY: "chain-session",
-        SENT_SESSION_ID_METADATA_KEY: sent,
     }
     assert request[logged_metadata_key] is request_kwargs[logged_metadata_key]
-
-
-@pytest.mark.parametrize(
-    ("turn", "beside_trace", "expected"),
-    [
-        ({}, {}, None),
-        ({"litellm_session_id": "trace"}, {}, None),
-        ({"litellm_session_id": "own-session"}, {}, "own-session"),
-        ({"litellm_session_id": "trace"}, {CALLER_SESSION_ID_METADATA_KEY: "own-session"}, "own-session"),
-    ],
-    ids=["no-session", "trace-id-only", "own-session", "own-session-beside-a-trace-id"],
-)
-def test_a_continued_chain_keeps_the_session_the_caller_sent_with_this_turn(
-    monkeypatch: pytest.MonkeyPatch, turn: dict[str, str], beside_trace: dict[str, str], expected: str | None
-):
-    monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
-    metadata: Final = {"headers": {"x-litellm-trace-id": "trace"}, **beside_trace}
-
-    request: Final = _continued_chain_request({**turn, "litellm_metadata": metadata})
-
-    assert get_sent_session_id({**turn, "litellm_metadata": request["litellm_metadata"]}) == expected
 
 
 def test_a_continued_chain_leaves_the_turns_metadata_alone_without_request_correlation(
@@ -8820,11 +8792,7 @@ def test_a_continued_chain_stores_the_replayed_turns_as_its_path_to_the_root(
 
     assert request["litellm_metadata"] == {
         "user_api_key": "hashed",
-        **(
-            {CALLER_SESSION_ID_METADATA_KEY: "chain-session", SENT_SESSION_ID_METADATA_KEY: ""}
-            if request_correlation_in_logs
-            else {}
-        ),
+        **({CALLER_SESSION_ID_METADATA_KEY: "chain-session"} if request_correlation_in_logs else {}),
         PREVIOUS_RESPONSE_IDS_METADATA_KEY: ["chatcmpl-root", "chatcmpl-turn-1"],
     }
     assert "metadata" not in request

@@ -10521,6 +10521,21 @@ def test_get_error_information_proxy_exception_preserves_message():
     assert info["error_code"] == "401"
 
 
+def test_get_error_information_logs_http_status_for_context_window_overflow():
+    """The overflow error answers clients with code context_length_exceeded, but logs,
+    Usage errors, OTel and Datadog read error_code as the HTTP status."""
+    from litellm.exceptions import ContextWindowExceededError
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+
+    overflow = ContextWindowExceededError(
+        message="prompt is too long: 1350057 tokens > 1000000 maximum", model="claude", llm_provider="anthropic"
+    )
+
+    info = StandardLoggingPayloadSetup.get_error_information(original_exception=overflow)
+
+    assert (overflow.code, info["error_code"]) == ("context_length_exceeded", "400")
+
+
 def test_get_error_information_prefers_message_attribute_over_empty_str():
     """error_message must come from a populated ``.message`` even when the
     exception's __str__ is empty — guards classes that store the text on
@@ -18209,32 +18224,6 @@ def test_masking_function_isolated_from_other_loggers():
     assert result.get("_langfuse_masking_function") == my_masking_fn
 
     assert result["metadata"]["other_key"] == "other_value"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
-@pytest.mark.parametrize("sent", ["conversation", ""])
-async def test_the_sent_session_id_reaches_loggers_outside_the_metadata(metadata_key: str, sent: str) -> None:
-    from litellm.constants import SENT_SESSION_ID_METADATA_KEY
-    from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
-
-    metadata: Final = {SENT_SESSION_ID_METADATA_KEY: sent, "session_id": "first-turn", "team": "search"}
-    logging_obj: Final = LitellmLogging(
-        model="gpt-5.4-mini",
-        messages=[],
-        stream=False,
-        call_type="acompletion",
-        start_time=time.time(),
-        litellm_call_id="sent-session",
-        function_id="sent-session",
-    )
-    logging_obj.update_from_kwargs(kwargs={metadata_key: metadata}, litellm_params={})
-    logged: Final = logging_obj.model_call_details["litellm_params"]
-
-    assert get_sent_session_id(logged) == (sent or None)
-    exported: Final = [logged[key] for key in ("metadata", "litellm_metadata") if logged.get(key)]
-    assert exported and all(entry == {"session_id": "first-turn", "team": "search"} for entry in exported)
-    assert metadata[SENT_SESSION_ID_METADATA_KEY] == sent
 
 
 def test_masking_function_not_in_metadata_when_not_provided():

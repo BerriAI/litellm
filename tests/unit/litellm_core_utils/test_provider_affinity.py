@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from typing import Final
 
 import pytest
 
@@ -7,7 +6,6 @@ from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.litellm_core_utils.provider_affinity import (
     add_provider_affinity_header,
     get_caller_session_id,
-    get_sent_session_id,
     get_stable_session_id,
 )
 
@@ -34,40 +32,6 @@ def test_get_stable_session_id_does_not_use_trace_id():
         )
         is None
     )
-
-
-@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
-@pytest.mark.parametrize(("session", "expected"), [("trace", None), ("conversation", "conversation")])
-@pytest.mark.parametrize("own_request", [{"body": {"model": "classifier"}}, {"headers": {"langfuse_trace_id": "t"}}])
-def test_a_sub_call_does_not_take_its_parents_trace_header_for_a_session(
-    metadata_key: str, session: str, expected: str | None, own_request: dict[str, object]
-) -> None:
-    sub_call: Final = {
-        "litellm_session_id": session,
-        metadata_key: {"session_id": session, "headers": {"x-litellm-trace-id": "trace"}},
-        "proxy_server_request": own_request,
-    }
-    assert get_caller_session_id(sub_call) == expected
-
-
-@pytest.mark.parametrize("trace", [{}, {"X-LiteLLM-Trace-Id": "trace"}])
-@pytest.mark.parametrize("carrier", ["metadata", "litellm_metadata", "proxy_server_request"])
-@pytest.mark.parametrize(
-    ("sent", "expected"),
-    [
-        ({"X-LiteLLM-Session-Id": "session"}, "session"),
-        ({"x-claude-code-session-id": "conversation"}, "conversation"),
-        ({"X-Session-Id": "bare-session", "x-opencode-session-id": "conversation"}, "conversation"),
-        ({"X-Session-Id": "bare-session"}, "bare-session"),
-        ({"x-session-id": "not a session id"}, None),
-        ({}, None),
-    ],
-)
-def test_a_session_header_alone_counts_as_the_sent_session(
-    carrier: str, trace: dict[str, str], sent: dict[str, str], expected: str | None
-) -> None:
-    request: Final = {"litellm_trace_id": "trace", carrier: {"headers": {**trace, **sent}}}
-    assert get_sent_session_id(request) == expected
 
 
 @pytest.mark.parametrize("resolve", [get_stable_session_id, get_caller_session_id])
@@ -175,8 +139,11 @@ def test_add_provider_affinity_header_does_nothing_without_config_or_session():
 
 
 def test_add_provider_affinity_header_leaves_a_provider_owned_header_to_the_provider():
-    assert add_provider_affinity_header(
-        headers={"x-trace": "t-1"},
-        litellm_params={"litellm_session_id": "s-1", "provider_affinity_header": "Anthropic-Version"},
-        provider_owned_headers=frozenset({"anthropic-version"}),
-    ) == {"x-trace": "t-1"}
+    assert (
+        add_provider_affinity_header(
+            headers={"x-trace": "t-1"},
+            litellm_params={"litellm_session_id": "s-1", "provider_affinity_header": "Anthropic-Version"},
+            provider_owned_headers=frozenset({"anthropic-version"}),
+        )
+        == {"x-trace": "t-1"}
+    )

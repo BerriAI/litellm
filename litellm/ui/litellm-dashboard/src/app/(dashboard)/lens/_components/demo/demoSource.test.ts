@@ -208,6 +208,15 @@ it("credits every merged PR to exactly one client, with unlinked PRs under other
   expect(report({ client: ["other"], model: ["gpt-6.2-sol"] }).outcomes?.unlinkedPrs).toBe(0);
 });
 
+it("lists every person behind a team's merged PRs when a client is picked", () => {
+  DEMO_FACET_OPTIONS.client.forEach(({ value }) => {
+    report({ client: [value] }).teams.forEach(({ mergedPrs, people }) => {
+      const listed = sum(people.rows.map((person) => valueOf(person.mergedPrs) ?? 0));
+      expect(listed, value).toBe(valueOf(mergedPrs) ?? 0);
+    });
+  });
+});
+
 describe("cache share", () => {
   it("is recomputed for the selected clients in both cards", () => {
     const shares = ["claude-code", "cursor", "gemini-cli"].map((client) => {

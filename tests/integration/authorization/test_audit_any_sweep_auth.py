@@ -290,13 +290,13 @@ def test_denied_key_rejected(gateway: Gateway) -> None:
         model: Final = scenario.model()
         other_model: Final = scenario.model()
         key: Final = scenario.key(models=[other_model])
-        for path, body in (
-            ("/v1/chat/completions", {"model": model, "messages": [{"role": "user", "content": "x"}]}),
-            ("/v1/messages", {"model": model, "max_tokens": 4, "messages": [{"role": "user", "content": "x"}]}),
-            ("/v1/responses", {"model": model, "input": "x"}),
+        for path, body, refused in (
+            ("/v1/chat/completions", {"model": model, "messages": [{"role": "user", "content": "x"}]}, (401, 403)),
+            ("/v1/messages", {"model": model, "max_tokens": 4, "messages": [{"role": "user", "content": "x"}]}, (404,)),
+            ("/v1/responses", {"model": model, "input": "x"}, (401, 403)),
         ):
             response: Final = gateway.request("POST", path, body, key=key)
-            assert response.status_code in (401, 403), f"{path}: {response.status_code} {response.text}"
+            assert response.status_code in refused, f"{path}: {response.status_code} {response.text}"
 
 
 async def test_realtime_websocket_allowed_and_denied(gateway: Gateway) -> None:

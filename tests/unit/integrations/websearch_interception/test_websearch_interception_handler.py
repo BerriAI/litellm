@@ -4,9 +4,7 @@ Unit tests for WebSearch Interception Handler
 Tests the WebSearchInterceptionLogger class and helper functions.
 """
 
-import asyncio
-from collections.abc import Awaitable, Callable, Mapping
-from datetime import datetime
+from collections.abc import Awaitable, Callable
 from itertools import chain
 from types import SimpleNamespace
 from typing import Any, Final
@@ -15,10 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import httpx
 import pytest
 import respx
-from pydantic import TypeAdapter
 
 from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
-from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
@@ -410,58 +406,6 @@ async def test_execute_search_inherits_parent_request_session_and_trace(
         )
         == "session-abc"
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("trace_header", "beside_it", "expected"),
-    [
-        ("session-abc", {}, None),
-        ("another-trace", {}, "session-abc"),
-        ("session-abc", {"litellm_caller_session_id": "conversation"}, "conversation"),
-        ("session-abc", {"litellm_caller_session_id": "session-abc"}, "session-abc"),
-    ],
-)
-async def test_execute_search_does_not_take_the_parents_trace_header_for_a_session(
-    monkeypatch: pytest.MonkeyPatch,
-    respx_mock: respx.MockRouter,
-    trace_header: str,
-    beside_it: dict[str, str],
-    expected: str | None,
-) -> None:
-    import litellm
-    from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
-    from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
-    from litellm.proxy import proxy_server
-
-    sessions: Final = asyncio.Queue[tuple[str | None, str | None]]()
-
-    class SessionLogger(CustomLogger):
-        async def async_log_success_event(
-            self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
-        ) -> None:
-            litellm_params: Final = TypeAdapter(Mapping[str, object]).validate_python(kwargs["litellm_params"])
-            sessions.put_nowait((get_sent_session_id(litellm_params), caller_session_for_accounting(kwargs)))
-
-    respx_mock.post("https://api.perplexity.ai/search").respond(json={"results": []})
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "callbacks", [SessionLogger()])
-    monkeypatch.setattr(proxy_server, "llm_router", _perplexity_router())
-    logger: Final = WebSearchInterceptionLogger(enabled_providers=["bedrock"], search_tool_name="perplexity-sonar-pro")
-
-    await logger._execute_search(
-        "what is litellm",
-        kwargs={
-            "litellm_session_id": "session-abc",
-            "metadata": {
-                "user_api_key_auth": UserAPIKeyAuth(api_key="hashed-sk-9876"),
-                "headers": {"x-litellm-trace-id": trace_header},
-                **beside_it,
-            },
-        },
-    )
-
-    assert await asyncio.wait_for(sessions.get(), timeout=10) == (expected, "session-abc")
 
 
 @pytest.mark.asyncio

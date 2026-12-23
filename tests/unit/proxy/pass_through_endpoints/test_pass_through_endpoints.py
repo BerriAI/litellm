@@ -41,7 +41,6 @@ from litellm.constants import (
     ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
     ANTHROPIC_MAX_USER_ID_LENGTH,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
-    SENT_SESSION_ID_METADATA_KEY,
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -50,7 +49,6 @@ from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils import logging_utils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.http_parsing_utils import read_request_body, safe_set_request_parsed_body
@@ -1122,6 +1120,93 @@ async def test_sync_drops_the_route_of_an_endpoint_that_left_the_config(monkeypa
         )
         assert not any(route.path == "/sync-departed" for route in marked_routes)
         assert any(route.path == "/sync-retained" for route in marked_routes)
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
+@pytest.mark.asyncio
+async def test_sync_with_a_broken_route_registers_the_others_and_drops_departed_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from starlette.routing import Route
+
+    from litellm.proxy import proxy_server
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+        LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
+    )
+
+    def endpoint(name: str) -> dict[str, object]:
+        return {"id": f"test-sync-{name}", "path": f"/sync-{name}", "target": "http://example.com"}
+
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        _registered_pass_through_routes.clear()
+        app: Final = FastAPI()
+        monkeypatch.setattr(proxy_server, "app", app)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+        await initialize_pass_through_endpoints([endpoint("departed"), endpoint("broken"), endpoint("kept")])
+
+        failures: Final = await initialize_pass_through_endpoints(
+            [
+                {**endpoint("broken"), "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}},
+                endpoint("kept"),
+                endpoint("added"),
+            ]
+        )
+
+        assert [(failure.path, type(failure.error)) for failure in failures] == [("/sync-broken", KeyError)]
+
+        served_paths: Final = frozenset(
+            route.path
+            for route in app.router.routes
+            if isinstance(route, Route) and getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+        )
+        assert served_paths == {"/sync-broken", "/sync-kept", "/sync-added"}
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
+@pytest.mark.asyncio
+async def test_sync_keeps_serving_a_broken_route_that_was_saved_without_an_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from starlette.routing import Route
+
+    from litellm.proxy import proxy_server
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+        LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
+    )
+
+    legacy: Final = {"path": "/sync-legacy", "target": "http://example.com"}
+    other: Final = {"id": "test-sync-other", "path": "/sync-other", "target": "http://example.com"}
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        _registered_pass_through_routes.clear()
+        app: Final = FastAPI()
+        monkeypatch.setattr(proxy_server, "app", app)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+        await initialize_pass_through_endpoints([dict(legacy), dict(other)])
+
+        failures: Final = await initialize_pass_through_endpoints(
+            [{**legacy, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}, dict(other)]
+        )
+
+        assert [(failure.path, type(failure.error)) for failure in failures] == [("/sync-legacy", KeyError)]
+
+        served_paths: Final = frozenset(
+            route.path
+            for route in app.router.routes
+            if isinstance(route, Route) and getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+        )
+        assert served_paths == {"/sync-legacy", "/sync-other"}
     finally:
         _registered_pass_through_routes.clear()
         _registered_pass_through_routes.update(saved_registry)
@@ -14997,37 +15082,6 @@ def test_init_kwargs_client_metadata_cannot_set_the_routing_decision_of_a_pass_t
     metadata: Final = result["litellm_params"]["metadata"]
     assert "routing_decision" not in metadata
     assert metadata["client_key"] == "kept"
-
-
-@pytest.mark.parametrize("client_metadata_key", ["litellm_metadata", "metadata"])
-@pytest.mark.parametrize(
-    ("headers", "expected"), [({}, None), ({"x-claude-code-session-id": "real-session"}, "real-session")]
-)
-def test_a_pass_through_call_reports_the_session_header_and_not_a_forged_internal_key(
-    client_metadata_key: str,
-    headers: dict[str, str],
-    expected: str | None,
-    mock_user_api_key_dict: UserAPIKeyAuth,
-) -> None:
-    raw_headers: Final = [(name.encode(), value.encode()) for name, value in headers.items()]
-    result: Final = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
-        request=Request({"type": "http", "method": "POST", "path": "/test", "headers": raw_headers, "query_string": b""}),
-        user_api_key_dict=mock_user_api_key_dict,
-        passthrough_logging_payload=PassthroughStandardLoggingPayload(url="https://test.com", request_body={}),
-        litellm_call_id="test-call-id",
-        logging_obj=LiteLLMLoggingObj(
-            model="test-model",
-            messages=[],
-            stream=False,
-            call_type="test-call-type",
-            start_time=datetime(2026, 1, 15, 12, 0, 0),
-            litellm_call_id="test-call-id",
-            function_id="test-function-id",
-        ),
-        _parsed_body={client_metadata_key: {SENT_SESSION_ID_METADATA_KEY: "forged"}},
-    )
-
-    assert get_sent_session_id(result["litellm_params"]) == expected
 
 
 @pytest.mark.asyncio
