@@ -497,6 +497,7 @@ _POSTGRES_OPERATION_BY_CALL_TYPE: Final[Mapping[str, PostgresOperation]] = Mappi
         "sync_team_access_group_membership": PostgresOperation("transaction", None),
         "latest_health_checks": PostgresOperation("select", None),
         "prefetch_auth_objects": PostgresOperation("select", "auth_objects", _AUTH_OBJECT_RELATIONS),
+        "copy_key_budgets": PostgresOperation("transaction", "LiteLLM_AppliedBudget"),
         "baseline_accounting": PostgresOperation("transaction", "LiteLLM_AutoRouterBaselineComparison"),
         "write_autorouter_turn": PostgresOperation("upsert", None),
         "team_user_spend": PostgresOperation("select", "LiteLLM_SpendLogs"),

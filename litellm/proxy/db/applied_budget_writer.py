@@ -10,6 +10,7 @@ from typing import Final, Protocol
 from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
+from litellm.proxy.db.db_span import db_span
 
 KEY_BUDGET_ID_PREFIX: Final = "applied:key:"
 COPIED_BUDGET_AUTHOR: Final = "litellm:applied-budget-copy"
@@ -74,11 +75,13 @@ def copies_applied_budgets(settings: Mapping[str, object]) -> bool:
 
 async def copy_key_budgets(transaction: _RawExecutor, tokens: Iterable[str]) -> None:
     """Runs in the transaction that charged ``tokens``, whose row locks keep two pods from copying out of order."""
-    _ = await transaction.execute_raw("SAVEPOINT applied_budgets")
+    async with db_span("copy_key_budgets", None):
+        _ = await transaction.execute_raw("SAVEPOINT applied_budgets")
     try:
         _ = await transaction.execute_raw(
             _COPY_KEY_BUDGETS_SQL, sorted(tokens), KEY_BUDGET_ID_PREFIX, COPIED_BUDGET_AUTHOR
         )
     except Exception:  # noqa: BLE001  # nothing reads the copy yet, so it must never cost the key its charge
-        _ = await transaction.execute_raw("ROLLBACK TO SAVEPOINT applied_budgets")
+        async with db_span("copy_key_budgets", None):
+            _ = await transaction.execute_raw("ROLLBACK TO SAVEPOINT applied_budgets")
         verbose_proxy_logger.exception("Could not copy key budgets to LiteLLM_AppliedBudget")
