@@ -272,15 +272,13 @@ def _subscription_credentials(request: Mapping[str, object], *, refused_by_logge
         return request
 
 
-def refuse_unusable_subscription(
-    request: Mapping[str, object], *, unavailable_credential_refused_later: bool = False
-) -> None:
+def refuse_unusable_subscription(request: Mapping[str, object]) -> None:
     from litellm.utils import unavailable_credential_error
 
     try:
         _ = _subscription_request(request)
     except (BadRequestError, AuthenticationError):
-        if unavailable_credential_refused_later and unavailable_credential_error(request) is not None:
+        if unavailable_credential_error(request) is not None:
             return
         _record_refused_target(request)
         raise

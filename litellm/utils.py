@@ -2241,11 +2241,11 @@ async def async_pre_call_deployment_hook(
     except ValueError:
         typed_call_type = None  # unknown call type
 
-    messages_call: Final = typed_call_type in (CallTypes.anthropic_messages, CallTypes.aanthropic_messages)
+    messages_call: Final = typed_call_type is CallTypes.anthropic_messages
     if messages_call:
         from litellm.messages.dispatch import refuse_unusable_subscription
 
-        refuse_unusable_subscription(kwargs, unavailable_credential_refused_later=True)
+        refuse_unusable_subscription(kwargs)
     route: Final[object] = getattr(kwargs.get("litellm_logging_obj"), "call_type", None)
     resolved: Final = resolve_deployment_tool_fields(kwargs, route)
     if isinstance(resolved, MalformedField):

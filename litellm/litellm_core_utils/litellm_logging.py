@@ -2566,11 +2566,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def record_refused_target(self, custom_llm_provider: str | None, api_base: str | None) -> None:
         self._copy_logged_provider_to_litellm_params(custom_llm_provider)
-        masked_api_base: Final = self._get_masked_api_base(api_base)
-        self.litellm_params["api_base"] = masked_api_base
-        logged_params: Final[object] = self.model_call_details.get("litellm_params")
-        if is_str_keyed_dict(logged_params) and logged_params is not self.litellm_params:
-            self.model_call_details["litellm_params"] = {**logged_params, "api_base": masked_api_base}
+        self.litellm_params["api_base"] = self._get_masked_api_base(api_base)
 
     def _pre_call(
         self,
