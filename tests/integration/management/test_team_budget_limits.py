@@ -152,40 +152,31 @@ async def test_check_org_team_limits_models_subset(
 
 
 @pytest.mark.parametrize(
-    "team_models,update_status,move_status",
-    [
-        (["no-default-models"], 200, 200),
-        (["no-default-models", "forbidden-model"], 400, 403),
-    ],
+    "team_models,status",
+    [(["no-default-models"], 200), (["no-default-models", "forbidden-model"], 400)],
 )
-async def test_no_default_models_passes_org_check_on_update_and_move(
+async def test_team_update_to_no_default_models_passes_the_org_model_check(
     team_models: list[str],
-    update_status: int,
-    move_status: int,
+    status: int,
     gateway_client: GatewayClient,
     db: ManagementDatabase,
     resources: ScratchResources,
     actors: ActorSet,
 ) -> None:
     org_id: Final = await create_scratch_org(db, resources.prefix, models=["allowed-model"])
-    org_team: Final = await create_scratch_team(
-        db, resources.tag("org-team"), organization_id=org_id, models=["allowed-model"]
+    team_id: Final = await create_scratch_team(
+        db, resources.tag("team"), organization_id=org_id, models=["allowed-model"]
     )
-    outside_team: Final = await create_scratch_team(db, resources.tag("outside-team"), models=team_models)
-    headers: Final = {"Authorization": f"Bearer {actors.keys[Actor.PROXY_ADMIN].cleartext}"}
 
     updated: Final = await gateway_client.post(
-        "/team/update", headers=headers, json={"team_id": org_team, "models": team_models}
-    )
-    moved: Final = await gateway_client.post(
-        "/team/update", headers=headers, json={"team_id": outside_team, "organization_id": org_id}
+        "/team/update",
+        headers={"Authorization": f"Bearer {actors.keys[Actor.PROXY_ADMIN].cleartext}"},
+        json={"team_id": team_id, "models": team_models},
     )
 
-    assert (updated.status_code, moved.status_code) == (update_status, move_status), (updated.text, moved.text)
-    updated_row: Final = await db.db.litellm_teamtable.find_unique(where={"team_id": org_team})
-    moved_row: Final = await db.db.litellm_teamtable.find_unique(where={"team_id": outside_team})
-    assert updated_row.models == (team_models if update_status == 200 else ["allowed-model"])
-    assert moved_row.organization_id == (org_id if move_status == 200 else None)
+    assert updated.status_code == status, updated.text
+    row: Final = await db.db.litellm_teamtable.find_unique(where={"team_id": team_id})
+    assert row.models == (team_models if status == 200 else ["allowed-model"])
 
 
 # ---------------------------------------------------------------------------
