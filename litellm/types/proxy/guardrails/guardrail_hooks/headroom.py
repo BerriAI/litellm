@@ -16,12 +16,15 @@ class HeadroomGatewayTurn:
     """A gateway turn Headroom may ask LiteLLM to call the model again for, and the round the next answer is.
 
     ``tools`` are the tools the turn was sent with, as the caller sent them and as Headroom rewrote them; a
-    re-drive may offer the model only these.
+    re-drive may offer the model only these. ``sent_tools`` are the ones the last model call had. ``is_messages_request`` says the turn was opened on an Anthropic
+    Messages request, the shape Headroom then reads every answer in.
     """
 
     turn_id: str
     round: int = 0
     tools: tuple[Mapping[str, object], ...] = ()
+    is_messages_request: bool = False
+    sent_tools: tuple[Mapping[str, object], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

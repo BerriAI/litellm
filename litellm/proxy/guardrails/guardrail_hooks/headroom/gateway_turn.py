@@ -40,6 +40,7 @@ class Rewritten:
     anthropic_beta: str | None
     stats: Mapping[str, object]
     redrive_turn_id: str | None = None
+    ccr_hashes: tuple[object, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,7 +181,13 @@ def read_answer(status_code: int, text: str, answer: object, row_key: str) -> Ga
     rows: Final = body.get(row_key) if body else None
     if body is None or not isinstance(rows, list) or not rows:
         return Unsupported(status_code)
-    return Rewritten(body, _anthropic_beta(fields.get("headers")), compression_stats(fields), _redrive_turn_id(fields))
+    return Rewritten(
+        body,
+        _anthropic_beta(fields.get("headers")),
+        compression_stats(fields),
+        _redrive_turn_id(fields),
+        tuple(as_object_list(fields.get("ccr_hashes")) or ()),
+    )
 
 
 def _redrive_turn_id(answer: Mapping[str, object]) -> str | None:

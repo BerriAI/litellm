@@ -126,7 +126,7 @@ async def test_redriven_streaming_messages_turn_keeps_streaming_and_continues_th
                         owner=guardrail.request_context_owner,
                         api_base=headroom.base_url,
                         api_key=None,
-                        gateway_turn=HeadroomGatewayTurn("turn-1", 0, (RETRIEVE_TOOL,)),
+                        gateway_turn=HeadroomGatewayTurn("turn-1", 0, (RETRIEVE_TOOL,), is_messages_request=True),
                     ),
                 )
             },
