@@ -262,6 +262,28 @@ func TestResourceLiteLLMTagRead_InlineLimitsRemovedOutsideTerraform(t *testing.T
 	}
 }
 
+func TestResourceLiteLLMTagRead_LeavesAbsentLimitsUnset(t *testing.T) {
+	for _, budgetTable := range []string{`null`, `{"budget_id":"proxy-created-budget","max_budget":null,"rpm_limit":null}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"prod":{"name":"prod","litellm_budget_table":%s}}`, budgetTable)
+		}))
+
+		d := schema.TestResourceDataRaw(t, resourceLiteLLMTag().Schema, map[string]interface{}{"name": "prod"})
+		d.SetId("prod")
+		if err := resourceLiteLLMTagRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+			t.Fatalf("read failed: %v", err)
+		}
+		srv.Close()
+
+		attrs := d.State().Attributes
+		for _, key := range []string{"max_budget", "soft_budget", "max_parallel_requests", "tpm_limit", "rpm_limit", "budget_duration"} {
+			if value, ok := attrs[key]; ok {
+				t.Errorf("budget table %s: %s in state = %q, want it unset", budgetTable, key, value)
+			}
+		}
+	}
+}
+
 func TestResourceLiteLLMTag_PlanAfterRead(t *testing.T) {
 	const configured = `{"gpt-4":{"max_budget":10.0,"budget_duration":"1d"}}`
 	for _, tc := range []struct {

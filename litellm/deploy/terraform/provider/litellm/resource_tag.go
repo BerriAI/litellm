@@ -127,6 +127,17 @@ func tagSuppressEquivalentModelMaxBudget(k, oldValue, newValue string, d *schema
 // d.Get merges state into attributes the config leaves out, so a computed
 // budget_id or model_max_budget read from the proxy must not be sent back as
 // if the config had declared it.
+func setTagLimit[T comparable](d *schema.ResourceData, key string, value *T) {
+	var zero T
+	if value == nil || *value == zero && key == "budget_duration" {
+		if _, inState := d.GetOk(key); inState {
+			d.Set(key, nil)
+		}
+		return
+	}
+	d.Set(key, *value)
+}
+
 func tagAttributeNotConfigured(d *schema.ResourceData, key string) bool {
 	raw, diags := d.GetRawConfigAt(cty.GetAttrPath(key))
 	return !diags.HasError() && raw.IsNull()
@@ -251,12 +262,12 @@ func resourceLiteLLMTagRead(d *schema.ResourceData, m interface{}) error {
 	}
 	modelMaxBudget, _ := budgetModelMaxBudgetString(bt.ModelMaxBudget)
 	d.Set("budget_id", budgetID)
-	d.Set("max_budget", bt.MaxBudget)
-	d.Set("soft_budget", bt.SoftBudget)
-	d.Set("max_parallel_requests", bt.MaxParallelRequests)
-	d.Set("tpm_limit", bt.TPMLimit)
-	d.Set("rpm_limit", bt.RPMLimit)
-	d.Set("budget_duration", bt.BudgetDuration)
+	setTagLimit(d, "max_budget", bt.MaxBudget)
+	setTagLimit(d, "soft_budget", bt.SoftBudget)
+	setTagLimit(d, "max_parallel_requests", bt.MaxParallelRequests)
+	setTagLimit(d, "tpm_limit", bt.TPMLimit)
+	setTagLimit(d, "rpm_limit", bt.RPMLimit)
+	setTagLimit(d, "budget_duration", &bt.BudgetDuration)
 	d.Set("model_max_budget", modelMaxBudget)
 
 	log.Printf("[INFO] Successfully read tag with name: %s", d.Id())
