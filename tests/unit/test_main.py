@@ -14,7 +14,7 @@ import urllib.parse
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from importlib import import_module
 from itertools import chain, product
@@ -27,6 +27,7 @@ import aiohttp
 import httpx
 import pytest
 import respx
+import time_machine
 from openai import APIError, APITimeoutError, AsyncOpenAI, OpenAI
 from openai._legacy_response import LegacyAPIResponse
 from openai.types.chat.chat_completion import ChatCompletion
@@ -3163,6 +3164,394 @@ def test_openai_responses_bridge_drops_only_a_refused_effort_under_drop_params(
     assert request_body["reasoning"] == expected_reasoning
 
 
+_PERSISTENT_REASONING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+_FUNCTION_TOOL: Final = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+
+
+@pytest.fixture
+def persistent_reasoning_routes(
+    restore_model_registry, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> tuple[respx.Route, respx.Route]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "supports_function_calling": True,
+                "supports_tool_choice": True,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+                **capability,
+            }
+            for model, capability in (
+                ("gpt-6.3-persistent", {"supports_persistent_reasoning": True}),
+                ("gpt-6.3-transient", {}),
+            )
+        },
+        persist_across_reloads=False,
+    )
+    responses_route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        content=_BRIDGED_RESPONSE_ANSWER, headers={"content-type": "application/json"}
+    )
+    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=_OPENAI_CHAT_ANSWER
+    )
+    return responses_route, chat_route
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    ("tools", "expected_tools"),
+    [
+        ({}, [{"type": "clock"}]),
+        ({"tools": [{"type": "clock"}]}, [{"type": "clock"}]),
+        (
+            {"tools": [_FUNCTION_TOOL]},
+            [
+                {"type": "function", "name": "lookup", "parameters": {"type": "object"}, "strict": None, "description": None},
+                {"type": "clock"},
+            ],
+        ),
+    ],
+)
+def test_chat_sends_persistent_reasoning_to_responses_with_one_clock_tool(
+    drop_params: bool,
+    tools: dict[str, list[dict[str, object]]],
+    expected_tools: list[dict[str, object]],
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    response: Final = litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        drop_params=drop_params,
+        api_key="fake-key",
+        **tools,
+    )
+
+    request_body: Final = json.loads(responses_route.calls[0].request.content)
+    assert request_body["reasoning"] == _PERSISTENT_REASONING
+    assert request_body["tools"] == expected_tools
+    assert not chat_route.called
+    assert response.choices[0].message.content == "hi"
+
+
+def test_chat_sends_persistent_reasoning_to_responses_on_a_custom_api_base_the_deployment_flags(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route], respx_mock: respx.MockRouter
+):
+    gateway_route: Final = respx_mock.post("https://llm-egress.example/v1/responses").respond(
+        content=_BRIDGED_RESPONSE_ANSWER, headers={"content-type": "application/json"}
+    )
+
+    litellm.completion(
+        model="openai/gpt-6.3-transient",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_base="https://llm-egress.example/v1",
+        model_info={"supports_persistent_reasoning": True},
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(gateway_route.calls[0].request.content)
+    assert request_body["reasoning"] == _PERSISTENT_REASONING
+    assert request_body["tools"] == [{"type": "clock"}]
+
+
+def test_chat_without_persistent_reasoning_adds_no_clock_tool(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="high",
+        api_key="fake-key",
+    )
+
+    assert not responses_route.called
+    assert "tools" not in json.loads(chat_route.calls[0].request.content)
+
+
+def test_chat_drops_persistent_reasoning_under_drop_params_for_a_model_without_it(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-transient",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(chat_route.calls[0].request.content)
+    assert "reasoning_effort" not in request_body
+    assert "tools" not in request_body
+    assert not responses_route.called
+
+
+def test_chat_rejects_persistent_reasoning_without_drop_params_for_a_model_without_it(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning_effort\.experimental"):
+        litellm.completion(
+            model="openai/gpt-6.3-transient",
+            messages=[{"role": "user", "content": "hello"}],
+            reasoning_effort=_PERSISTENT_REASONING,
+            api_key="fake-key",
+        )
+
+    assert not responses_route.called
+    assert not chat_route.called
+
+
+def _timing_items(items: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+    return [item for item in items if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+
+
+@pytest.mark.parametrize(
+    ("messages", "first_answer"),
+    [
+        (
+            [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"},
+                {"role": "user", "content": "and again"},
+            ],
+            {"role": "assistant"},
+        ),
+        (
+            [
+                {"role": "user", "content": "look it up"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "found it"},
+            ],
+            {"type": "function_call", "call_id": "call_1"},
+        ),
+    ],
+)
+def test_chat_continues_persistent_reasoning_with_a_fresh_deadline_before_the_first_answer(
+    messages: list[dict[str, object]],
+    first_answer: dict[str, object],
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    with time_machine.travel(datetime(2026, 12, 16, 10, 7, 30, tzinfo=timezone.utc), tick=False):
+        litellm.completion(
+            model="openai/gpt-6.3-persistent",
+            messages=messages,
+            reasoning_effort=_PERSISTENT_REASONING,
+            tools=[_FUNCTION_TOOL],
+            api_key="fake-key",
+        )
+
+    items: Final = json.loads(responses_route.calls[0].request.content)["input"]
+    deadline, reminder = _timing_items(items)
+    assert items[0]["role"] == "user"
+    assert items[1:3] == [deadline, reminder]
+    assert first_answer.items() <= items[3].items()
+    assert (deadline["type"], deadline["reason"]) == ("reasoning_deadline", "activated")
+    assert (reminder["current_time"], deadline["deadline"]) == ("2026-12-16T10:05:00Z", "2026-12-17T10:05:00Z")
+
+
+def test_chat_starts_persistent_reasoning_without_timing_items(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "system", "content": "be brief"}, {"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+    )
+
+    assert _timing_items(json.loads(responses_route.calls[0].request.content)["input"]) == []
+
+
+@pytest.mark.parametrize(
+    ("extra_body", "persistent"),
+    [({}, True), ({"extra_body": {"reasoning": None}}, False)],
+    ids=["persistent-effort", "null-extra-body-reasoning"],
+)
+def test_chat_lets_a_null_extra_body_reasoning_replace_persistent_reasoning_like_the_responses_api(
+    extra_body: dict[str, dict[str, None]],
+    persistent: bool,
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "and again"},
+        ],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+        **extra_body,
+    )
+
+    sent: Final = json.loads(responses_route.calls[0].request.content)
+    assert (sent.get("reasoning") == _PERSISTENT_REASONING) is persistent
+    assert ("tools" in sent) is persistent
+    assert bool(_timing_items(sent["input"])) is persistent
+
+
+_OPENAI_DEADLINE: Final = {
+    "type": "reasoning_deadline",
+    "id": "rd_openai",
+    "deadline": "2026-12-16T00:00:00Z",
+    "reason": "activated",
+}
+_OPENAI_REMINDER: Final = {"type": "current_time_reminder", "id": "ctr_openai", "current_time": "2026-12-15T00:00:00Z"}
+
+
+def _persistent_reply(output: Sequence[Mapping[str, object]]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "resp_persistent",
+            "object": "response",
+            "created_at": 1797299625,
+            "status": "completed",
+            "model": "gpt-6.3-persistent",
+            "output": list(output),
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+
+def test_chat_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+    answer: Final = {
+        "type": "message",
+        "id": "msg_answer",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+    }
+    responses_route.side_effect = [
+        _persistent_reply((_OPENAI_DEADLINE, _OPENAI_REMINDER, answer)),
+        _persistent_reply((answer,)),
+    ]
+    first_user: Final = {"role": "user", "content": "hello"}
+    request: Final = partial(
+        litellm.completion,
+        model="openai/gpt-6.3-persistent",
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+    )
+
+    first: Final = request(messages=[first_user])
+    request(messages=[first_user, first.choices[0].message.model_dump(), {"role": "user", "content": "and again"}])
+
+    items: Final = json.loads(responses_route.calls[1].request.content)["input"]
+    assert items[1:3] == [_OPENAI_DEADLINE, _OPENAI_REMINDER]
+    assert _timing_items(items) == [_OPENAI_DEADLINE, _OPENAI_REMINDER]
+
+
+def test_chat_leaves_the_timing_items_out_when_the_next_turn_is_not_persistent(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+    answer: Final = {
+        "type": "message",
+        "id": "msg_answer",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "hi"}],
+    }
+    responses_route.side_effect = [
+        _persistent_reply((_OPENAI_DEADLINE, _OPENAI_REMINDER, answer)),
+        _persistent_reply((answer,)),
+    ]
+    first_user: Final = {"role": "user", "content": "hello"}
+    first: Final = litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[first_user],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+    )
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[first_user, first.choices[0].message.model_dump(), {"role": "user", "content": "and again"}],
+        reasoning_effort="high",
+        tools=[_FUNCTION_TOOL],
+        api_key="fake-key",
+    )
+
+    assert not chat_route.called
+    request_body: Final = json.loads(responses_route.calls[1].request.content)
+    assert _timing_items(request_body["input"]) == []
+    assert {"type": "clock"} not in request_body["tools"]
+
+
+def test_chat_keeps_tool_choice_required_on_the_callers_tools_when_it_adds_the_clock(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "user", "content": "look it up"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        tools=[_FUNCTION_TOOL],
+        tool_choice="required",
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(responses_route.calls[0].request.content)
+    assert request_body["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "lookup"}],
+    }
+    assert {"type": "clock"} in request_body["tools"]
+
+
+def test_chat_sends_a_deadline_it_cannot_read_unchanged_without_timing_items(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+    reasoning: Final = {"experimental": {"persistent": {"deadline": "99999999999h"}}}
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "and again"},
+        ],
+        reasoning_effort=reasoning,
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(responses_route.calls[0].request.content)
+    assert request_body["reasoning"] == reasoning
+    assert _timing_items(request_body["input"]) == []
+
+
 def test_openai_responses_bridge_drops_a_reasoning_effort_dict_for_a_model_without_reasoning(
     openai_responses_route: respx.Route,
 ):
@@ -4911,6 +5300,11 @@ def test_non_openai_responses_bridge_sends_the_whole_reasoning_effort_dict_with_
         ),
         ("xai", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low"}),
         ("fireworks_ai", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low"}),
+        (
+            "litellm_proxy",
+            {"effort": "low", "experimental": {"persistent": {"deadline": "24h"}}},
+            {"effort": "low", "experimental": {"persistent": {"deadline": "24h"}}},
+        ),
     ],
 )
 @pytest.mark.parametrize("summary", [{}, {"summary": "auto"}])

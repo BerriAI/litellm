@@ -731,6 +731,11 @@ def _bounded_requested_model_label(requested_model: object, router_originated: b
 _PAYLOADLESS_SUCCESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
     (
         "_arealtime",
+        "acreate_realtime_client_secret",
+        "acreate_realtime_transcription_session",
+        "arealtime_calls",
+        "acreate_realtime_translation_client_secret",
+        "arealtime_translation_calls",
         "aget_interaction",
         "adelete_interaction",
         "acancel_interaction",
@@ -2436,13 +2441,20 @@ class PrometheusLogger(CustomLogger):
         prompt_details: Final = usage_object.get("prompt_tokens_details") or {}
         completion_details: Final = usage_object.get("completion_tokens_details") or {}
 
-        cache_creation_detail_tokens: Final = PrometheusLogger._resolve_cache_write_tokens(prompt_details)
+        is_response_cache_hit: Final = standard_logging_payload.get("cache_hit") is True
+        cache_creation_detail_tokens: Final = (
+            None if is_response_cache_hit else PrometheusLogger._resolve_cache_write_tokens(prompt_details)
+        )
 
         detail_metrics: Final[list[tuple[_MetricLike[PrometheusCounter], DEFINED_PROMETHEUS_METRICS, object]]] = [
             (
                 self.litellm_input_cached_tokens_metric,
                 "litellm_input_cached_tokens_metric",
-                (prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else None),
+                (
+                    prompt_details.get("cached_tokens")
+                    if isinstance(prompt_details, dict) and not is_response_cache_hit
+                    else None
+                ),
             ),
             (
                 self.litellm_input_cache_creation_tokens_metric,
@@ -2575,6 +2587,7 @@ class PrometheusLogger(CustomLogger):
                     label_context=label_context,
                     amount=float(total_tokens),
                 )
+            return
         else:
             # cache_hit is False - increment cache misses counter
             PrometheusLogger._inc_labeled_counter(
@@ -2585,7 +2598,6 @@ class PrometheusLogger(CustomLogger):
                 label_context=label_context,
             )
 
-        # Provider prompt caching metrics are independent of LiteLLM cache_hit.
         usage_obj: Final = (standard_logging_payload.get("metadata", {}) or {}).get("usage_object")
         if isinstance(usage_obj, dict):
             (

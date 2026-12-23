@@ -1811,9 +1811,10 @@ def _silent_kwargs(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutabl
     """`_get_silent_experiment_kwargs`."""
     from litellm.litellm_core_utils.core_helpers import (
         safe_deep_copy,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+        with_parent_otel_span_hidden,
     )
 
-    silent: Final = safe_deep_copy(dict(kwargs))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    silent: Final = safe_deep_copy(with_parent_otel_span_hidden(kwargs))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     original_metadata: Final = kwargs.get("metadata")
     if original_metadata is not None and silent.get("metadata") is original_metadata:  # pyright: ignore[reportUnknownMemberType]  # litellm's untyped helpers and request values
         silent["metadata"] = dict(original_metadata)  # pyright: ignore[reportArgumentType, reportCallIssue]  # the request's metadata dict
