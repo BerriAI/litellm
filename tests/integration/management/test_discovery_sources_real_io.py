@@ -1,7 +1,9 @@
 import asyncio
 from collections.abc import Iterator
 from dataclasses import replace
-from typing import Final
+from datetime import datetime
+from typing import Final, Literal
+from uuid import uuid4
 
 import psycopg
 import pytest
@@ -10,13 +12,14 @@ import litellm
 
 from litellm.proxy.agent_discovery.contracts import DiscoverySource
 from litellm.proxy.agent_discovery.database import Store
-from litellm.proxy.agent_discovery.health import health
+from litellm.proxy.agent_discovery.health import DiscoverySourceHealth, health
 from litellm.proxy.agent_discovery.records import Conflict, Unavailable
 from litellm.proxy.agent_discovery.sources import DiscoverySourceEdit, create, edit, stop, sync
 from tests.integration.management._discovery import (
     credential,
     no_credential,
     AWS,
+    WEST,
     age,
     isolated_store,
     saved,
@@ -28,6 +31,21 @@ pytestmark: Final = pytest.mark.asyncio
 @pytest.fixture
 def store() -> Iterator[Store]:
     yield from isolated_store()
+
+
+async def listed_source(store: Store) -> DiscoverySourceHealth:
+    async with store.transaction(read=True) as tx:
+        (source,) = health(tx).sources
+    return source
+
+
+def start_scan(store: Store) -> None:
+    with psycopg.connect(store.connection()[0]) as db:
+        db.execute(
+            """UPDATE "LiteLLM_ResourceDiscoverySource"
+            SET scan_id=%s,expires=now()+interval '1 minute',attempted=due""",
+            (uuid4(),),
+        )
 
 
 async def test_vanished_lock_holder_cannot_block_stop(store: Store) -> None:
@@ -134,3 +152,64 @@ async def test_one_foundry_project_cannot_have_two_sources_that_differ_in_case(
     with pytest.raises(Conflict) as refused:
         await create(store, project.model_copy(update={"name": "two", "project": "billing"}))
     assert refused.value.code == "duplicate_source"
+
+
+async def test_name_cannot_be_reused_by_a_source_elsewhere(store: Store) -> None:
+    await create(store, AWS)
+    with pytest.raises(Conflict) as refused:
+        await create(store, WEST.model_copy(update={"name": AWS.name}))
+    assert refused.value.code == "duplicate_source"
+
+
+async def test_edit_of_an_outdated_revision_changes_nothing(store: Store) -> None:
+    source: Final = await create(store, AWS)
+    renamed: Final = await edit(store, source.source_id, DiscoverySourceEdit(revision=1, name="renamed"))
+    with pytest.raises(Conflict) as refused:
+        await edit(store, source.source_id, DiscoverySourceEdit(revision=1, state="paused"))
+    assert refused.value.code == "source_changed"
+    assert await listed_source(store) == renamed
+
+
+async def test_stop_cancels_a_running_scan(store: Store) -> None:
+    await create(store, AWS)
+    start_scan(store)
+    assert (await listed_source(store)).scanning
+    await stop(store, True, "operator")
+    stopped: Final = await listed_source(store)
+    assert (stopped.scanning, stopped.result) == (False, "cancelled")
+
+
+@pytest.mark.parametrize(
+    ("patch", "result"),
+    (
+        (DiscoverySourceEdit(revision=1, state="paused"), "cancelled"),
+        (DiscoverySourceEdit(revision=1, credential_name="rotated"), None),
+    ),
+)
+async def test_edit_of_state_or_credential_ends_a_running_scan(
+    store: Store, monkeypatch: pytest.MonkeyPatch, patch: DiscoverySourceEdit, result: Literal["cancelled"] | None
+) -> None:
+    monkeypatch.setattr(litellm, "credential_list", [credential("qa"), credential("rotated")])
+    source: Final = await create(store, AWS)
+    start_scan(store)
+    assert (await listed_source(store)).scanning
+    edited: Final = await edit(store, source.source_id, patch)
+    assert (edited.scanning, edited.result) == (False, result)
+
+
+async def test_new_credential_clears_what_the_old_one_found(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "credential_list", [credential("qa"), credential("rotated")])
+    source: Final = await create(store, AWS)
+    with psycopg.connect(store.connection()[0]) as db:
+        db.execute("""UPDATE "LiteLLM_ResourceDiscoverySource" SET result='failed',error='denied'""")
+    edited: Final = await edit(store, source.source_id, DiscoverySourceEdit(revision=1, credential_name="rotated"))
+    assert (edited.result, edited.error) == (None, None)
+
+
+async def test_resume_makes_a_waiting_source_due_at_once(store: Store) -> None:
+    await create(store, AWS)
+    age(store, -3600)  # not due for another hour
+    await stop(store, True, "operator")
+    resumed: Final = await stop(store, False, "operator")
+    assert resumed.resumed_at
+    assert (await listed_source(store)).eligible == datetime.fromisoformat(resumed.resumed_at)
