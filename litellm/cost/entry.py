@@ -215,7 +215,12 @@ def _cost_request(
         explicit_tier
         if explicit_tier is not None
         else resolve_billable_service_tier(
-            requested=optional_params.get("service_tier") if optional_params is not None else None,
+            requested=(
+                optional_params.get("service_tier")
+                if optional_params is not None
+                and getattr(litellm_logging_obj, "service_tier_dropped_before_sending", False) is not True
+                else None
+            ),
             served=served_service_tier(completion_response, cost_per_token_usage_object),
         )
     )

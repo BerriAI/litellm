@@ -28,6 +28,7 @@ from collections.abc import (
     Coroutine,
     Generator,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     Sequence,
@@ -141,6 +142,7 @@ from litellm.litellm_core_utils.token_counter import (
     offload_token_count,
     sends_function_tools,
 )
+from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     HUGGING_FACE_SOURCE,
     KimiK3Encodings,
@@ -397,6 +399,7 @@ from litellm.constants import (
     DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL,
     DEFAULT_MAX_LRU_CACHE_SIZE,
     DEFAULT_MODEL_CREATED_AT_TIME,
+    JWT_SESSION_KEY_PREFIX,
     LITELLM_PROXY_ADMIN_NAME,
     LITELLM_PROXY_BUDGET_NAME,
     MONTHLY_SPEND_REPORT_JOB_ID,
@@ -652,7 +655,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
 from litellm.proxy.common_utils.load_config_utils import BucketReadErrorLog, get_config_from_bucket
-from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse, rendered_model_response
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
     CallerAliases,
@@ -3977,6 +3980,8 @@ async def _stored_budget_limits(entity_type: Litellm_EntityType, entity_id: str)
     """Read only: caching the row here could race a delete and put a just-deleted key back into the auth cache."""
     if prisma_client is None:
         return None
+    if entity_type == Litellm_EntityType.KEY and entity_id.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
+        return None
     absent_key: Final = budget_windows_absent_cache_key(entity_type.value, entity_id)
     if _budget_windows_absent_marker(absent_key) is True:
         return None
@@ -5676,6 +5681,7 @@ _GENERAL_SETTINGS_READ_AT_STARTUP: Final = frozenset(
         "disable_prisma_schema_update",
         "disable_reset_budget",
         "enable_health_check_routing",
+        "enable_jwt_auth",
         "fail_startup_on_invalid_guardrail",
         "health_check_concurrency",
         "health_check_details",
@@ -5758,8 +5764,19 @@ def _db_sync_registers_callback_change(previous: object, current: object) -> boo
     )
 
 
+def _upload_turns_jwt_auth_off(key: str, uploaded: object) -> bool:
+    """
+    Turning JWT auth on waits for the restart that loads litellm_jwtauth, turning it off must not wait.
+
+    Without a master key the flag is all that keeps the proxy out of no-auth mode, so it stays as started.
+    """
+    return key == "enable_jwt_auth" and not uploaded and master_key is not None
+
+
 def _change_applies_live(section: str, key: str, previous: object, current: object, *, callbacks_synced: bool) -> bool:
     if _setting_reloads(section, key):
+        return True
+    if section == "general_settings" and _upload_turns_jwt_auth_off(key, current):
         return True
     return (
         callbacks_synced
@@ -6484,6 +6501,7 @@ class ProxyConfig:
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
         self._bucket_config_at_start: Mapping[str, object] | None = None
+        self._jwt_auth_off_until_restart: bool = False
         self._bucket_config_unresolved: frozenset[str] = frozenset()
         self._litellm_setting_defaults: Final = MappingProxyType(
             {key: _litellm_attribute(key) for key in _LIVE_LITELLM_DB_OVERRIDES}
@@ -9600,9 +9618,25 @@ class ProxyConfig:
         running: Final = _str_keyed(at_start.get("general_settings")) or {}
         in_use: Final = {
             **{key: value for key, value in uploaded.items() if _setting_reloads("general_settings", key)},
-            **{key: value for key, value in running.items() if not _setting_reloads("general_settings", key)},
+            **{
+                key: value
+                for key, value in running.items()
+                if not _setting_reloads("general_settings", key)
+                and not self._jwt_auth_stays_off(key, uploaded.get(key))
+            },
         }
         return {**content, "general_settings": in_use} if in_use or "general_settings" in content else content
+
+    def _jwt_auth_stays_off(self, key: str, uploaded: object) -> bool:
+        """
+        An upload that turned JWT auth off keeps it off until a restart.
+
+        Turning it back on has to wait like any other upload that turns it on, or it would
+        return with the litellm_jwtauth restrictions the proxy started with.
+        """
+        return key == "enable_jwt_auth" and (
+            self._jwt_auth_off_until_restart or _upload_turns_jwt_auth_off(key, uploaded)
+        )
 
     def _warn_once_about_unreadable_bucket_config(self, location: str, reason: str) -> None:
         if reason == self._bucket_config_unreadable_reason:
@@ -9793,9 +9827,20 @@ class ProxyConfig:
         changed_since_accepted: Final = frozenset(
             bucket_config_keys_needing_restart(self._bucket_config_accepted, content, callbacks_synced=callbacks_synced)
         )
+        uploaded_jwt_auth: Final = (_str_keyed(content.get("general_settings")) or {}).get("enable_jwt_auth")
+        turned_off_earlier: Final = self._jwt_auth_off_until_restart
+        self._jwt_auth_off_until_restart = turned_off_earlier or (
+            bool(
+                (_str_keyed((self._bucket_config_at_start or {}).get("general_settings")) or {}).get("enable_jwt_auth")
+            )
+            and _upload_turns_jwt_auth_off("enable_jwt_auth", uploaded_jwt_auth)
+        )
         needing_restart: Final = changed_since_accepted.intersection(
-            bucket_config_keys_needing_restart(
-                self._bucket_config_at_start or MappingProxyType({}), content, callbacks_synced=callbacks_synced
+            (
+                *bucket_config_keys_needing_restart(
+                    self._bucket_config_at_start or MappingProxyType({}), content, callbacks_synced=callbacks_synced
+                ),
+                *(("general_settings.enable_jwt_auth",) if turned_off_earlier and uploaded_jwt_auth else ()),
             )
         )
         if needing_restart:
@@ -15114,7 +15159,7 @@ async def embeddings(
             version=version,
         )
 
-        return response
+        return rendered_model_response(response, fastapi_response)
     except Exception as e:
         raise await base_llm_response_processor.handle_llm_api_exception(
             e=_embedding_block_exception(e) if isinstance(e, ModifyResponseException) else e,
@@ -17880,7 +17925,8 @@ async def _count_request_tokens(
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
-            falls_back_to_estimate=is_bedrock_mantle_deployment(count_litellm_params),
+            falls_back_to_estimate=isinstance(provider_counter, BedrockTokenCounter)
+            and is_bedrock_mantle_deployment(count_litellm_params),
         )
     )
     if isinstance(ladder, TokenCountResponse):
@@ -18224,6 +18270,14 @@ async def non_admin_all_models(
     return unique_models
 
 
+def _ids_and_owning_teams(deployments: Iterable[DeploymentTypedDict]) -> Iterator[tuple[str, str | None]]:
+    for deployment in deployments:
+        model_id: object = deployment.get("model_info", {}).get("id")
+        owning_team: object = deployment.get("model_info", {}).get("team_id")
+        if isinstance(model_id, str):
+            yield model_id, owning_team if isinstance(owning_team, str) else None
+
+
 def _add_team_models_to_all_models(
     team_db_objects_typed: list[LiteLLM_TeamTable],
     llm_router: Router,
@@ -18234,32 +18288,29 @@ def _add_team_models_to_all_models(
     team_models: Final[dict[str, set[str]]] = {}
     registry: Final = llm_router.registry()
     proxy_model_list: Final = registry.names()
+    deployed_model_names: Final = frozenset(proxy_model_list)
     model_access_groups: Final = registry.access_groups()
+    any_team_reaches_every_model: Final = any(
+        not team.models or SpecialModelNames.all_proxy_models.value in team.models for team in team_db_objects_typed
+    )
+    deployment_ids_and_owning_teams: Final = tuple(
+        _ids_and_owning_teams((registry.deployments() or ()) if any_team_reaches_every_model else ())
+    )
 
     for team_object in team_db_objects_typed:
         if (
             not team_object.models  # None or empty list = all model access
             or SpecialModelNames.all_proxy_models.value in team_object.models
         ):
-            model_list = registry.deployments()
-            if model_list is not None:
-                for model in model_list:
-                    model_id = model.get("model_info", {}).get("id", None)
-                    if model_id is None:
-                        continue
-                    # if team model id set, check if team id in user_teams
-                    team_model_id = model.get("model_info", {}).get("team_id", None)
-                    can_add_model = False
-                    if team_model_id is None or team_model_id in team_object.team_id:
-                        can_add_model = True
-
-                    if can_add_model:
-                        team_models.setdefault(model_id, set()).add(team_object.team_id)
+            for model_id, team_model_id in deployment_ids_and_owning_teams:
+                if team_model_id is None or team_model_id in team_object.team_id:
+                    team_models.setdefault(model_id, set()).add(team_object.team_id)
         else:
             resolved_model_names = get_team_models(
                 team_models=team_object.models,
                 proxy_model_list=proxy_model_list,
                 model_access_groups=model_access_groups,
+                deployed_model_names=deployed_model_names,
             )
             for model_name in resolved_model_names:
                 _models = registry.deployments(model_name=model_name, team_id=team_object.team_id)
@@ -19161,6 +19212,28 @@ def _matches_model_info_filters(
     return wildcard_only is not True or "*" in str(model.get("model_name") or "")
 
 
+def _listing_reads_enriched_fields(team_id: str | None, sort_by: str | None) -> bool:
+    return bool(team_id is not None and team_id.strip()) or sort_by == "costs"
+
+
+async def _with_page_enriched(
+    rows: Sequence[dict[str, object]],  # mutable-ok: enrichment and the response own these rows
+    unenriched_rows: Sequence[object],
+    page: int,
+    size: int,
+    enriched: Callable[[dict[str, object]], dict[str, object]],  # mutable-ok: as above
+) -> Sequence[dict[str, object]]:  # mutable-ok: as above
+    page_start: Final = (page - 1) * size
+    unenriched_ids: Final = frozenset(map(id, unenriched_rows))
+    positions: Final = tuple(
+        index for index in range(page_start, min(page_start + size, len(rows))) if id(rows[index]) in unenriched_ids
+    )
+    enriched_by_position: Final = dict(
+        zip(positions, await enrich_model_info_rows([rows[index] for index in positions], enriched), strict=True)
+    )
+    return [enriched_by_position.get(index, row) for index, row in enumerate(rows)]
+
+
 def _paginate_models_response(
     all_models: Sequence[Mapping[str, object]],
     page: int,
@@ -19695,14 +19768,14 @@ async def model_info_v2(
 
     # Fill in model info based on config.yaml and litellm model_prices_and_context_window.json
     # This must happen before teamId filtering so that direct_access and access_via_team_ids are populated
-    all_models = await enrich_model_info_rows(
-        all_models,
-        partial(
-            _enrich_model_info_with_litellm_data,
-            debug=debug if debug is not None else False,
-            llm_router=llm_router,
-        ),
+    enriched: Final = partial(
+        _enrich_model_info_with_litellm_data, debug=debug if debug is not None else False, llm_router=llm_router
     )
+    # Enrichment only adds cost-map and discovered fields, which nothing below reads except the
+    # teamId filter and the costs sort, so every other request enriches just the page it returns.
+    unenriched_rows: Final = () if _listing_reads_enriched_fields(teamId, sortBy) else tuple(all_models)
+    if not unenriched_rows:
+        all_models = await enrich_model_info_rows(all_models, enriched)
 
     # Apply teamId filter if provided
     if teamId is not None and teamId.strip():
@@ -19735,7 +19808,7 @@ async def model_info_v2(
             sort_order=sortOrder or "asc",
         )
 
-    verbose_proxy_logger.debug("all_models: %s", all_models)
+    verbose_proxy_logger.debug("all_models count: %s", len(all_models))
 
     # Append A2A agents to models list
     from litellm.proxy.agent_endpoints.model_list_helpers import (
@@ -19759,7 +19832,10 @@ async def model_info_v2(
     search_total_count = len(all_models)
 
     # Translate `model_name` to the public name for team-scoped rows.
-    all_models = [_translate_model_name_for_response(m) for m in all_models]
+    all_models = [
+        _translate_model_name_for_response(m)
+        for m in await _with_page_enriched(all_models, unenriched_rows, page, size, enriched)
+    ]
 
     if use_stored_params is True and isinstance(modelId, str):
         return _paginate_models_response(
@@ -21820,7 +21896,7 @@ async def onboarding(invite_link: str, request: Request):
         master_key,
         algorithm="HS256",
     )
-    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(user_obj.user_role)
 
     returned_ui_token_object: Final = ReturnedUITokenObject(
         user_id=user_obj.user_id,
@@ -21932,7 +22008,7 @@ async def _generate_onboarding_ui_session_token(user_obj: _UserTableRow) -> str:
 
     from litellm.types.proxy.ui_sso import ReturnedUITokenObject
 
-    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(user_obj.user_role)
     returned_ui_token_object: Final = ReturnedUITokenObject(
         user_id=user_obj.user_id,
         key=key,
@@ -22786,6 +22862,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "disable_auto_add_proxy_admin_to_teams": "Boolean",
         "apply_user_budget_to_team_keys": "Boolean",
         "agent_access_default_deny": "Boolean",
+        "enable_change_requests": "Boolean",
         "user_api_key_cache_max_size": "Integer",
         "transcribe_media_buckets": "List",
     }

@@ -3,7 +3,7 @@ import asyncio
 import json
 import os
 import queue
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -3447,9 +3447,10 @@ async def test_gateway_initialize_asks_again_after_an_upstream_rate_limited_one_
 class _UpstreamSlowToLetGo:
     """Opens a session, never lists its tools, and holds the request closing the session until released."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_listing: Callable[[], None]) -> None:
         self.listing: Final = asyncio.Event()
         self.released: Final = asyncio.Event()
+        self._on_listing: Final = on_listing
 
     async def __call__(self, request: httpx2.Request) -> httpx2.Response:
         if request.method == "DELETE":
@@ -3462,6 +3463,7 @@ class _UpstreamSlowToLetGo:
             return httpx2.Response(202)
         if payload["method"] != "initialize":
             self.listing.set()
+            self._on_listing()
             await asyncio.Event().wait()
         return httpx2.Response(
             200,
@@ -3482,14 +3484,19 @@ class _UpstreamSlowToLetGo:
 async def test_gateway_initialize_returns_at_the_listing_deadline_while_the_upstream_is_slow_to_let_go(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    upstream: Final = _UpstreamSlowToLetGo()
+    listing_deadline: Final = 3600.0
+    loop: Final = asyncio.get_running_loop()
+    loop_time: Final = loop.time
+    upstream: Final = _UpstreamSlowToLetGo(
+        on_listing=lambda: monkeypatch.setattr(loop, "time", lambda: loop_time() + listing_deadline)
+    )
     forwards_caller_authorization: Final = plain_server().model_copy(
         update={"auth_type": MCPAuth.none, "extra_headers": ["authorization"]}
     )
     manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
     manager.config_mcp_servers = {forwards_caller_authorization.server_id: forwards_caller_authorization}
     install_profile_manager(monkeypatch, manager)
-    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.MCP_HEALTH_CHECK_TIMEOUT", 0.01)
+    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.MCP_HEALTH_CHECK_TIMEOUT", listing_deadline)
 
     initialize: Final = asyncio.create_task(_gateway_initialize_instructions_forwarding(_bearer("caller-credential")))
     await asyncio.wait_for(upstream.listing.wait(), timeout=5)
