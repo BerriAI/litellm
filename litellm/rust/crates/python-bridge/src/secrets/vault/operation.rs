@@ -126,7 +126,7 @@ pub(crate) async fn rotate(
         .as_deref()
         .map(str::trim)
         .filter(|key| !key.is_empty())
-        .unwrap_or("key");
+        .unwrap_or(&client.config().data_key);
     let actual = verification_value(parsed, data_key).map_err(|failure| {
         Failure::from(failure).during(FailureStage::Replacement(new_name.to_owned()))
     })?;

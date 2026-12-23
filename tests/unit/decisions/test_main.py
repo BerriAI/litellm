@@ -818,6 +818,64 @@ async def test_litellm_proxy_calls_pass_on_only_the_callers_own_drop_params(
 
 
 @pytest.mark.asyncio
+async def test_litellm_proxy_systemone_leaves_a_null_where_drop_params_dropped_an_image(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://proxy.example/v1/systemone").respond(json=_RESPONSE)
+
+    await litellm.asystemone(
+        model="litellm_proxy/gemini/gemini-decision-1",
+        state="review",
+        questions=_QUESTIONS,
+        images=[None, _PNG_DATA_URL, "not-an-image-url", _GIF_DATA_URL, {}],
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        drop_params=True,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["images"] == [None, _PNG_DATA_URL, None, _GIF_DATA_URL, None]
+    assert sent["drop_params"] is True
+
+
+@pytest.mark.asyncio
+async def test_litellm_proxy_decisions_leave_an_empty_image_where_drop_params_dropped_one(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://proxy.example/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+
+    await litellm.adecisions(
+        model="litellm_proxy/gemini/gemini-decision-1",
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": "not-an-image-url"},
+                    {"type": "input_text", "text": "compare"},
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                ],
+            },
+            {"role": "user", "content": [{"type": "input_image", "image_url": "not-an-image-url"}]},
+        ],
+        questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        api_base="https://proxy.example/v1",
+        api_key="proxy-key",
+        drop_params=True,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert [message["content"] for message in sent["input"]] == [
+        [
+            {"type": "input_text", "text": "compare"},
+            {"type": "input_image", "image_url": ""},
+            {"type": "input_image", "image_url": _PNG_DATA_URL},
+            {"type": "input_image", "image_url": ""},
+        ]
+    ]
+    assert sent["drop_params"] is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("api", "request_kwargs", "proxy_response"),
     [
@@ -2374,6 +2432,73 @@ def test_openai_decisions_use_the_same_settings_as_other_openai_calls(
 
     assert route.call_count == 1
     assert route.calls[0].request.headers["authorization"] == authorization
+
+
+@pytest.mark.asyncio
+async def test_input_images_reach_typesafe_as_assets_and_a_repeated_image_is_sent_once(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+
+    await litellm.adecisions(
+        model="typesafe/jev-1.13",
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                    {"type": "input_text", "text": "and again"},
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                ],
+            }
+        ],
+        questions=[
+            {"type": "predicate", "name": "is_defect", "instructions": "Is litellm_image_1 a defect?"},
+            {
+                "type": "choice",
+                "name": "sentiment",
+                "instructions": "Tone?",
+                "choices": [{"value": "positive"}, {"value": "negative"}],
+            },
+        ],
+        extra_headers={"TypeSafe-Danger-Zone-Images": "true"},
+        api_key="caller-key",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    png: Final = {"type": "image", "format": "png", "data_base64": "AA=="}
+    assert sent["assets"] == {"litellm_image_1": png}
+    assert sent["state"] == "litellm_image_1\n\nand again\n\nlitellm_image_1"
+
+
+@pytest.mark.asyncio
+async def test_an_input_image_is_named_once_in_the_state_when_the_caller_text_holds_a_position_name(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+    text: Final = "The export was saved as litellm_image_1"
+
+    await litellm.adecisions(
+        model="typesafe/jev-1.13",
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": text},
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                ],
+            }
+        ],
+        questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        extra_headers={"TypeSafe-Danger-Zone-Images": "true"},
+        api_key="caller-key",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    (image_name,) = sent["assets"]
+    assert sent["assets"][image_name] == {"type": "image", "format": "png", "data_base64": "AA=="}
+    assert sent["state"] == f"{text}\n\n{image_name}"
+    assert sent["state"].count(image_name) == 1, sent["state"]
 
 
 @pytest.mark.asyncio
