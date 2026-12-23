@@ -8,6 +8,7 @@ from typing import Final
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually, gateway_from_environment
+from integration._support.mcp import McpCaller, mcp_peer, register_mcp, tool_names
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue
@@ -65,6 +66,11 @@ def _new_spans_mentioning(intake: Wire, marker: str) -> tuple[Mapping[str, JsonV
     return tuple(span for span in spans if marker in json.dumps(span["meta"]["input"]))
 
 
+def _new_spans_in_trace(intake: Wire, trace_id: str) -> tuple[Mapping[str, JsonValue], ...]:
+    spans: Final = chain.from_iterable(map(_spans, intake.drain()))
+    return tuple(span for span in spans if span["trace_id"] == trace_id)
+
+
 @pytest.mark.parametrize(
     ("path", "headers", "body", "expected"),
     [
@@ -117,3 +123,28 @@ def test_llm_obs_spans_carry_the_callers_session_id_and_only_that(
         assert response.status_code == 200, response.text
         spans: Final = eventually(lambda: _new_spans_mentioning(intake, marker), lambda found: len(found) == 1, 40)
     assert [span.get("session_id", "absent") for span in spans] == [session if expected else "absent"]
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"x-claude-code-session-id": "{sent}"}, "{sent}"),
+        ({"x-litellm-trace-id": "{sent}"}, "absent"),
+        ({"x-litellm-trace-id": "{sent}", "x-litellm-session-id": "conversation-{sent}"}, "conversation-{sent}"),
+    ],
+    ids=["session", "trace", "session-beside-a-trace"],
+)
+def test_an_mcp_tool_call_span_carries_the_callers_session_id_and_never_a_trace_id(
+    proxy: Gateway, intake: Wire, headers: Mapping[str, str], expected: str
+) -> None:
+    sent: Final = str(uuid.uuid4())
+    with mcp_peer() as peer, proxy.scenario() as scenario:
+        server_id: Final = register_mcp(scenario, peer, "dd" + uuid.uuid4().hex[:8])
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+        add: Final = tool_names(proxy, key, server_id)["add"]
+        caller: Final = McpCaller(
+            proxy, key, "mcp", headers={name: value.format(sent=sent) for name, value in headers.items()}
+        )
+        assert caller.call(add, {"a": 2, "b": 3}, server_id).ok
+        spans: Final = eventually(lambda: _new_spans_in_trace(intake, sent), lambda found: len(found) == 1, 40)
+    assert [span.get("session_id", "absent") for span in spans] == [expected.format(sent=sent)]

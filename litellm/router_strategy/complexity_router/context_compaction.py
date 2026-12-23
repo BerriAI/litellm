@@ -18,8 +18,8 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     initialize_standard_callback_dynamic_params,
 )
 from litellm.litellm_core_utils.internal_call_metadata import (
+    caller_session_kwargs,
     minted_session_marker,
-    parent_session_kwargs,
     sanitized_forwardable_call_metadata,
 )
 from litellm.litellm_core_utils.redact_messages import (
@@ -488,7 +488,7 @@ async def _compact_to_fit(
                     }
                 )
             ),
-            **parent_session_kwargs(payload),
+            **caller_session_kwargs(payload),
         }
     )
     compactor, provider = await _compactor_model(ctx, state, request)

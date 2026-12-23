@@ -1,8 +1,13 @@
 from collections.abc import Callable
+from typing import Final
 
 import pytest
 
-from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
+from litellm.constants import (
+    CALLER_SESSION_ID_METADATA_KEY,
+    PREVIOUS_RESPONSE_IDS_METADATA_KEY,
+    SESSION_ID_GENERATED_METADATA_KEY,
+)
 from litellm.litellm_core_utils.provider_affinity import (
     add_provider_affinity_header,
     get_caller_session_id,
@@ -32,6 +37,39 @@ def test_get_stable_session_id_does_not_use_trace_id():
         )
         is None
     )
+
+
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(("session", "expected"), [("trace", None), ("conversation", "conversation")])
+def test_a_call_made_for_a_request_does_not_take_its_trace_id_header_as_the_session(
+    metadata_key: str, session: str, expected: str | None
+) -> None:
+    child_call: Final = {"litellm_session_id": session, metadata_key: {"headers": {"X-LiteLLM-Trace-Id": "trace"}}}
+
+    assert get_caller_session_id(child_call) == expected
+
+
+@pytest.mark.parametrize(
+    ("previous_ids", "request_session", "expected"),
+    [
+        (["resp-1"], None, None),
+        (["resp-1"], "this-turn", "this-turn"),
+        ([], None, "stamped"),
+    ],
+    ids=["follow-up-without-a-session", "follow-up-with-its-own-session", "first-turn"],
+)
+def test_a_follow_up_does_not_take_the_session_of_the_first_turn(
+    previous_ids: list[str], request_session: str | None, expected: str | None
+) -> None:
+    litellm_params: Final = {
+        "litellm_session_id": request_session,
+        "litellm_metadata": {
+            CALLER_SESSION_ID_METADATA_KEY: "stamped",
+            PREVIOUS_RESPONSE_IDS_METADATA_KEY: previous_ids,
+        },
+    }
+
+    assert get_caller_session_id(litellm_params) == expected
 
 
 @pytest.mark.parametrize("resolve", [get_stable_session_id, get_caller_session_id])

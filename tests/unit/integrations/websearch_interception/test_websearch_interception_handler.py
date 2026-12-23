@@ -19,6 +19,8 @@ from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
 from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_openai
+from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
@@ -406,6 +408,37 @@ async def test_execute_search_inherits_parent_request_session_and_trace(
         )
         == "session-abc"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parent_kwargs",
+    [
+        {
+            "litellm_session_id": "trace-abc",
+            "litellm_trace_id": "trace-abc",
+            "metadata": {"session_id": "trace-abc", "headers": {"x-litellm-trace-id": "trace-abc"}},
+        },
+        {"litellm_params": get_litellm_params(metadata={"trace_id": "trace-abc"})},
+    ],
+    ids=["trace-id-header", "sdk-trace-id"],
+)
+async def test_execute_search_keeps_the_trace_of_a_parent_without_a_session_and_reports_no_session(
+    monkeypatch: pytest.MonkeyPatch, parent_kwargs: dict[str, object]
+):
+    import litellm
+    from litellm.proxy import proxy_server
+
+    logger = WebSearchInterceptionLogger(enabled_providers=["bedrock"], search_tool_name="perplexity-sonar-pro")
+    mock_asearch = AsyncMock(return_value=SearchResponse(object="search", results=[]))
+    monkeypatch.setattr(proxy_server, "llm_router", _perplexity_router())
+    monkeypatch.setattr(litellm, "asearch", mock_asearch)
+
+    await logger._execute_search("what is litellm", kwargs=parent_kwargs)
+
+    forwarded = mock_asearch.await_args.kwargs
+    assert forwarded["litellm_trace_id"] == "trace-abc"
+    assert get_caller_session_id(forwarded) is None
 
 
 @pytest.mark.asyncio

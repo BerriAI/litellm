@@ -4,6 +4,7 @@ from typing import Final
 
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
+    PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     SESSION_ID_FROM_TRACE_ID_PARAM_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
@@ -103,8 +104,14 @@ def get_stable_session_id(litellm_params: object | None) -> str | None:
     return _non_generated_litellm_session_id(litellm_params) or _metadata_session_id(litellm_params)
 
 
+def _trace_id_header(source: object) -> object | None:
+    headers: Final = as_str_mapping(_get_value(source, "headers")) or {}
+    return next((value for key, value in headers.items() if key.lower() == "x-litellm-trace-id"), None)
+
+
 def get_caller_session_id(litellm_params: object | None) -> str | None:
-    """Resolve a caller conversation without accepting a generated session or a promoted trace id."""
+    """Resolve a caller conversation without accepting a generated session, a promoted trace id, or the session of the
+    first turn, which replaces the preserved one when a Responses call continues an earlier response."""
     if litellm_params is None:
         return None
     metadata_values: Final = _metadata_values(litellm_params)
@@ -112,7 +119,9 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
         (
             value
             for metadata in metadata_values
-            if isinstance(value := _get_value(metadata, CALLER_SESSION_ID_METADATA_KEY), str) and value
+            if not _get_value(metadata, PREVIOUS_RESPONSE_IDS_METADATA_KEY)
+            and isinstance(value := _get_value(metadata, CALLER_SESSION_ID_METADATA_KEY), str)
+            and value
         ),
         None,
     )
@@ -122,10 +131,8 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
     if isinstance(direct_session, str) and direct_session:
         return direct_session
 
-    proxy_request: Final = _get_value(litellm_params, "proxy_server_request")
-    headers: Final = as_str_mapping(_get_value(proxy_request, "headers"))
-    trace_header: Final = next(
-        (value for key, value in (headers or {}).items() if key.lower() == "x-litellm-trace-id"), None
+    trace_headers: Final = tuple(
+        _trace_id_header(source) for source in (_get_value(litellm_params, "proxy_server_request"), *metadata_values)
     )
     candidates: Final = (
         get_caller_litellm_session_id(litellm_params),
@@ -135,7 +142,9 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
             if not _get_value(metadata, SESSION_ID_GENERATED_METADATA_KEY)
         ),
     )
-    return next((value for value in candidates if isinstance(value, str) and value and value != trace_header), None)
+    return next(
+        (value for value in candidates if isinstance(value, str) and value and value not in trace_headers), None
+    )
 
 
 ANTHROPIC_MESSAGES_PROTOCOL_HEADERS: Final = frozenset({"anthropic-beta", "anthropic-version"})

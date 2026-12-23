@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
+from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
     model_group_from_metadata,
@@ -2238,8 +2239,9 @@ class WebSearchInterceptionLogger(CustomLogger):
             (span for metadata in metadatas if (span := metadata.get("litellm_parent_otel_span")) is not None),
             None if user_api_key_auth is None else user_api_key_auth.parent_otel_span,
         )
+        session_id: Final = first_str("litellm_session_id", "session_id")
         return _ParentRequestCorrelation(
-            session_id=first_str("litellm_session_id", "session_id"),
+            session_id=session_id if session_id in map(get_caller_session_id, scopes) else None,
             trace_id=first_str("litellm_trace_id", "trace_id"),
             parent_request_id=first_str("litellm_call_id", None),
             parent_otel_span=parent_otel_span,
