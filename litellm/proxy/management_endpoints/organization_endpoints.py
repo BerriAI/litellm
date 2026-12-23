@@ -1030,6 +1030,7 @@ async def update_organization_v2(
                 "error": "object_permission cannot be an empty object; send null to clear it, or a non-empty object to set grants"
             },
         )
+
     await verify_org_access(
         organization_id=organization_id,
         user_api_key_dict=user_api_key_dict,
