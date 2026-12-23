@@ -90,8 +90,14 @@ export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
   const { t } = useTranslation();
   const install = useCatalogInstall({ accessToken, accessGroups, onInstalled });
 
+  const lacksClient = ({ name }: DiscoverableMCPServer) => existing.some((one) => one.needs_oauth_client === name);
+  // A config file server gets its client in that file, so the catalog has nothing to offer it
+  const waitsOnConfig = ({ name }: DiscoverableMCPServer) => {
+    const waiting = existing.filter((one) => one.needs_oauth_client === name);
+    return waiting.length > 0 && waiting.every((one) => one.is_config);
+  };
   const isDone = (server: DiscoverableMCPServer) =>
-    install.isAdded(server.name) || namesakesOf(server, existing).length > 0;
+    !lacksClient(server) && (install.isAdded(server.name) || namesakesOf(server, existing).length > 0);
 
   /** Who the server's own settings open it to. Access given to a team or key is not in the list, so it is not named. */
   const doneLabel = (saved: MCPServer | undefined) => {
@@ -102,6 +108,7 @@ export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
   };
 
   const needOf = (server: DiscoverableMCPServer) => {
+    if (waitsOnConfig(server)) return t("mcpServers.serverCard.oauthClient.configHint");
     if (server.oauth_client) return t("mcpServers.catalog.needs.client");
     if (server.self_hosted) return t("mcpServers.catalog.needs.url");
     if (server.url) return t("mcpServers.catalog.needs.localhost");
@@ -144,15 +151,17 @@ export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
             )}
           </>
         ) : (
-          <Button
-            size="xs"
-            variant={need ? "outline" : "default"}
-            aria-label={`${t(label)} ${title}`}
-            disabled={need ? install.adding !== null : !install.canAdd}
-            onClick={() => (need ? onOpenForm(server) : void install.add(server))}
-          >
-            {install.adding === server.name ? t("mcpServers.catalogInstall.adding") : t(label)}
-          </Button>
+          !waitsOnConfig(server) && (
+            <Button
+              size="xs"
+              variant={need ? "outline" : "default"}
+              aria-label={`${t(label)} ${title}`}
+              disabled={need ? install.adding !== null || lacksClient(server) : !install.canAdd}
+              onClick={() => (need ? onOpenForm(server) : void install.add(server))}
+            >
+              {install.adding === server.name ? t("mcpServers.catalogInstall.adding") : t(label)}
+            </Button>
+          )
         )}
       </Row>
     );

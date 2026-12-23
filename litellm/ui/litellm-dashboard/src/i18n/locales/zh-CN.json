@@ -15003,6 +15003,10 @@
         "connected": "已连接",
         "update": "更新",
         "connect": "连接"
+      },
+      "oauthClient": {
+        "missing": "需要客户端 ID",
+        "configHint": "请在 config.yaml 中为此服务器设置 client_id"
       }
     },
     "userEnvVarsModal": {

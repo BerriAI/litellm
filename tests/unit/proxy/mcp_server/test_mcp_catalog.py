@@ -5,9 +5,18 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 import litellm
-from litellm.proxy.mcp_server.mcp_catalog import CatalogPreset, _read_catalog, mcp_url_key, one_click_refusal
+from litellm.proxy.mcp_server.mcp_catalog import (
+    CatalogPreset,
+    _read_catalog,
+    mcp_url_key,
+    missing_client_detail,
+    one_click_refusal,
+)
 from litellm.proxy.mcp_server.oauth_utils import build_upstream_authorize_url
+from litellm.types.mcp import MCPAuth
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+GITHUB_URL: Final = "https://api.githubcopilot.com/mcp/"
 LOGO_PREFIX: Final = "/ui/assets/logos/"
 LOGO_DIRECTORY: Final = Path(litellm.__file__).parent / "ui/litellm-dashboard/public/assets/logos"
 HOSTED: Final = tuple(
@@ -18,6 +27,21 @@ HOSTED: Final = tuple(
 @pytest.fixture(autouse=True)
 def _catalog_switch_on(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", "true")
+
+
+def _server(**overrides: object) -> MCPServer:
+    return MCPServer.model_validate(
+        {
+            "server_id": "id-1",
+            "name": "github",
+            "server_name": "github",
+            "url": GITHUB_URL,
+            "transport": "http",
+            "auth_type": MCPAuth.oauth2,
+            "oauth2_flow": "authorization_code",
+            **overrides,
+        }
+    )
 
 
 def test_every_hosted_preset_can_be_installed_by_name() -> None:
@@ -87,3 +111,47 @@ def test_only_a_vendor_hosted_http_server_is_added_by_name(changes: dict[str, ob
     refusal: Final = one_click_refusal(preset)
     assert refusal is None if reason is None else reason in refusal
 
+
+@pytest.mark.parametrize(
+    ("overrides", "entry"),
+    [
+        ({}, "github"),
+        ({"url": "https://API.githubcopilot.com/mcp"}, "github"),
+        ({"client_id": "customer-app"}, None),
+        (
+            {
+                "additional_auth": (
+                    {
+                        "id": "build",
+                        "auth_type": "oauth2",
+                        "oauth2_flow": "client_credentials",
+                        "client_id": "customer-app",
+                    },
+                )
+            },
+            "github",
+        ),
+        ({"url": "https://mcp.notion.com/mcp"}, None),
+        ({"url": "https://github.internal.example/mcp"}, None),
+        ({"url": "https://[broken"}, None),
+        ({"url": None}, None),
+        ({"auth_type": MCPAuth.bearer_token, "oauth2_flow": None}, None),
+        ({"oauth2_flow": "client_credentials"}, None),
+        ({"delegate_auth_to_upstream": True}, None),
+        ({"configured_authorization_url": "https://broker.example/authorize"}, None),
+        ({"configured_token_url": "https://broker.example/token"}, None),
+        ({"configured_registration_url": "https://broker.example/register"}, None),
+        ({"registration_url": "https://github.com/partners-only/register"}, "github"),
+        ({"issuer": "https://broker.example", "issuer_is_anchored": True}, None),
+        ({"issuer": "https://github.com/login/oauth"}, "github"),
+    ],
+)
+def test_a_client_is_missing_only_when_the_gateway_has_no_way_to_sign_users_in(
+    overrides: dict[str, object], entry: str | None
+) -> None:
+    detail: Final = missing_client_detail(_server(**overrides))
+    assert (detail and detail["catalog_name"]) == entry
+
+
+def test_a_row_outside_the_registry_has_no_missing_client() -> None:
+    assert missing_client_detail(None) is None

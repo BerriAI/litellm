@@ -161,6 +161,7 @@ import type {
 } from "./UsagePage/dailyActivityApi";
 import { fetchDailyActivityPages } from "./UsagePage/dailyActivityApi";
 import { resolveApiBase } from "@/lib/http/resolveApiBase";
+import { oauthClientMissingError } from "@/components/mcp_tools/types";
 import {
   registerAuthHeaderNameGetter,
   registerAuthTokenGetter,
@@ -6510,6 +6511,8 @@ export const registerMcpOAuthClient = async (
 
   const data = await response.json();
   if (!response.ok) {
+    const clientMissing = oauthClientMissingError(data);
+    if (clientMissing) throw clientMissing;
     const errorMessage = deriveErrorMessage(data) || data?.detail || "Failed to register OAuth client";
     throw new Error(errorMessage);
   }
