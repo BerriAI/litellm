@@ -1282,6 +1282,40 @@ def test_per_call_web_search_path_bills_the_count_the_usage_reports(local_model_
     assert cost == pytest.approx(3 * per_search)
 
 
+_BEDROCK_CLAUDE: Final = "global.anthropic.claude-sonnet-5-5"
+
+
+def _bedrock_claude_cost(server_tool_use: ServerToolUse | None) -> float:
+    usage: Final = Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100, server_tool_use=server_tool_use)
+    return litellm.completion_cost(
+        ModelResponse(model=_BEDROCK_CLAUDE, usage=usage), model=_BEDROCK_CLAUDE, custom_llm_provider="bedrock"
+    )
+
+
+@pytest.mark.parametrize("web_search_requests", [0, 1, 3])
+def test_bedrock_claude_web_search_fee_follows_the_reported_count(
+    local_model_cost_map: None, web_search_requests: int
+) -> None:
+    """A tool search only response reports zero web searches and must not be billed one."""
+    per_search: Final = litellm.model_cost[_BEDROCK_CLAUDE]["search_context_cost_per_query"][
+        "search_context_size_medium"
+    ]
+    server_tool_use: Final = ServerToolUse(web_search_requests=web_search_requests, tool_search_requests=1)
+    usage: Final = Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100, server_tool_use=server_tool_use)
+
+    assert per_search > 0
+    assert _bedrock_claude_cost(server_tool_use) - _bedrock_claude_cost(None) == pytest.approx(
+        web_search_requests * per_search
+    )
+    assert StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model=_BEDROCK_CLAUDE,
+        response_object=ModelResponse(model=_BEDROCK_CLAUDE, usage=usage),
+        usage=usage,
+        custom_llm_provider="bedrock",
+        standard_built_in_tools_params=None,
+    ) == pytest.approx(web_search_requests * per_search)
+
+
 def _image_tool_deployment(deployment_id: str, rates: dict[str, float]) -> dict[str, object]:
     return {
         "model_name": "gpt-image-2",
