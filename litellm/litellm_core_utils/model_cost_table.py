@@ -15,7 +15,7 @@ from typing import Final, Generic, ParamSpec, TypeVar
 
 from pydantic import TypeAdapter
 
-from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
+from litellm.constants import FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS, MODEL_INFO_CACHE_SIZE
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -261,7 +261,7 @@ class VersionCached(Generic[P, R]):
 
     __slots__ = ("_call", "cache_clear", "cache_info")
 
-    def __init__(self, function: Callable[P, R | FailedLookup[R]], maxsize: int = DEFAULT_MAX_LRU_CACHE_SIZE) -> None:
+    def __init__(self, function: Callable[P, R | FailedLookup[R]], maxsize: int = MODEL_INFO_CACHE_SIZE) -> None:
         clears: Final = _Writes()
 
         class Failed(Exception):

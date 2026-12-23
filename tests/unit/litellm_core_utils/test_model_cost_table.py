@@ -867,3 +867,13 @@ def test_clearing_cache_prevents_an_older_lookup_from_serving_later_reads() -> N
 
     assert cached() == 2000
     assert cached() == 2000
+
+
+def test_listing_two_thousand_models_twice_looks_each_one_up_once() -> None:
+    cached: Final = VersionCached(str.upper)
+    models: Final = tuple(f"listed-model-{index}" for index in range(2000))
+
+    first_listing: Final = tuple(map(cached, models))
+
+    assert tuple(map(cached, models)) == first_listing == tuple(map(str.upper, models))
+    assert cached.cache_info().misses == len(models)
