@@ -2477,9 +2477,15 @@ async def test_call_v2_guard_returns_the_lakera_verdict_and_logs_it_without_the_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lakera_status", [401, 404, 429, 500])
+@pytest.mark.parametrize(
+    ("lakera_status", "headers"),
+    [
+        *((status, {"x-should-retry": "false"}) for status in (400, 401, 403, 404)),
+        *((status, None) for status in (408, 429, 500)),
+    ],
+)
 async def test_lakera_error_response_is_a_503_naming_the_guardrail_without_vendor_detail(
-    lakera_status: int, caplog: pytest.LogCaptureFixture
+    lakera_status: int, headers: dict[str, str] | None, caplog: pytest.LogCaptureFixture
 ) -> None:
     request: Final = httpx.Request("POST", "https://api.lakera.ai/v2/guard")
     response: Final = httpx.Response(
@@ -2499,7 +2505,7 @@ async def test_lakera_error_response_is_a_503_naming_the_guardrail_without_vendo
     assert raised.value.status_code == 503
     assert "lakera-guard" in raised.value.detail
     assert "project-stub" not in raised.value.detail
-    assert not raised.value.headers
+    assert raised.value.headers == headers
     assert "project-stub" in caplog.text
     logged: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
     assert logged["guardrail_status"] == "guardrail_failed_to_respond"

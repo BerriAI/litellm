@@ -31,6 +31,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.openai_error_payload import SHOULD_RETRY_HEADER
 from litellm.proxy.guardrails._content_utils import (
     apply_redacted_messages_back,
     build_inspection_messages,
@@ -487,7 +488,9 @@ class LakeraAIGuardrail(CustomGuardrail):
                 raise e
             verbose_proxy_logger.error("Lakera AI v2 guard returned %s: %s", e.response.status_code, e.response.text)
             raise HTTPException(
-                status_code=503, detail=f"Guardrail '{self.guardrail_name}' failed: Lakera returned an error"
+                status_code=503,
+                detail=f"Guardrail '{self.guardrail_name}' failed: Lakera returned an error",
+                headers={SHOULD_RETRY_HEADER: "false"} if e.response.status_code in (400, 401, 403, 404) else None,
             ) from e
         finally:
             ####################################################
