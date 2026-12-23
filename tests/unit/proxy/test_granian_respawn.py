@@ -268,6 +268,20 @@ def test_replacements_that_keep_exiting_before_they_report_a_startup_turn_respaw
         assert off.wait(timeout=10)
 
 
+def test_a_slot_left_empty_while_its_replacement_starts_keeps_its_count_of_unreported_startups() -> None:
+    on, off = threading.Event(), threading.Event()
+    workers: Final[dict[int, int]] = {0: os.getpid()}
+    with respawn_after_startup(_switch(on, off), _no_exit, _not_shutting_down, worker_pids=lambda: dict(workers)):
+        report_worker_started()
+        assert on.wait(timeout=10)
+        for pid in range(1_000_000, 1_000_004):
+            del workers[0]
+            time.sleep(0.5)
+            workers[0] = pid
+            time.sleep(0.5)
+        assert off.wait(timeout=10)
+
+
 def test_a_replacement_that_reports_its_startup_after_one_exited_before_reporting_leaves_respawn_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -401,14 +415,19 @@ def test_serve_ignores_a_replacement_that_exits_right_after_its_startup_only_whi
 
 
 @pytest.mark.parametrize("process_workers", [True, False])
-def test_serve_replaces_dead_workers_and_reaps_only_for_process_workers(process_workers: bool) -> None:
+def test_serve_replaces_dead_workers_and_reaps_only_for_process_workers(
+    process_workers: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     server: Final = _Server()
     reaper: Final = MagicMock()
     serve_replacing_dead_workers(server, process_workers=process_workers, start_reaper=reaper)
     assert server.served.is_set()
     assert server.replaced_after_start.is_set() is process_workers
     assert reaper.called is process_workers
-    assert server.reload_hooks == ([start_a_generation_of_replacements] if process_workers else [])
+    monkeypatch.setenv(REPLACEMENT_ENV, "before-the-reload")
+    for reload in server.reload_hooks:
+        _ = reload()
+    assert (os.environ[REPLACEMENT_ENV] != "before-the-reload") is process_workers
 
 
 def test_serve_on_windows_keeps_granian_stopping_on_the_first_worker_exit(monkeypatch: pytest.MonkeyPatch) -> None:

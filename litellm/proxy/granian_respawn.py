@@ -148,12 +148,11 @@ def _unreported_in_a_row(seen: _Startups, slot: int, pid: int, reported: frozens
 
 def _observe_startups(seen: _Startups, directory: Path, workers: Mapping[int, int], generation: str) -> _Startups:
     reported: Final = seen.reported | _reported_pids(directory)
-    in_a_row: Final = (
-        {slot: _unreported_in_a_row(seen, slot, pid, reported) for slot, pid in workers.items()}
-        if generation == seen.generation
-        else {}
-    )
-    return _Startups(generation, workers, reported & frozenset(workers.values()), in_a_row)
+    if generation != seen.generation:
+        return _Startups(generation, workers, reported & frozenset(workers.values()), {})
+    pids: Final = {**seen.pids, **workers}
+    in_a_row: Final = {slot: _unreported_in_a_row(seen, slot, pid, reported) for slot, pid in pids.items()}
+    return _Startups(generation, pids, reported & frozenset(pids.values()), in_a_row)
 
 
 def _failures(directory: Path) -> tuple[Path, ...]:
