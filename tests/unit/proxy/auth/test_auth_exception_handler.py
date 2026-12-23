@@ -106,18 +106,21 @@ async def _timed_out_lookup(call_type: str | None) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("counted_as", "expected"),
+    ("counted_as", "sink_error", "expected"),
     [
-        pytest.param("_get_team_db_check", "_get_team_db_check", id="counted-where-it-was-read"),
-        pytest.param(None, "get_key_object", id="not-counted-yet"),
+        pytest.param("_get_team_db_check", None, "_get_team_db_check", id="counted-where-it-was-read"),
+        pytest.param(
+            "_get_team_db_check", RuntimeError("later sink failed"), "_get_team_db_check", id="counted-then-a-sink-failed"
+        ),
+        pytest.param(None, None, "get_key_object", id="not-counted-yet"),
     ],
 )
 async def test_a_lookup_timeout_let_through_as_db_unavailable_is_counted_once(
-    counted_as: str | None, expected: str, monkeypatch: pytest.MonkeyPatch
+    counted_as: str | None, sink_error: Exception | None, expected: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.proxy import proxy_server
 
-    failure_hook: Final = AsyncMock()
+    failure_hook: Final = AsyncMock(side_effect=sink_error)
     monkeypatch.setattr(proxy_server.proxy_logging_obj.service_logging_obj, "async_service_failure_hook", failure_hook)
     monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": True})
     with pytest.raises(DBLookupDeadlineExceeded) as timed_out:
