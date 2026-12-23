@@ -1,13 +1,24 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import pytest
 
 import litellm
-from litellm.proxy.common_utils.semantic_text_index import EmbeddingFailed, SemanticTextIndex, Vector
+from litellm.caching.caching import DualCache
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.semantic_text_index import (
+    EmbeddingFailed,
+    SemanticTextIndex,
+    Vector,
+    router_embedder,
+)
+from litellm.proxy.utils import ProxyLogging
+from litellm.router import Router
 
 QUERY: Final = "weather query"
 TEXTS: Final = (
@@ -208,3 +219,54 @@ class TestSemanticTextIndex:
         assert scores[1] is None
         assert (QUERY, "cached text", "OVERSIZED text") in embedder.calls
         assert ("OVERSIZED text",) in embedder.calls
+
+
+class RequestTagRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.request_tags: list[Sequence[str]] = []  # mutable-ok: test spy recording logged tags
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, Mapping[str, Sequence[str]]],
+        response_obj: object,
+        start_time: object,
+        end_time: object,
+    ) -> None:
+        self.request_tags.append(kwargs["standard_logging_object"]["request_tags"])
+
+
+@pytest.mark.parametrize("policy_tag", ("prod", "&region:eu", "!internal"))
+@pytest.mark.parametrize("owner", ("metadata", "team_metadata", "project_metadata"))
+@pytest.mark.asyncio
+async def test_policy_tags_are_logged_without_blocking_internal_embeddings(
+    monkeypatch: pytest.MonkeyPatch, owner: str, policy_tag: str
+) -> None:
+    recorder: Final = RequestTagRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "placeholder",
+                    "mock_response": [0.25, 0.5],
+                    "tags": ["internal"],
+                },
+            }
+        ],
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+    caller: Final = UserAPIKeyAuth.model_validate({owner: {"tags": [policy_tag]}})
+
+    vectors: Final = await router_embedder(router, "embed", caller, ProxyLogging(user_api_key_cache=DualCache()))(
+        ("note",)
+    )
+    await asyncio.sleep(0)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert vectors == ((0.25, 0.5),)
+    assert len(recorder.request_tags) == 1
+    assert policy_tag in recorder.request_tags[0]

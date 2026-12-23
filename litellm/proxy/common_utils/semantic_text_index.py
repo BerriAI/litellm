@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from openai import OpenAIError
 from pydantic import ConfigDict
 
+from litellm.constants import ROUTING_REQUEST_TAGS_METADATA_KEY
 from litellm.exceptions import BudgetExceededError, ContextWindowExceededError
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -99,7 +100,9 @@ def router_embedder(
     *,
     check_model: Callable[[str], Awaitable[None]] | None = None,
 ) -> Embedder:
-    """Run embedding pre-call hooks and route within the caller's allowed region."""
+    """Run embedding pre-call hooks and route within the caller's allowed region.
+
+    The caller's tags attribute spend but never pick the deployment, since the admin chose the embedding model."""
 
     async def embed(texts: Sequence[str]) -> Sequence[Vector]:
         if check_model is not None:
@@ -121,7 +124,7 @@ def router_embedder(
         response: Final = await router.aembedding(
             model=processed.model,
             input=list(processed.input),
-            metadata=processed.metadata,
+            metadata={**processed.metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: ()},
             **routing,
         )
         return tuple(item.embedding for item in _EmbeddingData.model_validate(response.model_dump()).data)
