@@ -831,11 +831,29 @@ class _OpenCodeProvider(LiteLLMBaseModel):
     models: Mapping[str, _OpenCodeModel]
 
 
-class _OpenCodeConfig(LiteLLMBaseModel):
-    provider: Mapping[str, _OpenCodeProvider]
-
-
 _NO_GROUPS: Final[Mapping[str, ModelLimits]] = MappingProxyType({})
+_OPENCODE_CONFIG_ADAPTER: Final = TypeAdapter(Mapping[str, JsonValue])
+_NO_OPENCODE_CONFIG: Final[Mapping[str, JsonValue]] = MappingProxyType({})
+
+
+def _inherited_opencode_config(base_env: Mapping[str, str]) -> Mapping[str, JsonValue] | ModelSyncSkipped:
+    """The OPENCODE_CONFIG_CONTENT to add the proxy's provider to, or why it has to stay as it is."""
+    content: Final = base_env.get(OPENCODE_CONFIG_CONTENT_ENV, "")
+    if not content.strip():
+        return _NO_OPENCODE_CONFIG
+    try:
+        config: Final = _OPENCODE_CONFIG_ADAPTER.validate_json(content)
+    except ValidationError:
+        return ModelSyncSkipped(f"{OPENCODE_CONFIG_CONTENT_ENV} is already set and is not a plain JSON object")
+    for key in ("provider", "providers"):
+        providers = config.get(key, {})
+        if not isinstance(providers, dict):
+            return ModelSyncSkipped(f"{OPENCODE_CONFIG_CONTENT_ENV} is already set and its `{key}` is not an object")
+        if OPENCODE_PROVIDER_ID in providers:
+            return ModelSyncSkipped(
+                f"{OPENCODE_CONFIG_CONTENT_ENV} already defines the `{OPENCODE_PROVIDER_ID}` provider"
+            )
+    return config
 
 
 def _reasoning_efforts(model_id: str, groups: Mapping[str, ModelLimits]) -> tuple[str, ...] | None:
@@ -870,7 +888,10 @@ def _opencode_model_entry(model: ListedModel, groups: Mapping[str, ModelLimits])
 
 
 def opencode_provider_config(
-    base_url: str, models: Sequence[ListedModel], groups: Mapping[str, ModelLimits] = _NO_GROUPS
+    base_url: str,
+    models: Sequence[ListedModel],
+    groups: Mapping[str, ModelLimits] = _NO_GROUPS,
+    inherited: Mapping[str, JsonValue] = _NO_OPENCODE_CONFIG,
 ) -> str:
     """OPENCODE_CONFIG_CONTENT declaring the proxy as OpenCode provider `litellm`.
 
@@ -880,6 +901,7 @@ def opencode_provider_config(
     it never lands in the config text. OpenCode merges this inline config over
     the user's own files, leaving unrelated keys and providers untouched.
     `groups` is /model_group/info by model group, where the reasoning efforts come from.
+    `inherited` is the inline config the launch already had, whose settings and other providers are kept.
     """
     chat_models: Final = _chat_models(models)
     provider: Final = _OpenCodeProvider(
@@ -891,8 +913,12 @@ def opencode_provider_config(
         ),
         models=MappingProxyType({m.id: _opencode_model_entry(m, groups) for m in chat_models}),
     )
-    config: Final = _OpenCodeConfig(provider=MappingProxyType({OPENCODE_PROVIDER_ID: provider}))
-    return config.model_dump_json(exclude_none=True)
+    inherited_providers: Final = inherited.get("provider")
+    providers: Final = {
+        **(inherited_providers if isinstance(inherited_providers, dict) else {}),
+        OPENCODE_PROVIDER_ID: provider.model_dump(mode="json", exclude_none=True),
+    }
+    return json.dumps({**inherited, "provider": providers}, separators=(",", ":"))
 
 
 def opencode_model_sync_env(
@@ -906,17 +932,21 @@ def opencode_model_sync_env(
 
     Fetches /v1/models with the key, and /model_group/info for each model's reasoning
     efforts, and packs them into OPENCODE_CONFIG_CONTENT.
-    An OPENCODE_CONFIG_CONTENT already in the environment is left alone, and a
+    An OPENCODE_CONFIG_CONTENT already in the environment keeps its settings and gains
+    the provider, unless it defines `litellm` itself or is not plain JSON, and a
     failed fetch is reported rather than raised: OpenCode still launches on the
     plain OPENAI_* env, just without a synced model list.
     """
-    if OPENCODE_CONFIG_CONTENT_ENV in base_env:
-        return ModelSyncSkipped(f"{OPENCODE_CONFIG_CONTENT_ENV} is already set")
+    inherited: Final = _inherited_opencode_config(base_env)
+    if isinstance(inherited, ModelSyncSkipped):
+        return inherited
     listing: Final = _fetch_model_listing(base_url, api_key, get=get)
     if isinstance(listing, ModelSyncSkipped):
         return listing
     groups: Final = fetch_model_limits(base_url, api_key, get=get)
-    return MappingProxyType({OPENCODE_CONFIG_CONTENT_ENV: opencode_provider_config(base_url, listing, groups)})
+    return MappingProxyType(
+        {OPENCODE_CONFIG_CONTENT_ENV: opencode_provider_config(base_url, listing, groups, inherited)}
+    )
 
 
 def copilot_model_sync_env(
