@@ -1391,7 +1391,9 @@ class BaseLLMHTTPHandler:
         shared_session: Optional["ClientSession"] = None,
     ):
         json_mode: Final[bool] = optional_params.pop("json_mode", False)
-        extra_body: Final[Mapping[str, object] | None] = optional_params.pop("extra_body", None)
+        extra_body: Final = cast(  # cast-ok: optional_params is declared as a bare dict
+            "Mapping[str, object] | None", optional_params.pop("extra_body", None)
+        )
 
         provider_config = provider_config or ProviderConfigManager.get_provider_chat_config(
             model=model, provider=litellm.LlmProviders(custom_llm_provider)
@@ -1427,6 +1429,14 @@ class BaseLLMHTTPHandler:
             stream=False if fake_stream else stream,
             litellm_params=litellm_params,
         )
+
+        if extra_body is not None:
+            provider_config.validate_extra_body(
+                extra_body=extra_body,
+                headers=request_headers,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+            )
 
         def sign_and_log(
             transformed: dict[str, object],  # mutable-ok: async_completion takes dict

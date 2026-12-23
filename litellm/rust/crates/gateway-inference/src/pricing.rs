@@ -295,6 +295,8 @@ fn sets_prices(fields: &Map<String, Value>, wire: &EntryWire) -> bool {
         || wire.residency_uplift_eu.is_some()
         || wire.residency_uplift_us.is_some()
         || wire.fedramp_uplift.is_some()
+        || wire.completion_window_discount_2h.is_some()
+        || wire.completion_window_discount_8h.is_some()
         || CUSTOM_PRICING_KEYS_OUTSIDE_PRICES
             .iter()
             .any(|key| fields.get(*key).is_some_and(|value| !value.is_null()))
@@ -714,6 +716,7 @@ mod tests {
     #[case::a_band_and_tier_combination(json!({}), json!({"input_cost_per_token_above_512k_tokens_priority": 0.000001}), None)]
     #[case::tiered_pricing(json!({"tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 0.000001}]}), json!({}), None)]
     #[case::an_uplift_multiplier(json!({}), json!({"fedramp_uplift_multiplier": 1.2}), None)]
+    #[case::a_completion_window_discount(json!({}), json!({"background_completion_window_discount_multiplier_2h": 0.7}), None)]
     #[case::a_cache_hit_rate(json!({"input_cost_per_token_cache_hit": 0.000001}), json!({}), None)]
     #[case::a_rate_the_cost_map_has_no_meter_for(json!({}), json!({"search_queries_cost_per_query": 0.01}), None)]
     #[case::a_custom_pricing_key_left_unset(json!({"input_cost_per_token": null}), json!({}), Some(None))]

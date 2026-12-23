@@ -285,6 +285,15 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         """
         return False
 
+    def should_strip_only_leading_billing_metadata(self) -> bool:
+        """
+        Whether the drop stops at the first kept system block.
+
+        Vertex AI and Bedrock only mind the prefix at the start of the system prompt, so a later
+        block that starts with it is the caller's own text and stays.
+        """
+        return False
+
     def _strips_some_billing_metadata(self) -> bool:
         return self.should_strip_billing_metadata() or self.should_strip_malformed_billing_metadata()
 
@@ -299,13 +308,15 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         )
 
     @staticmethod
-    def _filter_billing_headers_from_system(system_param, only_malformed: bool = False):
+    def _filter_billing_headers_from_system(system_param, only_malformed: bool = False, only_leading: bool = False):
         """
         Filter out x-anthropic-billing-header metadata from system parameter.
 
         Args:
             system_param: Can be a string or a list of system message content blocks
             only_malformed: Keep Claude Code's own billing header and drop other text with the prefix
+            only_leading: Drop only the blocks ahead of the first kept one, so text further down that
+                happens to start with the prefix still reaches the model
 
         Returns:
             Filtered system parameter (string or list), or None if all content was filtered
@@ -320,7 +331,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             # Filter list of system content blocks
             filtered_list: Final[list[object]] = []
             for content_block in system_param:
-                if isinstance(content_block, dict):
+                if isinstance(content_block, dict) and not (only_leading and filtered_list):
                     text = content_block.get("text", "")
                     content_type = content_block.get("type", "")
                     # Skip text blocks that start with billing header
@@ -417,7 +428,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ]
         filtered_system: Final = (
             self._filter_billing_headers_from_system(
-                system_content, only_malformed=not self.should_strip_billing_metadata()
+                system_content,
+                only_malformed=not self.should_strip_billing_metadata(),
+                only_leading=self.should_strip_only_leading_billing_metadata(),
             )
             if self._strips_some_billing_metadata()
             else system_content
@@ -913,7 +926,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         system_param: Final = anthropic_messages_optional_request_params.get("system")
         if self._strips_some_billing_metadata() and system_param is not None:
             filtered_system: Final = self._filter_billing_headers_from_system(
-                system_param, only_malformed=not self.should_strip_billing_metadata()
+                system_param,  # pyright: ignore[reportUnknownArgumentType]  # the base signature types this as a bare dict
+                only_malformed=not self.should_strip_billing_metadata(),
+                only_leading=self.should_strip_only_leading_billing_metadata(),
             )
             if filtered_system is not None and len(filtered_system) > 0:
                 anthropic_messages_optional_request_params["system"] = filtered_system
@@ -943,7 +958,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         # Prevents Anthropic 400: advisor_tool_result in history requires advisor tool.
         # A thread continue turn omits tools by contract and the stored tools still apply, so it keeps them.
         tools: Final = with_resolved_native_advisor_models(
-            anthropic_messages_optional_request_params.get("tools")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict
+            anthropic_messages_optional_request_params.get("tools"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the request params arrive as a bare dict
+            {bucket: litellm_params.get(bucket) for bucket in ("metadata", "litellm_metadata")},
         )
         _tools: Final = tools if isinstance(tools, list) else []
         _has_advisor: Final = any(isinstance(t, dict) and t.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE for t in _tools)

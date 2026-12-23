@@ -677,30 +677,42 @@ fn is_malformed_billing_header(text: &str) -> bool {
     is_billing_header(text) && !is_claude_code_billing_header(text)
 }
 
+/// Which system blocks a billing strip looks at.
+#[derive(Clone, Copy)]
+enum BillingStrip {
+    /// Every block, for hosts that reject the prefix wherever it sits.
+    AnyBlock,
+    /// Only the blocks ahead of the first kept one. Vertex AI and Bedrock only mind the prefix
+    /// at the start of the system prompt, so a later block that starts with it is the caller's
+    /// own text and stays.
+    LeadingBlocks,
+}
+
+fn without_dropped<T>(blocks: Vec<T>, strip: BillingStrip, drops: impl Fn(&T) -> bool) -> Vec<T> {
+    match strip {
+        BillingStrip::AnyBlock => blocks.into_iter().filter(|block| !drops(block)).collect(),
+        BillingStrip::LeadingBlocks => blocks.into_iter().skip_while(drops).collect(),
+    }
+}
+
 fn without_system_text(
     system: Recognized<SystemPrompt>,
+    strip: BillingStrip,
     drops: fn(&str) -> bool,
 ) -> Option<Recognized<SystemPrompt>> {
     match system {
         Recognized::Known(SystemPrompt::Text(text)) if drops(&text) => None,
         Recognized::Known(SystemPrompt::Blocks(blocks)) => {
-            let kept: Vec<ContentBlock> = blocks
-                .into_iter()
-                .filter(|block| {
-                    !(block.is_type(ContentBlockType::Text)
-                        && block.text.as_deref().is_some_and(drops))
-                })
-                .collect();
+            let kept = without_dropped(blocks, strip, |block: &ContentBlock| {
+                block.is_type(ContentBlockType::Text) && block.text.as_deref().is_some_and(drops)
+            });
             (!kept.is_empty()).then_some(Recognized::Known(SystemPrompt::Blocks(kept)))
         }
         Recognized::Unrecognized(Value::Array(blocks)) => {
-            let kept: Vec<Value> = blocks
-                .into_iter()
-                .filter(|block| {
-                    !(raw_block_type(block) == Some("text")
-                        && block.get("text").and_then(Value::as_str).is_some_and(drops))
-                })
-                .collect();
+            let kept = without_dropped(blocks, strip, |block: &Value| {
+                raw_block_type(block) == Some("text")
+                    && block.get("text").and_then(Value::as_str).is_some_and(drops)
+            });
             (!kept.is_empty()).then_some(Recognized::Unrecognized(Value::Array(kept)))
         }
         system => Some(system),
@@ -714,7 +726,7 @@ fn without_system_text(
 pub fn filter_billing_headers_from_system(
     system: Recognized<SystemPrompt>,
 ) -> Option<Recognized<SystemPrompt>> {
-    without_system_text(system, is_billing_header)
+    without_system_text(system, BillingStrip::AnyBlock, is_billing_header)
 }
 
 /// The billing strip of Python's `AnthropicMessagesConfig.transform_anthropic_messages_request`,
@@ -725,12 +737,27 @@ pub fn strip_billing_metadata_from_system(
     filter_billing_headers_from_system(system).and_then(non_empty_system)
 }
 
-/// For a host that keeps Claude Code's attribution block: text with the billing prefix that is
-/// not that attribution is dropped, since the host would refuse the request over it.
+/// The billing strip for a host that only minds the prefix at the start of the system prompt:
+/// the billing blocks that lead it are dropped and any later one stays.
+pub fn strip_leading_billing_metadata_from_system(
+    system: Recognized<SystemPrompt>,
+) -> Option<Recognized<SystemPrompt>> {
+    without_system_text(system, BillingStrip::LeadingBlocks, is_billing_header)
+        .and_then(non_empty_system)
+}
+
+/// For a host that keeps Claude Code's attribution block: text with the billing prefix that
+/// leads the system prompt and is not that attribution is dropped, since the host would refuse
+/// the request over it.
 pub fn strip_malformed_billing_metadata_from_system(
     system: Recognized<SystemPrompt>,
 ) -> Option<Recognized<SystemPrompt>> {
-    without_system_text(system, is_malformed_billing_header).and_then(non_empty_system)
+    without_system_text(
+        system,
+        BillingStrip::LeadingBlocks,
+        is_malformed_billing_header,
+    )
+    .and_then(non_empty_system)
 }
 
 /// The system prompt Python pops instead of sending: an empty string or an empty object.
@@ -2788,6 +2815,31 @@ mod tests {
     }
 
     #[rstest]
+    #[case::leading_block(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::every_leading_block(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}, {"type": "text", "text": "x-anthropic-billing-header: private"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::later_block_stays(
+        json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: reply in French"}]),
+        Some(json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: reply in French"}]))
+    )]
+    #[case::only_billing_blocks(json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}]), None)]
+    #[case::billing_text(json!("x-anthropic-billing-header: cc_version=1"), None)]
+    fn strip_leading_billing_metadata_keeps_a_later_block(
+        #[case] sent: Value,
+        #[case] expected: Option<Value>,
+    ) {
+        assert_eq!(
+            strip_leading_billing_metadata_from_system(system(sent)),
+            expected.map(system)
+        );
+    }
+
+    #[rstest]
     #[case::claude_code_block_stays(
         json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"}, {"type": "text", "text": "be terse"}]),
         Some(json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"}, {"type": "text", "text": "be terse"}]))
@@ -2811,6 +2863,14 @@ mod tests {
     #[case::unparsed_list(
         json!([{"type": "text", "text": "x-anthropic-billing-header:"}, unparsed_block()]),
         Some(json!([unparsed_block()]))
+    )]
+    #[case::later_block_stays(
+        json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: private"}]),
+        Some(json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: private"}]))
+    )]
+    #[case::later_block_stays_in_an_unparsed_list(
+        json!([unparsed_block(), {"type": "text", "text": "x-anthropic-billing-header: private"}]),
+        Some(json!([unparsed_block(), {"type": "text", "text": "x-anthropic-billing-header: private"}]))
     )]
     #[case::only_a_malformed_block(json!([{"type": "text", "text": "x-anthropic-billing-header: private"}]), None)]
     #[case::malformed_text(json!("x-anthropic-billing-header: private\nbe terse"), None)]

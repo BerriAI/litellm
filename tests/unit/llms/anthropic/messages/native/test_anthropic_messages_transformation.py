@@ -1098,3 +1098,121 @@ def test_an_advisor_tool_keeps_its_model_when_no_proxy_router_is_running(monkeyp
     )
 
     assert request["tools"] == [advisor_tool]
+
+
+TEAM_ADVISOR_ROUTER_MODELS: Final = (
+    {"model_name": "shared-advisor", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+    {
+        "model_name": "model_name_team-a_1",
+        "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+        "model_info": {"team_id": "team-a", "team_public_model_name": "team-advisor"},
+    },
+    {
+        "model_name": "model_name_team-b_1",
+        "litellm_params": {"model": "anthropic/claude-opus-4-6"},
+        "model_info": {"team_id": "team-b", "team_public_model_name": "team-advisor"},
+    },
+    {
+        "model_name": "model_name_team-a_2",
+        "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+        "model_info": {"team_id": "team-a", "team_public_model_name": "shared-advisor"},
+    },
+    {
+        "model_name": "model_name_team-b_2",
+        "litellm_params": {"model": "anthropic/*"},
+        "model_info": {"team_id": "team-b", "team_public_model_name": "team-wild/*"},
+    },
+    {"model_name": "both-wild/*", "litellm_params": {"model": "anthropic/*"}},
+    {
+        "model_name": "model_name_team-b_3",
+        "litellm_params": {"model": "anthropic/claude-opus-4-6"},
+        "model_info": {"team_id": "team-b", "team_public_model_name": "both-wild/*"},
+    },
+    {"model_name": "advisor-*", "litellm_params": {"model": "openai/*"}},
+    {"model_name": "shadowed-advisor", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+    {
+        "model_name": "model_name_team-a_3",
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"team_id": "team-a", "team_public_model_name": "shadowed-advisor"},
+    },
+    {
+        "model_name": "model_name_team-b_4",
+        "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"},
+        "model_info": {"team_id": "team-b", "team_public_model_name": "shadowed-advisor"},
+    },
+)
+
+
+@pytest.mark.parametrize("metadata_bucket", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(
+    ("team_id", "advisor_model", "sent_model"),
+    [
+        ("team-a", "team-advisor", "claude-opus-4-7"),
+        ("team-b", "team-advisor", "claude-opus-4-6"),
+        ("team-c", "team-advisor", "team-advisor"),
+        (None, "team-advisor", "team-advisor"),
+        ("team-a", "shared-advisor", "claude-opus-4-7"),
+        ("team-a", "shared-alias", "claude-opus-4-7"),
+        ("team-b", "shared-advisor", "claude-opus-4-8"),
+        (None, "shared-advisor", "claude-opus-4-8"),
+        ("team-b", "team-wild/claude-opus-4-8", "claude-opus-4-8"),
+        ("team-a", "team-wild/claude-opus-4-8", "team-wild/claude-opus-4-8"),
+        ("team-b", "both-wild/claude-opus-4-8", "claude-opus-4-6"),
+        ("team-a", "both-wild/claude-opus-4-8", "claude-opus-4-8"),
+        (None, "both-wild/claude-opus-4-8", "claude-opus-4-8"),
+        (None, "advisor-group", "claude-opus-4-8"),
+        ("team-a", "advisor-group", "claude-opus-4-8"),
+        ("team-a", "advisor-group-alias", "claude-opus-4-8"),
+        ("team-a", "shadowed-advisor", "claude-opus-4-8"),
+        ("team-b", "shadowed-advisor", "claude-opus-4-8"),
+        ("team-a", "model_name_team-b_1", "model_name_team-b_1"),
+    ],
+)
+def test_an_advisor_tool_reaches_anthropic_with_the_model_the_callers_team_serves_under_that_name(
+    monkeypatch: pytest.MonkeyPatch, metadata_bucket: str, team_id: str | None, advisor_model: str, sent_model: str
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=list(TEAM_ADVISOR_ROUTER_MODELS),
+            model_group_alias={"shared-alias": "shared-advisor", "advisor-group-alias": "advisor-group"},
+            routing_groups=[
+                {"group_name": "advisor-group", "models": ["shared-advisor"], "routing_strategy": "simple-shuffle"}
+            ],
+        ),
+    )
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model}
+
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "tools": [advisor_tool]},
+        litellm_params=GenericLiteLLMParams(**{metadata_bucket: {"user_api_key_team_id": team_id}}),
+        headers={},
+    )
+
+    assert request["tools"] == [{**advisor_tool, "model": sent_model}]
+
+
+def test_an_admin_without_a_team_keeps_an_advisor_name_that_several_teams_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=list(TEAM_ADVISOR_ROUTER_MODELS)))
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": "team-advisor"}
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "tools": [advisor_tool]},
+        litellm_params=GenericLiteLLMParams(metadata={"user_api_key_auth": admin}),
+        headers={},
+    )
+
+    assert request["tools"] == [advisor_tool]
