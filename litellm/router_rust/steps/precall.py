@@ -15,7 +15,7 @@ deployment records rather than a step, and those need not be in the Rust registr
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from functools import partial
+from functools import cache, partial
 from itertools import accumulate, chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
@@ -395,12 +395,10 @@ def _supports_param(deployment: Mapping[str, object], group: str, param: str) ->
     return supported is None or param in supported
 
 
-def _lacks_params(deployment: Mapping[str, object], group: str, params: frozenset[str]) -> bool:
-    return any(not _supports_param(deployment, group, param) for param in params)
-
-
 def _rejects_params(
-    deployment: Mapping[str, object], group: str, params: frozenset[str], request_kwargs: Mapping[str, object]
+    deployment: Mapping[str, object],
+    lacking: frozenset[str],
+    request_kwargs: Mapping[str, object],
 ) -> bool:
     """``_deployment_rejects_params``: lacks a param neither the deployment nor the request drops or allows."""
     call_settings: Final[Mapping[str, object]] = {
@@ -413,7 +411,7 @@ def _rejects_params(
     dropped_names: Final = frozenset(
         entry for entry in (_items(dropped) if _is_list(dropped) else ()) if isinstance(entry, str)
     )
-    return _lacks_params(deployment, group, params - _declared_param_allowlist(call_settings) - dropped_names)
+    return bool(lacking - _declared_param_allowlist(call_settings) - dropped_names)
 
 
 def _requested_params(request_kwargs: Mapping[str, object]) -> frozenset[str]:
@@ -451,14 +449,16 @@ class PreCallFacts:
         self._name: Final = str(step.get("model"))
         self._candidates: Final = [str(id) for id in _items(step.get("candidates"))]
         self._pool: Final = [str(id) for id in _items(step.get("pool"))]
-        self._records: Final = records
+        self._records: Final = cache(records)
         self._request: Final = request
         self._messages: Final = messages
         self._embedding_text: Final = input if isinstance(input, EmbeddingText) else None
         self._input: Final = input.text if isinstance(input, EmbeddingText) else input
         self._has_input: Final = messages is not None or input is not None
         self._registry: Final = registry
-        self._model_infos: Final = {id: _read_model_info(registry, self._model, records(id)) for id in self._candidates}
+        self._model_infos: Final = {
+            id: _read_model_info(registry, self._model, self._records(id)) for id in self._candidates
+        }
         self._windows: Final = {id: read.window for id, read in self._model_infos.items()}
 
     def _record(self, id: str) -> Mapping[str, object]:  # a deployment id
@@ -691,12 +691,13 @@ class PreCallFacts:
         self, id: str, count: _DeploymentCount | None, params: frozenset[str], request: Mapping[str, object]
     ) -> Mapping[str, object]:
         record: Final = self._record(id)
+        lacking: Final = frozenset(param for param in params if not _supports_param(record, self._model, param))
         return {
             "max_input_tokens": self._window(id),
             "input_tokens": count.tokens if count is not None else None,
             "estimated": count is not None and count.estimated,
-            "lacks_params": bool(params) and id in self._candidates and _lacks_params(record, self._model, params),
-            "rejects_params": bool(params) and _rejects_params(record, self._model, params, request),
+            "lacks_params": bool(lacking) and id in self._windows,
+            "rejects_params": bool(lacking) and _rejects_params(record, lacking, request),
         }
 
     def answer(self) -> Mapping[str, object]:
