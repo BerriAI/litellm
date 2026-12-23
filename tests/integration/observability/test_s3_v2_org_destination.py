@@ -10,10 +10,17 @@ from urllib.parse import parse_qs
 
 import pytest
 from _s3_v2_support import BUCKET, PREFIX, s3_config, surface_reply
-from integration._support.client import Gateway, JsonValue, eventually, gateway_from_environment, object_value
+from integration._support.client import (
+    Gateway,
+    JsonValue,
+    Scenario,
+    eventually,
+    gateway_from_environment,
+    object_value,
+)
 from integration._support.database import write_rows
 from integration._support.process import owned_proxy
-from integration._support.wire import Reply, Request, wire_server
+from integration._support.wire import Reply, Request, Wire, wire_server
 
 UPSTREAM_FAILURE: Final = "upstream-failure"
 UPSTREAM_ABORT: Final = "upstream-abort"
@@ -34,16 +41,20 @@ class StoredLog:
 
 @dataclass(slots=True)
 class BucketSink:
-    """Keeps every accepted PUT, and answers 403 for ``UNREACHABLE_BUCKET``."""
+    """Keeps every accepted PUT and serves it back, and answers 403 for ``UNREACHABLE_BUCKET``."""
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     stored: list[StoredLog] = field(default_factory=list)  # mutable-ok: appended under lock
     refused: list[str] = field(default_factory=list)  # mutable-ok: appended under lock
+    reads: list[str] = field(default_factory=list)  # mutable-ok: appended under lock
 
     def respond(self, request: Request) -> Reply:
-        if request.method != "PUT":
-            return Reply(status=404)
         path: Final = request.target.lstrip("/")
+        if request.method == "GET":
+            with self.lock:
+                self.reads.append(path)
+                found: Final = next((log for log in self.stored if log.path == path), None)
+            return Reply(status=404) if found is None else Reply(body=json.dumps(found.payload).encode())
         authorization: Final = {name.lower(): value for name, value in request.headers.items()}["authorization"]
         with self.lock:
             if path.startswith(f"{UNREACHABLE_BUCKET}/"):
@@ -109,7 +120,16 @@ class Rig:
     proxy: Gateway
     sink: BucketSink
     sts: RoleSts
-    provider_url: str
+    provider: Wire
+
+    @property
+    def provider_url(self) -> str:
+        return self.provider.url
+
+    def asked_with(self, marker: str) -> str:
+        """The body of the one request with ``marker`` that reached the provider."""
+        (body,) = (sent.body.decode() for sent in self.provider.drain() if marker.encode() in sent.body)
+        return body
 
     def lands_only_in(self, bucket: str, marker: str) -> StoredLog:
         landed: Final = eventually(lambda: self.sink.logs_of(marker), bool, seconds=60)
@@ -120,7 +140,10 @@ class Rig:
 def _provider(request: Request) -> Reply:
     if UPSTREAM_FAILURE.encode() in request.body:
         return Reply(status=503, body=b'{"error": {"message": "synthetic upstream failure"}}')
-    reply: Final = surface_reply(request)
+    body: Final = object_value(json.loads(request.body))
+    messages: Final = body["messages"]
+    assert isinstance(messages, list), body
+    reply: Final = surface_reply(replace(request, body=json.dumps({**body, "messages": messages[-1:]}).encode()))
     return replace(reply, abort_after=1) if UPSTREAM_ABORT.encode() in request.body else reply
 
 
@@ -131,7 +154,6 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
     sts: Final = RoleSts()
     overrides: Final = {
         "DEFAULT_S3_FLUSH_INTERVAL_SECONDS": "1",
-        "DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL": str(DESTINATION_CACHE_SECONDS),
         "S3_TEST_PREFIX": "resolved-prefix",
     }
     with (
@@ -143,10 +165,16 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
             shared,
             directory,
             overrides,
-            config=s3_config(directory, store.url, {"s3_aws_sts_endpoint": sts_server.url}),
+            config=s3_config(
+                directory,
+                store.url,
+                {"s3_aws_sts_endpoint": sts_server.url},
+                {"cold_storage_custom_logger": "s3_v2"},
+                {"user_api_key_cache_ttl": DESTINATION_CACHE_SECONDS},
+            ),
         ) as proxy,
     ):
-        yield Rig(proxy=proxy, sink=sink, sts=sts, provider_url=provider.url)
+        yield Rig(proxy=proxy, sink=sink, sts=sts, provider=provider)
 
 
 def _s3_entry(bucket: str, callback_type: str = "success_and_failure", **callback_vars: str) -> dict[str, JsonValue]:
@@ -171,6 +199,47 @@ def _chat(rig: Rig, model: str, key: str, marker: str, *, stream: bool = False, 
         key=key,
     )
     return response.status_code, response.text
+
+
+def _turn(
+    rig: Rig,
+    model: str,
+    key: str | None,
+    text: str,
+    *,
+    previous: str | None = None,
+    stream: bool = False,
+    **extra: JsonValue,
+) -> str:
+    """One ``/v1/responses`` turn, returned as its response id once its spend log row exists."""
+    response: Final = rig.proxy.request(
+        "POST",
+        "/v1/responses",
+        {"model": model, "input": text, "stream": stream, "previous_response_id": previous, **extra},
+        key=key,
+    )
+    assert response.status_code == 200, response.text
+    _ = eventually(
+        lambda: rig.proxy.rows('SELECT request_id FROM "LiteLLM_SpendLogs" WHERE request_id = %s', (text,)),
+        bool,
+        seconds=70,
+    )
+    events: Final = tuple(line for line in response.text.splitlines() if line.startswith("data: {"))
+    answer: Final = json.loads(events[-1].removeprefix("data: "))["response"] if stream else response.json()
+    return answer["id"]
+
+
+def _logs_page(rig: Rig, request_id: str, key: str | None = None) -> tuple[int, str]:
+    since: Final = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    response: Final = rig.proxy.request("GET", f"/spend/logs/ui/{request_id}", params={"start_date": since}, key=key)
+    return response.status_code, response.text
+
+
+def _chat_model(rig: Rig, scenario: Scenario) -> str:
+    """A model whose ``/v1/responses`` chats are continued by the proxy, from its own logs."""
+    return scenario.model(
+        api_base=rig.provider_url + "/v1", api_key="synthetic-provider-key", use_chat_completions_api=True
+    )
 
 
 def _marker() -> str:
@@ -305,6 +374,99 @@ def test_changing_and_removing_a_destination_reaches_a_running_proxy(rig: Rig) -
         eventually(next_bucket("removed"), lambda bucket: bucket == BUCKET, seconds=60)
         stored: Final = object_value(rig.proxy.get("/organization/info", {"organization_id": org})["metadata"])
         assert stored["cost_center"] == "cc-1", stored
+
+
+@pytest.mark.parametrize("stream", (False, True), ids=("unary", "stream"))
+def test_a_chat_and_the_logs_page_read_the_organizations_own_bucket(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+    entry: Final = _s3_entry("org-history-bucket", s3_path="org-history")
+    with rig.proxy.scenario() as scenario:
+        model: Final = _chat_model(rig, scenario)
+        org: Final = scenario.organization(models=[model], metadata={"logging": [entry]})
+        key: Final = scenario.key(team_id=scenario.team(organization_id=org, models=[model]), models=[model])
+        first: Final = _turn(rig, model, key, f"{marker}-first", stream=stream)
+        log: Final = rig.lands_only_in("org-history-bucket", f"{marker}-first")
+        assert log.path.startswith("org-history-bucket/org-history/"), log.path
+        _ = _turn(rig, model, key, f"{marker}-second", previous=first, stream=stream)
+        assert f"{marker}-first" in rig.asked_with(f"{marker}-second")
+        status, shown = _logs_page(rig, f"{marker}-first")
+        assert status == 200 and f"{marker}-first" in str(json.loads(shown)["messages"]), shown
+        assert json.loads(shown)["response"], shown
+
+
+@pytest.mark.parametrize(
+    "logging", ([], [_s3_entry("os.environ/S3_TEST_PREFIX")]), ids=("no destination yet", "unusable value")
+)
+def test_a_chat_goes_on_when_its_organization_gets_a_destination(rig: Rig, logging: list[JsonValue]) -> None:
+    marker: Final = _marker()
+    entry: Final = _s3_entry("org-later-bucket", s3_path="org-later")
+    with rig.proxy.scenario() as scenario:
+        model: Final = _chat_model(rig, scenario)
+        org: Final = scenario.organization(models=[model])
+        write_rows(
+            'UPDATE "LiteLLM_OrganizationTable" SET metadata = %s::jsonb WHERE organization_id = %s',
+            (json.dumps({"logging": logging}), org),
+            database_url=rig.proxy.database_url,
+        )
+        key: Final = scenario.key(organization_id=org, models=[model])
+        first: Final = _turn(rig, model, key, f"{marker}-first")
+        _ = rig.lands_only_in(BUCKET, f"{marker}-first")
+        second: Final = _turn(rig, model, key, f"{marker}-second", previous=first)
+        assert f"{marker}-first" in rig.asked_with(f"{marker}-second")
+        saved: Final = rig.proxy.request(
+            "PATCH", "/organization/update", {"organization_id": org, "metadata": {"logging": [entry]}}
+        )
+        assert saved.status_code == 200, saved.text
+
+        def next_bucket() -> str:
+            identity: Final = _marker()
+            assert _chat(rig, model, key, identity)[0] == 200
+            return eventually(lambda: rig.sink.buckets_of(identity), bool, seconds=60)[0]
+
+        _ = eventually(next_bucket, lambda bucket: bucket == "org-later-bucket", seconds=60)
+        third: Final = _turn(rig, model, key, f"{marker}-third", previous=second)
+        _ = rig.lands_only_in("org-later-bucket", f"{marker}-third")
+        _ = _turn(rig, model, key, f"{marker}-fourth", previous=third)
+        asked: Final = rig.asked_with(f"{marker}-fourth")
+        assert all(f"{marker}-{turn}" in asked for turn in ("first", "second", "third")), asked
+        for turn in ("first", "third"):
+            status, shown = _logs_page(rig, f"{marker}-{turn}")
+            assert status == 200 and f"{marker}-{turn}" in shown, shown
+
+
+def test_a_stored_log_is_read_for_its_own_organization_whoever_asks(rig: Rig) -> None:
+    marker: Final = _marker()
+    with rig.proxy.scenario() as scenario:
+        model: Final = _chat_model(rig, scenario)
+        owner, other = (
+            scenario.organization(models=[model], metadata={"logging": [_s3_entry(bucket)]})
+            for bucket in ("org-owner-bucket", "org-other-bucket")
+        )
+        key: Final = scenario.key(organization_id=owner, models=[model])
+        outsider: Final = scenario.key(
+            organization_id=other, user_id=scenario.org_member(other, "internal_user"), models=[model]
+        )
+        first: Final = _turn(rig, model, key, f"{marker}-first")
+        path: Final = rig.lands_only_in("org-owner-bucket", f"{marker}-first").path
+        refused: Final = rig.proxy.request(
+            "POST", "/v1/responses", {"model": model, "input": marker, "previous_response_id": first}, key=outsider
+        )
+        assert refused.status_code == 403, refused.text
+        assert _logs_page(rig, f"{marker}-first", outsider)[0] == 403
+        assert path not in rig.sink.reads
+        _ = _turn(
+            rig,
+            model,
+            None,
+            f"{marker}-second",
+            previous=first,
+            organization_id=other,
+            litellm_trusted_callback_vars={"s3_bucket_name": "org-other-bucket"},
+            metadata={"user_api_key_org_id": other, "logging": [_s3_entry("org-other-bucket")]},
+        )
+        assert f"{marker}-first" in rig.asked_with(f"{marker}-second")
+        object_key: Final = path.split("/", 1)[1]
+        assert {read.split("/", 1)[0] for read in rig.sink.reads if read.endswith(object_key)} == {"org-owner-bucket"}
 
 
 @pytest.mark.parametrize(

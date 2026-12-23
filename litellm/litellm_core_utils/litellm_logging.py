@@ -1768,6 +1768,11 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.first_chunk_overhead_ms is None:
             self.first_chunk_overhead_ms = seconds * 1000
 
+    @property
+    def org_s3_path(self) -> str | None:
+        """The prefix an organization's own S3 destination sets for this request's log."""
+        return next((value for name, value in self._trusted_callback_vars if name == "s3_path"), None)
+
     def add_dynamic_callback(self, callback: CustomLogger) -> None:
         self.dynamic_input_callbacks = self._with_dynamic_callback(self.dynamic_input_callbacks, callback)
         self.dynamic_success_callbacks = self._with_dynamic_callback(self.dynamic_success_callbacks, callback)
@@ -9274,6 +9279,7 @@ class StandardLoggingPayloadSetup:
         response_id: str | None = None,
         custom_llm_provider: str | None = None,
         is_silent_experiment: bool = False,
+        org_s3_path: str | None = None,
     ) -> StandardLoggingMetadata:
         """
         Clean and filter the metadata dictionary to include only the specified keys in StandardLoggingMetadata.
@@ -9387,6 +9393,7 @@ class StandardLoggingPayloadSetup:
                 response_id=response_id,
                 team_alias=aliases.get("user_api_key_team_alias"),
                 key_alias=aliases.get("user_api_key_alias"),
+                org_s3_path=org_s3_path,
             )
             if cold_storage_object_key:
                 clean_metadata["cold_storage_object_key"] = cold_storage_object_key
@@ -9606,6 +9613,7 @@ class StandardLoggingPayloadSetup:
         response_id: str,
         team_alias: object = None,
         key_alias: object = None,
+        org_s3_path: str | None = None,
     ) -> str | None:
         """
         Generate cold storage object key in the same format as S3Logger.
@@ -9615,6 +9623,7 @@ class StandardLoggingPayloadSetup:
             response_id: The response ID
             team_alias: The key's team alias, a folder in the key when the Azure Data Lake logger has team folders on
             key_alias: The key's alias, a folder in the key when the Azure Data Lake logger has key folders on
+            org_s3_path: The prefix the organization's own S3 destination sets, used in place of the s3_v2 logger's
 
         Returns:
             Optional[str]: The generated object key or None if cold storage not configured
@@ -9650,6 +9659,7 @@ class StandardLoggingPayloadSetup:
                 from litellm.integrations.s3_v2 import S3Logger as S3V2Logger
 
                 if isinstance(custom_logger, S3V2Logger):
+                    s3_path = s3_path if org_s3_path is None else org_s3_path  # rebind-ok: the prefix the log is under
                     partition_granularity = custom_logger.resolve_partition_granularity()
                 if isinstance(custom_logger, AzureBlobStorageLogger):
                     folder_prefix = custom_logger.log_folder_prefix(  # rebind-ok: the file the logger writes
@@ -10233,6 +10243,7 @@ def get_standard_logging_object_payload(
             response_id=id,
             custom_llm_provider=selected_provider if isinstance(selected_provider, str) else None,
             is_silent_experiment=logging_obj.is_silent_experiment is True,
+            org_s3_path=logging_obj.org_s3_path,
         )
         subscription_details: Final = {**logging_obj.model_call_details, **_METADATA_MAPPING.validate_python(kwargs)}
         clean_metadata: Final[StandardLoggingMetadata] = {

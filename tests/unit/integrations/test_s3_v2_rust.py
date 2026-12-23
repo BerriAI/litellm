@@ -1098,11 +1098,11 @@ async def test_hourly_batch_file_upload_writes_one_file_per_hour_folder(
     assert [json.loads(line)["id"] for line in by_folder["logs/team-a/key-a/2026-09-29/14"].splitlines()] == ["after"]
 
 
-def _cold_storage_key() -> str:
+def _cold_storage_key(org_s3_path: str | None = None) -> str:
     from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 
     return StandardLoggingPayloadSetup._generate_cold_storage_object_key(
-        start_time=_PARTITION_START, response_id=_PARTITION_ID
+        start_time=_PARTITION_START, response_id=_PARTITION_ID, org_s3_path=org_s3_path
     )
 
 
@@ -1127,6 +1127,19 @@ async def test_cold_storage_object_key_matches_the_uploaded_request_log_key(
 
     assert cold_key == uploaded
     assert ("/2026-09-29/14/" in cold_key) is (granularity == "hour")
+
+
+@pytest.mark.parametrize(("cold_storage", "prefix"), [("s3_v2", "org-logs/"), ("gcs_bucket", "")])
+@pytest.mark.asyncio
+async def test_an_organizations_prefix_is_in_the_cold_storage_key_only_when_s3_is_the_cold_storage(
+    monkeypatch: pytest.MonkeyPatch, bucket: ScriptedBucket, cold_storage: str, prefix: str
+) -> None:
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", cold_storage)
+    monkeypatch.setattr(litellm, "callbacks", [_cold_logger(monkeypatch, bucket, {"s3_path": "coldlogs"})])
+
+    assert _cold_storage_key(org_s3_path="org-logs") == (
+        f"{prefix}2026-09-29/time-14-05-09-123456_{_PARTITION_ID}.json"
+    )
 
 
 @pytest.mark.asyncio

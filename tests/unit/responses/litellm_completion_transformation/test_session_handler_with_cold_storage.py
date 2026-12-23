@@ -10,14 +10,20 @@ Tests for the changes to integrate cold storage handling across different compon
 """
 
 import json
-from unittest.mock import AsyncMock, patch
+from typing import Final
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 import litellm
 
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.s3_v2 import S3Logger
-from litellm.proxy._types import SpendLogsMetadata
+from litellm.litellm_core_utils import litellm_logging
+from litellm.proxy import proxy_server
+from litellm.proxy._types import LiteLLM_OrganizationTable, SpendLogsMetadata
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.spend_tracking.cold_storage_handler import ColdStorageHandler
 from litellm.proxy.spend_tracking.spend_tracking_utils import _get_spend_logs_metadata
 from litellm.responses.litellm_completion_transformation.session_handler import (
@@ -201,3 +207,57 @@ class TestColdStorageObjectKeyIntegration:
             assert [(request.method, request.path) for request in bucket.received] == [
                 ("GET", "/test-bucket/test/path/to/object.json")
             ]
+
+
+class _AzureColdStorage(CustomLogger):
+    async def get_proxy_server_request_from_cold_storage_with_object_key(self, object_key: str) -> dict[str, object]:
+        return {"read_from": "azure", "object_key": object_key}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cold_storage", ["s3_v2", "azure_storage"])
+async def test_a_cached_organizations_destination_is_used_for_s3_cold_storage_only(
+    monkeypatch: pytest.MonkeyPatch, cold_storage: str
+) -> None:
+    entry: Final = {"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "org-bucket"}}
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.org_with_budget("org-1"),
+        value=LiteLLM_OrganizationTable(
+            organization_id="org-1",
+            budget_id="budget-1",
+            models=[],
+            created_by="admin",
+            updated_by="admin",
+            metadata={"logging": [entry]},
+        ),
+        model_type=LiteLLM_OrganizationTable,
+    )
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock(name="a database no test may read"))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    with scripted_bucket() as bucket:
+        monkeypatch.setattr(
+            litellm,
+            "s3_callback_params",
+            {
+                "s3_bucket_name": "proxy-bucket",
+                "s3_region_name": "us-east-1",
+                "s3_endpoint_url": bucket.url,
+                "s3_aws_access_key_id": "test-key",
+                "s3_aws_secret_access_key": "test-secret",
+            },
+        )
+        bucket.objects["/org-bucket/logs/first.json"] = b'{"read_from": "org-bucket"}'
+        handler: Final = ColdStorageHandler(
+            cold_storage_logger=S3Logger() if cold_storage == "s3_v2" else _AzureColdStorage()
+        )
+        found: Final = await handler.get_proxy_server_request_from_cold_storage_with_object_key(
+            object_key="logs/first.json", organization_id="org-1"
+        )
+        assert found == (
+            {"read_from": "org-bucket"}
+            if cold_storage == "s3_v2"
+            else {"read_from": "azure", "object_key": "logs/first.json"}
+        )
+        assert len(bucket.received) == (1 if cold_storage == "s3_v2" else 0)

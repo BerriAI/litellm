@@ -3400,7 +3400,7 @@ async def _resolve_request_response_payload(
 
     try:
         payload: Final = await cold_storage_handler.get_proxy_server_request_from_cold_storage_with_object_key(
-            object_key=object_key
+            object_key=object_key, organization_id=row.get("organization_id")
         )
     except Exception:
         verbose_proxy_logger.warning(
