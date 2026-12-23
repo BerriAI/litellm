@@ -503,6 +503,27 @@ def test_audio_transcription_keeps_the_status_of_a_proxy_rejection(
     assert response.json()["error"] == rejection.to_dict()
 
 
+def test_audio_transcription_keeps_the_retry_after_of_a_proxy_rejection(
+    client, auth_as, patched_transcription, monkeypatch
+):
+    async def _reject(data, **kwargs):
+        raise ProxyException(
+            message="capacity_limit",
+            type="throttling_error",
+            param=None,
+            code=429,
+            headers={"Retry-After": "17", "X-Test-Reason": "capacity_limit", "Authorization": "<CALLBACK_CREDENTIAL>"},
+        )
+
+    monkeypatch.setattr(proxy_server, "add_litellm_data_to_request", _reject)
+    files = {"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")}
+    with auth_as():
+        response = client.post("/v1/audio/transcriptions", files=files, data={"model": "whisper-1"})
+    assert response.status_code == 429, response.text
+    relayed = {name: response.headers.get(name) for name in ("retry-after", "x-test-reason", "authorization")}
+    assert relayed == {"retry-after": "17", "x-test-reason": "capacity_limit", "authorization": None}, response.headers
+
+
 @pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"])
 def test_audio_transcription_error(client, auth_as, patched_transcription_error, path):
     """Pins ``POST /v1/audio/transcriptions`` / ``POST /audio/transcriptions`` (error)."""

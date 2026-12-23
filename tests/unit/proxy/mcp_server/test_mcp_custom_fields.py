@@ -4,7 +4,9 @@ Test suite for MCP server custom fields functionality.
 Tests that mcp_info can accept arbitrary custom fields in addition to predefined ones.
 """
 
-from typing import Any, Dict
+import datetime
+from collections.abc import Callable
+from typing import Any, Dict, Final
 from unittest.mock import Mock, patch
 
 import pytest
@@ -222,6 +224,35 @@ class TestMCPCustomFields:
         listed_servers = await manager.get_all_mcp_servers_unfiltered()
         assert [listed.description for listed in listed_servers] == ["Config level description"]
         assert [listed.mcp_info["description"] for listed in listed_servers] == [unset_description]
+
+    @pytest.mark.parametrize(
+        ("raw_description", "listed_description"),
+        [(2024, "2024"), (True, "True"), (1.5, "1.5"), (datetime.date(2024, 1, 2), "2024-01-02"), (["a"], "['a']")],
+    )
+    @pytest.mark.parametrize("mcp_info", [None, {"description": "Nested description"}])
+    async def test_non_text_config_description_loads_and_lists_as_text(
+        self,
+        config_only_mcp_manager_factory: Callable[[], MCPServerManager],
+        raw_description: object,
+        listed_description: str,
+        mcp_info: dict[str, str] | None,
+    ) -> None:
+        manager: Final = config_only_mcp_manager_factory()
+
+        await manager.load_servers_from_config(
+            {
+                "test_server": {
+                    "url": "http://localhost:3000",
+                    "transport": "http",
+                    "description": raw_description,
+                    **({"mcp_info": mcp_info} if mcp_info else {}),
+                }
+            }
+        )
+
+        listed_servers: Final = await manager.get_all_mcp_servers_unfiltered()
+        expected: Final = mcp_info["description"] if mcp_info else listed_description
+        assert [listed.description for listed in listed_servers] == [expected]
 
     async def test_mcp_info_description_takes_precedence(self, config_only_mcp_manager_factory):
         """Test that description in mcp_info takes precedence over config level."""

@@ -41,7 +41,7 @@ A `base_model` is not a price, and the setting does not change how it is handled
 
 A custom price counts as the deployment's only when a Router deployment served the call (`router_model_id` is set). On a call no deployment served, such as `litellm.completion(..., input_cost_per_token=...)`, the price was passed for that request and beats the provider's total.
 
-One case is not built. `per_call_model_info` drops a request pricing field whose value equals the deployment's registered value, because the Router copies the deployment's fields into the same call kwargs and the two cannot be told apart there. A request that passes exactly the deployment's own rates is therefore treated as having passed none, and with the setting off it is billed the provider's total.
+Before the Router copies the deployment's pricing fields into the call kwargs, it marks the call's own `model_info` kwarg when the request itself sent one, leaving the request metadata the proxy also stores as the request body unmarked. `per_call_model_info` still drops a request field equal to the deployment's registered value, so a request that repeats the deployment's own rates is billed from the deployment's entry, tiers included. The routes that apply request prices (chat, embeddings, /v1/responses and generateContent) read the mark when they set the call's per-call pricing, so that price beats the provider's total there, and a route that never applies request prices keeps the provider's total. Loggers never receive the mark, since logging copies the call's params without it.
 
 ## Tracing a request
 

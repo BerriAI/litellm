@@ -23,7 +23,7 @@ from litellm.anthropic_beta_headers_manager import (
     update_request_with_filtered_beta,
 )
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
-from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_mapping
 from litellm.exceptions import with_provider_reply
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
@@ -81,14 +81,17 @@ from ...base import BaseLLM
 from ..common_utils import (
     AnthropicError,
     is_anthropic_tool_use_id_pattern_error,
+    is_claude_strict_tools_rejection,
     messages_with_renamed_tool_use_ids,
     process_anthropic_headers,
     refusal_params,
     stop_reason_provider_specific_fields,
     supports_per_turn_effort,
+    validated_object_list,
 )
 from .transformation import (
     ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
+    STRICT_FORWARDED_TOOL_NAMES_PARAM,
     AnthropicConfig,
     JsonModeRequest,
     with_extra_body_fields,
@@ -102,7 +105,12 @@ if TYPE_CHECKING:
 
 _THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
 _DECODED_JSON: Final = TypeAdapter(object)
+_STRICT_TOOL_REJECTIONS_BEYOND_THE_SHARED_CHECK: Final = (
+    "Schema is too complex",
+    "disallowed feature structured_outputs",
+)
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_STR_LIST: Final = TypeAdapter(list[str])
 
 
 def _loads_stream_chunk(payload: str) -> dict[str, object] | None:
@@ -384,29 +392,93 @@ def _request_with_renamed_tool_use_ids(
     return None if renamed is None else {**request, "messages": list(renamed)}
 
 
+def _request_without_rejected_strict_tools(
+    request: Mapping[str, object], error: AnthropicError, strict_forwarded_tool_names: frozenset[str]
+) -> Mapping[str, object] | None:
+    """
+    Claude compiles strict tools on its side, and no local check predicts every schema or pattern it turns down, so
+    under ``drop_params`` a request it rejects for its strict tools goes out once more without the ``strict`` litellm
+    forwarded from an OpenAI tool. ``strict`` the caller wrote on an Anthropic tool stays, and so does Claude's
+    rejection of it. Without ``drop_params`` no tool name is passed in, and Claude's rejection reaches the caller.
+    """
+    message: Final[object] = error.message
+    error_text: Final = message.decode(errors="replace") if isinstance(message, bytes) else str(message)
+    tools: Final = validated_object_list(request.get("tools")) or ()
+    forwarded: Final = tuple(
+        (fields := object_mapping(tool)) is not None
+        and fields.get("strict") is True
+        and fields.get("name") in strict_forwarded_tool_names
+        for tool in tools
+    )
+    if not any(forwarded) or not (
+        is_claude_strict_tools_rejection(error.status_code, error_text)
+        or (
+            error.status_code == 400
+            and any(rejection in error_text for rejection in _STRICT_TOOL_REJECTIONS_BEYOND_THE_SHARED_CHECK)
+        )
+    ):
+        return None
+    verbose_logger.warning(
+        "Claude rejected the request's strict tools, so under drop_params litellm sent it again without the `strict` it forwarded from "
+        "%d OpenAI tools and the provider does not enforce their schemas. Claude said: %s",
+        sum(forwarded),
+        error_text,
+    )
+    return {
+        **request,
+        "tools": [
+            {key: value for key, value in (object_mapping(tool) or {}).items() if key != "strict"} if drop else tool
+            for tool, drop in zip(tools, forwarded, strict=True)
+        ],
+    }
+
+
+def _recovered_request(
+    request: Mapping[str, object], error: AnthropicError, strict_forwarded_tool_names: frozenset[str]
+) -> Mapping[str, object] | None:
+    return _request_with_renamed_tool_use_ids(request, error) or _request_without_rejected_strict_tools(
+        request, error, strict_forwarded_tool_names
+    )
+
+
 def _send_renaming_rejected_tool_use_ids(
-    send: Callable[[Mapping[str, object]], "ModelResponse | CustomStreamWrapper"], request: Mapping[str, object]
+    send: Callable[[Mapping[str, object]], "ModelResponse | CustomStreamWrapper"],
+    request: Mapping[str, object],
+    strict_forwarded_tool_names: frozenset[str],
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
         return send(request)
     except AnthropicError as error:
-        renamed_request: Final = _request_with_renamed_tool_use_ids(request, error)
-        if renamed_request is None:
+        once_recovered: Final = _recovered_request(request, error, strict_forwarded_tool_names)
+        if once_recovered is None:
             raise
-        return send(renamed_request)
+    try:
+        return send(once_recovered)
+    except AnthropicError as error:
+        twice_recovered: Final = _recovered_request(once_recovered, error, strict_forwarded_tool_names)
+        if twice_recovered is None:
+            raise
+    return send(twice_recovered)
 
 
 async def _asend_renaming_rejected_tool_use_ids(
     send: Callable[[Mapping[str, object]], Awaitable["ModelResponse | CustomStreamWrapper"]],
     request: Mapping[str, object],
+    strict_forwarded_tool_names: frozenset[str],
 ) -> "ModelResponse | CustomStreamWrapper":
     try:
         return await send(request)
     except AnthropicError as error:
-        renamed_request: Final = _request_with_renamed_tool_use_ids(request, error)
-        if renamed_request is None:
+        once_recovered: Final = _recovered_request(request, error, strict_forwarded_tool_names)
+        if once_recovered is None:
             raise
-        return await send(renamed_request)
+    try:
+        return await send(once_recovered)
+    except AnthropicError as error:
+        twice_recovered: Final = _recovered_request(once_recovered, error, strict_forwarded_tool_names)
+        if twice_recovered is None:
+            raise
+    return await send(twice_recovered)
 
 
 class AnthropicChatCompletion(BaseLLM):
@@ -566,9 +638,21 @@ class AnthropicChatCompletion(BaseLLM):
         json_mode: Final = bool(optional_params.pop("json_mode", False))
         is_vertex_request: Final[bool] = optional_params.pop("is_vertex_request", False)
         optional_params.pop("vertex_count_tokens_location", None)
+        strict_forwarded_tool_names: Final = frozenset(
+            _STR_LIST.validate_python(
+                _STR_KEYED_MAPPING.validate_python(optional_params).get(STRICT_FORWARDED_TOOL_NAMES_PARAM, [])
+            )
+        )
         _is_function_call: Final = False
         messages = copy.deepcopy(messages)
-        headers = AnthropicConfig().validate_environment(
+        from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
+
+        auth_config: Final = (
+            ClaudeSubscriptionConfig()
+            if _STR_KEYED_MAPPING.validate_python(litellm_params).get("anthropic_auth_type") == "claude_subscription"
+            else AnthropicConfig()
+        )
+        headers = auth_config.validate_environment(
             api_key=api_key,
             headers=headers,
             model=model,
@@ -589,6 +673,16 @@ class AnthropicChatCompletion(BaseLLM):
             raise ValueError(f"Provider config not found for model: {model} and provider: {custom_llm_provider}")
 
         transform_params: Final = {**optional_params, "is_vertex_request": is_vertex_request}
+
+        def strict_tool_names_drop_params_may_drop() -> frozenset[str]:
+            """``transform_request`` rewrites tool names Anthropic does not accept, after strict was forwarded."""
+            params: Final = _STR_KEYED_MAPPING.validate_python(litellm_params)
+            if not (litellm.drop_params or params.get("drop_params") is True):
+                return frozenset()
+            sent_to_original: Final = object_mapping(params.get(ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY)) or {}
+            return strict_forwarded_tool_names | frozenset(
+                sent for sent, original in sent_to_original.items() if original in strict_forwarded_tool_names
+            )
 
         def finish_request(
             request_data: dict,  # mutable-ok: dict-typed callees take it
@@ -632,18 +726,16 @@ class AnthropicChatCompletion(BaseLLM):
 
         async def acompletion_dispatch() -> "ModelResponse | CustomStreamWrapper":
             """Translate then send, so the provider config can inline remote media off the event loop."""
-            return await _asend_renaming_rejected_tool_use_ids(
-                asend,
-                _STR_KEYED_MAPPING.validate_python(
-                    await config.async_transform_request(
-                        model=model,
-                        messages=messages,
-                        optional_params=transform_params,
-                        litellm_params=litellm_params,
-                        headers=headers,
-                    )
-                ),
+            request: Final = _STR_KEYED_MAPPING.validate_python(
+                await config.async_transform_request(
+                    model=model,
+                    messages=messages,
+                    optional_params=transform_params,
+                    litellm_params=litellm_params,
+                    headers=headers,
+                )
             )
+            return await _asend_renaming_rejected_tool_use_ids(asend, request, strict_tool_names_drop_params_may_drop())
 
         async def asend(request: Mapping[str, object]) -> "ModelResponse | CustomStreamWrapper":
             request_headers, data = finish_request(dict(request))
@@ -774,18 +866,16 @@ class AnthropicChatCompletion(BaseLLM):
 
         if acompletion is True:
             return acompletion_dispatch()
-        return _send_renaming_rejected_tool_use_ids(
-            send,
-            _STR_KEYED_MAPPING.validate_python(
-                config.transform_request(
-                    model=model,
-                    messages=messages,
-                    optional_params=transform_params,
-                    litellm_params=litellm_params,
-                    headers=headers,
-                )
-            ),
+        request: Final = _STR_KEYED_MAPPING.validate_python(
+            config.transform_request(
+                model=model,
+                messages=messages,
+                optional_params=transform_params,
+                litellm_params=litellm_params,
+                headers=headers,
+            )
         )
+        return _send_renaming_rejected_tool_use_ids(send, request, strict_tool_names_drop_params_may_drop())
 
     def embedding(self):
         # logic for parsing in - calling - parsing out model embedding calls
@@ -1616,6 +1706,10 @@ class ModelResponseIterator:
             # Switch to accumulation mode and start accumulating
             self.chunk_type = "accumulated_json"
             return self._handle_accumulated_json_chunk(data_str)
+
+    @property
+    def response(self) -> httpx.Response | None:
+        return self._response
 
     # Sync iterator
     def close(self) -> None:

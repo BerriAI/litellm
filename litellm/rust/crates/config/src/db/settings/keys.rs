@@ -114,6 +114,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "mcp_events_public_base_url",
     "mcp_internal_ip_ranges",
     "mcp_prefer_client_id_metadata_document",
+    "mcp_remove_single_server_prefix",
     "mcp_require_explicit_server_scope",
     "mcp_required_fields",
     "mcp_trusted_proxy_ranges",
@@ -223,6 +224,7 @@ pub(super) const STORED_LITELLM_SETTINGS: &[&str] = &[
     "public_model_groups",
     "public_model_groups_links",
     "responses",
+    "strip_base64_files_from_logs",
     "success_callback",
     "turn_off_message_logging",
 ];

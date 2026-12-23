@@ -13,6 +13,7 @@ Moved out of ``spend_tracking_utils`` unchanged. The helpers both builders share
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from enum import Enum
 from functools import reduce
 from types import MappingProxyType
 from typing import (
@@ -395,7 +396,7 @@ def _redacted_when_message_logging_is_off(
     if not should_redact_message_logging(model_call_details=model_call_details):
         return request_body
     redacted: Final = _convert_mapping_to_json_serializable(without_classifier_audit(request_body))
-    perform_redaction(model_call_details=redacted, result=None)
+    perform_redaction(model_call_details=redacted, result=None, call_type=kwargs.get("call_type"))
     return redacted
 
 
@@ -437,6 +438,8 @@ def _convert_to_json_serializable_dict(obj: object, visited: set[int] | None = N
             result: Final = obj.model_dump()
             # Recursively process the dumped dict
             return _convert_to_json_serializable_dict(result, visited, max_depth - 1)
+        elif isinstance(obj, Enum):
+            return obj
         elif isinstance(obj, dict):
             return {k: _convert_to_json_serializable_dict(v, visited, max_depth - 1) for k, v in obj.items()}
         elif isinstance(obj, list):

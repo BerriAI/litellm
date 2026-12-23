@@ -24,8 +24,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_in_auto_mode,
     allowed_tools_tool_choice_with_builtin_as_function,
 )
-from litellm.litellm_core_utils.core_helpers import require_get
-from litellm.litellm_core_utils.deployment_pricing import str_keyed
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_get
 from litellm.llms.base_llm.sandbox.transformation import (
     CodeExecutionResult,
     ContainerHandle,
@@ -65,8 +64,7 @@ _SESSION_IDENTITY_KEY: Final = "_code_interpreter_interception_session_identity"
 _CONVERTED_STREAM_KEY: Final = "_code_interpreter_interception_converted_stream"
 _LITELLM_METADATA_KEY: Final = "litellm_metadata"
 _CACHE_TTL_SECONDS: Final = 15 * 60
-_SESSION_SCOPED_PER_IDENTITY_CAP: Final = 10
-_SESSION_SCOPED_PER_WORKER_CAP: Final = 5 * _SESSION_SCOPED_PER_IDENTITY_CAP
+_SESSION_SCOPED_PER_WORKER_CAP: Final = 10
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -235,7 +233,8 @@ def _extract_session_id(kwargs: Mapping[str, object]) -> str | None:
 
 
 def _proxy_caller(kwargs: Mapping[str, object]) -> UserAPIKeyAuth | None:
-    stamped: Final = (str_keyed(kwargs.get(slot)).get("user_api_key_auth") for slot in ("metadata", "litellm_metadata"))
+    slots: Final = (as_str_mapping(kwargs.get(slot)) for slot in ("metadata", "litellm_metadata"))
+    stamped: Final = (slot.get("user_api_key_auth") for slot in slots if slot is not None)
     return next((auth for auth in stamped if isinstance(auth, UserAPIKeyAuth)), None)
 
 
@@ -243,14 +242,26 @@ def _digest(*parts: str | None) -> str:
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
+def _jwt_claim(caller: UserAPIKeyAuth, claim: str) -> str | None:
+    claims: Final = as_str_mapping(caller.jwt_claims)
+    value: Final = None if claims is None else claims.get(claim)
+    return value if isinstance(value, str) else None
+
+
+def _person_identity(caller: UserAPIKeyAuth) -> str:
+    subject: Final = _jwt_claim(caller, "sub")
+    person: Final = (caller.authenticated_user_id, caller.user_email, caller.team_id, caller.org_id, subject)
+    if not any(person):
+        return ""
+    return f"user:{_digest(*person, _jwt_claim(caller, 'iss'))}"
+
+
 def _caller_identity(caller: UserAPIKeyAuth) -> str:
     if caller.is_session_token and caller.token:
         return f"login:{_digest(caller.token)}"
-    if caller.api_key:
+    if caller.api_key and not caller.via_oauth2_introspection:
         return caller.api_key
-    if caller.user_id or caller.team_id:
-        return f"user:{_digest(caller.user_id, caller.team_id)}"
-    return ""
+    return _person_identity(caller) or caller.api_key or ""
 
 
 def _extract_identity(kwargs: Mapping[str, object]) -> str:
@@ -882,17 +893,12 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
 
     async def _evict_lru_session_if_over_cap(self, identity: str) -> None:
         session_entries: Final = tuple((k, v) for k, v in self._container_cache.items() if v[3] is not None)
-        identity_entries: Final = tuple((k, v) for k, v in session_entries if v[3] == identity)
-        over_cap: Final = (
-            identity_entries
-            if len(identity_entries) >= _SESSION_SCOPED_PER_IDENTITY_CAP
-            else session_entries
-            if len(session_entries) >= _SESSION_SCOPED_PER_WORKER_CAP
-            else ()
-        )
-        if not over_cap:
+        if len(session_entries) < _SESSION_SCOPED_PER_WORKER_CAP:
             return
-        lru_key, lru_entry = min(over_cap, key=lambda item: item[1][2])
+        owners: Final = (*(entry[3] for _, entry in session_entries), identity)
+        largest_share: Final = max(owners.count(owner) for owner in owners)
+        largest_holder_entries: Final = tuple((k, v) for k, v in session_entries if owners.count(v[3]) == largest_share)
+        lru_key, lru_entry = min(largest_holder_entries, key=lambda item: item[1][2])
         self._container_cache.pop(lru_key, None)
         await self._delete_container(container=lru_entry[0], params=lru_entry[1])
 

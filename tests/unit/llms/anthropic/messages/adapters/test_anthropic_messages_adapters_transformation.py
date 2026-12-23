@@ -1293,6 +1293,73 @@ def test_chat_translation_ignores_leading_claude_code_billing_header(as_blocks: 
     assert request["system"] == with_billing
 
 
+_APPLICATION_INFERENCE_PROFILE_ARN: Final = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123def456"
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "base_model", "keeps_billing_header"),
+    [
+        ("converse/us.anthropic.claude-fable-5-2", "bedrock", None, True),
+        ("us.anthropic.claude-opus-5", "bedrock", None, True),
+        ("converse/us.amazon.nova-pro-v1:0", "bedrock", None, False),
+        ("anthropic/claude-fable-5-2", "openrouter", None, False),
+        ("us.anthropic.claude-fable-5-2", None, None, False),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", None, True),
+        (f"converse/{_APPLICATION_INFERENCE_PROFILE_ARN}", "bedrock", None, True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "bedrock/us.anthropic.claude-fable-5-2", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "anthropic/claude-haiku-4-5", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "claude-haiku-4-5", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "gpt-4o", False),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "us.amazon.nova-pro-v1:0", False),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, None, None, False),
+    ],
+)
+def test_chat_translation_keeps_claude_code_billing_header_only_for_bedrock_claude(
+    model: str, custom_llm_provider: str | None, base_model: str | None, keeps_billing_header: bool
+) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": [{"type": "text", "text": billing}, {"type": "text", "text": "Be concise."}],
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request,
+        custom_llm_provider=custom_llm_provider,
+        deployment_model_info={"base_model": base_model} if base_model else None,
+    )
+
+    assert translated["messages"][0] == {
+        "role": "system",
+        "content": [
+            *([{"type": "text", "text": billing}] if keeps_billing_header else []),
+            {"type": "text", "text": "Be concise."},
+        ],
+    }
+
+
+@pytest.mark.parametrize("model", [_APPLICATION_INFERENCE_PROFILE_ARN, "converse/us.anthropic.claude-fable-5-2"])
+def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(model: str) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": f"{billing}\nBe concise.\nAnswer in French.",
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request, custom_llm_provider="bedrock"
+    )
+
+    assert translated["messages"][0] == {
+        "role": "system",
+        "content": [{"type": "text", "text": billing}, {"type": "text", "text": "Be concise.\nAnswer in French."}],
+    }
+
+
 @pytest.mark.parametrize(
     "system",
     [
@@ -7563,9 +7630,7 @@ _APPLICATION_INFERENCE_PROFILE: Final = (
         pytest.param(None, True, {}, False, id="no_thinking_drop_params"),
         pytest.param({"type": "enabled", "budget_tokens": 1024}, False, {}, True, id="thinking"),
         pytest.param({"type": "enabled", "budget_tokens": 1024}, True, {}, True, id="thinking_drop_params"),
-        pytest.param(
-            None, True, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_drop_params_base_model"
-        ),
+        pytest.param(None, True, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_drop_params_base_model"),
         pytest.param(
             None,
             True,

@@ -1,56 +1,69 @@
+import json
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Final
 
 import pytest
+from pydantic import BaseModel
 
 import litellm
-from litellm.cost.row_configs import read_row_configs, with_row_configs
+from litellm.cost.row_configs import ROW_CONFIG_TYPES, read_row_configs, with_row_configs
 from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.utils import mapped_model_fill_missing
 
 MODEL: Final = "anthropic/row-configs-test-model"
 
 
 def test_a_value_written_in_a_config_object_wins_over_the_flat_field() -> None:
-    row: Final = {"supports_vision": False, "anthropic_chat_model_config": {"supports_vision": True}}
+    row: Final = {"thinking_on_by_default": False, "anthropic_chat_model_config": {"thinking_on_by_default": True}}
 
-    assert with_row_configs(row)["supports_vision"] is True
+    assert with_row_configs(row)["thinking_on_by_default"] is True
 
 
 def test_a_null_written_in_a_config_object_reads_unset_over_the_flat_field_the_default_and_the_rule() -> None:
-    row: Final = {"supports_reasoning": True, "anthropic_chat_model_config": {"supports_reasoning": None}}
+    row: Final = {
+        "supports_adaptive_thinking": True,
+        "anthropic_chat_model_config": {"supports_adaptive_thinking": None},
+    }
 
-    assert with_row_configs(row, rule_filled={"supports_reasoning": True})["supports_reasoning"] is None
+    read: Final = with_row_configs(row, rule_filled={"supports_adaptive_thinking": True})
+
+    assert read["supports_adaptive_thinking"] is None
 
 
 def test_a_null_written_for_a_key_the_row_has_no_flat_field_for_leaves_the_key_out() -> None:
-    row: Final = {"anthropic_chat_model_config": {"supports_reasoning": None}}
+    row: Final = {"anthropic_chat_model_config": {"supports_adaptive_thinking": None}}
 
-    assert "supports_reasoning" not in with_row_configs(row, rule_filled={"supports_reasoning": True})
+    assert "supports_adaptive_thinking" not in with_row_configs(row, rule_filled={"supports_adaptive_thinking": True})
 
 
 def test_a_key_the_object_leaves_out_reads_the_flat_field_before_the_default() -> None:
-    row: Final = {"supports_pdf_input": False, "anthropic_chat_model_config": {}}
+    row: Final = {"supports_per_turn_effort": False, "anthropic_chat_model_config": {}}
 
-    assert with_row_configs(row)["supports_pdf_input"] is False
+    assert with_row_configs(row)["supports_per_turn_effort"] is False
 
 
 def test_a_key_neither_the_object_nor_the_row_writes_reads_the_default_before_the_rule() -> None:
     row: Final = {"anthropic_chat_model_config": {}}
 
-    assert with_row_configs(row, rule_filled={"supports_none_reasoning_effort": True}) == {
+    assert with_row_configs(row, rule_filled={"thinking_on_by_default": False}) == {
         **row,
         "supports_adaptive_thinking": True,
-        "supports_function_calling": True,
-        "supports_none_reasoning_effort": False,
-        "supports_parallel_function_calling": True,
-        "supports_pdf_input": True,
         "supports_per_turn_effort": True,
-        "supports_reasoning": True,
-        "supports_system_messages": True,
-        "supports_vision": True,
-        "supports_xhigh_reasoning_effort": True,
         "thinking_on_by_default": True,
     }
+
+
+def test_a_key_every_chat_model_has_is_read_from_the_flat_field_and_the_rule_on_a_row_with_a_config_object() -> None:
+    row: Final = {"supports_vision": False, "anthropic_chat_model_config": {}, "anthropic_provider_config": {}}
+
+    read: Final = with_row_configs(row, rule_filled={"supports_vision": True, "supports_tool_choice": True})
+
+    assert (read["supports_vision"], read["supports_tool_choice"], "supports_function_calling" in read) == (
+        False,
+        True,
+        False,
+    )
 
 
 def test_a_row_with_no_config_object_reads_its_flat_fields_and_the_rule_for_what_it_leaves_out() -> None:
@@ -64,15 +77,18 @@ def test_a_row_with_no_config_object_reads_its_flat_fields_and_the_rule_for_what
 
 
 def test_a_flat_field_register_model_wrote_wins_over_the_config_object() -> None:
-    row: Final = {"supports_vision": False, "anthropic_chat_model_config": {"supports_vision": True}}
+    row: Final = {"thinking_on_by_default": False, "anthropic_chat_model_config": {"thinking_on_by_default": True}}
 
-    assert with_row_configs(row, registered=frozenset({"supports_vision"}))["supports_vision"] is False
+    assert with_row_configs(row, registered=frozenset({"thinking_on_by_default"}))["thinking_on_by_default"] is False
 
 
 def test_a_price_is_read_from_the_flat_field_and_never_from_the_config_object() -> None:
     row: Final = {
-        "input_cost_per_token": 3e-6,
-        "anthropic_chat_model_config": {"input_cost_per_token": 9e-6, "output_cost_per_token": 9e-6},
+        "cache_creation_input_token_cost_above_1hr": 6e-6,
+        "anthropic_chat_model_config": {
+            "cache_creation_input_token_cost_above_1hr": 9e-6,
+            "input_cost_per_second": 9e-6,
+        },
         "openai_provider_config": {"fedramp_uplift_multiplier": 1.5},
         "bedrock_provider_config": {"guardrail_cost_per_unit": {"content_filter": 1e-4}, "cost_per_second": 1e-3},
     }
@@ -80,12 +96,12 @@ def test_a_price_is_read_from_the_flat_field_and_never_from_the_config_object() 
     read: Final = with_row_configs(row)
 
     assert (
-        read["input_cost_per_token"],
-        "output_cost_per_token" in read,
+        read["cache_creation_input_token_cost_above_1hr"],
+        "input_cost_per_second" in read,
         "fedramp_uplift_multiplier" in read,
         "guardrail_cost_per_unit" in read,
         "cost_per_second" in read,
-    ) == (3e-6, False, False, False, False)
+    ) == (6e-6, False, False, False, False)
 
 
 @pytest.mark.parametrize(
@@ -97,8 +113,9 @@ def test_a_price_is_read_from_the_flat_field_and_never_from_the_config_object() 
         ),
         pytest.param("bedrock_provider_config", "supports_compaction", True, "supports_anthropic_compaction"),
         pytest.param(
-            "bedrock_provider_config", "supports_native_structured_output", True, "supports_native_structured_output"
+            "bedrock_provider_config", "supports_tool_call_streaming", False, "bedrock_supports_tool_call_streaming"
         ),
+        pytest.param("anthropic_provider_config", "supports_fast_mode", True, "supports_fast_mode"),
         pytest.param("anthropic_provider_config", "supports_compaction", True, "supports_anthropic_compaction"),
         pytest.param("gemini_realtime_model_config", "native_audio", True, "gemini_native_audio"),
         pytest.param("gemini_chat_model_config", "supports_image_size", True, "supports_image_size"),
@@ -120,17 +137,23 @@ def test_a_config_key_is_read_under_the_flat_name_the_rest_of_litellm_reads(
 
 def test_a_config_object_that_does_not_parse_is_ignored_and_the_flat_field_is_read() -> None:
     row: Final = {
-        "supports_vision": False,
-        "anthropic_chat_model_config": {"supports_vision": True, "a_key_this_release_does_not_know": True},
-        "anthropic_provider_config": {"supports_tool_choice": False},
+        "thinking_on_by_default": False,
+        "anthropic_chat_model_config": {"thinking_on_by_default": True, "a_key_this_release_does_not_know": True},
+        "anthropic_provider_config": {"supports_fast_mode": False},
     }
 
     assert (
         tuple(read_row_configs(row)),
-        with_row_configs(row)["supports_vision"],
-        with_row_configs(row)["supports_tool_choice"],
-        "supports_reasoning" in with_row_configs(row),
+        with_row_configs(row)["thinking_on_by_default"],
+        with_row_configs(row)["supports_fast_mode"],
+        "supports_adaptive_thinking" in with_row_configs(row),
     ) == (("anthropic_provider_config",), False, False, False)
+
+
+def test_a_config_object_that_writes_a_key_every_chat_model_has_is_ignored_and_the_flat_field_is_read() -> None:
+    row: Final = {"supports_vision": False, "anthropic_chat_model_config": {"supports_vision": True}}
+
+    assert (tuple(read_row_configs(row)), with_row_configs(row)["supports_vision"]) == ((), False)
 
 
 @pytest.fixture
@@ -139,15 +162,12 @@ def catalog_model() -> Iterator[str]:
         "litellm_provider": "anthropic",
         "mode": "chat",
         "max_input_tokens": 1000,
-        "supports_vision": False,
-        "supports_tool_choice": True,
-        "supports_pdf_input": True,
-        "anthropic_chat_model_config": {
-            "supports_vision": True,
-            "supports_pdf_input": None,
-            "supports_output_config": True,
-        },
-        "anthropic_provider_config": {"supports_tool_choice": False},
+        "supports_vision": True,
+        "supports_output_config": False,
+        "supports_anthropic_compaction": True,
+        "supports_fast_mode": True,
+        "anthropic_chat_model_config": {"supports_output_config": True},
+        "anthropic_provider_config": {"supports_compaction": False, "supports_fast_mode": None},
     }
     publish(litellm.model_cost)
     yield MODEL
@@ -160,17 +180,11 @@ def test_get_model_info_reads_a_catalog_rows_config_objects_over_its_flat_fields
 
     assert (
         read["supports_vision"],
-        read["supports_tool_choice"],
-        read["supports_pdf_input"],
-        read["supports_function_calling"],
-    ) == (True, False, None, True)
-
-
-def test_the_supports_helpers_read_the_rows_config_object_over_its_flat_fields(catalog_model: str) -> None:
-    assert (
-        litellm.supports_vision(catalog_model, "anthropic"),
-        litellm.utils.supports_pdf_input(catalog_model, "anthropic"),
-    ) == (True, False)
+        read["supports_output_config"],
+        read["supports_anthropic_compaction"],
+        read["supports_fast_mode"],
+        read["thinking_on_by_default"],
+    ) == (True, True, False, None, True)
 
 
 @pytest.mark.parametrize(
@@ -184,8 +198,8 @@ def test_the_supports_helpers_read_the_rows_config_object_over_its_flat_fields(c
             id="config object",
         ),
         pytest.param(
-            {"supports_pdf_input": True, "anthropic_chat_model_config": {"supports_pdf_input": None}},
-            "supports_pdf_input",
+            {"supports_output_config": True, "anthropic_chat_model_config": {"supports_output_config": None}},
+            "supports_output_config",
             False,
             id="null in the config object over a true flat field",
         ),
@@ -205,8 +219,75 @@ def test_a_supports_helper_reads_a_bare_keyed_rows_config_object_over_its_flat_f
 
 
 def test_get_model_info_reads_a_flat_field_register_model_wrote_over_the_rows_config_object(catalog_model: str) -> None:
-    litellm.register_model({catalog_model: {"supports_tool_choice": True, "litellm_provider": "anthropic"}})
+    litellm.register_model({catalog_model: {"supports_output_config": False, "litellm_provider": "anthropic"}})
 
     read: Final = litellm.get_model_info(catalog_model)
 
-    assert (read["supports_vision"], read["supports_tool_choice"]) == (True, True)
+    assert (read["supports_output_config"], read["supports_anthropic_compaction"]) == (False, False)
+
+
+def _bundled_rows() -> dict[str, dict[str, object]]:
+    document: Final = json.loads(
+        Path(litellm.__file__).with_name("model_prices_and_context_window_backup.json").read_text()
+    )
+    return {
+        key: row
+        for key, row in document.items()
+        if isinstance(row, dict) and any(row_key in row for row_key in ROW_CONFIG_TYPES)
+    }
+
+
+def _what_the_row_reads_without_its_objects(key: str, row: Mapping[str, object]) -> Mapping[str, object]:
+    return {**(mapped_model_fill_missing(key, row) or {}), **row}
+
+
+def test_every_config_object_on_a_bundled_row_parses() -> None:
+    unread: Final = [
+        (key, row_key)
+        for key, row in _bundled_rows().items()
+        for row_key in ROW_CONFIG_TYPES
+        if row_key in row and row_key not in read_row_configs(row)
+    ]
+
+    assert unread == []
+
+
+def test_every_value_a_bundled_rows_config_object_writes_is_what_the_row_reads_without_the_object() -> None:
+    differing: Final = [
+        (key, row_key, name, value, flat.get(ROW_CONFIG_TYPES[row_key].flat_name(name)))
+        for key, row in _bundled_rows().items()
+        for flat in (_what_the_row_reads_without_its_objects(key, row),)
+        for row_key, config in read_row_configs(row).items()
+        for name, value in config.model_dump(mode="json", exclude_unset=True, exclude_none=False).items()
+        if _as_the_row_writes(config, name, value) != flat.get(ROW_CONFIG_TYPES[row_key].flat_name(name))
+    ]
+
+    assert differing == []
+
+
+def _as_the_row_writes(config: BaseModel, name: str, value: object) -> object:
+    nested: Final = getattr(config, name)
+    return nested.model_dump(mode="json", exclude_none=True) if isinstance(nested, BaseModel) else value
+
+
+def test_no_bundled_row_leaves_a_defaulted_key_to_its_config_types_default() -> None:
+    defaulted: Final = [
+        (key, row_key, name)
+        for key, row in _bundled_rows().items()
+        for row_key, config in read_row_configs(row).items()
+        for name, field in type(config).model_fields.items()
+        if field.default is not None and name not in config.model_fields_set
+    ]
+
+    assert defaulted == []
+
+
+def test_no_bundled_row_carries_an_empty_config_object() -> None:
+    empty: Final = [
+        (key, row_key)
+        for key, row in _bundled_rows().items()
+        for row_key in ROW_CONFIG_TYPES
+        if row.get(row_key) == {}
+    ]
+
+    assert empty == []
