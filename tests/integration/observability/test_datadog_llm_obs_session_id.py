@@ -127,19 +127,25 @@ def test_llm_obs_spans_carry_the_callers_session_id_and_only_that(
 
 @pytest.mark.parametrize("entry", ["mcp", "rest"])
 @pytest.mark.parametrize(
-    ("header", "expected"),
-    [("x-claude-code-session-id", True), ("x-litellm-trace-id", False)],
-    ids=["session", "trace"],
+    ("headers", "expected"),
+    [
+        ({"x-claude-code-session-id": "{sent}"}, "{sent}"),
+        ({"x-litellm-trace-id": "{sent}"}, "absent"),
+        ({"x-litellm-trace-id": "{sent}", "x-session-id": "conversation-{sent}"}, "conversation-{sent}"),
+    ],
+    ids=["session", "trace", "another-session-header-beside-a-trace"],
 )
 def test_an_mcp_tool_call_span_carries_the_callers_session_id_and_never_a_trace_id(
-    proxy: Gateway, intake: Wire, entry: EntryPoint, header: str, expected: bool
+    proxy: Gateway, intake: Wire, entry: EntryPoint, headers: Mapping[str, str], expected: str
 ) -> None:
     sent: Final = str(uuid.uuid4())
     with mcp_peer() as peer, proxy.scenario() as scenario:
         server_id: Final = register_mcp(scenario, peer, "dd" + uuid.uuid4().hex[:8])
         key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
         add: Final = tool_names(proxy, key, server_id)["add"]
-        caller: Final = McpCaller(proxy, key, entry, headers={header: sent})
+        caller: Final = McpCaller(
+            proxy, key, entry, headers={name: value.format(sent=sent) for name, value in headers.items()}
+        )
         assert caller.call(add, {"a": 2, "b": 3}, server_id).ok
         spans: Final = eventually(lambda: _new_spans_in_trace(intake, sent), lambda found: len(found) == 1, 40)
-    assert [span.get("session_id", "absent") for span in spans] == [sent if expected else "absent"]
+    assert [span.get("session_id", "absent") for span in spans] == [expected.format(sent=sent)]
