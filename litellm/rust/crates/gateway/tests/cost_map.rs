@@ -28,13 +28,10 @@ struct Rust {
 }
 
 impl Rust {
-    /// Serves two deployments and fetches its remote cost map from `registry`.
     async fn start(registry: &MockServer) -> Self {
         Self::reading(format!("{}/model_prices.json", registry.uri())).await
     }
 
-    /// Serves two deployments and reads its cost map from `url`, named by
-    /// `LITELLM_MODEL_COST_MAP_URL` as Python's import reads it.
     async fn reading(url: String) -> Self {
         litellm_gateway::install_crypto_provider();
         let provider = MockServer::start().await;

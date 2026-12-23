@@ -28,6 +28,10 @@ const OBJECT_NAME_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 
 pub(crate) const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
 
+/// Every uvicorn worker reads the file while importing litellm, before it can answer uvicorn's 5 second worker
+/// healthcheck, so a read stuck for the fetch timeout would get each worker killed and replaced forever
+const FILE_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetched {
     pub body: Vec<u8>,
@@ -204,30 +208,50 @@ pub(crate) async fn gcs(
     .await
 }
 
-static STUCK_READS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+/// Paths whose read the OS has not returned, each keyed by the pid whose thread will clear it,
+/// since a worker forked from that process inherits the set but not the thread
+#[derive(Default)]
+struct StuckReads(Mutex<HashSet<(u32, PathBuf)>>);
 
-fn stuck_reads() -> MutexGuard<'static, HashSet<PathBuf>> {
-    STUCK_READS.lock().unwrap_or_else(PoisonError::into_inner)
+impl StuckReads {
+    fn lock(&self) -> MutexGuard<'_, HashSet<(u32, PathBuf)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn holds(&self, pid: u32, path: &Path) -> bool {
+        self.lock().contains(&(pid, path.to_owned()))
+    }
+
+    fn mark_unless_returned(&self, pid: u32, path: &Path, returned: &AtomicBool) {
+        let mut stuck = self.lock();
+        if !returned.load(Ordering::SeqCst) {
+            stuck.insert((pid, path.to_owned()));
+        }
+    }
+
+    fn clear(&self, pid: u32, path: PathBuf) {
+        self.lock().remove(&(pid, path));
+    }
 }
 
+static STUCK_READS: LazyLock<StuckReads> = LazyLock::new(StuckReads::default);
+
 /// A missing or unreadable file stays that way, so no failure is retried. A read the OS has not
-/// returned after `timeout` keeps its thread until it does, so until then another read of the same
-/// file fails at once instead of parking one more thread
+/// returned after `timeout`, or a second if that is shorter, keeps its thread until it does, so until
+/// then another read of the same file in the same process fails at once instead of parking one more thread
 pub(crate) async fn file(path: &Path, timeout: Duration) -> Result<Fetched, Rejected> {
-    if stuck_reads().contains(path) {
+    let pid = std::process::id();
+    if STUCK_READS.holds(pid, path) {
         return Err(Rejected::fatal(Error::file_read_stuck()));
     }
     let returned = Arc::new(AtomicBool::new(false));
     let body = tokio::time::timeout(
-        timeout,
+        timeout.min(FILE_READ_TIMEOUT),
         read_off_the_runtime(path.to_owned(), returned.clone()),
     )
     .await
     .unwrap_or_else(|_| {
-        let mut stuck = stuck_reads();
-        if !returned.load(Ordering::SeqCst) {
-            stuck.insert(path.to_owned());
-        }
+        STUCK_READS.mark_unless_returned(pid, path, &returned);
         Err(std::io::ErrorKind::TimedOut.into())
     })
     .map_err(|error| Rejected::fatal(Error::file_read(error)))?;
@@ -247,7 +271,7 @@ async fn read_off_the_runtime(
         .spawn(move || {
             let read = read_capped(&path);
             returned.store(true, Ordering::SeqCst);
-            stuck_reads().remove(&path);
+            STUCK_READS.clear(std::process::id(), path);
             sender.send(read)
         })?;
     receiver.await.map_err(std::io::Error::other)?
@@ -299,4 +323,35 @@ fn etag(headers: &HeaderMap) -> Option<String> {
         .filter_map(|value| value.to_str().ok())
         .collect();
     (!values.is_empty()).then(|| values.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MASTER: u32 = 100;
+    const WORKER: u32 = 101;
+
+    #[test]
+    fn a_read_stuck_in_one_process_never_blocks_a_worker_forked_from_it() {
+        let stuck = StuckReads::default();
+        let path = Path::new("/srv/cost-map.json");
+
+        stuck.mark_unless_returned(MASTER, path, &AtomicBool::new(false));
+
+        assert!(stuck.holds(MASTER, path));
+        assert!(!stuck.holds(WORKER, path));
+        stuck.clear(MASTER, path.to_owned());
+        assert!(!stuck.holds(MASTER, path));
+    }
+
+    #[test]
+    fn a_read_that_returned_as_it_timed_out_is_not_marked_stuck() {
+        let stuck = StuckReads::default();
+        let path = Path::new("/srv/cost-map.json");
+
+        stuck.mark_unless_returned(MASTER, path, &AtomicBool::new(true));
+
+        assert!(!stuck.holds(MASTER, path));
+    }
 }

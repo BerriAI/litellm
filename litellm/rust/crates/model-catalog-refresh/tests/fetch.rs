@@ -788,6 +788,30 @@ fn file_url(path: &std::path::Path) -> String {
     url::Url::from_file_path(path).unwrap().into()
 }
 
+#[cfg(unix)]
+fn fifo_in(directory: &std::path::Path) -> std::path::PathBuf {
+    let fifo = directory.join("cost.json");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fifo
+}
+
+#[cfg(unix)]
+fn release_the_reader(fifo: &std::path::Path) {
+    drop(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fifo)
+            .unwrap(),
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_file_url_reads_the_local_file_without_an_etag() {
@@ -825,14 +849,7 @@ async fn a_missing_file_fails_once_with_the_io_error() {
 #[rstest]
 fn a_file_read_that_never_returns_fails_at_the_fetch_timeout_without_holding_up_shutdown() {
     let directory = tempfile::tempdir().unwrap();
-    let fifo = directory.path().join("cost.json");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let fifo = fifo_in(directory.path());
     let url = file_url(&fifo);
     let policy = RetryPolicy {
         timeout: Duration::from_millis(200),
@@ -851,13 +868,7 @@ fn a_file_read_that_never_returns_fails_at_the_fetch_timeout_without_holding_up_
         dropped.send(())
     });
     let shut_down = shutdown.recv_timeout(Duration::from_secs(5));
-    drop(
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fifo)
-            .unwrap(),
-    );
+    release_the_reader(&fifo);
     let failed = outcome
         .expect("the read outlived the fetch timeout")
         .unwrap_err();
@@ -875,16 +886,31 @@ fn a_file_read_that_never_returns_fails_at_the_fetch_timeout_without_holding_up_
 #[cfg(unix)]
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_file_read_that_never_returns_gives_up_after_a_second_under_a_longer_fetch_timeout() {
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = fifo_in(directory.path());
+    let url = file_url(&fifo);
+    let policy = RetryPolicy {
+        timeout: Duration::from_secs(30),
+        ..POLICY
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(3), fetched(&url, policy)).await;
+    release_the_reader(&fifo);
+    let failed = outcome
+        .expect("the read waited out the fetch timeout")
+        .unwrap_err();
+    assert_eq!(
+        failed.reason,
+        format!("error fetching {url}: could not read the cost map file: timed out")
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_file_an_earlier_read_is_still_stuck_on_fails_at_once_until_that_read_returns() {
     let directory = tempfile::tempdir().unwrap();
-    let fifo = directory.path().join("cost.json");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
+    let fifo = fifo_in(directory.path());
     let url = file_url(&fifo);
     let policy = RetryPolicy {
         timeout: Duration::from_millis(200),
@@ -897,13 +923,7 @@ async fn a_file_an_earlier_read_is_still_stuck_on_fails_at_once_until_that_read_
         format!("error fetching {url}: an earlier read of the cost map file has not returned")
     );
     assert!(!failed.retryable);
-    drop(
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fifo)
-            .unwrap(),
-    );
+    release_the_reader(&fifo);
     std::fs::remove_file(&fifo).unwrap();
     std::fs::write(&fifo, b"{}").unwrap();
     let read_again = async {

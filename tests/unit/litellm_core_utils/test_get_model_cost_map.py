@@ -749,7 +749,6 @@ def test_register_model_from_a_file_url_reads_the_file_in_offline_mode(tmp_path:
 
 @pytest.fixture
 def cost_map_url_honored(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Lets ``get_model_cost_map`` load its URL, then serves the bundled map again."""
     monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
     monkeypatch.delenv("LITELLM_OFFLINE_MODE", raising=False)
     yield
