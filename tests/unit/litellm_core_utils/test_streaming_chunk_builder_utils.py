@@ -64,6 +64,15 @@ def test_gemini_stream_keeps_defaulted_zeros_distinct_from_reported_zeros(
         assert usage.is_unreported("total_tokens") is missing_total
 
 
+def test_usage_ignores_private_provenance_from_the_wire() -> None:
+    chunk: Final = ModelResponseStream(
+        usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2, "_provenance": None}
+    )
+    assert isinstance(chunk.usage, Usage)
+    assert chunk.usage.prompt_tokens == 1
+    assert chunk.usage.is_unreported("prompt_tokens") is False
+
+
 @pytest.mark.parametrize("routed_provider", (False, True))
 @pytest.mark.parametrize(
     ("profile_rates", "registered_rates", "expected_cost"),

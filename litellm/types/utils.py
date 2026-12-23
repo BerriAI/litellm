@@ -2056,6 +2056,9 @@ class _UsageProvenance:
     unreported_counts: frozenset[UsageCount] = dataclasses.field(default=frozenset(), compare=False)
 
 
+_EMPTY_USAGE_PROVENANCE: Final = _UsageProvenance()
+
+
 class Usage(SafeAttributeModel, CompletionUsage):
     model_config = ConfigDict(defer_build=False)
 
@@ -2066,7 +2069,7 @@ class Usage(SafeAttributeModel, CompletionUsage):
         0
     )  # hidden param for prompt caching. Might change, once openai introduces their equivalent.
     _dropped_non_finite_cost: bool = PrivateAttr(False)
-    _provenance: _UsageProvenance = PrivateAttr(default_factory=_UsageProvenance)
+    _provenance: _UsageProvenance = PrivateAttr(default_factory=lambda: _EMPTY_USAGE_PROVENANCE)
 
     server_tool_use: ServerToolUse | None = None
     cost: float | None = None
@@ -2194,7 +2197,8 @@ class Usage(SafeAttributeModel, CompletionUsage):
             self._cache_read_input_tokens = params["prompt_cache_hit_tokens"]
 
         for k, v in params.items():
-            setattr(self, k, v)
+            if k != "_provenance":
+                setattr(self, k, v)
         self._dropped_non_finite_cost = dropped_non_finite_cost
 
     @staticmethod
