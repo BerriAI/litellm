@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from itertools import chain
@@ -6350,26 +6351,98 @@ class TestHostedWebSearchReplay:
         assert json.loads(content[content.index("{") :]) == input_item
 
     @pytest.mark.parametrize(
+        "item",
+        (
+            {"type": "web_search_call", "action": {"type": "search", "query": "litellm release", "queries": ["a"]}},
+            {"type": "web_search_call", "status": "completed"},
+            {"type": "web_search_call", "id": "ws_no_status"},
+            {"type": "web_search_call", "status": "in_progress", "action": {"type": "search", "query": "pending"}},
+            {"type": "web_search_call"},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search"}},
+            {
+                "type": "web_search_call",
+                "id": "ws_1",
+                "status": "completed",
+                "action": {"type": "search", "queries": ["a"]},
+            },
+            {
+                "type": "web_search_call",
+                "id": "ws_1",
+                "status": "completed",
+                "action": {"type": "find_in_page", "pattern": "x"},
+            },
+            {
+                "type": "web_search_call",
+                "id": "ws_1",
+                "status": "completed",
+                "action": {"type": "find_in_page", "url": "u"},
+            },
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "find_in_page"}},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "open_page"}},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "other"}},
+            {"type": "web_search_call", "action": {"type": "other"}, "encrypted_content": "opaque"},
+        ),
+        ids=(
+            "no-id-or-status",
+            "no-id-or-action",
+            "no-status-or-action",
+            "pending-without-id",
+            "type-only",
+            "search-without-query",
+            "search-with-only-queries",
+            "find-without-url",
+            "find-without-pattern",
+            "find-without-url-or-pattern",
+            "open-page-without-url",
+            "other-action",
+            "other-action-without-id-or-status",
+        ),
+    )
+    def test_replays_a_search_with_the_fields_codex_leaves_out(self, item: Mapping[str, object]) -> None:
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Search for the latest release"},
+                dict(item),
+                {"role": "assistant", "content": "Found it"},
+                {"role": "user", "content": "Which query did you use?"},
+            ],
+            responses_api_request={},
+        )
+
+        assert [message["role"] for message in messages] == ["user", "assistant", "assistant", "user"]
+        assert set(messages[1]) == {"role", "content"}
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert content.startswith("Hosted web search: ")
+        assert json.loads(content.removeprefix("Hosted web search: ")) == item
+
+    @pytest.mark.parametrize(
         "fields",
         (
-            {"status": "completed"},
-            {"id": "ws_invalid"},
             {"id": 42, "status": "completed"},
             {"id": "ws_invalid", "status": "invalid"},
             {"id": "ws_invalid", "status": "completed", "action": None},
             {"id": "ws_invalid", "status": "completed", "action": 42},
             {"id": "ws_invalid", "status": "completed", "action": {"type": "invalid"}},
-            {"id": "ws_invalid", "status": "completed", "action": {"type": "find_in_page"}},
+            {"id": None},
+            {"status": 42},
+            {"action": {"type": "search", "query": 42}},
+            {"action": {"type": "search", "queries": "litellm"}},
+            {"action": {"type": "find_in_page", "url": 7}},
+            {"action": {}},
         ),
         ids=(
-            "missing-id",
-            "missing-status",
             "invalid-id",
             "invalid-status",
             "null-action",
             "invalid-action-type",
             "unknown-action",
-            "incomplete-action",
+            "null-id",
+            "non-string-status-without-id",
+            "non-string-query-without-id",
+            "string-queries-without-id",
+            "non-string-url-without-id",
+            "action-without-type",
         ),
     )
     def test_rejects_search_with_other_invalid_fields(self, fields: Mapping[str, object]) -> None:
@@ -6380,21 +6453,28 @@ class TestHostedWebSearchReplay:
 
         assert error.value.status_code == 400
 
-    def test_names_the_missing_search_id_in_the_error(self) -> None:
-        with pytest.raises(litellm.BadRequestError, match=r"input\[1\]\.id: Field required") as error:
+    @pytest.mark.parametrize(
+        ("search", "param", "message"),
+        (
+            ({"id": 42}, "input[1].id", "input[1].id: Input should be a valid string"),
+            (
+                {"action": {"type": "find_in_page", "url": 7}},
+                "input[1].action.find_in_page.url",
+                "input[1].action.find_in_page.url: Input should be a valid string",
+            ),
+        ),
+        ids=("id", "nested-action-field"),
+    )
+    def test_names_the_invalid_search_field_in_the_error(
+        self, search: Mapping[str, object], param: str, message: str
+    ) -> None:
+        with pytest.raises(litellm.BadRequestError, match=re.escape(message)) as error:
             LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-                input=[
-                    {"role": "user", "content": "Open example.com"},
-                    {
-                        "type": "web_search_call",
-                        "status": "completed",
-                        "action": {"type": "open_page", "url": "https://example.com/"},
-                    }
-                ],
+                input=[{"role": "user", "content": "Open example.com"}, {"type": "web_search_call", **search}],
                 responses_api_request={},
             )
 
-        assert error.value.param == "input[1].id"
+        assert error.value.param == param
 
     @pytest.mark.parametrize("order", ((0, 1, 2, 3), (1, 0, 3, 2), (1, 3, 0, 2)))
     @pytest.mark.parametrize("modify_params", (False, True))

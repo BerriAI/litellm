@@ -7327,13 +7327,29 @@ class TestResponsesInputTokens:
         }
         counter.assert_not_awaited()
 
-    def test_web_search_call_without_id_returns_400_naming_id(self):
+    def test_web_search_call_codex_replays_without_id_or_status_is_counted(self):
+        response, counter = self._post_input_tokens(
+            {
+                "model": "gpt-4o",
+                "input": [
+                    {"type": "web_search_call", "action": {"type": "search", "query": "litellm release"}},
+                    {"role": "user", "content": "Which query did you use?"},
+                ],
+            }
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["input_tokens"] == 13
+        counter.assert_awaited_once()
+
+    def test_web_search_call_with_non_string_id_returns_400_naming_id(self):
         response, counter = self._post_input_tokens(
             {
                 "model": "gpt-4o",
                 "input": [
                     {
                         "type": "web_search_call",
+                        "id": 42,
                         "status": "completed",
                         "action": {"type": "open_page", "url": "https://example.com/"},
                     }
@@ -7344,7 +7360,7 @@ class TestResponsesInputTokens:
         assert response.status_code == 400, response.text
         error: Final = response.json()["error"]
         assert (error["type"], error["param"]) == ("invalid_request_error", "input[0].id")
-        assert "input[0].id: Field required" in error["message"]
+        assert "input[0].id: Input should be a valid string" in error["message"]
         counter.assert_not_awaited()
 
     def test_invalid_tools_returns_openai_400(self):

@@ -165,6 +165,7 @@ from litellm.types.llms.openai import (
     ValidChatCompletionMessageContentTypesLiteral,
 )
 from litellm.types.responses.main import (
+    REPLAYED_WEB_SEARCH_CALL,
     WEB_SEARCH_CALL_ID_PREFIX,
     CustomToolCallOutputItem,
     GenericResponseOutputItem,
@@ -720,28 +721,26 @@ class _InvalidWebSearchCall(BadRequestError):
     pass
 
 
-def _invalid_web_search_call(exc: ValidationError, item_path: str = "") -> _InvalidWebSearchCall | None:
-    errors: Final = exc.errors(include_url=False, include_input=False)
-    if len(errors) == 1 and errors[0]["type"] == "missing" and errors[0]["loc"] == ("action",):
-        return None
-    paths: Final = [".".join(filter(None, (item_path, *map(str, error["loc"])))) for error in errors]
-    fields: Final = (f"{path}: {error['msg']}" for path, error in zip(paths, errors, strict=True))
-    return _InvalidWebSearchCall(
-        message=f"Invalid web_search_call input item. {'; '.join(fields)}",
-        model="",
-        llm_provider="",
-        body={"param": paths[0]},
-    )
+def _invalid_web_search_call(item: object, item_path: str = "") -> _InvalidWebSearchCall | None:
+    try:
+        REPLAYED_WEB_SEARCH_CALL.validate_python(item)
+    except ValidationError as exc:
+        errors: Final = exc.errors(include_url=False, include_input=False)
+        paths: Final = [".".join(filter(None, (item_path, *map(str, error["loc"])))) for error in errors]
+        fields: Final = (f"{path}: {error['msg']}" for path, error in zip(paths, errors, strict=True))
+        return _InvalidWebSearchCall(
+            message=f"Invalid web_search_call input item. {'; '.join(fields)}",
+            model="",
+            llm_provider="",
+            body={"param": paths[0]},
+        )
+    return None
 
 
 def _invalid_web_search_call_at(index: int, item: object) -> _InvalidWebSearchCall | None:
     if message_field(item, "type") != "web_search_call" or is_gemini_web_search_call(item):
         return None
-    try:
-        ResponseFunctionWebSearch.model_validate(item)
-    except ValidationError as exc:
-        return _invalid_web_search_call(exc, f"input[{index}]")
-    return None
+    return _invalid_web_search_call(item, f"input[{index}]")
 
 
 def _first_invalid_web_search_call(
@@ -2981,14 +2980,14 @@ class LiteLLMCompletionResponsesConfig:
             try:
                 search: Final = ResponseFunctionWebSearch.model_validate(input_item)
             except ValidationError as exc:
-                invalid_search: Final = _invalid_web_search_call(exc)
+                invalid_search: Final = _invalid_web_search_call(input_item)
                 if invalid_search is not None:
                     raise invalid_search from exc
-                replay: Final = ResponseFunctionWebSearch.model_construct(None, **input_item)
                 return [
                     GenericChatCompletionMessage(
                         role="assistant",
-                        content="Hosted web search: " + replay.model_dump_json(exclude_none=True),
+                        content="Hosted web search: "
+                        + json.dumps(input_item, ensure_ascii=False, separators=(",", ":")),
                     )
                 ]
             hosted_search_text: Final = "Hosted web search: " + search.model_dump_json(exclude_none=True)
