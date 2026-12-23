@@ -120,6 +120,7 @@ def _response_cost(raw_response: httpx.Response) -> float | None:
 
 class _LiteLLMProxyHop(BaseDecisionsConfig):
     confidence_optional = True
+    safety_identifier_max_length = OpenAIDecisionsConfig.safety_identifier_max_length
     api_base_env = ("LITELLM_PROXY_API_BASE",)
     api_key_env = ("LITELLM_PROXY_API_KEY",)
     api_key_required = False
@@ -197,7 +198,6 @@ class LiteLLMProxySystemOneConfig(_LiteLLMProxyHop):
 
 class LiteLLMProxyDecisionsConfig(_LiteLLMProxyHop, OpenAIDecisionsConfig):
     openai_evidence_fields = ParallelAIDecisionsConfig.openai_evidence_fields
-    safety_identifier_max_length = None
 
     def systemone_config(self) -> BaseDecisionsConfig:
         return LiteLLMProxySystemOneConfig()

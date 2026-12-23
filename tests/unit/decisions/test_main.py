@@ -2748,25 +2748,54 @@ async def test_a_safety_identifier_longer_than_openai_takes_is_dropped_only_unde
     )
 
 
+_GATEWAY_SAFETY_IDENTIFIER_LIMIT: Final = 64  # Vercel AI Gateway safety identifiers docs, updated 2026-11-08: "at most 64 characters"
+_SAFETY_IDENTIFIER_HOPS: Final = (
+    ("litellm_proxy/luna-only", "https://proxy.example/v1/decisions", _OPENAI_SAFETY_IDENTIFIER_LIMIT),
+    (
+        "vercel_ai_gateway/openai/gpt-6-luna-decisions",
+        "https://ai-gateway.vercel.sh/v1/decisions",
+        _GATEWAY_SAFETY_IDENTIFIER_LIMIT,
+    ),
+)
+
+
 @pytest.mark.asyncio
-async def test_a_litellm_proxy_hop_gets_a_safety_identifier_of_any_length_under_drop_params(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("model", "url", "limit"), _SAFETY_IDENTIFIER_HOPS, ids=("litellm_proxy", "vercel_ai_gateway"))
+@pytest.mark.parametrize(
+    ("extra", "drop_params", "sent"),
+    ((0, True, True), (1, True, False), (1, False, True)),
+    ids=("at_the_limit", "past_the_limit_under_drop_params", "past_the_limit_strict"),
+)
+async def test_a_safety_identifier_past_the_limit_of_the_service_it_goes_to_is_dropped_only_under_drop_params(
+    model: str,
+    url: str,
+    limit: int,
+    extra: int,
+    drop_params: bool,
+    sent: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setenv("LITELLM_PROXY_API_BASE", "https://proxy.example/v1")
     monkeypatch.setenv("LITELLM_PROXY_API_KEY", "proxy-key")
-    route: Final = respx_mock.post("https://proxy.example/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
-    safety_identifier: Final = "u" * (_OPENAI_SAFETY_IDENTIFIER_LIMIT * 2)
+    monkeypatch.delenv("VERCEL_AI_GATEWAY_API_BASE", raising=False)
+    monkeypatch.setenv("VERCEL_AI_GATEWAY_API_KEY", "gateway-key")
+    route: Final = respx_mock.post(url).respond(json=_OPENAI_PREDICATE_RESPONSE)
+    safety_identifier: Final = "u" * (limit + extra)
 
     await litellm.adecisions(
-        model="litellm_proxy/jev-central",
+        model=model,
         input="review",
         questions=_PREDICATE_QUESTIONS,
         safety_identifier=safety_identifier,
-        drop_params=True,
+        drop_params=drop_params,
     )
 
     assert route.called
-    assert json.loads(respx_mock.calls[0].request.content)["safety_identifier"] == safety_identifier
+    assert json.loads(respx_mock.calls[0].request.content).get("safety_identifier") == (
+        safety_identifier if sent else None
+    )
 
 
 _MALFORMED_EXTRA_HEADERS: Final[tuple[object, ...]] = ("X-Foo: bar", 7, ["X-Foo: bar"], [["X-Foo", "bar"]])
