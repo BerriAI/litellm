@@ -149132,6 +149132,70 @@
         "output_vector_size": 4096,
         "source": "https://lyceum.technology/models/"
     },
+    "vora/qwen4-35b-a3b": {
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "vora",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 32768,
+        "metadata": {
+            "notes": "Vora Compute is billed via a flat-rate subscription with unlimited tokens, so per-token API rates are 0.0. Current subscription prices are at https://voracompute.com/inference#pricing."
+        },
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "xhigh"
+        ],
+        "source": "https://inference.voracompute.com/docs/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "vora/muse-glimmer-1.5-30b": {
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "vora",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "metadata": {
+            "notes": "Vora Compute is billed via a flat-rate subscription with unlimited tokens, so per-token API rates are 0.0. Current subscription prices are at https://voracompute.com/inference#pricing."
+        },
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+        ],
+        "source": "https://inference.voracompute.com/docs/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "us-gov.openai.gpt-5.6-cyber": {
         "bedrock_provider_config": {
             "supports_converse_tool_result_images": false,
