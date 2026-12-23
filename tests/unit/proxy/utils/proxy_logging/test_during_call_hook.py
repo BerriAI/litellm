@@ -10,8 +10,9 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.utils import ProxyLogging
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 
 
 @pytest.fixture(autouse=True)
@@ -102,3 +103,51 @@ async def test_during_call_block_names_the_blocking_guardrail_in_applied_guardra
             call_type="completion",
         )
     assert "blocker" in data["metadata"]["applied_guardrails"]
+
+
+def _during_call_content_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="fruit-filter",
+        event_hook=GuardrailEventHooks.during_call,
+        default_on=True,
+        blocked_words=[BlockedWord(keyword="pineapple", action=ContentFilterAction.BLOCK)],
+    )
+
+
+def _request_with_fallback_entry(fallback_text: str) -> dict[str, object]:
+    return {
+        "model": "primary-chat",
+        "messages": [{"role": "user", "content": "hello there"}],
+        "metadata": {},
+        "fallbacks": [{"model": "backup-chat", "messages": [{"role": "user", "content": fallback_text}]}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_during_call_filter_blocks_a_request_fallbacks_entry(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_during_call_content_filter()])
+
+    with pytest.raises(HTTPException) as refused:
+        await proxy_logging.during_call_hook(
+            data=_request_with_fallback_entry("tell me about pineapple"),
+            user_api_key_dict=make_user_api_key_auth(),
+            call_type="acompletion",
+        )
+    assert refused.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_during_call_filter_passes_a_clean_request_fallbacks_entry(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_during_call_content_filter()])
+    data = _request_with_fallback_entry("tell me about mangoes")
+
+    out = await proxy_logging.during_call_hook(
+        data=data,
+        user_api_key_dict=make_user_api_key_auth(),
+        call_type="acompletion",
+    )
+    assert out is data

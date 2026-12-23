@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -1040,39 +1041,46 @@ def _check_banned_params(
         raise _banned_param_error(param)
 
 
-_FALLBACK_FIELDS: Final[tuple[str, ...]] = (
+REQUEST_FALLBACK_FIELDS: Final[tuple[str, ...]] = (
     "fallbacks",
     "context_window_fallbacks",
     "content_policy_fallbacks",
 )
+ROUTER_SETTINGS_OVERRIDE_FIELD: Final = "router_settings_override"
 
 
 def _iter_fallback_field_values(request_body: Mapping[str, object]) -> Iterator[object]:
-    override: Final = request_body.get("router_settings_override")
+    override: Final = request_body.get(ROUTER_SETTINGS_OVERRIDE_FIELD)
     for source in (request_body, override):
         if isinstance(source, Mapping):
-            for field in _FALLBACK_FIELDS:
+            for field in REQUEST_FALLBACK_FIELDS:
                 yield source.get(field)
 
 
-def _iter_fallback_targets(value: object, depth: int) -> Iterator[str | Mapping[str, object]]:
+def reject_deep_fallback_nesting(depth: int) -> None:
     if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
         raise ValueError("Rejected Request: fallback nesting exceeds the allowed validation depth.")
-    if not isinstance(value, list):
-        return
-    for item in value:
+
+
+def fallback_entry_is_target(entry: Mapping[str, object]) -> bool:
+    values: Final = tuple(entry.values())
+    return not (values and all(isinstance(value, list) for value in values))
+
+
+def fallback_entry_nested_keys(entry: Mapping[str, object]) -> tuple[str, ...]:
+    return REQUEST_FALLBACK_FIELDS if isinstance(entry.get("model"), str) else tuple(entry)
+
+
+def _iter_fallback_targets(value: object, depth: int) -> Iterator[str | Mapping[str, object]]:
+    reject_deep_fallback_nesting(depth)
+    for item in as_object_list(value) or ():
         if isinstance(item, str):
             yield item
-        elif isinstance(item, Mapping):
-            values = tuple(item.values())
-            if not (values and all(isinstance(v, list) for v in values)):
-                yield item
-            if isinstance(item.get("model"), str):
-                for field in _FALLBACK_FIELDS:
-                    yield from _iter_fallback_targets(item.get(field), depth + 1)
-            else:
-                for target_list in values:
-                    yield from _iter_fallback_targets(target_list, depth + 1)
+        elif (entry := as_str_mapping(item)) is not None:
+            if fallback_entry_is_target(entry):
+                yield entry
+            for key in fallback_entry_nested_keys(entry):
+                yield from _iter_fallback_targets(entry.get(key), depth + 1)
 
 
 def _reject_client_chosen_federation(litellm_params: Mapping[str, object], *, manages_deployments: bool) -> None:

@@ -6248,13 +6248,13 @@ class TestPanwAirsScanIdExposure:
     def test_client_supplied_scan_ids_are_stripped(self):
         from litellm.proxy.litellm_pre_call_utils import (
             _UNTRUSTED_METADATA_CONTROL_FIELDS,
-            _UNTRUSTED_ROOT_CONTROL_FIELDS,
+            UNTRUSTED_ROOT_CONTROL_FIELDS,
         )
 
         assert "guardrail_scan_ids" in _UNTRUSTED_METADATA_CONTROL_FIELDS
-        assert "guardrail_scan_ids" in _UNTRUSTED_ROOT_CONTROL_FIELDS
+        assert "guardrail_scan_ids" in UNTRUSTED_ROOT_CONTROL_FIELDS
         assert "guardrail_scan_metadata" in _UNTRUSTED_METADATA_CONTROL_FIELDS
-        assert "guardrail_scan_metadata" in _UNTRUSTED_ROOT_CONTROL_FIELDS
+        assert "guardrail_scan_metadata" in UNTRUSTED_ROOT_CONTROL_FIELDS
 
 
 class TestPanwAirsBlockedErrorDetailPassthrough:

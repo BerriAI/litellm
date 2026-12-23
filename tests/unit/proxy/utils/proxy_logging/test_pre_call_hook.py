@@ -14,8 +14,9 @@ from litellm.exceptions import RejectedRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.utils import ProxyLogging
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral
 
 
@@ -1065,3 +1066,90 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
     expected: Final = [{"role": "system", "content": "Answer in one short sentence"}, *client_input]
     assert data["input"] == expected
     assert logging_obj.model_call_details["messages"] == expected
+
+
+def _content_filter(action: ContentFilterAction) -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="fruit-filter",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        blocked_words=[BlockedWord(keyword="pineapple", action=action)],
+    )
+
+
+def _request_with_fallback_entry(fallback_text: str) -> dict[str, object]:
+    return {
+        "model": "primary-chat",
+        "messages": [{"role": "user", "content": "hello there"}],
+        "metadata": {},
+        "fallbacks": [{"model": "backup-chat", "messages": [{"role": "user", "content": fallback_text}]}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_word_in_a_request_fallbacks_entry_refuses_the_request(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.BLOCK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    with pytest.raises(HTTPException) as refused:
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(),
+            data=_request_with_fallback_entry("tell me about pineapple"),
+            call_type="acompletion",
+        )
+    assert refused.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_masking_filter_masks_the_request_fallbacks_entry_it_returns(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.MASK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    data: Final = _request_with_fallback_entry("tell me about pineapple")
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=data,
+        call_type="acompletion",
+    )
+    (entry,) = out["fallbacks"]
+    assert entry["model"] == "backup-chat"
+    assert "pineapple" not in entry["messages"][0]["content"]
+    assert "[KEYWORD_REDACTED]" in entry["messages"][0]["content"]
+    assert out["messages"] == [{"role": "user", "content": "hello there"}]
+
+
+@pytest.mark.asyncio
+async def test_skip_guardrails_leaves_request_fallbacks_entries_unscanned(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.BLOCK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    data: Final = _request_with_fallback_entry("tell me about pineapple")
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=data,
+        call_type="acompletion",
+        skip_guardrails=True,
+    )
+    assert out is data
+    assert out["fallbacks"][0]["messages"][0]["content"] == "tell me about pineapple"
+
+
+@pytest.mark.asyncio
+async def test_a_clean_request_fallbacks_entry_passes_unchanged(proxy_logging, make_user_api_key_auth, monkeypatch):
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.BLOCK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=_request_with_fallback_entry("tell me about mangoes"),
+        call_type="acompletion",
+    )
+    assert out["fallbacks"] == [
+        {"model": "backup-chat", "messages": [{"role": "user", "content": "tell me about mangoes"}]}
+    ]

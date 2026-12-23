@@ -605,7 +605,7 @@ def _exact_cache_partition_digest(tenant: tuple[str | None, ...]) -> str:
     return hashlib.sha256(json.dumps(tenant).encode("utf-8")).hexdigest()
 
 
-_UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
+UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "weights",
     "_router_weights",
     "_encrypted_content_affinity_pinned",
@@ -3735,7 +3735,7 @@ async def add_litellm_data_to_request(
     _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
     _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
     drop_client_set_user_api_key_fields(_body)
-    for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
+    for _internal_key in UNTRUSTED_ROOT_CONTROL_FIELDS:
         if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
             continue
         data.pop(_internal_key, None)

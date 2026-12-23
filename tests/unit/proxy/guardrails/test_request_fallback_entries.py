@@ -1,0 +1,193 @@
+"""Guardrails see a request's own fallbacks entries the way the fallback hop would send them."""
+
+import copy
+from collections.abc import Mapping
+from typing import Final
+
+import pytest
+
+from litellm.proxy.guardrails.request_fallback_entries import scan_request_fallback_entries
+
+BLOCKED_WORD: Final = "pineapple"
+MASK: Final = "[MASKED]"
+CLEAN_MESSAGES: Final = ({"role": "user", "content": "hello"},)
+BLOCKED_MESSAGES: Final = ({"role": "user", "content": f"tell me about {BLOCKED_WORD}"},)
+MASKED_MESSAGES: Final = [{"role": "user", "content": f"tell me about {MASK}"}]
+
+
+def _messages(messages: tuple[dict[str, str], ...]) -> list[dict[str, str]]:  # mutable-ok: request payload shape
+    return copy.deepcopy(list(messages))
+
+
+def _request(**fields: object) -> dict[str, object]:  # mutable-ok: request payload shape
+    return {"model": "primary", "messages": _messages(CLEAN_MESSAGES), **fields}
+
+
+def _masked(value: object) -> object:
+    if isinstance(value, str):
+        return value.replace(BLOCKED_WORD, MASK)
+    if isinstance(value, list):
+        return [_masked(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _masked(item) for key, item in value.items()}
+    return value
+
+
+class _RecordingScanner:
+    def __init__(self, *, blocks: bool = False, reroute_to: str | None = None, returns_none: bool = False) -> None:
+        self.blocks: Final = blocks
+        self.reroute_to: Final = reroute_to
+        self.returns_none: Final = returns_none
+        self.inputs: Final[list[dict[str, object]]] = []  # mutable-ok: records what each scan received
+
+    async def __call__(self, scan_input: dict[str, object]) -> Mapping[str, object] | None:  # mutable-ok: payload
+        self.inputs.append(copy.deepcopy(scan_input))
+        if self.blocks and BLOCKED_WORD in str(scan_input.get("messages")):
+            raise ValueError("blocked by the fake guardrail")
+        scan_input["messages"] = _masked(scan_input.get("messages"))  # rebind-ok: a guardrail edits its input
+        metadata: Final = scan_input.get("metadata")
+        if isinstance(metadata, dict):
+            metadata["applied_guardrails"] = ["fake"]  # writable-ok: guardrails stamp their metadata in place
+        if self.reroute_to is not None:
+            scan_input["model"] = self.reroute_to  # rebind-ok: a guardrail reroutes its input
+        return None if self.returns_none else scan_input
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_word_in_a_fallbacks_entry_raises() -> None:
+    request: Final = _request(fallbacks=[{"model": "backup", "messages": _messages(BLOCKED_MESSAGES)}])
+    with pytest.raises(ValueError, match="blocked by the fake guardrail"):
+        await scan_request_fallback_entries(request, _RecordingScanner(blocks=True))
+
+
+@pytest.mark.asyncio
+async def test_a_masked_entry_lands_in_the_rebuilt_request_and_leaves_the_rest_alone() -> None:
+    entry: Final = {"model": "backup", "messages": _messages(BLOCKED_MESSAGES), "temperature": 0.3, "fallbacks": None}
+    request: Final = _request(fallbacks=["plain-backup", entry], context_window_fallbacks=None)
+    rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner())
+    assert rebuilt["fallbacks"] == [
+        "plain-backup",
+        {"model": "backup", "messages": MASKED_MESSAGES, "temperature": 0.3, "fallbacks": None},
+    ]
+    assert rebuilt["context_window_fallbacks"] is None
+    assert rebuilt["messages"] == list(CLEAN_MESSAGES)
+    assert entry["messages"] == list(BLOCKED_MESSAGES)
+    assert request["fallbacks"] == ["plain-backup", entry]
+
+
+@pytest.mark.asyncio
+async def test_the_scan_sees_the_entry_laid_over_the_checked_request() -> None:
+    scanner: Final = _RecordingScanner()
+    request: Final = _request(
+        user="caller-1",
+        max_tokens=50,
+        fallbacks=[{"model": "backup", "messages": _messages(BLOCKED_MESSAGES), "max_tokens": 10}],
+    )
+    await scan_request_fallback_entries(request, scanner)
+    assert scanner.inputs == [
+        {
+            **request,
+            "model": "backup",
+            "messages": list(BLOCKED_MESSAGES),
+            "max_tokens": 10,
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_mask_written_in_place_lands_when_the_scanner_returns_nothing() -> None:
+    request: Final = _request(fallbacks=[{"model": "backup", "messages": _messages(BLOCKED_MESSAGES)}])
+    rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner(returns_none=True))
+    assert rebuilt["fallbacks"] == [{"model": "backup", "messages": MASKED_MESSAGES}]
+
+
+@pytest.mark.asyncio
+async def test_a_rerouted_model_lands_in_the_entry() -> None:
+    request: Final = _request(fallbacks=[{"model": "backup", "messages": _messages(BLOCKED_MESSAGES)}])
+    rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner(reroute_to="private-backup"))
+    assert rebuilt["fallbacks"] == [{"model": "private-backup", "messages": MASKED_MESSAGES}]
+
+
+@pytest.mark.parametrize(
+    "fallbacks",
+    (
+        ["backup-a", "backup-b"],
+        [{"model": "backup"}],
+        [{"model": "backup", "temperature": 0.1, "max_tokens": 5, "stream": True, "num_retries": 2}],
+        [{"primary": ["backup-a"]}],
+        [{"model": "backup", "metadata": {"tags": ["a"]}, "guardrails": [], "stream": False}],
+        [{"model": "backup", "fallbacks": ["backup-b"]}],
+    ),
+    ids=("strings", "model-only", "scalar-knobs", "group-keyed-strings", "selection-keys-only", "nested-strings"),
+)
+@pytest.mark.asyncio
+async def test_entries_without_their_own_content_cost_no_scan(fallbacks: list[object]) -> None:
+    scanner: Final = _RecordingScanner(blocks=True)
+    request: Final = _request(fallbacks=fallbacks, context_window_fallbacks=fallbacks)
+    assert await scan_request_fallback_entries(request, scanner) is request
+    assert scanner.inputs == []
+
+
+@pytest.mark.asyncio
+async def test_a_request_without_fallbacks_is_returned_untouched() -> None:
+    scanner: Final = _RecordingScanner(blocks=True)
+    request: Final = _request()
+    assert await scan_request_fallback_entries(request, scanner) is request
+    assert scanner.inputs == []
+
+
+@pytest.mark.asyncio
+async def test_an_entry_cannot_switch_its_own_scan_off() -> None:
+    scanner: Final = _RecordingScanner()
+    request_metadata: Final = {"user_api_key_metadata": {"disable_global_guardrails": False}, "tags": ["prod"]}
+    entry: Final = {
+        "model": "backup",
+        "messages": _messages(BLOCKED_MESSAGES),
+        "metadata": {"user_api_key_metadata": {"disable_global_guardrails": True}},
+        "litellm_metadata": {"guardrails": []},
+        "disable_global_guardrails": True,
+        "opted_out_global_guardrails": ["content-filter"],
+        "guardrails": [],
+        "tags": ["skip-scans"],
+        "stream": True,
+    }
+    request: Final = _request(metadata=request_metadata, guardrails=["content-filter"], fallbacks=[entry])
+    rebuilt: Final = await scan_request_fallback_entries(request, scanner)
+    (scan_input,) = scanner.inputs
+    assert scan_input["metadata"] == request_metadata
+    assert scan_input["guardrails"] == ["content-filter"]
+    assert {"litellm_metadata", "disable_global_guardrails", "opted_out_global_guardrails", "tags", "stream"}.isdisjoint(
+        scan_input
+    )
+    assert scan_input["messages"] == list(BLOCKED_MESSAGES)
+    assert rebuilt["fallbacks"] == [{**entry, "messages": MASKED_MESSAGES}]
+    assert request["metadata"] == request_metadata
+
+
+def _entry(model: str, messages: object) -> dict[str, object]:  # mutable-ok: request payload shape
+    return {"model": model, "messages": copy.deepcopy(messages)}
+
+
+def _shapes(messages: object) -> tuple[dict[str, object], ...]:
+    return (
+        {"fallbacks": [{"primary": [_entry("backup", messages)]}]},
+        {"context_window_fallbacks": [_entry("backup", messages)]},
+        {"content_policy_fallbacks": [_entry("backup", messages)]},
+        {"router_settings_override": {"num_retries": 1, "fallbacks": [_entry("backup", messages)]}},
+        {"fallbacks": [{"model": "backup", "fallbacks": [_entry("last", messages)]}]},
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    tuple(zip(_shapes(list(BLOCKED_MESSAGES)), _shapes(MASKED_MESSAGES), strict=True)),
+    ids=("group-keyed", "context-window", "content-policy", "router-settings-override", "nested-entry"),
+)
+@pytest.mark.asyncio
+async def test_every_fallbacks_shape_is_scanned_and_rebuilt_in_place(
+    fields: dict[str, object], expected: dict[str, object]
+) -> None:
+    rebuilt: Final = await scan_request_fallback_entries(_request(**copy.deepcopy(fields)), _RecordingScanner())
+    assert {key: rebuilt[key] for key in fields} == expected
+    with pytest.raises(ValueError, match="blocked by the fake guardrail"):
+        await scan_request_fallback_entries(_request(**copy.deepcopy(fields)), _RecordingScanner(blocks=True))
