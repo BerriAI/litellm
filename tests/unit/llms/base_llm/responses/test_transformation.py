@@ -1831,6 +1831,7 @@ async def _cut_then_fall_back(
     monkeypatch: pytest.MonkeyPatch,
     exporter_factory: Callable[[], _ExportedRows] = _ExportedRows,
     observers: tuple[CustomLogger, ...] = (),
+    chat_upstream: Callable[[httpx.Request], httpx.Response] = _deepseek_completed_stream,
 ) -> _FallbackRun:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     spend_rows: Final = _SuccessPayloads()
@@ -1839,7 +1840,7 @@ async def _cut_then_fall_back(
         monkeypatch.setattr(litellm, registered_callbacks, [])
     monkeypatch.setattr(litellm, "callbacks", [spend_rows, *observers, exporter])
     respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=upstream)
-    respx_mock.post("https://deepseek.example/beta/chat/completions").mock(side_effect=_deepseek_completed_stream)
+    respx_mock.post("https://deepseek.example/beta/chat/completions").mock(side_effect=chat_upstream)
     router: Final = Router(
         model_list=[
             {"model_name": name, "litellm_params": {
@@ -2339,6 +2340,15 @@ async def test_responses_mcp_fallback_chain_bills_every_cut_round_once(
     _assert_client_and_exporters_match_the_spend_rows(run)
 
 
+_FIXED_MARGIN: Final = 0.01
+
+
+def _charge_fixed_margins(fixed_margins: Mapping[str, float], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm, "cost_margin_config", {provider: {"fixed_amount": fee} for provider, fee in fixed_margins.items()}
+    )
+
+
 class _ProviderBill:
     def __init__(self) -> None:
         self.cost: float = 0.0
@@ -2460,6 +2470,7 @@ _MCP_FAILING_SCENARIOS: Final = (
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fixed_margin", [0.0, _FIXED_MARGIN], ids=["no_margin", "fixed_margin"])
 @pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
 @pytest.mark.parametrize(("groups", "dead_models", "pre_text_cuts"), _MCP_FAILING_SCENARIOS)
 async def test_responses_mcp_fallback_chain_ending_in_failure_bills_every_cut_round_once(
@@ -2467,24 +2478,33 @@ async def test_responses_mcp_fallback_chain_ending_in_failure_bills_every_cut_ro
     dead_models: frozenset[str],
     pre_text_cuts: int,
     shares_logging: bool,
+    fixed_margin: float,
     priced_cut_and_fallback: None,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _charge_fixed_margins(MappingProxyType({"openai": fixed_margin, "deepseek": fixed_margin}), monkeypatch)
     bill: Final = _ProviderBill()
     run: Final = await _mcp_chain_ending_in_failure(
         groups, bill, dead_models, pre_text_cuts, shares_logging, respx_mock, monkeypatch
     )
 
+    charged: Final = bill.cost + fixed_margin
     if run.proxy_failure_row is None:
-        _assert_exports_sum_to(run.exports, bill.cost, bill.prompt_tokens, bill.completion_tokens)
+        _assert_exports_sum_to(run.exports, charged, bill.prompt_tokens, bill.completion_tokens)
     else:
-        assert sum(row["response_cost"] for row in run.success) + run.proxy_failure_row == pytest.approx(bill.cost)
+        assert sum(row["response_cost"] for row in run.success) + run.proxy_failure_row == pytest.approx(charged)
 
 
-def _provider_billed_cuts(bill: _ProviderBill, cut_models: frozenset[str]) -> Callable[[httpx.Request], httpx.Response]:
+def _provider_billed_cuts(
+    bill: _ProviderBill, cut_models: frozenset[str], pre_text_cuts: int = 0
+) -> Callable[[httpx.Request], httpx.Response]:
+    primary_calls: Final = itertools.count()
+
     def upstream(request: httpx.Request) -> httpx.Response:
         model: Final = json.loads(request.content)["model"]
+        if model == "primary-model" and next(primary_calls) < pre_text_cuts:
+            return bill.failed_round(f"openai/{model}", (_CUT_PRE_TEXT_INPUT_TOKENS, 0), _pre_text_cut_stream(model))
         if model in cut_models:
             return bill.failed_round(f"openai/{model}", _CUT_REPORTED_USAGE, _cut_stream(model, True))
         return bill.charge(f"openai/{model}", _FALLBACK_USAGE, _fallback_completed_stream(model))
@@ -2576,7 +2596,9 @@ async def _proxy_rows_of_a_cut_chain(
         pytest.param(_TWO_CUTS | {"fallback-model"}, _OPENAI_CHAIN, False, id="every_fallback_dead"),
     ],
 )
+@pytest.mark.parametrize("fixed_margin", [0.0, _FIXED_MARGIN], ids=["no_margin", "fixed_margin"])
 async def test_responses_fallback_proxy_failure_row_bills_each_cut_once_whether_or_not_a_success_log_billed_it(
+    fixed_margin: float,
     cut_models: frozenset[str],
     groups: Mapping[str, str],
     answered: bool,
@@ -2584,11 +2606,134 @@ async def test_responses_fallback_proxy_failure_row_bills_each_cut_once_whether_
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _charge_fixed_margins(MappingProxyType({"openai": fixed_margin}), monkeypatch)
     bill: Final = _ProviderBill()
     rows: Final = await _proxy_rows_of_a_cut_chain(bill, cut_models, groups, respx_mock, monkeypatch)
 
     assert len(rows.success) == int(answered)
-    assert sum(row["response_cost"] for row in rows.success) + (rows.failure or 0.0) == pytest.approx(bill.cost)
+    assert sum(row["response_cost"] for row in rows.success) + (rows.failure or 0.0) == pytest.approx(
+        bill.cost + fixed_margin
+    )
+
+
+def _provider_billed_chat_answer(bill: _ProviderBill) -> Callable[[httpx.Request], httpx.Response]:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        return bill.charge("deepseek/deepseek-chat", _FALLBACK_USAGE, _deepseek_completed_stream(request))
+
+    return upstream
+
+
+def _provider_billed_chat_cut(bill: _ProviderBill) -> Callable[[httpx.Request], httpx.Response]:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        cut: Final = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_ChatCutReportingUsage())
+        return bill.failed_round("deepseek/deepseek-chat", _CUT_REPORTED_USAGE, cut)
+
+    return upstream
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
+@pytest.mark.parametrize(
+    ("groups", "cut_models", "pre_text_cuts", "fixed_margins", "chat_upstream"),
+    [
+        pytest.param(
+            _OPENAI_FALLBACK, _ONE_CUT, 0, MappingProxyType({"openai": _FIXED_MARGIN}), _provider_billed_chat_answer,
+            id="fallback",
+        ),
+        pytest.param(
+            _OPENAI_FALLBACK, frozenset[str](), 1, MappingProxyType({"openai": _FIXED_MARGIN}),
+            _provider_billed_chat_answer, id="same_group_retry",
+        ),
+        pytest.param(
+            _OPENAI_CHAIN, _TWO_CUTS, 0, MappingProxyType({"openai": _FIXED_MARGIN}), _provider_billed_chat_answer,
+            id="two_hop_chain",
+        ),
+        pytest.param(
+            MappingProxyType({**_OPENAI_CHAIN, "middle": "deepseek/deepseek-chat"}), _ONE_CUT, 0,
+            MappingProxyType({"openai": _FIXED_MARGIN, "deepseek": _FIXED_MARGIN}), _provider_billed_chat_cut,
+            id="two_hop_chain_through_a_chat_bridge",
+        ),
+        pytest.param(
+            _BRIDGED_FALLBACK, _ONE_CUT, 0, MappingProxyType({"openai": _FIXED_MARGIN, "deepseek": 2 * _FIXED_MARGIN}),
+            _provider_billed_chat_answer, id="larger_fee_on_the_fallback",
+        ),
+        pytest.param(
+            _BRIDGED_FALLBACK, _ONE_CUT, 0, MappingProxyType({"openai": 2 * _FIXED_MARGIN, "deepseek": _FIXED_MARGIN}),
+            _provider_billed_chat_answer, id="larger_fee_on_the_cut",
+        ),
+    ],
+)
+async def test_responses_fallback_charges_the_fixed_margin_once_per_request(
+    groups: Mapping[str, str],
+    cut_models: frozenset[str],
+    pre_text_cuts: int,
+    fixed_margins: Mapping[str, float],
+    chat_upstream: Callable[[_ProviderBill], Callable[[httpx.Request], httpx.Response]],
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _charge_fixed_margins(fixed_margins, monkeypatch)
+    bill: Final = _ProviderBill()
+    run: Final = await _cut_then_fall_back(
+        _provider_billed_cuts(bill, cut_models, pre_text_cuts),
+        groups,
+        pre_text_cuts,
+        shares_logging,
+        respx_mock,
+        monkeypatch,
+        chat_upstream=chat_upstream(bill),
+    )
+
+    charged: Final = bill.cost + max(fixed_margins.values())
+    assert (run.billed["response_cost"], run.billed["cost_breakdown"]["total_cost"], run.client_usage.cost) == (
+        pytest.approx(charged),
+        pytest.approx(charged),
+        pytest.approx(charged),
+    )
+    _assert_exports_sum_to(run.exports, charged, bill.prompt_tokens, bill.completion_tokens)
+
+
+def _provider_billed_mcp_cuts(bill: _ProviderBill, cut_models: frozenset[str]) -> Callable[[httpx.Request], httpx.Response]:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        model: Final = body["model"]
+        if "function_call_output" not in json.dumps(body["input"]):
+            return bill.tool_round(f"openai/{model}", _echo_tool_round(model))
+        if model in cut_models:
+            return bill.failed_round(f"openai/{model}", _CUT_REPORTED_USAGE, _cut_stream(model, True))
+        return bill.charge(f"openai/{model}", _FALLBACK_USAGE, _fallback_completed_stream(model))
+
+    return upstream
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
+@pytest.mark.parametrize(
+    ("groups", "cut_models"),
+    [pytest.param(_OPENAI_FALLBACK, _ONE_CUT, id="fallback"), pytest.param(_OPENAI_CHAIN, _TWO_CUTS, id="two_hop_chain")],
+)
+async def test_responses_mcp_fallback_charges_the_fixed_margin_once_per_request(
+    groups: Mapping[str, str],
+    cut_models: frozenset[str],
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _charge_fixed_margins(MappingProxyType({"openai": _FIXED_MARGIN}), monkeypatch)
+    bill: Final = _ProviderBill()
+    run: Final = await _mcp_cut_then_fall_back(
+        groups, _provider_billed_mcp_cuts(bill, cut_models), 0, len(cut_models), shares_logging, respx_mock, monkeypatch
+    )
+
+    charged: Final = bill.cost + _FIXED_MARGIN
+    assert (sum(row["response_cost"] for row in run.success), run.client_usage.cost) == (
+        pytest.approx(charged),
+        pytest.approx(charged),
+    )
+    _assert_exports_sum_to(run.exports, charged, bill.prompt_tokens, bill.completion_tokens)
 
 
 def _usage_with_details(tokens: tuple[int, int], details: Mapping[str, object]) -> Mapping[str, object]:

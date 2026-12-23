@@ -500,7 +500,7 @@ _CONTINUED_PARTIAL_COST_KEY: Final = "mid_stream_partial_cost"
 _FAILURE_EVENT_HOOKS: Final = ("async_log_failure_event",)
 _SYNC_FAILURE_EVENT_HOOKS: Final = ("log_failure_event",)
 _FAILED_ATTEMPT_HOOKS: Final = ("async_log_failed_attempt", "async_log_failure_event")
-_STRING_FAILURE_LOGGERS: Final = frozenset({"langfuse", "logfire"})
+_STRING_FAILURE_LOGGERS: Final = frozenset({"logfire"})
 
 
 def _audience_key(callback: object) -> int | str:
@@ -1036,6 +1036,10 @@ class BilledRoundsDispatch:
 
 def _fixed_margin(cost_breakdown: CostBreakdown | None) -> float:
     return 0.0 if cost_breakdown is None else cost_breakdown.get("margin_fixed_amount", 0.0)
+
+
+def _repeated_fixed_margin(paid: float, cost_breakdown: CostBreakdown | None, cost: float) -> float:
+    return 0.0 if cost_breakdown is None else min(paid, _fixed_margin(cost_breakdown), cost)
 
 
 def _timestamp_seconds(moment: object) -> float | None:
@@ -4150,7 +4154,7 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> None:
         """Stash what an interrupted stream already consumed so the failure log bills it instead of zero."""
         self.model_call_details["combined_usage_object"] = usage
-        self.model_call_details["response_cost"] = response_cost
+        self.model_call_details["response_cost"] = self._less_fixed_margin_paid_by_cuts(response_cost)
 
     def record_failure_after_earlier_rounds(
         self, earlier: BilledRoundsSpend, failed_usage: Usage, failed_cost: float
@@ -4163,10 +4167,8 @@ class Logging(LiteLLMLoggingBaseClass):
         from litellm.responses.mcp.round_billing import breakdown_less_repeated_fixed_margin
 
         failed_breakdown: Final = None if self.cost_breakdown is earlier.cost_breakdown else self.cost_breakdown
-        repeated_fixed_margin: Final = (
-            0.0
-            if failed_breakdown is None
-            else min(_fixed_margin(earlier.cost_breakdown), _fixed_margin(failed_breakdown), earlier.cost, failed_cost)
+        repeated_fixed_margin: Final = _repeated_fixed_margin(
+            min(_fixed_margin(earlier.cost_breakdown), earlier.cost), failed_breakdown, failed_cost
         )
         self.model_call_details["combined_usage_object"] = failed_usage
         self.model_call_details["response_cost"] = failed_cost - repeated_fixed_margin
@@ -4174,8 +4176,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend, served_tier: str | None = None) -> None:
         """Bill every round of a fully streamed request on the failure log when a post-call hook rejects it."""
-        self.record_partial_usage_for_failure(usage_with_service_tier(spend.usage, served_tier), spend.cost)
         self.cost_breakdown = spend.cost_breakdown
+        self.record_partial_usage_for_failure(usage_with_service_tier(spend.usage, served_tier), spend.cost)
 
     def record_every_round_breakdown(self, cost_breakdown: CostBreakdown | None) -> None:
         self.cost_breakdown = cost_breakdown
@@ -4414,24 +4416,43 @@ class Logging(LiteLLMLoggingBaseClass):
         items: Final = _RECORDED_ITEMS.validate_python(recorded) if isinstance(recorded, tuple) else ()
         return tuple(cut for cut in items if isinstance(cut, CarriedSpend))
 
+    @property
+    def fixed_margin_paid(self) -> float:
+        return max(self._fixed_margin_paid_by_cuts, _fixed_margin(self.cost_breakdown))
+
+    @property
+    def _fixed_margin_paid_by_cuts(self) -> float:
+        return max((cut.fixed_margin_paid for cut in self.recorded_cuts), default=0.0)
+
+    def fixed_margin_repeated_after_cuts(self, cost: float) -> float:
+        """The fixed margin is a per-request fee, so an attempt after cut streams that paid one drops its own, as a
+        failed MCP round does after its request's earlier rounds."""
+        return _repeated_fixed_margin(self._fixed_margin_paid_by_cuts, self.cost_breakdown, cost)
+
+    def _less_fixed_margin_paid_by_cuts(self, cost: float) -> float:
+        from litellm.responses.mcp.round_billing import breakdown_less_repeated_fixed_margin
+
+        repeated_fixed_margin: Final = self.fixed_margin_repeated_after_cuts(cost)
+        if not repeated_fixed_margin:
+            return cost
+        self.cost_breakdown = breakdown_less_repeated_fixed_margin(self.cost_breakdown, repeated_fixed_margin)
+        return cost - repeated_fixed_margin
+
     def _add_continued_partial_spend(self, response: object) -> _BilledUsage:
         partial_usage: Final = self.model_call_details.get("continued_partial_usage")
         partial_cost: Final = self.model_call_details.get("continued_partial_cost")
         own_usage: Final = _billed_usage(response)
-        own_cost: Final = self.model_call_details.get("response_cost")
+        priced_cost: Final = self.model_call_details.get("response_cost")
         if not (isinstance(partial_usage, Usage) and isinstance(partial_cost, float) and isinstance(own_usage, Usage)):
             return _BilledUsage(own_usage)
-        cuts: Final = self.recorded_cuts
-        continued_cuts: Final = (
-            _ContinuedCuts(
-                own_usage, own_cost if isinstance(own_cost, (int, float)) else None, self.cost_breakdown, cuts
-            )
-            if cuts
-            else None
+        own_cost: Final = (
+            self._less_fixed_margin_paid_by_cuts(priced_cost) if isinstance(priced_cost, (int, float)) else None
         )
+        cuts: Final = self.recorded_cuts
+        continued_cuts: Final = _ContinuedCuts(own_usage, own_cost, self.cost_breakdown, cuts) if cuts else None
         combined_usage: Final = BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[own_usage, partial_usage])
         self.model_call_details["combined_usage_object"] = combined_usage
-        if not isinstance(own_cost, (int, float)):
+        if own_cost is None:
             return _BilledUsage(combined_usage, continued_cuts)
         self.model_call_details["response_cost"] = own_cost + partial_cost
         self._continued_spend_billed_on_success = True

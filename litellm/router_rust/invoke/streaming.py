@@ -1077,17 +1077,26 @@ def _cut_responses_leg(cut_logging: "LiteLLMLogging", inherited_billed: bool) ->
     details: Final = cut_logging.model_call_details
     own: Final = _logged_spend(details.get("combined_usage_object"), details.get("response_cost"))
     billed: Final = (
-        *(() if own is None else (CarriedSpend(own, cut_logging.stashed_failure_audience),)),
+        *(
+            ()
+            if own is None
+            else (CarriedSpend(own, cut_logging.stashed_failure_audience, cut_logging.fixed_margin_paid),)
+        ),
         *(() if inherited_billed else cut_logging.recorded_cuts),
     )
     return _CutResponsesLeg(own=own, billed=billed)
 
 
-def _finished_rounds_spend(stream: object) -> "ServedRound | None":
+def _finished_rounds_spend(stream: object, cut_logging: "LiteLLMLogging | None") -> "ServedRound | None":
     from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 
     spend: Final = getattr(stream, "finished_rounds_spend", None)
-    return (spend.usage, spend.cost) if isinstance(spend, BilledRoundsSpend) else None
+    if not isinstance(spend, BilledRoundsSpend):
+        return None
+    repeated_fixed_margin: Final = (
+        0.0 if cut_logging is None else cut_logging.fixed_margin_repeated_after_cuts(spend.cost)
+    )
+    return spend.usage, spend.cost - repeated_fixed_margin
 
 
 def _with_finished_rounds(own: "ServedRound | None", finished: "ServedRound | None") -> "ServedRound | None":
@@ -1107,7 +1116,7 @@ def _bill_cut_responses_leg(source_iterator: BaseResponsesAPIStreamingIterator) 
     the cut stream inherited is already on its finished rounds' success row when it has one, so it is neither carried
     nor billed again on the request's failure row."""
     cut_logging: Final = _responses_stream_logging(source_iterator)
-    finished: Final = _finished_rounds_spend(source_iterator)
+    finished: Final = _finished_rounds_spend(source_iterator, cut_logging)
     cut_leg: Final = (
         _cut_responses_leg(cut_logging, inherited_billed=finished is not None)
         if cut_logging is not None

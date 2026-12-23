@@ -2,6 +2,7 @@ import asyncio
 import json
 import threading
 from collections.abc import Iterator, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Final
 from uuid import uuid4
@@ -15,6 +16,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.langfuse.langfuse import LangFuseLogger, _chat_usage, _extract_cache_read_input_tokens
 from litellm.integrations.langfuse.langfuse_prompt_management import langfuse_client_init
 from litellm.integrations.langfuse.langfuse_sdk import (
@@ -504,3 +506,166 @@ def test_langfuse_chat_usage_keeps_cache_token_reads() -> None:
     converted: Final = _chat_usage({"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12})
     assert isinstance(converted, litellm.Usage)
     assert converted.get("cache_creation_input_tokens") in (None, 0)
+
+
+def _responses_sse(*events: Mapping[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(
+            f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': index})}\n\n"
+            for index, event in enumerate(events)
+        ),
+    )
+
+
+def _responses_envelope(model: str, status: str, **fields: object) -> dict[str, object]:
+    return {
+        "id": f"resp_{model}",
+        "object": "response",
+        "created_at": 1,
+        "status": status,
+        "model": model,
+        "output": [],
+        **fields,
+    }
+
+
+def _mock_a_cut_primary_and_an_answering_fallback(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://cut-primary.example/v1/responses").mock(
+        return_value=_responses_sse(
+            {"type": "response.created", "response": _responses_envelope("cut-primary", "in_progress")},
+            *(
+                {
+                    "type": "response.output_text.delta",
+                    "item_id": "m",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": text,
+                }
+                for text in ("Every evening, Mara", " climbed the tower")
+            ),
+            {
+                "type": "response.failed",
+                "response": _responses_envelope(
+                    "cut-primary", "failed", error={"code": "server_error", "message": "interrupted"}
+                ),
+            },
+        )
+    )
+    answer: Final = {"type": "output_text", "text": " and lit the lamp.", "annotations": []}
+    respx_mock.post("https://answering-fallback.example/v1/responses").mock(
+        return_value=_responses_sse(
+            {"type": "response.created", "response": _responses_envelope("answering-fallback", "in_progress")},
+            {
+                "type": "response.completed",
+                "response": _responses_envelope(
+                    "answering-fallback",
+                    "completed",
+                    output=[
+                        {
+                            "type": "message",
+                            "id": "f",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [answer],
+                        }
+                    ],
+                    usage={"input_tokens": 40, "output_tokens": 5, "total_tokens": 45},
+                ),
+            },
+        )
+    )
+
+
+class _BilledRequest(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: tuple[float, ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.costs = (*self.costs, kwargs["standard_logging_object"]["response_cost"])
+        self.logged.set()
+
+
+def _generation_costs(route: respx.Route) -> tuple[float, ...]:
+    attributes: Final = tuple(
+        TypeAdapter(dict[str, object]).validate_python(span["attributes"]) for span in _exported_spans(route)
+    )
+    return tuple(
+        TypeAdapter(float).validate_python(
+            TypeAdapter(dict[str, object]).validate_python(attribute["langfuse.observation.cost_details"])["total"]
+        )
+        for attribute in attributes
+        if attribute.get("langfuse.observation.type") == "generation"
+        and "langfuse.observation.cost_details" in attribute
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares_proxy_logging", [False, True])
+@pytest.mark.parametrize("logs_through_the_string_callback", [False, True])
+async def test_langfuse_counts_a_cut_responses_stream_once_on_fallback(
+    langfuse_export: tuple[respx.Route, str],
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    shares_proxy_logging: bool,
+    logs_through_the_string_callback: bool,
+) -> None:
+    route, _ = langfuse_export
+    billed: Final = _BilledRequest()
+    monkeypatch.setattr(litellm, "failure_callback", ["langfuse"])
+    if logs_through_the_string_callback:
+        monkeypatch.setattr(
+            litellm,
+            "_known_custom_logger_compatible_callbacks",
+            [callback for callback in litellm._known_custom_logger_compatible_callbacks if callback != "langfuse"],
+        )
+    monkeypatch.setattr(litellm, "callbacks", [billed])
+    _mock_a_cut_primary_and_an_answering_fallback(respx_mock)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"openai/{name}",
+                    "api_base": f"https://{name}.example/v1",
+                    "api_key": "k",
+                    "input_cost_per_token": input_price,
+                    "output_cost_per_token": output_price,
+                },
+            }
+            for name, input_price, output_price in (("cut-primary", 1e-6, 4e-6), ("answering-fallback", 3e-6, 12e-6))
+        ],
+        fallbacks=[{"cut-primary": ["answering-fallback"]}],
+        num_retries=0,
+    )
+    prompt: Final = "Write a story about a lighthouse."
+    proxy_logging: Final = (
+        {
+            "litellm_call_id": "langfuse-cut-call",
+            "litellm_logging_obj": litellm.utils.function_setup(
+                original_function="aresponses",
+                rules_obj=litellm.utils.Rules(),
+                start_time=datetime.now(),
+                model="cut-primary",
+                input=prompt,
+                stream=True,
+                litellm_call_id="langfuse-cut-call",
+            )[0],
+        }
+        if shares_proxy_logging
+        else {}
+    )
+    try:
+        stream: Final = await router.aresponses(model="cut-primary", input=prompt, stream=True, **proxy_logging)
+        _ = [event async for event in stream]
+        await asyncio.wait_for(billed.logged.wait(), timeout=10)
+        await _flush_langfuse()
+    finally:
+        router.retire()
+
+    (request_cost,) = billed.costs
+    assert request_cost > 40 * 3e-6 + 5 * 12e-6
+    assert sum(_generation_costs(route)) == pytest.approx(request_cost)

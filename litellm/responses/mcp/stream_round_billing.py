@@ -17,7 +17,11 @@ from litellm.responses.mcp.parked_stream_dispatch import (
     success_dispatcher,
 )
 from litellm.responses.mcp.round_billing import billed_for_every_round, merged_chat_usage, summed_cost_breakdown
-from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator, spawn_logging_task
+from litellm.responses.streaming_iterator import (
+    BaseResponsesAPIStreamingIterator,
+    spawn_logging_task,
+    usage_less_fixed_margin_paid_by_cuts,
+)
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.openai import ResponsesAPIResponse, ResponsesAPIStreamingResponse
 from litellm.types.utils import CostBreakdown, ModelResponse, Usage
@@ -245,7 +249,9 @@ class StreamedRoundBilling:
                 self._release(parked)
             return response
         self._close(parked)
-        charged: Final = response.model_copy(update={"usage": self._billed.response.usage})
+        charged: Final = response.model_copy(
+            update={"usage": usage_less_fixed_margin_paid_by_cuts(self._billed.response.usage, self._logging_obj)}
+        )
         charged.hidden_params = {**self._billed.response.hidden_params}
         if parked is not None:
             final_row: Final = self._billed.bridged_row(self._latest_assembled(), charged.id) or _round_row(

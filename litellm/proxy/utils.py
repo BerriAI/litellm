@@ -6805,7 +6805,7 @@ class ProxyLogging:
         """A chat stream bridged to the Responses API parks its inner Responses stream's success log before its chat
         wrapper finishes, where a plain chat stream parks nothing, so a stream an error or a guardrail block ends
         there ends as a plain one would."""
-        if not isinstance(provider_stream, CustomStreamWrapper):
+        if not isinstance(provider_stream, CustomStreamWrapper) or provider_stream.inner_stream_logs_success:
             return
         match request_data.get("litellm_logging_obj"):
             case Logging(_deferred_stream_complete_args=(BilledRoundsDispatch() as billed,)) as logging_obj:

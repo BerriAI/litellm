@@ -818,6 +818,7 @@ async def cursor_chat_completions(
                     if isinstance(logging_obj, LiteLLMLoggingObj)
                     else None
                 ),
+                inner_stream_logs_success=True,
             )
             # Use async_data_generator to format as SSE
             return async_data_generator(

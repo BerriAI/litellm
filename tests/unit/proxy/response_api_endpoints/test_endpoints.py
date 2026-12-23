@@ -549,6 +549,180 @@ async def test_a_failed_cursor_stream_counts_a_custom_named_deployment_with_its_
     assert counted == count_request_input_tokens(counted_as, [turn], None)
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _LoggedSpend:
+    cost: float
+    prompt_tokens: int
+    completion_tokens: int
+
+    @classmethod
+    def of(cls, kwargs: Mapping[str, object]) -> "_LoggedSpend":
+        payload: Final = cast(Mapping[str, Any], kwargs["standard_logging_object"])
+        return cls(payload["response_cost"], payload["prompt_tokens"], payload["completion_tokens"])
+
+
+class _SuccessRows(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: tuple[_LoggedSpend, ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.rows = (*self.rows, _LoggedSpend.of(kwargs))
+        self.logged.set()
+
+
+class _SuccessAndFailureRows(_SuccessRows):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[_LoggedSpend, ...] = ()
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.failures = (*self.failures, _LoggedSpend.of(kwargs))
+
+
+class _PassThroughPostCallGuardrail(CustomGuardrail):
+    async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async for chunk in response:
+            yield chunk
+
+
+def _responses_sse(*events: Mapping[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(
+            f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': index})}\n\n"
+            for index, event in enumerate(events)
+        ),
+    )
+
+
+def _responses_envelope(model: str, status: str, **fields: object) -> dict[str, object]:
+    return {
+        "id": f"resp_{model}",
+        "object": "response",
+        "created_at": 1,
+        "status": status,
+        "model": model,
+        "output": [],
+        **fields,
+    }
+
+
+def _cut_primary_stream(reports_usage: bool) -> httpx.Response:
+    reported: Final = {"usage": {"input_tokens": 12, "output_tokens": 7, "total_tokens": 19}} if reports_usage else {}
+    return _responses_sse(
+        {"type": "response.created", "response": _responses_envelope("cut-primary", "in_progress")},
+        *(
+            {"type": "response.output_text.delta", "item_id": "m", "output_index": 0, "content_index": 0, "delta": text}
+            for text in ("Every evening, Mara", " climbed the tower")
+        ),
+        {
+            "type": "response.failed",
+            "response": _responses_envelope(
+                "cut-primary", "failed", error={"code": "server_error", "message": "interrupted"}, **reported
+            ),
+        },
+    )
+
+
+def _answering_fallback_stream() -> httpx.Response:
+    answer: Final = {"type": "output_text", "text": " and lit the lamp.", "annotations": []}
+    return _responses_sse(
+        {"type": "response.created", "response": _responses_envelope("answering-fallback", "in_progress")},
+        {
+            "type": "response.output_text.delta",
+            "item_id": "f",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": answer["text"],
+        },
+        {
+            "type": "response.completed",
+            "response": _responses_envelope(
+                "answering-fallback",
+                "completed",
+                output=[
+                    {
+                        "type": "message",
+                        "id": "f",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [answer],
+                    }
+                ],
+                usage={"input_tokens": 40, "output_tokens": 5, "total_tokens": 45},
+            ),
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut_reports_usage", [False, True])
+async def test_cursor_stream_with_a_post_call_guardrail_bills_a_cut_primary_once_on_fallback(
+    monkeypatch: pytest.MonkeyPatch, cut_reports_usage: bool
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    success_only: Final = _SuccessRows()
+    hears_failure: Final = _SuccessAndFailureRows()
+    guardrail: Final = _PassThroughPostCallGuardrail(
+        guardrail_name="pass-through", event_hook=GuardrailEventHooks.post_call, default_on=True
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"openai/{name}",
+                    "api_base": f"https://{name}.example/v1",
+                    "api_key": "fixture-key",
+                    "input_cost_per_token": input_price,
+                    "output_cost_per_token": output_price,
+                },
+            }
+            for name, input_price, output_price in (("cut-primary", 1e-6, 4e-6), ("answering-fallback", 3e-6, 12e-6))
+        ],
+        fallbacks=[{"cut-primary": ["answering-fallback"]}],
+        num_retries=0,
+    )
+    monkeypatch.setattr(ps, "llm_router", router)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, success_only, hears_failure])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _auth_override)
+    ProxyLogging._callback_capabilities_cache.clear()
+    try:
+        with respx.mock as transport:
+            transport.post("https://cut-primary.example/v1/responses").mock(
+                return_value=_cut_primary_stream(cut_reports_usage)
+            )
+            transport.post("https://answering-fallback.example/v1/responses").mock(
+                return_value=_answering_fallback_stream()
+            )
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://testserver") as client:
+                result: Final = await client.post(
+                    "/cursor/chat/completions",
+                    json={"model": "cut-primary", "stream": True, "input": "Write a story about a lighthouse."},
+                )
+            await asyncio.wait_for(asyncio.gather(success_only.logged.wait(), hears_failure.logged.wait()), 10)
+    finally:
+        router.retire()
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert result.status_code == 200, result.text
+    assert "and lit the lamp." in result.text
+    (cut,) = hears_failure.failures
+    (fallback_alone,) = hears_failure.rows
+    (billed,) = success_only.rows
+    assert cut.completion_tokens > 0
+    assert (fallback_alone.prompt_tokens, fallback_alone.completion_tokens) == (40, 5)
+    assert fallback_alone.cost == pytest.approx(40 * 3e-6 + 5 * 12e-6)
+    assert (billed.prompt_tokens, billed.completion_tokens) == (cut.prompt_tokens + 40, cut.completion_tokens + 5)
+    assert billed.cost == pytest.approx(cut.cost + fallback_alone.cost)
+
+
 @pytest.mark.asyncio
 async def test_responses_api_background_polling_rejects_missing_input():
     from fastapi import Response as FastAPIResponse

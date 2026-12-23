@@ -148,6 +148,7 @@ def _logging_obj_stub() -> Mock:
     logging_obj = Mock(spec=LiteLLMLoggingObj)
     logging_obj.completion_start_time = None
     logging_obj.model_call_details = {"litellm_params": {}}
+    logging_obj.fixed_margin_repeated_after_cuts.return_value = 0.0
     return logging_obj
 
 
@@ -1364,6 +1365,7 @@ def test_stamp_responses_usage_cost_stamps_computed_cost():
     response = _responses_api_response_with_usage()
     logging_obj = Mock(spec=LiteLLMLoggingObj)
     logging_obj.model_call_details = {"custom_llm_provider": "openai"}
+    logging_obj.fixed_margin_repeated_after_cuts.return_value = 0.0
     logging_obj.response_cost_calculator.return_value = 0.000704
 
     stamp_responses_usage_cost(response, logging_obj)
@@ -1383,6 +1385,7 @@ def test_stamp_responses_usage_cost_bills_the_spend_row_price_over_the_provider_
     setattr(response.usage, "cost", 0.5)
     logging_obj = Mock(spec=LiteLLMLoggingObj)
     logging_obj.model_call_details = {"custom_llm_provider": "openai"}
+    logging_obj.fixed_margin_repeated_after_cuts.return_value = 0.0
     logging_obj.response_cost_calculator.return_value = 0.00032
 
     stamp_responses_usage_cost(response, logging_obj)
@@ -1419,6 +1422,7 @@ def test_stamp_responses_usage_cost_keeps_provider_cost_from_dict_usage():
     )
     logging_obj = Mock(spec=LiteLLMLoggingObj)
     logging_obj.model_call_details = {"custom_llm_provider": "openai"}
+    logging_obj.fixed_margin_repeated_after_cuts.return_value = 0.0
     logging_obj.response_cost_calculator.return_value = 3e-05
 
     stamp_responses_usage_cost(response, logging_obj)
@@ -1434,6 +1438,7 @@ def test_stamp_responses_usage_cost_computes_cost_for_dict_usage_without_cost():
     response = _unvalidated_response_with_dict_usage({"input_tokens": 29, "output_tokens": 120, "total_tokens": 149})
     logging_obj = Mock(spec=LiteLLMLoggingObj)
     logging_obj.model_call_details = {"custom_llm_provider": "openai"}
+    logging_obj.fixed_margin_repeated_after_cuts.return_value = 0.0
     logging_obj.response_cost_calculator.return_value = 0.000704
 
     stamp_responses_usage_cost(response, logging_obj)
@@ -2695,6 +2700,9 @@ class _FakeLoggingObj:
 
     def post_call(self, *, original_response: str, additional_args: Mapping[str, object]) -> None:
         pass
+
+    def fixed_margin_repeated_after_cuts(self, cost: float) -> float:
+        return 0.0
 
     # Signature alignment with Logging handlers
     async def dispatch_success_handlers(self, *args, **kwargs):

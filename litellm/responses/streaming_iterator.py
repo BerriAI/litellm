@@ -943,8 +943,7 @@ class BaseResponsesAPIStreamingIterator:
         )
         failed_cost: Final = self.logging_obj.response_cost_calculator(result=priced) or 0.0
         if self._earlier_rounds_spend is None:
-            self.logging_obj.model_call_details["combined_usage_object"] = failed_usage
-            self.logging_obj.model_call_details["response_cost"] = failed_cost
+            self.logging_obj.record_partial_usage_for_failure(failed_usage, failed_cost)
             return
         self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, failed_usage, failed_cost)
 
@@ -2427,6 +2426,18 @@ def stamp_responses_usage_cost(
         or (bill == 0 and logging_obj.is_usage_explicitly_free(priced))
     ):
         stamp_litellm_bill_on_usage(response_obj, usage_obj, float(bill), custom_llm_provider)
+        response_obj.usage = usage_less_fixed_margin_paid_by_cuts(usage_obj, logging_obj)  # rebind-ok: as above
+
+
+def usage_less_fixed_margin_paid_by_cuts(
+    usage: ResponseAPIUsage | None, logging_obj: LiteLLMLoggingObj
+) -> ResponseAPIUsage | None:
+    """The client's usage cost of a stream that answers after cut ones leaves out the fixed margin they charged, as
+    its spend row does. The cached bill the row is priced from keeps it, so the row drops it once."""
+    if usage is None or usage.cost is None:
+        return usage
+    repeated_fixed_margin: Final = logging_obj.fixed_margin_repeated_after_cuts(usage.cost)
+    return usage.model_copy(update={"cost": usage.cost - repeated_fixed_margin}) if repeated_fixed_margin else usage
 
 
 def opening_item_payload(payload: Mapping[str, object]) -> Mapping[str, object]:
