@@ -5194,6 +5194,11 @@ def _owning_team_names_for_team_deployment(
     return (*((public_name,) if public_name else ()), *legacy_aliases)
 
 
+@dataclass(frozen=True, slots=True)
+class ServingTeam:
+    team_id: str | None
+
+
 def _can_object_call_model(
     model: str | list[str],
     llm_router: RegistryReader | None,
@@ -5203,7 +5208,7 @@ def _can_object_call_model(
     key_model_aliases: Mapping[str, str] | None = None,
     object_type: Literal["user", "customer", "team", "key", "org", "project", "agent"] = "user",
     fallback_depth: int = 0,
-    requester_team_id: str | None = None,
+    serving_team: ServingTeam | None = None,
 ) -> Literal[True]:
     """
     Checks if token can call a given model
@@ -5234,7 +5239,7 @@ def _can_object_call_model(
                 key_model_aliases=key_model_aliases,
                 object_type=object_type,
                 fallback_depth=fallback_depth + 1,
-                requester_team_id=requester_team_id,
+                serving_team=serving_team,
             )
         return True
 
@@ -5242,7 +5247,7 @@ def _can_object_call_model(
     from litellm.router_strategy.complexity_router.context_compaction import native_compaction_parent
 
     resolved_target: Final = isinstance(model, ResolvedModelTarget)
-    alias_team_id: Final = team_id if requester_team_id is None else requester_team_id
+    alias_team_id: Final = team_id if serving_team is None else serving_team.team_id
     compaction_parent: Final = None if resolved_target else native_compaction_parent(model)
     global_alias_target: Final = None if resolved_target else litellm.model_alias_map.get(model)
     router_alias_target: Final = (
@@ -5487,6 +5492,7 @@ async def _check_agent_caller_model_access(
         return
     caller_team: Final = await load_team(valid_token)
     caller_key_model_aliases: Final = key_model_aliases_for_auth_check(valid_token)
+    serving_team: Final = ServingTeam(valid_token.team_id)
     if caller_team is not None:
         await can_team_access_model(
             model=model,
@@ -5494,6 +5500,7 @@ async def _check_agent_caller_model_access(
             llm_router=llm_router,
             prisma_client=prisma_client,
             key_model_aliases=caller_key_model_aliases,
+            serving_team=serving_team,
         )
         await check_team_member_model_access(
             model=model,
@@ -5504,6 +5511,7 @@ async def _check_agent_caller_model_access(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
             key_model_aliases=caller_key_model_aliases,
+            serving_team=serving_team,
         )
         return
     caller_user: Final = await load_user(valid_token)
@@ -5514,6 +5522,7 @@ async def _check_agent_caller_model_access(
         llm_router=llm_router,
         user_object=caller_user,
         key_model_aliases=caller_key_model_aliases,
+        serving_team=serving_team,
     )
 
 
@@ -6031,6 +6040,7 @@ async def can_team_access_model(
     team_model_aliases: dict[str, str] | None = None,
     key_model_aliases: Mapping[str, str] | None = None,
     prisma_client: DatabaseClient | None = None,
+    serving_team: ServingTeam | None = None,
 ) -> Literal[True]:
     """
     Returns True if the team can access a specific model.
@@ -6047,6 +6057,7 @@ async def can_team_access_model(
             team_id=team_object.team_id if team_object else None,
             key_model_aliases=key_model_aliases,
             object_type="team",
+            serving_team=serving_team,
         )
     except ProxyException:
         # Fallback: check team's access_group_ids
@@ -6065,6 +6076,7 @@ async def can_team_access_model(
                     team_id=team_object.team_id if team_object else None,
                     key_model_aliases=key_model_aliases,
                     object_type="team",
+                    serving_team=serving_team,
                 )
         raise
 
@@ -6214,7 +6226,7 @@ def _can_customer_scope_call_model(
             models=list(models),
             key_model_aliases=key_model_aliases,
             object_type="customer",
-            requester_team_id=team_id,
+            serving_team=ServingTeam(team_id),
         )
 
     for name in (model,) if isinstance(model, str) else model:
@@ -6276,6 +6288,7 @@ async def can_user_call_model(
     llm_router: Router | None,
     user_object: LiteLLM_UserTable | None,
     key_model_aliases: Mapping[str, str] | None = None,
+    serving_team: ServingTeam | None = None,
 ) -> Literal[True]:
     from litellm.proxy.auth.resolvers.grants import (
         RestrictedModelGrant,
@@ -6318,6 +6331,7 @@ async def can_user_call_model(
                 models=list(models),
                 key_model_aliases=key_model_aliases,
                 object_type="user",
+                serving_team=serving_team,
             )
 
 
@@ -7804,6 +7818,7 @@ async def check_team_member_model_access(
     team_membership: LiteLLM_TeamMembership | None = None,
     team_membership_loaded: bool = False,
     key_model_aliases: Mapping[str, str] | None = None,
+    serving_team: ServingTeam | None = None,
 ) -> None:
     """
     Check if a team member's per-member model scope allows access to the requested model.
@@ -7840,6 +7855,7 @@ async def check_team_member_model_access(
             object_type="team",
             team_id=team_object.team_id,
             key_model_aliases=key_model_aliases,
+            serving_team=serving_team,
         )
     except ProxyException:
         internal_message: Final = (

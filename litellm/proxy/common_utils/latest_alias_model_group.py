@@ -117,10 +117,12 @@ def _serves_latest_alias_target(serving: _ServingModel, model: str) -> bool:
 def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, team_id: str | None) -> tuple[str, ...]:
     """
     The names per-model rate limits, budgets and batch token limits count a request for ``model`` from ``team_id``
-    under: a latest alias and its versioned model, or only ``model`` when the operator serves the name with another
-    model through the router's ``model_group_alias``, a routing group, or the deployments named after it, the
-    caller's team model included. A deployment serves the versioned model when its ``base_model`` or model resolves
-    through the cost map to it, a host's own latest alias row included, and when the cost map cannot identify it
+    under: a latest alias and its versioned model, or only ``model`` when the operator serves the name only with
+    other models through the router's ``model_group_alias``, a routing group, or the deployments named after it, the
+    caller's team model included. Limits are checked before the router picks a deployment, so a mapping with any
+    deployment that serves the versioned model counts every call against it. A deployment serves the versioned
+    model when its ``base_model`` or model resolves through the cost map to it, a host's own latest alias row
+    included, and when the cost map cannot identify it
     """
     expanded: Final = expand_model_latest_alias(model)
     if llm_router is None or len(expanded) == 1:
@@ -132,7 +134,8 @@ def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, t
         if mapped is None
         else tuple(itertools.chain.from_iterable(_models_serving(name, registry, team_id) for name in mapped))
     )
-    return expanded if all(_serves_latest_alias_target(serving, model) for serving in served) else (model,)
+    serves_target: Final = not served or any(_serves_latest_alias_target(serving, model) for serving in served)
+    return expanded if serves_target else (model,)
 
 
 def latest_alias_versioned_models(

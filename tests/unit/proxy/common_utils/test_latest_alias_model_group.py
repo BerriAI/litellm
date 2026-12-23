@@ -1,5 +1,6 @@
 import logging
 from typing import Final
+from unittest.mock import MagicMock
 
 import meteorjson
 import pytest
@@ -7,10 +8,20 @@ from starlette.requests import Request
 
 import litellm
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
-from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_TeamMembership,
+    LiteLLM_TeamTable,
+    LiteLLM_UserTable,
+    ProxyException,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.auth import core as auth_core
 from litellm.models.end_user import LiteLLM_EndUserTable
-from litellm.proxy.auth.auth_checks import can_customer_access_model, can_team_access_model
+from litellm.proxy.auth.auth_checks import (
+    _check_agent_caller_model_access,
+    can_customer_access_model,
+    can_team_access_model,
+)
 from litellm.proxy.auth.auth_utils import get_model_from_request
 from litellm.proxy.auth.user_api_key_auth import (
     _resolve_latest_alias_before_jwt_auth,
@@ -27,7 +38,7 @@ from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_sett
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.router_api import ChangeSet
-from litellm.types.agents import AgentResponse
+from litellm.types.agents import AgentCaller, AgentResponse
 from litellm.types.router import RouterModelGroupAliasItem
 
 ALIAS = "anthropic/claude-opus-latest"
@@ -539,6 +550,30 @@ def test_a_latest_name_mapped_to_a_group_counts_the_versioned_model_only_for_the
     assert latest_alias_counted_models(ALIAS, router, team_id) == counted
 
 
+MIXED_POOL: Final = (
+    {"model_name": "pool", "litellm_params": {"model": ELSEWHERE, "api_key": "k"}},
+    {"model_name": "pool", "litellm_params": {"model": VERSIONED, "api_key": "k"}},
+)
+
+
+def _mixed_pool_router(mapping: str) -> litellm.Router:
+    match mapping:
+        case "router model_group_alias":
+            return litellm.Router(model_list=list(MIXED_POOL), model_group_alias={ALIAS: "pool"})
+        case "routing group":
+            return litellm.Router(
+                model_list=list(MIXED_POOL),
+                routing_groups=[{"group_name": ALIAS, "models": ["pool"], "routing_strategy": "simple-shuffle"}],
+            )
+        case _:
+            return litellm.Router(model_list=[{**deployment, "model_name": ALIAS} for deployment in MIXED_POOL])
+
+
+@pytest.mark.parametrize("mapping", ["router model_group_alias", "routing group", "config model named after it"])
+def test_a_latest_name_mapped_to_a_pool_that_also_serves_its_cost_map_model_counts_against_it(mapping: str) -> None:
+    assert latest_alias_counted_models(ALIAS, _mixed_pool_router(mapping), "team-1") == (ALIAS, VERSIONED)
+
+
 @pytest.mark.parametrize("alias", [ALIAS, BARE_ALIAS], ids=["provider name", "bare name"])
 @pytest.mark.parametrize(
     "mapping",
@@ -829,3 +864,47 @@ async def test_a_jwt_request_for_a_name_the_proxy_aliases_to_a_latest_name_is_au
     checked, served = await _jwt_auth_checks(monkeypatch, router, source)
     team: Final = LiteLLM_TeamTable(team_id="team-1", models=list(_granted(team_models, source)))
     assert (checked, served, await _team_may_call(str(checked), team, router)) == (source, source, authorized)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_team_id", [None, "team-2"], ids=["teamless user", "another team"])
+@pytest.mark.parametrize(("caller_models", "authorized"), [((VERSIONED,), False), ((ALIAS,), True)])
+async def test_an_agent_callers_access_is_checked_on_the_model_the_agent_keys_team_serves_an_alias_with(
+    caller_team_id: str | None, caller_models: tuple[str, ...], authorized: bool
+) -> None:
+    agent_key: Final = UserAPIKeyAuth(
+        token="agent-token", agent_id="agent-1", team_id="team-1", aliases={"my-chain": ALIAS}
+    ).model_copy(update={"agent_caller": AgentCaller(user_id="alice", team_id=caller_team_id)})
+    caller_team: Final = (
+        None if caller_team_id is None else LiteLLM_TeamTable(team_id=caller_team_id, models=list(caller_models))
+    )
+    caller_user: Final = LiteLLM_UserTable(user_id="alice", models=list(caller_models))
+    cache: Final = UserApiKeyCache()
+    if caller_team_id is not None:
+        await cache.async_set_cache(
+            key=AuthObject.team_membership_reservation(user_id="alice", team_id=caller_team_id),
+            value=LiteLLM_TeamMembership(user_id="alice", team_id=caller_team_id),
+            model_type=LiteLLM_TeamMembership,
+        )
+
+    async def load_team(_: UserAPIKeyAuth) -> LiteLLM_TeamTable | None:
+        return caller_team
+
+    async def load_user(_: UserAPIKeyAuth) -> LiteLLM_UserTable | None:
+        return caller_user
+
+    check: Final = _check_agent_caller_model_access(
+        model="my-chain",
+        valid_token=agent_key,
+        llm_router=litellm.Router(model_list=[OURS, _team_model("team-1", ALIAS)]),
+        prisma_client=None,
+        user_api_key_cache=cache,
+        proxy_logging_obj=MagicMock(),
+        load_team=load_team,
+        load_user=load_user,
+    )
+    if authorized:
+        await check
+        return
+    with pytest.raises(ProxyException):
+        await check
