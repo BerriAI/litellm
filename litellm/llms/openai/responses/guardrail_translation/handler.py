@@ -2232,6 +2232,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                 if response_model:
                     inputs["model"] = response_model
 
+                original_texts: Final = tuple(texts_to_check) if deliver_ended_stream_rewrites else ()
                 pre_guardrail_tool_calls: Final = _tool_call_shapes(tool_calls_to_check)
                 guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
                     inputs=inputs,
@@ -2260,7 +2261,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                         {
                             task_mappings[task_idx]: rewritten
                             for task_idx, rewritten in enumerate(guardrailed_texts)
-                            if task_idx < len(texts_to_check) and rewritten != texts_to_check[task_idx]
+                            if task_idx < len(original_texts) and rewritten != original_texts[task_idx]
                         }
                     )
                     self._sync_stream_events_with_output_rewrites(responses_so_far, response_obj, rewrites_by_position)

@@ -2895,7 +2895,7 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
         ]
 
     @staticmethod
-    def _masking_guardrail() -> CustomGuardrail:
+    def _masking_guardrail(*, in_place: bool = False) -> CustomGuardrail:
         class MaskWorld(CustomGuardrail):
             async def apply_guardrail(
                 self,
@@ -2905,18 +2905,22 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
                 logging_obj: Optional[Any] = None,
             ) -> GenericGuardrailAPIInputs:
                 texts = inputs.get("texts", [])
+                if in_place:
+                    texts[0] = texts[0].replace("world", "[MASKED]")  # rebind-ok: exercise a guardrail that mutates the input list in place
+                    return inputs
                 return {**inputs, "texts": [t.replace("world", "[MASKED]") for t in texts]}
 
         return MaskWorld(guardrail_name="test-mask")
 
     @pytest.mark.asyncio
-    async def test_deliver_ended_stream_rewrites_syncs_all_stream_events(self):
+    @pytest.mark.parametrize("in_place", [False, True], ids=["new-list", "in-place"])
+    async def test_deliver_ended_stream_rewrites_syncs_all_stream_events(self, in_place: bool) -> None:
         handler = OpenAIResponsesHandler()
         events = self._ended_stream_events()
 
         result = await handler.process_output_streaming_response(
             responses_so_far=events,
-            guardrail_to_apply=self._masking_guardrail(),
+            guardrail_to_apply=self._masking_guardrail(in_place=in_place),
             litellm_logging_obj=None,
             deliver_ended_stream_rewrites=True,
         )
