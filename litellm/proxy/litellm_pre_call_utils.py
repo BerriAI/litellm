@@ -64,6 +64,7 @@ from litellm.constants import (
     UI_SESSION_TOKEN_TEAM_ID,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
     VECTOR_STORE_CALLER_METADATA_KWARG,
+    WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX,
     X_LITELLM_DISABLE_CALLBACKS,
 )
 from litellm.cost.shared.guardrail_cost import object_mapping
@@ -2396,10 +2397,24 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
         header: (
             REDACTED_HEADER_VALUE
             if _is_credential_header(header) or matches_proxy_key_header(header, custom)
+            else _without_subprotocol_api_keys(value)
+            if header.lower() == "sec-websocket-protocol"
             else value
         )
         for header, value in headers.items()
     }
+
+
+def _without_subprotocol_api_keys(protocols: str) -> str:
+    entries: Final = tuple(map(str.strip, protocols.split(",")))
+    if not any(entry.startswith(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX) for entry in entries):
+        return protocols
+    return ", ".join(
+        f"{WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX}{REDACTED_HEADER_VALUE}"
+        if entry.startswith(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX)
+        else entry
+        for entry in entries
+    )
 
 
 def matches_proxy_key_header(header: str, configured: object) -> bool:

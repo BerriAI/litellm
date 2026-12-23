@@ -8674,6 +8674,7 @@ async def test_websocket_pass_through_pre_call_hook_sees_the_real_request(monkey
             "x-moderate-images": "yes",
             "authorization": f"Bearer {virtual_key}",
             "x-pass-openai-key": "upstream-only-secret",
+            "sec-websocket-protocol": f"realtime, openai-insecure-api-key.{virtual_key}",
         }
     )
 
@@ -8692,6 +8693,7 @@ async def test_websocket_pass_through_pre_call_hook_sees_the_real_request(monkey
     assert hook_context["url"] == "ws://proxy.test/openai/v1/realtime?model=gpt-realtime"
     assert hook_context["method"] == "GET"
     assert hook_context["headers"]["x-moderate-images"] == "yes"
+    assert hook_context["headers"]["sec-websocket-protocol"].startswith("realtime, ")
     assert virtual_key not in json.dumps(hook_context)
     assert "upstream-only-secret" not in json.dumps(hook_context)
 

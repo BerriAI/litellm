@@ -38,6 +38,7 @@ from litellm.constants import (
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
     URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
+    WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.integrations.otel.runtime import (
@@ -1751,12 +1752,11 @@ def _reject_disallowed_iap_origin(request: Request, settings: Mapping[str, objec
 
 
 def _websocket_subprotocol_api_key(protocols: str) -> str | None:
-    prefix: Final = "openai-insecure-api-key."
     return next(
         (
-            protocol.removeprefix(prefix)
+            protocol.removeprefix(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX)
             for protocol in map(str.strip, protocols.split(","))
-            if protocol.startswith(prefix)
+            if protocol.startswith(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX)
         ),
         None,
     )
