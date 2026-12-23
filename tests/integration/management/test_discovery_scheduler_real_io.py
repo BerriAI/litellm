@@ -618,6 +618,26 @@ async def test_a_renewal_that_lands_after_the_cutoff_leaves_no_claim(store: Stor
     assert (record.result, record.scan_id) == ("cancelled", None)
 
 
+async def test_a_renewal_that_fails_at_the_cutoff_leaves_no_claim(
+    source_schema: tuple[Store, psycopg.Connection],
+) -> None:
+    isolated, db = source_schema
+    migrate(db)
+    source: Final = await create(isolated, AWS)
+    work: Final = await require_claim(isolated)
+    db.execute("""CREATE FUNCTION renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_sleep(30); RETURN NEW; END $$""")
+    db.execute(_RENEWAL_TRIGGER)
+
+    async def reaping() -> None:
+        await asyncio.sleep(1)
+
+    # Claimed 19 seconds ago: the renewal at 5 seconds gives up at the cutoff, while the scan is still ending.
+    await asyncio.wait_for(execute(isolated, work, asyncio.get_running_loop().time() - 19, Endless(reaping)), 15)
+    record: Final = await saved(isolated, source.source_id)
+    assert (record.result, record.scan_id) == ("cancelled", None)
+
+
 async def test_a_late_save_stores_what_is_left_of_the_wait(store: Store) -> None:
     source: Final = await create(store, AWS)
     work: Final = await require_claim(store)
