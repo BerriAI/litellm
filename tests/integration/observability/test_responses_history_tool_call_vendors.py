@@ -34,12 +34,49 @@ def _rewritten(tool_calls: JsonValue) -> list[JsonValue]:
     ]
 
 
+def _as_text_parts(row: JsonValue) -> JsonValue:
+    fields: Final = object_value(row)
+    content: Final = fields.get("content")
+    return (
+        {**fields, "content": [{"type": "text", "text": content}]}
+        if fields.get("role") == "tool" and isinstance(content, str)
+        else row
+    )
+
+
+def _with_tool_content(row: JsonValue, content: JsonValue) -> JsonValue:
+    fields: Final = object_value(row)
+    return {**fields, "content": content} if fields.get("role") == "tool" else row
+
+
 def _vendor(request: Request) -> Reply:
     vendor: Final = request.target.split("/")[1]
     body: Final = _JSON.validate_json(request.body)
     answers: Final[Mapping[str, dict[str, JsonValue]]] = {
         "generic": {"action": "NONE", "tool_calls": _rewritten(body.get("tool_calls"))},
         "generic-fewer": {"action": "NONE", "tool_calls": _rewritten(body.get("tool_calls"))[:1]},
+        "generic-rows": {"action": "NONE", "structured_messages": _rewritten(body.get("structured_messages"))},
+        "generic-rows-parts": {
+            "action": "NONE",
+            "structured_messages": [_as_text_parts(row) for row in _rewritten(body.get("structured_messages"))],
+        },
+        "generic-rows-null": {
+            "action": "NONE",
+            "structured_messages": [
+                _with_tool_content(row, None) for row in _rewritten(body.get("structured_messages"))
+            ],
+        },
+        "generic-rows-empty": {
+            "action": "NONE",
+            "structured_messages": [_with_tool_content(row, []) for row in _rewritten(body.get("structured_messages"))],
+        },
+        "generic-rows-added": {
+            "action": "NONE",
+            "structured_messages": [
+                {"role": "system", "content": "be brief"},
+                *_rewritten(body.get("structured_messages")),
+            ],
+        },
         "deepkeep": {"action": "NONE", "tool_calls": _rewritten(body.get("tool_calls"))},
         "deepkeep-empty": {"action": "NONE", "tool_calls": []},
         "airia": {"action": "NONE"},
@@ -91,7 +128,15 @@ def _config(directory: Path, provider: Wire, vendor: Wire) -> Path:
             _guardrail(
                 name, guardrail="generic_guardrail_api", api_base=f"{vendor.url}/{name}", api_key="synthetic-generic"
             )
-            for name in ("generic", "generic-fewer")
+            for name in (
+                "generic",
+                "generic-fewer",
+                "generic-rows",
+                "generic-rows-parts",
+                "generic-rows-null",
+                "generic-rows-empty",
+                "generic-rows-added",
+            )
         ),
         *(
             _guardrail(
@@ -168,6 +213,11 @@ class Rig:
     def vendor_bodies(self) -> tuple[dict[str, JsonValue], ...]:
         return tuple(_JSON.validate_json(request.body) for request in self.vendor.drain())
 
+    def provider_input(self) -> list[JsonValue]:
+        bodies: Final = [_JSON.validate_json(request.body) for request in self.provider.drain() if request.body]
+        assert len(bodies) == 1, bodies
+        return list_value(bodies[0]["input"])
+
     def provider_calls(self) -> list[JsonValue]:
         """The arguments of every earlier tool call in the one request the provider received."""
         bodies: Final = [_JSON.validate_json(request.body) for request in self.provider.drain() if request.body]
@@ -181,7 +231,7 @@ class Rig:
         return [
             object_value(item)["arguments"]
             for item in list_value(bodies[0]["input"])
-            if object_value(item).get("type") in {"function_call", "tool_search_call"}
+            if object_value(item).get("type") in {"function_call", "tool_search_call", "mcp_call"}
         ]
 
 
@@ -223,6 +273,16 @@ SEARCH: Final[dict[str, JsonValue]] = {
 }
 
 
+MCP: Final[dict[str, JsonValue]] = {
+    "type": "mcp_call",
+    "id": "mcp_1",
+    "server_label": "docs",
+    "name": "shop",
+    "arguments": NOTE,
+    "output": "done",
+}
+
+
 def _offered_tool_calls(node: JsonValue) -> list[JsonValue]:
     """Arguments of every call in a ``tool_calls`` field of a vendor body, outside the conversation it carries."""
     if isinstance(node, str) and node.startswith("{"):
@@ -242,11 +302,11 @@ def _offered_tool_calls(node: JsonValue) -> list[JsonValue]:
 
 @pytest.mark.parametrize("vendor", TOOL_CALL_FIELD_VENDORS)
 def test_vendor_receives_earlier_responses_tool_calls_in_its_tool_calls_field(rig: Rig, vendor: str) -> None:
-    status, text = rig.responses(vendor, *_call(), SEARCH)
+    status, text = rig.responses(vendor, *_call(), SEARCH, MCP)
     assert status == 200, text
     offered: Final = [_offered_tool_calls(body) for body in rig.vendor_bodies()]
-    assert offered == [[NOTE, json.dumps(QUERY)]], offered
-    assert len(rig.provider_calls()) == 2
+    assert offered == [[NOTE, json.dumps(QUERY), NOTE]], offered
+    assert len(rig.provider_calls()) == 3
 
 
 @pytest.mark.parametrize("vendor", TOOL_CALL_FIELD_VENDORS)
@@ -259,18 +319,22 @@ def test_vendor_already_receives_earlier_chat_tool_calls_in_its_tool_calls_field
 
 @pytest.mark.parametrize("vendor", REWRITING_VENDORS)
 def test_vendor_rewrite_of_an_earlier_tool_call_reaches_the_provider(rig: Rig, vendor: str) -> None:
-    status, text = rig.responses(vendor, *_call(), SEARCH)
+    status, text = rig.responses(vendor, *_call(), SEARCH, MCP)
     assert status == 200, text
-    assert rig.provider_calls() == [json.dumps({"note": "buy [FRUIT]"}), {"query": "[FRUIT] shops"}]
+    rewritten: Final = json.dumps({"note": "buy [FRUIT]"})
+    assert rig.provider_calls() == [rewritten, {"query": "[FRUIT] shops"}, rewritten]
 
 
 def _times_seen(bodies: Sequence[Mapping[str, JsonValue]]) -> int:
     return sum(FRUIT in json.dumps(body) for body in bodies)
 
 
+@pytest.mark.parametrize("history", [_call(), (MCP,)], ids=["function_call", "mcp_call"])
 @pytest.mark.parametrize("vendor", MESSAGE_SCANNING_VENDORS)
-def test_a_vendor_that_reads_calls_from_messages_scans_an_earlier_function_call_once(rig: Rig, vendor: str) -> None:
-    status, text = rig.responses(vendor, *_call())
+def test_a_vendor_that_reads_calls_from_messages_scans_an_earlier_call_once(
+    rig: Rig, vendor: str, history: Sequence[JsonValue]
+) -> None:
+    status, text = rig.responses(vendor, *history)
     assert status == 200, text
     assert _times_seen(rig.vendor_bodies()) == 1
     assert rig.provider_calls() == [NOTE]
@@ -291,3 +355,76 @@ def test_a_generic_api_answer_with_fewer_calls_fails_responses_as_it_fails_chat(
     status, text = rig.responses("generic-fewer", *_call(), *_call("call_1", other))
     assert status == chat_status != 200, (text, chat_text)
     assert rig.provider.drain() == ()
+
+
+def test_a_vendor_row_rewrite_lands_on_the_earlier_mcp_call_it_came_from(rig: Rig) -> None:
+    status, text = rig.responses("generic-rows", {**MCP, "output": f"{FRUIT} in stock"})
+    assert status == 200, text
+    assert rig.provider_input() == [
+        _user("go"),
+        {**MCP, "arguments": json.dumps({"note": "buy [FRUIT]"}), "output": "[FRUIT] in stock"},
+        _user("and now?"),
+    ]
+
+
+def test_a_vendor_row_rewrite_of_an_mcp_result_as_text_parts_lands_on_its_mcp_call(rig: Rig) -> None:
+    status, text = rig.responses("generic-rows-parts", {**MCP, "output": f"{FRUIT} in stock"})
+    assert status == 200, text
+    assert rig.provider_input() == [
+        _user("go"),
+        {**MCP, "arguments": json.dumps({"note": "buy [FRUIT]"}), "output": "[FRUIT] in stock"},
+        _user("and now?"),
+    ]
+
+
+@pytest.mark.parametrize("answer", ["generic-rows-null", "generic-rows-empty"], ids=["content null", "content []"])
+def test_a_vendor_row_rewrite_that_empties_an_mcp_result_empties_it_on_its_mcp_call(rig: Rig, answer: str) -> None:
+    status, text = rig.responses(answer, {**MCP, "output": f"{FRUIT} in stock"})
+    assert status == 200, text
+    assert rig.provider_input() == [
+        _user("go"),
+        {**MCP, "arguments": json.dumps({"note": "buy [FRUIT]"}), "output": ""},
+        _user("and now?"),
+    ]
+
+
+def test_a_vendor_tool_call_rewrite_lands_on_two_earlier_mcp_calls_without_ids(rig: Rig) -> None:
+    unnamed: Final = {key: value for key, value in MCP.items() if key != "id"}
+    status, text = rig.responses("generic", unnamed, {**unnamed, "output": "second"})
+    assert status == 200, text
+    rewritten: Final = json.dumps({"note": "buy [FRUIT]"})
+    assert rig.provider_input() == [
+        _user("go"),
+        {**unnamed, "arguments": rewritten},
+        {**unnamed, "arguments": rewritten, "output": "second"},
+        _user("and now?"),
+    ]
+
+
+def test_a_vendor_row_rewrite_keeps_two_earlier_mcp_calls_without_ids_as_mcp_calls(rig: Rig) -> None:
+    unnamed: Final = {key: value for key, value in MCP.items() if key != "id"}
+    status, text = rig.responses("generic-rows", unnamed, {**unnamed, "output": f"{FRUIT} in stock"})
+    assert status == 200, text
+    rewritten: Final = json.dumps({"note": "buy [FRUIT]"})
+    assert rig.provider_input() == [
+        _user("go"),
+        {**unnamed, "arguments": rewritten},
+        {**unnamed, "arguments": rewritten, "output": "[FRUIT] in stock"},
+        _user("and now?"),
+    ]
+
+
+def test_a_vendor_row_rewrite_that_rebuilds_the_input_gives_an_mcp_call_without_an_id_a_call_id(rig: Rig) -> None:
+    unnamed: Final = {key: value for key, value in MCP.items() if key != "id"}
+    status, text = rig.responses("generic-rows-added", {**unnamed, "output": f"{FRUIT} in stock"})
+    assert status == 200, text
+    pair: Final = [
+        item
+        for item in map(object_value, rig.provider_input())
+        if item.get("type") in {"function_call", "function_call_output"}
+    ]
+    assert [(item["type"], item.get("arguments", item.get("output"))) for item in pair] == [
+        ("function_call", json.dumps({"note": "buy [FRUIT]"})),
+        ("function_call_output", "[FRUIT] in stock"),
+    ]
+    assert pair[0]["call_id"] == pair[1]["call_id"] != "", pair
