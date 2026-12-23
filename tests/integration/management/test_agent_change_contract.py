@@ -1,0 +1,474 @@
+"""Every acceptance case of agent change requests, sent to a real proxy on a migrated Postgres.
+
+``agent_change_contract.jsonl`` holds one case per line: the operation, what is unusual about it, and the
+status, code, and stored effect it must have. ``_effect`` names the effect from database rows alone."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+import httpx
+import pytest
+from pydantic import JsonValue, TypeAdapter
+
+from tests.integration._support.agent_changes import (
+    CONFIGURED_AGENT,
+    REDACTED,
+    ROOT,
+    Fleet,
+    Person,
+    Row,
+    Site,
+    State,
+    World,
+    card,
+    delta,
+    differing,
+    fleet,
+    world,
+)
+from tests.integration._support.client import JSON_OBJECT, gateway_from_environment, object_value, string_value
+from tests.integration._support.database_relay import StatementFault
+from tests.integration._support.process import graceful_stop_seconds
+
+pytestmark: Final = pytest.mark.timeout(8 * graceful_stop_seconds() + 120)
+
+TRANSACTION: Final = b"SET LOCAL lock_timeout"
+_ITEMS: Final = TypeAdapter(tuple[dict[str, JsonValue], ...])
+
+
+@dataclass(frozen=True)
+class Case:
+    id: str
+    operation: str
+    fixture: Mapping[str, JsonValue]
+    http: int
+    code: str
+    effect: str
+
+    def text(self, name: str) -> str | None:
+        value: Final = self.fixture.get(name)
+        return None if value is None else str(value)
+
+
+@dataclass(frozen=True)
+class Seen:
+    before: State
+    response: httpx.Response
+
+
+CASES: Final = tuple(
+    Case(**json.loads(line))
+    for line in Path(__file__).with_name("agent_change_contract.jsonl").read_text().splitlines()
+)
+# No request can reach these on a running proxy, which refuses to start with a salt key it cannot encode.
+# test_agent_snapshot.py covers the policy directly.
+UNREACHABLE: Final = frozenset({"P.create.cipher_failure", "P.edit.cipher_failure"})
+
+
+@pytest.fixture(scope="module")
+def booted(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Fleet]:
+    with gateway_from_environment() as shared, fleet(shared, tmp_path_factory.mktemp("change_contract")) as running:
+        yield running
+
+
+def _code(response: httpx.Response) -> str:
+    if response.is_success:
+        return "ok"
+    detail: Final = JSON_OBJECT.validate_json(response.content).get("detail")
+    assert detail is not None, response.text
+    return "not_found" if detail == "Not Found" else string_value(object_value(detail)["code"])
+
+
+def _sized(world: World, create: bool, size: int) -> dict[str, JsonValue]:
+    def change(description: str) -> dict[str, JsonValue]:
+        return (
+            {"agent_name": name, "agent_card_params": card(name, description, world.fleet.peer.url + "/")}
+            if create
+            else {"agent_card_params": {"description": description}}
+        )
+
+    name: Final = "sized-" + uuid.uuid4().hex
+    smallest: Final = world.propose("owner", change("x"), made_from=None if create else 3)
+    stored: Final = world.config(
+        world.row('SELECT * FROM "LiteLLM_AgentRevision" WHERE id=%s', string_value(smallest["id"]))
+    )
+    used: Final = len(json.dumps(stored, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+    padding: Final = size - used + 1
+    return change("\u00e9" * (padding // 2) + "x" * (padding % 2))
+
+
+FIELD_VALUES: Final[Mapping[str, JsonValue]] = {
+    "kill_switch": None,
+    "enabled": False,
+    "execution_mode": "autonomous",
+    "identity_managed": False,
+    "identity": None,
+    "access_group_ids": [],
+    "agent_access_groups": [],
+    "object_permission": {},
+    "object_permission_id": "",
+    "rpm_limit": 0,
+    "tpm_limit": 0,
+    "session_rpm_limit": 0,
+    "session_tpm_limit": 0,
+    "version": 0,
+    "spend": 0,
+    "agent_id": "chosen",
+    "created_by": "",
+    "updated_by": "",
+}
+
+
+def _propose(world: World, case: Case) -> Seen:
+    create: Final = case.operation == "propose_create"
+    variation, supplied = case.text("variation"), case.text("supplied")
+    name: Final = "proposed-" + uuid.uuid4().hex
+    description: Final[dict[str, JsonValue]] = {"agent_card_params": {"description": "proposed"}}
+    change: dict[str, JsonValue] = {"agent_name": name} if create else dict(description)  # rebind-ok: cases replace it
+    body: Final[dict[str, JsonValue]] = {
+        "resource_type": "agent",
+        "team_id": world.team,
+        **({} if create else {"resource_id": world.agent, "made_from": 3}),
+    }
+    actor = "owner"  # rebind-ok: cases replace it
+    site: Site = "on"  # rebind-ok: cases replace it
+    fault: AbstractContextManager[None] = nullcontext()  # rebind-ok: cases replace it
+    if supplied is not None:
+        change[supplied] = name if supplied == "agent_name" else FIELD_VALUES[supplied]
+    match variation:
+        case None | "team_member" | "admin_member":
+            pass
+        case "nonmember":
+            world.execute("UPDATE \"LiteLLM_TeamTable\" SET members_with_roles='[]' WHERE team_id=%s", world.team)
+        case "no_user":
+            key: Final = world.fleet.at("on").post("/key/generate", {"team_id": world.team})["key"]
+            world.people["nobody"], actor = Person("", string_value(key)), "nobody"
+        case "blocked_team":
+            world.propose("owner", {"agent_card_params": {"description": "while open"}})
+            world.execute('UPDATE "LiteLLM_TeamTable" SET blocked=true WHERE team_id=%s', world.team)
+        case "other_team":
+            body["team_id"] = world.other_team
+        case "membership_io" | "access_io":
+            # Authentication reads the same tables and keeps what it read, so only the proposal's own read is left.
+            world.propose("owner", {"agent_card_params": {"description": "warm"}})
+            table: Final = b'"LiteLLM_TeamTable"' if variation == "membership_io" else b'"LiteLLM_AgentIdentity"'
+            fault = world.failing_statement(table)
+        case "agent_io":
+            fault = nullcontext()
+        case "no_settings":
+            site = "absent"
+        case "no_key_material":
+            site = "keyless"
+        case "invalid_url":
+            change["litellm_params"] = {"api_base": "ftp://example.org/agent"}
+        case "environment_ref":
+            change["litellm_params"] = {"api_base": "os.environ/AGENT_URL"}
+        case "unknown_field":
+            change["unheard_of"] = 1
+        case "empty_change":
+            change = {}
+        case "wrong_resource_type":
+            body["resource_type"] = "mcp_server"
+        case "normalized_262143" | "normalized_262144" | "normalized_262145":
+            change = _sized(world, create, int(variation.rpartition("_")[2]))
+        case "marker":
+            change["litellm_params"] = {"api_key": REDACTED}
+        case "unresolved_marker":
+            change["litellm_params"] = {"client_secret": REDACTED}
+        case "nested_secret_omitted":
+            nested: Final[dict[str, JsonValue]] = {"visible": 2, **({"password": world.marker} if create else {})}
+            change["litellm_params"] = {"extra_body": nested}
+        case "insert_failure":
+            fault = world.failing_write("LiteLLM_AgentRevision", "INSERT")
+        case "zero_cost":
+            change["litellm_params"] = {"cost_per_query": 0}
+        case "fractional_cost":
+            change["litellm_params"] = {"cost_per_query": 0.125}
+        case "db_absent":
+            _unlink(world)
+            body["resource_id"] = str(uuid.uuid4())
+        case "yaml":
+            agents: Final = _ITEMS.validate_json(world.send("reviewer", "GET", "/v1/agents").content)
+            (configured,) = (item["agent_id"] for item in agents if item["agent_name"] == CONFIGURED_AGENT)
+            _unlink(world)
+            body["resource_id"] = configured
+        case "wrong_base":
+            body["made_from"] = 2
+        case "missing_base":
+            del body["made_from"]
+        case "negative_base":
+            body["made_from"] = -1
+        case "team_no_reach":
+            _direct_agents(world, "unrelated")
+        case "key_ceiling":
+            narrow: Final = world.fleet.at("on").post(
+                "/key/generate",
+                {
+                    "user_id": world.people["owner"].user_id,
+                    "team_id": world.team,
+                    "object_permission": {"agents": ["unrelated"]},
+                },
+            )
+            world.people["owner"] = Person(world.people["owner"].user_id, string_value(narrow["key"]))
+        case "unrestricted_allow" | "unrestricted_deny":
+            _unlink(world)
+            site = "on" if variation == "unrestricted_allow" else "deny"
+        case "legacy_zero":
+            _make_legacy(world)
+            body["made_from"] = 0
+        case "cardless_description":
+            _make_legacy(world)
+            body["made_from"] = 0
+            world.execute("UPDATE \"LiteLLM_AgentsTable\" SET agent_card_params='{}' WHERE agent_id=%s", world.agent)
+        case "header_add":
+            change["static_headers"] = {"X-Added": "public"}
+        case "unchanged_private_destination":
+            site = "strict"
+        case "destination_incompatible":
+            change["agent_card_params"] = {"url": "https://example.org/elsewhere"}
+        case "supplied_id":
+            body["resource_id"] = str(uuid.uuid4())
+        case "supplied_base":
+            body["made_from"] = 0
+        case "missing_name":
+            change = {"agent_card_params": card("nameless", "proposed")}
+        case _:
+            raise AssertionError(f"Unknown proposal variation {variation}")
+    before: Final = world.state()
+    sent: Final = {**body, "change": change}
+    if variation == "agent_io":
+        return Seen(before, _losing_the_database(world, lambda: world.send(actor, "POST", ROOT, sent, site)))
+    with fault:
+        response: Final = world.send(actor, "POST", ROOT, sent, site)
+    return Seen(before, response)
+
+
+def _losing_the_database(world: World, call: Callable[[], httpx.Response]) -> httpx.Response:
+    """The database drops the request's connection while it waits to read the agent."""
+    world.fleet.relay.arm(StatementFault((TRANSACTION, b'"LiteLLM_AgentsTable" WHERE agent_id'), hold=True))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending: Final = pool.submit(call)
+        try:
+            world.fleet.relay.wait()
+            world.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname=current_database() AND state='idle in transaction'"
+            )
+        finally:
+            world.fleet.relay.release()
+        return pending.result(timeout=30)
+
+
+def _direct_agents(world: World, *agents: str) -> None:
+    changed: Final = world.execute(
+        'UPDATE "LiteLLM_ObjectPermissionTable" SET agents=%s WHERE object_permission_id='
+        '(SELECT object_permission_id FROM "LiteLLM_TeamTable" WHERE team_id=%s)',
+        list(agents),
+        world.team,
+    )
+    assert changed == 1
+
+
+def _make_legacy(world: World) -> None:
+    world.execute('UPDATE "LiteLLM_AgentsTable" SET version=0 WHERE agent_id=%s', world.agent)
+    world.execute('DELETE FROM "LiteLLM_AgentRevision" WHERE resource_id=%s', world.agent)
+
+
+def _unlink(world: World) -> None:
+    world.execute('UPDATE "LiteLLM_TeamTable" SET object_permission_id=NULL WHERE team_id=%s', world.team)
+
+
+def _state_of_proposal(world: World, state: str) -> str:
+    if state == "missing":
+        return str(uuid.uuid4())
+    proposal: Final = string_value(world.propose("owner", {"agent_card_params": {"description": "proposed"}})["id"])
+    if state == "withdrawn":
+        moved: Final = world.send("owner", "POST", f"{ROOT}/{proposal}/withdraw", {})
+        assert moved.status_code == 200, moved.text
+    elif state in ("deployed", "rejected"):
+        # No request can decide a proposal yet, so the row is moved to where an admin's decision would leave it.
+        assert world.execute(
+            'UPDATE "LiteLLM_AgentRevision" SET status=%s, version=%s, decided_by=%s, decided_at=NOW(), note=%s '
+            "WHERE id=%s",
+            state,
+            4 if state == "deployed" else None,
+            world.people["reviewer"].user_id,
+            "Please revise" if state == "rejected" else None,
+            proposal,
+        )
+    return proposal
+
+
+def _identity(world: World, case: Case) -> tuple[str, Mapping[str, str]]:
+    """Who sends a request about one change, and with which extra headers."""
+    actor: Final = case.text("actor") or "owner"
+    match case.text("caller"):
+        case None:
+            return actor, {}
+        case "agent_key":
+            user: Final = world.people[actor].user_id
+            key: Final = world.fleet.at("on").post(
+                "/key/generate", {"user_id": user, "team_id": world.team, "agent_id": world.agent}
+            )["key"]
+            world.people["agents_own"] = Person(user, string_value(key))
+            return "agents_own", {}
+        case "impersonating":
+            world.people["gateway"] = Person("", world.fleet.shared.key)
+            return "gateway", {"X-LiteLLM-Impersonate-User": world.people[actor].user_id}
+        case other:
+            raise AssertionError(f"Unknown caller {other}")
+
+
+def _read_one(world: World, case: Case) -> Seen:
+    proposal: Final = _state_of_proposal(world, case.text("state") or "proposed")
+    actor, headers = _identity(world, case)
+    before: Final = world.state()
+    return Seen(before, world.send(actor, "GET", f"{ROOT}/{proposal}", headers=headers))
+
+
+def _withdraw(world: World, case: Case) -> Seen:
+    path: Final = f"{ROOT}/{_state_of_proposal(world, case.text('state') or 'proposed')}/withdraw"
+    actor, headers = _identity(world, case)
+    site: Final[Site] = "keyless" if case.text("site") == "keyless" else "on"
+    before: Final = world.state()
+    raw: Final[Mapping[str | None, tuple[bytes, str]]] = {
+        None: (b"{}", "application/json"),
+        "object": (b"{}", "application/json"),
+        "empty": (b"", "application/json"),
+        "empty_form": (b"", "application/x-www-form-urlencoded"),
+        "null": (b"null", "application/json"),
+        "array": (b"[]", "application/json"),
+        "extra": (b'{"note":"done"}', "application/json"),
+        "malformed": (b"{", "application/json"),
+    }
+    return Seen(before, world.raw(actor, path, *raw[case.text("body")], site, headers=headers))
+
+
+def _gated(world: World, case: Case) -> Seen:
+    mode: Final = case.text("gate") or ""
+    site: Final[Site] = "unreadable" if mode == "unreadable" else "off"
+    proposal: Final = _state_of_proposal(world, "proposed")
+    edit: Final[dict[str, JsonValue]] = {
+        "resource_id": world.agent,
+        "made_from": 3,
+        "change": {"agent_card_params": {"description": "unseen"}},
+    }
+    create: Final[dict[str, JsonValue]] = {"change": {"agent_name": "unseen-" + world.name}}
+    posts: Final[Mapping[str, tuple[str, dict[str, JsonValue]]]] = {
+        "propose_edit": (ROOT, {"resource_type": "agent", "team_id": world.team, **edit}),
+        "propose_create": (ROOT, {"resource_type": "agent", "team_id": world.team, **create}),
+        "withdraw": (f"{ROOT}/{proposal}/withdraw", {}),
+    }
+    before: Final = world.state()
+    response, unknown = _beside_an_unknown_route(
+        world, posts.get(case.operation), f"{ROOT}/{proposal}", mode == "off_bad_input", site
+    )
+    assert (response.status_code, response.json()) == (unknown.status_code, unknown.json())
+    return Seen(before, response)
+
+
+def _beside_an_unknown_route(
+    world: World, posted: tuple[str, dict[str, JsonValue]] | None, change: str, bad_input: bool, site: Site
+) -> tuple[httpx.Response, httpx.Response]:
+    """What a gated request answers, and what the same request to a route that does not exist answers."""
+    if posted is None:
+        return world.send("owner", "GET", change, site=site), world.send("owner", "GET", "/v1/unheard_of", site=site)
+    content: Final = b"{" if bad_input else json.dumps(posted[1]).encode()
+    return (
+        world.raw("owner", posted[0], content, "application/json", site),
+        world.raw("owner", "/v1/unheard_of", b"{}", "application/json", site),
+    )
+
+
+def _effect(world: World, case: Case, seen: Seen) -> str:
+    after: Final = world.state()
+    agents, revisions, teams, permissions, groups = (
+        delta(seen.before, after, table) for table in ("agents", "revisions", "teams", "permissions", "groups")
+    )
+    assert (agents.shape, teams.shape, permissions.shape, groups.shape) == ((0, 0, 0),) * 4, seen.response.text
+    assert revisions.removed == ()
+    if revisions.changed:
+        assert revisions.added == () and len(revisions.changed) == 1
+        return _closed(world, seen, *revisions.changed[0])
+    proposals: Final = tuple(row for row in revisions.added if row["status"] == "proposed")
+    # An agent whose history is behind gets what it is recorded first, whatever the request is then answered.
+    for recorded in revisions.added:
+        if recorded["status"] == "deployed":
+            assert (recorded["kind"], recorded["version"], recorded["resource_id"]) == ("baseline", 0, world.agent)
+    if case.operation in ("get", "withdraw"):
+        assert revisions.added == ()
+        return f"read_{_fields(seen.response)['status']}" if seen.response.is_success else "none"
+    if not proposals:
+        return "none"
+    (proposal,) = proposals
+    return _proposed(world, case, proposal, _fields(seen.response))
+
+
+def _closed(world: World, seen: Seen, old: Row, new: Row) -> str:
+    assert old["status"] == "proposed" and new["status"] == "withdrawn"
+    assert differing(old, new) == {"status", "decided_by", "decided_at"}
+    assert new["decided_by"] == old["created_by"]
+    assert _fields(seen.response)["status"] == "withdrawn"
+    return "withdrawn"
+
+
+def _fields(response: httpx.Response) -> Mapping[str, JsonValue]:
+    value: Final = response.json() if response.content else {}
+    return value if isinstance(value, dict) else {}
+
+
+def _proposed(world: World, case: Case, row: Row, body: Mapping[str, JsonValue]) -> str:
+    create: Final = row["kind"] == "proposal_create"
+    assert row["status"] == body["status"] == "proposed"
+    assert row["id"] == body["id"]
+    assert row["resource_id"] == body["resource_id"] != ""
+    assert (row["resource_id"] == world.agent) != create
+    assert (row["version"], row["restored_from"], row["decided_by"], row["decided_at"], row["note"]) == (None,) * 5
+    assert (row["created_by"], row["team_id"]) == (world.people["owner"].user_id, world.team)
+    assert row["made_from"] == (None if create else 0 if case.text("variation") == "legacy_zero" else 3)
+    config: Final = world.config(row)
+    if not create:
+        assert object_value(config["litellm_params"])["api_key"] == world.marker
+        assert object_value(object_value(config["litellm_params"])["extra_body"])["password"] == world.marker
+        expected_headers: Final = {"X-Added": "public"} if case.text("variation") == "header_add" else {}
+        assert config["static_headers"] == {"X-Protected": world.marker, **expected_headers}
+        assert (config["rpm_limit"], config["extra_headers"]) == (500, ["x-forwarded"])
+    expected_cost: Final = {"zero_cost": 0, "fractional_cost": 0.125}.get(case.text("variation") or "")
+    if expected_cost is not None:
+        assert object_value(config["litellm_params"])["cost_per_query"] == expected_cost
+    return "proposed_create" if create else "proposed_edit"
+
+
+def _is_change_route(reply: httpx.Response) -> bool:
+    path: Final = reply.request.url.path
+    return path.startswith(ROOT)
+
+
+OPERATIONS: Final[Mapping[str, Callable[[World, Case], Seen]]] = {
+    "propose_create": _propose,
+    "propose_edit": _propose,
+    "get": _read_one,
+    "withdraw": _withdraw,
+}
+
+
+@pytest.mark.parametrize("case", [pytest.param(case, id=case.id) for case in CASES if case.id not in UNREACHABLE])
+def test_each_request_has_its_agreed_status_code_and_stored_effect(booted: Fleet, case: Case) -> None:
+    as_admin: Final = case.text("actor") == "owner_admin" or case.text("variation") == "admin_member"
+    with world(booted, owner_is_admin=as_admin) as people:
+        perform: Final = _gated if case.text("gate") else OPERATIONS[case.operation]
+        seen: Final = perform(people, case)
+        observed: Final = (seen.response.status_code, _code(seen.response), _effect(people, case, seen))
+        assert observed == (case.http, case.code, case.effect), seen.response.text
+        leaks: Final = tuple(
+            reply.request.url.path for reply in people.sent if _is_change_route(reply) and people.marker in reply.text
+        )
+        assert leaks == (), "A protected value was returned"

@@ -501,7 +501,8 @@ async def test_recover_key_metadata_from_spend_logs_never_caches_repeated_query_
 async def test_recover_key_metadata_from_spend_logs_treats_a_dropped_connection_error_as_a_short_lived_miss():
     digest: Final = hash_token("cli-session-dropped-connection")
     window: Final = (datetime(2026, 9, 7), datetime(2026, 9, 10))
-    cache: Final = InMemoryCache(default_ttl=SPEND_LOG_KEY_METADATA_CACHE_TTL)
+    clock: Final = _FakeClock()
+    cache: Final = InMemoryCache(default_ttl=SPEND_LOG_KEY_METADATA_CACHE_TTL, clock=clock)
     mock_prisma: Final = MagicMock()
     _spend_log_transaction(
         mock_prisma,
@@ -512,14 +513,13 @@ async def test_recover_key_metadata_from_spend_logs_treats_a_dropped_connection_
             ]
         ),
     )
-    started: Final = time.time()
 
     assert await recover_key_metadata_from_spend_logs(mock_prisma, {digest}, window, cache=cache) == {}
 
     miss_key: Final = next(key for key in cache.ttl_dict if digest in key and not key.endswith(":missed-before"))
-    assert cache.ttl_dict[miss_key] - started <= SPEND_LOG_KEY_METADATA_MISS_CACHE_TTL + 1
+    assert cache.ttl_dict[miss_key] == clock.now + SPEND_LOG_KEY_METADATA_MISS_CACHE_TTL
     assert f"{miss_key}:missed-before" not in cache.ttl_dict
-    cache.ttl_dict[miss_key] = time.time() - 1
+    clock.advance(SPEND_LOG_KEY_METADATA_MISS_CACHE_TTL + 1)
 
     result: Final = await recover_key_metadata_from_spend_logs(mock_prisma, {digest}, window, cache=cache)
 

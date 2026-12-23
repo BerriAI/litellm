@@ -81,6 +81,7 @@ from ..utils import (
     REASONING_EFFORT_OFF,
     ClientEffort,
     ThinkingOffSwitch,
+    anthropic_tool_choice_to_send,
     current_messages_key_hash_stamp,
     deployment_base_model,
     litellm_logging_obj_from_kwargs,
@@ -709,8 +710,18 @@ def _build_responses_kwargs(
         request_data["temperature"] = temperature
     if thinking:
         request_data["thinking"] = thinking
-    if tool_choice and (request_tools or not tools):
-        request_data["tool_choice"] = tool_choice
+    sent_tool_choice: Final = (
+        anthropic_tool_choice_to_send(
+            tool_choice,
+            dropped="tool_choice" in explicitly_dropped,
+            model=model,
+            llm_provider=target_provider if isinstance(target_provider, str) else None,
+        )
+        if request_tools or not tools
+        else None
+    )
+    if sent_tool_choice:
+        request_data["tool_choice"] = sent_tool_choice
     if request_tools:
         request_data["tools"] = (
             [dict(tool) for tool in _rewritten_blocks(request_tools, block_rewrite)] or list(request_tools)
