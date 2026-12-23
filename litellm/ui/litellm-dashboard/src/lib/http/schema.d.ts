@@ -51124,9 +51124,7 @@ export interface components {
              */
             mode: "auto" | "required";
             /** Tools */
-            tools: {
-                [key: string]: unknown;
-            }[];
+            tools: unknown[];
             /**
              * Type
              * @constant
