@@ -56,6 +56,7 @@ from litellm.llms.anthropic.messages.convertible_blocks import (
     tool_result_text_part,
 )
 from litellm.llms.anthropic.messages.deferred_tools import client_tool_search_name
+from litellm.llms.anthropic.messages.native.mcp_gateway_calls import is_surfaced_result
 from litellm.llms.anthropic.messages.native.utils import filtered_safeguard_results, redacted_stop_details
 from litellm.llms.anthropic.messages.stream_assembly import (
     build_complete_streaming_response,
@@ -737,16 +738,37 @@ class _StreamedMcpScan:
         )
 
 
-async def _guardrailed_each_text(
-    texts: Sequence[str],
+async def _guardrailed_with_texts_alone(
+    batched_scan: Awaitable[GenericGuardrailAPIInputs],
+    texts_alone: Sequence[str],
     scan: Callable[[GenericGuardrailAPIInputs], Awaitable[GenericGuardrailAPIInputs]],
-) -> tuple[str, ...]:
-    guardrailed: Final = await asyncio.gather(*(scan(GenericGuardrailAPIInputs(texts=[text])) for text in texts))
-    return tuple(_only_text(inputs.get("texts"), text) for inputs, text in zip(guardrailed, texts, strict=True))
+) -> tuple[GenericGuardrailAPIInputs, tuple[str, ...]]:
+    if not texts_alone:
+        return await batched_scan, ()
+    outcomes: Final = await asyncio.gather(
+        batched_scan, *(scan(GenericGuardrailAPIInputs(texts=[text])) for text in texts_alone), return_exceptions=True
+    )
+    failure: Final = next((outcome for outcome in outcomes if isinstance(outcome, BaseException)), None)
+    if failure is not None:
+        raise failure
+    guardrailed: Final = tuple(outcome for outcome in outcomes if not isinstance(outcome, BaseException))
+    return guardrailed[0], tuple(
+        _only_text(inputs.get("texts"), text) for inputs, text in zip(guardrailed[1:], texts_alone, strict=True)
+    )
 
 
 def _only_text(returned: Sequence[str] | None, original: str) -> str:
     return returned[0] if returned is not None and len(returned) == 1 else original
+
+
+def _merged_mcp_rewrites(
+    texts: Sequence[str], scanned_alone: Sequence[bool], alone_rewrites: Sequence[str], batched_rewrites: Sequence[str]
+) -> tuple[str, ...]:
+    alone: Final = iter(alone_rewrites)
+    batched: Final = iter(batched_rewrites)
+    return tuple(
+        next(alone if is_alone else batched, text) for text, is_alone in zip(texts, scanned_alone, strict=True)
+    )
 
 
 def _is_mcp_tool_use_block(block: Mapping[str, object]) -> bool:
@@ -755,6 +777,10 @@ def _is_mcp_tool_use_block(block: Mapping[str, object]) -> bool:
 
 def _is_mcp_tool_result(fields: "tuple[object, Mapping[str, object]] | None") -> bool:
     return fields is not None and fields[0] == "mcp_tool_result"
+
+
+def _is_surfaced_mcp_result(fields: "tuple[object, Mapping[str, object]] | None") -> bool:
+    return fields is not None and is_surfaced_result(fields[1])
 
 
 def _split_returned_tool_calls(
@@ -2017,11 +2043,19 @@ class AnthropicMessagesHandler(BaseTranslation):
         mcp_result_count: Final = sum(
             _is_mcp_tool_result(block_fields[content_idx]) for content_idx, _ in task_mappings
         )
-        mcp_texts_alone: Final = mcp_result_count > 0 and not guardrail_to_apply.scans_each_text_separately()
-        batched_mcp_count: Final = 0 if mcp_texts_alone else mcp_result_count
-        mcp_texts: Final = tuple(texts_to_check[idx] for idx in scan_order[:mcp_result_count])
-        mcp_mappings: Final = [task_mappings[idx] for idx in scan_order[:mcp_result_count]]
-        batched_order: Final = scan_order[mcp_result_count:] if mcp_texts_alone else scan_order
+        alone_order: Final = (
+            ()
+            if guardrail_to_apply.scans_each_text_separately()
+            else tuple(
+                idx
+                for idx in scan_order[:mcp_result_count]
+                if _is_surfaced_mcp_result(block_fields[task_mappings[idx][0]])
+            )
+        )
+        batched_mcp_count: Final = mcp_result_count - len(alone_order)
+        alone_texts: Final = tuple(texts_to_check[idx] for idx in alone_order)
+        alone_mappings: Final = [task_mappings[idx] for idx in alone_order]
+        batched_order: Final = tuple(idx for idx in scan_order if idx not in alone_order)
         scanned_texts: Final = [texts_to_check[idx] for idx in batched_order]
         scanned_mappings: Final = [task_mappings[idx] for idx in batched_order]
 
@@ -2041,47 +2075,34 @@ class AnthropicMessagesHandler(BaseTranslation):
                 response,
             )
             pre_guardrail_tool_calls: Final = _tool_call_shapes(tool_calls_to_check)
-            guardrail_each_text: Final = partial(
-                _guardrailed_each_text,
-                scan=partial(
-                    guardrail_to_apply.apply_guardrail,
-                    request_data=request_data,
-                    input_type="response",
-                    logging_obj=litellm_logging_obj,
-                ),
+            scan: Final = partial(
+                guardrail_to_apply.apply_guardrail,
+                request_data=request_data,
+                input_type="response",
+                logging_obj=litellm_logging_obj,
             )
-
-            guardrailed_inputs, alone_mcp_rewrites = await asyncio.gather(
-                guardrail_to_apply.apply_guardrail(
-                    inputs=inputs,
-                    request_data=request_data,
-                    input_type="response",
-                    logging_obj=litellm_logging_obj,
-                ),
-                guardrail_each_text(mcp_texts if mcp_texts_alone else ()),
+            guardrailed_inputs, alone_rewrites = await _guardrailed_with_texts_alone(
+                scan(inputs=inputs), alone_texts, lambda alone_inputs: scan(inputs=alone_inputs)
             )
 
             web_search_rewrites, reply_rewrites = _split_web_search_texts(
                 guardrailed_inputs.get("texts", []), len(web_search_strings), len(scanned_texts)
             )
-            reply_count_matches: Final = len(reply_rewrites) == len(scanned_mappings)
+            mcp_results_unmatched: Final = batched_mcp_count > 0 and len(reply_rewrites) < len(scanned_mappings)
             rewritten_mappings: Final = (
-                scanned_mappings if reply_count_matches else scanned_mappings[batched_mcp_count:]
+                scanned_mappings[batched_mcp_count:] if mcp_results_unmatched else scanned_mappings
             )
 
             # Step 3: Map guardrail responses back to original response structure
             await self._apply_guardrail_responses_to_output(
                 response=response,
-                responses=list(reply_rewrites[: len(rewritten_mappings)]),
+                responses=list(reply_rewrites[: len(rewritten_mappings)] if mcp_results_unmatched else reply_rewrites),
                 task_mappings=rewritten_mappings,
-            )
-            mcp_rewrites: Final = (
-                alone_mcp_rewrites if mcp_texts_alone or reply_count_matches else await guardrail_each_text(mcp_texts)
             )
             await self._apply_guardrail_responses_to_output(
                 response=response,
-                responses=list(mcp_rewrites),
-                task_mappings=mcp_mappings,
+                responses=list(alone_rewrites),
+                task_mappings=alone_mappings,
             )
             self._write_back_web_search_strings(
                 response_content, _web_search_rewrites_by_block(web_search_strings, web_search_rewrites)
@@ -2161,14 +2182,19 @@ class AnthropicMessagesHandler(BaseTranslation):
                     self._streamed_tool_inputs(responses_so_far),
                 )
                 mcp_texts: Final = tuple(text for _, _, text in mcp_scan.text_targets)
-                mcp_texts_alone: Final = bool(mcp_texts) and not guardrail_to_apply.scans_each_text_separately()
-                batched_mcp_texts: Final = () if mcp_texts_alone else mcp_texts
+                reads_one_text: Final = not guardrail_to_apply.scans_each_text_separately()
+                scanned_alone: Final = tuple(
+                    reads_one_text and is_surfaced_result(mcp_scan.scanned[position])
+                    for position, _, _ in mcp_scan.text_targets
+                )
+                alone_texts: Final = tuple(text for text, alone in zip(mcp_texts, scanned_alone) if alone)
+                batched_mcp_texts: Final = tuple(text for text, alone in zip(mcp_texts, scanned_alone) if not alone)
                 texts_to_check: Final = [
                     *(target.value for target in streamed_web_search_strings),
                     *batched_mcp_texts,
                     *leading_texts,
                 ]
-                if texts_to_check:
+                if texts_to_check or alone_texts:
                     guardrail_inputs["texts"] = texts_to_check
                 if tool_calls_list or mcp_scan.tool_calls:
                     guardrail_inputs["tool_calls"] = [*mcp_scan.tool_calls, *tool_calls_list]
@@ -2185,36 +2211,14 @@ class AnthropicMessagesHandler(BaseTranslation):
                         user_api_key_dict,
                         key="response",
                     )
-                    guardrail_each_text: Final = partial(
-                        _guardrailed_each_text,
-                        scan=partial(
-                            guardrail_to_apply.apply_guardrail,
-                            request_data=prepared_request_data,
-                            input_type="response",
-                            logging_obj=litellm_logging_obj,
-                        ),
+                    scan: Final = partial(
+                        guardrail_to_apply.apply_guardrail,
+                        request_data=prepared_request_data,
+                        input_type="response",
+                        logging_obj=litellm_logging_obj,
                     )
-                    _guardrailed_inputs, alone_mcp_rewrites = await asyncio.gather(
-                        guardrail_to_apply.apply_guardrail(
-                            inputs=guardrail_inputs,
-                            request_data=prepared_request_data,
-                            input_type="response",
-                            logging_obj=litellm_logging_obj,
-                        ),
-                        guardrail_each_text(mcp_texts if mcp_texts_alone else ()),
-                    )
-                    web_search_rewrites, reply_rewrites, batched_mcp_rewrites = _split_streamed_texts(
-                        _guardrailed_inputs.get("texts") or [],
-                        len(streamed_web_search_strings),
-                        len(batched_mcp_texts),
-                        len(leading_texts),
-                    )
-                    mcp_text_rewrites: Final = (
-                        alone_mcp_rewrites
-                        if mcp_texts_alone
-                        else batched_mcp_rewrites
-                        if len(batched_mcp_rewrites) == len(mcp_texts)
-                        else await guardrail_each_text(mcp_texts)
+                    _guardrailed_inputs, alone_rewrites = await _guardrailed_with_texts_alone(
+                        scan(inputs=guardrail_inputs), alone_texts, lambda alone_inputs: scan(inputs=alone_inputs)
                     )
                 except ModifyResponseException as e:
                     if e.original_response is None:
@@ -2222,6 +2226,15 @@ class AnthropicMessagesHandler(BaseTranslation):
                             responses_so_far, request_data
                         )
                     raise
+                web_search_rewrites, reply_rewrites, batched_mcp_rewrites = _split_streamed_texts(
+                    _guardrailed_inputs.get("texts") or [],
+                    len(streamed_web_search_strings),
+                    len(batched_mcp_texts),
+                    len(leading_texts),
+                )
+                mcp_text_rewrites: Final = _merged_mcp_rewrites(
+                    mcp_texts, scanned_alone, alone_rewrites, batched_mcp_rewrites
+                )
                 returned_tool_calls: Final = _split_returned_tool_calls(
                     as_object_list(_guardrailed_inputs.get("tool_calls")),
                     len(pre_guardrail_tool_calls),

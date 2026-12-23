@@ -8,7 +8,9 @@ with guardrail transformations, specifically testing edge cases with empty choic
 import json
 import logging
 import re
+import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any, Literal, Optional, Final, cast
 from unittest.mock import MagicMock, patch
@@ -4743,9 +4745,14 @@ def _redacting_ticket_lookups(tool_calls: Sequence[object]) -> list[object]:
 
 
 class _CallRecordingGuardrail(CustomGuardrail):
-    def __init__(self) -> None:
+    def __init__(self, reads_one_text: bool = False, returns_only_the_latest_text: bool = False) -> None:
         super().__init__(guardrail_name="call-recorder")
         self.calls: Final[list[GenericGuardrailAPIInputs]] = []
+        self.reads_one_text: Final = reads_one_text
+        self.returns_only_the_latest_text: Final = returns_only_the_latest_text
+
+    def scans_each_text_separately(self) -> bool:
+        return not self.reads_one_text
 
     async def apply_guardrail(
         self,
@@ -4755,7 +4762,80 @@ class _CallRecordingGuardrail(CustomGuardrail):
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
         self.calls.append(deepcopy(inputs))
+        texts: Final = inputs.get("texts") or []
+        return {**inputs, "texts": texts[-1:]} if self.returns_only_the_latest_text else inputs
+
+
+class _ReplyAfterMcpBlockGuardrail(CustomGuardrail):
+    def __init__(self, blocked_text: str) -> None:
+        super().__init__(guardrail_name="slow-reply-scan")
+        self.blocked_text: Final = blocked_text
+        self.finished_scans: Final[list[list[str]]] = []
+
+    def scans_each_text_separately(self) -> bool:
+        return False
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = list(inputs.get("texts") or [])
+        if texts == [self.blocked_text]:
+            raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message="blocked MCP result")
+        await asyncio.sleep(0.05)
+        self.finished_scans.append(texts)
         return inputs
+
+
+_SET_BY_GUARDRAIL: Final[ContextVar[str]] = ContextVar("set_by_guardrail", default="unset")
+
+
+class _ContextSettingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="context-setter")
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        _SET_BY_GUARDRAIL.set("set-by-guardrail")
+        return inputs
+
+
+class _ExtraTextGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="extra-text")
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [*(inputs.get("texts") or []), "an extra text"]}
+
+
+async def _scan_output(response: dict[str, object], guardrail: CustomGuardrail, streamed: bool) -> None:
+    if streamed:
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=list(FakeAnthropicMessagesStreamIterator(cast(Any, response))),
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=MagicMock(),
+        )
+        return
+    await AnthropicMessagesHandler().process_output_response(
+        response=cast(Any, response), guardrail_to_apply=guardrail, litellm_logging_obj=MagicMock()
+    )
+
+
+_STREAMED: Final = pytest.mark.parametrize("streamed", [False, True], ids=["non_stream", "stream"])
 
 
 def _mcp_connector_stream(mcp_result_content: object) -> list[bytes]:
@@ -4802,9 +4882,7 @@ _LATEST_TEXT_GUARDRAILS: Final = pytest.mark.parametrize(
 )
 
 _SINGLE_TEXT_GUARDRAILS: Final = pytest.mark.parametrize(
-    ("returns_only_the_latest_text", "reads_one_text"),
-    [(False, True), (True, False), (True, True)],
-    ids=["declared_returns_every_text", "undeclared_returns_only_the_latest_text", "declared_returns_only_the_latest_text"],
+    "returns_only_the_latest_text", [False, True], ids=["returns_every_text", "returns_only_the_latest_text"]
 )
 
 
@@ -4812,6 +4890,28 @@ def _mixed_hand_back_response_with_mcp_result(reply: str, mcp_result: str) -> di
     response: Final = _mixed_hand_back_response(reply)
     content: Final = cast(list[dict[str, object]], response["content"])
     return {**response, "content": [*content[:3], {**content[3], "content": [{"type": "text", "text": mcp_result}]}]}
+
+
+def _plain_reply_response(reply: str) -> dict[str, object]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [{"type": "text", "text": reply}],
+        "stop_reason": "end_turn",
+    }
+
+
+def _mixed_hand_back_stream(reply: str, mcp_result: str) -> list[bytes]:
+    return list(
+        FakeAnthropicMessagesStreamIterator(cast(Any, _mixed_hand_back_response_with_mcp_result(reply, mcp_result)))
+    )
+
+
+def _mixed_hand_back_response_without_reply(mcp_result: str) -> dict[str, object]:
+    response: Final = _mixed_hand_back_response_with_mcp_result("", mcp_result)
+    return {**response, "content": cast(list[dict[str, object]], response["content"])[1:]}
 
 
 def _ticket_masking_content_filter() -> ContentFilterGuardrail:
@@ -5048,13 +5148,13 @@ class TestOutputMcpConnectorBlocks:
     @pytest.mark.asyncio
     @_SINGLE_TEXT_GUARDRAILS
     async def test_a_single_text_guardrail_checks_the_mcp_result_of_a_mixed_hand_back(
-        self, returns_only_the_latest_text: bool, reads_one_text: bool
+        self, returns_only_the_latest_text: bool
     ) -> None:
         response: Final = _mixed_hand_back_response_with_mcp_result("Calling tools, code POISON", "owner is POISON")
 
         await AnthropicMessagesHandler().process_output_response(
             response=cast(Any, response),
-            guardrail_to_apply=_LatestTextMaskingGuardrail(returns_only_the_latest_text, reads_one_text),
+            guardrail_to_apply=_LatestTextMaskingGuardrail(returns_only_the_latest_text, reads_one_text=True),
             litellm_logging_obj=MagicMock(),
         )
 
@@ -5063,20 +5163,81 @@ class TestOutputMcpConnectorBlocks:
 
     @pytest.mark.asyncio
     @_SINGLE_TEXT_GUARDRAILS
-    async def test_a_single_text_guardrail_checks_the_mcp_result_of_an_mcp_stream(
-        self, returns_only_the_latest_text: bool, reads_one_text: bool
+    async def test_a_single_text_guardrail_checks_the_mcp_result_of_a_streamed_mixed_hand_back(
+        self, returns_only_the_latest_text: bool
     ) -> None:
-        chunks: Final = _mcp_connector_stream("owner is POISON")
+        chunks: Final = _mixed_hand_back_stream("Calling tools, code POISON", "owner is POISON")
 
         await AnthropicMessagesHandler().process_output_streaming_response(
             responses_so_far=chunks,
-            guardrail_to_apply=_LatestTextMaskingGuardrail(returns_only_the_latest_text, reads_one_text),
+            guardrail_to_apply=_LatestTextMaskingGuardrail(returns_only_the_latest_text, reads_one_text=True),
             litellm_logging_obj=MagicMock(),
             deliver_ended_stream_rewrites=True,
         )
 
-        assert _streamed_reply_text(chunks) == "Looking it upDone with [BLOCKED]"
-        assert _streamed_content_block(chunks, "mcp_tool_result")["content"] == "owner is [BLOCKED]"
+        assert _streamed_reply_text(chunks) == "Calling tools, code [BLOCKED]"
+        assert _streamed_content_block(chunks, "mcp_tool_result")["content"] == [
+            {"type": "text", "text": "owner is [BLOCKED]"}
+        ]
+
+    @pytest.mark.asyncio
+    @_STREAMED
+    async def test_a_single_text_guardrail_checks_a_connector_reply_in_one_call_with_the_reply_last(
+        self, streamed: bool
+    ) -> None:
+        guardrail: Final = _CallRecordingGuardrail(reads_one_text=True)
+
+        await _scan_output(_mcp_connector_response("owner is POISON"), guardrail, streamed)
+
+        (call,) = guardrail.calls
+        texts: Final = call.get("texts", [])
+        assert "owner is POISON" in texts
+        assert texts[-1].endswith("Done with POISON")
+
+    @pytest.mark.asyncio
+    @_STREAMED
+    async def test_a_guardrail_that_returns_fewer_texts_is_called_once_for_a_mixed_hand_back(
+        self, streamed: bool
+    ) -> None:
+        guardrail: Final = _CallRecordingGuardrail(returns_only_the_latest_text=True)
+
+        await _scan_output(_mixed_hand_back_response_with_mcp_result("Calling tools", "owner is Ada"), guardrail, streamed)
+
+        assert len(guardrail.calls) == 1
+
+    @pytest.mark.asyncio
+    @_STREAMED
+    async def test_a_blocked_mcp_result_waits_for_the_reply_scan_before_failing(self, streamed: bool) -> None:
+        guardrail: Final = _ReplyAfterMcpBlockGuardrail(blocked_text="owner is POISON")
+
+        with pytest.raises(GuardrailRaisedException):
+            await _scan_output(
+                _mixed_hand_back_response_with_mcp_result("Calling tools", "owner is POISON"), guardrail, streamed
+            )
+
+        assert guardrail.finished_scans == [["Calling tools"]]
+
+    @pytest.mark.asyncio
+    async def test_every_scan_of_a_streamed_mixed_hand_back_without_a_reply_carries_texts(self) -> None:
+        guardrail: Final = _CallRecordingGuardrail(reads_one_text=True)
+
+        await _scan_output(_mixed_hand_back_response_without_reply("owner is Ada"), guardrail, streamed=True)
+
+        assert sorted(call["texts"] for call in guardrail.calls) == [[], ["owner is Ada"]]
+
+    @pytest.mark.asyncio
+    @_STREAMED
+    async def test_a_reply_without_mcp_blocks_runs_the_guardrail_in_the_callers_context(self, streamed: bool) -> None:
+        async def scan_and_read() -> str:
+            await _scan_output(_plain_reply_response("plain reply"), _ContextSettingGuardrail(), streamed)
+            return _SET_BY_GUARDRAIL.get()
+
+        assert await asyncio.create_task(scan_and_read()) == "set-by-guardrail"
+
+    @pytest.mark.asyncio
+    async def test_a_reply_without_mcp_blocks_fails_when_the_guardrail_returns_extra_texts(self) -> None:
+        with pytest.raises(IndexError):
+            await _scan_output(_plain_reply_response("Canberra"), _ExtraTextGuardrail(), streamed=False)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("input_from_deltas", [False, True], ids=["start_input", "delta_input"])

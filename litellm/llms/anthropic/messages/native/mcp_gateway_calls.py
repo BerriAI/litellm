@@ -53,6 +53,10 @@ def _is_surfaced_call(block: Mapping[str, object]) -> bool:
     return block.get("type") == "mcp_tool_use" and str(block.get("id")).startswith(_SURFACED_ID_PREFIX)
 
 
+def is_surfaced_result(block: Mapping[str, object]) -> bool:
+    return block.get("type") == "mcp_tool_result" and str(block.get("tool_use_id")).startswith(_SURFACED_ID_PREFIX)
+
+
 def _is_answer(block: Mapping[str, object], answered: frozenset[object]) -> bool:
     return block.get("type") == "mcp_tool_result" and block.get("tool_use_id") in answered
 
