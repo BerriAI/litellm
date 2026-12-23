@@ -1377,6 +1377,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
             "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
             "bedrock_supports_tool_call_streaming": {"type": "boolean"},
+            "bineric_supports_verbosity": {"type": "boolean"},
             "supports_regex_lookaround": {"type": "boolean"},
             "supports_all_json_schema_keywords": {"type": "boolean"},
             "tpm": {"type": "number"},

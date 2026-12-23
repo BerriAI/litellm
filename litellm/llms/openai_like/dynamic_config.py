@@ -12,8 +12,6 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils import model_cost_table
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
@@ -43,7 +41,7 @@ _PARAM_NAMES_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[st
 def _forwards_verbosity(provider: SimpleProviderConfig, model: str) -> bool:
     if not provider.special_handling_for(model).get("forwards_verbosity_where_supported"):
         return False
-    row: Final = as_str_mapping(model_cost_table.published().get(f"{provider.slug}/{model}"))
+    row: Final = GetModelCostMap.loaded_model_cost_map().get(f"{provider.slug}/{model}")
     if row is None:
         return is_gpt_reasoning_series_name(model)
     return row.get(f"{provider.slug}_supports_verbosity") is True

@@ -11,6 +11,7 @@ import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap, model_cost_inputs
 from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
 _DEFAULT_API_BASE: Final = "https://api.bineric.com/v1"
@@ -178,19 +179,23 @@ def test_bineric_forwards_verbosity_to_flagged_rows_and_unlisted_gpt_5_and_later
 
 @pytest.mark.parametrize(
     ("model", "flagged", "forwarded"),
-    (("bineric/house-model", True, True), ("bineric/gpt-5.9-house", False, False)),
-    ids=("flag_on_a_non_gpt_name", "gpt_name_without_the_flag"),
+    (("bineric/gpt-4o", True, True), ("bineric/gpt-5.5", False, False)),
+    ids=("flag_set_on_a_non_gpt_row", "flag_cleared_on_a_gpt_row"),
 )
-def test_bineric_verbosity_follows_the_cost_map_row_over_the_model_name(
-    monkeypatch: pytest.MonkeyPatch, model: str, flagged: bool, forwarded: bool
-):
-    monkeypatch.setitem(
-        litellm.model_cost,
-        model,
-        {**litellm.model_cost["bineric/gpt-4o"], "bineric_supports_verbosity": flagged},
-    )
+def test_bineric_verbosity_follows_a_cost_map_that_changes_the_flag(model: str, flagged: bool, forwarded: bool):
+    document: Final = json.loads(GetModelCostMap.read_local_model_cost_map_text())
+    changed: Final = {**document, model: {**document[model], "bineric_supports_verbosity": flagged}}
+    model_cost_inputs.install(json.dumps(changed).encode())
 
     assert ("verbosity" in _sent_chat_body(model, drop_params=True, verbosity="low")) is forwarded
+
+
+def test_bineric_forwards_verbosity_to_an_unlisted_gpt_name_a_router_deployment_registered():
+    model: Final = "bineric/gpt-6.7-router-registered"
+    litellm.Router(model_list=[{"model_name": "luna", "litellm_params": {"model": model, "api_key": "bineric-test-key"}}])
+
+    assert model in litellm.model_cost
+    assert _sent_chat_body(model, verbosity="low")["verbosity"] == "low"
 
 
 @pytest.mark.parametrize(
