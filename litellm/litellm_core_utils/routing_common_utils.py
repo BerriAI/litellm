@@ -1,6 +1,7 @@
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -665,33 +666,111 @@ def warn_on_ignored_nested_model_info(model_name: str, litellm_params: Mapping[s
     return warning
 
 
-def warn_on_unpriced_bedrock_prompt_cache_ttl(deployment: Deployment) -> str | None:
-    from litellm.llms.bedrock.common_utils import (
-        bedrock_one_hour_cache_write_priced,
-        declared_bedrock_prompt_cache_ttl,
-        strip_bedrock_routing_prefix,
-    )
+_PROMPT_CACHE_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
+_ONE_HOUR_CACHE_WRITE_PRICE: Final = "cache_creation_input_token_cost_above_1hr"
 
-    model_info: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True))
-    if declared_bedrock_prompt_cache_ttl(model_info) is not True:
-        return None
+
+@dataclass(frozen=True, slots=True)
+class _BedrockPromptCacheTtlRoute:
+    name: str
+    custom_llm_provider: str
+    model_info: Mapping[str, object]
+    resolved_model: str
+    base_model: str | None
+    priced_models: tuple[str, ...]
+
+
+def _bedrock_prompt_cache_ttl_route(deployment: Deployment) -> _BedrockPromptCacheTtlRoute | None:
+    from litellm.llms.bedrock.common_utils import BEDROCK_PROMPT_CACHE_TTL_PROVIDERS, strip_bedrock_routing_prefix
+    from litellm.llms.bedrock_mantle.common_utils import split_mantle_region_prefix
+
     litellm_params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(
         deployment.litellm_params.model_dump(exclude_none=True)
     )
-    if provider_for_generic_call(litellm_params) != LlmProviders.BEDROCK.value:
+    custom_llm_provider: Final = provider_for_generic_call(litellm_params)
+    if custom_llm_provider not in BEDROCK_PROMPT_CACHE_TTL_PROVIDERS:
         return None
-    priced_models: Final = tuple(
-        strip_bedrock_routing_prefix(model)
-        for model in (litellm_params.get("model"), model_info.get("base_model"), litellm_params.get("base_model"))
-        if isinstance(model, str) and model
+    model_info: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True))
+    model: Final = deployment.litellm_params.model
+    base_models: Final = tuple(
+        base_model
+        for base_model in (litellm_params.get("base_model"), model_info.get("base_model"))
+        if isinstance(base_model, str) and base_model
     )
-    if bedrock_one_hour_cache_write_priced(priced_models, model_info):
+    on_mantle: Final = custom_llm_provider == LlmProviders.BEDROCK_MANTLE.value
+    resolved_model: Final = (
+        split_mantle_region_prefix(model.removeprefix(f"{custom_llm_provider}/"))[1]
+        if on_mantle
+        else strip_bedrock_routing_prefix(model)
+    )
+    mantle_rows: Final = (f"{custom_llm_provider}/{resolved_model}", resolved_model) if on_mantle else ()
+    return _BedrockPromptCacheTtlRoute(
+        name=deployment.model_info.team_public_model_name or deployment.model_name,
+        custom_llm_provider=custom_llm_provider,
+        model_info=model_info,
+        resolved_model=resolved_model,
+        base_model=next(iter(base_models), None),
+        priced_models=(
+            strip_bedrock_routing_prefix(model),
+            *mantle_rows,
+            *map(strip_bedrock_routing_prefix, base_models),
+        ),
+    )
+
+
+def warn_on_unpriced_bedrock_prompt_cache_ttl(deployment: Deployment) -> str | None:
+    from litellm.llms.bedrock.common_utils import bedrock_one_hour_cache_write_priced
+
+    if deployment.model_info.get(_PROMPT_CACHE_TTL_FLAG) is not True:
         return None
-    model_name: Final = deployment.model_info.team_public_model_name or deployment.model_name
+    route: Final = _bedrock_prompt_cache_ttl_route(deployment)
+    if route is None or bedrock_one_hour_cache_write_priced(route.priced_models, route.model_info):
+        return None
     warning: Final = (
-        f"Deployment '{model_name}' sets bedrock_supports_prompt_cache_ttl but has no 1-hour cache write price, so "
+        f"Deployment '{route.name}' sets bedrock_supports_prompt_cache_ttl but has no 1-hour cache write price, so "
         "litellm bills its 1-hour cache writes at the 5-minute rate. Set cache_creation_input_token_cost_above_1hr "
         "in its model_info to bill them at the 1-hour rate."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
+
+
+def warn_on_unflagged_bedrock_prompt_cache_ttl_price(deployment: Deployment) -> str | None:
+    from litellm.llms.bedrock.common_utils import (
+        bedrock_route_keeps_prompt_cache_ttl,
+        declared_bedrock_prompt_cache_ttl,
+    )
+
+    if deployment.model_info.get(_ONE_HOUR_CACHE_WRITE_PRICE) is None:
+        return None
+    route: Final = _bedrock_prompt_cache_ttl_route(deployment)
+    if (
+        route is None
+        or declared_bedrock_prompt_cache_ttl(route.model_info) is not None
+        or bedrock_route_keeps_prompt_cache_ttl(
+            route.custom_llm_provider, route.resolved_model, route.base_model, route.model_info
+        )
+    ):
+        return None
+    warning: Final = (
+        f"Deployment '{route.name}' prices 1-hour cache writes, but litellm will drop the caller's cache ttl "
+        "because its model is not known to accept one. Set bedrock_supports_prompt_cache_ttl: true in its "
+        "model_info if the model takes a ttl."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
+
+
+def warn_on_non_bool_bedrock_prompt_cache_ttl(deployment: Deployment) -> str | None:
+    flag: Final = deployment.model_info.get(_PROMPT_CACHE_TTL_FLAG)
+    if flag is None or isinstance(flag, bool):
+        return None
+    route: Final = _bedrock_prompt_cache_ttl_route(deployment)
+    if route is None:
+        return None
+    warning: Final = (
+        f"Deployment '{route.name}' sets bedrock_supports_prompt_cache_ttl to {flag!r} in its model_info, which "
+        "litellm ignores. Set it to true or false."
     )
     verbose_router_logger.warning(warning)
     return warning

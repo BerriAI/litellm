@@ -196,6 +196,60 @@ def test_bedrock_one_hour_pin_follows_the_deployment_ttl_verdict(
     assert _honors_one_hour_cache_ttl(standard_logging_object, litellm_params) is honored
 
 
+_MANTLE_TTL_PROBE_ROW: Final = f"bedrock_mantle/{BEDROCK_TTL_PROBE}"
+
+
+@pytest.mark.parametrize(
+    ("model_info", "map_rows", "honored"),
+    [
+        pytest.param({"bedrock_supports_prompt_cache_ttl": True}, {}, True, id="deployment-declares-support"),
+        pytest.param(
+            {"bedrock_supports_prompt_cache_ttl": False},
+            {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
+            False,
+            id="deployment-declares-none-over-the-map-price",
+        ),
+        pytest.param(None, {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE}, True, id="model-row-prices-the-hour"),
+        pytest.param(None, {_MANTLE_TTL_PROBE_ROW: ONE_HOUR_CACHE_WRITE_PRICE}, False, id="only-the-mantle-row-prices"),
+        pytest.param(None, {}, False, id="neither"),
+    ],
+)
+@pytest.mark.parametrize(
+    "configured_model", [f"bedrock_mantle/{BEDROCK_TTL_PROBE}", f"bedrock_mantle/us-east-1/{BEDROCK_TTL_PROBE}"]
+)
+def test_bedrock_mantle_one_hour_pin_lasts_an_hour_exactly_when_the_mantle_wire_keeps_the_ttl(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    model_info: Mapping[str, object] | None,
+    map_rows: Mapping[str, Mapping[str, object]],
+    honored: bool,
+    configured_model: str,
+) -> None:
+    from litellm.llms.bedrock_mantle.messages.transformation import BedrockMantleAnthropicMessagesConfig
+    from litellm.types.router import GenericLiteLLMParams
+
+    map_bedrock_rows(map_rows)
+    logged_model, custom_llm_provider, _, _ = litellm.get_llm_provider(configured_model)
+    standard_logging_object: Final = cast(
+        StandardLoggingPayload,
+        {
+            "custom_llm_provider": custom_llm_provider,
+            "model": logged_model,
+            "model_map_information": {"model_map_value": {**ONE_HOUR_CACHE_WRITE_PRICE}},
+        },
+    )
+    deployment_info: Final = None if model_info is None else dict(model_info)
+    sent: Final = BedrockMantleAnthropicMessagesConfig().transform_anthropic_messages_request(
+        model=logged_model,
+        messages=[{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}],
+        anthropic_messages_optional_request_params={"max_tokens": 8},
+        litellm_params=GenericLiteLLMParams(model_info=deployment_info),
+        headers={},
+    )
+
+    assert _honors_one_hour_cache_ttl(standard_logging_object, {"model_info": deployment_info}) is honored
+    assert ("ttl" in sent["messages"][0]["content"][0]["cache_control"]) is honored
+
+
 def test_bedrock_application_profile_cache_hit_reads_base_model_from_metadata_model_info() -> None:
     standard_logging_object: Final = cast(
         StandardLoggingPayload,

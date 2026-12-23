@@ -241,6 +241,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_native_structured_output: bool | None
     supports_bedrock_native_structured_output: ReadOnly[bool | None]
     supports_bedrock_native_structured_output_by_default: ReadOnly[bool | None]
+    bedrock_supports_prompt_cache_ttl: ReadOnly[bool | None]
     supports_parallel_function_calling: bool | None
     supports_web_search: bool | None
     supports_service_tier: ReadOnly[bool | None]
@@ -559,7 +560,6 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
 
 
 class CostMapCapabilityInfo(TypedDict, total=False):
-    bedrock_supports_prompt_cache_ttl: ReadOnly[bool | None]
     supported_modalities: ReadOnly[Sequence[str] | None]
     supported_output_modalities: ReadOnly[Sequence[str] | None]
     supported_regions: ReadOnly[Sequence[str] | None]

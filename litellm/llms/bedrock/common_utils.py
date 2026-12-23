@@ -2221,6 +2221,32 @@ def bedrock_one_hour_cache_write_priced(models: tuple[str, ...], model_info: Map
     return any(entry is not None and entry.get(_ONE_HOUR_CACHE_WRITE_PRICE) is not None for entry in entries)
 
 
+BEDROCK_PROMPT_CACHE_TTL_PROVIDERS: Final = frozenset({"bedrock", "bedrock_mantle"})
+
+
+def bedrock_route_keeps_prompt_cache_ttl(
+    custom_llm_provider: str, model: str, base_model: object, model_info: Mapping[str, object] | None
+) -> bool:
+    """Whether a call to ``model``, as ``get_llm_provider`` resolves it, keeps a cache ``ttl``. Bedrock Mantle's
+    transform drops a ``mantle/`` segment from the model id it sends, so the decision reads that id."""
+    sent_model: Final = model.replace("mantle/", "", 1) if custom_llm_provider == "bedrock_mantle" else model
+    return bedrock_cache_point_ttl_supported(bedrock_capability_model(sent_model, base_model), sent_model, model_info)
+
+
+def bedrock_cache_control_blocks(
+    request: Mapping[str, object],
+) -> Iterator[dict[str, object]]:  # mutable-ok: the Bedrock transforms edit these blocks' cache_control in place
+    """The request's tools, system blocks and message content blocks that carry a ``cache_control``."""
+    messages: Final = filter(_is_str_keyed_dict, as_object_list(request.get("messages")) or ())
+    contents: Final = (as_object_list(message.get("content")) or () for message in messages)
+    blocks: Final = chain(
+        as_object_list(request.get("tools")) or (),
+        as_object_list(request.get("system")) or (),
+        chain.from_iterable(contents),
+    )
+    return (block for block in filter(_is_str_keyed_dict, blocks) if "cache_control" in block)
+
+
 _PROMPT_CACHE_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
 _ONE_HOUR_CACHE_WRITE_PRICE: Final = "cache_creation_input_token_cost_above_1hr"
 

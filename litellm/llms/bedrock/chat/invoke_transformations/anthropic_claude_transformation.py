@@ -9,6 +9,7 @@ from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
 from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 from litellm.cost.shared.guardrail_cost import object_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_anthropic_image_obj,
 )
@@ -32,12 +33,14 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_INVOKE_TRACE_FIELD,
     BedrockModelInfo,
     apply_bedrock_invoke_structured_output,
+    bedrock_cache_control_blocks,
     bedrock_capability_model,
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
     bedrock_native_output_retry_requested,
     bedrock_supports_per_turn_effort,
     bedrock_supports_tool_search,
+    declared_bedrock_prompt_cache_ttl,
     deployment_model_info,
     get_anthropic_beta_from_headers,
     normalize_bedrock_opus_output_config_effort,
@@ -68,6 +71,11 @@ else:
 _NON_DEFAULT_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+def _without_ttl(cache_control: object) -> object:
+    fields: Final = as_str_mapping(cache_control)
+    return cache_control if fields is None else {key: value for key, value in fields.items() if key != "ttl"}
 
 
 def _anthropic_config_max_tokens() -> int | None:
@@ -424,6 +432,9 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         outbound_tools: Final = tools_without_eager_input_streaming(anthropic_request)
         if outbound_tools is not None:
             anthropic_request["tools"] = outbound_tools
+        if declared_bedrock_prompt_cache_ttl(model_info) is False:
+            for block in bedrock_cache_control_blocks(anthropic_request):
+                block["cache_control"] = _without_ttl(block["cache_control"])
         return anthropic_request
 
     def _compute_bedrock_invoke_beta_headers(

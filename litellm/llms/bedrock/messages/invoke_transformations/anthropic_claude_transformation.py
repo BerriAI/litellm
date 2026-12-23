@@ -39,6 +39,7 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS,
     BedrockError,
     apply_bedrock_invoke_structured_output,
+    bedrock_cache_control_blocks,
     bedrock_capability_model,
     bedrock_supports_per_turn_control,
     bedrock_supports_per_turn_effort,
@@ -217,32 +218,8 @@ class AmazonAnthropicClaudeMessagesConfig(
                     return
                 cache_control.pop("ttl", None)
 
-        def _process_content_list(content: Sequence[object]) -> None:
-            for item in content:
-                if isinstance(item, dict) and "cache_control" in item:
-                    _sanitize_cache_control(item["cache_control"])
-
-        # Process tools
-        tools: Final = anthropic_messages_request.get("tools")
-        if isinstance(tools, list):
-            for tool in tools:
-                if isinstance(tool, dict) and "cache_control" in tool:
-                    _sanitize_cache_control(tool["cache_control"])
-
-        # Process system (list of content blocks)
-        if "system" in anthropic_messages_request:
-            system: Final = anthropic_messages_request["system"]
-            if isinstance(system, list):
-                _process_content_list(system)
-
-        # Process messages
-        messages: Final = anthropic_messages_request.get("messages")
-        if isinstance(messages, list):
-            for message in messages:
-                if isinstance(message, dict) and "content" in message:
-                    content = message["content"]
-                    if isinstance(content, list):
-                        _process_content_list(content)
+        for block in bedrock_cache_control_blocks(anthropic_messages_request):
+            _sanitize_cache_control(block["cache_control"])
 
     def _supports_extended_thinking_on_bedrock(self, model: str) -> bool:
         """
