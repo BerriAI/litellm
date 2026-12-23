@@ -336,20 +336,18 @@ def test_chat_completions_follow_up_keeps_the_history_before_replayed_thinking_b
 
 
 @pytest.mark.parametrize("unbound_model", ["gpt-4o", "a-deployment-alias-no-provider-resolves"])
-def test_follow_up_on_a_model_that_does_not_bind_thinking_still_compresses_its_later_history(
+def test_follow_up_on_a_model_that_does_not_bind_thinking_compresses_as_before_and_keeps_its_thinking(
     monkeypatch: pytest.MonkeyPatch, unbound_model: str
 ) -> None:
-    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
-    bound: Final = compress(
-        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT], model="gpt-4o", compression_trigger=2000, compression_target=1000
-    )
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", False)
+
     unbound: Final = compress(
         [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT], model=unbound_model, compression_trigger=2000, compression_target=1000
     )
 
     assert _TOOL_RESULT not in unbound["messages"]
-    assert unbound["compressed_tokens"] < bound["compressed_tokens"]
+    assert _MODEL_TURN in unbound["messages"]
+    assert "replayed_thinking_dropped" not in unbound
 
 
 def _replays_any_thinking(messages: Sequence[Mapping[str, object]]) -> bool:
@@ -440,6 +438,7 @@ def test_bound_thinking_is_dropped_when_that_lets_a_long_session_compress_under_
 
     assert result["cache"]
     assert result["compressed_tokens"] <= 2000 < token_counter(model="gpt-4o", messages=messages)
+    assert result["replayed_thinking_dropped"] is True
     assert not _replays_any_thinking(result["messages"])
 
     next_turn: Final = compress(
@@ -589,3 +588,61 @@ def test_chat_completions_tool_call_turn_whose_only_content_was_thinking_keeps_i
     assert result["cache"]
     assert not _replays_any_thinking(result["messages"])
     assert {"role": "assistant", "content": None, "tool_calls": tool_calls} in result["messages"]
+
+
+def test_session_whose_first_compressed_turn_overshot_the_trigger_drops_thinking_once_it_grows_past_the_headroom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    first: Final = compress(list(_TURN_ONE), model="gpt-4o", compression_trigger=2000, compression_target=1000)
+    within_headroom: Final = compress(
+        [*_TURN_ONE, _MODEL_TURN, _SHORT_TOOL_RESULT], model="gpt-4o", compression_trigger=2000, compression_target=1000
+    )
+    past_headroom: Final = compress(
+        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT], model="gpt-4o", compression_trigger=2000, compression_target=1000
+    )
+
+    assert first["compressed_tokens"] > 2000
+    assert within_headroom["messages"] == [*first["messages"], _MODEL_TURN, _SHORT_TOOL_RESULT]
+    assert "replayed_thinking_dropped" not in within_headroom
+    assert past_headroom["replayed_thinking_dropped"] is True
+    assert not _replays_any_thinking(past_headroom["messages"])
+    assert past_headroom["compressed_tokens"] < token_counter(
+        model="gpt-4o", messages=[*first["messages"], _MODEL_TURN, _TOOL_RESULT]
+    )
+
+
+def _embeddings_for_each_input(request: httpx.Request) -> httpx.Response:
+    inputs: Final = json.loads(request.content)["input"]
+    return httpx.Response(
+        200,
+        json={
+            "object": "list",
+            "model": "text-embedding-3-small",
+            "data": [
+                {"object": "embedding", "index": index, "embedding": [1.0, float(index % 3)]}
+                for index in range(len(inputs))
+            ],
+            "usage": {"prompt_tokens": len(inputs), "total_tokens": len(inputs)},
+        },
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("tool_result", [_SHORT_TOOL_RESULT, _TOOL_RESULT])
+def test_a_bound_follow_up_makes_one_embedding_call_whether_it_keeps_or_drops_its_thinking(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, tool_result: dict[str, str]
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/embeddings").mock(side_effect=_embeddings_for_each_input)
+
+    compress(
+        [*_TURN_ONE, _MODEL_TURN, tool_result],
+        model="gpt-4o",
+        compression_trigger=2000,
+        compression_target=1000,
+        embedding_model="text-embedding-3-small",
+        embedding_model_params={"api_key": "sk-test"},
+    )
+
+    assert route.call_count == 1

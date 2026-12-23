@@ -220,6 +220,13 @@ class CompressionInterceptionLogger(CustomLogger):
             )
             if savings is not None:
                 _record_compression_savings(kwargs=kwargs, savings=savings)
+            if compressed.get("replayed_thinking_dropped"):
+                verbose_logger.info(
+                    "CompressionInterception: dropped the replayed thinking so the history could compress "
+                    "[call_id=%s model=%s]",
+                    call_id,
+                    model,
+                )
             verbose_logger.debug(
                 "CompressionInterception: compressed request [call_id=%s original=%d compressed=%d cached_keys=%d]",
                 call_id,

@@ -22,3 +22,4 @@ class CompressedResult(TypedDict):
     cache: dict[str, str]  # key -> original content (for retrieval tool responses)
     tools: ReadOnly[list[dict[str, object]]]  # [litellm_content_retrieve tool definition]
     compression_skipped_reason: NotRequired[str]
+    replayed_thinking_dropped: NotRequired[ReadOnly[bool]]  # replayed thinking removed so the history could compress

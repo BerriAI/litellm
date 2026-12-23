@@ -3,7 +3,7 @@ Main compress() function — normalizes input messages, orchestrates BM25/embedd
 scoring, message stubbing, and retrieval tool injection.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final, cast
 
 from pydantic import TypeAdapter, ValidationError
@@ -330,6 +330,51 @@ def _keep_replayed_thinking_turns(
     )
 
 
+def _compress_around_replayed_thinking(
+    original_messages: Sequence[Mapping[str, object]],
+    replayed_thinking_index: int,
+    original_tokens: int,
+    compression_headroom: int,
+    compression_trigger: int,
+    embedding_model: str | None,
+    model: str,
+    compress_history: Callable[[Sequence[Mapping[str, object]], str | None], CompressedResult],
+) -> CompressedResult:
+    """
+    A model that binds each thinking signature to the tools and messages it was generated after rejects any rewrite
+    of them, so the history before the first replayed thinking block is compressed exactly as on the request that
+    produced it and the turns from it on stay verbatim. Once the session has grown past both the trigger and the
+    room compression made before that block, which stays so on every later turn, every replayed thinking block is
+    dropped and the whole history compressed, since each later turn's thinking was then signed after a history with
+    none. The size check scores without embeddings, so a request makes one embedding call either way.
+    """
+    if _cache_marker_after(original_messages, replayed_thinking_index):
+        return _keep_replayed_thinking_turns(None, original_messages, replayed_thinking_index, original_tokens, model)
+    prefix: Final = original_messages[:replayed_thinking_index]
+    sized_prefix: Final = compress_history(prefix, None)
+    sized_kept: Final = _keep_replayed_thinking_turns(
+        sized_prefix, original_messages, replayed_thinking_index, original_tokens, model
+    )
+    drop_threshold: Final = max(compression_trigger, sized_prefix["compressed_tokens"] + compression_headroom)
+    if sized_kept["compressed_tokens"] > drop_threshold:
+        without_thinking: Final = compress_history(_without_replayed_thinking(original_messages), embedding_model)
+        if without_thinking["cache"]:
+            return CompressedResult(
+                messages=without_thinking["messages"],
+                original_tokens=original_tokens,
+                compressed_tokens=without_thinking["compressed_tokens"],
+                compression_ratio=without_thinking["compression_ratio"],
+                cache=without_thinking["cache"],
+                tools=without_thinking["tools"],
+                replayed_thinking_dropped=True,
+            )
+    if embedding_model is None:
+        return sized_kept
+    return _keep_replayed_thinking_turns(
+        compress_history(prefix, embedding_model), original_messages, replayed_thinking_index, original_tokens, model
+    )
+
+
 def _combine_scores(
     bm25_scores: list[float],
     emb_scores: list[float],
@@ -519,46 +564,32 @@ def compress(
     )
     if replayed_thinking_index is not None and binds_thinking:
 
-        def compress_history(history: Sequence[Mapping[str, object]]) -> CompressedResult:
+        def compress_history(
+            history: Sequence[Mapping[str, object]], scoring_embedding_model: str | None
+        ) -> CompressedResult:
             return compress(
                 history,
                 model=model,
                 call_type=call_type_str,
                 compression_trigger=compression_trigger,
                 compression_target=compression_target,
-                embedding_model=embedding_model,
+                embedding_model=scoring_embedding_model,
                 embedding_model_params=embedding_model_params,
                 compression_cache=compression_cache,
                 custom_llm_provider=custom_llm_provider,
                 base_model=base_model,
             )
 
-        # A model that binds each thinking signature to the tools and messages it was generated after rejects any
-        # rewrite of them, so the history before the first replayed thinking block is compressed exactly as on the
-        # request that produced it, and the turns from it on stay verbatim. When that compressed history fit under
-        # the trigger but the session has since grown past it, which stays so on every later turn, every replayed
-        # thinking block is dropped so the whole history can compress, since each later turn's thinking was signed
-        # after a history with none.
-        prefix: Final = (
-            None
-            if _cache_marker_after(original_messages, replayed_thinking_index)
-            else compress_history(original_messages[:replayed_thinking_index])
-        )
-        kept: Final = _keep_replayed_thinking_turns(
-            prefix=prefix,
+        return _compress_around_replayed_thinking(
             original_messages=original_messages,
             replayed_thinking_index=replayed_thinking_index,
             original_tokens=original_tokens,
+            compression_headroom=compression_trigger - compression_target,
+            compression_trigger=compression_trigger,
+            embedding_model=embedding_model,
             model=model,
+            compress_history=compress_history,
         )
-        if (
-            prefix is None
-            or prefix["compressed_tokens"] > compression_trigger
-            or kept["compressed_tokens"] <= compression_trigger
-        ):
-            return kept
-        without_thinking: Final = compress_history(_without_replayed_thinking(original_messages))
-        return without_thinking if without_thinking["cache"] else kept
 
     # Extract query for relevance scoring
     query: Final = _extract_last_user_message(normalized_messages)
