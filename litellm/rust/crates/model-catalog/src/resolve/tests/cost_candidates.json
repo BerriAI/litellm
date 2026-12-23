@@ -120,6 +120,7 @@
    "nvidia_nim",
    "nvidia_riva",
    "oci",
+   "offrec",
    "ollama",
    "ollama_chat",
    "oobabooga",
