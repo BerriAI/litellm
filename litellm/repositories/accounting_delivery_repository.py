@@ -1,4 +1,5 @@
 import json
+import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -214,10 +215,9 @@ def _decoded(delivery: _ClaimedDelivery) -> DeliveryProjection | None:
 
 async def _end_statements_after(transaction: LedgerTransaction, timeout: timedelta) -> None:
     """A transaction's own timeout does not end a statement that is waiting on a row lock, so the database is told to.
-    The time left is rounded down to whole seconds because Postgres tracks every distinct statement text separately."""
-    milliseconds: Final = max(1, int(timeout.total_seconds() * 1000))
-    limit: Final = milliseconds if milliseconds < 1000 else milliseconds // 1000 * 1000
-    _ = await transaction.execute_raw(f"SET LOCAL statement_timeout = {limit}")
+    Whole seconds keep the number of distinct statement texts small, since Postgres tracks each one separately. They
+    are rounded up so that a limit above ``lock_timeout`` stays above it and a lock wait is still reported as one."""
+    _ = await transaction.execute_raw(f"SET LOCAL statement_timeout = '{math.ceil(timeout.total_seconds())}s'")
 
 
 def _is_lock_timeout(error: Exception) -> bool:

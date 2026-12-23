@@ -725,21 +725,30 @@ async def test_a_failed_batch_of_retries_is_retried_whole_and_parks_whole_once_i
     assert ledger.pending == frozenset()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("seconds_left", "limit_ms"), [(44.985, 44_000), (44.012, 44_000), (1.0, 1_000), (0.4, 400)])
-async def test_a_delivery_limits_its_statements_to_the_time_left_without_a_new_statement_per_flush(
-    seconds_left: float, limit_ms: int
-) -> None:
+async def _statement_limit_ms(seconds_left: float) -> int:
     database: Final = _database_over(_RetryLedger("r1"))
     repository: Final = AccountingDeliveryRepository(database, transaction_timeout=timedelta(seconds=seconds_left))
-
     await repository.apply_pending(_raising_for("r1", ValueError("rejected")), retry_only=True, max_attempts=3)
-
     transaction: Final = database.tx.return_value.__aenter__.return_value
-    limits: Final = {
-        call.args[0] for call in transaction.execute_raw.await_args_list if "statement_timeout" in call.args[0]
-    }
-    assert limits == {f"SET LOCAL statement_timeout = {limit_ms}"}
+    (limit,) = {call.args[0] for call in transaction.execute_raw.await_args_list if "statement_timeout" in call.args[0]}
+    matched: Final = re.fullmatch(r"SET LOCAL statement_timeout = '(\d+)s'", limit)
+    assert matched is not None, limit
+    return int(matched[1]) * 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds_left", [0.4, 1.0, 44.012, 44.985])
+async def test_a_delivery_ends_its_statements_within_a_second_of_the_time_left(seconds_left: float) -> None:
+    assert 0 <= await _statement_limit_ms(seconds_left) - seconds_left * 1000 < 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("over_ms", [1, 300, 999])
+async def test_a_lock_wait_reaches_its_own_limit_before_the_statement_limit(over_ms: int) -> None:
+    """When both limits are equal Postgres reports a statement timeout, which charges the delivery an attempt that a
+    lock timeout would not."""
+    seconds_left: Final = (SPEND_ROLLUP_LOCK_TIMEOUT_MS + over_ms) / 1000
+    assert await _statement_limit_ms(seconds_left) > SPEND_ROLLUP_LOCK_TIMEOUT_MS
 
 
 class _RetryBacklog:
