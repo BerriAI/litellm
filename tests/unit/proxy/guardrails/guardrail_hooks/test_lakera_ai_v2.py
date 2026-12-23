@@ -2510,6 +2510,8 @@ async def test_lakera_error_response_names_the_guardrail_without_vendor_detail(
     assert "project-stub" in caplog.text
     logged: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
     assert logged["guardrail_status"] == "guardrail_failed_to_respond"
+    assert str(lakera_status) in logged["guardrail_response"]
+    assert "project-stub" in logged["guardrail_response"]
 
 
 _CARD: Final = "4111 1111 1111 1111"
