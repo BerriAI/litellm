@@ -424,6 +424,28 @@ class TestSurfaceNormalization:
         assert shadow_messages[1]["role"] == "user"
         prisma.db.litellm_shadowevalattempt.create.assert_called_once()
 
+    async def test_anthropic_arm_sends_a_failed_tool_result_as_text_every_shadow_model_accepts(self):
+        hook_kwargs = _success_kwargs(call_type="anthropic_messages")
+        hook_kwargs["model"] = "gemini/gemini-3.5-flash-lite"
+        hook_kwargs["messages"] = [
+            {"role": "user", "content": [{"type": "text", "text": "deploy it"}]},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"cmd": "make deploy"}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "exit code 1", "is_error": True}],
+            },
+        ]
+
+        _, router = await self._drive(hook_kwargs, RESPONSE)
+
+        shadow_messages = router.acompletion.call_args_list[0].kwargs["messages"]
+        assert [message for message in shadow_messages if message["role"] == "tool"] == [
+            {"role": "tool", "tool_call_id": "toolu_1", "content": "[tool error] exit code 1"}
+        ]
+
     async def test_anthropic_bridge_path_recovers_system_from_proxy_wire_body(self):
         """On the openai-compatible bridge path kwargs carry no system (live-probed:
         kwargs["system"] is None and complete_input_dict is empty); the proxy's snapshot

@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
+from litellm.litellm_core_utils.model_latest_aliases import resolve_model_latest_alias
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
 from litellm.llms.anthropic.common_utils import (
@@ -658,7 +659,8 @@ def _reads_tool_error_flag(
             return model is not None and go_endpoint(model) == "/v1beta/models"
         case "bedrock":
             return model is not None and _bedrock_converse_reads_tool_result_status(
-                local_model_name(model, custom_llm_provider), base_model
+                resolve_model_latest_alias(local_model_name(model, custom_llm_provider), custom_llm_provider),
+                base_model,
             )
         case _:
             return False

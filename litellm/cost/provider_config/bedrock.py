@@ -22,6 +22,7 @@ class BedrockProviderCostMapConfig(BaseProviderCostMapConfig):
 
     converse_reasoning_signer: str | None = None
     converse_supports_strict_tools: StrictBool | None = None
+    converse_supports_tool_result_status: StrictBool | None = None
     invoke_takes_openai_chat_body: StrictBool | None = None
     output_config_effort_ceiling: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
     supports_all_json_schema_keywords: StrictBool | None = None

@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 
 
 from litellm.llms.bedrock.common_utils import (
+    bedrock_converse_reads_tool_result_status,
     bedrock_converse_resolves_tool_schema_defs,
     AmazonBedrockGlobalConfig,
     BedrockModelInfo,
@@ -487,6 +488,54 @@ def test_bedrock_converse_resolves_tool_schema_defs_falls_back_to_the_name_for_a
     model: str, expected: bool
 ) -> None:
     assert bedrock_converse_resolves_tool_schema_defs(model) is expected
+
+
+def _tool_result_status_row(flag: bool | None) -> dict[str, object]:
+    declared: Final = {} if flag is None else {"bedrock_converse_supports_tool_result_status": flag}
+    return {"litellm_provider": "bedrock", "mode": "chat", "input_cost_per_token": 1e-06, **declared}
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model", "entry_key", "flag", "expected"),
+    [
+        ("us.anthropic.claude-status-off-test", None, "us.anthropic.claude-status-off-test", False, False),
+        ("us.meta.llama-status-on-test", None, "us.meta.llama-status-on-test", True, True),
+        ("eu.amazon.nova-status-off-test", None, "amazon.nova-status-off-test", False, False),
+        ("anthropic.claude-status-unflagged-test", None, "anthropic.claude-status-unflagged-test", None, False),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/status-test",
+            "meta.llama-status-profile-test",
+            "meta.llama-status-profile-test",
+            True,
+            True,
+        ),
+    ],
+)
+def test_bedrock_converse_reads_tool_result_status_from_the_cost_map_before_the_name(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    base_model: str | None,
+    entry_key: str,
+    flag: bool | None,
+    expected: bool,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, entry_key, _tool_result_status_row(flag))
+
+    assert bedrock_converse_reads_tool_result_status(model, base_model) is expected
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("ca.anthropic.claude-status-unlisted-test", True),
+        ("ca.amazon.nova-status-unlisted-test", True),
+        ("ca.meta.llama-status-unlisted-test", False),
+    ],
+)
+def test_bedrock_converse_reads_tool_result_status_from_the_name_for_an_unlisted_model(
+    model: str, expected: bool
+) -> None:
+    assert bedrock_converse_reads_tool_result_status(model, None) is expected
 
 
 def test_deprecated_is_claude_4_5_on_bedrock_warns_and_matches_new_name(monkeypatch):

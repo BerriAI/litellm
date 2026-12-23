@@ -135,7 +135,7 @@ def _chat_request_from_anthropic_messages(
         LiteLLMAnthropicMessagesAdapter,
     )
 
-    adapter: Final = LiteLLMAnthropicMessagesAdapter()
+    adapter: Final = LiteLLMAnthropicMessagesAdapter(tool_errors="text")
     wire_body: Final = _proxy_wire_body(kwargs)
     system: Final = kwargs.get("system") or wire_body.get("system")
     param_keys: Final = (

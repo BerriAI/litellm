@@ -168,9 +168,8 @@ TOOL_ERROR_MARKER: Final = "[tool error]"
 
 
 def tool_error_text(text: str) -> str:
-    json_object: Final = loads_json_object(text)
-    if json_object is not None:
-        return json.dumps({"error": json_object})
+    if loads_json_object(text) is not None:
+        return f'{{"error": {text.strip()}}}'
     return f"{TOOL_ERROR_MARKER} {text}" if text else TOOL_ERROR_MARKER
 
 

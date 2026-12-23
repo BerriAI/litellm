@@ -7778,6 +7778,11 @@ def _deploy_turns(tool_result_fields: Mapping[str, object]) -> list[dict[str, ob
             '{"error": {"code": 42, "message": "quota exceeded"}}',
             id="json_object",
         ),
+        pytest.param(
+            '{\n  "msg": "café 日本",\n  "ratio": 1.10,\n  "dup": 1,\n  "dup": 2\n}\n',
+            '{"error": {\n  "msg": "café 日本",\n  "ratio": 1.10,\n  "dup": 1,\n  "dup": 2\n}}',
+            id="json_object_text_kept_as_sent",
+        ),
     ],
 )
 async def test_a_failed_tool_result_reaches_a_chat_target_marked_in_its_text(
@@ -7907,6 +7912,7 @@ def _translated_tool_messages(
         pytest.param(
             "bedrock/converse/us.anthropic.claude-haiku-5-5", "bedrock", None, None, id="bedrock_converse_claude"
         ),
+        pytest.param("bedrock/claude-opus-latest", "bedrock", None, None, id="bedrock_latest_alias_claude"),
         pytest.param(
             "converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/deploy",
             "bedrock",

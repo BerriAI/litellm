@@ -59,6 +59,7 @@ attributes! {
     audio_transcription_config: String,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
+    bedrock_converse_supports_tool_result_status: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
@@ -350,6 +351,7 @@ provider_config! {
     BedrockProviderCostMapConfig {
         converse_reasoning_signer: String,
         converse_supports_strict_tools: bool,
+        converse_supports_tool_result_status: bool,
         cost_per_second: UnitPrice,
         guardrail_cost_per_unit: BTreeMap<String, UnitPrice>,
         invoke_takes_openai_chat_body: bool,

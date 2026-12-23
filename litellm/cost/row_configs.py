@@ -84,6 +84,7 @@ ROW_CONFIG_TYPES: Final[Mapping[str, RowConfigType]] = MappingProxyType(
                         "bedrock",
                         "converse_reasoning_signer",
                         "converse_supports_strict_tools",
+                        "converse_supports_tool_result_status",
                         "invoke_takes_openai_chat_body",
                         "output_config_effort_ceiling",
                         "supports_tool_call_streaming",
