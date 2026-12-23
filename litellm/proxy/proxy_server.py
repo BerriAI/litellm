@@ -11115,7 +11115,7 @@ async def async_data_generator(
 
         if error_state is not None:
             stream_completed = True
-            if isinstance(e, ModifyResponseException) and not error_state.started:
+            if isinstance(e, ModifyResponseException) and replacement is None and not error_state.started:
                 for block_chunk in OpenAIResponsesHandler().build_block_sse_chunks(e):
                     yield block_chunk.decode()
                 return

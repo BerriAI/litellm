@@ -20284,3 +20284,110 @@ async def test_a_passthrough_block_raised_before_a_messages_stream_sends_a_frame
     assert [event["delta"]["text"] for event in events if event["type"] == "content_block_delta"] == [
         "blocked by policy"
     ]
+
+
+class _Answers451(CustomLogger):
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict,
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> HTTPException:
+        return HTTPException(status_code=451, detail={"error": "replaced by failure hook"})
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_the_failure_hook_replaced_answers_a_messages_stream_with_the_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setattr(litellm, "callbacks", [_Answers451()])
+
+    with pytest.raises(HTTPException) as raised:
+        _ = [
+            frame
+            async for frame in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+                _block_before_any_frame(),
+                ProxyUserAPIKeyAuth(),
+                {"model": "test-model"},
+                ProxyLogging(user_api_key_cache=MagicMock()),
+            )
+        ]
+
+    assert raised.value.status_code == 451
+    assert raised.value.detail == {"error": "replaced by failure hook"}
+
+
+async def _block_after_message_start() -> AsyncGenerator[object, None]:
+    yield (
+        b'event: message_start\ndata: {"type": "message_start", "message": {"id": "msg_1", "type": "message",'
+        b' "role": "assistant", "model": "test-model", "content": [], "stop_reason": null, "stop_sequence": null,'
+        b' "usage": {"input_tokens": 7, "output_tokens": 0}}}\n\n'
+    )
+    raise ModifyResponseException(
+        message="blocked by policy", model="test-model", request_data={"stream": True}, guardrail_name="g"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_raised_after_message_start_finishes_that_message_with_the_replacement_text():
+    ProxyLogging._callback_capabilities_cache.clear()
+
+    frames: Final = [
+        frame.decode() if isinstance(frame, bytes) else frame
+        async for frame in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+            _block_after_message_start(),
+            ProxyUserAPIKeyAuth(),
+            {"model": "test-model"},
+            ProxyLogging(user_api_key_cache=MagicMock()),
+        )
+    ]
+
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in "".join(frames).splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events] == [
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ], frames
+    assert [event["delta"]["text"] for event in events if event["type"] == "content_block_delta"] == [
+        "blocked by policy"
+    ]
+
+
+async def _block_after_content() -> AsyncGenerator[object, None]:
+    yield b'event: message_start\ndata: {"type": "message_start", "message": {"id": "msg_1", "content": []}}\n\n'
+    yield (
+        b'event: content_block_start\ndata: {"type": "content_block_start", "index": 0,'
+        b' "content_block": {"type": "text", "text": ""}}\n\n'
+    )
+    raise ModifyResponseException(
+        message="blocked by policy", model="test-model", request_data={"stream": True}, guardrail_name="g"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_raised_after_content_went_out_still_ends_a_messages_stream_with_an_error_event():
+    ProxyLogging._callback_capabilities_cache.clear()
+
+    frames: Final = [
+        frame.decode() if isinstance(frame, bytes) else frame
+        async for frame in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+            _block_after_content(),
+            ProxyUserAPIKeyAuth(),
+            {"model": "test-model"},
+            ProxyLogging(user_api_key_cache=MagicMock()),
+        )
+    ]
+
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in "".join(frames).splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events] == ["message_start", "content_block_start", "error"], frames
