@@ -121,7 +121,10 @@ fn into_config(document: Value, process: Arc<dyn Lookup + Send + Sync>) -> Resul
 mod tests {
     use std::{collections::BTreeMap, sync::Arc};
 
-    use litellm_config::{Object, Spelled, db::switches::DbObject};
+    use litellm_config::{
+        Object, Spelled,
+        db::{settings::StoredEnvironmentPolicy, switches::DbObject},
+    };
     use litellm_secret_value::SecretValue;
     use litellm_secrets::{OidcResolver, SecretManagerState};
     use rstest::{fixture, rstest};
@@ -228,6 +231,68 @@ mod tests {
         assert_eq!(
             config.litellm_settings.request_timeout,
             seconds.map(Spelled::Value)
+        );
+    }
+
+    #[rstest]
+    #[case::the_default_policy_falls_through_to_nothing(&[], None)]
+    #[case::the_default_policy_falls_through_to_the_process(
+        &[("AWS_BEDROCK_RUNTIME_ENDPOINT", "http://process.test")],
+        Some("http://process.test")
+    )]
+    #[case::the_process_control_takes_the_stored_endpoint(
+        &[
+            ("AWS_BEDROCK_RUNTIME_ENDPOINT", "http://process.test"),
+            ("LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES", "true"),
+        ],
+        Some("http://stored.test")
+    )]
+    #[case::the_host_runtime_control_leaves_the_stored_endpoint_out(
+        &[("LITELLM_ALLOW_DB_HOST_RUNTIME_ENV_KEYS", "HOME")],
+        None
+    )]
+    #[tokio::test]
+    async fn a_stored_aws_endpoint_is_read_only_when_the_process_allows_it(
+        #[case] process: &'static [(&'static str, &'static str)],
+        #[case] api_base: Option<&str>,
+    ) {
+        let lookup = move |name: &str| {
+            process
+                .iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| (*value).to_owned())
+        };
+        let secrets = SecretResolver::new_python_compatible(
+            Arc::new(SecretManagerState::default()),
+            Arc::new(lookup),
+            OidcResolver::new(litellm_http::Client::for_test()),
+        );
+        let stored = |value: &str| SecretValue::new(value.to_owned());
+        let rows = SettingsRows {
+            environment_variables: BTreeMap::from([
+                (
+                    "AWS_BEDROCK_RUNTIME_ENDPOINT".to_owned(),
+                    stored("http://stored.test"),
+                ),
+                ("NO_PROXY".to_owned(), stored("internal.test")),
+            ]),
+            environment_policy: StoredEnvironmentPolicy::from_process(&lookup),
+            ..SettingsRows::default()
+        };
+        let (overlaid, _) = document(
+            "model_list:\n  - model_name: m\n    litellm_params:\n      model: bedrock/claude\n      api_base: os.environ/AWS_BEDROCK_RUNTIME_ENDPOINT\n",
+        )
+        .overlay(&rows);
+
+        let (config, _) = overlaid.resolve_with_stored(secrets, [], []).await.unwrap();
+
+        assert_eq!(
+            config.model_list[0].litellm_params.api_base.as_deref(),
+            api_base
+        );
+        assert_eq!(
+            config.environment_variables.get("NO_PROXY"),
+            Some(&Value::from("internal.test"))
         );
     }
 
