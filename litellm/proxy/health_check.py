@@ -779,7 +779,10 @@ async def _perform_health_check(
         dispatch_mode = "bounded"
         results, peak_in_flight = await _run_health_checks_with_bounded_concurrency(model_list, max_concurrency)
     else:
-        tasks: Final = [asyncio.create_task(_run_model_health_check(model)) for model in model_list]
+        tasks: Final[list[asyncio.Task]] = []
+        for model in model_list:
+            tasks.append(asyncio.create_task(_run_model_health_check(model)))
+            await asyncio.sleep(0)
         peak_in_flight = len(tasks)
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
