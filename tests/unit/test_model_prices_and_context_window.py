@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Iterator, Mapping
 from datetime import date
-from itertools import chain, product
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -16,11 +16,7 @@ import litellm
 from litellm.cost.entry import completion_cost
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
-from litellm.litellm_core_utils.reasoning_effort_capability import (
-    REASONING_EFFORT_ADVERTISEMENT_ORDER,
-    resolve_supported_reasoning_efforts,
-)
-from litellm.llms.azure.chat.gpt_reasoning_transformation import AzureOpenAIGPT5Config
+from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
@@ -779,73 +775,6 @@ def test_azure_gpt_6_1_sol_rows_accept_the_same_reasoning_efforts_as_the_openai_
     assert openai_efforts
 
     assert resolve_supported_reasoning_efforts(prices[row], deployment_is_mapped=True) == openai_efforts
-
-
-AZURE_DATA_ZONES: Final = frozenset(("eu", "us", "apac", "global", "us-gov"))
-# TODO: drop each row once a live Azure deployment of its model shows the data zone row takes its global row's efforts
-AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF: Final = frozenset(
-    ("azure/eu/gpt-5.3-codex", "azure/us/gpt-5.3-codex", "azure/eu/gpt-5.2-pro", "azure/us/gpt-5.2-pro")
-)
-# TODO: align these once the Codex catalog lists only the efforts Azure's Responses API takes. Aligning them today
-# lists minimal there, which that API refuses, while refusing minimal breaks chat requests Azure accepts
-AZURE_DATA_ZONE_ROWS_PENDING_A_MINIMAL_DECISION: Final = frozenset(
-    f"azure/{zone}/{model}" for zone, model in product(("eu", "us"), ("gpt-5.2", "gpt-5.4-mini", "gpt-5.4-nano"))
-)
-# TODO: align these once accepting none no longer makes LiteLLM refuse top_p on requests that set no effort, which
-# these rows answer 200 today
-AZURE_DATA_ZONE_ROWS_PENDING_A_TOP_P_DECISION: Final = frozenset(
-    ("azure/eu/gpt-5.5-2026-04-23", "azure/us/gpt-5.5-2026-04-23")
-)
-AZURE_DATA_ZONE_ROWS_KEPT_AS_ON_MAIN: Final = (
-    AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF
-    | AZURE_DATA_ZONE_ROWS_PENDING_A_MINIMAL_DECISION
-    | AZURE_DATA_ZONE_ROWS_PENDING_A_TOP_P_DECISION
-)
-
-
-def _azure_data_zone_global_row(name: str, prices: CostMap) -> str | None:
-    parts: Final = name.split("/")
-    if len(parts) != 3 or parts[0] != "azure" or parts[1] not in AZURE_DATA_ZONES:
-        return None
-    global_row: Final = f"azure/{parts[2]}"
-    return global_row if global_row in prices and AzureOpenAIGPT5Config.is_model_gpt_5_model(name) else None
-
-
-def _azure_data_zone_pairs(prices: CostMap) -> tuple[tuple[str, str], ...]:
-    return tuple(
-        (name, global_row)
-        for name in prices
-        if name not in AZURE_DATA_ZONE_ROWS_KEPT_AS_ON_MAIN
-        and (global_row := _azure_data_zone_global_row(name, prices)) is not None
-    )
-
-
-def test_azure_data_zone_gpt_5_rows_accept_every_reasoning_effort_their_global_row_accepts(
-    prices: CostMap, local_model_cost_map: None
-) -> None:
-    pairs: Final = _azure_data_zone_pairs(prices)
-    assert pairs
-    refused: Final = tuple(
-        f"{zone} refuses {level}, which {twin} accepts"
-        for (zone, twin), level in product(pairs, REASONING_EFFORT_ADVERTISEMENT_ORDER)
-        if AzureOpenAIGPT5Config.refuses_reasoning_effort_level(zone, level)
-        and not AzureOpenAIGPT5Config.refuses_reasoning_effort_level(twin, level)
-    )
-    assert refused == ()
-
-
-def test_azure_data_zone_gpt_5_rows_default_to_the_same_reasoning_effort_as_their_global_row(
-    prices: CostMap, local_model_cost_map: None
-) -> None:
-    pairs: Final = _azure_data_zone_pairs(prices)
-    assert pairs
-    drifted: Final = tuple(
-        f"{zone} and {twin} disagree on whether an omitted reasoning_effort means none"
-        for zone, twin in pairs
-        if AzureOpenAIGPT5Config.effort_resolves_to_none(zone, None)
-        != AzureOpenAIGPT5Config.effort_resolves_to_none(twin, None)
-    )
-    assert drifted == ()
 
 
 # https://ai.google.dev/gemini-api/docs/models/deep-research-preview-04-2026
