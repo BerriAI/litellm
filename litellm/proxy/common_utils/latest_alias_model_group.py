@@ -129,25 +129,28 @@ def _shared_tail(first: tuple[str, ...], second: tuple[str, ...]) -> int:
     return next((n for n in range(shortest) if first[len(first) - 1 - n] != second[len(second) - 1 - n]), shortest)
 
 
-_NAME_TOKEN_SEPARATOR: Final = re.compile(r"[-.]")
+_NOT_LETTER_OR_DIGIT: Final = re.compile(r"[^a-z0-9]")
 
 
-def _has_digit(token: str) -> bool:
-    return any(character.isdigit() for character in token)
+def _has_digit(text: str) -> bool:
+    return any(character.isdigit() for character in text)
 
 
-def _has_letter(token: str) -> bool:
-    return any(character.isalpha() for character in token)
+def _has_letter(text: str) -> bool:
+    return any(character.isalpha() for character in text)
+
+
+def _shared_suffix(first: str, second: str) -> int:
+    shortest: Final = min(len(first), len(second))
+    return next((n for n in range(shortest) if first[len(first) - 1 - n] != second[len(second) - 1 - n]), shortest)
 
 
 def _same_model_name(first: str, second: str) -> bool:
-    if first == second:
-        return True
-    first_tokens: Final = tuple(_NAME_TOKEN_SEPARATOR.split(first))
-    second_tokens: Final = tuple(_NAME_TOKEN_SEPARATOR.split(second))
-    shared: Final = _shared_tail(first_tokens, second_tokens)
-    hosts: Final = (*first_tokens[: len(first_tokens) - shared], *second_tokens[: len(second_tokens) - shared])
-    return any(map(_has_letter, first_tokens[len(first_tokens) - shared :])) and not any(map(_has_digit, hosts))
+    first_name: Final = _NOT_LETTER_OR_DIGIT.sub("", first)
+    second_name: Final = _NOT_LETTER_OR_DIGIT.sub("", second)
+    shared: Final = _shared_suffix(first_name, second_name)
+    hosts: Final = first_name[: len(first_name) - shared] + second_name[: len(second_name) - shared]
+    return _has_letter(first_name[len(first_name) - shared :]) and not _has_digit(hosts)
 
 
 @dataclass(frozen=True, slots=True)
