@@ -434,13 +434,14 @@ fn fallback_lookup<'a>(
     )
 }
 
-/// The host refused an attempt, the dynamic queue did, or the request is invalid as sent,
+/// The host refused an attempt, the dynamic queue did, or no deployment can answer the request,
 /// somewhere in the walk: the request ends with that error, whichever level or fallback hop raised
 /// it.
 fn ends_call(error: &Error) -> bool {
     matches!(error, Error::Refused(_))
-        || retried_failure(error)
-            .is_some_and(|failure| failure.queue_rejected() || failure.invalid_as_sent())
+        || retried_failure(error).is_some_and(|failure| {
+            failure.queue_rejected() || failure.invalid_on_every_deployment()
+        })
 }
 
 fn may_have_created(error: &Error) -> bool {
@@ -1303,7 +1304,12 @@ impl<H: RouterHost> Call<'_, H> {
 
     fn refused_or(&self, level: u32, refusal: Option<Failed>, failed: Failed) -> Failed {
         match refusal {
-            Some(refusal) if !ends_call(&failed.error) && !blocked_by_guardrail(&failed.error) => {
+            Some(refusal)
+                if !ends_call(&failed.error)
+                    && !retried_failure(&failed.error)
+                        .is_some_and(|failure| failure.invalid_as_sent())
+                    && !blocked_by_guardrail(&failed.error) =>
+            {
                 if !raised_by_the_same_attempt(&refusal, &failed) {
                     self.host.observe(&RouterEvent::ContextWindowRaised {
                         level,
