@@ -49,6 +49,7 @@ from litellm.proxy._types import (
     LiteLLM_UserTable,
     LiteLLM_VerificationToken,
 )
+from litellm.proxy.applied_budgets.spend import own_user_spend
 from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions
 from litellm.proxy.common_utils.timezone_utils import (
     BudgetResetSettings,
@@ -1915,12 +1916,26 @@ class ResetBudgetJob:
             updated_users: Final[list[_RowReset[_UserResetRow]]] = []
             failed_users: Final[list[Mapping[str, object]]] = []
             if users_to_reset is not None and len(users_to_reset) > 0:
+                reset_user_ids: Final = tuple(
+                    user_id for user in users_to_reset if isinstance(user_id := getattr(user, "user_id", None), str)
+                )
+                applied_spend: Final = await self._with_db_retry(
+                    lambda: own_user_spend(self.prisma_client.db, reset_user_ids),
+                    reason="reset_budget_read_users_failure",
+                )
                 for user in users_to_reset:
                     try:
-                        reset_user = (
+                        legacy_user = (
                             LiteLLM_UserTable.model_validate(user.model_dump())
                             if _needs_rollover_row_conversion(user)
                             else user
+                        )
+                        reset_user = (
+                            legacy_user.model_copy(
+                                update={"spend": float(legacy_user.spend or 0.0) + applied_spend[user.user_id]}
+                            )
+                            if user.user_id in applied_spend
+                            else legacy_user
                         )
                         pre_reset_spend, expected_reset_at = (
                             float(reset_user.spend or 0.0),

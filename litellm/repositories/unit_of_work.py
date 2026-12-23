@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from math import isfinite, ulp
 from typing import Final, Literal, Protocol, TypeAlias, runtime_checkable
 
+from litellm.proxy.applied_budgets.spend import flush_decides_destination
 from litellm.repositories.prisma_protocols import BatchTable, PrismaBatch
 
 
@@ -59,6 +60,29 @@ _USER_CREDIT_RESET_SQL: Final = (
     " + LEAST(rollover_max_budget - max_budget, GREATEST(0, COALESCE(rollover_credit, 0))) - $9::text::double precision))"
     " ELSE NULL END WHERE user_id = $1" + _SPEND_RESET_WHERE
 )
+# Runs before the user row's own reset in the same batch. The user row gives up as much of the closed period's spend
+# as it holds and the applied budget gives up the rest, so a cost that lands on either side meanwhile is kept.
+_USER_APPLIED_SPEND_RESET_SQL: Final = (
+    'WITH legacy AS (SELECT user_id, spend FROM "LiteLLM_UserTable" WHERE user_id = $1 AND $2::timestamp IS NOT NULL'
+    + _SPEND_RESET_WHERE
+    + """ FOR UPDATE
+), closed AS (
+    SELECT user_id, $3::text::double precision - LEAST($3::text::double precision, spend) AS spend FROM legacy
+)
+UPDATE "LiteLLM_AppliedBudget" AS a
+SET spend = CASE WHEN ABS(a.spend - closed.spend) <= $5::text::double precision
+    THEN 0 ELSE GREATEST(a.spend - closed.spend, 0) END
+FROM closed
+WHERE a.entity_type = 'user' AND a.entity_id = closed.user_id AND a.budget_id = 'applied-own:user:' || closed.user_id
+"""
+)
+_USER_APPLIED_RESET_MIRROR_SQL: Final = """
+UPDATE "LiteLLM_AppliedBudget" AS a
+SET budget_reset_at = u.budget_reset_at, rollover_credit = u.rollover_credit
+FROM "LiteLLM_UserTable" AS u
+WHERE u.user_id = $1 AND a.entity_type = 'user' AND a.entity_id = u.user_id
+    AND a.budget_id = 'applied-own:user:' || u.user_id
+"""
 _MEMBER_CREDIT_WINDOW_RESET_SQL: Final = """
 WITH budget AS (
     UPDATE "LiteLLM_BudgetTable"
@@ -176,6 +200,15 @@ class UserSpendResetWrites:
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
     ) -> None:
+        self._queue_applied_spend_reset(
+            user_id,
+            budget_reset_at,
+            spend_decrement,
+            expected_reset_at,
+            spend_after_reset,
+            expected_max_budget,
+            expected_budget_duration,
+        )
         self.batch.execute_raw(
             _USER_CREDIT_RESET_SQL,
             user_id,
@@ -186,6 +219,34 @@ class UserSpendResetWrites:
             *_budget_config_guard(expected_max_budget, expected_budget_duration),
             repr(closed_spend),
         )
+        self._queue_applied_mirror(user_id)
+
+    def _queue_applied_spend_reset(
+        self,
+        user_id: str,
+        budget_reset_at: datetime | None,
+        spend_decrement: float,
+        expected_reset_at: datetime | None,
+        spend_after_reset: float,
+        expected_max_budget: float | None,
+        expected_budget_duration: str | None,
+    ) -> None:
+        if flush_decides_destination():
+            _ = _queue_guarded_spend_reset(
+                self.batch,
+                _USER_APPLIED_SPEND_RESET_SQL,
+                user_id,
+                budget_reset_at,
+                spend_decrement,
+                expected_reset_at,
+                spend_after_reset,
+                expected_max_budget,
+                expected_budget_duration,
+            )
+
+    def _queue_applied_mirror(self, user_id: str) -> None:
+        if flush_decides_destination():
+            self.batch.execute_raw(_USER_APPLIED_RESET_MIRROR_SQL, user_id)
 
     def queue_spend_reset(
         self,
@@ -198,6 +259,15 @@ class UserSpendResetWrites:
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
     ) -> None:
+        self._queue_applied_spend_reset(
+            user_id,
+            budget_reset_at,
+            spend_decrement,
+            expected_reset_at,
+            spend_after_reset,
+            expected_max_budget,
+            expected_budget_duration,
+        )
         if _queue_guarded_spend_reset(
             self.batch,
             _USER_SPEND_RESET_SQL,
@@ -209,6 +279,7 @@ class UserSpendResetWrites:
             expected_max_budget,
             expected_budget_duration,
         ):
+            self._queue_applied_mirror(user_id)
             return
         self.table.update_many(
             where={
@@ -218,6 +289,7 @@ class UserSpendResetWrites:
             },
             data=_spend_reset_data(budget_reset_at, spend_decrement),
         )
+        self._queue_applied_mirror(user_id)
 
 
 @dataclass(frozen=True, slots=True)

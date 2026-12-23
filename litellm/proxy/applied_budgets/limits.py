@@ -27,15 +27,9 @@ WITH state AS (
             u.max_budget IS NOT NULL OR u.budget_duration IS NOT NULL OR u.tpm_limit IS NOT NULL
             OR u.rpm_limit IS NOT NULL OR u.max_parallel_requests IS NOT NULL
             OR COALESCE(u.model_max_budget, '{}') <> '{}'
-        ) AS limited,
-        (
-            a.id IS NULL OR state.at = 'on:copying_limits' OR old.budget_duration IS DISTINCT FROM u.budget_duration
-        ) AS restarts
+        ) AS limited
     FROM "LiteLLM_UserTable" AS u
     CROSS JOIN state
-    LEFT JOIN "LiteLLM_BudgetTable" AS old ON old.budget_id = 'applied-own:user:' || u.user_id
-    LEFT JOIN "LiteLLM_AppliedBudget" AS a
-        ON a.entity_type = 'user' AND a.entity_id = u.user_id AND a.budget_id = 'applied-own:user:' || u.user_id
     WHERE state.at IN ('on:copying_limits', 'on:moving_spend', 'on:done') AND u.user_id = ANY($1::text[])
     FOR UPDATE OF u
 ), budget AS (
@@ -60,9 +54,7 @@ WITH state AS (
         NOW() AT TIME ZONE 'UTC'
     FROM users WHERE limited
     ON CONFLICT (entity_type, entity_id, budget_id) DO UPDATE SET
-        budget_reset_at = CASE
-            WHEN (SELECT restarts FROM users WHERE users.user_id = EXCLUDED.entity_id)
-            THEN EXCLUDED.budget_reset_at ELSE "LiteLLM_AppliedBudget".budget_reset_at END,
+        budget_reset_at = EXCLUDED.budget_reset_at, rollover_credit = EXCLUDED.rollover_credit,
         updated_at = EXCLUDED.updated_at
 ), removed AS (
     DELETE FROM "LiteLLM_AppliedBudget" AS gone USING users

@@ -1,6 +1,7 @@
 import os
 import re
-from collections.abc import AsyncIterator
+from datetime import datetime
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -11,6 +12,7 @@ from psycopg.rows import dict_row
 from litellm.proxy.applied_budgets.limits import apply_user_limits, delete_applied_budgets
 from litellm.proxy.applied_budgets.spend import USER_SPEND_SQL, record_user_total_spend
 from litellm.proxy.applied_budgets.store import follow_state
+from litellm.repositories.unit_of_work import UserSpendResetWrites
 
 OWN_BUDGET: Final = """
 SELECT b.max_budget, b.tpm_limit, b.budget_duration, a.spend, a.budget_reset_at::text AS resets,
@@ -21,7 +23,11 @@ WHERE a.entity_type = 'user' AND a.entity_id = %s
 
 
 def _psycopg(query: str) -> str:
-    return re.sub(r"\$\d+", "%s", query.replace("%", "%%"))
+    return re.sub(r"\$(\d+)", r"%(p\1)s", query.replace("%", "%%"))
+
+
+def _named(args: Sequence[object]) -> dict[str, object]:
+    return {f"p{position}": value for position, value in enumerate(args, start=1)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,11 +35,11 @@ class Database:
     connection: psycopg.AsyncConnection[dict[str, object]]
 
     async def query_raw(self, query: str, *args: object) -> object:
-        cursor: Final = await self.connection.execute(_psycopg(query), args)  # pyright: ignore[reportArgumentType]  # the product SQL is a constant
+        cursor: Final = await self.connection.execute(_psycopg(query), _named(args))  # pyright: ignore[reportArgumentType]  # the product SQL is a constant
         return await cursor.fetchall()
 
     async def execute_raw(self, query: str, *args: object) -> int:
-        cursor: Final = await self.connection.execute(_psycopg(query), args)  # pyright: ignore[reportArgumentType]  # the product SQL is a constant
+        cursor: Final = await self.connection.execute(_psycopg(query), _named(args))  # pyright: ignore[reportArgumentType]  # the product SQL is a constant
         return cursor.rowcount
 
     async def rows(self, query: str, *args: object) -> list[dict[str, object]]:
@@ -55,6 +61,14 @@ class Database:
             f'INSERT INTO "LiteLLM_UserTable" (user_id{names}) VALUES (%s{", %s" * len(columns)})',  # noqa: S608  # pyright: ignore[reportArgumentType]  # column names are test literals
             (user_id, *columns.values()),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class Batch:
+    statements: list[tuple[str, tuple[object, ...]]]
+
+    def execute_raw(self, query: str, *args: object) -> None:
+        self.statements.append((query, args))
 
 
 @pytest.fixture
@@ -104,8 +118,7 @@ async def test_a_repeated_edit_keeps_the_spend_and_the_reset_time_of_the_running
     await database.user("limits-b", max_budget=10.0, budget_duration="30d", budget_reset_at="2027-01-01")
     _ = await apply_user_limits(database, ("limits-b",))
     _ = await database.connection.execute(
-        'UPDATE "LiteLLM_AppliedBudget" SET spend = 4.5, budget_reset_at = %s WHERE entity_id = %s',
-        ("2027-02-02", "limits-b"),
+        'UPDATE "LiteLLM_AppliedBudget" SET spend = 4.5 WHERE entity_id = %s', ("limits-b",)
     )
     _ = await database.connection.execute(
         'UPDATE "LiteLLM_UserTable" SET max_budget = 12 WHERE user_id = %s', ("limits-b",)
@@ -120,13 +133,13 @@ async def test_a_repeated_edit_keeps_the_spend_and_the_reset_time_of_the_running
             "tpm_limit": None,
             "budget_duration": "30d",
             "spend": 4.5,
-            "resets": "2027-02-02 00:00:00",
+            "resets": "2027-01-01 00:00:00",
             "rule_resets": "9999-12-31 00:00:00",
         }
     ]
 
 
-async def test_a_new_duration_restarts_the_period_at_the_reset_time_the_edit_wrote(database: Database) -> None:
+async def test_the_applied_budget_resets_when_the_user_row_says_so(database: Database) -> None:
     await database.enter("on", "done")
     await database.user("limits-c", max_budget=10.0, budget_duration="30d", budget_reset_at="2027-01-01")
     _ = await apply_user_limits(database, ("limits-c",))
@@ -275,3 +288,45 @@ async def test_removing_the_limit_records_the_lifetime_spend_that_was_still_wait
     _ = await apply_user_limits(database, ("spend-d",))
 
     assert await database.rows(SPEND, "spend-d") == [{"legacy": 0.75, "lifetime": 0.75, "applied": 0.0, "waiting": 0.0}]
+
+
+@pytest.mark.parametrize(("landed_meanwhile", "left"), [(0.0, 0.0), (1.5, 1.5)], ids=["quiet", "cost lands"])
+async def test_a_reset_closes_the_period_on_the_applied_budget_and_keeps_a_cost_that_landed_meanwhile(
+    database: Database, landed_meanwhile: float, left: float
+) -> None:
+    await database.enter("on", "done")
+    await database.user("reset-a", max_budget=10.0, budget_duration="30d", budget_reset_at="2026-12-01")
+    _ = await apply_user_limits(database, ("reset-a",))
+    _ = await database.execute_raw(USER_SPEND_SQL, ["reset-a"], [4.0])
+    batch: Final = Batch([])
+    UserSpendResetWrites(table=None, batch=batch).queue_spend_reset(  # pyright: ignore[reportArgumentType]  # this reset queues raw statements only
+        "reset-a",
+        datetime(2026, 12, 31),  # noqa: DTZ001  # the job passes naive UTC
+        4.0,
+        datetime(2026, 12, 1),  # noqa: DTZ001  # the job passes naive UTC
+        expected_max_budget=10.0,
+        expected_budget_duration="30d",
+    )
+    _ = await database.execute_raw(USER_SPEND_SQL, ["reset-a"], [landed_meanwhile])
+
+    for query, args in batch.statements:
+        _ = await database.execute_raw(query, *args)
+
+    assert (
+        await database.rows(OWN_BUDGET, "reset-a"),
+        await database.rows(
+            'SELECT spend, budget_reset_at::text AS resets FROM "LiteLLM_UserTable" WHERE user_id = %s', "reset-a"
+        ),
+    ) == (
+        [
+            {
+                "max_budget": 10.0,
+                "tpm_limit": None,
+                "budget_duration": "30d",
+                "spend": left,
+                "resets": "2026-12-31 00:00:00",
+                "rule_resets": "9999-12-31 00:00:00",
+            }
+        ],
+        [{"spend": 0.0, "resets": "2026-12-31 00:00:00"}],
+    )

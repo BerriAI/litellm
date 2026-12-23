@@ -1,8 +1,9 @@
 """Where a flushed cost lands, decided by the stored state inside the flush's own transaction."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final, Protocol
 
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import LiteralString
 
 from litellm.proxy.applied_budgets.store import followed_state
@@ -73,6 +74,27 @@ WHERE u.user_id = moved.entity_id
 """
 
 
+OWN_USER_SPEND_SQL: Final[LiteralString] = """
+SELECT entity_id, spend
+FROM "LiteLLM_AppliedBudget"
+WHERE entity_type = 'user' AND entity_id = ANY($1::text[]) AND budget_id = 'applied-own:user:' || entity_id
+"""
+
+
+class _EntitySpend(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    entity_id: str
+    spend: float
+
+
+_ENTITY_SPEND: Final[TypeAdapter[Sequence[_EntitySpend]]] = TypeAdapter(Sequence[_EntitySpend])
+
+
+class SpendReader(Protocol):
+    async def query_raw(self, query: LiteralString, *args: object) -> object: ...
+
+
 class SpendBatch(Protocol):
     def execute_raw(self, query: LiteralString, *args: object) -> None: ...
 
@@ -99,3 +121,11 @@ async def record_user_total_spend(database: SpendDatabase) -> int:
     while moved := await database.execute_raw(RECORD_USER_TOTAL_SPEND_SQL, TOTAL_SPEND_BATCH_SIZE):
         recorded += moved
     return recorded
+
+
+async def own_user_spend(database: SpendReader, user_ids: Sequence[str]) -> Mapping[str, float]:
+    """The period spend each user's own applied budget holds, which a reset closes together with the user row's."""
+    if not user_ids or not flush_decides_destination():
+        return {}
+    rows: Final = _ENTITY_SPEND.validate_python(await database.query_raw(OWN_USER_SPEND_SQL, list(user_ids)))
+    return {row.entity_id: row.spend for row in rows}
