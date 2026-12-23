@@ -993,6 +993,30 @@ def test_json_object_compact_request_reaches_the_codex_backend_unchanged() -> No
 
 
 @pytest.mark.usefixtures("chatgpt_token_dir")
+def test_json_object_compact_request_with_a_string_input_sends_it_as_one_user_message() -> None:
+    upstream: Final = MagicMock(
+        return_value=httpx.Response(
+            200, json={"id": "resp_1", "object": "response.compaction", "created_at": 1, "output": []}
+        )
+    )
+
+    litellm.compact_responses(
+        model="chatgpt/gpt-6.1-sol",
+        instructions=f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}",
+        input=_CITY_QUESTION,
+        text={"format": {"type": "json_object"}},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
+    )
+
+    forwarded: Final = _FORWARDED_REQUEST.validate_json(upstream.call_args.args[0].content)
+    assert forwarded["instructions"] == get_chatgpt_default_instructions()
+    assert forwarded["input"] == [
+        {"role": "developer", "content": _JSON_INSTRUCTION},
+        {"role": "user", "content": _CITY_QUESTION},
+    ]
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
 async def test_async_json_object_request_moves_the_instructions_and_the_reply_shows_them() -> None:
     upstream: Final = _completed_codex_upstream('{"city": "Paris", "country": "France"}')
 

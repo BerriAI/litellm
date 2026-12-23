@@ -86,15 +86,25 @@ def _json_object_caller_instructions(request: object, base_instructions: str) ->
             return None
 
 
+def _input_items(request_input: object) -> tuple[object, ...] | None:
+    match request_input:
+        case str():
+            return ({"role": "user", "content": request_input},)
+        case Sequence():
+            return tuple(_OBJECT_LIST.validate_python(request_input))
+        case _:
+            return None
+
+
 def _codex_json_object_request(request: Mapping[str, object], base_instructions: str) -> Mapping[str, object] | None:
     caller_instructions: Final = _json_object_caller_instructions(request, base_instructions)
-    items: Final = request.get("input")
-    if caller_instructions is None or not isinstance(items, Sequence):
+    items: Final = _input_items(request.get("input"))
+    if caller_instructions is None or items is None:
         return None
     return {
         **request,
         "instructions": base_instructions,
-        "input": [{"role": "developer", "content": caller_instructions}, *_OBJECT_LIST.validate_python(items)],
+        "input": [{"role": "developer", "content": caller_instructions}, *items],
     }
 
 
