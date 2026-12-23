@@ -101,6 +101,29 @@ impl Add for Usd {
     }
 }
 
+impl Usd {
+    /// Python's `sum()` over floats, which CPython 3.12 and later adds with Neumaier compensation, so the last bit
+    /// can differ from adding left to right. python-compat has the same sum and depends on this crate through
+    /// litellm-host, so it cannot be called from here
+    pub(crate) fn python_sum(amounts: impl Iterator<Item = Usd>) -> Usd {
+        let (total, compensation) =
+            amounts.fold((0.0_f64, 0.0_f64), |(total, compensation), Usd(amount)| {
+                let next = total + amount;
+                let lost = if total.abs() >= amount.abs() {
+                    (total - next) + amount
+                } else {
+                    (amount - next) + total
+                };
+                (next, compensation + lost)
+            });
+        if compensation != 0.0 && compensation.is_finite() {
+            Usd(total + compensation)
+        } else {
+            Usd(total)
+        }
+    }
+}
+
 impl Sum for Usd {
     fn sum<I: Iterator<Item = Usd>>(amounts: I) -> Usd {
         amounts.fold(Usd::ZERO, Add::add)

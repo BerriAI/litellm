@@ -24,16 +24,19 @@ pub struct OcrQuery {
     /// `pages_processed_annotation`
     #[cfg_attr(feature = "serde", serde(default))]
     pub annotation_pages: u64,
-    /// Credits the provider billed, for rows priced per credit
+    /// Credits the provider billed, for rows priced per credit. A fraction of a credit is dropped, which Python bills
     #[cfg_attr(feature = "serde", serde(default))]
-    pub credits: Option<u64>,
+    pub credits: Option<f64>,
 }
 
 pub(crate) fn price<S: RowSource>(source: &S, query: &OcrQuery) -> PriceOutcome {
     metered::price(source, &query.header, Kind::Ocr, |_, quote| {
         let priced = |meter: &Meter| quote.rate(meter).is_some();
         if let (Some(credits), true) = (query.credits, priced(&CREDIT)) {
-            return Billed::Charges(vec![Charge::prompt(CREDIT, Quantity::Count(credits))]);
+            return Billed::Charges(vec![Charge::prompt(
+                CREDIT,
+                Quantity::Count(credits as u64),
+            )]);
         }
         let annotated = query.annotation_pages > 0 && (priced(&ANNOTATION) || priced(&PAGE));
         match query.pages_processed {
@@ -71,7 +74,7 @@ mod tests {
         rates: &[(Meter, f64)],
         pages: Option<u64>,
         annotated: u64,
-        credits: Option<u64>,
+        credits: Option<f64>,
     ) -> PriceOutcome {
         let rates: Vec<_> = rates
             .iter()
@@ -100,8 +103,8 @@ mod tests {
 
     #[rstest]
     #[case::pages_at_the_page_rate(&[(PAGE, 0.5)], Some(4), 0, None, 2.0)]
-    #[case::credits_win_over_pages(&[(PAGE, 0.5), (CREDIT, 0.25)], Some(4), 0, Some(2), 0.5)]
-    #[case::credits_without_a_credit_rate_bill_pages(&[(PAGE, 0.5)], Some(4), 0, Some(2), 2.0)]
+    #[case::credits_win_over_pages(&[(PAGE, 0.5), (CREDIT, 0.25)], Some(4), 0, Some(2.0), 0.5)]
+    #[case::credits_without_a_credit_rate_bill_pages(&[(PAGE, 0.5)], Some(4), 0, Some(2.0), 2.0)]
     #[case::annotation_has_its_own_rate(&[(PAGE, 0.5), (ANNOTATION, 2.0)], Some(4), 3, None, 8.0)]
     #[case::annotation_borrows_the_page_rate(&[(PAGE, 0.5)], Some(4), 2, None, 3.0)]
     #[case::annotation_alone_bills_without_pages(&[(ANNOTATION, 2.0)], None, 3, None, 6.0)]
@@ -111,7 +114,7 @@ mod tests {
         #[case] rates: &[(Meter, f64)],
         #[case] pages: Option<u64>,
         #[case] annotated: u64,
-        #[case] credits: Option<u64>,
+        #[case] credits: Option<f64>,
         #[case] expected: f64,
     ) {
         let PriceOutcome::Priced(receipt) = total(rates, pages, annotated, credits) else {

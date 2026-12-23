@@ -53,6 +53,8 @@ impl Charge {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Billed {
     Charges(Vec<Charge>),
+    /// Charges Python adds up with `sum()`, which compensates for rounding as it goes
+    Summed(Vec<Charge>),
     /// Python's pricing raises under this candidate, so the next one is tried
     NextCandidate,
     /// A case this crate does not price yet
@@ -96,7 +98,15 @@ pub(crate) fn price<S: RowSource>(
                 settled(
                     source,
                     header,
-                    receipt(header, candidate, at, &quote, charges),
+                    receipt(header, candidate, at, &quote, charges, Addition::Plain),
+                )
+                .into(),
+            ),
+            Billed::Summed(charges) => Some(
+                settled(
+                    source,
+                    header,
+                    receipt(header, candidate, at, &quote, charges, Addition::PythonSum),
                 )
                 .into(),
             ),
@@ -158,12 +168,19 @@ fn empty(header: &Header) -> Receipt {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Addition {
+    Plain,
+    PythonSum,
+}
+
 fn receipt(
     header: &Header,
     candidate: &Candidate,
     at: &RowRef,
     quote: &Quote<'_>,
     charges: Vec<Charge>,
+    addition: Addition,
 ) -> Receipt {
     let billed: Vec<(Charge, Option<Rate>)> = charges
         .into_iter()
@@ -193,11 +210,14 @@ fn receipt(
         })
         .collect();
     let side_total = |side: Side| -> Usd {
-        lines
+        let amounts = lines
             .iter()
             .filter(|line| line.side == side)
-            .map(|line| line.amount)
-            .fold(Usd::ZERO, |total, amount| total + amount)
+            .map(|line| line.amount);
+        match addition {
+            Addition::Plain => amounts.sum(),
+            Addition::PythonSum => Usd::python_sum(amounts),
+        }
     };
     Receipt {
         candidate: Some(candidate.clone()),

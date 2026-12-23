@@ -61,3 +61,248 @@ mod tests {
         assert_eq!(receipt.total, 11.0);
     }
 }
+
+#[cfg(test)]
+mod parity {
+    //! Parity with Python's calculators for the kinds billed by counted units. `fixtures/units_parity.json` was
+    //! captured once from Python (`LITELLM_LOCAL_MODEL_COST_MAP=True`): each case holds the row it priced, what the
+    //! call reported, and the cost Python returned. A case Python raised on must not price here
+
+    use std::time::Duration;
+
+    use rstest::rstest;
+    use serde_json::Value;
+
+    use super::price;
+    use crate::guardrail::{GuardrailQuery, UnitUsage};
+    use crate::image::{ImageQuery, PixelSize};
+    use crate::money::UnitPrice;
+    use crate::ocr::OcrQuery;
+    use crate::query::{Header, PriceQuery, Provider, ReportedCost};
+    use crate::receipt::PriceOutcome;
+    use crate::rerank::{RerankBilledUnits, RerankQuery};
+    use crate::search::SearchQuery;
+    use crate::speech::SpeechQuery;
+    use crate::testing::{TestSource, candidate, fixture_row, header};
+    use crate::tools::{A2aQuery, A2aTokens, McpQuery};
+    use crate::transcription::TranscriptionQuery;
+    use crate::video::VideoQuery;
+
+    const FIXTURE: &str = include_str!("../fixtures/units_parity.json");
+
+    fn case(kind: &str, name: &str) -> Value {
+        let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+        fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["kind"] == kind && case["name"] == name)
+            .unwrap_or_else(|| panic!("no fixture case {kind} {name}"))
+            .clone()
+    }
+
+    fn stated(header: Header, cost: &Value) -> Header {
+        Header {
+            reported: cost.as_f64().map(|usd| ReportedCost {
+                source: "response_cost".into(),
+                usd,
+            }),
+            ..header
+        }
+    }
+
+    fn rate(value: &Value) -> Option<UnitPrice> {
+        value.as_f64().and_then(UnitPrice::new)
+    }
+
+    fn query(kind: &str, case: &Value, header: Header) -> PriceQuery {
+        match kind {
+            "ocr" => PriceQuery::Ocr(Box::new(OcrQuery {
+                header,
+                pages_processed: case["pages_processed"].as_u64(),
+                annotation_pages: case["annotation_pages"].as_u64().unwrap_or(0),
+                credits: case["credits"].as_f64(),
+            })),
+            "search" => PriceQuery::Search(Box::new(SearchQuery {
+                header,
+                queries: case["queries"].as_u64().unwrap(),
+                max_results: case["max_results"].as_u64(),
+                additional_results: 0,
+                configured_cost_per_query: None,
+            })),
+            "rerank" => PriceQuery::Rerank(Box::new(RerankQuery {
+                header,
+                billed_units: case["billed_units"]
+                    .as_object()
+                    .map(|units| RerankBilledUnits {
+                        search_units: units.get("search_units").and_then(Value::as_u64),
+                        input_tokens: units.get("input_tokens").and_then(Value::as_u64),
+                    }),
+            })),
+            "speech" => PriceQuery::Speech(Box::new(SpeechQuery {
+                header,
+                prompt_characters: case["prompt_characters"].as_u64().unwrap(),
+            })),
+            "transcription" => PriceQuery::Transcription(Box::new(TranscriptionQuery {
+                header,
+                duration: Duration::from_secs_f64(case["seconds"].as_f64().unwrap()),
+                reports_tokens: false,
+                addons: Vec::new(),
+            })),
+            "video" => {
+                let usage = &case["usage"];
+                PriceQuery::Video(Box::new(VideoQuery {
+                    header: stated(header, &usage["provider_reported_cost_usd"]),
+                    duration: usage["duration_seconds"]
+                        .as_f64()
+                        .map(Duration::from_secs_f64),
+                    resolution: usage["video_resolution"].as_str().map(Into::into),
+                    video_count: usage["video_count"].as_u64(),
+                    billable_input_images: 0,
+                }))
+            }
+            "image" => PriceQuery::Image(Box::new(ImageQuery {
+                header,
+                images: case["n"].as_u64(),
+                size: case["size"].as_str().map(|size| {
+                    let (height, width) = size.split_once('x').unwrap();
+                    PixelSize {
+                        height: height.parse().unwrap(),
+                        width: width.parse().unwrap(),
+                    }
+                }),
+            })),
+            "guardrail" => PriceQuery::Guardrail(Box::new(GuardrailQuery {
+                header,
+                usage_units: case["usage_units"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|usage| UnitUsage {
+                        unit: usage[0].as_str().unwrap().into(),
+                        units: usage[1].as_u64().unwrap(),
+                    })
+                    .collect(),
+            })),
+            "a2a" => {
+                let details = &case["model_call_details"];
+                let params = &details["litellm_params"];
+                PriceQuery::A2a(Box::new(A2aQuery {
+                    header: stated(header, &details["response_cost"]),
+                    cost_per_query: rate(&params["cost_per_query"]),
+                    input_cost_per_token: rate(&params["input_cost_per_token"]),
+                    output_cost_per_token: rate(&params["output_cost_per_token"]),
+                    tokens: details.get("usage").map(|usage| A2aTokens {
+                        prompt: usage["prompt_tokens"].as_u64().unwrap(),
+                        completion: usage["completion_tokens"].as_u64().unwrap(),
+                    }),
+                }))
+            }
+            "mcp" => {
+                let details = &case["model_call_details"];
+                let call = &details["mcp_tool_call_metadata"];
+                let info = &call["mcp_server_cost_info"];
+                PriceQuery::Mcp(Box::new(McpQuery {
+                    header: stated(header, &details["response_cost"]),
+                    tool_name: call["name"].as_str().unwrap().into(),
+                    tool_cost_per_query: info["tool_name_to_cost_per_query"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(tool, cost)| Some((tool.as_str().into(), rate(cost)?)))
+                        .collect(),
+                    default_cost_per_query: rate(&info["default_cost_per_query"]),
+                }))
+            }
+            other => panic!("no query for kind {other}"),
+        }
+    }
+
+    fn priced(kind: &str, case: &Value) -> PriceOutcome {
+        let (source, candidates) = match case["row_key"].as_str() {
+            Some(key) => {
+                let provider: Provider = case["provider"]
+                    .as_str()
+                    .unwrap_or("bedrock")
+                    .parse()
+                    .unwrap();
+                (
+                    TestSource::with_row(key, fixture_row(&case["row"])),
+                    vec![candidate(provider, key)],
+                )
+            }
+            None => (TestSource::default(), Vec::new()),
+        };
+        price(&source, &query(kind, case, header(candidates)))
+    }
+
+    #[rstest]
+    #[case::ocr_mistral_pages("ocr", "mistral_pages")]
+    #[case::ocr_mistral_pages_and_annotations("ocr", "mistral_pages_and_annotations")]
+    #[case::ocr_mistral_annotations_only("ocr", "mistral_annotations_only")]
+    #[case::ocr_azure_doc_intelligence_pages("ocr", "azure_doc_intelligence_pages")]
+    #[case::ocr_annotation_borrows_page_rate(
+        "ocr",
+        "azure_doc_intelligence_annotation_borrows_page_rate"
+    )]
+    #[case::ocr_reducto_credits("ocr", "reducto_credits")]
+    #[case::ocr_reducto_no_credits_reported("ocr", "reducto_no_credits_reported")]
+    #[case::ocr_reducto_nothing_reported("ocr", "reducto_nothing_reported")]
+    #[case::search_flat_one_query("search", "flat_one_query")]
+    #[case::search_flat_three_queries("search", "flat_three_queries")]
+    #[case::search_tiered_default_results("search", "tiered_default_results")]
+    #[case::search_tiered_first_tier_top("search", "tiered_first_tier_top")]
+    #[case::search_tiered_second_tier("search", "tiered_second_tier")]
+    #[case::search_tiered_past_every_tier("search", "tiered_past_every_tier")]
+    #[case::search_tiered_zero_results("search", "tiered_zero_results")]
+    #[case::rerank_search_units("rerank", "search_units")]
+    #[case::rerank_search_units_and_tokens("rerank", "search_units_and_tokens")]
+    #[case::rerank_no_billed_units("rerank", "no_billed_units")]
+    #[case::rerank_empty_billed_units("rerank", "empty_billed_units")]
+    #[case::speech_characters("speech", "characters")]
+    #[case::speech_no_characters("speech", "no_characters")]
+    #[case::transcription_input_seconds("transcription", "input_seconds")]
+    #[case::transcription_output_seconds("transcription", "output_seconds")]
+    #[case::transcription_no_duration("transcription", "no_duration")]
+    #[case::video_per_video_second("video", "per_video_second")]
+    #[case::video_per_video_second_three_videos("video", "per_video_second_three_videos")]
+    #[case::video_flat_per_video("video", "flat_per_video")]
+    #[case::video_flat_per_video_two_videos("video", "flat_per_video_two_videos")]
+    #[case::video_per_output_second("video", "per_output_second")]
+    #[case::video_no_duration("video", "no_duration")]
+    #[case::video_provider_reported_cost("video", "provider_reported_cost")]
+    #[case::video_resolution_rate("video", "resolution_rate")]
+    #[case::video_unlisted_resolution("video", "unlisted_resolution")]
+    #[case::image_pixels_default_size("image", "pixels_default_size")]
+    #[case::image_pixels_two_images("image", "pixels_two_images")]
+    #[case::image_output_image("image", "output_image")]
+    #[case::image_output_image_four("image", "output_image_four")]
+    #[case::guardrail_one_unit("guardrail", "one_unit")]
+    #[case::guardrail_every_unit("guardrail", "every_unit")]
+    #[case::guardrail_unpriced_unit("guardrail", "unpriced_unit")]
+    #[case::guardrail_no_usage("guardrail", "no_usage")]
+    #[case::a2a_nothing_configured("a2a", "nothing_configured")]
+    #[case::a2a_cost_per_query("a2a", "cost_per_query")]
+    #[case::a2a_response_cost_wins("a2a", "response_cost_wins")]
+    #[case::a2a_token_rates("a2a", "token_rates")]
+    #[case::a2a_token_rates_without_usage("a2a", "token_rates_without_usage")]
+    #[case::mcp_tool_price("mcp", "tool_price")]
+    #[case::mcp_default_price("mcp", "default_price")]
+    #[case::mcp_no_cost_info("mcp", "no_cost_info")]
+    #[case::mcp_response_cost_wins("mcp", "response_cost_wins")]
+    fn rust_bills_what_python_billed(#[case] kind: &str, #[case] name: &str) {
+        let case = case(kind, name);
+        let PriceOutcome::Priced(receipt) = priced(kind, &case) else {
+            panic!("{kind} {name} did not price");
+        };
+        assert_eq!(receipt.total, case["expected"]["total"].as_f64().unwrap());
+    }
+
+    #[rstest]
+    #[case::ocr_mistral_no_pages("ocr", "mistral_no_pages")]
+    fn rust_does_not_price_what_python_raised_on(#[case] kind: &str, #[case] name: &str) {
+        let case = case(kind, name);
+        assert!(case["expected"]["raises"].is_string());
+        assert!(matches!(priced(kind, &case), PriceOutcome::Unpriced(_)));
+    }
+}

@@ -2,8 +2,6 @@
 //! (`litellm/cost/shared/guardrail_cost.py`): each usage counter a guardrail reported bills at the row's price for
 //! that unit, and a unit the row does not price is free
 
-use std::collections::BTreeMap;
-
 use crate::metered::{self, Billed, Charge};
 use crate::price::{GuardrailUnit, Meter};
 use crate::priced::Quantity;
@@ -16,20 +14,29 @@ use crate::row::RowSource;
 pub struct GuardrailQuery {
     #[cfg_attr(feature = "serde", serde(flatten))]
     pub header: Header,
-    /// Billable units by the counter the guardrail reported them under, such as `contentPolicyUnits`
-    pub usage_units: BTreeMap<Box<str>, u64>,
+    /// Billable units in the order the guardrail reported them. Python sums the counters in that order, and the
+    /// last bit of the total depends on it
+    pub usage_units: Vec<UnitUsage>,
+}
+
+/// One usage counter of a guardrail, such as `contentPolicyUnits`
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct UnitUsage {
+    pub unit: Box<str>,
+    pub units: u64,
 }
 
 pub(crate) fn price<S: RowSource>(source: &S, query: &GuardrailQuery) -> PriceOutcome {
     metered::price(source, &query.header, Kind::Guardrail, |_, _| {
-        Billed::Charges(
+        Billed::Summed(
             query
                 .usage_units
                 .iter()
-                .map(|(unit, units)| {
+                .map(|usage| {
                     Charge::prompt(
-                        Meter::Guardrail(GuardrailUnit::new(unit)),
-                        Quantity::Count(*units),
+                        Meter::Guardrail(GuardrailUnit::new(&usage.unit)),
+                        Quantity::Count(usage.units),
                     )
                 })
                 .collect(),
@@ -41,7 +48,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &GuardrailQuery) -> PriceOu
 mod tests {
     use rstest::rstest;
 
-    use super::{GuardrailQuery, price};
+    use super::{GuardrailQuery, UnitUsage, price};
     use crate::price::{GuardrailUnit, Meter};
     use crate::query::Provider;
     use crate::receipt::PriceOutcome;
@@ -75,7 +82,10 @@ mod tests {
             )]),
             usage_units: usage
                 .iter()
-                .map(|(name, units)| ((*name).into(), *units))
+                .map(|(name, units)| UnitUsage {
+                    unit: (*name).into(),
+                    units: *units,
+                })
                 .collect(),
         };
         let PriceOutcome::Priced(receipt) = price(&source, &query) else {

@@ -1,11 +1,13 @@
 //! The `transcription` kind, a port of the per-second branch of `calculate_transcription_cost`
-//! (`litellm/cost/transcription/calculator.py`) and `openai_cost_per_second`: the billed audio time at the row's
-//! input and output per-second rates, plus each add-on model's input rate over the same time. A response that
+//! (`litellm/cost/transcription/calculator.py`) and `cost_per_second`: the billed audio time at one rate, the row's
+//! output per-second rate when it is positive and its input rate otherwise, plus each add-on model's rate over the
+//! same time. A response that
 //! reports tokens on a row that prices them bills as tokens, which answers `NotPorted` here
 
 use std::time::Duration;
 
 use crate::metered::{self, Billed, Charge};
+use crate::money::Usd;
 use crate::price::{InputUnit, Meter, OutputUnit};
 use crate::priced::Quantity;
 use crate::query::{Candidate, Header, Kind};
@@ -37,10 +39,14 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TranscriptionQuery) -> Pri
         if query.reports_tokens && (tokens || !seconds) {
             return Billed::NotPorted;
         }
-        Billed::Charges(vec![
-            Charge::prompt(INPUT_SECOND, Quantity::Duration(query.duration)),
-            Charge::completion(OUTPUT_SECOND, Quantity::Duration(query.duration)),
-        ])
+        let output = quote
+            .rate(&OUTPUT_SECOND)
+            .is_some_and(|rate| rate.unit_price * Quantity::Count(1) > Usd::ZERO);
+        Billed::Charges(vec![if output {
+            Charge::completion(OUTPUT_SECOND, Quantity::Duration(query.duration))
+        } else {
+            Charge::prompt(INPUT_SECOND, Quantity::Duration(query.duration))
+        }])
     });
     let PriceOutcome::Priced(receipt) = priced else {
         return priced;
@@ -54,13 +60,15 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TranscriptionQuery) -> Pri
         .filter_map(|addon| {
             let row = source.row(&source.resolve(addon)?)?;
             let call = metered::call_of(&query.header.basis);
-            let rate = crate::row::LoweredRow::prices(row)
-                .flat()
-                .quote(&call, 0)
-                .rate(&INPUT_SECOND)?;
+            let prices = crate::row::LoweredRow::prices(row).flat();
+            let quote = prices.quote(&call, 0);
+            let billed_as_output = quote
+                .rate(&OUTPUT_SECOND)
+                .is_some_and(|rate| rate.unit_price * Quantity::Count(1) > Usd::ZERO);
+            let rate = quote.rate(&INPUT_SECOND).filter(|_| !billed_as_output)?;
             Some(rate.unit_price * Quantity::Duration(query.duration))
         })
-        .fold(crate::money::Usd::ZERO, |total, amount| total + amount);
+        .fold(Usd::ZERO, |total, amount| total + amount);
     metered::settled(
         source,
         &query.header,
@@ -100,7 +108,8 @@ mod tests {
     #[rstest]
     #[case::input_seconds(&[(INPUT_SECOND, 0.25)], 8, 2.0)]
     #[case::output_seconds(&[(OUTPUT_SECOND, 0.5)], 8, 4.0)]
-    #[case::both_sides(&[(INPUT_SECOND, 0.25), (OUTPUT_SECOND, 0.5)], 8, 6.0)]
+    #[case::a_row_with_both_rates_bills_the_output_rate_once(&[(INPUT_SECOND, 0.25), (OUTPUT_SECOND, 0.5)], 8, 4.0)]
+    #[case::a_zero_output_rate_bills_the_input_rate(&[(INPUT_SECOND, 0.25), (OUTPUT_SECOND, 0.0)], 8, 2.0)]
     #[case::unknown_length_is_free(&[(INPUT_SECOND, 0.25)], 0, 0.0)]
     fn bills_the_audio_time(
         #[case] rates: &[(Meter, f64)],

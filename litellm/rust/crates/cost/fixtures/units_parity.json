@@ -1,0 +1,1335 @@
+{
+ "source": "main 59aa2496b7b1 litellm.cost calculators, LITELLM_LOCAL_MODEL_COST_MAP=True",
+ "cases": [
+  {
+   "kind": "ocr",
+   "name": "mistral_pages",
+   "row_key": "mistral/mistral-ocr-latest",
+   "row": {
+    "litellm_provider": "mistral",
+    "ocr_cost_per_page": 0.004,
+    "ocr_cost_per_page_batches": 0.002,
+    "annotation_cost_per_page": 0.005,
+    "annotation_cost_per_page_batches": 0.0025,
+    "mode": "ocr",
+    "supported_endpoints": [
+     "/v1/ocr",
+     "/v1/batch"
+    ],
+    "source": "https://mistral.ai/pricing#api-pricing"
+   },
+   "provider": "mistral",
+   "pages_processed": 7,
+   "annotation_pages": null,
+   "credits": null,
+   "expected": {
+    "prompt": 0.028,
+    "completion": 0.0,
+    "total": 0.028
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "mistral_pages_and_annotations",
+   "row_key": "mistral/mistral-ocr-latest",
+   "row": {
+    "litellm_provider": "mistral",
+    "ocr_cost_per_page": 0.004,
+    "ocr_cost_per_page_batches": 0.002,
+    "annotation_cost_per_page": 0.005,
+    "annotation_cost_per_page_batches": 0.0025,
+    "mode": "ocr",
+    "supported_endpoints": [
+     "/v1/ocr",
+     "/v1/batch"
+    ],
+    "source": "https://mistral.ai/pricing#api-pricing"
+   },
+   "provider": "mistral",
+   "pages_processed": 7,
+   "annotation_pages": 3,
+   "credits": null,
+   "expected": {
+    "prompt": 0.043,
+    "completion": 0.0,
+    "total": 0.043
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "mistral_annotations_only",
+   "row_key": "mistral/mistral-ocr-latest",
+   "row": {
+    "litellm_provider": "mistral",
+    "ocr_cost_per_page": 0.004,
+    "ocr_cost_per_page_batches": 0.002,
+    "annotation_cost_per_page": 0.005,
+    "annotation_cost_per_page_batches": 0.0025,
+    "mode": "ocr",
+    "supported_endpoints": [
+     "/v1/ocr",
+     "/v1/batch"
+    ],
+    "source": "https://mistral.ai/pricing#api-pricing"
+   },
+   "provider": "mistral",
+   "pages_processed": null,
+   "annotation_pages": 3,
+   "credits": null,
+   "expected": {
+    "prompt": 0.015,
+    "completion": 0.0,
+    "total": 0.015
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "mistral_no_pages",
+   "row_key": "mistral/mistral-ocr-latest",
+   "row": {
+    "litellm_provider": "mistral",
+    "ocr_cost_per_page": 0.004,
+    "ocr_cost_per_page_batches": 0.002,
+    "annotation_cost_per_page": 0.005,
+    "annotation_cost_per_page_batches": 0.0025,
+    "mode": "ocr",
+    "supported_endpoints": [
+     "/v1/ocr",
+     "/v1/batch"
+    ],
+    "source": "https://mistral.ai/pricing#api-pricing"
+   },
+   "provider": "mistral",
+   "pages_processed": null,
+   "annotation_pages": null,
+   "credits": null,
+   "expected": {
+    "raises": "ValueError"
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "azure_doc_intelligence_pages",
+   "row_key": "azure_ai/doc-intelligence/prebuilt-read",
+   "row": {
+    "litellm_provider": "azure_ai",
+    "ocr_cost_per_page": 0.0015,
+    "mode": "ocr",
+    "supported_endpoints": [
+     "/v1/ocr"
+    ],
+    "source": "https://azure.microsoft.com/en-us/pricing/details/ai-document-intelligence/"
+   },
+   "provider": "azure_ai",
+   "pages_processed": 13,
+   "annotation_pages": null,
+   "credits": null,
+   "expected": {
+    "prompt": 0.0195,
+    "completion": 0.0,
+    "total": 0.0195
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "azure_doc_intelligence_annotation_borrows_page_rate",
+   "row_key": "azure_ai/doc-intelligence/prebuilt-read",
+   "row": {
+    "litellm_provider": "azure_ai",
+    "ocr_cost_per_page": 0.0015,
+    "mode": "ocr",
+    "supported_endpoints": [
+     "/v1/ocr"
+    ],
+    "source": "https://azure.microsoft.com/en-us/pricing/details/ai-document-intelligence/"
+   },
+   "provider": "azure_ai",
+   "pages_processed": 13,
+   "annotation_pages": 5,
+   "credits": null,
+   "expected": {
+    "prompt": 0.027,
+    "completion": 0.0,
+    "total": 0.027
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "reducto_credits",
+   "row_key": "reducto/parse-v3",
+   "row": {
+    "litellm_provider": "reducto",
+    "mode": "ocr",
+    "ocr_cost_per_credit": 0.015,
+    "source": "https://reducto.ai/pricing",
+    "supported_endpoints": [
+     "/v1/ocr"
+    ]
+   },
+   "provider": "reducto",
+   "pages_processed": 4,
+   "annotation_pages": null,
+   "credits": 9,
+   "expected": {
+    "prompt": 0.135,
+    "completion": 0.0,
+    "total": 0.135
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "reducto_no_credits_reported",
+   "row_key": "reducto/parse-v3",
+   "row": {
+    "litellm_provider": "reducto",
+    "mode": "ocr",
+    "ocr_cost_per_credit": 0.015,
+    "source": "https://reducto.ai/pricing",
+    "supported_endpoints": [
+     "/v1/ocr"
+    ]
+   },
+   "provider": "reducto",
+   "pages_processed": 4,
+   "annotation_pages": null,
+   "credits": null,
+   "expected": {
+    "prompt": 0.0,
+    "completion": 0.0,
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "reducto_nothing_reported",
+   "row_key": "reducto/parse-v3",
+   "row": {
+    "litellm_provider": "reducto",
+    "mode": "ocr",
+    "ocr_cost_per_credit": 0.015,
+    "source": "https://reducto.ai/pricing",
+    "supported_endpoints": [
+     "/v1/ocr"
+    ]
+   },
+   "provider": "reducto",
+   "pages_processed": null,
+   "annotation_pages": null,
+   "credits": null,
+   "expected": {
+    "prompt": 0.0,
+    "completion": 0.0,
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "search",
+   "name": "flat_one_query",
+   "row_key": "dataforseo/search",
+   "row": {
+    "input_cost_per_query": 0.003,
+    "litellm_provider": "dataforseo",
+    "mode": "search"
+   },
+   "provider": "dataforseo",
+   "queries": 1,
+   "max_results": null,
+   "expected": {
+    "prompt": 0.003,
+    "completion": 0.0,
+    "total": 0.003
+   }
+  },
+  {
+   "kind": "search",
+   "name": "flat_three_queries",
+   "row_key": "dataforseo/search",
+   "row": {
+    "input_cost_per_query": 0.003,
+    "litellm_provider": "dataforseo",
+    "mode": "search"
+   },
+   "provider": "dataforseo",
+   "queries": 3,
+   "max_results": null,
+   "expected": {
+    "prompt": 0.009000000000000001,
+    "completion": 0.0,
+    "total": 0.009000000000000001
+   }
+  },
+  {
+   "kind": "search",
+   "name": "tiered_default_results",
+   "row_key": "exa_ai/search",
+   "row": {
+    "litellm_provider": "exa_ai",
+    "mode": "search",
+    "tiered_pricing": [
+     {
+      "input_cost_per_query": 0.005,
+      "max_results_range": [
+       0,
+       25
+      ]
+     },
+     {
+      "input_cost_per_query": 0.025,
+      "max_results_range": [
+       26,
+       100
+      ]
+     }
+    ]
+   },
+   "provider": "exa_ai",
+   "queries": 1,
+   "max_results": null,
+   "expected": {
+    "prompt": 0.005,
+    "completion": 0.0,
+    "total": 0.005
+   }
+  },
+  {
+   "kind": "search",
+   "name": "tiered_first_tier_top",
+   "row_key": "exa_ai/search",
+   "row": {
+    "litellm_provider": "exa_ai",
+    "mode": "search",
+    "tiered_pricing": [
+     {
+      "input_cost_per_query": 0.005,
+      "max_results_range": [
+       0,
+       25
+      ]
+     },
+     {
+      "input_cost_per_query": 0.025,
+      "max_results_range": [
+       26,
+       100
+      ]
+     }
+    ]
+   },
+   "provider": "exa_ai",
+   "queries": 2,
+   "max_results": 25,
+   "expected": {
+    "prompt": 0.01,
+    "completion": 0.0,
+    "total": 0.01
+   }
+  },
+  {
+   "kind": "search",
+   "name": "tiered_second_tier",
+   "row_key": "exa_ai/search",
+   "row": {
+    "litellm_provider": "exa_ai",
+    "mode": "search",
+    "tiered_pricing": [
+     {
+      "input_cost_per_query": 0.005,
+      "max_results_range": [
+       0,
+       25
+      ]
+     },
+     {
+      "input_cost_per_query": 0.025,
+      "max_results_range": [
+       26,
+       100
+      ]
+     }
+    ]
+   },
+   "provider": "exa_ai",
+   "queries": 2,
+   "max_results": 26,
+   "expected": {
+    "prompt": 0.05,
+    "completion": 0.0,
+    "total": 0.05
+   }
+  },
+  {
+   "kind": "search",
+   "name": "tiered_past_every_tier",
+   "row_key": "exa_ai/search",
+   "row": {
+    "litellm_provider": "exa_ai",
+    "mode": "search",
+    "tiered_pricing": [
+     {
+      "input_cost_per_query": 0.005,
+      "max_results_range": [
+       0,
+       25
+      ]
+     },
+     {
+      "input_cost_per_query": 0.025,
+      "max_results_range": [
+       26,
+       100
+      ]
+     }
+    ]
+   },
+   "provider": "exa_ai",
+   "queries": 1,
+   "max_results": 5000,
+   "expected": {
+    "prompt": 0.025,
+    "completion": 0.0,
+    "total": 0.025
+   }
+  },
+  {
+   "kind": "search",
+   "name": "tiered_zero_results",
+   "row_key": "exa_ai/search",
+   "row": {
+    "litellm_provider": "exa_ai",
+    "mode": "search",
+    "tiered_pricing": [
+     {
+      "input_cost_per_query": 0.005,
+      "max_results_range": [
+       0,
+       25
+      ]
+     },
+     {
+      "input_cost_per_query": 0.025,
+      "max_results_range": [
+       26,
+       100
+      ]
+     }
+    ]
+   },
+   "provider": "exa_ai",
+   "queries": 1,
+   "max_results": 0,
+   "expected": {
+    "prompt": 0.005,
+    "completion": 0.0,
+    "total": 0.005
+   }
+  },
+  {
+   "kind": "rerank",
+   "name": "search_units",
+   "row_key": "rerank-english-v3.0",
+   "row": {
+    "input_cost_per_query": 0.002,
+    "input_cost_per_token": 0.0,
+    "litellm_provider": "cohere",
+    "max_input_tokens": 4096,
+    "max_output_tokens": 4096,
+    "mode": "rerank",
+    "output_cost_per_token": 0.0
+   },
+   "provider": "cohere",
+   "billed_units": {
+    "search_units": 3
+   },
+   "expected": {
+    "prompt": 0.006,
+    "completion": 0.0,
+    "total": 0.006
+   }
+  },
+  {
+   "kind": "rerank",
+   "name": "search_units_and_tokens",
+   "row_key": "rerank-english-v3.0",
+   "row": {
+    "input_cost_per_query": 0.002,
+    "input_cost_per_token": 0.0,
+    "litellm_provider": "cohere",
+    "max_input_tokens": 4096,
+    "max_output_tokens": 4096,
+    "mode": "rerank",
+    "output_cost_per_token": 0.0
+   },
+   "provider": "cohere",
+   "billed_units": {
+    "search_units": 2,
+    "input_tokens": 900
+   },
+   "expected": {
+    "prompt": 0.004,
+    "completion": 0.0,
+    "total": 0.004
+   }
+  },
+  {
+   "kind": "rerank",
+   "name": "no_billed_units",
+   "row_key": "rerank-english-v3.0",
+   "row": {
+    "input_cost_per_query": 0.002,
+    "input_cost_per_token": 0.0,
+    "litellm_provider": "cohere",
+    "max_input_tokens": 4096,
+    "max_output_tokens": 4096,
+    "mode": "rerank",
+    "output_cost_per_token": 0.0
+   },
+   "provider": "cohere",
+   "billed_units": null,
+   "expected": {
+    "prompt": 0.0,
+    "completion": 0.0,
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "rerank",
+   "name": "empty_billed_units",
+   "row_key": "rerank-english-v3.0",
+   "row": {
+    "input_cost_per_query": 0.002,
+    "input_cost_per_token": 0.0,
+    "litellm_provider": "cohere",
+    "max_input_tokens": 4096,
+    "max_output_tokens": 4096,
+    "mode": "rerank",
+    "output_cost_per_token": 0.0
+   },
+   "provider": "cohere",
+   "billed_units": {},
+   "expected": {
+    "prompt": 0.0,
+    "completion": 0.0,
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "speech",
+   "name": "characters",
+   "row_key": "tts-1",
+   "row": {
+    "deprecation_date": "2027-01-06",
+    "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
+    "successor_model": "gpt-realtime-2.1-mini",
+    "input_cost_per_character": 1.5e-05,
+    "litellm_provider": "openai",
+    "mode": "audio_speech",
+    "source": "https://developers.openai.com/api/docs/pricing",
+    "supported_endpoints": [
+     "/v1/audio/speech"
+    ]
+   },
+   "provider": "openai",
+   "prompt_characters": 1234,
+   "expected": {
+    "prompt": 0.018510000000000002,
+    "completion": 0,
+    "total": 0.018510000000000002
+   }
+  },
+  {
+   "kind": "speech",
+   "name": "no_characters",
+   "row_key": "tts-1",
+   "row": {
+    "deprecation_date": "2027-01-06",
+    "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
+    "successor_model": "gpt-realtime-2.1-mini",
+    "input_cost_per_character": 1.5e-05,
+    "litellm_provider": "openai",
+    "mode": "audio_speech",
+    "source": "https://developers.openai.com/api/docs/pricing",
+    "supported_endpoints": [
+     "/v1/audio/speech"
+    ]
+   },
+   "provider": "openai",
+   "prompt_characters": 0,
+   "expected": {
+    "prompt": 0.0,
+    "completion": 0,
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "transcription",
+   "name": "input_seconds",
+   "row_key": "azure/gpt-realtime-whisper-2026-05-06",
+   "row": {
+    "successor_model": "azure/gpt-live-transcribe",
+    "deprecation_date": "2027-11-09",
+    "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
+    "input_cost_per_second": 0.0002833333333333333,
+    "litellm_provider": "azure",
+    "mode": "audio_transcription",
+    "provider_specific_entry": {
+     "realtime_ga_only": 1
+    },
+    "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/gpt-realtime-whisper",
+    "supported_endpoints": [
+     "/v1/realtime",
+     "/v1/realtime/transcription_sessions"
+    ],
+    "supported_modalities": [
+     "audio"
+    ],
+    "supported_output_modalities": [
+     "text"
+    ],
+    "max_input_tokens": 32000,
+    "max_output_tokens": 4096
+   },
+   "provider": "azure",
+   "seconds": 61.25,
+   "expected": {
+    "prompt": 0.017354166666666664,
+    "completion": 0.0,
+    "total": 0.017354166666666664
+   }
+  },
+  {
+   "kind": "transcription",
+   "name": "output_seconds",
+   "row_key": "soniox/stt-async-v4",
+   "row": {
+    "litellm_provider": "soniox",
+    "max_output_tokens": 8000,
+    "max_input_tokens": 8000,
+    "input_cost_per_second": 0.0,
+    "output_cost_per_second": 2.77778e-05,
+    "mode": "audio_transcription",
+    "source": "https://soniox.com/pricing",
+    "supported_endpoints": [
+     "/v1/audio/transcriptions"
+    ],
+    "deprecation_date": "2026-06-30",
+    "deprecation_source": "https://docs.soniox.com/stt/models",
+    "successor_model": "soniox/stt-async-v5"
+   },
+   "provider": "soniox",
+   "seconds": 12.5,
+   "expected": {
+    "prompt": 0.0,
+    "completion": 0.0003472225,
+    "total": 0.0003472225
+   }
+  },
+  {
+   "kind": "transcription",
+   "name": "no_duration",
+   "row_key": "azure/gpt-realtime-whisper-2026-05-06",
+   "row": {
+    "successor_model": "azure/gpt-live-transcribe",
+    "deprecation_date": "2027-11-09",
+    "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
+    "input_cost_per_second": 0.0002833333333333333,
+    "litellm_provider": "azure",
+    "mode": "audio_transcription",
+    "provider_specific_entry": {
+     "realtime_ga_only": 1
+    },
+    "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/gpt-realtime-whisper",
+    "supported_endpoints": [
+     "/v1/realtime",
+     "/v1/realtime/transcription_sessions"
+    ],
+    "supported_modalities": [
+     "audio"
+    ],
+    "supported_output_modalities": [
+     "text"
+    ],
+    "max_input_tokens": 32000,
+    "max_output_tokens": 4096
+   },
+   "provider": "azure",
+   "seconds": 0.0,
+   "expected": {
+    "prompt": 0.0,
+    "completion": 0.0,
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "video",
+   "name": "per_video_second",
+   "row_key": "openai/sora-2",
+   "row": {
+    "deprecation_date": "2026-09-24",
+    "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
+    "litellm_provider": "openai",
+    "mode": "video_generation",
+    "output_cost_per_video_per_second": 0.1,
+    "source": "https://platform.openai.com/docs/api-reference/videos",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ]
+   },
+   "provider": "openai",
+   "usage": {
+    "duration_seconds": 8
+   },
+   "expected": {
+    "total": 0.8
+   }
+  },
+  {
+   "kind": "video",
+   "name": "per_video_second_three_videos",
+   "row_key": "openai/sora-2",
+   "row": {
+    "deprecation_date": "2026-09-24",
+    "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
+    "litellm_provider": "openai",
+    "mode": "video_generation",
+    "output_cost_per_video_per_second": 0.1,
+    "source": "https://platform.openai.com/docs/api-reference/videos",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ]
+   },
+   "provider": "openai",
+   "usage": {
+    "duration_seconds": 4,
+    "video_count": 3
+   },
+   "expected": {
+    "total": 1.2000000000000002
+   }
+  },
+  {
+   "kind": "video",
+   "name": "flat_per_video",
+   "row_key": "fal_ai/fal-ai/auto-caption",
+   "row": {
+    "litellm_provider": "fal_ai",
+    "mode": "video_generation",
+    "output_cost_per_video": 0.1,
+    "source": "https://fal.ai/models/fal-ai/auto-caption",
+    "supported_endpoints": [
+     "/v1/videos"
+    ],
+    "supported_modalities": [
+     "text",
+     "video"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ]
+   },
+   "provider": "fal_ai",
+   "usage": {
+    "duration_seconds": 5
+   },
+   "expected": {
+    "total": 0.1
+   }
+  },
+  {
+   "kind": "video",
+   "name": "flat_per_video_two_videos",
+   "row_key": "fal_ai/fal-ai/auto-caption",
+   "row": {
+    "litellm_provider": "fal_ai",
+    "mode": "video_generation",
+    "output_cost_per_video": 0.1,
+    "source": "https://fal.ai/models/fal-ai/auto-caption",
+    "supported_endpoints": [
+     "/v1/videos"
+    ],
+    "supported_modalities": [
+     "text",
+     "video"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ]
+   },
+   "provider": "fal_ai",
+   "usage": {
+    "duration_seconds": 5,
+    "video_count": 2
+   },
+   "expected": {
+    "total": 0.2
+   }
+  },
+  {
+   "kind": "video",
+   "name": "per_output_second",
+   "row_key": "dashscope/wan3.0-video",
+   "row": {
+    "litellm_provider": "dashscope",
+    "mode": "video_generation",
+    "source": "https://www.alibabacloud.com/help/en/model-studio/wan3-0-video",
+    "output_cost_per_second": 0.165025,
+    "output_cost_per_second_480p": 0.041256,
+    "output_cost_per_second_720p": 0.082513,
+    "output_cost_per_second_1080p": 0.165025,
+    "supported_modalities": [
+     "text",
+     "image",
+     "video",
+     "audio"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ],
+    "supported_endpoints": [
+     "/v1/videos"
+    ],
+    "provider_specific_entry": {
+     "dashscope_video_reference_input": "first_frame"
+    },
+    "metadata": {
+     "comment": "Wan 3.0 all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier."
+    }
+   },
+   "provider": "dashscope",
+   "usage": {
+    "duration_seconds": 6
+   },
+   "expected": {
+    "total": 0.9901500000000001
+   }
+  },
+  {
+   "kind": "video",
+   "name": "no_duration",
+   "row_key": "dashscope/wan3.0-video",
+   "row": {
+    "litellm_provider": "dashscope",
+    "mode": "video_generation",
+    "source": "https://www.alibabacloud.com/help/en/model-studio/wan3-0-video",
+    "output_cost_per_second": 0.165025,
+    "output_cost_per_second_480p": 0.041256,
+    "output_cost_per_second_720p": 0.082513,
+    "output_cost_per_second_1080p": 0.165025,
+    "supported_modalities": [
+     "text",
+     "image",
+     "video",
+     "audio"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ],
+    "supported_endpoints": [
+     "/v1/videos"
+    ],
+    "provider_specific_entry": {
+     "dashscope_video_reference_input": "first_frame"
+    },
+    "metadata": {
+     "comment": "Wan 3.0 all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier."
+    }
+   },
+   "provider": "dashscope",
+   "usage": {},
+   "expected": {
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "video",
+   "name": "provider_reported_cost",
+   "row_key": "dashscope/wan3.0-video",
+   "row": {
+    "litellm_provider": "dashscope",
+    "mode": "video_generation",
+    "source": "https://www.alibabacloud.com/help/en/model-studio/wan3-0-video",
+    "output_cost_per_second": 0.165025,
+    "output_cost_per_second_480p": 0.041256,
+    "output_cost_per_second_720p": 0.082513,
+    "output_cost_per_second_1080p": 0.165025,
+    "supported_modalities": [
+     "text",
+     "image",
+     "video",
+     "audio"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ],
+    "supported_endpoints": [
+     "/v1/videos"
+    ],
+    "provider_specific_entry": {
+     "dashscope_video_reference_input": "first_frame"
+    },
+    "metadata": {
+     "comment": "Wan 3.0 all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier."
+    }
+   },
+   "provider": "dashscope",
+   "usage": {
+    "duration_seconds": 6,
+    "provider_reported_cost_usd": 0.75
+   },
+   "expected": {
+    "total": 0.75
+   }
+  },
+  {
+   "kind": "video",
+   "name": "resolution_rate",
+   "row_key": "dashscope/wan3.0-video",
+   "row": {
+    "litellm_provider": "dashscope",
+    "mode": "video_generation",
+    "source": "https://www.alibabacloud.com/help/en/model-studio/wan3-0-video",
+    "output_cost_per_second": 0.165025,
+    "output_cost_per_second_480p": 0.041256,
+    "output_cost_per_second_720p": 0.082513,
+    "output_cost_per_second_1080p": 0.165025,
+    "supported_modalities": [
+     "text",
+     "image",
+     "video",
+     "audio"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ],
+    "supported_endpoints": [
+     "/v1/videos"
+    ],
+    "provider_specific_entry": {
+     "dashscope_video_reference_input": "first_frame"
+    },
+    "metadata": {
+     "comment": "Wan 3.0 all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier."
+    }
+   },
+   "provider": "dashscope",
+   "usage": {
+    "duration_seconds": 5,
+    "video_resolution": "480P"
+   },
+   "expected": {
+    "total": 0.20628000000000002
+   }
+  },
+  {
+   "kind": "video",
+   "name": "unlisted_resolution",
+   "row_key": "dashscope/wan3.0-video",
+   "row": {
+    "litellm_provider": "dashscope",
+    "mode": "video_generation",
+    "source": "https://www.alibabacloud.com/help/en/model-studio/wan3-0-video",
+    "output_cost_per_second": 0.165025,
+    "output_cost_per_second_480p": 0.041256,
+    "output_cost_per_second_720p": 0.082513,
+    "output_cost_per_second_1080p": 0.165025,
+    "supported_modalities": [
+     "text",
+     "image",
+     "video",
+     "audio"
+    ],
+    "supported_output_modalities": [
+     "video"
+    ],
+    "supported_endpoints": [
+     "/v1/videos"
+    ],
+    "provider_specific_entry": {
+     "dashscope_video_reference_input": "first_frame"
+    },
+    "metadata": {
+     "comment": "Wan 3.0 all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier."
+    }
+   },
+   "provider": "dashscope",
+   "usage": {
+    "duration_seconds": 5,
+    "video_resolution": "17p"
+   },
+   "expected": {
+    "total": 0.825125
+   }
+  },
+  {
+   "kind": "image",
+   "name": "pixels_default_size",
+   "row_key": "azure/hd/1024-x-1024/dall-e-3",
+   "row": {
+    "input_cost_per_pixel": 8.39233e-08,
+    "litellm_provider": "azure",
+    "mode": "image_generation",
+    "output_cost_per_token": 0.0,
+    "source": "https://azure.microsoft.com/en-us/pricing/details/azure-openai/"
+   },
+   "provider": "azure",
+   "n": null,
+   "size": null,
+   "expected": {
+    "total": 0.0879999582208
+   }
+  },
+  {
+   "kind": "image",
+   "name": "pixels_two_images",
+   "row_key": "azure/hd/1024-x-1024/dall-e-3",
+   "row": {
+    "input_cost_per_pixel": 8.39233e-08,
+    "litellm_provider": "azure",
+    "mode": "image_generation",
+    "output_cost_per_token": 0.0,
+    "source": "https://azure.microsoft.com/en-us/pricing/details/azure-openai/"
+   },
+   "provider": "azure",
+   "n": 2,
+   "size": "1024x1024",
+   "expected": {
+    "total": 0.1759999164416
+   }
+  },
+  {
+   "kind": "image",
+   "name": "output_image",
+   "row_key": "1024-x-1024/50-steps/stability.stable-diffusion-xl-v1",
+   "row": {
+    "litellm_provider": "bedrock",
+    "max_input_tokens": 77,
+    "mode": "image_generation",
+    "output_cost_per_image": 0.04
+   },
+   "provider": "bedrock",
+   "n": 1,
+   "size": null,
+   "expected": {
+    "total": 0.04
+   }
+  },
+  {
+   "kind": "image",
+   "name": "output_image_four",
+   "row_key": "1024-x-1024/50-steps/stability.stable-diffusion-xl-v1",
+   "row": {
+    "litellm_provider": "bedrock",
+    "max_input_tokens": 77,
+    "mode": "image_generation",
+    "output_cost_per_image": 0.04
+   },
+   "provider": "bedrock",
+   "n": 4,
+   "size": "512x512",
+   "expected": {
+    "total": 0.16
+   }
+  },
+  {
+   "kind": "guardrail",
+   "name": "one_unit",
+   "row_key": "bedrock/guardrails",
+   "row": {
+    "guardrail_cost_per_unit": {
+     "automatedReasoningPolicyUnits": 0.00017,
+     "contentPolicyImageUnits": 0.00075,
+     "contentPolicyUnits": 0.00015,
+     "contextualGroundingPolicyUnits": 0.0001,
+     "sensitiveInformationPolicyFreeUnits": 0.0,
+     "sensitiveInformationPolicyUnits": 0.0001,
+     "topicPolicyUnits": 0.00015,
+     "wordPolicyUnits": 0.0
+    },
+    "litellm_provider": "bedrock",
+    "mode": "guardrail",
+    "source": "https://aws.amazon.com/bedrock/pricing/"
+   },
+   "usage_units": [
+    [
+     "automatedReasoningPolicyUnits",
+     7
+    ]
+   ],
+   "expected": {
+    "total": 0.00119
+   }
+  },
+  {
+   "kind": "guardrail",
+   "name": "every_unit",
+   "row_key": "bedrock/guardrails",
+   "row": {
+    "guardrail_cost_per_unit": {
+     "automatedReasoningPolicyUnits": 0.00017,
+     "contentPolicyImageUnits": 0.00075,
+     "contentPolicyUnits": 0.00015,
+     "contextualGroundingPolicyUnits": 0.0001,
+     "sensitiveInformationPolicyFreeUnits": 0.0,
+     "sensitiveInformationPolicyUnits": 0.0001,
+     "topicPolicyUnits": 0.00015,
+     "wordPolicyUnits": 0.0
+    },
+    "litellm_provider": "bedrock",
+    "mode": "guardrail",
+    "source": "https://aws.amazon.com/bedrock/pricing/"
+   },
+   "usage_units": [
+    [
+     "automatedReasoningPolicyUnits",
+     2
+    ],
+    [
+     "contentPolicyImageUnits",
+     3
+    ],
+    [
+     "contentPolicyUnits",
+     4
+    ],
+    [
+     "contextualGroundingPolicyUnits",
+     5
+    ],
+    [
+     "sensitiveInformationPolicyFreeUnits",
+     6
+    ],
+    [
+     "sensitiveInformationPolicyUnits",
+     7
+    ],
+    [
+     "topicPolicyUnits",
+     8
+    ],
+    [
+     "wordPolicyUnits",
+     9
+    ]
+   ],
+   "expected": {
+    "total": 0.00559
+   }
+  },
+  {
+   "kind": "guardrail",
+   "name": "unpriced_unit",
+   "row_key": "bedrock/guardrails",
+   "row": {
+    "guardrail_cost_per_unit": {
+     "automatedReasoningPolicyUnits": 0.00017,
+     "contentPolicyImageUnits": 0.00075,
+     "contentPolicyUnits": 0.00015,
+     "contextualGroundingPolicyUnits": 0.0001,
+     "sensitiveInformationPolicyFreeUnits": 0.0,
+     "sensitiveInformationPolicyUnits": 0.0001,
+     "topicPolicyUnits": 0.00015,
+     "wordPolicyUnits": 0.0
+    },
+    "litellm_provider": "bedrock",
+    "mode": "guardrail",
+    "source": "https://aws.amazon.com/bedrock/pricing/"
+   },
+   "usage_units": [
+    [
+     "automatedReasoningPolicyUnits",
+     3
+    ],
+    [
+     "notARealPolicyUnits",
+     9
+    ]
+   ],
+   "expected": {
+    "total": 0.00051
+   }
+  },
+  {
+   "kind": "guardrail",
+   "name": "no_usage",
+   "row_key": "bedrock/guardrails",
+   "row": {
+    "guardrail_cost_per_unit": {
+     "automatedReasoningPolicyUnits": 0.00017,
+     "contentPolicyImageUnits": 0.00075,
+     "contentPolicyUnits": 0.00015,
+     "contextualGroundingPolicyUnits": 0.0001,
+     "sensitiveInformationPolicyFreeUnits": 0.0,
+     "sensitiveInformationPolicyUnits": 0.0001,
+     "topicPolicyUnits": 0.00015,
+     "wordPolicyUnits": 0.0
+    },
+    "litellm_provider": "bedrock",
+    "mode": "guardrail",
+    "source": "https://aws.amazon.com/bedrock/pricing/"
+   },
+   "usage_units": [],
+   "expected": {
+    "total": 0
+   }
+  },
+  {
+   "kind": "a2a",
+   "name": "nothing_configured",
+   "row_key": null,
+   "row": null,
+   "model_call_details": {
+    "litellm_params": {}
+   },
+   "expected": {
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "a2a",
+   "name": "cost_per_query",
+   "row_key": null,
+   "row": null,
+   "model_call_details": {
+    "litellm_params": {
+     "cost_per_query": 0.015,
+     "input_cost_per_token": 1e-06
+    }
+   },
+   "expected": {
+    "total": 0.015
+   }
+  },
+  {
+   "kind": "a2a",
+   "name": "response_cost_wins",
+   "row_key": null,
+   "row": null,
+   "model_call_details": {
+    "response_cost": 0.42,
+    "litellm_params": {
+     "cost_per_query": 0.015
+    }
+   },
+   "expected": {
+    "total": 0.42
+   }
+  },
+  {
+   "kind": "a2a",
+   "name": "token_rates",
+   "row_key": null,
+   "row": null,
+   "model_call_details": {
+    "litellm_params": {
+     "input_cost_per_token": 3e-06,
+     "output_cost_per_token": 1.5e-05
+    },
+    "usage": {
+     "prompt_tokens": 1234,
+     "completion_tokens": 567
+    }
+   },
+   "expected": {
+    "total": 0.012207
+   }
+  },
+  {
+   "kind": "a2a",
+   "name": "token_rates_without_usage",
+   "row_key": null,
+   "row": null,
+   "model_call_details": {
+    "litellm_params": {
+     "input_cost_per_token": 3e-06,
+     "output_cost_per_token": 1.5e-05
+    }
+   },
+   "expected": {
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "mcp",
+   "name": "tool_price",
+   "row_key": null,
+   "row": null,
+   "model_call_details": {
+    "mcp_tool_call_metadata": {
+     "name": "search",
+     "mcp_server_cost_info": {
+      "default_cost_per_query": 0.002,
+      "tool_name_to_cost_per_query": {
+       "search": 0.01
+      }
+     }
+    }
+   },
+   "expected": {
+    "total": 0.01
+   }
+  },
+  {
+   "kind": "mcp",
+   "name": "default_price",
+   "row_key": null,
+   "row": null,
+   "model_call_details": {
+    "mcp_tool_call_metadata": {
+     "name": "fetch",
+     "mcp_server_cost_info": {
+      "default_cost_per_query": 0.002,
+      "tool_name_to_cost_per_query": {
+       "search": 0.01
+      }
+     }
+    }
+   },
+   "expected": {
+    "total": 0.002
+   }
+  },
+  {
+   "kind": "mcp",
+   "name": "no_cost_info",
+   "row_key": null,
+   "row": null,
+   "model_call_details": {
+    "mcp_tool_call_metadata": {
+     "name": "fetch"
+    }
+   },
+   "expected": {
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "mcp",
+   "name": "response_cost_wins",
+   "row_key": null,
+   "row": null,
+   "model_call_details": {
+    "response_cost": 0.3,
+    "mcp_tool_call_metadata": {
+     "name": "search",
+     "mcp_server_cost_info": {
+      "default_cost_per_query": 0.002,
+      "tool_name_to_cost_per_query": {
+       "search": 0.01
+      }
+     }
+    }
+   },
+   "expected": {
+    "total": 0.3
+   }
+  }
+ ]
+}

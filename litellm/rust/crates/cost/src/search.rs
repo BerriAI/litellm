@@ -72,13 +72,12 @@ fn tier(prices: &Prices, max_results: u64) -> Option<Meter> {
         .copied()
         .filter(|over| over.get() < max_results)
         .max();
-    let first_tier_reached =
-        max_results >= 1 && prices.iter().any(|(price, _)| price.meter == QUERY);
+    let has_first_tier = prices.iter().any(|(price, _)| price.meter == QUERY);
     match reached {
         Some(over) => Some(Meter::Input(InputUnit::Query {
             over_results: Some(over),
         })),
-        None if first_tier_reached => None,
+        None if has_first_tier => None,
         None => Some(Meter::Input(InputUnit::Query {
             over_results: Some(highest),
         })),
@@ -143,7 +142,7 @@ mod tests {
     #[case::top_of_the_first_tier(Some(25), 0.005)]
     #[case::second_tier(Some(26), 0.025)]
     #[case::past_every_tier_bills_the_last(Some(500), 0.125)]
-    #[case::below_every_tier_bills_the_last(Some(0), 0.125)]
+    #[case::no_results_is_the_first_tier(Some(0), 0.005)]
     fn tiered_rows_bill_the_tier_max_results_picks(
         #[case] max_results: Option<u64>,
         #[case] expected: f64,

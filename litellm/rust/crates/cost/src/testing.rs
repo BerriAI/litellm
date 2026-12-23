@@ -268,9 +268,40 @@ pub(crate) fn fixture_row(row: &serde_json::Value) -> TestRow {
         .filter_map(|(key, value)| Some((fixture_price(key)?, value.as_f64()?)))
         .map(|((meter, tier, band), rate)| (meter, tier, band, rate))
         .collect();
-    let tiers = fields
+    let result_tiers = |tier: &serde_json::Value| {
+        let from = tier.get("max_results_range")?.get(0)?.as_u64()?;
+        Some((
+            Meter::Input(InputUnit::Query {
+                over_results: std::num::NonZeroU64::new(from.saturating_sub(1)),
+            }),
+            ServiceTier::Standard,
+            BASE,
+            tier["input_cost_per_query"].as_f64()?,
+        ))
+    };
+    let written_tiers = fields
         .get("tiered_pricing")
-        .and_then(serde_json::Value::as_array)
+        .and_then(serde_json::Value::as_array);
+    let guardrail_units = fields
+        .get("guardrail_cost_per_unit")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(unit, rate)| {
+            Some((
+                Meter::Guardrail(crate::price::GuardrailUnit::new(unit)),
+                ServiceTier::Standard,
+                BASE,
+                rate.as_f64()?,
+            ))
+        });
+    let listed: Vec<(Meter, ServiceTier, Band, f64)> = listed
+        .into_iter()
+        .chain(written_tiers.into_iter().flatten().filter_map(result_tiers))
+        .chain(guardrail_units)
+        .collect();
+    let tiers = written_tiers
+        .filter(|tiers| tiers.iter().all(|tier| tier.get("range").is_some()))
         .map(|tiers| {
             let bands = std::iter::once(BASE).chain(
                 tiers
@@ -344,7 +375,23 @@ fn fixture_price(key: &str) -> Option<(Meter, ServiceTier, Band)> {
     .into_iter()
     .find_map(|(suffix, floor)| Some((key.strip_suffix(suffix)?, over(floor))))
     .unwrap_or((key, BASE));
+    if let Some(resolution) = key.strip_prefix("output_cost_per_second_") {
+        let meter = Meter::Output(OutputUnit::Second(crate::price::Resolution::new(
+            resolution,
+        )));
+        return Some((meter, tier, band));
+    }
     let meter = match key {
+        "ocr_cost_per_page" => Meter::Feature(crate::price::Feature::OcrPage),
+        "ocr_cost_per_credit" => Meter::Feature(crate::price::Feature::OcrCredit),
+        "annotation_cost_per_page" => Meter::Feature(crate::price::Feature::AnnotationPage),
+        "input_cost_per_query" => Meter::Input(InputUnit::Query { over_results: None }),
+        "input_cost_per_character" => Meter::Input(InputUnit::Character),
+        "input_cost_per_second" => Meter::Input(InputUnit::Second),
+        "output_cost_per_second" => Meter::Output(OutputUnit::Second(None)),
+        "output_cost_per_video" => Meter::Output(OutputUnit::Video),
+        "output_cost_per_video_per_second" => Meter::Output(OutputUnit::VideoSecond),
+        "input_cost_per_pixel" => Meter::Input(InputUnit::Pixel),
         "input_cost_per_token" => Meter::TEXT_INPUT,
         "output_cost_per_token" => Meter::TEXT_OUTPUT,
         "output_cost_per_reasoning_token" => Meter::REASONING,
