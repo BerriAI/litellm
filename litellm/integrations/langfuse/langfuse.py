@@ -16,7 +16,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import MAX_LANGFUSE_INITIALIZED_CLIENTS
+from litellm.constants import MAX_LANGFUSE_INITIALIZED_CLIENTS, SENT_SESSION_ID_METADATA_KEY
 from litellm.integrations.langfuse.langfuse_mock_client import (
     create_mock_langfuse_client,
     should_use_langfuse_mock,
@@ -64,7 +64,9 @@ else:
     LangfuseTracing = Any
 
 
-_DENIED_STEERING_KEYS: Final = frozenset({"headers", "endpoint", "caching_groups", "previous_models"})
+_DENIED_STEERING_KEYS: Final = frozenset(
+    {"headers", "endpoint", "caching_groups", "previous_models", SENT_SESSION_ID_METADATA_KEY}
+)
 _NO_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
 _REDACTED_PROXY_HEADERS: Final[frozenset[str]] = frozenset({"authorization", "cookie", "referer"})
 _REQUEST_MESSAGES: Final = TypeAdapter(object)

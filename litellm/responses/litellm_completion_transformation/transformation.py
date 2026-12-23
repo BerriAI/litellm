@@ -40,6 +40,7 @@ from litellm.constants import (
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     REDACTED_BY_LITELLM,
     REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER,
+    SENT_SESSION_ID_METADATA_KEY,
 )
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.exceptions import BadRequestError, UnknownPreviousResponseError, UnresolvablePreviousResponseError
@@ -89,6 +90,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     message_field,
     parts_of,
 )
+from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.litellm_core_utils.tool_fields import (
     BridgedTool,
     DeferredTopLevelTool,
@@ -1488,7 +1490,12 @@ def _redacted_history_error(
 
 def _chain_session_metadata(chain_session: object, request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
     key: Final = "litellm_metadata" if request_kwargs.get("litellm_metadata") else "metadata"
-    return _with_metadata(key, {CALLER_SESSION_ID_METADATA_KEY: chain_session}, request_kwargs)
+    sent_session: Final = get_sent_session_id(request_kwargs) or ""
+    return _with_metadata(
+        key,
+        {CALLER_SESSION_ID_METADATA_KEY: chain_session, SENT_SESSION_ID_METADATA_KEY: sent_session},
+        request_kwargs,
+    )
 
 
 def previous_response_ids_metadata(

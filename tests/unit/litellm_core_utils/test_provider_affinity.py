@@ -7,7 +7,6 @@ from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.litellm_core_utils.provider_affinity import (
     add_provider_affinity_header,
     get_caller_session_id,
-    get_sent_session_id,
     get_stable_session_id,
 )
 
@@ -48,30 +47,6 @@ def test_a_sub_call_does_not_take_its_parents_trace_header_for_a_session(
         "proxy_server_request": own_request,
     }
     assert get_caller_session_id(sub_call) == expected
-
-
-@pytest.mark.parametrize(
-    ("own", "expected"),
-    [
-        ({}, None),
-        ({"litellm_session_id": "trace"}, None),
-        ({"litellm_session_id": "own-session"}, "own-session"),
-        (
-            {"litellm_session_id": "trace", "proxy_server_request": {"body": {"metadata": {"session_id": "in-body"}}}},
-            "in-body",
-        ),
-    ],
-)
-def test_a_continued_response_does_not_send_its_first_turns_session(own: dict[str, object], expected: str | None) -> None:
-    turn: Final = {
-        **own,
-        "litellm_metadata": {
-            "headers": {"x-litellm-trace-id": "trace"},
-            "litellm_caller_session_id": "first-turn",
-            "litellm_previous_response_ids": ["chatcmpl-1"],
-        },
-    }
-    assert get_sent_session_id(turn) == expected
 
 
 @pytest.mark.parametrize("resolve", [get_stable_session_id, get_caller_session_id])

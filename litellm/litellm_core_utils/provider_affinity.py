@@ -4,7 +4,7 @@ from typing import Final
 
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
-    PREVIOUS_RESPONSE_IDS_METADATA_KEY,
+    SENT_SESSION_ID_METADATA_KEY,
     SESSION_ID_FROM_TRACE_ID_PARAM_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
@@ -152,19 +152,19 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
 
 def get_sent_session_id(litellm_params: Mapping[str, object]) -> str | None:
     """The session id the caller sent with this request, never the one a continued response takes from its first turn."""
-    continues_response: Final = any(
-        _get_value(metadata, PREVIOUS_RESPONSE_IDS_METADATA_KEY) is not None
-        for metadata in _metadata_values(litellm_params)
+    metadata_values: Final = _metadata_values(litellm_params)
+    kept: Final = next(
+        (
+            sent
+            for metadata in metadata_values
+            if (sent := _get_value(metadata, SENT_SESSION_ID_METADATA_KEY)) is not None
+        ),
+        None,
     )
-    own_metadata: Final = {
-        key: {name: value for name, value in metadata.items() if name != CALLER_SESSION_ID_METADATA_KEY}
-        for key in ("metadata", "litellm_metadata")
-        if continues_response and (metadata := as_str_mapping(litellm_params.get(key))) is not None
-    }
-    own_params: Final = {**litellm_params, **own_metadata}
-    header_sessions: Final = (_header(metadata, "x-litellm-session-id") for metadata in _metadata_values(own_params))
-    body: Final = _get_value(litellm_params.get("proxy_server_request"), "body") if continues_response else None
-    return get_caller_session_id(own_params) or next(filter(None, header_sessions), None) or get_caller_session_id(body)
+    if isinstance(kept, str):
+        return kept or None
+    header_sessions: Final = (_header(metadata, "x-litellm-session-id") for metadata in metadata_values)
+    return get_caller_session_id(litellm_params) or next(filter(None, header_sessions), None)
 
 
 ANTHROPIC_MESSAGES_PROTOCOL_HEADERS: Final = frozenset({"anthropic-beta", "anthropic-version"})
