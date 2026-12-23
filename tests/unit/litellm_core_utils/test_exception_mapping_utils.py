@@ -4849,6 +4849,7 @@ def test_a_non_object_value_in_an_object_only_field_answers_400_naming_it(
 
     assert raised.value.status_code == 400
     assert f"Invalid type for '{named}': expected an object, got str" in raised.value.message
+    assert raised.value.param == named
 
 
 @pytest.mark.parametrize("thinking", [None, True], ids=["unset-thinking", "flag-thinking"])

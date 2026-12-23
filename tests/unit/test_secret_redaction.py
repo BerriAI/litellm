@@ -231,6 +231,11 @@ def test_diagnostic_redaction_policy_matches_across_backends(monkeypatch: pytest
         pytest.param("cannot read ./var/lib/x and ../tmp/y", "cannot read REDACTED and REDACTED", id="relative_redacted"),
         pytest.param("loaded file:///tmp/model.bin", "loaded file://REDACTED", id="file_url_path_redacted"),
         pytest.param(
+            "model hosted_vllm//mnt/models/llama-3 failed", "model hosted_vllm/REDACTED failed", id="double_slash_path"
+        ),
+        pytest.param("socket unix:///var/run/engine.sock", "socket unix://REDACTED", id="empty_host_url_path"),
+        pytest.param("db sqlite:////tmp/cache.db", "db sqlite:///REDACTED", id="absolute_sqlite_path"),
+        pytest.param(
             "image https://example.com/app/tmp/cat.png returned 404",
             "image https://example.com/app/tmp/cat.png returned 404",
             id="url_path_with_system_folder_kept",
@@ -460,6 +465,30 @@ def test_redact_string_stays_sub_quadratic_on_a_long_adversarial_url():
     growth: Final = _redaction_cost(16 * 1024) / _redaction_cost(4 * 1024)
 
     assert growth < 11.0, f"cost grew {growth:.1f}x for 4x the URL length"
+
+
+def _internal_redaction_cost(text_bytes: int) -> float:
+    text: Final = "=/a" * (text_bytes // 3)
+
+    def once() -> float:
+        started = time.perf_counter()
+        redact_internal_details(text)
+        return time.perf_counter() - started
+
+    return min(once() for _ in range(3))
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_client_redaction_stays_sub_quadratic_on_many_short_path_pieces(
+    monkeypatch: pytest.MonkeyPatch, native: bool
+) -> None:
+    """Client errors echo caller text, so a long run of short slash-separated pieces must
+    not make path redaction rescan the rest of the text from every slash."""
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    growth: Final = _internal_redaction_cost(16 * 1024) / _internal_redaction_cost(4 * 1024)
+
+    assert growth < 11.0, f"cost grew {growth:.1f}x for 4x the text length"
 
 
 def test_redact_string_catches_minimum_length_virtual_key():

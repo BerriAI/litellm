@@ -3051,8 +3051,12 @@ def malformed_request_field_error(
     culprit: Final = next(((path, value) for path, value in _non_object_values(request) if value is error.obj), None)
     if culprit is None:
         return None
+    message: Final = invalid_type_message(*culprit, expected="an object")
     return BadRequestError(
-        message=invalid_type_message(*culprit, expected="an object"), model=model, llm_provider=custom_llm_provider
+        message=message,
+        model=model,
+        llm_provider=custom_llm_provider,
+        body={"message": message, "type": "invalid_request_error", "param": culprit[0]},
     )
 
 

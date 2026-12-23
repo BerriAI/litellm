@@ -7,6 +7,9 @@ from typing import Final
 
 import openai
 
+from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
 from litellm.types.llms.openai import ResponsesAPIRequestParams
 
 _RESPONSES_REQUEST_FIELDS: Final = (
@@ -28,6 +31,9 @@ _RESPONSES_FIELD_BY_BRIDGED_FIELD: Final[Mapping[str, str]] = MappingProxyType(
 _FIELDS_ONLY_THE_BRIDGE_SENDS: Final = frozenset({"stream_options"})
 _PARAM_PATH_SEPARATOR: Final = re.compile(r"[.\[]")
 _FIRST_MESSAGE: Final = re.compile(r"messages\.?\[0\]")
+_BRIDGED_SCHEMA_PARAM: Final = "response_format.json_schema.schema"
+_RESPONSES_SCHEMA_PARAM: Final = "text.format.schema"
+_NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 def responses_error_param(
@@ -58,6 +64,29 @@ def _message_field(chat_completion_param: str, request: Mapping[str, object]) ->
     return "input"
 
 
+def _text_format_schema(request: Mapping[str, object]) -> object:
+    text: Final = as_str_mapping(request.get("text")) or _NO_FIELDS
+    text_format: Final = as_str_mapping(text.get("format")) or _NO_FIELDS
+    return text_format.get("schema", _NO_FIELDS)
+
+
+def _schema_error_named_as_a_responses_field(
+    error: openai.APIError, request: Mapping[str, object]
+) -> BadRequestError | None:
+    if not isinstance(error, BadRequestError) or error.param != _BRIDGED_SCHEMA_PARAM:
+        return None
+    schema: Final = _text_format_schema(request)
+    if isinstance(schema, Mapping):
+        return None
+    message: Final = invalid_type_message(_RESPONSES_SCHEMA_PARAM, schema, expected="an object")
+    return BadRequestError(
+        message=message,
+        model=error.model,
+        llm_provider=error.llm_provider,
+        body={"message": message, "type": "invalid_request_error", "param": _RESPONSES_SCHEMA_PARAM},
+    )
+
+
 @contextmanager
 def error_param_named_as_a_responses_field(
     caller_kwargs: Iterable[str], request: Mapping[str, object]
@@ -66,5 +95,8 @@ def error_param_named_as_a_responses_field(
     try:
         yield
     except openai.APIError as error:
+        schema_error: Final = _schema_error_named_as_a_responses_field(error, request)
+        if schema_error is not None:
+            raise schema_error from error
         error.param = responses_error_param(error.param, caller_fields, request)
         raise
