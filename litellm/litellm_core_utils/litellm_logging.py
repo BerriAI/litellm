@@ -9140,6 +9140,10 @@ def request_model_access_groups_from_litellm_params(litellm_params: Mapping[str,
     return ()
 
 
+def _set_prices_only(model_info: ModelInfo) -> ModelInfo:
+    return cast(ModelInfo, {key: value for key, value in model_info.items() if value is not None})
+
+
 class StandardLoggingPayloadSetup:
     @staticmethod
     def cleanup_timestamps(
@@ -9463,7 +9467,9 @@ class StandardLoggingPayloadSetup:
             router_model_id, custom_pricing, custom_llm_provider
         )
         if model_cost_name is not None and priced_model_info is not None:
-            return StandardLoggingModelInformation(model_map_key=model_cost_name, model_map_value=priced_model_info)
+            return StandardLoggingModelInformation(
+                model_map_key=model_cost_name, model_map_value=_set_prices_only(priced_model_info)
+            )
         if model_cost_name is None:
             model_cost_information = StandardLoggingModelInformation(model_map_key="", model_map_value=None)
         else:
@@ -9476,7 +9482,7 @@ class StandardLoggingPayloadSetup:
                 )
                 model_cost_information = StandardLoggingModelInformation(
                     model_map_key=model_cost_name,
-                    model_map_value=_model_cost_information,
+                    model_map_value=_set_prices_only(_model_cost_information),
                 )
             except Exception:
                 verbose_logger.debug(  # keep in debug otherwise it will trigger on every call
