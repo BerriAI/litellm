@@ -2320,9 +2320,11 @@ class RustCore(
 
     async def aapply(self, changes: ChangeSet) -> ApplyResult:
         """``apply``, then the model info refresh, which needs I/O."""
-        result: Final = self.apply(dataclasses.replace(changes, refresh_model_info=False, refresh_client=None))
+        result: Final = self.apply(
+            dataclasses.replace(changes, refresh_model_info=False, refresh_model_ids=None, refresh_client=None)
+        )
         if changes.refresh_model_info:
-            await self._hosted.arefresh_model_info(changes.refresh_client)
+            await self._hosted.arefresh_model_info(changes.refresh_client, changes.refresh_model_ids)
         return result
 
     def _apply_settings(self, assign: Mapping[str, object], update: SettingsUpdate) -> None:

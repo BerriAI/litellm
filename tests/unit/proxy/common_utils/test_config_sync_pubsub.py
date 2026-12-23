@@ -1186,16 +1186,16 @@ async def test_proxy_config_subscriber_applies_published_model_ids_from_the_db(
     router.registry.return_value.deployments.return_value = ["deployment"]
     installed: List[object] = []
 
-    def install(db_models: object) -> int:
+    def install(db_models: object) -> tuple[str, ...]:
         installed.append(db_models)
-        return 0
+        return ()
 
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(proxy_server, "llm_model_list", None)
     monkeypatch.setattr(proxy_server.proxy_config, "get_credentials", AsyncMock())
-    monkeypatch.setattr(proxy_server.proxy_config, "_add_deployment", install)
+    monkeypatch.setattr(proxy_server.proxy_config, "_upsert_db_models", install)
     cache = _FakeRedisCache(_ScriptedPubSubRedisClient([_QueuePubSub()]))
     config = ProxyConfig()
 
@@ -1258,9 +1258,7 @@ async def test_proxy_config_shutdown_survives_a_failing_subscriber_stop() -> Non
     assert config.config_sync_subscriber is None
 
 
-_RUST_GATEWAY_FIXTURE: Final = (
-    Path(__file__).parents[4] / "litellm/rust/crates/redis-store/fixtures/config_change.json"
-)
+_RUST_GATEWAY_FIXTURE: Final = Path(__file__).parents[4] / "litellm/rust/crates/redis-store/fixtures/config_change.json"
 
 
 def _rust_gateway_fixture() -> dict:

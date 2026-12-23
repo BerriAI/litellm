@@ -444,6 +444,8 @@ class _RegistryHost(Protocol):
 
     def _core_has_model_id(self, candidate_id: str) -> bool: ...
 
+    def _core_serves(self, deployment: "Deployment") -> bool: ...
+
     def _core_get_model_info(self, id: str) -> "UntypedEntry | None": ...
 
     def _core_get_deployment_model_info(self, model_id: str, model_name: str) -> "ModelMapInfo | None": ...
@@ -630,6 +632,10 @@ class RouterRegistry:
     def has_deployment(self, id: str) -> bool:
         """Whether a deployment has this id (was ``has_model_id``)."""
         return self._router._core_has_model_id(id)
+
+    def serves(self, deployment: "Deployment") -> bool:
+        """Whether the router already holds exactly this deployment, so an upsert of it changes nothing."""
+        return self._router._core_serves(deployment)
 
     def deployment_dict(
         self, id: str
@@ -1706,7 +1712,8 @@ class ChangeSet:
     - ``upsert``: add or replace deployments (``upsert_deployment``)
     - ``delete``: remove deployments by id (``delete_deployment``)
     - ``redis_cache``: point the routing state at a new Redis cache (``update_redis_cache``)
-    - ``refresh_model_info``: re-read discovered model info (``arefresh_model_info``; ``aapply`` only)
+    - ``refresh_model_info``: re-read discovered model info (``arefresh_model_info``; ``aapply`` only),
+      only for the deployments in ``refresh_model_ids`` when that is set
     """
 
     assign: Mapping[str, object] = field(default_factory=dict)
@@ -1715,6 +1722,7 @@ class ChangeSet:
     delete: Sequence[str] = ()
     redis_cache: "RedisCache | None" = None
     refresh_model_info: bool = False
+    refresh_model_ids: AbstractSet[str] | None = None
     refresh_client: "AsyncHTTPHandler | None" = None
 
 
@@ -1747,7 +1755,9 @@ class _ChangeHost(Protocol):
 
     def _core_update_redis_cache(self, cache: "RedisCache") -> None: ...
 
-    async def _core_arefresh_model_info(self, client: "AsyncHTTPHandler | None") -> None: ...
+    async def _core_arefresh_model_info(
+        self, client: "AsyncHTTPHandler | None", model_ids: AbstractSet[str] | None = None
+    ) -> None: ...
 
 
 def apply_changes(router: _ChangeHost, changes: ChangeSet) -> ApplyResult:
@@ -1784,7 +1794,7 @@ async def aapply_changes(router: _ChangeHost, changes: ChangeSet) -> ApplyResult
         ),
     )
     if refresh:
-        await router._core_arefresh_model_info(client=changes.refresh_client)
+        await router._core_arefresh_model_info(client=changes.refresh_client, model_ids=changes.refresh_model_ids)
     return result
 
 

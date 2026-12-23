@@ -47,9 +47,7 @@ from litellm.constants import (
 )
 from litellm.cost.shared.model_resolution import provider_base_model_key
 from litellm.litellm_core_utils.core_helpers import (
-    as_object_list,
     as_str_mapping,
-    decoded_json_object,
     require_attributes,
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
@@ -4249,20 +4247,6 @@ async def clear_cache() -> ReconcileOutcome:
         try:
             verbose_proxy_logger.debug("Reconciling DB models, preserving config models")
 
-            # Get current models and filter out DB models
-            current_models: Final = llm_router.registry().all().copy()
-            config_models: Final[list[object]] = []
-            db_model_ids: Final[list[object]] = []
-
-            for model in as_object_list(current_models) or ():
-                deployment = decoded_json_object(model)
-                model_info = decoded_json_object(deployment.get("model_info", {}))
-                if model_info.get("db_model", False):
-                    db_model_ids.append(model_info.get("id"))
-                else:
-                    # This is a config model, preserved by the reconcile below
-                    config_models.append(model)
-
             # Reload only DB models. _add_deployment_locked, not add_deployment: this
             # coroutine already holds DB_RECONCILE_LOCK and asyncio.Lock is not
             # reentrant, so the public wrapper would deadlock against itself.
@@ -4270,9 +4254,6 @@ async def clear_cache() -> ReconcileOutcome:
                 prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
             )
 
-            verbose_proxy_logger.debug(
-                "Reconciled %s DB models, preserved %s config models", len(db_model_ids), len(config_models)
-            )
             return outcome
         except Exception as e:
             verbose_proxy_logger.exception("Failed to clear cache and reload models. Due to error - %s", e)

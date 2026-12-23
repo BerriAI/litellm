@@ -195,6 +195,7 @@ from litellm.proxy.common_utils.callback_utils import (
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401, RUF100  # legacy module exports
     realtime_request_body,
 )
+from litellm.proxy.common_utils.served_db_rows import ServedDbRows, db_row_snapshot, secret_reference
 from litellm.proxy.common_utils.token_count_settings import (
     TOKENIZER_LOAD_MAX_RUNNING,
     TOKENIZER_LOAD_REUSE_SECONDS,
@@ -623,6 +624,7 @@ from litellm.proxy.common_utils.discoverable_model_filter import (
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
+    get_salt_key,
 )
 from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_body_call_id, with_call_id
 from litellm.proxy.common_utils.fips import enforce_fips_mode
@@ -5941,6 +5943,7 @@ class ProxyConfig:
         self.config: Mapping[str, object] = MappingProxyType({})
         self.exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
+        self._served_db_rows: Final = ServedDbRows()
         self._last_semantic_filter_config: object = None
         self._last_websearch_interception_config: dict[str, object] | None = None
         self._last_hashicorp_vault_config: dict[str, object] | None = None
@@ -7959,7 +7962,7 @@ class ProxyConfig:
           went missing. None when no reconcile ran and that set is therefore unknown.
         """
         global user_config_file_path, llm_router
-        combined_id_list: Final = []
+        combined_id_list: Final[list[str]] = []
 
         ## BASE CASES ##
         if llm_router is None:
@@ -7971,9 +7974,9 @@ class ProxyConfig:
 
         ## DB MODELS ##
         for m in db_models:
-            model_info = self.get_model_info_with_id(model=m)
-            if model_info.id is not None:
-                combined_id_list.append(model_info.id)
+            db_model_id = getattr(m, "model_id", None) or self.get_model_info_with_id(model=m).id
+            if db_model_id is not None:
+                combined_id_list.append(db_model_id)
 
         ## CONFIG MODELS ##
         try:
@@ -8013,7 +8016,8 @@ class ProxyConfig:
             frozenset(
                 model_id
                 for model_id in router_model_ids
-                if (deployment := registry.deployment(model_id)) is not None and deployment.model_info.db_model is False
+                if (entry := registry.deployment_dict(model_id)) is not None
+                and entry["model_info"].get("db_model", False) is False
             )
             if model_list is None
             else frozenset()
@@ -8025,23 +8029,23 @@ class ProxyConfig:
                 len(kept_config_ids),
             )
 
+        still_desired_ids: Final = frozenset(combined_id_list) | kept_config_ids
         for model_id in router_model_ids:
-            if model_id not in combined_id_list and model_id not in kept_config_ids:
+            if model_id not in still_desired_ids:
                 llm_router.apply(ChangeSet(delete=[model_id]))
-        return frozenset(combined_id_list) | kept_config_ids
+        self._served_db_rows.keep_only(still_desired_ids)
+        return still_desired_ids
 
     def _resolve_db_litellm_param(self, key: str, value: object) -> object:
-        if not isinstance(value, str):
-            return value
+        decrypted_value: Final = self._decrypt_db_litellm_param(key=key, value=value)
+        reference: Final = secret_reference(key, decrypted_value)
+        return decrypted_value if reference is None else get_secret(reference)
 
-        decrypted_value: Final = decrypt_value_helper(value=value, key=key, return_original_value=True)
-        if (
-            isinstance(decrypted_value, str)
-            and decrypted_value.startswith("os.environ/")
-            and not holds_secret_pointer(key)
-        ):
-            return get_secret(decrypted_value)
-        return decrypted_value
+    @staticmethod
+    def _decrypt_db_litellm_param(key: str, value: object) -> object:
+        return (
+            decrypt_value_helper(value=value, key=key, return_original_value=True) if isinstance(value, str) else value
+        )
 
     def _add_deployment(self, db_models: list) -> int:
         """
@@ -8051,20 +8055,36 @@ class ProxyConfig:
 
         Return - number of deployments added
         """
-        import base64
+        return len(self._upsert_db_models(db_models))
 
+    def _upsert_db_models(self, db_models: Sequence[_ProxyModelRow]) -> tuple[str, ...]:
+        """Add or replace the deployments of the rows that changed, and return their ids. A row
+        read back as it was when the router took it is skipped before it is decrypted."""
         if llm_router is None:
-            return 0
+            return ()
 
-        added_models = 0
+        registry: Final = llm_router.registry()
+        served_rows: Final = self._served_db_rows.for_context((get_salt_key(), premium_user))
+        added_ids: Final[list[str]] = []  # mutable-ok: filled by the loop below
         ## ADD MODEL LOGIC
         with model_cost_registration_batch():
             for m in db_models:
                 _litellm_params = m.litellm_params
                 if isinstance(_litellm_params, dict):
+                    row = db_row_snapshot(m, model_name=m.model_name, litellm_params=_litellm_params)
+                    if served_rows.is_served(row, registry.deployment_dict(row.model_id)):
+                        continue
                     # decrypt values
-                    for k, v in _litellm_params.items():
-                        _litellm_params[k] = self._resolve_db_litellm_param(key=k, value=v)
+                    decrypted_params = {
+                        k: self._decrypt_db_litellm_param(key=k, value=v) for k, v in row.litellm_params.items()
+                    }
+                    secrets = {
+                        k: (reference, get_secret(reference))
+                        for k, v in decrypted_params.items()
+                        if (reference := secret_reference(k, v)) is not None
+                    }
+                    _litellm_params.update(decrypted_params)
+                    _litellm_params.update({k: resolved for k, (_, resolved) in secrets.items()})
                     _litellm_params = LiteLLM_Params.model_validate(_litellm_params)
 
                 else:
@@ -8074,27 +8094,24 @@ class ProxyConfig:
                     continue  # skip to next model
                 _model_info = self.get_model_info_with_id(model=m, db_model=True)  ## 👈 FLAG = True for db_models
 
-                added = llm_router.apply(
-                    ChangeSet(
-                        upsert=[
-                            Deployment(
-                                model_name=m.model_name,
-                                litellm_params=_litellm_params,
-                                model_info=_model_info,
-                            )
-                        ]
-                    )
-                ).upserted[0]
+                deployment = Deployment(
+                    model_name=m.model_name,
+                    litellm_params=_litellm_params,
+                    model_info=_model_info,
+                )
+                added = llm_router.apply(ChangeSet(upsert=[deployment])).upserted[0]
 
                 if added is not None:
-                    added_models += 1
-        return added_models
+                    added_ids.append(str(_model_info.id))
+                if added is not None or registry.serves(deployment):
+                    served_rows.remember(row, tuple(secrets.values()), registry.deployment_dict(row.model_id))
+        return tuple(added_ids)
 
     def add_deployments_and_refresh_model_info(self, db_models: Sequence[_ProxyModelRow]) -> int:
-        added: Final = self._add_deployment(db_models=list(db_models))
-        if added > 0:
-            ProxyStartupEvent.schedule_model_info_refresh()
-        return added
+        added_ids: Final = self._upsert_db_models(db_models=list(db_models))
+        if added_ids:
+            ProxyStartupEvent.schedule_model_info_refresh(model_ids=frozenset(added_ids))
+        return len(added_ids)
 
     def decrypt_model_list_from_db(self, new_models: list) -> list:
         _model_list: Final[list[object]] = []
@@ -11247,18 +11264,18 @@ class ProxyStartupEvent:
     _attach_router_to_prompt_injection_detectors = attach_router_to_prompt_injection_detectors
 
     @staticmethod
-    async def refresh_model_info() -> None:
+    async def refresh_model_info(model_ids: frozenset[str] | None = None) -> None:
         if llm_router is not None:
-            await llm_router.aapply(ChangeSet(refresh_model_info=True))
+            await llm_router.aapply(ChangeSet(refresh_model_info=True, refresh_model_ids=model_ids))
 
     @staticmethod
     def model_info_refresh_disabled() -> bool:
         return general_settings.get("disable_model_info_refresh") is True
 
     @staticmethod
-    def schedule_model_info_refresh() -> None:
+    def schedule_model_info_refresh(model_ids: frozenset[str] | None = None) -> None:
         if not ProxyStartupEvent.model_info_refresh_disabled():
-            asyncio.create_task(ProxyStartupEvent.refresh_model_info())
+            asyncio.create_task(ProxyStartupEvent.refresh_model_info(model_ids))
 
     @staticmethod
     def warn_budget_without_db(max_budget: float | None, prisma_client: PrismaClient | None) -> None:

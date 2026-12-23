@@ -48,6 +48,7 @@ import os
 import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from functools import lru_cache, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast  # noqa: TID251  # entries as a caller wrote them
@@ -209,6 +210,16 @@ _OFF_PEAK_BASE_RATE_FIELDS: Final = (
 # A stored model_list entry: the live dict the router core keeps.
 UntypedEntry: TypeAlias = dict[str, object]
 _TeamIndex: TypeAlias = dict[tuple[str, str], list[int]]
+
+
+def _same_deployment(on_router: Deployment | None, deployment: Deployment) -> bool:
+    return (
+        on_router is not None
+        and deployment.model_name == on_router.model_name
+        and without_model_capability_flags(deployment).litellm_params == on_router.litellm_params
+        and deployment.model_info == on_router.model_info
+    )
+
 
 # How a build's deployments join router-core's registry (`build::Install`).
 BuildInstall: TypeAlias = Literal["replace", "append", "upsert"]
@@ -1118,14 +1129,20 @@ class HostRegistry(HostModelInfo):
             if "model" in params:
                 self._core_deployment_latency_map[str(params["model"])] = 0
 
-    async def arefresh_model_info(self, client: "AsyncHTTPHandler | None") -> None:
+    async def arefresh_model_info(
+        self, client: "AsyncHTTPHandler | None", model_ids: AbstractSet[str] | None = None
+    ) -> None:
         """``_core_arefresh_model_info``: token limits the served OpenAI-compatible deployments
         advertise on their models endpoint, read with a few workers over a snapshot of the list."""
         import asyncio
 
         from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_CONCURRENCY
 
-        deployments: Final = iter(tuple(self._core_model_list))
+        deployments: Final = iter(
+            tuple(self._core_model_list)
+            if model_ids is None
+            else tuple(entry for i in model_ids if (entry := self._core_get_model_info(i)) is not None)
+        )
 
         async def refresh_worker() -> bool:
             changed: Final = [
@@ -1847,22 +1864,23 @@ class HostRegistry(HostModelInfo):
         self._on_change()
         return build.result
 
+    def _core_serves(self, deployment: Deployment) -> bool:
+        return _same_deployment(self._core_get_deployment(model_id=deployment.model_info.id or ""), deployment)
+
     def _core_upsert_deployment(self, deployment: Deployment) -> Deployment | None:
         """Add or replace one deployment (``_upsert_deployment``)."""
         model_id: Final = deployment.model_info.id or ""
         on_router: Final = self._core_get_deployment(model_id=model_id)
-        served: Final = without_model_capability_flags(deployment)
         try:
-            if (
-                on_router is not None
-                and deployment.model_name == on_router.model_name
-                and served.litellm_params == on_router.litellm_params
-                and deployment.model_info == on_router.model_info
-            ):
+            if _same_deployment(on_router, deployment):
                 return None
             discovered: Final = self._live_discovered_model_info(model_id)
             self._install_deployment(deployment, replace_existing=True)
-            if discovered is not None and on_router is not None and _same_backend(on_router, served):
+            if (
+                discovered is not None
+                and on_router is not None
+                and _same_backend(on_router, without_model_capability_flags(deployment))
+            ):
                 self._discovered_model_info_cache.delete_cache(model_id)
                 self._discovered_model_info_cache.set_cache(
                     model_id, dataclasses.replace(discovered, deployment=self._core_get_model_info(model_id))
