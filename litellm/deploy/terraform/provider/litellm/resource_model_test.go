@@ -1710,7 +1710,10 @@ func TestResourceLiteLLMModelReadToleratesNonListAccessGroups(t *testing.T) {
 		"text":            {stored: "ab", want: []interface{}{"a", "b"}},
 		"empty text":      {stored: "", want: []interface{}{}},
 		"object":          {stored: map[string]interface{}{"team-a": true}, want: []interface{}{}},
-		"non-string item": {stored: []interface{}{1}, want: []interface{}{}},
+		"number":          {stored: 5, want: []interface{}{}},
+		"non-string item": {stored: []interface{}{"team-a", 1, 1.5}, want: []interface{}{"team-a", "1", "1.5"}},
+		"constant items":  {stored: []interface{}{true, false, nil}, want: []interface{}{"True", "False", "None"}},
+		"nested items":    {stored: []interface{}{[]string{"n"}, map[string]int{"k": 1}}, want: []interface{}{`["n"]`, `{"k":1}`}},
 		"null":            {stored: nil, want: []interface{}{}},
 		"list":            {stored: []interface{}{"team-a"}, want: []interface{}{"team-a"}},
 	}

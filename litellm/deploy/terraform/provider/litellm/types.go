@@ -1,6 +1,7 @@
 package litellm
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -164,20 +165,45 @@ type ModelInfo struct {
 
 type modelAccessGroups []string
 
+// UnmarshalJSON reads the groups the proxy derives from the stored value: a list's items as text, or a text's characters.
 func (g *modelAccessGroups) UnmarshalJSON(data []byte) error {
+	*g = nil
 	var text string
 	if err := json.Unmarshal(data, &text); err == nil {
-		// Match the groups the proxy derives from a text value.
 		*g = strings.Split(text, "")
 		return nil
 	}
-	var groups []string
-	if err := json.Unmarshal(data, &groups); err != nil {
-		*g = nil
+	var items []json.RawMessage
+	if err := json.Unmarshal(data, &items); err != nil {
 		return nil
 	}
-	*g = groups
+	for _, item := range items {
+		group, err := accessGroupText(item)
+		if err != nil {
+			return err
+		}
+		*g = append(*g, group)
+	}
 	return nil
+}
+
+func accessGroupText(item json.RawMessage) (string, error) {
+	switch string(item) {
+	case "null":
+		return "None", nil
+	case "true":
+		return "True", nil
+	case "false":
+		return "False", nil
+	}
+	if item[0] == '"' {
+		var text string
+		err := json.Unmarshal(item, &text)
+		return text, err
+	}
+	var compact bytes.Buffer
+	err := json.Compact(&compact, item)
+	return compact.String(), err
 }
 
 // Key represents a LiteLLM API key.
