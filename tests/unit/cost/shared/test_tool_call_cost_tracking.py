@@ -1295,6 +1295,12 @@ def _cost(model: str, provider: str, server_tool_use: ServerToolUse | None) -> f
             "global.anthropic.claude-sonnet-5-5", "global.anthropic.claude-sonnet-5-5", "bedrock", id="bedrock"
         ),
         pytest.param(
+            "global.anthropic.claude-sonnet-5-5",
+            "global.anthropic.claude-sonnet-5-5",
+            "bedrock_converse",
+            id="bedrock_converse",
+        ),
+        pytest.param(
             "bedrock_mantle/anthropic.claude-opus-5-5", "anthropic.claude-opus-5-5", "bedrock_mantle", id="mantle"
         ),
     ],

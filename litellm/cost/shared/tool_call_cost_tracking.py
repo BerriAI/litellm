@@ -44,7 +44,9 @@ _IMAGE_TOOL_RATE_FIELDS: Final = (
     "output_cost_per_token",
 )
 _IMAGE_TOOL_RATE_SECTIONS: Final = ("litellm_params", "model_info")
-_REPORTS_ZERO_WEB_SEARCHES: Final = frozenset({LlmProviders.BEDROCK.value, LlmProviders.BEDROCK_MANTLE.value})
+_REPORTS_ZERO_WEB_SEARCHES: Final = frozenset(
+    {LlmProviders.BEDROCK.value, "bedrock_converse", LlmProviders.BEDROCK_MANTLE.value}
+)
 
 
 def _first_set(values: Iterable[object]) -> object:
