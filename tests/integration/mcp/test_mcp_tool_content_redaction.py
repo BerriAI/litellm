@@ -40,6 +40,7 @@ ASK_FOR_REDACTION: Final = {"x-litellm-enable-message-redaction": "true"}
 SPEND_ROWS: Final = 'SELECT to_jsonb(log) AS log FROM "LiteLLM_SpendLogs" log WHERE api_key = %s AND call_type = %s'
 INDEXED_TOOLS: Final = 'SELECT tool_name FROM "LiteLLM_SpendLogToolIndex" WHERE request_id = %s'
 CONTENT_FIELDS: Final = frozenset({"arguments", "result"})
+INTERNAL_FLAG: Final = {"keep_mcp_tool_arguments": True}
 
 
 def _answer(params: Mapping[str, object]) -> Mapping[str, object]:
@@ -162,6 +163,13 @@ def _config(root: Path, akto_url: str, *, redact: bool, ledger: bool) -> Path:
     return path
 
 
+def _callback_settings(**callback_vars: JsonValue) -> dict[str, JsonValue]:
+    """Key or team metadata that saves callback_vars for a failure callback."""
+    return {
+        "logging": [{"callback_name": "langfuse", "callback_type": "failure", "callback_vars": callback_vars}],
+    }
+
+
 def _object(value: JsonValue) -> dict[str, JsonValue]:
     parsed: Final = json.loads(value) if isinstance(value, str) else value
     assert isinstance(parsed, dict), value
@@ -185,9 +193,35 @@ class Rig:
     server_id: str
     redacts_every_log: bool
 
-    def call(self, entry: EntryPoint, marker: str, *, fail: bool, headers: Mapping[str, str]) -> Logged:
+    def _key(self, key_redacts: bool | None) -> str:
+        """A key for the server, which sets message logging itself unless key_redacts is None."""
+        return self.scenario.key(
+            object_permission={"mcp_servers": [self.server_id]},
+            metadata={}
+            if key_redacts is None
+            else _callback_settings(turn_off_message_logging=str(key_redacts).lower()),
+        )
+
+    def _key_asking_for_the_internal_flag(self, *, on_the_team: bool) -> str:
+        servers: Final = {"mcp_servers": [self.server_id]}
+        asks: Final = {**_callback_settings(keep_mcp_tool_arguments="true"), **INTERNAL_FLAG}
+        if not on_the_team:
+            return self.scenario.key(object_permission=servers, metadata=asks)
+        return self.scenario.key(
+            object_permission=servers, team_id=self.scenario.team(object_permission=servers, metadata=asks)
+        )
+
+    def call(
+        self,
+        entry: EntryPoint,
+        marker: str,
+        *,
+        fail: bool,
+        headers: Mapping[str, str] = {},
+        key_redacts: bool | None = None,
+    ) -> Logged:
         """Makes one tool call, checks the server, the guardrail and the caller got its content, returns its logs."""
-        key: Final = self.scenario.key(object_permission={"mcp_servers": [self.server_id]})
+        key: Final = self._key(key_redacts)
         arguments: Final = {"note": marker, "fail": fail}
         self.peer.drain()
         self.akto.drain()
@@ -204,28 +238,52 @@ class Rig:
         assert any(marker in str(scan["requestPayload"]) and reply in str(scan["responsePayload"]) for scan in scans)
         return self._logs(key)
 
-    def call_from_a_model(self, marker: str, *, key_redacts: bool) -> Logged:
-        """Has a model call the tool through /v1/responses with a key that sets message logging itself."""
-        key: Final = self.scenario.key(
-            object_permission={"mcp_servers": [self.server_id]},
-            metadata={
-                "logging": [
-                    {
-                        "callback_name": "langfuse",
-                        "callback_type": "failure",
-                        "callback_vars": {"turn_off_message_logging": str(key_redacts).lower()},
-                    }
-                ]
+    def call_asking_for_the_internal_flag(self, marker: str, *, on_the_team: bool, from_a_model: bool) -> Logged:
+        """Makes a call that fails, asking for the flag with everything a caller controls, its saved settings too."""
+        key: Final = self._key_asking_for_the_internal_flag(on_the_team=on_the_team)
+        body: Final = {**INTERNAL_FLAG, "metadata": INTERNAL_FLAG, "standard_callback_dynamic_params": INTERNAL_FLAG}
+        headers: Final = dict.fromkeys(("keep_mcp_tool_arguments", "x-litellm-keep-mcp-tool-arguments"), "true")
+        if from_a_model:
+            return self._run_for_a_model(
+                key,
+                marker,
+                "/v1/responses",
+                "openai/responses/gpt-4o-mini",
+                _model_that_calls,
+                {"input": "look it up", **body},
+                headers=headers,
+                fail=True,
+            )
+        self.sink.drain()
+        response: Final = self.proxy.client.post(
+            "/mcp-rest/tools/call",
+            headers={"Authorization": f"Bearer {key}", **headers},
+            json={
+                "server_id": self.server_id,
+                "name": f"{self.alias}-lookup",
+                "arguments": {"note": marker, "fail": True},
+                **body,
             },
         )
+        assert marker in response.text, response.text
+        return self._logs(key)
+
+    def call_from_a_model(self, marker: str, *, fail: bool, key_redacts: bool) -> Logged:
+        """Has a model call the tool through /v1/responses with a key that sets message logging itself."""
         return self._run_for_a_model(
-            key, marker, "/v1/responses", "openai/responses/gpt-4o-mini", _model_that_calls, {"input": "look it up"}
+            self._key(key_redacts),
+            marker,
+            "/v1/responses",
+            "openai/responses/gpt-4o-mini",
+            _model_that_calls,
+            {"input": "look it up"},
+            fail=fail,
         )
 
     def call_from_a_guarded_chat(self, marker: str) -> Logged:
         """Has a model call the tool through /v1/chat/completions, on a request with a guardrail and the header."""
         return self._run_for_a_model(
-            self.scenario.key(object_permission={"mcp_servers": [self.server_id]}),
+            self._key(None),
             marker,
             "/v1/chat/completions",
             "openai/gpt-4o-mini",
@@ -244,8 +302,9 @@ class Rig:
         body: Mapping[str, object],
         *,
         headers: Mapping[str, str] = {},
+        fail: bool = False,
     ) -> Logged:
-        arguments: Final = {"note": marker, "fail": False}
+        arguments: Final = {"note": marker, "fail": fail}
         with wire_server(script(f"{self.alias}-lookup", arguments)) as provider:
             model: Final = self.scenario.model(model=provider_model, api_base=f"{provider.url}/v1")
             self.peer.drain()
@@ -319,6 +378,11 @@ def rig(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
 
 def _tool_call(metadata: JsonValue) -> dict[str, JsonValue]:
     return _object(_object(metadata)["mcp_tool_call_metadata"])
+
+
+def _stored_arguments(row: Mapping[str, JsonValue]) -> list[JsonValue]:
+    """The arguments in the row's tool call entry and in its stored request body."""
+    return [holder.get("arguments") for holder in (_tool_call(row["metadata"]), _object(row["proxy_server_request"]))]
 
 
 def _logged_arguments(event: Mapping[str, JsonValue]) -> list[JsonValue]:
@@ -410,15 +474,55 @@ def test_a_redaction_header_covers_a_tool_run_for_a_chat_request_with_a_guardrai
     ids=["per_callback-ledger_rows-key_redacts", "global-ledger_rows-key_opts_out"],
     indirect=["rig"],
 )
-def test_a_tool_run_for_a_model_is_logged_the_way_the_key_sets_message_logging(rig: Rig, key_redacts: bool) -> None:
+@pytest.mark.parametrize("fail", [False, True], ids=["success", "tool_error"])
+def test_a_key_decides_whether_a_tool_run_for_a_model_logs_its_arguments_and_never_adds_the_result(
+    rig: Rig, key_redacts: bool, fail: bool
+) -> None:
     marker: Final = "content-" + uuid.uuid4().hex
 
-    logged: Final = rig.call_from_a_model(marker, key_redacts=key_redacts)
+    logged: Final = rig.call_from_a_model(marker, fail=fail, key_redacts=key_redacts)
 
-    assert (marker in json.dumps(logged.row)) is not key_redacts, logged.row
+    arguments: Final = None if key_redacts else {"note": marker, "fail": fail}
+    assert _stored_arguments(logged.row) == [arguments] * 2, logged.row
+    assert f"reply to {marker}" not in json.dumps(logged.row), logged.row
     for name, event in logged.events.items():
-        shown = not key_redacts and name not in REDACTED_PROBES
-        assert (marker in json.dumps(event["tool_call"])) is shown, (name, event)
-        assert (f"reply to {marker}" in json.dumps(event["payload"])) is shown, (name, event)
-        assert shown or marker not in json.dumps(event), (name, event)
-    assert float(str(logged.row["spend"])) == COST, logged.row
+        expected = None if name in REDACTED_PROBES else arguments
+        assert _logged_arguments(event) == [expected] * 3, (name, event)
+        assert f"reply to {marker}" not in json.dumps(event), (name, event)
+    assert float(str(logged.row["spend"])) == (0 if fail else COST), logged.row
+
+
+@pytest.mark.parametrize(
+    ("rig", "key_redacts"),
+    [((False, True), True), ((True, False), False), ((True, True), False)],
+    ids=["per_callback-ledger_rows-key_redacts", "global-legacy_rows-key_opts_out", "global-ledger_rows-key_opts_out"],
+    indirect=["rig"],
+)
+@pytest.mark.parametrize("entry", ("mcp", "rest"))
+def test_a_failed_calls_row_has_its_arguments_only_when_the_key_logs_messages(
+    rig: Rig, entry: EntryPoint, key_redacts: bool
+) -> None:
+    marker: Final = "content-" + uuid.uuid4().hex
+
+    logged: Final = rig.call(entry, marker, fail=True, key_redacts=key_redacts)
+
+    arguments: Final = None if key_redacts else {"note": marker, "fail": True}
+    assert _stored_arguments(logged.row) == [arguments] * 2, logged.row
+
+
+@pytest.mark.parametrize(
+    "rig", [(True, False), (True, True)], ids=["global-legacy_rows", "global-ledger_rows"], indirect=True
+)
+@pytest.mark.parametrize("on_the_team", [False, True], ids=["key", "team"])
+@pytest.mark.parametrize("from_a_model", [False, True], ids=["direct", "run_for_a_model"])
+def test_no_caller_can_set_the_internal_flag_that_keeps_arguments(
+    rig: Rig, on_the_team: bool, from_a_model: bool
+) -> None:
+    marker: Final = "content-" + uuid.uuid4().hex
+
+    logged: Final = rig.call_asking_for_the_internal_flag(marker, on_the_team=on_the_team, from_a_model=from_a_model)
+
+    assert _stored_arguments(logged.row) == [None] * 2, logged.row
+    assert marker not in json.dumps(logged.row), logged.row
+    for name, event in logged.events.items():
+        assert marker not in json.dumps(event), (name, event)

@@ -15,7 +15,6 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypedDict as ExtraItemsTypedDict
 from typing_extensions import Unpack
 
-import litellm
 from litellm._internal_context import nested_tool_call_failure
 from litellm._logging import verbose_logger
 from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG, MCP_ALL_TOOLS_WILDCARD
@@ -32,7 +31,7 @@ from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.redact_messages import (
     REDACTED_MCP_TOOL_ERROR,
-    should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
+    mcp_tool_log_settings,
 )
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.result_conversion import url_elicitation_as_error_result
@@ -1058,12 +1057,7 @@ class LiteLLM_Proxy_MCP_Handler:
         tool_call_id: str | None = None
         rules_obj: Final = Rules()
         logging_safe_headers: Final = logging_safe_mcp_headers(raw_headers)
-        redacts_by_default: Final = litellm.turn_off_message_logging is True
-        request_redacts: Final = (
-            should_redact_message_logging(request_logging_obj.model_call_details)
-            if isinstance(request_logging_obj, LiteLLMLoggingObj)
-            else redacts_by_default
-        )
+        log_settings: Final = mcp_tool_log_settings(request_logging_obj)
         typed_user_api_key_auth: Final[UserAPIKeyAuth | None] = user_api_key_auth
         for tool_call in tool_calls:
             logging_request_data: dict[str, object] = {}
@@ -1133,9 +1127,6 @@ class LiteLLM_Proxy_MCP_Handler:
                         },
                     },
                 }
-                # The default stays unset, an explicit value would outrank the redaction header on the tool's own log
-                if request_redacts is not redacts_by_default:
-                    logging_request_data["turn_off_message_logging"] = request_redacts
                 if litellm_trace_id:
                     logging_request_data["litellm_trace_id"] = litellm_trace_id
                 if request_trace_id:
@@ -1185,6 +1176,7 @@ class LiteLLM_Proxy_MCP_Handler:
                 logging_request_data["arguments"] = parsed_arguments
 
                 if litellm_logging_obj:
+                    litellm_logging_obj.standard_callback_dynamic_params.update(log_settings)  # pyright: ignore[reportCallIssue, reportArgumentType]  # the type leaves the internal flag out
                     try:
                         litellm_logging_obj.pre_call(
                             input=logging_input,
@@ -1549,11 +1541,13 @@ class LiteLLM_Proxy_MCP_Handler:
         if proxy_logging_obj is None or user_api_key_auth is None:
             return
 
+        from litellm.proxy.mcp_server.operations import failed_tool_call_request_data
+
         try:
             traceback_str: Final = traceback.format_exc(limit=MAXIMUM_TRACEBACK_LINES_TO_LOG)
             with nested_tool_call_failure():
                 await proxy_logging_obj.post_call_failure_hook(
-                    request_data=request_data,
+                    request_data=failed_tool_call_request_data(request_data),
                     original_exception=error,
                     user_api_key_dict=user_api_key_auth,
                     route="/responses/mcp/call_tool",

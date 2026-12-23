@@ -26,13 +26,16 @@ from litellm.caching.caching import DualCache
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.redact_messages import KEEP_MCP_TOOL_ARGUMENTS
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 from litellm.proxy.common_utils.state_cache import StateCache
 from litellm._internal_context import reporting_nested_tool_call_failure
 from litellm.proxy.mcp_server import operations as mcp_operations
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 from litellm.proxy.mcp_server.utils import build_synthetic_mcp_request
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -52,7 +55,7 @@ from litellm.responses.mcp.litellm_proxy_mcp_handler import (
     LiteLLM_Proxy_MCP_Handler,
 )
 from litellm.responses.streaming_iterator import drain_logging_tasks
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.mcp import MCPTransport
@@ -1037,6 +1040,7 @@ class _LoggedOutcomes(CustomLogger):
         self.raw_responses: tuple[str, ...] = ()
         self.everything_seen: tuple[str, ...] = ()
         self.hook_data: tuple[str, ...] = ()
+        self.hook_requests: tuple[Mapping[str, object], ...] = ()
 
     def _see_failure(self, kwargs, response_obj) -> None:
         self.raw_responses = (*self.raw_responses, str(kwargs["original_response"]))
@@ -1067,6 +1071,7 @@ class _LoggedOutcomes(CustomLogger):
     ) -> None:
         self.failure_hooks = (*self.failure_hooks, str(original_exception))
         self.hook_data = (*self.hook_data, str(request_data))
+        self.hook_requests = (*self.hook_requests, {**request_data})
 
 
 def _serve_an_in_process_tool(monkeypatch: pytest.MonkeyPatch, handler: Callable[[], Awaitable[str]]) -> str:
@@ -1150,6 +1155,34 @@ _OPTED_OUT: Final = MappingProxyType(
             **_CLIENT_MAY_OPT_OUT,
             "headers": {"litellm-disable-message-redaction": "true"},
         },
+        "nothing, its header opts out next to the client's own metadata": {
+            **_CLIENT_MAY_OPT_OUT,
+            "headers": {"litellm-disable-message-redaction": "true"},
+            "body": {"metadata": {"user_id": "client-user"}},
+        },
+        "nothing, its header opts out of a guarded chat": {
+            **_CLIENT_MAY_OPT_OUT,
+            "headers": {"litellm-disable-message-redaction": "true"},
+            "path": "/v1/chat/completions",
+            "from_a_guardrail": {"litellm_metadata": {"applied_guardrails": ["content-filter"]}},
+        },
+    }
+)
+
+
+_KEEP: Final = {KEEP_MCP_TOOL_ARGUMENTS: True}
+_ASKS_FOR_THE_INTERNAL_FLAG: Final = MappingProxyType(
+    {
+        "a key's callback settings": {
+            "metadata": {"logging": [{"callback_name": "langfuse", "callback_type": "success", "callback_vars": _KEEP}]}
+        },
+        "a team's callback settings": {"team_metadata": {"callback_settings": {"callback_vars": _KEEP}}},
+        "a key's metadata": {"metadata": _KEEP},
+        "a team's metadata": {"team_metadata": _KEEP},
+        "a request body": {"body": {**_KEEP, "metadata": _KEEP, "standard_callback_dynamic_params": _KEEP}},
+        "request headers": {
+            "headers": dict.fromkeys((KEEP_MCP_TOOL_ARGUMENTS, "litellm-keep-mcp-tool-arguments"), "true")
+        },
     }
 )
 
@@ -1158,17 +1191,19 @@ async def _model_request_log(redacted_by: str) -> Logging:
     """The model request's own log, set up as the proxy sets it up for a body, key or team that turns logging off."""
     from litellm.proxy.proxy_server import ProxyConfig
 
-    settings: Final = dict({**_ON_THE_REQUEST, **_OPTED_OUT}.get(redacted_by, {}))
+    settings: Final = dict({**_ON_THE_REQUEST, **_OPTED_OUT, **_ASKS_FOR_THE_INTERNAL_FLAG}.get(redacted_by, {}))
     body: Final = settings.pop("body", {})
     headers: Final = settings.pop("headers", None)
+    path: Final = settings.pop("path", "/v1/responses")
+    from_a_guardrail: Final = settings.pop("from_a_guardrail", {})
     data: Final = await add_litellm_data_to_request(
         data={"model": "gpt-4o-mini", "input": "hi", "litellm_call_id": "model-request", **body},
-        request=build_synthetic_mcp_request(path="/v1/responses", raw_headers=headers, client_ip=None),
+        request=build_synthetic_mcp_request(path=path, raw_headers=headers, client_ip=None),
         user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("tool-caller"), **settings),
         proxy_config=ProxyConfig(),
     )
     request_log, _ = function_setup(
-        original_function="aresponses", rules_obj=Rules(), start_time=datetime.now(), **data
+        original_function="aresponses", rules_obj=Rules(), start_time=datetime.now(), **data, **from_a_guardrail
     )
     return request_log
 
@@ -1323,7 +1358,7 @@ async def test_a_successful_tools_arguments_and_result_are_logged_only_while_the
     monkeypatch: pytest.MonkeyPatch, redacted_by: str
 ) -> None:
     async def tool(note: str) -> str:
-        return f"found {note}"
+        return "private-result"
 
     logged: Final = _LoggedOutcomes()
     monkeypatch.setattr(litellm, "callbacks", [logged])
@@ -1335,17 +1370,179 @@ async def test_a_successful_tools_arguments_and_result_are_logged_only_while_the
         request_logging_obj=await _model_request_log(redacted_by),
     )
 
-    assert result == "found private-note"
+    assert result == "private-result"
     (payload,) = logged.success_payloads
-    assert payload["metadata"]["mcp_tool_call_metadata"]["mcp_server_name"] == "report_api"
-    assert ("private-note" in str(payload)) is redacted_by.startswith("nothing")
-    assert ("private-note" in str(logged.logged_requests)) is redacted_by.startswith("nothing")
+    (request,) = logged.logged_requests
+    tool_call: Final = payload["metadata"]["mcp_tool_call_metadata"]
+    assert tool_call["mcp_server_name"] == "report_api"
+    arguments: Final = {"note": "private-note"} if redacted_by.startswith("nothing") else None
+    assert [part.get("arguments") for part in (tool_call, request["tool_call"], request["request"]["body"])] == [
+        arguments
+    ] * 3
+    # Opting out of the global setting brings back the arguments, the tool's own log still hides the rest
+    assert ("private-result" in str(payload)) is (redacted_by == "nothing")
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("opted_out_by", _OPTED_OUT)
+async def test_a_logger_with_message_logging_off_gets_no_tool_content_from_an_opted_out_request(
+    monkeypatch: pytest.MonkeyPatch, opted_out_by: str
+) -> None:
+    async def tool(note: str) -> str:
+        return "private-result"
+
+    logged: Final = _LoggedOutcomes(turn_off_message_logging=True)
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+
+    await _call_the_tool(
+        _serve_an_in_process_tool(monkeypatch, tool),
+        arguments={"note": "private-note"},
+        request_logging_obj=await _model_request_log(opted_out_by),
+    )
+
+    seen: Final = str((logged.success_payloads, logged.logged_requests))
+    assert "report_api" in seen
+    assert "private-note" not in seen and "private-result" not in seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asked_by", _ASKS_FOR_THE_INTERNAL_FLAG)
+async def test_only_the_gateway_can_keep_a_tools_arguments_in_redacted_logs(
+    monkeypatch: pytest.MonkeyPatch, asked_by: str
+) -> None:
+    async def tool(note: str) -> str:
+        return "private-result"
+
+    logged: Final = _LoggedOutcomes()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    asks: Final = _ASKS_FOR_THE_INTERNAL_FLAG[asked_by]
+    request_log: Final = await _model_request_log(asked_by)
+    request_log.update_environment_variables(
+        model="gpt-4o-mini", user="", optional_params={**asks.get("body", {})}, litellm_params=request_log.litellm_params
+    )
+
+    await _call_the_tool(
+        _serve_an_in_process_tool(monkeypatch, tool),
+        arguments={"note": "private-note"},
+        raw_headers=asks.get("headers"),
+        request_logging_obj=request_log,
+    )
+
+    seen: Final = str((logged.success_payloads, logged.logged_requests))
+    assert "report_api" in seen
+    assert "private-note" not in seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opted_out_by", _OPTED_OUT)
+async def test_result_text_a_guardrail_matched_stays_hidden_from_an_opted_out_requests_logs(
+    monkeypatch: pytest.MonkeyPatch, opted_out_by: str
+) -> None:
+    async def tool(note: str) -> str:
+        return "private-result"
+
+    logged: Final = _LoggedOutcomes()
+    masks_the_result: Final = ContentFilterGuardrail(
+        guardrail_name="masks-results",
+        event_hook=GuardrailEventHooks.post_mcp_call,
+        default_on=True,
+        blocked_words=[BlockedWord(keyword="private-result", action=ContentFilterAction.MASK)],
+    )
+    monkeypatch.setattr(litellm, "callbacks", [logged, masks_the_result])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+
+    answer: Final = await _call_the_tool(
+        _serve_an_in_process_tool(monkeypatch, tool),
+        arguments={"note": "private-note"},
+        request_logging_obj=await _model_request_log(opted_out_by),
+    )
+
+    assert "private-result" not in answer
+    (payload,) = logged.success_payloads
+    assert [entry["guardrail_name"] for entry in payload["guardrail_information"]] == ["masks-results"]
+    assert "private-note" in str(payload) and "private-result" not in str(payload)
+
+
+class _BlocksEveryTool(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="blocks-tools", event_hook=GuardrailEventHooks.pre_mcp_call, default_on=True)
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        raise GuardrailRaisedException(self.guardrail_name, "blocked")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [False, True], ids=["tool error", "guardrail block"])
+@pytest.mark.parametrize("redacted_by", ["nothing", *_OPTED_OUT, "the proxy", *_ON_THE_REQUEST])
+async def test_a_failed_tools_arguments_are_stored_only_while_the_request_logs_messages(
+    monkeypatch: pytest.MonkeyPatch, redacted_by: str, blocked: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    async def tool(note: str) -> str:
+        raise RuntimeError("private-result")
+
+    logged: Final = _LoggedOutcomes()
+    monkeypatch.setattr(litellm, "callbacks", [logged, *([_BlocksEveryTool()] if blocked else [])])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redacted_by in ("the proxy", *_OPTED_OUT))
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+
+    answer: Final = await _call_the_tool(
+        _serve_an_in_process_tool(monkeypatch, tool),
+        arguments={"note": "private-note"},
+        request_logging_obj=await _model_request_log(redacted_by),
+    )
+
+    assert ("after MCP guardrail checks" if blocked else "private-result") in answer
+    (request,) = logged.hook_requests
+    row: Final = get_logging_payload(
+        kwargs={
+            **request,
+            "call_type": CallTypes.call_mcp_tool.value,
+            "litellm_params": {
+                "metadata": request["metadata"],
+                "proxy_server_request": request["proxy_server_request"],
+            },
+        },
+        response_obj=None,
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+    stored: Final = json.loads(row["proxy_server_request"])
+    assert stored["name"] == "list_reports"
+    assert stored.get("arguments") == ({"note": "private-note"} if redacted_by.startswith("nothing") else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redacted_by", ["nothing", *_OPTED_OUT, "the proxy", *_ON_THE_REQUEST])
+async def test_a_failed_tools_arguments_reach_callbacks_only_while_the_request_logs_messages(
+    monkeypatch: pytest.MonkeyPatch, redacted_by: str
+) -> None:
+    async def tool(note: str) -> str:
+        raise RuntimeError("boom")
+
+    logged: Final = _LoggedOutcomes()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redacted_by in ("the proxy", *_OPTED_OUT))
+
+    await _call_the_tool(
+        _serve_an_in_process_tool(monkeypatch, tool),
+        arguments={"note": "private-note"},
+        request_logging_obj=await _model_request_log(redacted_by),
+    )
+
+    arguments: Final = {"note": "private-note"} if redacted_by.startswith("nothing") else None
+    for (payload,) in (logged.failure_payloads, logged.sync_failure_payloads):
+        assert payload["metadata"]["mcp_tool_call_metadata"].get("arguments") == arguments
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redacted_by", ["nothing", "nothing, its key opts out"])
 @pytest.mark.parametrize("header", ["x-litellm-enable-message-redaction", "litellm-enable-message-redaction"])
 async def test_a_redaction_header_on_the_tool_call_applies_when_a_model_request_ran_it(
-    monkeypatch: pytest.MonkeyPatch, header: str
+    monkeypatch: pytest.MonkeyPatch, header: str, redacted_by: str
 ) -> None:
     async def tool(note: str) -> str:
         return f"found {note}"
@@ -1357,7 +1554,7 @@ async def test_a_redaction_header_on_the_tool_call_applies_when_a_model_request_
         _serve_an_in_process_tool(monkeypatch, tool),
         arguments={"note": "private-note"},
         raw_headers={header: "true"},
-        request_logging_obj=await _model_request_log("nothing"),
+        request_logging_obj=await _model_request_log(redacted_by),
     )
 
     assert "private-note" not in str((logged.success_payloads, logged.logged_requests))

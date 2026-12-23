@@ -387,7 +387,11 @@ def _redacted_when_message_logging_is_off(
     """Redaction runs on the body that is about to be stored, after any latest_turn selection."""
     if kwargs is None:
         return request_body
-    from litellm.litellm_core_utils.redact_messages import perform_redaction, should_redact_message_logging
+    from litellm.litellm_core_utils.redact_messages import (
+        keeps_mcp_tool_arguments,
+        perform_redaction,
+        should_redact_message_logging,
+    )
 
     model_call_details: Final = {
         "litellm_params": litellm_params,
@@ -396,7 +400,9 @@ def _redacted_when_message_logging_is_off(
     if not should_redact_message_logging(model_call_details=model_call_details):
         return request_body
     redacted: Final = _convert_mapping_to_json_serializable(without_classifier_audit(request_body))
-    perform_redaction(model_call_details=redacted, result=None, call_type=kwargs.get("call_type"))
+    keeps_arguments: Final = keeps_mcp_tool_arguments(kwargs.get("standard_callback_dynamic_params"))
+    call_type: Final = None if keeps_arguments else kwargs.get("call_type")
+    perform_redaction(model_call_details=redacted, result=None, call_type=call_type)
     return redacted
 
 

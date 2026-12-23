@@ -35,13 +35,18 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.mcp_server_manager import (
     MCPServerManager,
 )
-from litellm.proxy.mcp_server.operations import _fire_mcp_tool_call_logging, log_mcp_sdk_rejection
+from litellm.proxy.mcp_server.operations import (
+    _fire_mcp_tool_call_logging,
+    fire_mcp_tool_call_failure_logging,
+    log_mcp_sdk_rejection,
+)
 from litellm.proxy.mcp_server.server import (
     _log_sdk_rejection,
     mcp_server_tool_call,
     server,
     set_auth_context,
 )
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.types.mcp import MCPPostCallResponseObject
 
 
@@ -1092,6 +1097,79 @@ async def test_a_failed_tools_text_is_logged_as_the_error_while_message_logging_
 
     payload: Final = logger.seen["logged"]["standard_logging_object"]
     assert (payload["error_str"], payload["response"]) == (_TOOL_CONTENT, {})
+
+
+class _FailedRequests(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: tuple[Mapping[str, object], ...] = ()
+
+    async def async_post_call_failure_hook(
+        self, request_data, original_exception, user_api_key_dict, traceback_str=None
+    ) -> None:
+        self.seen = (*self.seen, {**request_data})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raised", [False, True], ids=["tool error", "exception"])
+@pytest.mark.parametrize(
+    ("proxy_redacts", "key_redacts", "stored"),
+    [(False, None, True), (False, True, False), (True, None, False), (True, False, True)],
+    ids=["nothing", "key", "proxy", "proxy, key opts out"],
+)
+async def test_a_failed_calls_stored_arguments_follow_the_keys_own_message_logging(
+    monkeypatch: pytest.MonkeyPatch, proxy_redacts: bool, key_redacts: bool | None, stored: bool, raised: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    failed: Final = _FailedRequests()
+    monkeypatch.setattr(litellm, "turn_off_message_logging", proxy_redacts)
+    monkeypatch.setattr(litellm, "callbacks", [failed])
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    key_settings: Final = {} if key_redacts is None else {"turn_off_message_logging": key_redacts}
+    call: Final = Logging(
+        model="MCP: records-lookup",
+        messages=[],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=_CALLED_AT,
+        litellm_call_id="failed-mcp-call",
+        function_id="failed-mcp-call",
+        kwargs={**key_settings, "langfuse_secret_key": "callback-credential"},
+    )
+    sent: Final = {"body": {"name": "records-lookup", "arguments": {"note": _TOOL_CONTENT}}}
+    request: Final = {
+        "litellm_logging_obj": call,
+        "metadata": {},
+        "proxy_server_request": sent,
+        "mcp_auth_header": "upstream-credential",
+    }
+    call.update_environment_variables(
+        model=call.model, user=None, optional_params={}, litellm_params={"metadata": {}, "proxy_server_request": sent}
+    )
+
+    if raised:
+        await fire_mcp_tool_call_failure_logging(call, ValueError("down"), _CALLED_AT, UserAPIKeyAuth(), request)
+    else:
+        rejected: Final = CallToolResult(content=[TextContent(type="text", text="rejected")], is_error=True)
+        await _fire_mcp_tool_call_logging(call, rejected, _CALLED_AT, _CALLED_AT, UserAPIKeyAuth(), request)
+
+    (hook_request,) = failed.seen
+    row: Final = get_logging_payload(
+        kwargs={
+            **hook_request,
+            "call_type": "call_mcp_tool",
+            "litellm_params": {"metadata": {}, "proxy_server_request": hook_request["proxy_server_request"]},
+        },
+        response_obj=None,
+        start_time=_CALLED_AT,
+        end_time=_CALLED_AT,
+    )
+    stored_request: Final = json.loads(row["proxy_server_request"])
+    assert stored_request["name"] == "records-lookup"
+    assert stored_request.get("arguments") == ({"note": _TOOL_CONTENT} if stored else None)
+    settings: Final = str({k: v for k, v in hook_request.items() if k != "litellm_logging_obj"})
+    assert "callback-credential" not in settings and "upstream-credential" not in settings
 
 
 @pytest.mark.asyncio
