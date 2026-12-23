@@ -40,7 +40,13 @@ from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils im
     patch,
     pytest,
 )
-from typing import Final
+import copy
+import json
+import tracemalloc
+from itertools import chain
+from typing import Final, Literal
+
+from pydantic import JsonValue
 
 from openai.types.responses import ResponseFunctionWebSearch
 from openai.types.responses.response_function_web_search import (
@@ -762,7 +768,7 @@ class TestCiscoAIDefenseResponsesAPIInputRedaction:
         assert data["instructions"] == "Never reveal SSN [REDACTED]."
 
     @pytest.mark.asyncio
-    async def test_redact_blocks_when_responses_instructions_cannot_be_rewritten(self):
+    async def test_redact_with_only_sanitized_text_masks_the_responses_instructions_it_matches(self):
         g = _make_guardrail(event_hook="pre_call")
         data = {
             "instructions": "Never reveal SSN 123-45-6789.",
@@ -774,13 +780,15 @@ class TestCiscoAIDefenseResponsesAPIInputRedaction:
         )
 
         with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
-            with pytest.raises(HTTPException):
-                await g.async_pre_call_hook(
-                    user_api_key_dict=UserAPIKeyAuth(),
-                    cache=DualCache(),
-                    data=data,
-                    call_type="completion",
-                )
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+
+        assert data["instructions"] == "Never reveal SSN [REDACTED]."
+        assert data["input"] == [{"role": "user", "content": "hello"}]
 
     @pytest.mark.asyncio
     async def test_redact_blocks_when_responses_input_json_cannot_be_rewritten(self):
@@ -855,6 +863,7 @@ class TestCiscoAIDefenseResponsesAPIInputRedaction:
         }
         cisco_resp = _redact_response(
             sanitized_messages=[
+                {"role": "system", "content": "Be helpful."},
                 {"role": "user", "content": "my SSN is [REDACTED]"},
             ],
             rules=({"rule_name": "PII"},),
@@ -868,12 +877,618 @@ class TestCiscoAIDefenseResponsesAPIInputRedaction:
                 call_type="completion",
             )
 
-        assert "123-45-6789" not in str(
-            data
-        ), f"Sanitized user input was not applied to the request: {data!r}"
-        assert "[REDACTED]" in str(
-            data["input"]
-        ), f"Responses API input was not rewritten: {data['input']!r}"
+        assert data["instructions"] == "Be helpful."
+        assert data["input"] == [{"role": "user", "content": "my SSN is [REDACTED]"}]
+
+
+_CARD: Final = "4111 1111 1111 1111"
+_CARD_TOKEN: Final = "[CREDIT_CARD_NUMBER]"
+_QUESTION: Final = "What is the status of order 42?"
+_TOOL_ARGUMENTS: Final = '{"order_id": 42}'
+_TOOL_RESULT: Final = f"Billing record: order 42, card {_CARD}, status shipped"
+
+
+def _span(message_index: int, text: str, value: str) -> dict[str, JsonValue]:
+    start: Final = text.index(value)
+    return {
+        "message_index": str(message_index),
+        "type": "PII",
+        "entity_name": "PII_ENTITY_TYPE_CREDIT_CARD_NUMBER",
+        "start_index": str(start),
+        "end_index": str(start + len(value)),
+        "content_part_index": None,
+    }
+
+
+def _mask_response(masked_messages: list[JsonValue], spans: list[JsonValue]) -> Response:
+    return _mock_inspect_response(
+        {
+            "classifications": ["PRIVACY_VIOLATION"],
+            "is_safe": False,
+            "severity": "NONE_SEVERITY",
+            "rules": [
+                {
+                    "rule_name": "PCI",
+                    "entity_types": ["Credit Card Number"],
+                    "classification": "PRIVACY_VIOLATION",
+                }
+            ],
+            "event_id": "evt_mask",
+            "action": "Redact",
+            "detected_pii": spans,
+            "detected_spans": spans,
+            "redacted_content": json.dumps(masked_messages),
+        }
+    )
+
+
+def _sanitized_text_response(sanitized_text: str, spans: list[JsonValue]) -> Response:
+    return _mock_inspect_response(
+        {
+            "is_safe": False,
+            "action": "Redact",
+            "sanitized_text": sanitized_text,
+            "detected_spans": spans,
+        }
+    )
+
+
+def _tool_turn_messages() -> list[dict[str, JsonValue]]:
+    return [
+        {"role": "user", "content": _QUESTION},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_billing",
+                    "type": "function",
+                    "function": {"name": "get_billing_record", "arguments": _TOOL_ARGUMENTS},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_billing", "content": _TOOL_RESULT},
+    ]
+
+
+async def _run_pre_call(
+    guardrail: CiscoAIDefenseGuardrail,
+    data: dict[str, object],
+    cisco_response: Response,
+    call_type: Literal["completion", "anthropic_messages"] = "completion",
+) -> AsyncMock:
+    with _patch_inspection_post(guardrail, AsyncMock(return_value=cisco_response)) as post:
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=DualCache(),
+            data=data,
+            call_type=call_type,
+        )
+    return post
+
+
+class TestCiscoAIDefenseMaskInputMapping:
+
+    @pytest.mark.parametrize(
+        "cisco_response",
+        [
+            _mask_response(
+                [
+                    {"role": "user", "content": _QUESTION},
+                    {"role": "assistant", "content": _TOOL_ARGUMENTS},
+                    {"role": "tool", "content": _TOOL_RESULT.replace(_CARD, _CARD_TOKEN)},
+                ],
+                [_span(2, _TOOL_RESULT, _CARD)],
+            ),
+            _redact_response(
+                sanitized_messages=[
+                    {"role": "user", "content": _QUESTION},
+                    {"role": "assistant", "content": _TOOL_ARGUMENTS},
+                    {"role": "tool", "content": _TOOL_RESULT.replace(_CARD, _CARD_TOKEN)},
+                ]
+            ),
+            _redact_response(sanitized_text=_TOOL_RESULT.replace(_CARD, _CARD_TOKEN)),
+            _sanitized_text_response(_TOOL_RESULT.replace(_CARD, _CARD_TOKEN), [_span(2, _TOOL_RESULT, _CARD)]),
+        ],
+        ids=["redacted_content", "sanitized_messages", "sanitized_text", "sanitized_text_with_span"],
+    )
+    @pytest.mark.asyncio
+    async def test_mask_on_tool_result_keeps_tool_calls_and_question(self, cisco_response):
+        g = _make_guardrail(on_flagged_action="block")
+        data = {"messages": _tool_turn_messages()}
+
+        await _run_pre_call(g, data, cisco_response)
+
+        expected = _tool_turn_messages()
+        expected[2]["content"] = _TOOL_RESULT.replace(_CARD, _CARD_TOKEN)
+        assert data["messages"] == expected
+
+    @pytest.mark.asyncio
+    async def test_mask_on_anthropic_tool_result_block_keeps_other_blocks(self):
+        g = _make_guardrail(on_flagged_action="block")
+        tool_use = {"type": "tool_use", "id": "toolu_billing", "name": "get_billing_record", "input": {"order_id": 42}}
+        follow_up = "Summarize the record without the card."
+        data = {
+            "messages": [
+                {"role": "user", "content": _QUESTION},
+                {"role": "assistant", "content": [tool_use]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_billing", "content": _TOOL_RESULT},
+                        {"type": "text", "text": follow_up},
+                    ],
+                },
+            ]
+        }
+        sent = f"{_TOOL_RESULT} {follow_up}"
+
+        await _run_pre_call(
+            g,
+            data,
+            _mask_response(
+                [
+                    {"role": "user", "content": _QUESTION},
+                    {"role": "user", "content": sent.replace(_CARD, _CARD_TOKEN)},
+                ],
+                [_span(1, sent, _CARD)],
+            ),
+            call_type="anthropic_messages",
+        )
+
+        assert data["messages"][2]["content"] == [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_billing",
+                "content": _TOOL_RESULT.replace(_CARD, _CARD_TOKEN),
+            },
+            {"type": "text", "text": follow_up},
+        ]
+        assert data["messages"][1]["content"] == [tool_use]
+        assert data["messages"][0]["content"] == _QUESTION
+
+    @pytest.mark.asyncio
+    async def test_mask_on_responses_function_call_output_keeps_call_ids(self):
+        g = _make_guardrail(on_flagged_action="block")
+        function_call = {
+            "type": "function_call",
+            "call_id": "call_billing",
+            "name": "get_billing_record",
+            "arguments": _TOOL_ARGUMENTS,
+        }
+        data = {
+            "input": [
+                {"role": "user", "content": _QUESTION},
+                function_call,
+                {"type": "function_call_output", "call_id": "call_billing", "output": _TOOL_RESULT},
+            ]
+        }
+
+        await _run_pre_call(
+            g,
+            data,
+            _mask_response(
+                [
+                    {"role": "user", "content": _QUESTION},
+                    {"role": "user", "content": _TOOL_ARGUMENTS},
+                    {"role": "user", "content": _TOOL_RESULT.replace(_CARD, _CARD_TOKEN)},
+                ],
+                [_span(2, _TOOL_RESULT, _CARD)],
+            ),
+        )
+
+        assert data["input"] == [
+            {"role": "user", "content": _QUESTION},
+            function_call,
+            {
+                "type": "function_call_output",
+                "call_id": "call_billing",
+                "output": _TOOL_RESULT.replace(_CARD, _CARD_TOKEN),
+            },
+        ]
+
+    @pytest.mark.parametrize("offset_type", [str, int], ids=["string_offsets", "integer_offsets"])
+    @pytest.mark.asyncio
+    async def test_mask_skips_detections_that_were_not_masked(self, offset_type):
+        g = _make_guardrail(on_flagged_action="block")
+        email_text = "Reach me at alice@example.com"
+        card_text = f"Charge card {_CARD}"
+        data = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": email_text}, {"type": "text", "text": card_text}],
+                }
+            ]
+        }
+        sent = f"{email_text} {card_text}"
+
+        await _run_pre_call(
+            g,
+            data,
+            _mask_response(
+                [{"role": "user", "content": sent.replace(_CARD, _CARD_TOKEN)}],
+                [
+                    {**span, "start_index": offset_type(span["start_index"]), "end_index": offset_type(span["end_index"])}
+                    for span in (_span(0, sent, "alice@example.com"), _span(0, sent, _CARD))
+                ],
+            ),
+        )
+
+        assert data["messages"][0]["content"] == [
+            {"type": "text", "text": email_text},
+            {"type": "text", "text": card_text.replace(_CARD, _CARD_TOKEN)},
+        ]
+
+    @pytest.mark.parametrize(
+        "cisco_response",
+        [
+            _mask_response(
+                [{"role": "tool", "content": _TOOL_RESULT.replace(_CARD, _CARD_TOKEN)}],
+                [_span(0, _TOOL_RESULT, _CARD)],
+            ),
+            _mask_response(
+                [
+                    {"role": "user", "content": _QUESTION},
+                    {"role": "user", "content": _TOOL_ARGUMENTS},
+                    {"role": "tool", "content": _TOOL_RESULT.replace(_CARD, _CARD_TOKEN)},
+                ],
+                [_span(2, _TOOL_RESULT, _CARD)],
+            ),
+            _mask_response(
+                [
+                    {"role": "user", "content": _QUESTION},
+                    {"role": "assistant", "content": '{"order_id": [REDACTED]}'},
+                    {"role": "tool", "content": _TOOL_RESULT},
+                ],
+                [{**_span(1, _TOOL_ARGUMENTS, "42"), "entity_name": "PII_ENTITY_TYPE_ORDER"}],
+            ),
+            _mock_inspect_response(
+                {"is_safe": False, "action": "Redact", "redacted_content": "not json [CREDIT_CARD_NUMBER]"}
+            ),
+            _sanitized_text_response(
+                _TOOL_RESULT.replace(_CARD, _CARD_TOKEN),
+                [_span(0, _QUESTION, "42"), _span(2, _TOOL_RESULT, _CARD)],
+            ),
+            _mask_response(
+                [
+                    {"role": "user", "content": _QUESTION},
+                    {"role": "assistant", "content": _TOOL_ARGUMENTS},
+                    {"role": "tool", "content": "REDACTED"},
+                ],
+                [_span(2, _TOOL_RESULT, _CARD)],
+            ),
+            _mask_response(
+                [
+                    {"role": "user", "content": _QUESTION},
+                    {"role": "assistant", "content": _TOOL_ARGUMENTS},
+                    {"role": "tool"},
+                ],
+                [_span(2, _TOOL_RESULT, _CARD)],
+            ),
+            _mask_response(
+                [
+                    {"role": "user", "content": _QUESTION},
+                    {"role": "assistant", "content": _TOOL_ARGUMENTS},
+                    {"role": "tool", "content": _TOOL_RESULT.replace(_CARD, _CARD_TOKEN)},
+                ],
+                [_span(0, _QUESTION, "42")],
+            ),
+            _redact_response(sanitized_text="REDACTED"),
+            _redact_response(sanitized_text="Billing record: order [ORDER], CARD [CARD], status [STATUS]"),
+            _redact_response(sanitized_text=f"Totally different text {_CARD_TOKEN}"),
+            _mask_response(
+                [
+                    {"role": "user", "content": _QUESTION},
+                    "assistant",
+                    {"role": "tool", "content": _TOOL_RESULT.replace(_CARD, _CARD_TOKEN)},
+                ],
+                [_span(2, _TOOL_RESULT, _CARD)],
+            ),
+            _mask_response(
+                [
+                    {"role": "user", "content": _QUESTION},
+                    {"content": _TOOL_ARGUMENTS},
+                    {"role": "tool", "content": _TOOL_RESULT.replace(_CARD, _CARD_TOKEN)},
+                ],
+                [_span(2, _TOOL_RESULT, _CARD)],
+            ),
+        ],
+        ids=[
+            "fewer_messages",
+            "role_mismatch",
+            "mask_in_tool_arguments",
+            "redacted_content_not_json",
+            "sanitized_text_with_spans_on_two_messages",
+            "whole_tool_result_replaced",
+            "tool_result_content_left_out",
+            "mask_without_a_span_for_its_message",
+            "sanitized_text_without_mask_tokens",
+            "sanitized_text_changing_text_between_masks",
+            "sanitized_text_matching_no_message",
+            "redacted_content_entry_not_an_object",
+            "redacted_content_entry_without_role",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_mask_that_cannot_map_one_to_one_blocks_and_leaves_request(self, cisco_response):
+        g = _make_guardrail(on_flagged_action="block")
+        data = {"messages": _tool_turn_messages()}
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _run_pre_call(g, data, cisco_response)
+
+        assert exc_info.value.status_code == 400
+        assert data["messages"] == _tool_turn_messages()
+
+    @pytest.mark.asyncio
+    async def test_mask_across_text_parts_without_spans_blocks(self):
+        g = _make_guardrail(on_flagged_action="block")
+        parts = [{"type": "text", "text": "Charge card"}, {"type": "text", "text": _CARD}]
+        data = {"messages": [{"role": "user", "content": parts}]}
+
+        with pytest.raises(HTTPException):
+            await _run_pre_call(
+                g,
+                data,
+                _mask_response([{"role": "user", "content": f"Charge card {_CARD_TOKEN}"}], []),
+            )
+
+        assert data["messages"][0]["content"] == [
+            {"type": "text", "text": "Charge card"},
+            {"type": "text", "text": _CARD},
+        ]
+
+    @pytest.mark.parametrize(
+        "parts,masked,spans",
+        [
+            (
+                ("Charge card", _CARD),
+                f"Charge KARD {_CARD_TOKEN}",
+                [_span(0, f"Charge card {_CARD}", _CARD)],
+            ),
+            (
+                ("Charge card 4111 1111", "1111 1111"),
+                f"Charge card {_CARD_TOKEN}",
+                [_span(0, f"Charge card {_CARD}", _CARD)],
+            ),
+            (
+                ("Charge card", _CARD),
+                f"Charge card {_CARD_TOKEN}",
+                [{**_span(0, f"Charge card {_CARD}", _CARD), "content_part_index": "1"}],
+            ),
+            (
+                ("Charge card", _CARD),
+                f"Charge card {_CARD_TOKEN}",
+                [{**_span(0, f"Charge card {_CARD}", _CARD), "start_index": "-12"}],
+            ),
+            (
+                ("Charge card", _CARD),
+                f"Charge card {_CARD_TOKEN}",
+                [{key: value for key, value in _span(0, f"Charge card {_CARD}", _CARD).items() if key != "end_index"}],
+            ),
+            (
+                ("Charge card", _CARD),
+                f"Charge card {_CARD_TOKEN}",
+                ["not a span"],
+            ),
+            (
+                ("Charge card", f"{_CARD} today"),
+                f"Charge card {_CARD_TOKEN}{_CARD_TOKEN} tomorrow",
+                [
+                    {**_span(0, f"Charge card {_CARD}", _CARD), "start_index": str(start), "end_index": str(end)}
+                    for start, end in ((12, 16), (12, 21), (16, 31), (21, 31))
+                ],
+            ),
+        ],
+        ids=[
+            "masked_text_changes_words_outside_spans",
+            "mask_spans_two_text_parts",
+            "span_for_another_content_part",
+            "span_offset_not_a_number",
+            "span_without_end",
+            "span_not_an_object",
+            "adjacent_masks_with_changed_trailing_text",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_mask_across_text_parts_that_does_not_align_blocks(self, parts, masked, spans):
+        g = _make_guardrail(on_flagged_action="block")
+        content: Final = [{"type": "text", "text": text} for text in parts]
+        data: Final = {"messages": [{"role": "user", "content": copy.deepcopy(content)}]}
+
+        with pytest.raises(HTTPException):
+            await _run_pre_call(g, data, _mask_response([{"role": "user", "content": masked}], spans))
+
+        assert data["messages"][0]["content"] == content
+
+    @pytest.mark.asyncio
+    async def test_sanitized_text_with_several_masks_lands_on_the_message_it_matches(self):
+        g = _make_guardrail(on_flagged_action="block")
+        data: Final = {"messages": _tool_turn_messages()}
+        masked_result: Final = "Billing record: order [ORDER], card [CREDIT_CARD_NUMBER], status shipped"
+
+        await _run_pre_call(g, data, _redact_response(sanitized_text=masked_result))
+
+        expected: Final = _tool_turn_messages()
+        expected[2]["content"] = masked_result
+        assert data["messages"] == expected
+
+    @pytest.mark.asyncio
+    async def test_mask_with_overlapping_detections_masks_the_whole_value(self):
+        g = _make_guardrail(on_flagged_action="block")
+        sent: Final = f"Charge card {_CARD} today"
+        data: Final = {"messages": [{"role": "user", "content": sent}]}
+
+        await _run_pre_call(
+            g,
+            data,
+            _mask_response(
+                [{"role": "user", "content": sent.replace(_CARD, _CARD_TOKEN)}],
+                [_span(0, sent, "4111 1111"), _span(0, sent, _CARD)],
+            ),
+        )
+
+        assert data["messages"] == [{"role": "user", "content": sent.replace(_CARD, _CARD_TOKEN)}]
+
+    @pytest.mark.asyncio
+    async def test_mask_after_a_value_the_request_already_masked_maps_each_card(self):
+        g = _make_guardrail(on_flagged_action="block")
+        second_card: Final = "5500 0000 0000 0004"
+        sent: Final = f"card {_CARD}, old card {_CARD_TOKEN}, new card {second_card}"
+        masked: Final = f"card {_CARD_TOKEN}, old card {_CARD_TOKEN}, new card {_CARD_TOKEN}"
+        data: Final = {"messages": [{"role": "user", "content": sent}]}
+
+        await _run_pre_call(
+            g,
+            data,
+            _mask_response([{"role": "user", "content": masked}], [_span(0, sent, _CARD), _span(0, sent, second_card)]),
+        )
+
+        assert data["messages"] == [{"role": "user", "content": masked}]
+
+    @pytest.mark.asyncio
+    async def test_mask_with_hundreds_of_values_across_text_parts_stays_small(self):
+        g = _make_guardrail(on_flagged_action="block")
+        cards: Final = tuple(f"4111 1111 {index:04d} 1111" for index in range(600))
+        parts: Final = (" ".join(cards[:300]), " ".join(cards[300:]))
+        sent: Final = " ".join(parts)
+        data: Final = {"messages": [{"role": "user", "content": [{"type": "text", "text": text} for text in parts]}]}
+        cisco_response: Final = _mask_response(
+            [{"role": "user", "content": " ".join(_CARD_TOKEN for _ in cards)}],
+            [_span(0, sent, card) for card in cards],
+        )
+
+        tracemalloc.start()
+        try:
+            await _run_pre_call(g, data, cisco_response)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        masked_part: Final = " ".join(_CARD_TOKEN for _ in range(300))
+        assert data["messages"][0]["content"] == [
+            {"type": "text", "text": masked_part},
+            {"type": "text", "text": masked_part},
+        ]
+        assert peak < 10_000_000
+
+    @pytest.mark.timeout(10, func_only=True)
+    @pytest.mark.asyncio
+    async def test_mask_with_hundreds_of_values_that_does_not_line_up_blocks_promptly(self):
+        g = _make_guardrail(on_flagged_action="block")
+        cards: Final = tuple(f"4111 1111 {index:04d} 1111" for index in range(600))
+        sent: Final = "".join(f"{card}\n" for card in cards)
+        data: Final[dict[str, object]] = {"messages": [{"role": "user", "content": sent}]}
+        cisco_response: Final = _mask_response(
+            [{"role": "user", "content": "\n".join(_CARD_TOKEN for _ in cards)}],
+            [_span(0, sent, card) for card in cards],
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _run_pre_call(g, data, cisco_response)
+
+        assert exc_info.value.status_code == 400
+        assert data["messages"] == [{"role": "user", "content": sent}]
+
+    @pytest.mark.timeout(10, func_only=True)
+    @pytest.mark.asyncio
+    async def test_mask_next_to_hundreds_of_values_the_request_already_masked_maps_promptly(self):
+        g = _make_guardrail(on_flagged_action="block")
+        cards: Final = tuple(f"4111 1111 {index:04d} 1111" for index in range(600))
+        tool_result: Final = "".join(f"card {card}\n" for card in cards) + f"card {_CARD_TOKEN}\n" * 600
+        masked_result: Final = f"card {_CARD_TOKEN}\n" * 1200
+        messages: Final = [*_tool_turn_messages()[:2], {"role": "tool", "tool_call_id": "call_billing", "content": tool_result}]
+        data: Final = {"messages": copy.deepcopy(messages)}
+        cisco_response: Final = _mask_response(
+            [
+                {"role": "user", "content": _QUESTION},
+                {"role": "assistant", "content": _TOOL_ARGUMENTS},
+                {"role": "tool", "content": masked_result},
+            ],
+            [_span(2, tool_result, card) for card in cards],
+        )
+
+        await _run_pre_call(g, data, cisco_response)
+
+        assert data["messages"] == [*messages[:2], {**messages[2], "content": masked_result}]
+
+    @pytest.mark.timeout(10, func_only=True)
+    @pytest.mark.asyncio
+    async def test_mask_crafted_to_slow_the_offset_search_blocks_promptly(self):
+        g = _make_guardrail(on_flagged_action="block")
+        cards: Final = tuple(f"4111 1111 {index:04d} 1111" for index in range(1000))
+        brackets: Final = "[x]" * 12000
+        sent: Final = "".join(f"card {card}\n" for card in cards) + f"card {_CARD_TOKEN}\n" * 12000 + f"mail {brackets}\n"
+        data: Final[dict[str, object]] = {"messages": [{"role": "user", "content": sent}]}
+        cisco_response: Final = _mask_response(
+            [{"role": "user", "content": f"card {_CARD_TOKEN}\n" * 13000 + f"mail {_CARD_TOKEN}"}],
+            [_span(0, sent, value) for value in (*cards, brackets)],
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _run_pre_call(g, data, cisco_response)
+
+        assert exc_info.value.status_code == 400
+        assert data["messages"] == [{"role": "user", "content": sent}]
+
+    @pytest.mark.timeout(10, func_only=True)
+    @pytest.mark.asyncio
+    async def test_mask_with_many_tool_results_crafted_to_slow_the_offset_search_blocks_promptly(self):
+        g = _make_guardrail(on_flagged_action="block")
+        card_rows: Final = tuple(
+            tuple(f"4111 1111 {row * 20 + index:04d} 1111" for index in range(20)) for row in range(120)
+        )
+        brackets: Final = "[x]" * 5100
+        results: Final = tuple(
+            "".join(f"{card}\n" for card in cards) + f"{_CARD_TOKEN}\n" * 5100 + f"{brackets}\n" for cards in card_rows
+        )
+        messages: Final = [
+            {"role": "tool", "tool_call_id": f"call_{index}", "content": result} for index, result in enumerate(results)
+        ]
+        data: Final[dict[str, object]] = {"messages": copy.deepcopy(messages)}
+        cisco_response: Final = _mask_response(
+            [{"role": "tool", "content": f"{_CARD_TOKEN}\n" * 5120 + _CARD_TOKEN} for _ in results],
+            list(
+                chain.from_iterable(
+                    (_span(index, results[index], value) for value in (*cards, brackets))
+                    for index, cards in enumerate(card_rows)
+                )
+            ),
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _run_pre_call(g, data, cisco_response)
+
+        assert exc_info.value.status_code == 400
+        assert data["messages"] == messages
+
+    @pytest.mark.parametrize(
+        "on_flagged_action,blocks",
+        [("block", True), ("monitor", False)],
+    )
+    @pytest.mark.asyncio
+    async def test_mask_during_call_falls_back_to_on_flagged_action(self, on_flagged_action, blocks):
+        g = _make_guardrail(event_hook="during_call", on_flagged_action=on_flagged_action)
+        data: Final = {"messages": _tool_turn_messages()}
+        cisco_response: Final = _mask_response(
+            [
+                {"role": "user", "content": _QUESTION},
+                {"role": "assistant", "content": _TOOL_ARGUMENTS},
+                {"role": "tool", "content": _TOOL_RESULT.replace(_CARD, _CARD_TOKEN)},
+            ],
+            [_span(2, _TOOL_RESULT, _CARD)],
+        )
+
+        with _patch_inspection_post(g, AsyncMock(return_value=cisco_response)):
+            if blocks:
+                with pytest.raises(HTTPException) as exc_info:
+                    await g.async_moderation_hook(data=data, user_api_key_dict=UserAPIKeyAuth(), call_type="completion")
+                assert exc_info.value.status_code == 400
+            else:
+                await g.async_moderation_hook(data=data, user_api_key_dict=UserAPIKeyAuth(), call_type="completion")
+
+        assert data["messages"] == _tool_turn_messages()
 
 
 class TestCiscoAIDefenseRedactionEdgeCases:
@@ -1356,6 +1971,50 @@ class TestCiscoAIDefenseRedactionEdgeCases:
 
 
 class TestCiscoAIDefenseEdgeCases:
+
+    @pytest.mark.parametrize(
+        "data,inspected",
+        [
+            (
+                {
+                    "messages": [
+                        "not a message",
+                        {"content": "no role"},
+                        {"role": "user", "content": 42},
+                        {"role": "user", "content": ["bare part", {"type": "text", "text": "hi"}]},
+                    ]
+                },
+                [{"role": "user", "content": "42"}, {"role": "user", "content": "hi"}],
+            ),
+            (
+                {"messages": [{"role": "user", "content": "hi"}], "input": None},
+                [{"role": "user", "content": "hi"}],
+            ),
+            (
+                {"input": {"text": "hi"}},
+                [{"role": "user", "content": "{'text': 'hi'}"}],
+            ),
+            (
+                {"input": [{"role": "user", "content": "hi"}, "stray item"]},
+                [{"role": "user", "content": "hi"}],
+            ),
+        ],
+        ids=["irregular_chat_messages", "null_responses_input", "object_responses_input", "stray_responses_item"],
+    )
+    @pytest.mark.asyncio
+    async def test_pre_call_inspects_only_the_text_of_irregular_request_shapes(self, data, inspected):
+        g = _make_guardrail()
+        post_mock: Final = AsyncMock(return_value=_safe_response())
+
+        with _patch_inspection_post(g, post_mock):
+            await g.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+
+        assert post_mock.call_args.kwargs["json"]["messages"] == inspected
 
     @pytest.mark.asyncio
     async def test_streaming_anthropic_sse_bytes_fails_closed(self):
@@ -1843,23 +2502,21 @@ class TestCiscoAIDefenseToolCallBypass:
         ],
     )
     @pytest.mark.asyncio
-    async def test_redact_clears_request_tool_call_arguments(self, data):
+    async def test_redact_of_request_tool_call_arguments_blocks_instead_of_forwarding(self, data):
         g = _make_guardrail(event_hook="pre_call", on_flagged_action="block")
         cisco_resp = _redact_response(sanitized_text="redacted")
+        original = copy.deepcopy(data)
 
         with _patch_inspection_post(g, AsyncMock(return_value=cisco_resp)):
-            await g.async_pre_call_hook(
-                user_api_key_dict=UserAPIKeyAuth(),
-                cache=DualCache(),
-                data=data,
-                call_type="completion",
-            )
+            with pytest.raises(HTTPException):
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="completion",
+                )
 
-        message = data["messages"][0]
-        if "tool_calls" in message:
-            assert message["tool_calls"][0]["function"]["arguments"] == "{}"
-        if "function_call" in message:
-            assert message["function_call"]["arguments"] == "{}"
+        assert data["messages"] == original["messages"]
 
     @pytest.mark.parametrize(
         "message_kwargs,expected_text_in_scan",
@@ -2795,8 +3452,8 @@ class TestCiscoAIDefenseRedactAction:
         return _mock_inspect_response(body, url=url)
 
     @pytest.mark.asyncio
-    async def test_chat_request_redact_rewrites_last_user_message(self):
-        g = _make_guardrail(name="cisco-chat")
+    async def test_chat_request_redact_with_only_sanitized_text_masks_the_message_it_matches(self):
+        g = _make_guardrail(name="cisco-chat", on_flagged_action="block")
         data = {
             "messages": [
                 {"role": "system", "content": "be helpful"},
@@ -2811,15 +3468,15 @@ class TestCiscoAIDefenseRedactAction:
                 )
             ),
         ):
-            result = await g.async_pre_call_hook(
+            await g.async_pre_call_hook(
                 user_api_key_dict=UserAPIKeyAuth(),
                 cache=DualCache(),
                 data=data,
                 call_type="completion",
             )
-        assert result == data
-        assert data["messages"][1]["content"] == "my email is [REDACTED]", data[
-            "messages"
+        assert data["messages"] == [
+            {"role": "system", "content": "be helpful"},
+            {"role": "user", "content": "my email is [REDACTED]"},
         ]
 
     @pytest.mark.asyncio
