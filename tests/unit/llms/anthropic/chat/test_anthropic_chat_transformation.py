@@ -4,7 +4,7 @@ import json
 import logging
 import sys
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
@@ -7295,7 +7295,9 @@ _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS: Final = (
 )
 
 
-def _system_sent_upstream(module_path: str, class_name: str, billing_text: str) -> list[str]:
+def _system_sent_upstream(
+    module_path: str, class_name: str, billing_text: str, texts_ahead: Sequence[str] = ()
+) -> list[str]:
     """The system texts a host config sends for a billing-prefixed block followed by a real prompt."""
     import importlib
 
@@ -7303,21 +7305,22 @@ def _system_sent_upstream(module_path: str, class_name: str, billing_text: str) 
 
     config: Final = getattr(importlib.import_module(module_path), class_name)()
     billing_block: Final = {"type": "text", "text": billing_text}
+    system_blocks: Final = [
+        *({"type": "text", "text": text} for text in texts_ahead),
+        billing_block,
+        {"type": "text", "text": "real system prompt"},
+    ]
     if hasattr(config, "translate_system_message"):
         return [
             block["text"]
-            for block in config.translate_system_message(
-                messages=[
-                    {"role": "system", "content": [billing_block, {"type": "text", "text": "real system prompt"}]}
-                ]
-            )
+            for block in config.translate_system_message(messages=[{"role": "system", "content": system_blocks}])
         ]
     request: Final = config.transform_anthropic_messages_request(
         model="claude-sonnet-4-5",
         messages=[{"role": "user", "content": "hi"}],
         anthropic_messages_optional_request_params={
             "max_tokens": 16,
-            "system": [billing_block, {"type": "text", "text": "real system prompt"}],
+            "system": system_blocks,
         },
         litellm_params=GenericLiteLLMParams(),
         headers={},
@@ -7345,6 +7348,24 @@ def test_bedrock_invoke_keeps_claude_codes_billing_block(module_path, class_name
 def test_vertex_ai_keeps_billing_blocks_out_of_the_cached_system_prefix(module_path, class_name, billing_text):
     """Vertex AI hashes the block into the prompt cache prefix, so each conversation would rewrite the cache."""
     assert _system_sent_upstream(module_path, class_name, billing_text) == ["real system prompt"]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), (*_BILLING_KEEPING_HOSTS, *_VERTEX_HOSTS))
+@pytest.mark.parametrize("billing_text", (BILLING_HEADER_BLOCK["text"], *_BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS))
+def test_a_billing_prefixed_block_after_the_first_system_block_reaches_the_model(module_path, class_name, billing_text):
+    """Only a block that leads the system prompt is billing metadata. Later text is the caller's instruction."""
+    assert _system_sent_upstream(module_path, class_name, billing_text, texts_ahead=("be terse",)) == [
+        "be terse",
+        billing_text,
+        "real system prompt",
+    ]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _VERTEX_HOSTS)
+def test_vertex_ai_drops_every_billing_block_ahead_of_the_real_system_prompt(module_path, class_name):
+    assert _system_sent_upstream(
+        module_path, class_name, "x-anthropic-billing-header: private", texts_ahead=(BILLING_HEADER_BLOCK["text"],)
+    ) == ["real system prompt"]
 
 
 def test_namespace_tool_flat_nested_tools_are_extracted():
