@@ -1112,7 +1112,7 @@ async def test_each_endpoint_awaits_only_its_router_method(
         ("/v1/responses", {"input": "run it"}, "aresponses", CallTypes.aresponses),
     ],
 )
-async def test_rows_of_two_keys_sending_one_session_id_get_separate_code_interpreter_sandboxes(
+async def test_rows_sending_one_session_id_share_a_code_interpreter_sandbox_per_key_and_never_across_keys(
     endpoint: BatchEndpoint, body: Mapping[str, object], method: str, call_type: CallTypes
 ) -> None:
     row: Final = {
@@ -1137,10 +1137,10 @@ async def test_rows_of_two_keys_sending_one_session_id_get_separate_code_interpr
         return hooked[_SANDBOX_KEY]
 
     key_a: Final = await sandbox_key("batch-key-a")
-    key_b: Final = await sandbox_key("batch-key-b")
 
-    assert key_a != key_b
-    assert "notebook" not in (key_a, key_b)
+    assert await sandbox_key("batch-key-a") == key_a
+    assert await sandbox_key("batch-key-b") != key_a
+    assert key_a != "notebook"
 
 
 async def test_cancel_unknown_batch_is_404() -> None:

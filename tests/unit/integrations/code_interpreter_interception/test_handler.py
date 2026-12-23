@@ -41,7 +41,7 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import replay_bille
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult
-from litellm.proxy._types import LiteLLM_UserTable, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.utils import hash_token
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
@@ -1554,6 +1554,117 @@ async def test_a_key_and_session_id_that_join_into_another_callers_pair_get_a_se
         return (await _proxy_hooked_kwargs(logger, route, session_body, call_type, caller))[_SANDBOX_KEY]
 
     assert await sandbox_key("tenant:a", "notebook") != await sandbox_key("tenant", "a:notebook")
+
+
+@pytest.mark.asyncio
+async def test_direct_sdk_calls_passing_different_user_api_key_hashes_get_separate_session_sandboxes():
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+
+    async def sandbox_key(user_api_key_hash: str) -> object:
+        hooked: Final = await logger.async_pre_call_deployment_hook(
+            {
+                "tools": [{"type": "code_interpreter"}],
+                "custom_llm_provider": "openai",
+                "metadata": {"session_id": "same-session-id"},
+                "user_api_key_hash": user_api_key_hash,
+            },
+            CallTypes.acompletion,
+        )
+        assert hooked is not None
+        return hooked[_SANDBOX_KEY]
+
+    tenant_a: Final = await sandbox_key("hash-for-tenant-a")
+
+    assert await sandbox_key("hash-for-tenant-a") == tenant_a
+    assert await sandbox_key("hash-for-tenant-b") != tenant_a
+
+
+class _SandboxKeyRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.sandbox_keys: list[object] = []
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        self.sandbox_keys.append(kwargs.get(_SANDBOX_KEY))
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_key_keeps_its_session_sandbox_across_queued_calls_and_another_key_gets_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from starlette.responses import Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.proxy_server import async_queue_request
+
+    recorder: Final = _SandboxKeyRecorder()
+    interception: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    monkeypatch.setattr(litellm, "callbacks", [interception, recorder])
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "queued-model",
+                    "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "unused", "mock_response": "ok"},
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    body: Final = json.dumps(
+        {
+            "model": "queued-model",
+            "messages": [{"role": "user", "content": "run it"}],
+            "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+            "metadata": {"session_id": "notebook"},
+            "priority": 0,
+        }
+    ).encode()
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def queue(caller: UserAPIKeyAuth) -> None:
+        request: Final = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/queue/chat/completions",
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("testserver", 80),
+                "root_path": "",
+            },
+            receive,
+        )
+        await async_queue_request(request=request, fastapi_response=Response(), user_api_key_dict=caller)
+
+    def key(api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    def login(user_id: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(
+            token=f"session-of-{user_id}",
+            key_alias="one-alias-for-every-login",
+            is_session_token=True,
+            user_id=user_id,
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+
+    for caller in (key("hash-key-a"), key("hash-key-a"), key("hash-key-b"), login("admin-1"), login("admin-2")):
+        await queue(caller)
+
+    first, again, other, first_login, second_login = recorder.sandbox_keys
+    assert isinstance(first, str)
+    assert again == first
+    assert other != first
+    assert first_login != second_login
 
 
 @pytest.mark.asyncio
