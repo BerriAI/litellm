@@ -510,9 +510,10 @@ def _request_safety_identifier(
 ) -> str | None:
     if not _drops_params(kwargs):
         return _SAFETY_IDENTIFIER_ADAPTER.validate_python(safety_identifier)
-    if isinstance(safety_identifier, str) and provider_config.supports_safety_identifier:
-        return safety_identifier
-    return None
+    if not isinstance(safety_identifier, str) or not provider_config.supports_safety_identifier:
+        return None
+    max_length: Final = provider_config.safety_identifier_max_length
+    return safety_identifier if max_length is None or len(safety_identifier) <= max_length else None
 
 
 def _bool_or_none(value: object) -> bool | None:

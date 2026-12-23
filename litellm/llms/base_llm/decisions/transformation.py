@@ -742,6 +742,7 @@ class BaseDecisionsConfig(ABC):
     api_base_env: tuple[str, ...] = ()
     api_key_required: bool = True
     supports_safety_identifier: bool = False
+    safety_identifier_max_length: int | None = None
     supports_prompt_cache: bool = False
     supports_developer_and_system_messages: bool = False
     supports_images: bool = False

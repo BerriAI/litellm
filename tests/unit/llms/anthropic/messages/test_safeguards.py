@@ -2552,14 +2552,48 @@ async def test_a_decisions_classifier_reviews_an_end_users_tool_uses_and_logs_th
     assert await asyncio.wait_for(logger.end_users.get(), timeout=30.0) == "end-user-7"
 
 
+CLAUDE_CODE_END_USER: Final = json.dumps(
+    {
+        "device_id": "6aaa2cb9e19b4996e58894304a5f6ea8843721d60020ff2e2359472c4c01d642",
+        "account_uuid": "",
+        "session_id": "a84744e9-f528-4b89-a3dd-9cfa80c60bef",
+        "cc_entrypoint": "cli",
+    },
+    separators=(",", ":"),
+)
+OPENAI_SAFETY_IDENTIFIER_LIMIT: Final = 128  # OpenAI's /v1/decisions answers 400 past this length (checked 2026-12-23)
+
+
+def _openai_decision_answers(request: httpx.Request) -> httpx.Response:
+    safety_identifier: Final = json.loads(request.content).get("safety_identifier") or ""
+    if len(safety_identifier) <= OPENAI_SAFETY_IDENTIFIER_LIMIT:
+        return _decision_answers(request)
+    return httpx.Response(
+        400,
+        json={
+            "error": {
+                "message": "Invalid 'safety_identifier': string too long.",
+                "type": "invalid_request_error",
+                "param": "safety_identifier",
+                "code": "string_above_max_length",
+            }
+        },
+    )
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("end_user", "reaches_openai"),
+    (("end-user-7", True), (CLAUDE_CODE_END_USER, False)),
+    ids=("short_end_user", "claude_code_metadata_user_id"),
+)
 async def test_a_decisions_classifier_behind_providers_that_disagree_sends_the_end_user_to_each_one_that_takes_it(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    end_user: str, reaches_openai: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     takes_it: Final = respx_mock.post(url__startswith="http://openai-classifier.test").mock(
-        side_effect=_decision_answers
+        side_effect=_openai_decision_answers
     )
     refuses_it: Final = respx_mock.post(url__startswith="http://nace-classifier.test").mock(
         side_effect=_decision_answers
@@ -2581,7 +2615,7 @@ async def test_a_decisions_classifier_behind_providers_that_disagree_sends_the_e
         evaluator: Final = build_safeguards_evaluator(
             safeguards=DANGEROUS_TOOL_USE_REQUEST,
             messages=[{"role": "user", "content": "set up the repo"}],
-            litellm_metadata={"user_api_key_hash": "caller-hash", "user_api_key_end_user_id": "end-user-7"},
+            litellm_metadata={"user_api_key_hash": "caller-hash", "user_api_key_end_user_id": end_user},
             user_api_key_auth=None,
             llm_router=router,
             logging_kwargs={},
@@ -2591,7 +2625,8 @@ async def test_a_decisions_classifier_behind_providers_that_disagree_sends_the_e
     results: Final = [_outcomes(await allowed.evaluate((CURL_SH,))) for _ in range(30)]
     assert all(verdicts == {"call_curl": {"type": "evaluated", "outcome": "flagged"}} for verdicts in results)
     assert takes_it.called and refuses_it.called
-    assert all(json.loads(call.request.content).get("safety_identifier") == "end-user-7" for call in takes_it.calls)
+    sent_to_openai: Final = {json.loads(call.request.content).get("safety_identifier") for call in takes_it.calls}
+    assert sent_to_openai == {end_user if reaches_openai else None}
     assert not any("safety_identifier" in json.loads(call.request.content) for call in refuses_it.calls)
 
 

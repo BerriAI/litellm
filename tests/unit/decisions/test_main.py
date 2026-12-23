@@ -2704,6 +2704,71 @@ async def test_non_string_safety_identifier_is_dropped_from_the_wire_under_drop_
     }
 
 
+_OPENAI_SAFETY_IDENTIFIER_LIMIT: Final = 128  # OpenAI's /v1/decisions answers 400 string_above_max_length past this (checked 2026-12-23)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "request_kwargs"), _PREDICATE_REQUESTS, ids=_PREDICATE_REQUEST_IDS)
+@pytest.mark.parametrize(
+    ("length", "drop_params", "sent"),
+    (
+        (_OPENAI_SAFETY_IDENTIFIER_LIMIT, True, True),
+        (_OPENAI_SAFETY_IDENTIFIER_LIMIT + 1, True, False),
+        (_OPENAI_SAFETY_IDENTIFIER_LIMIT + 1, False, True),
+    ),
+    ids=("at_the_limit", "past_the_limit_under_drop_params", "past_the_limit_strict"),
+)
+async def test_a_safety_identifier_longer_than_openai_takes_is_dropped_only_under_drop_params(
+    length: int,
+    drop_params: bool,
+    sent: bool,
+    api: str,
+    request_kwargs: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    route: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+    safety_identifier: Final = "u" * length
+
+    await getattr(litellm, f"a{api}")(
+        model="openai/gpt-6-luna",
+        safety_identifier=safety_identifier,
+        drop_params=drop_params,
+        api_key="caller-key",
+        **request_kwargs,
+    )
+
+    assert route.called
+    assert json.loads(respx_mock.calls[0].request.content).get("safety_identifier") == (
+        safety_identifier if sent else None
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_litellm_proxy_hop_gets_a_safety_identifier_of_any_length_under_drop_params(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_PROXY_API_BASE", "https://proxy.example/v1")
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "proxy-key")
+    route: Final = respx_mock.post("https://proxy.example/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+    safety_identifier: Final = "u" * (_OPENAI_SAFETY_IDENTIFIER_LIMIT * 2)
+
+    await litellm.adecisions(
+        model="litellm_proxy/jev-central",
+        input="review",
+        questions=_PREDICATE_QUESTIONS,
+        safety_identifier=safety_identifier,
+        drop_params=True,
+    )
+
+    assert route.called
+    assert json.loads(respx_mock.calls[0].request.content)["safety_identifier"] == safety_identifier
+
+
 _MALFORMED_EXTRA_HEADERS: Final[tuple[object, ...]] = ("X-Foo: bar", 7, ["X-Foo: bar"], [["X-Foo", "bar"]])
 _MALFORMED_EXTRA_HEADERS_IDS: Final = ("string", "int", "list", "list_of_pairs")
 

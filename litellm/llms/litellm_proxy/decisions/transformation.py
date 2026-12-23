@@ -197,6 +197,7 @@ class LiteLLMProxySystemOneConfig(_LiteLLMProxyHop):
 
 class LiteLLMProxyDecisionsConfig(_LiteLLMProxyHop, OpenAIDecisionsConfig):
     openai_evidence_fields = ParallelAIDecisionsConfig.openai_evidence_fields
+    safety_identifier_max_length = None
 
     def systemone_config(self) -> BaseDecisionsConfig:
         return LiteLLMProxySystemOneConfig()
