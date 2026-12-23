@@ -873,11 +873,9 @@ async def bulk_create_users(
     Raises a 403 `ManagementProblem` only when the whole batch would push the deployment over its license seat
     limit.
     """
-    from litellm.proxy.proxy_server import general_settings
-
     pending, request_failures = _partition_rows(users, user_api_key_dict)
     existing_ids, existing_emails = await _existing_user_conflicts(prisma_client, pending)
-    strict: Final = strict_org_membership_enabled(general_settings)
+    strict: Final = strict_org_membership_enabled()
     admin_scope: Final = await caller_org_admin_scope(user_api_key_dict, prisma_client) if strict else None
     teams, team_errors = await _unusable_teams(prisma_client, pending, user_api_key_dict, strict, admin_scope)
     db_failures: Final = tuple(

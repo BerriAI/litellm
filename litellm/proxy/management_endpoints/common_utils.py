@@ -536,12 +536,14 @@ def _org_admin_can_invite_user(
     return bool(admin_org_ids & target_org_ids)
 
 
-def strict_org_membership_enabled(general_settings: Mapping[str, object]) -> bool:
+def strict_org_membership_enabled() -> bool:
     """Whether ``general_settings.strict_organization_membership`` is turned on.
 
     Off by default, so every caller keeps today's behavior unless an operator opts in.
     """
-    return general_settings.get("strict_organization_membership") is True
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("strict_organization_membership") is True
 
 
 async def caller_org_admin_scope(
@@ -562,7 +564,7 @@ async def caller_org_admin_scope(
     memberships: Final = await OrganizationMembershipRepository(prisma_client, use_writer=True).table.find_many(
         where={"user_id": user_api_key_dict.user_id, "user_role": LitellmUserRoles.ORG_ADMIN.value}
     )
-    return frozenset(membership.organization_id for membership in memberships if membership.organization_id is not None)
+    return frozenset(membership.organization_id for membership in memberships)
 
 
 async def _team_admin_can_invite_user(

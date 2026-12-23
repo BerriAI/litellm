@@ -1456,7 +1456,7 @@ async def organization_member_add(
     3. Add Internal User to the `LiteLLM_OrganizationMembership` table
     """
     try:
-        from litellm.proxy.proxy_server import general_settings, prisma_client
+        from litellm.proxy.proxy_server import prisma_client
 
         if prisma_client is None:
             raise HTTPException(status_code=500, detail={"error": "No db connected"})
@@ -1473,7 +1473,7 @@ async def organization_member_add(
 
         cross_org_scope: Final = (
             await caller_org_admin_scope(user_api_key_dict, prisma_client)
-            if strict_org_membership_enabled(general_settings)
+            if strict_org_membership_enabled()
             else None
         )
 
@@ -1849,7 +1849,7 @@ async def _other_organization_ids(prisma_client: PrismaClient, user_id: str, org
     return frozenset(
         membership.organization_id
         for membership in memberships
-        if membership.organization_id is not None and membership.organization_id != organization_id
+        if membership.organization_id != organization_id
     )
 
 

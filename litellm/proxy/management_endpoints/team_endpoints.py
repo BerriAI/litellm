@@ -2177,7 +2177,7 @@ async def new_team(
             prisma_client=prisma_client,
         )
 
-        if data.organization_id is not None and strict_org_membership_enabled(general_settings):
+        if data.organization_id is not None and strict_org_membership_enabled():
             for member in data.members_with_roles:
                 await _validate_and_populate_member_user_info(member=member, prisma_client=prisma_client)
             await _enforce_strict_org_membership_for_team_add(
@@ -2185,7 +2185,6 @@ async def new_team(
                 members=tuple(data.members_with_roles),
                 user_api_key_dict=user_api_key_dict,
                 prisma_client=prisma_client,
-                general_settings=general_settings,
             )
 
         async with prisma_client.db.tx() as tx:
@@ -2502,7 +2501,6 @@ async def _enforce_strict_org_membership_for_team_add(
     members: Sequence[Member],
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient,
-    general_settings: Mapping[str, object],
 ) -> None:
     """Make every team member an org member before the team write, when strict membership is on.
 
@@ -2511,7 +2509,7 @@ async def _enforce_strict_org_membership_for_team_add(
     later failure leaves an org member with no team, never a team member outside the organization. Does
     nothing when the flag is off or the team has no organization, so today's behavior is unchanged.
     """
-    if organization_id is None or not strict_org_membership_enabled(general_settings):
+    if organization_id is None or not strict_org_membership_enabled():
         return
 
     addable: Final = tuple(
@@ -4284,7 +4282,6 @@ async def team_member_add(
         members=requested_members,
         user_api_key_dict=user_api_key_dict,
         prisma_client=prisma_client,
-        general_settings=_general_settings(),
     )
 
     (
