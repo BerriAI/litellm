@@ -1547,6 +1547,50 @@ async def test_advisor_returns_a_binding_mismatch_when_the_caller_pinned_error(
     assert "bound to a different conversation" in str(result)
 
 
+_ADVISOR_GROUP: Final = "advisor-group"
+
+
+def _router_serving_the_advisor_group_on(*models: str) -> Router:
+    return Router(
+        model_list=[
+            {"model_name": _ADVISOR_GROUP, "litellm_params": {"model": f"anthropic/{model}"}} for model in models
+        ],
+        num_retries=0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("deployments", "advisor_sends"),
+    [
+        pytest.param((_ADVISOR,), ((_DROPPING_MISMATCHED_THINKING, True),), id="every_deployment_thinks_by_default"),
+        pytest.param(
+            (_ADVISOR, _ADVISOR_THINKING_WHEN_ASKED),
+            ((None, True), (None, False)),
+            id="one_deployment_thinks_only_when_asked",
+        ),
+    ],
+)
+async def test_advisor_group_drops_mismatched_thinking_only_when_every_deployment_takes_the_drop(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+    deployments: tuple[str, ...],
+    advisor_sends: tuple[tuple[object, bool], ...],
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+
+    with patch.object(proxy_server, "llm_router", _router_serving_the_advisor_group_on(*deployments)):
+        upstream, result = await _advise_on_executor_thinking(
+            claude_binding_thinking, {"type": "adaptive"}, advisor=_ADVISOR_GROUP
+        )
+
+    assert [(thinking, signed) for _, thinking, signed in _sent(upstream)] == [
+        (_DROPPING_MISMATCHED_THINKING, True),
+        *advisor_sends,
+        (_DROPPING_MISMATCHED_THINKING, True),
+    ]
+    assert isinstance(result, dict)
+    assert result["content"][0]["text"] == "Final answer."
+
+
 def _chat_completion(message: dict[str, object], finish_reason: str) -> httpx.Response:
     return httpx.Response(
         200,

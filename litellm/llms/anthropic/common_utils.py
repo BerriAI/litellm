@@ -3101,6 +3101,15 @@ def anthropic_request_dropping_mismatched_thinking(
     return MappingProxyType({**request, "thinking": {**thinking, "block_binding": drop_block}})
 
 
+def _dropping_mismatched_thinking_on_every_upstream(
+    request: Mapping[str, object], upstreams: Sequence[tuple[str, str | None]]
+) -> Mapping[str, object]:
+    bound: Final = tuple(
+        anthropic_request_dropping_mismatched_thinking(request, model, provider or "") for model, provider in upstreams
+    )
+    return bound[0] if all(each == bound[0] for each in bound) else request
+
+
 def _requested_model(request: Mapping[str, object]) -> tuple[str, str]:
     model: Final = request.get("model")
     custom_llm_provider: Final = request.get("custom_llm_provider")
@@ -3115,12 +3124,16 @@ async def send_dropping_mismatched_thinking(
     request: Mapping[str, object],
     *,
     caller_request: Mapping[str, object],
+    upstreams: Sequence[tuple[str, str | None]] = (),
 ) -> _SentT:
     """For a request LiteLLM built, whose thinking the provider binds to a prefix the caller never sent. One
-    with no thinking setting to carry the binding is resent once without thinking."""
+    with no thinking setting to carry the binding is resent once without thinking. A request to a router group
+    names the ``upstreams`` it can route to, and gets the drop only when every one of them takes it the same way."""
     pinned: Final = anthropic_request_errors_on_thinking_binding_mismatch(caller_request)
     bound: Final = (
-        request if pinned else anthropic_request_dropping_mismatched_thinking(request, *_requested_model(request))
+        request
+        if pinned
+        else _dropping_mismatched_thinking_on_every_upstream(request, upstreams or (_requested_model(request),))
     )
     try:
         return await send(bound)

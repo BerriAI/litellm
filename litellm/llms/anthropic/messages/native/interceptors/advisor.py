@@ -121,6 +121,9 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
         advisor_router: Final = (
             None if (advisor_api_key or advisor_api_base) else _resolve_advisor_router(advisor_model)
         )
+        advisor_upstreams: Final = (
+            () if advisor_router is None else advisor_router.registry().resolve(advisor_model, kind="upstreams")
+        )
         iteration = 0
 
         while True:
@@ -185,6 +188,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                         **advisor_drop_params,
                     },
                     caller_request=kwargs,
+                    upstreams=advisor_upstreams,
                 )
             except Exception as advisor_sub_call_exception:
                 mark_advisor_orchestration_failure(advisor_sub_call_exception)
