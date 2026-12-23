@@ -5393,8 +5393,9 @@ def get_optional_params_transcription(
         transcription_stream_unset,
     )
 
-    for k, v in special_params.items():
-        passed_params[k] = v
+    passed_params.update(
+        {k: v for k, v in special_params.items() if not is_kept_out_of_request_body(k, custom_llm_provider)}
+    )
 
     sends_through_openai_sdk: Final = custom_llm_provider in ("openai", "azure")
     drops_unsupported_params: Final = normalized_drop_params is True or litellm.drop_params is True
@@ -6194,6 +6195,19 @@ def _provider_supports_vertex_params(custom_llm_provider: object) -> bool:
     return bool(getattr(provider_config, "supports_vertex_params", False))
 
 
+def is_kept_out_of_request_body(name: str, custom_llm_provider: object) -> bool:
+    return (
+        name == "aws_bedrock_project_id"
+        or name.startswith("aws_")
+        and custom_llm_provider != "bedrock"
+        and not require_attributes(custom_llm_provider, _SupportsStartswith, "startswith").startswith("sagemaker")
+        or name == "hf_model_name"
+        and custom_llm_provider != "sagemaker"
+        or name.startswith("vertex_")
+        and not _provider_supports_vertex_params(custom_llm_provider)
+    )
+
+
 class PreProcessNonDefaultParams:
     @staticmethod
     def base_pre_process_non_default_params(
@@ -6205,23 +6219,7 @@ class PreProcessNonDefaultParams:
         additional_endpoint_specific_params: list[str],
     ) -> dict:
         for k, v in special_params.items():
-            if k == "aws_bedrock_project_id":
-                # sent as a request header (read from litellm_params by the
-                # bedrock-mantle configs), never as a request body field
-                continue
-            if (
-                k.startswith("aws_")
-                and (
-                    custom_llm_provider != "bedrock"
-                    and not require_attributes(custom_llm_provider, _SupportsStartswith, "startswith").startswith(
-                        "sagemaker"
-                    )
-                )
-                or k == "hf_model_name"
-                and custom_llm_provider != "sagemaker"
-                or k.startswith("vertex_")
-                and not _provider_supports_vertex_params(custom_llm_provider)
-            ):  # allow dynamically setting boto3 init logic
+            if is_kept_out_of_request_body(k, custom_llm_provider):
                 continue
             passed_params[k] = v
 
