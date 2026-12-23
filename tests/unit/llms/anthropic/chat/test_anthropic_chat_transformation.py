@@ -2624,6 +2624,32 @@ def test_anthropic_chat_request_on_a_mapped_model_name_ignores_the_deployment_ba
     assert result.get("output_config") == {"effort": effort}
 
 
+@pytest.mark.parametrize(
+    ("litellm_params", "effort"),
+    [
+        pytest.param({"drop_params": True, "base_model": "claude-haiku-4-5"}, "low", id="drop_params"),
+        pytest.param({"base_model": "claude-sonnet-4-6"}, "xhigh", id="no_drop_params"),
+    ],
+)
+def test_anthropic_chat_request_on_a_model_only_the_runtime_map_declares_ignores_the_deployment_base_model(
+    litellm_params: dict[str, object], effort: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setitem(
+        litellm.model_cost, "claude-runtime-only-opus", dict(litellm.model_cost[_claude_model_with_xhigh()])
+    )
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-runtime-only-opus",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": effort}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": effort}
+
+
 def test_anthropic_drop_params_strips_output_config_for_pre_4_5_models():
     """``drop_params=True`` strips unsupported ``output_config`` for pre-4.5 models."""
     config = AnthropicConfig()

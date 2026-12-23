@@ -3314,7 +3314,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
     @staticmethod
     def _effort_capability_model(model: str, litellm_params: Mapping[str, object]) -> str | None:
-        if AnthropicModelInfo.is_bundled_model(model):
+        if AnthropicModelInfo.declares_effort_support(model):
             return model
         base_model: Final = litellm_params.get("base_model")
         declared: Final = base_model.rpartition("/")[2] if isinstance(base_model, str) else None
