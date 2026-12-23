@@ -17,6 +17,7 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     Member,
     OrgMember,
+    ProxyException,
     SpecialProxyStrings,
 )
 from litellm.proxy.management_endpoints.team_endpoints import (
@@ -46,7 +47,7 @@ def _make_org(organization_id="org-1", members=None, models=None):
     )
 
 
-def _make_team(team_id="team-1", member_ids=None, organization_id=None):
+def _make_team(team_id="team-1", member_ids=None, organization_id=None, models=None):
     members = [
         Member(user_id=uid, role="user") for uid in (member_ids or [])
     ]
@@ -59,7 +60,7 @@ def _make_team(team_id="team-1", member_ids=None, organization_id=None):
         members=[],
         members_with_roles=members,
         metadata={},
-        models=[],
+        models=models or [],
         blocked=False,
         spend=0.0,
     )
@@ -139,6 +140,21 @@ class TestValidateTeamOrgChange:
             team=team, organization=org, llm_router=router, is_proxy_admin=False
         )
         assert result is True
+
+    def test_no_default_models_team_can_move_into_restricted_org(self):
+        router = Router(model_list=[])
+        org = _make_org(models=["allowed-model"])
+
+        assert validate_team_org_change(
+            team=_make_team(models=["no-default-models"]), organization=org, llm_router=router, is_proxy_admin=True
+        )
+        with pytest.raises(ProxyException, match="forbidden-model"):
+            validate_team_org_change(
+                team=_make_team(models=["no-default-models", "forbidden-model"]),
+                organization=org,
+                llm_router=router,
+                is_proxy_admin=True,
+            )
 
 
 class TestAutoAddTeamMembersToOrg:

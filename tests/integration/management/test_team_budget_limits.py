@@ -100,6 +100,18 @@ _ORG_MODEL_SCENARIOS = [
         {"models": ["any-model-at-all"]},
         200,
     ),
+    (
+        "org_models/no_default_models_accepted",
+        ["allowed-model"],
+        {"models": ["no-default-models"]},
+        200,
+    ),
+    (
+        "org_models/no_default_models_does_not_excuse_other_models",
+        ["allowed-model"],
+        {"models": ["no-default-models", "forbidden-model"]},
+        400,
+    ),
 ]
 
 
@@ -135,6 +147,37 @@ async def test_check_org_team_limits_models_subset(
 
     rows = await db.db.litellm_teamtable.find_many(where={"team_id": team_id})
     assert len(rows) == (1 if expected_status == 200 else 0)
+
+
+@pytest.mark.parametrize(
+    "team_models,update_status,move_status",
+    [
+        (["no-default-models"], 200, 200),
+        (["no-default-models", "forbidden-model"], 400, 403),
+    ],
+)
+async def test_no_default_models_passes_org_check_on_update_and_move(
+    team_models: list[str], update_status: int, move_status: int, gateway_client, db, resources, actors
+):
+    org_id = await create_scratch_org(db, resources.prefix, models=["allowed-model"])
+    org_team = await create_scratch_team(
+        db, resources.tag("org-team"), organization_id=org_id, models=["allowed-model"]
+    )
+    outside_team = await create_scratch_team(db, resources.tag("outside-team"), models=team_models)
+    headers = {"Authorization": f"Bearer {actors.keys[Actor.PROXY_ADMIN].cleartext}"}
+
+    updated = await gateway_client.post(
+        "/team/update", headers=headers, json={"team_id": org_team, "models": team_models}
+    )
+    moved = await gateway_client.post(
+        "/team/update", headers=headers, json={"team_id": outside_team, "organization_id": org_id}
+    )
+
+    assert (updated.status_code, moved.status_code) == (update_status, move_status), (updated.text, moved.text)
+    updated_row = await db.db.litellm_teamtable.find_unique(where={"team_id": org_team})
+    moved_row = await db.db.litellm_teamtable.find_unique(where={"team_id": outside_team})
+    assert updated_row.models == (team_models if update_status == 200 else ["allowed-model"])
+    assert moved_row.organization_id == (org_id if move_status == 200 else None)
 
 
 # ---------------------------------------------------------------------------

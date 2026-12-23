@@ -1411,6 +1411,8 @@ async def _check_org_team_limits(
             pass
         else:
             for m in data.models:
+                if m == SpecialModelNames.no_default_models.value:
+                    continue
                 if isinstance(m, str) and m in org_table.models:
                     continue
                 is_allowed = False
@@ -2577,6 +2579,8 @@ def validate_team_org_change(
             )
         else:
             for model in team.models:
+                if model == SpecialModelNames.no_default_models.value:
+                    continue
                 can_org_access_model(
                     model=model,
                     org_object=organization,
