@@ -3478,12 +3478,8 @@
             "thinking_always_on": true,
             "thinking_on_by_default": null
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "supports_native_structured_output_by_default": true,
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"supports_native_structured_output_by_default":true,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-5","region":"eu-west-1"}},
+        "token_count_model": {"model":"anthropic.claude-opus-5","litellm_provider":"bedrock_mantle","region":"eu-west-1"}
     },
     "au.anthropic.claude-opus-5": {
         "bedrock_converse_supports_strict_tools": false,
@@ -3730,12 +3726,8 @@
             "thinking_always_on": true,
             "thinking_on_by_default": null
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "supports_native_structured_output_by_default": true,
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"supports_native_structured_output_by_default":true,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-4-8","region":"ap-northeast-1"}},
+        "token_count_model": {"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}
     },
     "anthropic.claude-opus-4-8": {
         "bedrock_converse_supports_strict_tools": false,
@@ -95447,11 +95439,8 @@
             "thinking_always_on": true,
             "thinking_on_by_default": null
         },
-        "bedrock_provider_config": {
-            "output_config_effort_ceiling": "xhigh",
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-mythos-5","region":"us-east-1"}},
+        "token_count_model": {"model":"anthropic.claude-mythos-5","litellm_provider":"bedrock_mantle","region":"us-east-1"}
     },
     "us.anthropic.claude-mythos-5": {
         "litellm_provider": "bedrock_converse",
@@ -96582,12 +96571,8 @@
             "thinking_always_on": true,
             "thinking_on_by_default": null
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-sonnet-5","region":"eu-west-1"}},
+        "token_count_model": {"model":"anthropic.claude-sonnet-5","litellm_provider":"bedrock_mantle","region":"eu-west-1"}
     },
     "global.anthropic.claude-sonnet-5-5": {
         "supports_between_tools_thinking": true,
@@ -111455,11 +111440,8 @@
             "thinking_always_on": true,
             "thinking_on_by_default": null
         },
-        "bedrock_provider_config": {
-            "output_config_effort_ceiling": "xhigh",
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-mythos-5","region":"us-east-1"}},
+        "token_count_model": {"model":"anthropic.claude-mythos-5","litellm_provider":"bedrock_mantle","region":"us-east-1"}
     },
     "claude-fable-5-2": {
         "supports_low_reasoning_effort": true,
@@ -154596,7 +154578,7 @@
         "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
-        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-sonnet-5-5","region":"us-gov-west-1"}},
         "cache_creation_input_token_cost": 3e-06,
         "cache_creation_input_token_cost_above_1hr": 4.8e-06,
         "cache_read_input_token_cost": 1.2e-07,
@@ -154632,7 +154614,8 @@
         "supports_tool_search": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
-        "thinking_always_on": true
+        "thinking_always_on": true,
+        "token_count_model": {"model":"anthropic.claude-sonnet-5-5","litellm_provider":"bedrock_mantle","region":"us-gov-west-1"}
     },
     "bedrock/us-gov-east-1/anthropic.claude-sonnet-5-6": {
         "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
@@ -154680,7 +154663,7 @@
         "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000048,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
-        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-sonnet-5-5","region":"us-gov-west-1"}},
         "cache_creation_input_token_cost": 3e-06,
         "cache_creation_input_token_cost_above_1hr": 4.8e-06,
         "cache_read_input_token_cost": 1.2e-07,
@@ -154716,7 +154699,8 @@
         "supports_tool_search": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
-        "thinking_always_on": true
+        "thinking_always_on": true,
+        "token_count_model": {"model":"anthropic.claude-sonnet-5-5","litellm_provider":"bedrock_mantle","region":"us-gov-west-1"}
     },
     "in.anthropic.claude-sonnet-5-6": {
         "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000044,"supports_adaptive_thinking":true,"supports_between_tools_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
