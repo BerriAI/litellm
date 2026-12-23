@@ -15,6 +15,21 @@ JsonBody: TypeAlias = dict[str, object]
 
 MAX_JSON_DEPTH: Final = 64
 
+GEMINI_PART_FIELDS: Final = (
+    ("functionCall", "args"),
+    ("function_call", "args"),
+    ("functionResponse", "response"),
+    ("function_response", "response"),
+    ("toolCall", "args"),
+    ("tool_call", "args"),
+    ("toolResponse", "response"),
+    ("tool_response", "response"),
+    ("executableCode", "code"),
+    ("executable_code", "code"),
+    ("codeExecutionResult", "output"),
+    ("code_execution_result", "output"),
+)
+
 Slot: TypeAlias = tuple[str, Callable[[str], None]]
 
 StreamStep: TypeAlias = Callable[[str, str, bool], Awaitable[tuple[str, str]]]
@@ -38,6 +53,11 @@ def as_object(value: object) -> MutableRequest | None:
 def as_array(value: object) -> MutableSeq | None:
     """`value` as a JSON array, or None. See `as_object`."""
     return value if isinstance(value, list) else None
+
+
+def repeated_field(value: object) -> MutableSeq:
+    """A Gemini list field, which may also be sent as its one entry without the list."""
+    return [value] if isinstance(value, dict) else as_array(value) or []
 
 
 def detached(value: object) -> object:
@@ -265,6 +285,30 @@ def collect_response_item(item: object, slots: SlotSink) -> None:
         value = read_field(item, field)
         if isinstance(value, str) and value:
             slots.append((value, lambda new, i=item, f=field: write_field(i, f, new)))
+
+
+def collect_gemini_part(part: MutableRequest, slots: SlotSink, *, strict: bool = False) -> None:
+    """Collects the text of one Gemini `parts[]` entry, the same shape in a request and a reply.
+
+    Media (`inlineData`, `fileData`) and `thoughtSignature` are left as they are.
+    """
+    collect(part, "text", slots)
+    for kind, field in GEMINI_PART_FIELDS:
+        holder = as_object(part.get(kind))
+        if holder is not None:
+            collect(holder, field, slots)
+            collect_json_leaves(holder.get(field), slots, strict=strict)
+
+
+def gemini_reply_slots(response: object) -> Sequence[Slot]:
+    """Restorable spans in a Gemini `generateContent` reply, dict or object."""
+    slots: Final[SlotSink] = []
+    for candidate in read_list(response, "candidates"):
+        for entry in repeated_field(read_field(read_field(candidate, "content"), "parts")):
+            part = as_object(entry)
+            if part is not None:
+                collect_gemini_part(part, slots)
+    return tuple(slots)
 
 
 async def rehydrate_slots(slots: Sequence[Slot], rehydrate: Rehydrate) -> None:

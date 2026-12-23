@@ -3,6 +3,7 @@ import functools
 import itertools
 import json
 import re
+from collections.abc import Sequence
 from enum import Enum
 from types import MappingProxyType
 from typing import (
@@ -19,7 +20,9 @@ from .payload import (
     Rehydrate,
     SlotSink,
     StreamStep,
+    as_array,
     as_object,
+    collect_gemini_part,
     collect_response_item,
     read_field,
     read_list,
@@ -108,10 +111,83 @@ def responses_event_type(chunk: object) -> str | None:
     return value if isinstance(value, str) and value.startswith("response.") else None
 
 
-class AnthropicSSERestorer:
-    """Restores an Anthropic `/v1/messages` stream, which reaches the hook as raw SSE.
+class GeminiStreamRestorer:
+    """Restores the events of a Gemini `streamGenerateContent` stream.
 
-    Each content block is its own token stream with its own window, keyed by the block's
+    A candidate's text parts are one token stream across events, so each candidate has one
+    window. Clients join answer text and thought text separately, so held text goes out as a
+    part of its own before a part of another kind, and with the event that ends the candidate.
+    A function call arrives whole, so its arguments are restored without a window.
+    """
+
+    def __init__(self, step: StreamStep, rehydrate: Rehydrate) -> None:
+        self._step: Final = step
+        self._rehydrate: Final = rehydrate
+        self._windows: Final[dict[int, tuple[bool, str]]] = {}  # mutable-ok: (is thought, held text) per candidate.
+
+    async def restore(self, event: MutableRequest) -> None:
+        slots: Final[SlotSink] = []
+        for entry in read_list(event, "candidates"):
+            candidate = as_object(entry)
+            if candidate is not None:
+                await self._restore_candidate(candidate, slots)
+        await rehydrate_slots(slots, self._rehydrate)
+
+    async def finish(self) -> bytes:
+        """One event per candidate that never sent a `finishReason` and still holds text."""
+        held: Final = tuple([(index, await self._flush(index)) for index in tuple(self._windows)])
+        return b"".join(
+            _gemini_event({"candidates": [{"content": {"parts": parts, "role": "model"}, "index": index}]})
+            for index, parts in held
+            if parts
+        )
+
+    async def _restore_candidate(self, candidate: MutableRequest, slots: SlotSink) -> None:
+        raw_index: Final = candidate.get("index")
+        index: Final = raw_index if isinstance(raw_index, int) else 0
+        content: Final = as_object(candidate.get("content")) or {}
+        parts: Final = as_array(content.get("parts")) or []
+        is_final: Final = bool(candidate.get("finishReason"))
+        restored: Final[list[object]] = []  # mutable-ok: the candidate's parts, with any flush in its place.
+        for position, entry in enumerate(parts, start=1):
+            part = as_object(entry)
+            text = part.get("text") if part is not None else None
+            thought = part is not None and part.get("thought") is True
+            if not isinstance(text, str) or thought != self._windows.get(index, (thought, ""))[0]:
+                restored.extend(await self._flush(index))
+            restored.append(entry)
+            if part is None:
+                continue
+            if not isinstance(text, str):
+                collect_gemini_part(part, slots)
+                continue
+            _, carry = self._windows.get(index, (thought, ""))
+            if text or carry:
+                part["text"], remaining = await self._step(text, carry, is_final and position == len(parts))
+                self._windows[index] = (thought, remaining)
+        if is_final:
+            restored.extend(await self._flush(index))
+        if len(restored) > len(parts):
+            write_field(candidate, "content", {"role": "model", **content, "parts": restored})
+
+    async def _flush(self, index: int) -> Sequence[JsonBody]:
+        """The part carrying whatever `index`'s window still holds, if it holds anything."""
+        thought, carry = self._windows.pop(index, (False, ""))
+        text: Final = (await self._step("", carry, True))[0] if carry else ""
+        if not text:
+            return ()
+        return ({"text": text, "thought": True} if thought else {"text": text},)
+
+
+def _gemini_event(event: JsonBody) -> bytes:
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+
+
+class RawSSERestorer:
+    """Restores a stream that reaches the hook as raw SSE: Anthropic `/v1/messages` or Gemini.
+
+    Gemini events are handed to `GeminiStreamRestorer`; the rest of this class is about
+    Anthropic's. Each content block is its own token stream with its own window, keyed by the block's
     `index`: `text_delta` carries prose and `input_json_delta` a tool call's arguments.
     When a block stops, whatever its window still holds is emitted as one more delta for
     that block, just ahead of the `content_block_stop` frame, so the client has the whole
@@ -119,13 +195,14 @@ class AnthropicSSERestorer:
 
     Frames are processed whole. A network chunk can end in the middle of an event, so the
     unfinished tail is kept until the rest arrives; that delays one partial event, never
-    a completed one. A frame that is not an Anthropic event -- another endpoint's SSE, or
+    a completed one. A frame that is neither provider's event -- another endpoint's SSE, or
     anything that fails to parse -- is passed through byte for byte, and a raw stream that
     does not open like SSE at all is passed through chunk by chunk, never buffered.
     """
 
-    def __init__(self, step: StreamStep) -> None:
+    def __init__(self, step: StreamStep, gemini: GeminiStreamRestorer) -> None:
         self._step: Final = step
+        self._gemini: Final = gemini
         self._carries: Final[dict[int, str]] = {}  # mutable-ok: per-block windows advanced in place.
         self._delta_types: Final[dict[int, str]] = {}  # mutable-ok: each block's delta type, for its flush.
         self._pending = b""
@@ -167,7 +244,7 @@ class AnthropicSSERestorer:
         if not self._is_sse:
             return self._emit(held)
         tail: Final = await self._restore_event(held) if held.strip() else held
-        flushed: Final = await self._flush_all()
+        flushed: Final = await self._flush_all() + await self._gemini.finish()
         separator: Final = b"\n\n" if tail.strip() and flushed else b""
         return self._emit(tail + separator + flushed)
 
@@ -199,7 +276,9 @@ class AnthropicSSERestorer:
             return await self._flush(index) + block
         if kind == "message_stop":
             return await self._flush_all() + block
-        if kind != "content_block_delta" or not await self._restore_delta(event):
+        if as_array(event.get("candidates")) is not None:
+            await self._gemini.restore(event)
+        elif kind != "content_block_delta" or not await self._restore_delta(event):
             return block
         ending: Final = "\r" if line.endswith("\r") else ""
         rewritten: Final = (
