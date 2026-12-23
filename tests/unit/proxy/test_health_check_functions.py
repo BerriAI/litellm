@@ -18,6 +18,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.db.health_check_latest import LatestHealthCheckRow
 from litellm.proxy.health_check import (
+    _perform_health_check,
     _same_health_check_model,
     perform_health_check,
     public_wildcard_children,
@@ -1459,3 +1460,35 @@ def test_split_by_model_ids_passes_anything_without_a_listed_model_id_to_the_rou
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+@pytest.mark.asyncio
+async def test_unbounded_health_sweep_lets_other_requests_run_before_every_probe_has_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deployments: Final = [
+        {"model_name": f"group-{i}", "litellm_params": {"model": "openai/gpt-4o-mini"}, "model_info": {"id": str(i)}}
+        for i in range(50)
+    ]
+    probes_started: Final[list[object]] = []
+
+    async def probe(*args: object, **kwargs: object) -> dict[str, object]:
+        probes_started.append(args)
+        await asyncio.sleep(0)
+        return {}
+
+    monkeypatch.setattr(litellm, "ahealth_check", probe)
+
+    async def probes_started_after_three_loop_turns() -> int:
+        for _ in range(3):
+            await asyncio.sleep(0)
+        return len(probes_started)
+
+    concurrent_request: Final = asyncio.create_task(probes_started_after_three_loop_turns())
+    healthy, unhealthy, _ = await _perform_health_check(deployments, max_concurrency=None)
+    started_when_request_ran: Final = await concurrent_request
+
+    assert started_when_request_ran < len(deployments), (
+        f"a request needing 3 event-loop turns waited behind {started_when_request_ran} of {len(deployments)} probes"
+    )
+    assert (len(healthy), len(unhealthy), len(probes_started)) == (50, 0, 50)
