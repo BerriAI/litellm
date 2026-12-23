@@ -1383,9 +1383,18 @@ def invoke_body_model(model: str, base_model: object) -> str:
 
     capability_model: Final = bedrock_capability_model(model, base_model)
     written_provider: Final = _provider_written_before_invoke_arn(model)
-    if written_provider is None or BaseAWSLLM.get_bedrock_invoke_provider(capability_model) == written_provider:
+    if written_provider is None or _same_invoke_provider(
+        BaseAWSLLM.get_bedrock_invoke_provider(capability_model), written_provider
+    ):
         return capability_model
     return model
+
+
+_LLAMA_INVOKE_PROVIDERS: Final = frozenset({"meta", "llama"})
+
+
+def _same_invoke_provider(named: str | None, written: str) -> bool:
+    return named == written or {named, written} <= _LLAMA_INVOKE_PROVIDERS
 
 
 def invoke_arn_runs_claude(model: str, base_model: object) -> bool:

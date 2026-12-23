@@ -3510,7 +3510,12 @@ def test_a_provider_written_before_an_arn_wins_over_base_model(
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize(
     ("spec", "base_model"),
-    [("mistral", "bedrock/mistral.mistral-large-3-675b-instruct"), ("qwen3", "bedrock/qwen.qwen3-coder-next")],
+    [
+        ("mistral", "bedrock/mistral.mistral-large-3-675b-instruct"),
+        ("qwen3", "bedrock/qwen.qwen3-coder-next"),
+        ("llama", "bedrock/meta.llama3-70b-instruct-v1:0"),
+        ("meta", "bedrock/meta.llama3-70b-instruct-v1:0"),
+    ],
 )
 def test_a_provider_written_before_an_arn_that_base_model_agrees_with_sends_the_base_models_body(
     _aws_test_credentials: None, spec: str, base_model: str
