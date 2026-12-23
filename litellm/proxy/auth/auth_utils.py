@@ -828,9 +828,9 @@ def _routed_opt_in_hop(
 
 
 def _opt_in_model_groups(
-    model: str, also_requested_models: tuple[str, ...], llm_router: Router | None, team_id: str | None = None
+    requested_models: tuple[str, ...], llm_router: Router | None, team_id: str | None = None
 ) -> frozenset[str]:
-    requested: Final = frozenset((model, *also_requested_models))
+    requested: Final = frozenset(requested_models)
     if llm_router is None:
         return requested
     registry: Final = llm_router.registry()
@@ -845,6 +845,14 @@ def _opt_in_model_groups(
 
 
 _MAX_OPT_IN_FALLBACK_MODELS: Final = 100
+
+
+def _batch_members(models: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        chain.from_iterable(
+            tuple(member.strip() for member in model.split(",")) if "," in model else (model,) for model in models
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -905,19 +913,18 @@ def _resolve_opt_in_groups(
     unresolved: UnresolvedModel = "reads",
     aws_fields_reach_provider: bool = True,
 ) -> _OptInGroups:
-    if len(frozenset(also_requested_models)) > _MAX_OPT_IN_FALLBACK_MODELS:
+    requested: Final = _batch_members((model, *also_requested_models))
+    if len(frozenset(requested[1:])) > _MAX_OPT_IN_FALLBACK_MODELS:
         raise ValueError(
             f"Rejected Request: the request names more than {_MAX_OPT_IN_FALLBACK_MODELS} fallback models, "
             "too many to check against configurable_clientside_auth_params."
         )
-    every: Final = _distinct_opt_in_groups(
-        _opt_in_model_groups(model, also_requested_models, llm_router, team_id), llm_router, team_id
-    )
+    every: Final = _distinct_opt_in_groups(_opt_in_model_groups(requested, llm_router, team_id), llm_router, team_id)
     served: Final = (
         every
         if served_models is None
         else _distinct_opt_in_groups(
-            _opt_in_model_groups(served_models[0] if served_models else "", served_models[1:], llm_router, team_id),
+            _opt_in_model_groups(_batch_members(served_models or ("",)), llm_router, team_id),
             llm_router,
             team_id,
         )

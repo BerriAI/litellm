@@ -5881,6 +5881,53 @@ def test_body_aws_credentials_and_region_pass_when_every_deployment_opts_in(para
 
 
 @pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize("model", ["openai/gpt-6-luna,pinned-bedrock", "openai/gpt-6-luna, pinned-bedrock"])
+@pytest.mark.parametrize("judged_after_key_lookup", [False, True])
+def test_body_aws_fields_are_judged_against_every_model_of_a_comma_separated_batch(
+    param: str, model: str, judged_after_key_lookup: bool
+) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": model, param: "caller-chosen"},
+            general_settings={},
+            llm_router=_pinned_bedrock_router(()),
+            model=model,
+            served_models=(model,) if judged_after_key_lookup else None,
+        )
+
+
+@pytest.mark.parametrize(
+    ("model", "opted_in"),
+    [("openai/gpt-6-luna,pinned-bedrock", ("aws_region_name",)), ("openai/gpt-6-luna,openai/gpt-6-luna-mini", ())],
+    ids=["aws-member-opts-in", "no-aws-member"],
+)
+def test_body_aws_region_passes_a_comma_separated_batch_whose_aws_models_opt_in(
+    model: str, opted_in: tuple[str, ...]
+) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": model, "aws_region_name": "caller-chosen"},
+            general_settings={},
+            llm_router=_pinned_bedrock_router(opted_in),
+            model=model,
+            served_models=(model,),
+        )
+        is True
+    )
+
+
+def test_a_comma_separated_batch_counts_toward_the_opt_in_model_cap() -> None:
+    model: Final = ",".join(f"openai/gpt-6-luna-{index}" for index in range(102))
+    with pytest.raises(ValueError, match="names more than 100 fallback models"):
+        is_request_body_safe(
+            request_body={"model": model, "aws_region_name": "caller-chosen"},
+            general_settings={},
+            llm_router=_pinned_bedrock_router(()),
+            model=model,
+        )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
 @pytest.mark.parametrize("route", [None, "/v1/rag/ingest"])
 def test_opted_in_aws_credentials_and_region_cannot_reference_the_proxys_secrets(param: str, route: str | None) -> None:
     with pytest.raises(ValueError, match=f"Rejected Request: {param} holds a secret reference"):
