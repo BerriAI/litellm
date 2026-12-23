@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Final
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -33,6 +33,7 @@ from litellm.llms.anthropic.common_utils import (
     ToolsWithoutStrict,
     is_claude_tool_target,
     process_anthropic_headers,
+    send_dropping_mismatched_thinking,
     strip_advisor_blocks_from_messages,
     tools_without_strict,
     without_stale_tool_search_results,
@@ -5379,3 +5380,50 @@ def test_process_anthropic_headers_prefers_the_anthropic_rate_limit_when_both_na
 
     assert processed["x-ratelimit-remaining-tokens"] == "11999000"
     assert processed["llm_provider-x-ratelimit-remaining-tokens"] == "49900"
+
+
+_STALE_THINKING_TURN: Final = (
+    {"role": "user", "content": "hi"},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "Greet back.", "signature": "sig-stale"},
+            {"type": "text", "text": "Hello."},
+        ],
+    },
+    {"role": "user", "content": "And now?"},
+)
+_TEXT_ONLY_TURN: Final = ({"role": "user", "content": "hi"},)
+_BOUND_TO_ANOTHER_CONVERSATION: Final = (
+    "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+)
+
+
+def _bad_request(message: str) -> litellm.BadRequestError:
+    return litellm.BadRequestError(message=message, model="claude-fable-5-2", llm_provider="anthropic")
+
+
+@pytest.mark.parametrize(
+    ("request_body", "rejection"),
+    [
+        ({"messages": list(_STALE_THINKING_TURN)}, "max_tokens: 99999999 is greater than the model's limit"),
+        (
+            {
+                "messages": list(_STALE_THINKING_TURN),
+                "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+            },
+            _BOUND_TO_ANOTHER_CONVERSATION,
+        ),
+        ({"messages": list(_TEXT_ONLY_TURN)}, _BOUND_TO_ANOTHER_CONVERSATION),
+    ],
+    ids=["another_bad_request", "caller_pinned_error", "nothing_to_strip"],
+)
+async def test_send_dropping_mismatched_thinking_raises_a_rejection_it_cannot_recover_without_resending(
+    request_body: dict[str, object], rejection: str
+) -> None:
+    send: Final = AsyncMock(side_effect=_bad_request(rejection))
+
+    with pytest.raises(litellm.BadRequestError, match=rejection.split(":")[0]):
+        await send_dropping_mismatched_thinking(send, request_body, caller_request=request_body)
+
+    assert send.await_count == 1

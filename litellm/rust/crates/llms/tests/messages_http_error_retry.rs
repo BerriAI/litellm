@@ -68,10 +68,7 @@ fn every_messages_provider_retries_like_the_python_base_config(
                 status,
                 case["error_text"].as_str().unwrap(),
                 &body,
-                &MessagesTransformContext {
-                    litellm_runs_a_tool: case["litellm_runs_a_tool"].as_bool().unwrap_or(false),
-                    ..MessagesTransformContext::default()
-                },
+                &MessagesTransformContext::default(),
             ) != expected
         })
         .map(|case| case["name"].as_str().unwrap())

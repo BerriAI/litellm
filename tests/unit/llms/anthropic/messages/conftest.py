@@ -1,6 +1,11 @@
-from collections.abc import Iterator
+import json
+import re
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import Final
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Final, TypeAlias
 from unittest.mock import MagicMock
 
 import pytest
@@ -127,3 +132,103 @@ def azure_model_without_minimal(local_model_cost_map: None) -> Iterator[str]:
     yield from _reasoner_refusing(
         WITHOUT_MINIMAL_MODEL, f"azure/{WITHOUT_MINIMAL_MODEL}", "azure", frozenset({"none", "minimal"})
     )
+
+
+DROP_MISMATCHED_THINKING: Final = {"prefix_mismatch_behavior": "drop_block"}
+THINKING_BINDING_BETA: Final = "thinking-binding-controls-2026-08-01"
+_SIGNATURE: Final = re.compile(rb'"signature"\s*:\s*"([^"]*)"')
+_BINDING_MISMATCH: Final = json.dumps(
+    {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "messages.1.content.0: Invalid `signature` in `thinking` block. "
+            "The block is bound to a different conversation.",
+        },
+    }
+).encode()
+
+ClaudeTurn: TypeAlias = tuple[str, Sequence[Mapping[str, object]]]
+ClaudeReply: TypeAlias = Callable[[Mapping[str, object]], ClaudeTurn]
+
+
+@dataclass(frozen=True, slots=True)
+class ClaudeRequest:
+    beta: str
+    body: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class ClaudeUpstream:
+    requests: Sequence[ClaudeRequest]
+
+
+def signed_by(model: str) -> str:
+    return f"signed-by-{model}"
+
+
+def _rejects_the_thinking(content: bytes, body: Mapping[str, object]) -> bool:
+    thinking: Final = body.get("thinking")
+    if isinstance(thinking, dict) and thinking.get("block_binding") == DROP_MISMATCHED_THINKING:
+        return False
+    own: Final = signed_by(str(body.get("model"))).encode()
+    return any(signature != own for signature in _SIGNATURE.findall(content))
+
+
+def _serve_claude(reply: ClaudeReply, servers: ExitStack) -> tuple[ClaudeUpstream, str]:
+    requests: Final[list[ClaudeRequest]] = []  # mutable-ok: the server thread appends each request as it arrives
+
+    class Claude(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            content: Final = self.rfile.read(int(self.headers["Content-Length"]))
+            body: Final = json.loads(content)
+            requests.append(ClaudeRequest(beta=self.headers.get("anthropic-beta", ""), body=body))
+            stop_reason, blocks = reply(body)
+            answer: Final = (
+                _BINDING_MISMATCH
+                if _rejects_the_thinking(content, body)
+                else json.dumps(
+                    {
+                        "id": "msg_test",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": body.get("model"),
+                        "content": blocks,
+                        "stop_reason": stop_reason,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 10, "output_tokens": 5},
+                    }
+                ).encode()
+            )
+            self.send_response(400 if answer is _BINDING_MISMATCH else 200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Claude)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    servers.callback(server.shutdown)
+    return ClaudeUpstream(requests=requests), f"http://127.0.0.1:{server.server_port}"
+
+
+@pytest.fixture
+def claude_binding_thinking(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[ClaudeReply], ClaudeUpstream]]:
+    """Starts a local Claude Messages API that rejects a thinking block another model signed, as Claude does
+    for a block bound to a different conversation, unless the request lets it drop mismatched blocks."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with ExitStack() as servers:
+
+        def serve(reply: ClaudeReply) -> ClaudeUpstream:
+            upstream, api_base = _serve_claude(reply, servers)
+            monkeypatch.setenv("ANTHROPIC_API_BASE", api_base)
+            return upstream
+
+        yield serve

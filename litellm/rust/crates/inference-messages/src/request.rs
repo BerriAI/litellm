@@ -46,7 +46,9 @@ use litellm_llms::base_llm::{
 };
 use litellm_llms::prompt_cache;
 use litellm_llms_types::{
-    formats::messages::{MessagesOptionalParams, MessagesRequest, Speed, SystemPrompt},
+    formats::messages::{
+        MessagesOptionalParams, MessagesRequest, Speed, SystemPrompt, ThinkingConfig,
+    },
     headers::ProviderSpecificHeaders,
     recognized::Recognized,
 };
@@ -210,6 +212,11 @@ pub(super) async fn provider_call(
         inject_stream_cost: false,
     };
     let trimmed = without_additional_drop_params(effective, &remaining_paths)?;
+    let trimmed = if shaping.settings.litellm_runs_a_tool {
+        dropping_mismatched_thinking(trimmed)
+    } else {
+        trimmed
+    };
 
     let auth_services = credentials.auth;
     let AuthenticatedCall {
@@ -268,7 +275,6 @@ pub(super) async fn provider_call(
         caller_final_turn_opens_with_unsigned_thinking: final_turn_opens_with_unsigned_thinking(
             &trimmed.messages,
         ),
-        litellm_runs_a_tool: shaping.settings.litellm_runs_a_tool,
         ..transform_context
     };
     let transformed = transform.transform_request(
@@ -663,6 +669,19 @@ fn without_additional_drop_params(
         params: serde_json::from_value(trimmed).map_err(invalid_request)?,
         ..request
     })
+}
+
+fn dropping_mismatched_thinking(request: MessagesRequest) -> MessagesRequest {
+    MessagesRequest {
+        params: MessagesOptionalParams {
+            thinking: request
+                .params
+                .thinking
+                .map(|thinking| thinking.map_known(ThinkingConfig::dropping_mismatched_blocks)),
+            ..request.params
+        },
+        ..request
+    }
 }
 
 fn without_dropped_keys(

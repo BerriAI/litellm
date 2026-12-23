@@ -69,9 +69,9 @@ async def _send_loop_turn(
     loop_call_args: Mapping[str, object], working_messages: Sequence[Mapping[str, object]]
 ) -> AnthropicMessagesResponse | Iterator[bytes] | AsyncIterator[object]:
     import litellm
-    from litellm.llms.anthropic.common_utils import resend_without_thinking_on_a_binding_mismatch
+    from litellm.llms.anthropic.common_utils import send_dropping_mismatched_thinking
 
-    return await resend_without_thinking_on_a_binding_mismatch(
+    return await send_dropping_mismatched_thinking(
         lambda request: _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(**request),
         {**loop_call_args, "messages": list(working_messages), "stream": False},
         caller_request=loop_call_args,

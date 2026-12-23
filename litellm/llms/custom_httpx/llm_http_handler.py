@@ -143,7 +143,10 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
     snapshot_original_request_before_retry,
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
-from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers
+from litellm.llms.anthropic.common_utils import (
+    anthropic_request_dropping_mismatched_thinking,
+    merge_anthropic_beta_headers,
+)
 from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp
 from litellm.llms.base_llm.anthropic_messages.transformation import (
     BaseAnthropicMessagesConfig,
@@ -778,11 +781,9 @@ async def _acreate_anthropic_messages(
 async def _acreate_anthropic_agentic_follow_up(
     request: Mapping[str, object],
 ) -> AnthropicMessagesResponse | AsyncIterator[object]:
-    from litellm.llms.anthropic.common_utils import resend_without_thinking_on_a_binding_mismatch
+    from litellm.llms.anthropic.common_utils import send_dropping_mismatched_thinking
 
-    return await resend_without_thinking_on_a_binding_mismatch(
-        _acreate_anthropic_messages, request, caller_request=request
-    )
+    return await send_dropping_mismatched_thinking(_acreate_anthropic_messages, request, caller_request=request)
 
 
 _GOAWAY_RETRY_MESSAGE: Final = "Vector store search connection was closed by an HTTP/2 GOAWAY, retrying once"
@@ -2986,13 +2987,13 @@ class BaseLLMHTTPHandler:
         if native_output_rebuild:
             return "native_output_rebuild"
         from litellm.llms.anthropic.common_utils import (
-            is_anthropic_invalid_thinking_block_error,
             is_anthropic_missing_leading_thinking_error,
+            is_anthropic_thinking_strip_error,
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
         )
 
-        strips_thinking: Final = is_anthropic_invalid_thinking_block_error(
+        strips_thinking: Final = is_anthropic_thinking_strip_error(
             error_text
         ) or is_anthropic_missing_leading_thinking_error(error_text)
         triggers: Final = tuple(
@@ -3102,7 +3103,6 @@ class BaseLLMHTTPHandler:
     ) -> httpx.Response:
         max_attempts: Final = max(provider_config.max_retry_on_anthropic_messages_http_error, 1)
         litellm_params_dict: Final = dict(litellm_params)
-        litellm_runs_a_tool: Final = self.sends_a_tool_litellm_runs(logging_obj, request_body.get("tools"))
         optional_params_dict: Final = dict(litellm_params)
         recovered_errors: tuple[httpx.HTTPStatusError, ...] = ()  # rebind-ok: a rebuilt body replays every recovery
         recovered_records: tuple[StandardLoggingRecoveredProviderError, ...] = ()  # rebind-ok: per-attempt records
@@ -3129,11 +3129,7 @@ class BaseLLMHTTPHandler:
                 )
                 hit_max_attempt = len(recovered_errors) + 1 == max_attempts
                 should_retry = provider_config.should_retry_anthropic_messages_on_http_error(
-                    e=e,
-                    litellm_params=litellm_params_dict,
-                    request_body=request_body,
-                    caller_messages=caller_messages,
-                    litellm_runs_a_tool=litellm_runs_a_tool,
+                    e=e, litellm_params=litellm_params_dict, request_body=request_body, caller_messages=caller_messages
                 )
                 if rebuild_body is None and (hit_max_attempt or not should_retry):
                     raise self._handle_error(e=e, provider_config=provider_config)
@@ -3257,13 +3253,18 @@ class BaseLLMHTTPHandler:
             anthropic_messages_optional_request_params,
         )
         stamp: Final = current_messages_key_hash_stamp()
-        request_params: Final = (
+        stamped_params: Final = (
             {
                 **filtered_params,
                 "metadata": {**(as_str_mapping(filtered_params.get("metadata")) or {}), "user_id": stamp.key_hash},
             }
             if stamp is not None and anthropic_messages_provider_config.is_native_messages_route()
             else filtered_params
+        )
+        request_params: Final = (
+            dict(anthropic_request_dropping_mismatched_thinking(stamped_params))
+            if self.sends_a_tool_litellm_runs(logging_obj, stamped_params.get("tools"))
+            else stamped_params
         )
         filters_beta_headers: Final = anthropic_messages_provider_config.should_filter_anthropic_beta_headers()
         if request_params.get("safeguards") is not None and filters_beta_headers:

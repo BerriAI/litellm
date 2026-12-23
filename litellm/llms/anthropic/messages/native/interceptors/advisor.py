@@ -23,7 +23,7 @@ import litellm.constants as _c
 from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.url_utils import validate_url
 from litellm.llms.anthropic.common_utils import (
-    resend_without_thinking_on_a_binding_mismatch,
+    send_dropping_mismatched_thinking,
     strip_advisor_blocks_from_messages,
 )
 from litellm.router_api import mark_advisor_orchestration_failure
@@ -125,7 +125,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
 
         while True:
             # --- Executor call (always non-streaming) ---
-            executor_response: AnthropicMessagesResponse = await resend_without_thinking_on_a_binding_mismatch(
+            executor_response: AnthropicMessagesResponse = await send_dropping_mismatched_thinking(
                 lambda request: _call_messages_handler(**request),
                 {
                     "model": model,
@@ -167,7 +167,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
 
             # --- Advisor sub-call (always non-streaming, no tools) ---
             try:
-                advisor_response: AnthropicMessagesResponse = await resend_without_thinking_on_a_binding_mismatch(
+                advisor_response: AnthropicMessagesResponse = await send_dropping_mismatched_thinking(
                     (lambda request: advisor_router.aanthropic_messages(**request))
                     if advisor_router is not None
                     else (

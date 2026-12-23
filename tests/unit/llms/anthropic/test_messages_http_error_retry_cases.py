@@ -42,7 +42,6 @@ class _RetryCase(TypedDict):
     status: ReadOnly[int]
     error_text: ReadOnly[str]
     thinking: ReadOnly[Mapping[str, object]]
-    litellm_runs_a_tool: NotRequired[ReadOnly[bool]]
     retried: ReadOnly[bool]
     stripped: ReadOnly[bool]
 
@@ -214,10 +213,7 @@ def test_the_http_error_retry_matches_the_shared_cases(config: BaseAnthropicMess
     body: Final = {**copy.deepcopy(RETRY["request"]), "thinking": case["thinking"]}
 
     retried: Final = config.should_retry_anthropic_messages_on_http_error(
-        e=_rejection(case),
-        litellm_params={},
-        request_body=body,
-        litellm_runs_a_tool=case.get("litellm_runs_a_tool", False),
+        e=_rejection(case), litellm_params={}, request_body=body
     )
     transformed: Final = config.transform_anthropic_messages_request_on_http_error(
         e=_rejection(case), request_data=copy.deepcopy(body)

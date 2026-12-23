@@ -387,6 +387,34 @@ impl ThinkingConfig {
             ..AdaptiveThinking::default()
         })
     }
+
+    pub fn dropping_mismatched_blocks(self) -> Self {
+        match self {
+            Self::Enabled(thinking) => Self::Enabled(EnabledThinking {
+                extra: with_drop_block_binding(thinking.extra),
+                ..thinking
+            }),
+            Self::Adaptive(thinking) => Self::Adaptive(AdaptiveThinking {
+                extra: with_drop_block_binding(thinking.extra),
+                ..thinking
+            }),
+            other @ (Self::Disabled(_) | Self::BetweenTools(_)) => other,
+        }
+    }
+}
+
+fn with_drop_block_binding(extra: Map<String, Value>) -> Map<String, Value> {
+    if extra.contains_key("block_binding") {
+        return extra;
+    }
+    let drop_block = Map::from_iter([(
+        "prefix_mismatch_behavior".to_owned(),
+        Value::from("drop_block"),
+    )]);
+    extra
+        .into_iter()
+        .chain([("block_binding".to_owned(), Value::Object(drop_block))])
+        .collect()
 }
 
 #[macro_rules_attribute::apply(crate::wire_type)]

@@ -8,7 +8,7 @@ use litellm_llms_types::{
     },
     providers::anthropic::{
         API_VERSION, AnthropicBeta, BETA_HEADER, BetaProvider, BetaSet, DEFAULT_HEADERS,
-        VERSION_HEADER, is_anthropic_thinking_binding_mismatch_error,
+        VERSION_HEADER,
     },
     recognized::{Recognized, is_one, python_str},
 };
@@ -35,11 +35,10 @@ use crate::{
     Error,
     anthropic::common_utils::{
         ANTHROPIC_API_BASE_ENV, ANTHROPIC_API_KEY_ENV, ANTHROPIC_AUTH_TOKEN_ENV,
-        ANTHROPIC_BASE_URL_ENV, OauthHandling, OauthToken,
-        anthropic_request_errors_on_thinking_binding_mismatch, complete_anthropic_url,
+        ANTHROPIC_BASE_URL_ENV, OauthHandling, OauthToken, complete_anthropic_url,
         drop_unpaired_advisor_blocks, existing_betas, get_api_key, get_auth_header,
-        has_advisor_tool, has_anthropic_credential, is_anthropic_invalid_thinking_block_error,
-        is_anthropic_missing_leading_thinking_error, is_anthropic_tool_use_id_pattern_error,
+        has_advisor_tool, has_anthropic_credential, is_anthropic_missing_leading_thinking_error,
+        is_anthropic_thinking_strip_error, is_anthropic_tool_use_id_pattern_error,
         is_claude_strict_tools_rejection, is_tool_search_used, map_messages, merge_beta_headers,
         messages_with_renamed_tool_use_ids, minted_oauth_environment,
         optionally_handle_anthropic_oauth, requires_native_compaction_beta, strip_advisor_blocks,
@@ -295,12 +294,6 @@ pub fn should_retry_anthropic_messages_on_http_error(
     if status != 400 {
         return false;
     }
-    if is_anthropic_thinking_binding_mismatch_error(error_text) {
-        return context.litellm_runs_a_tool
-            && !anthropic_request_errors_on_thinking_binding_mismatch(request_body)
-            && strip_thinking_blocks_from_anthropic_messages_request(request_body.clone())
-                != *request_body;
-    }
     if is_anthropic_tool_use_id_pattern_error(error_text)
         && messages_with_renamed_tool_use_ids(request_body).is_some()
     {
@@ -317,7 +310,7 @@ pub fn should_retry_anthropic_messages_on_http_error(
             && request_body.get("thinking").is_some()
             && context.caller_final_turn_opens_with_unsigned_thinking
             && !raw_final_turn_opens_with_unsigned_thinking(request_body.get("messages"));
-    let strips_an_invalid_thinking_block = is_anthropic_invalid_thinking_block_error(error_text)
+    let strips_an_invalid_thinking_block = is_anthropic_thinking_strip_error(error_text)
         && strip_thinking_blocks_from_anthropic_messages_request(request_body.clone())
             != *request_body;
     strips_an_invalid_thinking_block || lost_leading_thinking_to_the_strip
@@ -334,7 +327,7 @@ pub fn transform_anthropic_messages_request_on_http_error(
         strip_thinking_blocks_from_anthropic_messages_request(without_clear_thinking_edits(
             request_body,
         ))
-    } else if status == 400 && is_anthropic_invalid_thinking_block_error(error_text) {
+    } else if status == 400 && is_anthropic_thinking_strip_error(error_text) {
         reasons.push(RetryReason::ThinkingSignature);
         strip_thinking_blocks_from_anthropic_messages_request(request_body)
     } else {
@@ -1906,7 +1899,6 @@ mod tests {
                     claude_base_model: false,
                     keeps_unsigned_thinking: false,
                     caller_final_turn_opens_with_unsigned_thinking: false,
-                    litellm_runs_a_tool: false,
                 }
             );
             return;
@@ -2600,10 +2592,7 @@ mod tests {
                     status,
                     error_text,
                     &body,
-                    &MessagesTransformContext {
-                        litellm_runs_a_tool: case["litellm_runs_a_tool"].as_bool().unwrap_or(false),
-                        ..MessagesTransformContext::default()
-                    },
+                    &MessagesTransformContext::default(),
                 );
                 let stripped = case["stripped"].as_bool().unwrap();
                 let transformed = transform_anthropic_messages_request_on_http_error(

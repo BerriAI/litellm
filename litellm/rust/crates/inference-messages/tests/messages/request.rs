@@ -589,6 +589,66 @@ async fn additional_drop_params_remove_fields_before_sending(call: MessagesCall)
     assert_eq!(sent["top_k"], 3);
 }
 
+const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+#[rstest]
+#[case::adaptive(
+    true,
+    true,
+    json!({"type": "adaptive"}),
+    json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+    Some(BINDING_BETA)
+)]
+#[case::enabled(
+    true,
+    false,
+    json!({"type": "enabled", "budget_tokens": 1024}),
+    json!({"type": "enabled", "budget_tokens": 1024, "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+    Some(BINDING_BETA)
+)]
+#[case::the_callers_binding(
+    true,
+    true,
+    json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}),
+    json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}),
+    Some(BINDING_BETA)
+)]
+#[case::disabled(true, true, json!({"type": "disabled"}), json!({"type": "disabled"}), None)]
+#[case::only_the_callers_tools(false, true, json!({"type": "adaptive"}), json!({"type": "adaptive"}), None)]
+#[tokio::test]
+async fn a_tool_litellm_runs_lets_the_provider_drop_thinking_bound_to_another_prefix(
+    call: MessagesCall,
+    #[case] litellm_runs_a_tool: bool,
+    #[case] supports_adaptive_thinking: bool,
+    #[case] thinking: Value,
+    #[case] sent_thinking: Value,
+    #[case] beta: Option<&str>,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            settings: MessagesSettings {
+                litellm_runs_a_tool,
+                ..MessagesSettings::default()
+            },
+            capabilities: MessagesModelCapabilities {
+                supports_adaptive_thinking,
+                ..MessagesModelCapabilities::default()
+            },
+            ..MessagesShaping::default()
+        },
+        ..with_fields(call, json!({"max_tokens": 4096, "thinking": thinking}))
+    })
+    .await;
+
+    let sent = only_request(&upstream).await;
+    assert_eq!(sent.json()["thinking"], sent_thinking);
+    assert_eq!(sent.header("anthropic-beta"), beta);
+}
+
 #[rstest]
 #[case::thinking_dropped(
     MessagesModelCapabilities::default(),

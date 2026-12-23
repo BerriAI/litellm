@@ -12,7 +12,7 @@ import datetime
 import json
 import logging
 import sys
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import Dict, Final
 from unittest.mock import AsyncMock, patch
 
@@ -23,6 +23,13 @@ import respx
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.router import Router
+from tests.unit.llms.anthropic.messages.conftest import (
+    DROP_MISMATCHED_THINKING,
+    ClaudeReply,
+    ClaudeTurn,
+    ClaudeUpstream,
+    signed_by,
+)
 
 ADVISOR_TOOL = {
     "type": "advisor_20260301",
@@ -1415,87 +1422,91 @@ async def test_advisor_context_excludes_in_sequence_system_rows():
     assert "system" in executor_roles
 
 
-_EXECUTOR_THINKING_HISTORY: Final = [
+_EXECUTOR: Final = "claude-fable-5-2"
+_ADVISOR: Final = "claude-opus-5-6"
+_DROPPING_MISMATCHED_THINKING: Final = {"type": "adaptive", "block_binding": DROP_MISMATCHED_THINKING}
+
+_EXECUTOR_THINKING_HISTORY: Final = (
     *MESSAGES,
     {
         "role": "assistant",
         "content": [
-            {"type": "thinking", "thinking": "Trial division up to sqrt(n).", "signature": "sig-executor"},
+            {"type": "thinking", "thinking": "Trial division up to sqrt(n).", "signature": signed_by(_EXECUTOR)},
             {"type": "text", "text": "Here is a first draft."},
         ],
     },
     {"role": "user", "content": "Make it faster."},
-]
-
-
-def _bad_request(model: str, message: str) -> litellm.BadRequestError:
-    return litellm.BadRequestError(message=message, model=model, llm_provider="vertex_ai")
-
-
-_BINDING_MISMATCH: Final = (
-    "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
 )
 
-_PINNED_ERROR_THINKING: Final = {
-    "type": "enabled",
-    "budget_tokens": 1024,
-    "block_binding": {"prefix_mismatch_behavior": "error"},
-}
+
+def _advised_turn(request: Mapping[str, object]) -> ClaudeTurn:
+    if request.get("model") == _ADVISOR:
+        return "end_turn", ({"type": "text", "text": "Use a sieve."},)
+    if "tool_result" in json.dumps(request["messages"]):
+        return "end_turn", ({"type": "text", "text": "Final answer."},)
+    return "tool_use", (
+        {"type": "tool_use", "id": "toolu_advisor_01", "name": "advisor", "input": {"question": "How to speed it up?"}},
+    )
+
+
+async def _returning_a_bad_request(call: Awaitable[object]) -> object:
+    try:
+        return await call
+    except litellm.BadRequestError as error:
+        return error
 
 
 async def _advise_on_executor_thinking(
-    mock_call, thinking: dict | None = None, litellm_logging_obj: LitellmLogging | None = None
-) -> dict:
-    from litellm.llms.anthropic.messages.native.interceptors.advisor import (
-        AdvisorOrchestrationHandler,
-    )
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+    thinking: Mapping[str, object],
+    litellm_logging_obj: LitellmLogging | None = None,
+) -> tuple[ClaudeUpstream, object]:
+    from litellm.llms.anthropic.messages.native.interceptors.advisor import AdvisorOrchestrationHandler
 
-    with patch(
-        "litellm.llms.anthropic.messages.native.interceptors.advisor._call_messages_handler",
-        side_effect=mock_call,
-    ):
-        return await AdvisorOrchestrationHandler().handle(
-            model="vertex_ai/claude-fable-5-2",
-            messages=_EXECUTOR_THINKING_HISTORY,
-            tools=[ADVISOR_TOOL],
+    upstream: Final = claude_binding_thinking(_advised_turn)
+    result: Final = await _returning_a_bad_request(
+        AdvisorOrchestrationHandler().handle(
+            model=f"anthropic/{_EXECUTOR}",
+            messages=list(_EXECUTOR_THINKING_HISTORY),
+            tools=[{**ADVISOR_TOOL, "model": _ADVISOR}],
             stream=False,
-            max_tokens=512,
-            custom_llm_provider="vertex_ai",
+            max_tokens=2048,
+            custom_llm_provider="anthropic",
             thinking=thinking,
             litellm_logging_obj=litellm_logging_obj,
         )
+    )
+    return upstream, result
 
 
-def _backend_rejecting_executor_thinking():
-    sent_thinking = []
-
-    async def mock_call(model, messages, tools, stream, max_tokens, **kwargs):
-        sent_thinking.append("sig-executor" in str(messages))
-        if sent_thinking[-1]:
-            raise _bad_request(model, _BINDING_MISMATCH)
-        if tools is None:
-            return _make_text_response("Advice.", model="claude-opus-4-6")
-        if len(sent_thinking) == 2:
-            return _make_advisor_tool_use_response()
-        return _make_text_response("Final answer.")
-
-    return mock_call, sent_thinking
+def _sent(upstream: ClaudeUpstream) -> list[tuple[object, object, bool]]:
+    return [
+        (request.body.get("model"), request.body.get("thinking"), "signature" in json.dumps(request.body["messages"]))
+        for request in upstream.requests
+    ]
 
 
-async def test_advisor_sub_calls_resend_once_without_thinking_on_a_binding_mismatch():
-    mock_call, sent_thinking = _backend_rejecting_executor_thinking()
+async def test_advisor_executor_drops_mismatched_thinking_and_the_advisor_is_resent_without_the_executors(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+) -> None:
+    upstream, result = await _advise_on_executor_thinking(claude_binding_thinking, {"type": "adaptive"})
 
-    result = await _advise_on_executor_thinking(mock_call)
+    assert _sent(upstream) == [
+        (_EXECUTOR, _DROPPING_MISMATCHED_THINKING, True),
+        (_ADVISOR, None, True),
+        (_ADVISOR, None, False),
+        (_EXECUTOR, _DROPPING_MISMATCHED_THINKING, True),
+    ]
+    assert isinstance(result, dict)
+    assert result["content"][0]["text"] == "Final answer."
 
-    assert sent_thinking == [True, False, True, False, True, False]
-    assert "Final answer." in result["content"][0]["text"]
 
-
-async def test_advisor_sub_call_resends_are_reported_as_recovered_provider_errors():
-    mock_call, _ = _backend_rejecting_executor_thinking()
+async def test_advisor_resend_without_thinking_is_reported_as_a_recovered_provider_error(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+) -> None:
     logging_obj: Final = LitellmLogging(
-        model="vertex_ai/claude-fable-5-2",
-        messages=_EXECUTOR_THINKING_HISTORY,
+        model=f"anthropic/{_EXECUTOR}",
+        messages=list(_EXECUTOR_THINKING_HISTORY),
         stream=False,
         call_type="anthropic_messages",
         start_time=datetime.datetime(2026, 1, 1),
@@ -1503,47 +1514,23 @@ async def test_advisor_sub_call_resends_are_reported_as_recovered_provider_error
         function_id="advisor-recovery",
     )
 
-    await _advise_on_executor_thinking(mock_call, litellm_logging_obj=logging_obj)
+    await _advise_on_executor_thinking(claude_binding_thinking, {"type": "adaptive"}, logging_obj)
 
     assert [(error["attempt"], error["trigger"]) for error in logging_obj.recovered_provider_errors or ()] == [
-        (1, "thinking_strip"),
-        (2, "thinking_strip"),
-        (3, "thinking_strip"),
+        (1, "thinking_strip")
     ]
 
 
-@pytest.mark.parametrize(
-    ("rejecting_call", "expected_calls"),
-    [("executor", ["executor"]), ("advisor", ["executor", "advisor"])],
-)
-async def test_advisor_sub_calls_return_a_binding_mismatch_when_the_caller_pinned_error(
-    rejecting_call: str, expected_calls: list[str]
-):
-    sent = []
+async def test_advisor_returns_a_binding_mismatch_when_the_caller_pinned_error(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+) -> None:
+    pinned: Final = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}
 
-    async def mock_call(model, messages, tools, stream, max_tokens, **kwargs):
-        sent.append("executor" if tools is not None else "advisor")
-        if sent[-1] == rejecting_call:
-            raise _bad_request(model, _BINDING_MISMATCH)
-        return _make_advisor_tool_use_response()
+    upstream, result = await _advise_on_executor_thinking(claude_binding_thinking, pinned)
 
-    with pytest.raises(litellm.BadRequestError, match="bound to a different conversation"):
-        await _advise_on_executor_thinking(mock_call, thinking=_PINNED_ERROR_THINKING)
-
-    assert sent == expected_calls
-
-
-async def test_advisor_sub_calls_raise_other_bad_requests_without_a_resend():
-    sent = []
-
-    async def mock_call(model, messages, tools, stream, max_tokens, **kwargs):
-        sent.append(messages)
-        raise _bad_request(model, "messages.3.content.0: Invalid `signature` in `thinking` block")
-
-    with pytest.raises(litellm.BadRequestError, match="Invalid `signature`"):
-        await _advise_on_executor_thinking(mock_call)
-
-    assert sent == [_EXECUTOR_THINKING_HISTORY]
+    assert _sent(upstream) == [(_EXECUTOR, pinned, True), (_ADVISOR, None, True)]
+    assert isinstance(result, litellm.BadRequestError)
+    assert "bound to a different conversation" in str(result)
 
 
 def _chat_completion(message: dict[str, object], finish_reason: str) -> httpx.Response:

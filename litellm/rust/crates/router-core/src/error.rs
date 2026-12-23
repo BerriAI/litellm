@@ -3,8 +3,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use litellm_llms_types::providers::anthropic::is_anthropic_thinking_binding_mismatch_error;
-
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// The config reached a host step its host does not answer.
@@ -599,10 +597,11 @@ impl AttemptError {
     fn is_thinking_binding_mismatch(&self) -> bool {
         self.status == Some(400)
             && self.kind == FailureKind::BadRequest
-            && self
-                .detail
-                .as_deref()
-                .is_some_and(is_anthropic_thinking_binding_mismatch_error)
+            && self.detail.as_deref().is_some_and(|detail| {
+                detail
+                    .to_ascii_lowercase()
+                    .contains("bound to a different conversation")
+            })
     }
 
     /// The dynamic queue refused the attempt: the request ends with this error and runs no fallback.

@@ -248,52 +248,6 @@ async fn other_failures_reach_the_caller_without_a_retry(
     assert!(observed_retries(&host).is_empty());
 }
 
-#[rstest]
-#[tokio::test]
-async fn a_binding_mismatch_on_a_tool_litellm_runs_is_sent_once_more_without_thinking(
-    call: MessagesCall,
-) {
-    let upstream = upstream([rejection(400, BOUND_ELSEWHERE), message_response()]).await;
-    let replayed = replay(call, upstream.uri(), false, enabled());
-    let host = RecordingCall::<Messages>::new(MessagesCall {
-        shaping: MessagesShaping {
-            settings: MessagesSettings {
-                litellm_runs_a_tool: true,
-                ..MessagesSettings::default()
-            },
-            ..MessagesShaping::default()
-        },
-        ..replayed
-    });
-
-    execute(&host).await.expect("the retry succeeds");
-
-    let sent: Vec<Value> = received(&upstream)
-        .await
-        .iter()
-        .map(|request| json!([request.json()["thinking"], request.json()["messages"]]))
-        .collect();
-    assert_eq!(
-        sent,
-        [
-            json!([enabled(), [
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": [
-                    {"type": "thinking", "thinking": "plan", "signature": "sig"},
-                    {"type": "text", "text": "hello"}
-                ]},
-                {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "opaque"}]},
-                {"role": "user", "content": "again"}
-            ]]),
-            json!([null, [
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
-                {"role": "user", "content": "again"}
-            ]])
-        ]
-    );
-}
-
 const MUST_START_WITH_THINKING: &str = "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`.";
 
 fn weather_round(thinking: Option<Value>) -> Value {

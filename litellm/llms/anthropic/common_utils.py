@@ -2589,6 +2589,13 @@ def is_anthropic_thinking_binding_mismatch_error(error_text: str) -> bool:
     return "bound to a different conversation" in error_text.lower()
 
 
+def is_anthropic_thinking_strip_error(error_text: str) -> bool:
+    """A binding mismatch goes back to the caller, since a strip mints thinking against a history it never sends."""
+    return is_anthropic_invalid_thinking_block_error(error_text) and not is_anthropic_thinking_binding_mismatch_error(
+        error_text
+    )
+
+
 def anthropic_request_errors_on_thinking_binding_mismatch(request_body: object) -> bool:
     """``thinking.block_binding.prefix_mismatch_behavior: error`` is the caller asking
     for the 400, so a retry that strips thinking must not override it."""
@@ -2935,21 +2942,33 @@ def anthropic_messages_request_without_thinking(request: Mapping[str, object]) -
     )
 
 
-async def resend_without_thinking_on_a_binding_mismatch(
+def anthropic_request_dropping_mismatched_thinking(request: Mapping[str, object]) -> Mapping[str, object]:
+    """The provider drops only the thinking blocks bound to another prefix, keeping a binding the caller set."""
+    thinking: Final = validated_object_mapping(request.get("thinking"))
+    if thinking is None or thinking.get("type") not in ("adaptive", "enabled") or "block_binding" in thinking:
+        return request
+    return MappingProxyType(
+        {**request, "thinking": {**thinking, "block_binding": {"prefix_mismatch_behavior": "drop_block"}}}
+    )
+
+
+async def send_dropping_mismatched_thinking(
     send: Callable[[Mapping[str, object]], Awaitable[_SentT]],
     request: Mapping[str, object],
     *,
     caller_request: Mapping[str, object],
 ) -> _SentT:
-    """For a request LiteLLM built, whose thinking the provider binds to a prefix the caller never sent."""
+    """For a request LiteLLM built, whose thinking the provider binds to a prefix the caller never sent. One
+    with no thinking setting to carry the binding is resent once without thinking."""
+    bound: Final = anthropic_request_dropping_mismatched_thinking(request)
     try:
-        return await send(request)
+        return await send(bound)
     except litellm.BadRequestError as error:
-        unbound: Final = anthropic_messages_request_without_thinking(request)
+        unbound: Final = anthropic_messages_request_without_thinking(bound)
         if (
             not is_anthropic_thinking_binding_mismatch_error(str(error))
             or anthropic_request_errors_on_thinking_binding_mismatch(caller_request)
-            or unbound == request
+            or unbound == bound
         ):
             raise
         _record_thinking_strip(caller_request.get("litellm_logging_obj"), error)

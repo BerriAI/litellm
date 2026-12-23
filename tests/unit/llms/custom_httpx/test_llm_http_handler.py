@@ -2471,10 +2471,11 @@ def _bound_thinking_request(thinking: Mapping[str, object], tools: Sequence[Mapp
     (
         ({"type": "adaptive"}, ()),
         ({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}, ()),
-        ({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}, (_WEB_SEARCH_TOOL,)),
+        ({"type": "adaptive"}, (_WEB_SEARCH_TOOL,)),
+        ({"type": "adaptive"}, (_RETRIEVE_TOOL,)),
         ({"type": "adaptive"}, ({"name": "Bash", "input_schema": {"type": "object"}},)),
     ),
-    ids=("unpinned", "pinned", "pinned_with_web_search", "client_tool"),
+    ids=("unpinned", "pinned", "web_search_interception", "callback_retrieval_tool", "client_tool"),
 )
 async def test_anthropic_post_returns_a_thinking_binding_mismatch_without_stripping_and_retrying(
     thinking: Mapping[str, object], tools: Sequence[Mapping[str, object]]
@@ -2491,27 +2492,77 @@ async def test_anthropic_post_returns_a_thinking_binding_mismatch_without_stripp
     assert http_client.post.await_count == 1
 
 
+_DROP_MISMATCHED_BLOCKS: Final = {"prefix_mismatch_behavior": "drop_block"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("tool", "callbacks"),
-    ((_WEB_SEARCH_TOOL, ()), (_RETRIEVE_TOOL, (_RetrievalCallback(),))),
-    ids=("web_search_interception", "callback_retrieval_tool"),
+    ("model", "thinking", "tool", "sent_thinking", "binding_beta_sent"),
+    (
+        (
+            "claude-sonnet-5-5",
+            {"type": "adaptive"},
+            _WEB_SEARCH_TOOL,
+            {"type": "adaptive", "block_binding": _DROP_MISMATCHED_BLOCKS},
+            True,
+        ),
+        (
+            "claude-haiku-4-5",
+            {"type": "enabled", "budget_tokens": 1024},
+            _RETRIEVE_TOOL,
+            {"type": "enabled", "budget_tokens": 1024, "block_binding": _DROP_MISMATCHED_BLOCKS},
+            True,
+        ),
+        (
+            "claude-sonnet-5-5",
+            {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+            _WEB_SEARCH_TOOL,
+            {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
+            True,
+        ),
+        ("claude-sonnet-5-5", {"type": "disabled"}, _WEB_SEARCH_TOOL, {"type": "between_tools"}, False),
+        (
+            "claude-sonnet-5-5",
+            {"type": "adaptive"},
+            {"name": "Bash", "input_schema": {"type": "object"}},
+            {"type": "adaptive"},
+            False,
+        ),
+    ),
+    ids=("web_search_interception", "callback_retrieval_tool", "caller_binding", "thinking_off", "client_tool"),
 )
-async def test_anthropic_post_strips_thinking_on_a_binding_mismatch_when_litellm_runs_a_tool(
-    tool: Mapping[str, object], callbacks: Sequence[CustomLogger]
+async def test_anthropic_messages_carrying_a_tool_litellm_runs_let_the_provider_drop_mismatched_thinking(
+    model: str,
+    thinking: Mapping[str, object],
+    tool: Mapping[str, object],
+    sent_thinking: object,
+    binding_beta_sent: bool,
 ) -> None:
-    http_client: Final = Mock()
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+    from litellm.types.llms.anthropic import ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER
 
-    response: Final = await _post_bound_thinking(
-        _bound_thinking_request({"type": "adaptive"}, (tool,)), http_client, callbacks
+    upstream: Final = Mock(return_value=httpx.Response(200, json=_messages_reply("msg_1", 10, 1)))
+    logging_obj: Final = _first_round([{"role": "user", "content": "hi"}])
+    logging_obj.dynamic_success_callbacks = [_RetrievalCallback()]
+
+    await BaseLLMHTTPHandler().async_anthropic_messages_handler(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_provider_config=AnthropicMessagesConfig(),
+        anthropic_messages_optional_request_params={"max_tokens": 4096, "thinking": thinking, "tools": [tool]},
+        custom_llm_provider="anthropic",
+        litellm_params=GenericLiteLLMParams(),
+        logging_obj=logging_obj,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(upstream)),
+        api_key="test-key",
+        kwargs={},
     )
 
-    assert response.status_code == 200
-    assert http_client.post.await_count == 2
-    resent: Final = json.loads(http_client.post.await_args_list[1].kwargs["data"])
-    assert "thinking" not in resent
-    assert resent["messages"][1]["content"] == [{"type": "text", "text": "hello"}]
-    assert resent["tools"] == [tool]
+    sent: Final[httpx.Request] = upstream.call_args.args[0]
+    assert json.loads(sent.content)["thinking"] == sent_thinking
+    assert (ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER in sent.headers.get("anthropic-beta", "")) is (
+        binding_beta_sent
+    )
 
 
 @pytest.mark.asyncio
@@ -6597,35 +6648,30 @@ def _sent_block_types(body: Mapping[str, object]) -> list[str]:
     return [block["type"] for block in TypeAdapter(list[dict[str, object]]).validate_python(list(chain(*contents)))]
 
 
-@pytest.mark.asyncio
-async def test_anthropic_agentic_follow_up_bound_to_another_conversation_is_sent_again_without_thinking() -> None:
-    follow_up_messages: Final = [
-        {"role": "user", "content": "search"},
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "thinking", "thinking": "look it up", "signature": "sig-first-round"},
-                {"type": "tool_use", "id": "toolu_1", "name": "litellm_web_search", "input": {"query": "q"}},
-            ],
-        },
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "result"}]},
-    ]
-    sent: Final[list[dict[str, object]]] = []
+_SEARCHED_ROUND: Final = (
+    {"role": "user", "content": "search"},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "look it up", "signature": "sig-first-round"},
+            {"type": "tool_use", "id": "toolu_1", "name": "litellm_web_search", "input": {"query": "q"}},
+        ],
+    },
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "result"}]},
+)
 
-    def upstream(request: httpx.Request) -> httpx.Response:
-        sent.append(json.loads(request.content))
-        if len(sent) == 1:
-            return httpx.Response(400, json=_THINKING_BOUND_ELSEWHERE)
-        return httpx.Response(200, json=_messages_reply("msg_follow_up", 300, 30))
 
-    served: Final = await BaseLLMHTTPHandler()._execute_anthropic_agentic_plan(
+async def _serve_follow_up(
+    upstream: Callable[[httpx.Request], httpx.Response], optional_params: Mapping[str, object]
+) -> object:
+    return await BaseLLMHTTPHandler()._execute_anthropic_agentic_plan(
         plan=AgenticLoopPlan(
-            run_agentic_loop=True, request_patch=AgenticLoopRequestPatch(messages=follow_up_messages)
+            run_agentic_loop=True, request_patch=AgenticLoopRequestPatch(messages=list(_SEARCHED_ROUND))
         ),
         model="anthropic/claude-sonnet-5-5",
-        messages=follow_up_messages[:1],
-        anthropic_messages_optional_request_params={"thinking": {"type": "enabled", "budget_tokens": 1024}},
-        logging_obj=_first_round(follow_up_messages[:1]),
+        messages=list(_SEARCHED_ROUND[:1]),
+        anthropic_messages_optional_request_params=optional_params,
+        logging_obj=_first_round(_SEARCHED_ROUND[:1]),
         kwargs={"api_key": "test-key", "client": AsyncHTTPHandler(transport=httpx.MockTransport(upstream))},
         depth=0,
         max_loops=3,
@@ -6633,10 +6679,38 @@ async def test_anthropic_agentic_follow_up_bound_to_another_conversation_is_sent
         fingerprint="fp",
     )
 
+
+@pytest.mark.asyncio
+async def test_anthropic_agentic_follow_up_lets_the_provider_drop_thinking_bound_to_the_first_round() -> None:
+    upstream: Final = Mock(return_value=httpx.Response(200, json=_messages_reply("msg_follow_up", 300, 30)))
+
+    served: Final = await _serve_follow_up(upstream, {"thinking": {"type": "adaptive"}})
+
     assert isinstance(served, dict)
     assert served["id"] == "msg_follow_up"
-    assert [("thinking" in body, "thinking" in _sent_block_types(body)) for body in sent] == [(True, True), (False, False)]
-    assert _sent_block_types(sent[1]) == ["tool_use", "tool_result"]
+    sent: Final = json.loads(upstream.call_args.args[0].content)
+    assert sent["thinking"] == {"type": "adaptive", "block_binding": _DROP_MISMATCHED_BLOCKS}
+    assert _sent_block_types(sent) == ["thinking", "tool_use", "tool_result"]
+    assert upstream.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_anthropic_agentic_follow_up_without_a_thinking_setting_is_sent_again_without_thinking() -> None:
+    upstream: Final = Mock(
+        side_effect=(
+            httpx.Response(400, json=_THINKING_BOUND_ELSEWHERE),
+            httpx.Response(200, json=_messages_reply("msg_follow_up", 300, 30)),
+        )
+    )
+
+    served: Final = await _serve_follow_up(upstream, {})
+
+    assert isinstance(served, dict)
+    assert served["id"] == "msg_follow_up"
+    assert [_sent_block_types(json.loads(call.args[0].content)) for call in upstream.call_args_list] == [
+        ["thinking", "tool_use", "tool_result"],
+        ["tool_use", "tool_result"],
+    ]
 
 
 class _PlannedChatLoop(CustomLogger):
