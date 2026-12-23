@@ -514,7 +514,9 @@ def _wiki_turn(request: Mapping[str, object]) -> ClaudeTurn:
 
 
 async def _ask_the_wiki_through_mcp(
-    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream], thinking: dict[str, object] | None
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+    thinking: dict[str, object] | None,
+    model: str = "anthropic/claude-fable-5-2",
 ) -> tuple[ClaudeUpstream, object]:
     from litellm.responses.mcp.request_context import MCPRequestContext
 
@@ -533,7 +535,7 @@ async def _ask_the_wiki_through_mcp(
             litellm.anthropic.messages.acreate(
                 max_tokens=2048,
                 messages=list(_THINKING_HISTORY),
-                model="anthropic/claude-fable-5-2",
+                model=model,
                 tools=[{**MCP_REFERENCE, "server_url": "litellm_proxy"}],
                 thinking=thinking,
             )
@@ -556,10 +558,26 @@ async def test_anthropic_messages_with_mcp_lets_the_provider_drop_thinking_bound
 
 
 @pytest.mark.asyncio
-async def test_anthropic_messages_with_mcp_resends_a_turn_without_thinking_when_no_thinking_setting_can_carry_the_drop(
+async def test_anthropic_messages_with_mcp_lets_a_model_thinking_by_default_drop_thinking_with_no_thinking_setting(
     claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
 ) -> None:
     upstream, result = await _ask_the_wiki_through_mcp(claude_binding_thinking, thinking=None)
+
+    assert [request.body.get("thinking") for request in upstream.requests] == [
+        {"type": "adaptive", "block_binding": DROP_MISMATCHED_THINKING}
+    ] * 2
+    assert all("signature" in json.dumps(request.body) for request in upstream.requests)
+    assert isinstance(result, dict)
+    assert result["content"] == [{"type": "text", "text": "done"}]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_with_mcp_resends_a_turn_without_thinking_when_no_thinking_setting_can_carry_the_drop(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+) -> None:
+    upstream, result = await _ask_the_wiki_through_mcp(
+        claude_binding_thinking, thinking=None, model="anthropic/claude-sonnet-4-6"
+    )
 
     assert ["signature" in json.dumps(request.body) for request in upstream.requests] == [True, False, True, False]
     assert isinstance(result, dict)

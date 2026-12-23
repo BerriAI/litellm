@@ -2942,13 +2942,28 @@ def anthropic_messages_request_without_thinking(request: Mapping[str, object]) -
     )
 
 
-def anthropic_request_dropping_mismatched_thinking(request: Mapping[str, object]) -> Mapping[str, object]:
-    """The provider drops only the thinking blocks bound to another prefix, keeping a binding the caller set."""
+def anthropic_request_dropping_mismatched_thinking(
+    request: Mapping[str, object], model: str, custom_llm_provider: str
+) -> Mapping[str, object]:
+    """The provider drops only the thinking blocks bound to another prefix, keeping a binding the caller set. Only
+    adaptive thinking models check the prefix, and one that thinks by default reads an omitted setting as adaptive."""
+    if not AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider):
+        return request
+    drop_block: Final = {"prefix_mismatch_behavior": "drop_block"}
+    if request.get("thinking") is None and AnthropicModelInfo.thinks_by_default(model, custom_llm_provider):
+        return MappingProxyType({**request, "thinking": {"type": "adaptive", "block_binding": drop_block}})
     thinking: Final = validated_object_mapping(request.get("thinking"))
     if thinking is None or thinking.get("type") not in ("adaptive", "enabled") or "block_binding" in thinking:
         return request
-    return MappingProxyType(
-        {**request, "thinking": {**thinking, "block_binding": {"prefix_mismatch_behavior": "drop_block"}}}
+    return MappingProxyType({**request, "thinking": {**thinking, "block_binding": drop_block}})
+
+
+def _requested_model(request: Mapping[str, object]) -> tuple[str, str]:
+    model: Final = request.get("model")
+    custom_llm_provider: Final = request.get("custom_llm_provider")
+    return (
+        model if isinstance(model, str) else "",
+        custom_llm_provider if isinstance(custom_llm_provider, str) else "",
     )
 
 
@@ -2960,16 +2975,15 @@ async def send_dropping_mismatched_thinking(
 ) -> _SentT:
     """For a request LiteLLM built, whose thinking the provider binds to a prefix the caller never sent. One
     with no thinking setting to carry the binding is resent once without thinking."""
-    bound: Final = anthropic_request_dropping_mismatched_thinking(request)
+    pinned: Final = anthropic_request_errors_on_thinking_binding_mismatch(caller_request)
+    bound: Final = (
+        request if pinned else anthropic_request_dropping_mismatched_thinking(request, *_requested_model(request))
+    )
     try:
         return await send(bound)
     except litellm.BadRequestError as error:
         unbound: Final = anthropic_messages_request_without_thinking(bound)
-        if (
-            not is_anthropic_thinking_binding_mismatch_error(str(error))
-            or anthropic_request_errors_on_thinking_binding_mismatch(caller_request)
-            or unbound == bound
-        ):
+        if not is_anthropic_thinking_binding_mismatch_error(str(error)) or pinned or unbound == bound:
             raise
         _record_thinking_strip(caller_request.get("litellm_logging_obj"), error)
         return await send(unbound)

@@ -3262,7 +3262,7 @@ class BaseLLMHTTPHandler:
             else filtered_params
         )
         request_params: Final = (
-            dict(anthropic_request_dropping_mismatched_thinking(stamped_params))
+            dict(anthropic_request_dropping_mismatched_thinking(stamped_params, model, custom_llm_provider))
             if self.sends_a_tool_litellm_runs(logging_obj, stamped_params.get("tools"))
             else stamped_params
         )

@@ -5427,3 +5427,56 @@ async def test_send_dropping_mismatched_thinking_raises_a_rejection_it_cannot_re
         await send_dropping_mismatched_thinking(send, request_body, caller_request=request_body)
 
     assert send.await_count == 1
+
+
+_DROP_BLOCK: Final = {"prefix_mismatch_behavior": "drop_block"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "thinking", "sent_thinking"),
+    [
+        (
+            "us.anthropic.claude-opus-4-1-20250805-v1:0",
+            "bedrock",
+            {"type": "enabled", "budget_tokens": 1024},
+            {"type": "enabled", "budget_tokens": 1024},
+        ),
+        (
+            "us.anthropic.claude-sonnet-4-6",
+            "bedrock",
+            {"type": "enabled", "budget_tokens": 1024},
+            {"type": "enabled", "budget_tokens": 1024, "block_binding": _DROP_BLOCK},
+        ),
+        ("claude-fable-5-2", "vertex_ai", None, {"type": "adaptive", "block_binding": _DROP_BLOCK}),
+        ("anthropic/claude-fable-5-2", None, None, {"type": "adaptive", "block_binding": _DROP_BLOCK}),
+        ("claude-sonnet-4-6", "anthropic", None, None),
+        ("claude-fable-5-2", "anthropic", {"type": "between_tools"}, {"type": "between_tools"}),
+    ],
+    ids=[
+        "no_adaptive_thinking",
+        "enabled_on_adaptive_model",
+        "omitted_on_model_thinking_by_default",
+        "provider_from_model_prefix",
+        "omitted_on_model_thinking_when_asked",
+        "thinking_off",
+    ],
+)
+async def test_send_dropping_mismatched_thinking_sends_the_drop_only_where_the_model_checks_the_prefix(
+    model: str,
+    custom_llm_provider: str | None,
+    thinking: dict[str, object] | None,
+    sent_thinking: dict[str, object] | None,
+) -> None:
+    request_body: Final = {
+        "model": model,
+        "messages": list(_STALE_THINKING_TURN),
+        **({} if custom_llm_provider is None else {"custom_llm_provider": custom_llm_provider}),
+        **({} if thinking is None else {"thinking": thinking}),
+    }
+    send: Final = AsyncMock(return_value="sent")
+
+    assert await send_dropping_mismatched_thinking(send, request_body, caller_request=request_body) == "sent"
+
+    assert send.await_args.args[0].get("thinking") == sent_thinking

@@ -1425,6 +1425,7 @@ async def test_advisor_context_excludes_in_sequence_system_rows():
 
 _EXECUTOR: Final = "claude-fable-5-2"
 _ADVISOR: Final = "claude-opus-5-6"
+_ADVISOR_THINKING_WHEN_ASKED: Final = "claude-sonnet-4-6"
 _DROPPING_MISMATCHED_THINKING: Final = {"type": "adaptive", "block_binding": DROP_MISMATCHED_THINKING}
 
 _EXECUTOR_THINKING_HISTORY: Final = (
@@ -1441,7 +1442,7 @@ _EXECUTOR_THINKING_HISTORY: Final = (
 
 
 def _advised_turn(request: Mapping[str, object]) -> ClaudeTurn:
-    if request.get("model") == _ADVISOR:
+    if request.get("model") != _EXECUTOR:
         return "end_turn", ({"type": "text", "text": "Use a sieve."},)
     if "tool_result" in json.dumps(request["messages"]):
         return "end_turn", ({"type": "text", "text": "Final answer."},)
@@ -1454,6 +1455,7 @@ async def _advise_on_executor_thinking(
     claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
     thinking: Mapping[str, object],
     litellm_logging_obj: LitellmLogging | None = None,
+    advisor: str = _ADVISOR,
 ) -> tuple[ClaudeUpstream, object]:
     from litellm.llms.anthropic.messages.native.interceptors.advisor import AdvisorOrchestrationHandler
 
@@ -1462,7 +1464,7 @@ async def _advise_on_executor_thinking(
         AdvisorOrchestrationHandler().handle(
             model=f"anthropic/{_EXECUTOR}",
             messages=list(_EXECUTOR_THINKING_HISTORY),
-            tools=[{**ADVISOR_TOOL, "model": _ADVISOR}],
+            tools=[{**ADVISOR_TOOL, "model": advisor}],
             stream=False,
             max_tokens=2048,
             custom_llm_provider="anthropic",
@@ -1480,15 +1482,31 @@ def _sent(upstream: ClaudeUpstream) -> list[tuple[object, object, bool]]:
     ]
 
 
-async def test_advisor_executor_drops_mismatched_thinking_and_the_advisor_is_resent_without_the_executors(
+async def test_advisor_executor_and_an_advisor_thinking_by_default_drop_mismatched_thinking(
     claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
 ) -> None:
     upstream, result = await _advise_on_executor_thinking(claude_binding_thinking, {"type": "adaptive"})
 
     assert _sent(upstream) == [
         (_EXECUTOR, _DROPPING_MISMATCHED_THINKING, True),
-        (_ADVISOR, None, True),
-        (_ADVISOR, None, False),
+        (_ADVISOR, _DROPPING_MISMATCHED_THINKING, True),
+        (_EXECUTOR, _DROPPING_MISMATCHED_THINKING, True),
+    ]
+    assert isinstance(result, dict)
+    assert result["content"][0]["text"] == "Final answer."
+
+
+async def test_advisor_thinking_only_when_asked_is_resent_without_the_executors_thinking(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+) -> None:
+    upstream, result = await _advise_on_executor_thinking(
+        claude_binding_thinking, {"type": "adaptive"}, advisor=_ADVISOR_THINKING_WHEN_ASKED
+    )
+
+    assert _sent(upstream) == [
+        (_EXECUTOR, _DROPPING_MISMATCHED_THINKING, True),
+        (_ADVISOR_THINKING_WHEN_ASKED, None, True),
+        (_ADVISOR_THINKING_WHEN_ASKED, None, False),
         (_EXECUTOR, _DROPPING_MISMATCHED_THINKING, True),
     ]
     assert isinstance(result, dict)
@@ -1508,7 +1526,9 @@ async def test_advisor_resend_without_thinking_is_reported_as_a_recovered_provid
         function_id="advisor-recovery",
     )
 
-    await _advise_on_executor_thinking(claude_binding_thinking, {"type": "adaptive"}, logging_obj)
+    await _advise_on_executor_thinking(
+        claude_binding_thinking, {"type": "adaptive"}, logging_obj, advisor=_ADVISOR_THINKING_WHEN_ASKED
+    )
 
     assert [(error["attempt"], error["trigger"]) for error in logging_obj.recovered_provider_errors or ()] == [
         (1, "thinking_strip")

@@ -591,35 +591,84 @@ async fn additional_drop_params_remove_fields_before_sending(call: MessagesCall)
 
 const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 
+fn adaptive_model() -> MessagesModelCapabilities {
+    MessagesModelCapabilities {
+        supports_adaptive_thinking: true,
+        supports_legacy_thinking: true,
+        ..MessagesModelCapabilities::default()
+    }
+}
+
+fn adaptive_model_thinking_by_default() -> MessagesModelCapabilities {
+    MessagesModelCapabilities {
+        supports_adaptive_thinking: true,
+        thinking_on_by_default: true,
+        ..MessagesModelCapabilities::default()
+    }
+}
+
 #[rstest]
 #[case::adaptive(
     true,
-    true,
+    adaptive_model(),
     json!({"type": "adaptive"}),
     json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
     Some(BINDING_BETA)
 )]
 #[case::enabled(
     true,
-    false,
+    adaptive_model(),
     json!({"type": "enabled", "budget_tokens": 1024}),
     json!({"type": "enabled", "budget_tokens": 1024, "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
     Some(BINDING_BETA)
 )]
+#[case::omitted_on_a_model_that_thinks_by_default(
+    true,
+    adaptive_model_thinking_by_default(),
+    Value::Null,
+    json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+    Some(BINDING_BETA)
+)]
+#[case::omitted_on_a_model_that_thinks_only_when_asked(
+    true,
+    adaptive_model(),
+    Value::Null,
+    Value::Null,
+    None
+)]
+#[case::a_model_without_adaptive_thinking(
+    true,
+    MessagesModelCapabilities::default(),
+    json!({"type": "enabled", "budget_tokens": 1024}),
+    json!({"type": "enabled", "budget_tokens": 1024}),
+    None
+)]
 #[case::the_callers_binding(
     true,
-    true,
+    adaptive_model(),
     json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}),
     json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}),
     Some(BINDING_BETA)
 )]
-#[case::disabled(true, true, json!({"type": "disabled"}), json!({"type": "disabled"}), None)]
-#[case::only_the_callers_tools(false, true, json!({"type": "adaptive"}), json!({"type": "adaptive"}), None)]
+#[case::disabled(
+    true,
+    adaptive_model(),
+    json!({"type": "disabled"}),
+    json!({"type": "disabled"}),
+    None
+)]
+#[case::only_the_callers_tools(
+    false,
+    adaptive_model_thinking_by_default(),
+    Value::Null,
+    Value::Null,
+    None
+)]
 #[tokio::test]
 async fn a_tool_litellm_runs_lets_the_provider_drop_thinking_bound_to_another_prefix(
     call: MessagesCall,
     #[case] litellm_runs_a_tool: bool,
-    #[case] supports_adaptive_thinking: bool,
+    #[case] capabilities: MessagesModelCapabilities,
     #[case] thinking: Value,
     #[case] sent_thinking: Value,
     #[case] beta: Option<&str>,
@@ -634,10 +683,7 @@ async fn a_tool_litellm_runs_lets_the_provider_drop_thinking_bound_to_another_pr
                 litellm_runs_a_tool,
                 ..MessagesSettings::default()
             },
-            capabilities: MessagesModelCapabilities {
-                supports_adaptive_thinking,
-                ..MessagesModelCapabilities::default()
-            },
+            capabilities,
             ..MessagesShaping::default()
         },
         ..with_fields(call, json!({"max_tokens": 4096, "thinking": thinking}))

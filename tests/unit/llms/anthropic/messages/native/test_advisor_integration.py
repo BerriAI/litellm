@@ -13,8 +13,6 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.unit.llms.anthropic.messages.conftest import DROP_MISMATCHED_THINKING
-
 ADVISOR_TOOL = {
     "type": "advisor_20260301",
     "name": "advisor",
@@ -260,7 +258,7 @@ async def test_named_params_forwarded_into_advisor_executor_subcall():
             top_p=0.9,
         )
 
-    assert captured_executor_kwargs["thinking"] == {"type": "adaptive", "block_binding": DROP_MISMATCHED_THINKING}, (
+    assert captured_executor_kwargs["thinking"] == {"type": "adaptive"}, (
         "thinking must be forwarded into executor sub-call — see anthropic_messages.handler interceptor invocation."
     )
     # The advisor enriches metadata with `advisor_sub_call` / `parent_request_id`,
@@ -350,6 +348,6 @@ async def test_pre_request_hook_override_does_not_collide_with_explicit_kwargs()
         )
 
     # Hook overrides win and reach the executor sub-call.
-    assert captured["thinking"] == {"type": "enabled", "budget_tokens": 2048, "block_binding": DROP_MISMATCHED_THINKING}
+    assert captured["thinking"] == {"type": "enabled", "budget_tokens": 2048}
     assert captured["system"] == "Hook overrode the system prompt."
     assert captured["temperature"] == 0.1

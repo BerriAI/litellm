@@ -38,7 +38,7 @@ use litellm_llms::base_llm::{
         resolve_auth,
     },
     messages::{
-        context::MessagesTransformContext,
+        context::{MessagesModelCapabilities, MessagesTransformContext},
         final_turn::final_turn_opens_with_unsigned_thinking,
         tools::ToolCustomField,
         transformation::{BaseMessagesConfig, FederatedEnvironment},
@@ -213,7 +213,7 @@ pub(super) async fn provider_call(
     };
     let trimmed = without_additional_drop_params(effective, &remaining_paths)?;
     let trimmed = if shaping.settings.litellm_runs_a_tool {
-        dropping_mismatched_thinking(trimmed)
+        dropping_mismatched_thinking(trimmed, &shaping.capabilities)
     } else {
         trimmed
     };
@@ -671,13 +671,24 @@ fn without_additional_drop_params(
     })
 }
 
-fn dropping_mismatched_thinking(request: MessagesRequest) -> MessagesRequest {
+fn dropping_mismatched_thinking(
+    request: MessagesRequest,
+    capabilities: &MessagesModelCapabilities,
+) -> MessagesRequest {
+    if !capabilities.supports_adaptive_thinking {
+        return request;
+    }
+    let thinking = match request.params.thinking {
+        None if capabilities.thinking_on_by_default => Some(Recognized::Known(
+            ThinkingConfig::adaptive(None).dropping_mismatched_blocks(),
+        )),
+        thinking => {
+            thinking.map(|thinking| thinking.map_known(ThinkingConfig::dropping_mismatched_blocks))
+        }
+    };
     MessagesRequest {
         params: MessagesOptionalParams {
-            thinking: request
-                .params
-                .thinking
-                .map(|thinking| thinking.map_known(ThinkingConfig::dropping_mismatched_blocks)),
+            thinking,
             ..request.params
         },
         ..request

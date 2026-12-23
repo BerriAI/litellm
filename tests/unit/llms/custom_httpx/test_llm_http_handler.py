@@ -2507,12 +2507,27 @@ _DROP_MISMATCHED_BLOCKS: Final = {"prefix_mismatch_behavior": "drop_block"}
             True,
         ),
         (
-            "claude-haiku-4-5",
+            "claude-sonnet-4-6",
             {"type": "enabled", "budget_tokens": 1024},
             _RETRIEVE_TOOL,
             {"type": "enabled", "budget_tokens": 1024, "block_binding": _DROP_MISMATCHED_BLOCKS},
             True,
         ),
+        (
+            "claude-haiku-4-5",
+            {"type": "enabled", "budget_tokens": 1024},
+            _RETRIEVE_TOOL,
+            {"type": "enabled", "budget_tokens": 1024},
+            False,
+        ),
+        (
+            "claude-fable-5-2",
+            None,
+            _WEB_SEARCH_TOOL,
+            {"type": "adaptive", "block_binding": _DROP_MISMATCHED_BLOCKS},
+            True,
+        ),
+        ("claude-sonnet-4-6", None, _WEB_SEARCH_TOOL, None, False),
         (
             "claude-sonnet-5-5",
             {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}},
@@ -2529,11 +2544,20 @@ _DROP_MISMATCHED_BLOCKS: Final = {"prefix_mismatch_behavior": "drop_block"}
             False,
         ),
     ),
-    ids=("web_search_interception", "callback_retrieval_tool", "caller_binding", "thinking_off", "client_tool"),
+    ids=(
+        "web_search_interception",
+        "callback_retrieval_tool",
+        "no_adaptive_thinking",
+        "omitted_on_model_thinking_by_default",
+        "omitted_on_model_thinking_when_asked",
+        "caller_binding",
+        "thinking_off",
+        "client_tool",
+    ),
 )
 async def test_anthropic_messages_carrying_a_tool_litellm_runs_let_the_provider_drop_mismatched_thinking(
     model: str,
-    thinking: Mapping[str, object],
+    thinking: Mapping[str, object] | None,
     tool: Mapping[str, object],
     sent_thinking: object,
     binding_beta_sent: bool,
@@ -2549,7 +2573,11 @@ async def test_anthropic_messages_carrying_a_tool_litellm_runs_let_the_provider_
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         anthropic_messages_provider_config=AnthropicMessagesConfig(),
-        anthropic_messages_optional_request_params={"max_tokens": 4096, "thinking": thinking, "tools": [tool]},
+        anthropic_messages_optional_request_params={
+            "max_tokens": 4096,
+            "tools": [tool],
+            **({} if thinking is None else {"thinking": thinking}),
+        },
         custom_llm_provider="anthropic",
         litellm_params=GenericLiteLLMParams(),
         logging_obj=logging_obj,
@@ -2559,7 +2587,7 @@ async def test_anthropic_messages_carrying_a_tool_litellm_runs_let_the_provider_
     )
 
     sent: Final[httpx.Request] = upstream.call_args.args[0]
-    assert json.loads(sent.content)["thinking"] == sent_thinking
+    assert json.loads(sent.content).get("thinking") == sent_thinking
     assert (ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER in sent.headers.get("anthropic-beta", "")) is (
         binding_beta_sent
     )
