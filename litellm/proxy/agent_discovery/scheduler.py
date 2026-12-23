@@ -48,9 +48,9 @@ async def monitor(store: Store, work: Claim, task: asyncio.Task[Result], request
                 cutoff.cancel()
                 cutoff = loop.call_at(held + LEASE - MARGIN, task.cancel)
             except (psycopg.Error, asyncio.TimeoutError, Unavailable, OSError):
-                # A failed renewal is not lost ownership. The claim outlives a short database outage.
-                if not task.done() and loop.time() >= cutoff.when():
-                    raise
+                # A failed renewal is not lost ownership. The claim outlives a short database outage,
+                # and the cutoff still ends a scan that the outage outlasts.
+                pass
     finally:
         cutoff.cancel()
         task.cancel()
