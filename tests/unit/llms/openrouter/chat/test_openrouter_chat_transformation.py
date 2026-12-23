@@ -748,6 +748,14 @@ async def test_openrouter_lowers_max_only_to_match_an_xhigh_reasoning_object(
     assert await _efforts_sent_to_openrouter("max", use_async=use_async, **request) == [sent]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("in_extra_body", "sent"), [({}, "max"), ({"effort": "max"}, "max"), ({"effort": "xhigh"}, "xhigh")])
+async def test_openrouter_matches_max_to_the_reasoning_object_that_is_sent(in_extra_body: dict[str, object], sent: str):
+    request: Final = {"reasoning": {"effort": "xhigh"}, "extra_body": {"reasoning": in_extra_body}}
+
+    assert await _efforts_sent_to_openrouter("max", **request) == [sent]
+
+
 def test_openrouter_reasoning_effort_max_does_not_mutate_caller_dict():
     """
     map_openai_params must not mutate the caller-supplied non_default_params dict.

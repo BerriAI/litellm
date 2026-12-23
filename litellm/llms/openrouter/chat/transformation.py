@@ -82,7 +82,7 @@ def _lower_max_openrouter_cannot_take(params: Mapping[str, object]) -> Mapping[s
     if params.get("reasoning_effort") != "max":
         return params
     extra_body: Final = as_str_mapping(params.get("extra_body")) or {}
-    reasoning: Final = as_str_mapping(extra_body.get("reasoning") or params.get("reasoning")) or {}
+    reasoning: Final = as_str_mapping(extra_body.get("reasoning", params.get("reasoning"))) or {}
     if params.get("models") or extra_body.get("models") or reasoning.get("effort") == "xhigh":
         return {**params, "reasoning_effort": "xhigh"}
     return params
