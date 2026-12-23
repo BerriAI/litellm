@@ -5993,11 +5993,14 @@ class ProxyConfig:
         self.claude_code_gateway = ClaudeCodeGatewaySettings.model_validate(
             {} if claude_gateway is None else claude_gateway
         )
-        from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
+        if yaml_settings is not None and "agentcore_caller_token_runtime_arns" in yaml_settings:
+            from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
 
-        self.agentcore_caller_token_runtime_arns = validate_runtime_arns(
-            (yaml_settings or {}).get("agentcore_caller_token_runtime_arns", [])
-        )
+            self.agentcore_caller_token_runtime_arns = validate_runtime_arns(
+                yaml_settings["agentcore_caller_token_runtime_arns"]
+            )
+        else:
+            self.agentcore_caller_token_runtime_arns = frozenset()
         self.skill_hub_refresh_tokens = (yaml_settings or {}).get("skill_hub_refresh_tokens")
 
         for section, store in self._settings_stores.items():

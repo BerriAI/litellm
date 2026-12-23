@@ -5068,6 +5068,76 @@ def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> No
     assert not config.agentcore_caller_token_runtime_arns
 
 
+def _is_a2a_module(name: str) -> bool:
+    return name in ("a2a", "litellm.a2a_protocol") or name.startswith(("a2a.", "litellm.a2a_protocol."))
+
+
+def test_load_yaml_settings_stores_skips_a2a_protocol_import_when_agentcore_setting_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    class _ForbidA2AProtocolFinder:
+        def find_spec(self, fullname: str, _path: object, _target: object = None) -> None:
+            if fullname == "litellm.a2a_protocol" or fullname.startswith("litellm.a2a_protocol."):
+                raise AssertionError(f"Unexpected import of {fullname}")
+            if fullname == "a2a" or fullname.startswith("a2a."):
+                raise ModuleNotFoundError("No module named 'a2a'")
+
+    saved_modules: Final = {name: mod for name, mod in sys.modules.items() if _is_a2a_module(name)}
+    try:
+        for name in list(saved_modules):
+            sys.modules.pop(name, None)
+        monkeypatch.setattr(sys, "meta_path", [_ForbidA2AProtocolFinder(), *sys.meta_path])
+
+        config: Final = ProxyConfig()
+        config.agentcore_caller_token_runtime_arns = frozenset(
+            {"arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/stale"}
+        )
+        config._load_yaml_settings_stores({"general_settings": {"master_key": "sk-test-placeholder"}})
+        assert config.agentcore_caller_token_runtime_arns == frozenset()
+        assert "litellm.a2a_protocol" not in sys.modules
+
+        config._load_yaml_settings_stores({})
+        assert config.agentcore_caller_token_runtime_arns == frozenset()
+        assert "litellm.a2a_protocol" not in sys.modules
+    finally:
+        for name in list(sys.modules):
+            if _is_a2a_module(name):
+                sys.modules.pop(name, None)
+        sys.modules.update(saved_modules)
+
+
+def test_load_yaml_settings_stores_validates_agentcore_setting_without_a2a_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    class _BlockA2AFinder:
+        def find_spec(self, fullname: str, _path: object, _target: object = None) -> None:
+            if fullname == "a2a" or fullname.startswith("a2a."):
+                raise ModuleNotFoundError("No module named 'a2a'")
+
+    arn: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    saved_modules: Final = {name: mod for name, mod in sys.modules.items() if _is_a2a_module(name)}
+    try:
+        for name in list(saved_modules):
+            sys.modules.pop(name, None)
+        monkeypatch.setattr(sys, "meta_path", [_BlockA2AFinder(), *sys.meta_path])
+
+        config: Final = ProxyConfig()
+        config._load_yaml_settings_stores({"general_settings": {"agentcore_caller_token_runtime_arns": [arn]}})
+        assert config.agentcore_caller_token_runtime_arns == frozenset({arn})
+
+        with pytest.raises(ValueError, match="agentcore_caller_token_runtime_arns"):
+            config._load_yaml_settings_stores({"general_settings": {"agentcore_caller_token_runtime_arns": None}})
+    finally:
+        for name in list(sys.modules):
+            if _is_a2a_module(name):
+                sys.modules.pop(name, None)
+        sys.modules.update(saved_modules)
+
+
 @pytest.mark.parametrize("value", [True, False])
 def test_fail_startup_on_invalid_guardrail_write_is_refused_when_the_yaml_leaves_it_unset(value: bool) -> None:
     from fastapi import HTTPException
