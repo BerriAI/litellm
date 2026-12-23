@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import Final, Literal, TypeAlias
 
 import httpx
 from httpx._types import FileContent, RequestFiles
@@ -50,6 +50,7 @@ class _ModelProfile:
     reference_key: str
     reference_as_list: bool
     default_duration: str | None = None
+    size_mapping: Literal["resolution_and_aspect_ratio", "resolution", "orientation"] = "resolution_and_aspect_ratio"
 
 
 _SEEDANCE_PROFILE: Final[_ModelProfile] = _ModelProfile(
@@ -103,6 +104,28 @@ _SEEDANCE_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
     reference_key="image_urls",
     reference_as_list=True,
 )
+# https://fal.ai/models/tbc/mischief/mischief-1/image-to-video/llms.txt (2026-12-23)
+_MISCHIEF_1_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset({"480p", "720p"}),
+    resolution_tiers=((480, "480p"), (sys.maxsize, "720p")),
+    default_resolution="720p",
+    integer_duration=True,
+    reference_key="image_url",
+    reference_as_list=False,
+    default_duration="5",
+    size_mapping="resolution",
+)
+# https://fal.ai/models/tbc/mischief/mischief-2/image-to-video/llms.txt (2026-12-23)
+_MISCHIEF_2_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset(),
+    resolution_tiers=(),
+    default_resolution="768p",
+    integer_duration=True,
+    reference_key="image_url",
+    reference_as_list=False,
+    default_duration="5",
+    size_mapping="orientation",
+)
 _COST_MAP_RESOLUTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({"1440p": "2k", "2160p": "4k"})
 _QUEUE_NAMESPACES: Final[frozenset[str]] = frozenset(("workflows", "comfy"))
 _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
@@ -150,6 +173,10 @@ def _profile_for_model(model: str) -> _ModelProfile:
         return _H3_MAX_PROFILE
     if model.startswith("luma/agent/ray/"):
         return _LUMA_RAY_PROFILE
+    if model.startswith(("tbc/mischief-1/", "tbc/mischief/mischief-1/")):
+        return _MISCHIEF_1_PROFILE
+    if model.startswith("tbc/mischief/mischief-2/"):
+        return _MISCHIEF_2_PROFILE
     takes_reference_list: Final = model.startswith(("bytedance/seedance-", "blackforestlabs/flux-3.1/")) and (
         model.endswith("/reference-to-video")
     )
@@ -206,10 +233,12 @@ def _size_params(size: object, profile: _ModelProfile) -> Mapping[str, str]:
     height: Final[int] = int(height_text)
     if width <= 0 or height <= 0:
         return MappingProxyType({})
+    if profile.size_mapping == "orientation":
+        return MappingProxyType({"aspect_ratio": "9:16" if height > width else "16:9"})
     reduced_gcd: Final[int] = math.gcd(width, height)
     aspect_ratio: Final[str] = f"{width // reduced_gcd}:{height // reduced_gcd}"
     resolution: Final[str] = _resolution_for_short_side(min(width, height), profile)
-    if aspect_ratio in _ALLOWED_ASPECT_RATIOS:
+    if profile.size_mapping == "resolution_and_aspect_ratio" and aspect_ratio in _ALLOWED_ASPECT_RATIOS:
         return MappingProxyType({"resolution": resolution, "aspect_ratio": aspect_ratio})
     return MappingProxyType({"resolution": resolution})
 
