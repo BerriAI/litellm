@@ -1,6 +1,7 @@
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -14,10 +15,10 @@ from litellm.llms.openai_like.json_loader import JSONProviderRegistry, SimplePro
 from litellm.types.utils import Usage
 
 GLM: Final = "z-ai/glm-5.3-flash"
-GLM_ALIAS: Final = "glm-5.3-flash"
 DEEPSEEK: Final = "deepseek/deepseek-v4.1-flash"
 DEEPSEEK_1214: Final = "deepseek/deepseek-v4.1-flash-1214"
 PARETO_MODELS: Final = tuple(sorted(f"pareto/{model}" for model in (GLM, DEEPSEEK, DEEPSEEK_1214)))
+ALIASES: Final = MappingProxyType({model.split("/")[-1]: model for model in (GLM, DEEPSEEK, DEEPSEEK_1214)})
 PACKAGE_ROOT: Final = Path(litellm.__file__).parent
 ENV_KEY: Final = "<PARETO_API_KEY>"
 CLIENT_KEY: Final = "<CLIENT_API_KEY>"
@@ -274,15 +275,17 @@ def test_a_responses_value_pareto_rejects_answers_400_or_drops_under_drop_params
 def test_pareto_models_lists_every_priced_model() -> None:
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
 
-    assert set(get_known_models_from_wildcard("pareto/*")) == {*PARETO_MODELS, f"pareto/{GLM_ALIAS}"}
+    assert set(get_known_models_from_wildcard("pareto/*")) == {
+        *PARETO_MODELS,
+        *(f"pareto/{alias}" for alias in ALIASES),
+    }
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-def test_pareto_glm_alias_is_billed_like_the_full_model_id() -> None:
-    alias_cost: Final = litellm.cost_per_token(
-        model=f"pareto/{GLM_ALIAS}", prompt_tokens=1_000, completion_tokens=1_000
-    )
-    full_cost: Final = litellm.cost_per_token(model=f"pareto/{GLM}", prompt_tokens=1_000, completion_tokens=1_000)
+@pytest.mark.parametrize(("alias", "full_id"), ALIASES.items())
+def test_pareto_short_model_name_is_billed_like_the_full_model_id(alias: str, full_id: str) -> None:
+    alias_cost: Final = litellm.cost_per_token(model=f"pareto/{alias}", prompt_tokens=1_000, completion_tokens=1_000)
+    full_cost: Final = litellm.cost_per_token(model=f"pareto/{full_id}", prompt_tokens=1_000, completion_tokens=1_000)
 
     assert alias_cost == full_cost
     assert all(cost > 0 for cost in full_cost)
@@ -303,12 +306,14 @@ def test_pareto_is_available_in_add_model_form() -> None:
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-@pytest.mark.parametrize("deepseek", [DEEPSEEK, DEEPSEEK_1214])
+@pytest.mark.parametrize(
+    "deepseek", [DEEPSEEK, DEEPSEEK_1214, *(alias for alias in ALIASES if alias.startswith("deepseek"))]
+)
 @pytest.mark.parametrize(("when", "off_peak"), [(PEAK, False), (OFF_PEAK, True), (SATURDAY, True)])
 def test_deepseek_bills_the_off_peak_rate_outside_peak_hours(deepseek: str, when: datetime, off_peak: bool) -> None:
     from litellm.cost.shared.token_cost import generic_cost_per_token
 
-    entry: Final = litellm.model_cost[f"pareto/{deepseek}"]
+    entry: Final = litellm.model_cost[f"pareto/{ALIASES.get(deepseek, deepseek)}"]
     rates: Final = entry["off_peak_pricing"] if off_peak else entry
 
     prompt_cost, completion_cost = generic_cost_per_token(

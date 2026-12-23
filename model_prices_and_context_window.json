@@ -79573,6 +79573,12 @@
         "supports_system_messages": true,
         "supports_tool_choice": true
     },
+    "pareto/deepseek-v4.1-flash": {
+        "alias_of": "pareto/deepseek/deepseek-v4.1-flash"
+    },
+    "pareto/deepseek-v4.1-flash-1214": {
+        "alias_of": "pareto/deepseek/deepseek-v4.1-flash-1214"
+    },
     "pareto/glm-5.3-flash": {
         "alias_of": "pareto/z-ai/glm-5.3-flash"
     },
