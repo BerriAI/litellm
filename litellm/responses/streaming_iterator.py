@@ -3331,9 +3331,7 @@ def _without_oldest_other_frame(
     """The open turns once the provider has accepted the oldest frame on the event's lane that is not a
     ``response.create``, such as a ``content_part_buffer.create``, so a later ``error`` is not taken as that
     frame's answer."""
-    accepted: Final = next(
-        (index for index in _lane_indexes(turns, event) if not turns[index].starts_response), None
-    )
+    accepted: Final = next((index for index in _lane_indexes(turns, event) if not turns[index].starts_response), None)
     return turns if accepted is None else (*turns[:accepted], *turns[accepted + 1 :])
 
 
