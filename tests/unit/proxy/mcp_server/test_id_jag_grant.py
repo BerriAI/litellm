@@ -660,9 +660,11 @@ async def test_a_scope_the_gateway_does_not_know_is_refused_as_invalid_scope_bef
 @pytest.mark.parametrize("claim", ["", " ", "\t\n"])
 @pytest.mark.parametrize("audience", AUDIENCES)
 @pytest.mark.asyncio
-async def test_a_scope_claim_naming_no_scope_is_refused_instead_of_buying_the_unscoped_credential(claim, audience):
-    resolver = _Resolver()
-    refused = await _identity(_redemption(_assertion(scope=claim, aud=audience)), _Verifier(), resolver)
+async def test_a_scope_claim_naming_no_scope_is_refused_instead_of_buying_the_unscoped_credential(
+    claim: str, audience: str
+) -> None:
+    resolver: Final = _Resolver()
+    refused: Final = await _identity(_redemption(_assertion(scope=claim, aud=audience)), _Verifier(), resolver)
     assert isinstance(refused, SubjectTokenRefusal)
     assert refused.error == "invalid_scope"
     assert "litellm:mcp" in refused.description and "litellm:llm" in refused.description
