@@ -1140,10 +1140,6 @@ jobs:
           version: "0.10.9"
           rust-toolchain: ${{ needs.rust-bridge.outputs.artifact == '' }}
 
-      - name: Cache uv dependencies
-        timeout-minutes: 5
-        uses: ./.github/actions/cache-uv-downloads
-
       - name: Set up the Rust build
         timeout-minutes: 5
         uses: ./.github/actions/rust-bridge
@@ -1320,10 +1316,6 @@ jobs:
         uses: ./.github/actions/setup-uv-with-retries
         with:
           version: "0.10.9"
-
-      - name: Cache uv dependencies
-        timeout-minutes: 5
-        uses: ./.github/actions/cache-uv-downloads
 
       - name: Checkout litellm-docs into docs/my-website (for documentation_tests)
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
@@ -1650,10 +1642,6 @@ jobs:
         with:
           version: "0.10.9"
           rust-toolchain: ${{ needs.rust-bridge.outputs.artifact == '' }}
-
-      - name: Cache uv dependencies
-        timeout-minutes: 5
-        uses: ./.github/actions/cache-uv-downloads
 
       - name: Set up the Rust build
         timeout-minutes: 5
