@@ -15,7 +15,7 @@ from litellm.redis.stores.router_cooldowns import ROUTER_COOLDOWNS_TARGET
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.redis.stores.router_usage.types import CounterKind
 from litellm.router_utils import routing_prefetch
-from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue
+from litellm.router_utils.cooldown_cache import CooldownCache, CooldownCacheValue, current_probe_claims, half_open_id
 from litellm.router_utils.health_state_cache import health_states_of
 from litellm.router_utils.pre_call_checks.model_rate_limit_check import RoutingArgs
 
@@ -166,9 +166,9 @@ class RoutingStores:
         store: Final = self.cooldowns.cooldown_store
         match step:
             case CooldownsStep(ids=ids):
-                return _aligned(ids, await routing_prefetch.read_cooldowns(store, ids, None))
+                return await self._cooldowns_seen(ids)
             case PutCooldownStep(id=model_id, cooldown=cooldown, ttl=ttl):
-                await store.async_put(model_id, _cooldown_value(cooldown), ttl)
+                await self.cooldowns.async_put(model_id, _cooldown_value(cooldown), ttl)
                 return None
             case IncrementAllowedFailsStep(id=model_id, suffix=suffix, ttl=ttl):
                 return await store.async_increment_allowed_fails(model_id, suffix, ttl)
@@ -189,6 +189,15 @@ class RoutingStores:
                 return health_states_of(await self.health.async_get_states())
             case _:
                 assert_never(step)
+
+    async def _cooldowns_seen(self, ids: Sequence[str]) -> tuple[object, ...]:
+        store: Final = self.cooldowns.cooldown_store
+        claims: Final = current_probe_claims()
+        if claims is None or len(frozenset(ids)) < 2:
+            return _aligned(ids, await routing_prefetch.read_cooldowns(store, ids, None))
+        found: Final = await routing_prefetch.read_cooldowns(store, (*ids, *map(half_open_id, ids)), None)
+        seen: Final = await claims.gate(ids, dict(found))
+        return tuple(seen.get(model_id) for model_id in ids)
 
     def answer_sync(self, step: StoreStep) -> object:
         store: Final = self.cooldowns.cooldown_store

@@ -16,6 +16,9 @@ use crate::{
 const MAX_CORRECTED_TTL: Duration = Duration::from_secs(60);
 const CORRECTION_SLACK: Duration = Duration::from_secs(5);
 
+const RELEASE_PROBE: &str =
+    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0";
+
 /// One router's cooldowns and allowed-fails counters: memory per router, Redis shared by every pod.
 pub struct RouterCooldowns {
     cooldowns: DualCache<Cooldown, BatchReads>,
@@ -124,6 +127,42 @@ impl RouterCooldowns {
                 Ok(local)
             }
         }
+    }
+
+    /// The one probe of a deployment whose cooldown ended: the claim's token for the single caller across
+    /// every pod sharing Redis that took it, held until `release_probe` with that token or `ttl`.
+    pub async fn claim_probe(&self, model_id: &str, ttl: Duration) -> Result<Option<i64>, Error> {
+        let key = keys::probe(model_id);
+        let token = (uuid::Uuid::new_v4().as_u128() as i64) & i64::MAX;
+        let Some(client) = self.redis.client() else {
+            let held = self
+                .fails
+                .memory()
+                .update(&key, Some(ttl), |held| Ok(held.unwrap_or(token)))?;
+            return Ok((held == token).then_some(token));
+        };
+        let whole_seconds = ttl.max(Duration::from_secs(1));
+        let claimed = client
+            .send(commands::set_nx(&key, token, whole_seconds))
+            .await?;
+        Ok(claimed.then_some(token))
+    }
+
+    /// Frees the claim only while it is still `token`'s, so a claim that expired and was taken again stays.
+    pub async fn release_probe(&self, model_id: &str, token: i64) -> Result<(), Error> {
+        let key = keys::probe(model_id);
+        let Some(client) = self.redis.client() else {
+            let memory = self.fails.memory();
+            let _guard = memory.guard();
+            if memory.get(&key)? == Some(token) {
+                memory.delete(&key)?;
+            }
+            return Ok(());
+        };
+        let _: i64 = client
+            .send(commands::eval_source(RELEASE_PROBE, &[key.as_str()], token))
+            .await?;
+        Ok(())
     }
 
     /// The deployments still cooling down, read on the batch `send` picks. An entry whose cooldown

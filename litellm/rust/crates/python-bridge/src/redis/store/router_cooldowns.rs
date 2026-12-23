@@ -130,6 +130,31 @@ impl RustRouterCooldowns {
         })
     }
 
+    fn async_claim_probe<'py>(
+        &self,
+        py: Python<'py>,
+        model_id: String,
+        ttl_seconds: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.0.clone();
+        let ttl = duration(ttl_seconds)?;
+        redis_async(py, "async_set_cache", kind_error, async move {
+            store.claim_probe(&model_id, ttl).await
+        })
+    }
+
+    fn async_release_probe<'py>(
+        &self,
+        py: Python<'py>,
+        model_id: String,
+        token: i64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.0.clone();
+        redis_async(py, "async_delete_cache", kind_error, async move {
+            store.release_probe(&model_id, token).await
+        })
+    }
+
     /// The deployments still cooling down, read on the batch `send` picks.
     fn active(&self, model_ids: Vec<String>, send: &RustSend) -> PyResult<RustPending> {
         let active = self.0.active(send.send(), &model_ids).map_err(kind_error)?;

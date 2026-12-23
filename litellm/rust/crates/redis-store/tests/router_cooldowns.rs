@@ -668,3 +668,115 @@ async fn a_breaker_refusal_of_a_declared_read_does_not_hold_back_the_next_read()
         vec![(case.model_id.to_owned(), case.cooldown.clone())]
     );
 }
+
+fn shared_routers(deployment: &RedisDeployment) -> [std::sync::Arc<RouterCooldowns>; 2] {
+    [(), ()].map(|()| {
+        std::sync::Arc::new(RouterCooldowns::new(
+            Some(remote(connect(deployment))),
+            POLICY,
+        ))
+    })
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_second_router_cannot_claim_a_probe_another_router_holds(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let [first, second] = shared_routers(&deployment);
+    let ttl = Duration::from_secs(60);
+
+    let held = first.claim_probe("dep-a", ttl).await.unwrap();
+    let refused = second.claim_probe("dep-a", ttl).await.unwrap();
+    let other_deployment = second.claim_probe("dep-b", ttl).await.unwrap();
+
+    assert!(held.is_some());
+    assert_eq!(refused, None);
+    assert!(other_deployment.is_some());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_probe_claim_lapses_after_its_ttl(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let [first, second] = shared_routers(&deployment);
+
+    let held = first
+        .claim_probe("dep-a", Duration::from_secs(1))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let after_ttl = second
+        .claim_probe("dep-a", Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    assert!(held.is_some());
+    assert!(after_ttl.is_some());
+    assert_ne!(held, after_ttl);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_lapsed_claims_token_cannot_free_the_claim_taken_after_it(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let [first, second] = shared_routers(&deployment);
+
+    let stale = first
+        .claim_probe("dep-a", Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let newer = second
+        .claim_probe("dep-a", Duration::from_secs(60))
+        .await
+        .unwrap()
+        .unwrap();
+    first.release_probe("dep-a", stale).await.unwrap();
+    let while_newer_held = first
+        .claim_probe("dep-a", Duration::from_secs(60))
+        .await
+        .unwrap();
+    let stored: Option<String> = raw
+        .send(commands::get("deployment:dep-a:probe"))
+        .await
+        .unwrap();
+    second.release_probe("dep-a", newer).await.unwrap();
+    let after_release = first
+        .claim_probe("dep-a", Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    assert_eq!(while_newer_held, None);
+    assert_eq!(stored, Some(newer.to_string()));
+    assert!(after_release.is_some());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_router_without_redis_holds_one_probe_claim_per_token_until_its_ttl() {
+    let time = StepClock::at(1_730_000_000.75);
+    let store = std::sync::Arc::new(RouterCooldowns::with_clock(None, POLICY, time.clock()));
+    let ttl = Duration::from_secs(60);
+
+    let stale = store.claim_probe("dep-a", ttl).await.unwrap().unwrap();
+    let refused = store.claim_probe("dep-a", ttl).await.unwrap();
+    time.advance(ttl);
+    let newer = store.claim_probe("dep-a", ttl).await.unwrap().unwrap();
+    store.release_probe("dep-a", stale).await.unwrap();
+    let after_stale_release = store.claim_probe("dep-a", ttl).await.unwrap();
+    store.release_probe("dep-a", newer).await.unwrap();
+    let after_release = store.claim_probe("dep-a", ttl).await.unwrap();
+
+    assert_eq!(refused, None);
+    assert_ne!(stale, newer);
+    assert_eq!(after_stale_release, None);
+    assert!(after_release.is_some());
+}

@@ -112,7 +112,7 @@ async def test_an_async_cooldown_step_waiting_on_redis_lets_other_requests_run(
 
     assert handled == answer
     assert handle.overlapped is True
-    assert handle.targets == ["router_cooldowns"]
+    assert set(handle.targets) == {"router_cooldowns"}
 
 
 @pytest.mark.asyncio

@@ -203,8 +203,13 @@ async def test_routing_takes_the_armed_cooldown_read_from_the_native_batch_once_
         second: Final = await routing_prefetch.read_cooldowns(store, ["dep-a", "dep-b"], None)
 
     assert armed
-    assert declared_after_first == [("dep-a", "dep-b", "dep-c")]
-    assert handle.declared == [("dep-a", "dep-b", "dep-c"), ("dep-a", "dep-b")], "a second read goes to the store"
+    assert declared_after_first == [
+        ("dep-a", "dep-b", "dep-c", "dep-a:half_open", "dep-b:half_open", "dep-c:half_open")
+    ]
+    assert handle.declared == [
+        ("dep-a", "dep-b", "dep-c", "dep-a:half_open", "dep-b:half_open", "dep-c:half_open"),
+        ("dep-a", "dep-b"),
+    ], "a second read goes to the store"
     assert first == second == (("dep-a", store.snapshot()["dep-a"]),)
     assert natives.built[0].events == ["flush_pre", "resolve"]
 

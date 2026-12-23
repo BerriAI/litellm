@@ -292,6 +292,7 @@ from litellm.router_strategy.least_busy import (
     picks_reserve,
     release_started_attempt,
 )
+from litellm.router_utils.cooldown_cache import current_probe_claims
 from litellm.router_utils.cooldown_handlers import get_cooldown_deployment_info, mark_deployment_selection_failure
 from litellm.router_utils.dynamic_queue import Succeeded
 from litellm.router_utils.dynamic_queue_router import (
@@ -3237,7 +3238,8 @@ class RustCore(
         )
         try:
             with under_total_deadline(async_total_deadline()):
-                return await self._run_steps(driver, call)
+                async with self._cooldowns.probing():
+                    return await self._run_steps(driver, call)
         except BaseException:
             driver.clear_errors()
             driver.close_route_phase()
@@ -5946,6 +5948,16 @@ class _Driver:
     async def attempt(self, step: Mapping[str, object]) -> Mapping[str, object]:
         if self._passthrough is not None and not step.get("deployment_id"):
             return await self._passthrough_attempt(step)
+        probes: Final = current_probe_claims()
+        deployment_id: Final = step.get("deployment_id")
+        if probes is None or not isinstance(deployment_id, str):
+            return await self._probe_free_attempt(step)
+        outcome: Final = await self._probe_free_attempt(step)
+        if outcome.get("ok") is True:
+            await probes.served(deployment_id)
+        return outcome
+
+    async def _probe_free_attempt(self, step: Mapping[str, object]) -> Mapping[str, object]:
         with routed_attempt() as attempt:
             resolved, lease = await self._resolve_pods(step, attempt.attempt_id)
             try:

@@ -15,3 +15,7 @@ pub(super) fn allowed_fails(model_id: &str, suffix: Option<&str>) -> String {
         None => format!("deployment:{model_id}:allowed_fails"),
     }
 }
+
+pub(super) fn probe(model_id: &str) -> String {
+    format!("deployment:{model_id}:probe")
+}
