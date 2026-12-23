@@ -106,9 +106,17 @@ class _PrismaUserTable(Protocol):
 
     async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_PrismaUserRecord]: ...
 
+    async def create_many(self, *, data: Sequence[Mapping[str, object]], skip_duplicates: bool) -> int: ...
+
 
 class _PrismaTeamMembershipTable(Protocol):
     """Team membership table actions the management helpers issue."""
+
+    async def create_many(self, *, data: Sequence[Mapping[str, object]], skip_duplicates: bool) -> int: ...
+
+    async def find_many(
+        self, *, where: Mapping[str, object], include: Mapping[str, bool]
+    ) -> Sequence[_PrismaRecord]: ...
 
     async def upsert(
         self, *, where: Mapping[str, object], data: Mapping[str, Mapping[str, object]], include: Mapping[str, bool]
@@ -687,6 +695,51 @@ async def add_new_member(
         raise Exception("Unable to update user table with membership information!")
 
     return returned_user, returned_team_membership
+
+
+async def add_new_members_sharing_a_budget(
+    user_ids: Sequence[str],
+    prisma_client: PrismaClient,
+    team_id: str,
+    budget_id: str | None,
+    tx: MemberWriteTx | None = None,
+) -> tuple[tuple[LiteLLM_UserTable, ...], tuple[LiteLLM_TeamMembership, ...]]:
+    """What `add_new_member` writes for each user id, in a fixed number of statements instead of several per member.
+
+    Only for members named by user id that all link to `budget_id`. A member with a budget of
+    their own, or named by email alone, goes through `add_new_member`.
+    """
+    unique_ids: Final = tuple(dict.fromkeys(user_ids))
+    user_table: Final = _user_table(prisma_client, tx)
+    await user_table.create_many(
+        data=[{"teams": [team_id], **get_new_internal_user_defaults(user_id=user_id)} for user_id in unique_ids],
+        skip_duplicates=True,
+    )
+    users: Final = {
+        row.user_id: LiteLLM_UserTable.model_validate(row.model_dump())
+        for row in await user_table.find_many(where={"user_id": {"in": unique_ids}})
+    }
+    await user_table.update_many(
+        where={"user_id": {"in": unique_ids}, "NOT": {"teams": {"has": team_id}}},
+        data={"teams": {"push": [team_id]}},
+    )
+
+    budget_link: Final[Mapping[str, str]] = {"budget_id": budget_id} if budget_id is not None else {}
+    membership_table: Final = _team_membership_table(prisma_client, tx)
+    await membership_table.create_many(
+        data=[{"user_id": user_id, "team_id": team_id, **budget_link} for user_id in unique_ids],
+        skip_duplicates=True,
+    )
+    memberships: Final = {
+        membership.user_id: membership
+        for membership in (
+            LiteLLM_TeamMembership.model_validate(row.model_dump())
+            for row in await membership_table.find_many(
+                where={"team_id": team_id, "user_id": {"in": unique_ids}}, include={"litellm_budget_table": True}
+            )
+        )
+    }
+    return tuple(users[user_id] for user_id in user_ids), tuple(memberships[user_id] for user_id in user_ids)
 
 
 @with_service_target(AUTH_OBJECTS_TARGET)

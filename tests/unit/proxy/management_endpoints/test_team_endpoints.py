@@ -15867,17 +15867,20 @@ async def test_new_team_created_audit_event_carries_the_final_roster(monkeypatch
     mock_prisma.db.litellm_teamtable.create = AsyncMock(return_value=created_team)
     mock_prisma.db.litellm_teamtable.update = AsyncMock(return_value=created_team)
     mock_prisma.db.litellm_modeltable.create = AsyncMock(return_value=MagicMock(id="model-1"))
-    user_row = MagicMock()
-    user_row.user_id = "alice"
-    user_row.model_dump.return_value = {"user_id": "alice", "teams": ["team-audit-roster"]}
-    mock_prisma.db.litellm_usertable.upsert = AsyncMock(return_value=user_row)
+    user_rows = [
+        MagicMock(user_id=user_id, user_email=None, model_dump=lambda user_id=user_id: {"user_id": user_id})
+        for user_id in ("admin-1", "alice", "bob")
+    ]
+    mock_prisma.db.litellm_usertable.create_many = AsyncMock()
     mock_prisma.db.litellm_usertable.update_many = AsyncMock()
-    mock_prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=user_row)
-    mock_prisma.db.litellm_usertable.find_many = AsyncMock(return_value=[])
-    mock_prisma.db.litellm_usertable.update = AsyncMock(return_value=user_row)
-    membership_row = MagicMock()
-    membership_row.model_dump.return_value = {"team_id": "team-audit-roster", "user_id": "alice", "budget_id": None}
-    mock_prisma.db.litellm_teammembership.upsert = AsyncMock(return_value=membership_row)
+    mock_prisma.db.litellm_usertable.find_many = AsyncMock(return_value=user_rows)
+    mock_prisma.db.litellm_teammembership.create_many = AsyncMock()
+    mock_prisma.db.litellm_teammembership.find_many = AsyncMock(
+        return_value=[
+            MagicMock(model_dump=lambda user_id=user_id: {"team_id": "team-audit-roster", "user_id": user_id})
+            for user_id in ("admin-1", "alice", "bob")
+        ]
+    )
     mock_prisma.db.litellm_auditlog.create = AsyncMock()
     _wire_team_create_tx(mock_prisma)
 

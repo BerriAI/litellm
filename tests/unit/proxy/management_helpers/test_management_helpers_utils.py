@@ -22,7 +22,13 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
-from litellm.proxy.management_helpers.utils import add_new_member, reject_budget_windows, validate_budget_windows_update
+from litellm.proxy.management_helpers.utils import (
+    MemberWriteTx,
+    add_new_member,
+    add_new_members_sharing_a_budget,
+    reject_budget_windows,
+    validate_budget_windows_update,
+)
 from litellm.proxy.utils import PrismaClient
 
 
@@ -308,6 +314,97 @@ async def test_management_otel_span_redacts_nested_submission_env_var_secrets(
     assert redacted_env_vars[0]["name"] == "DB_PASSWORD"
     # The endpoint's own return value is untouched for the admin UI.
     assert result.items[0].env_vars[0].value == secret
+
+
+class _StoredRow:
+    def __init__(self, values: Mapping[str, object]) -> None:
+        self.values = dict(values)
+        self.user_id = str(values["user_id"])
+
+    def model_dump(self) -> Mapping[str, object]:
+        return dict(self.values)
+
+
+class _FakeMemberTable:
+    """Keeps rows by `key` the way the user and team membership tables do, and counts the statements sent."""
+
+    def __init__(self, rows: Sequence[Mapping[str, object]], key: Sequence[str]) -> None:
+        self.key = key
+        self.rows = {tuple(row[column] for column in key): _StoredRow(row) for row in rows}
+        self.statements = 0
+
+    async def create_many(self, *, data: Sequence[Mapping[str, object]], skip_duplicates: bool) -> int:
+        self.statements += 1
+        assert skip_duplicates
+        created: Final = {
+            tuple(row[column] for column in self.key): _StoredRow(row)
+            for row in data
+            if tuple(row[column] for column in self.key) not in self.rows
+        }
+        self.rows.update(created)
+        return len(created)
+
+    async def find_many(self, *, where: Mapping[str, object], include: object = None) -> Sequence[_StoredRow]:
+        self.statements += 1
+        wanted: Final = cast(Mapping[str, Sequence[str]], where["user_id"])["in"]
+        return [row for row in self.rows.values() if row.user_id in wanted]
+
+    async def update_many(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> int:
+        self.statements += 1
+        wanted: Final = cast(Mapping[str, Sequence[str]], where["user_id"])["in"]
+        team_id: Final = cast(Mapping[str, Mapping[str, str]], where["NOT"])["teams"]["has"]
+        assert data == {"teams": {"push": [team_id]}}
+        missing: Final = [
+            row
+            for row in self.rows.values()
+            if row.user_id in wanted and team_id not in cast(list[str], row.values["teams"])
+        ]
+        for row in missing:
+            row.values["teams"] = [*cast(list[str], row.values["teams"]), team_id]
+        return len(missing)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member_count", (3, 40))
+async def test_members_sharing_a_budget_are_added_with_the_same_few_statements_however_many_there_are(
+    member_count: int,
+) -> None:
+    users: Final = _FakeMemberTable(
+        [
+            {"user_id": "existing", "teams": ["other-team"], "max_budget": 7.0},
+            {"user_id": "already-in", "teams": ["team-1"]},
+        ],
+        key=("user_id",),
+    )
+    memberships: Final = _FakeMemberTable(
+        [{"user_id": "already-in", "team_id": "team-1", "budget_id": "their-own-budget"}], key=("user_id", "team_id")
+    )
+    new_ids: Final = tuple(f"new-{number}" for number in range(member_count))
+    requested: Final = ("existing", *new_ids, "already-in", "existing")
+
+    added_users, added_memberships = await add_new_members_sharing_a_budget(
+        user_ids=requested,
+        prisma_client=MagicMock(spec=PrismaClient),
+        team_id="team-1",
+        budget_id="team-default-budget",
+        tx=cast("MemberWriteTx", SimpleNamespace(litellm_usertable=users, litellm_teammembership=memberships)),
+    )
+
+    assert [user.user_id for user in added_users] == list(requested)
+    assert [membership.user_id for membership in added_memberships] == list(requested)
+    assert {row.user_id: row.values["teams"] for row in users.rows.values()} == {
+        "existing": ["other-team", "team-1"],
+        "already-in": ["team-1"],
+        **{user_id: ["team-1"] for user_id in new_ids},
+    }
+    assert users.rows[("existing",)].values["max_budget"] == 7.0
+    assert users.rows[("new-0",)].values["user_role"] == "internal_user"
+    assert {row.user_id: row.values["budget_id"] for row in memberships.rows.values()} == {
+        "existing": "team-default-budget",
+        "already-in": "their-own-budget",
+        **{user_id: "team-default-budget" for user_id in new_ids},
+    }
+    assert (users.statements, memberships.statements) == (3, 2)
 
 
 @pytest.mark.asyncio

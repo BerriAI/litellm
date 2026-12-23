@@ -248,8 +248,10 @@ from litellm.proxy.management_helpers.team_metadata_validation import (
 from litellm.proxy.management_helpers.utils import (
     MemberWriteTx,
     add_new_member,
+    add_new_members_sharing_a_budget,
     budget_windows_json,
     management_endpoint_wrapper,
+    resolve_member_budget_id,
 )
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
 from litellm.proxy.spend_tracking.spend_log_api_key_scope import spend_log_api_keys_for_teams
@@ -3597,9 +3599,10 @@ async def _process_team_members(
     updated_users: Final[list[LiteLLM_UserTable]] = []
     updated_team_memberships: Final[list[LiteLLM_TeamMembership]] = []
 
-    default_team_budget_id: Final = (
+    team_member_budget_id: Final = (
         complete_team_data.metadata.get("team_member_budget_id") if complete_team_data.metadata is not None else None
     )
+    default_team_budget_id: Final = team_member_budget_id if isinstance(team_member_budget_id, str) else None
 
     # Resolve allowed_models: explicit request value, or fall back to team's default_team_member_models
     member_allowed_models = data.allowed_models
@@ -3610,9 +3613,31 @@ async def _process_team_members(
     requested_members: Final[Sequence[Member]] = (
         (data.member,) if isinstance(data.member, Member) else tuple(data.member)
     )
-    for m in requested_members:
-        if _member_already_in_team(m, complete_team_data):
-            continue
+    new_members: Final = tuple(m for m in requested_members if not _member_already_in_team(m, complete_team_data))
+    new_user_ids: Final = tuple(m.user_id for m in new_members if m.user_id is not None)
+    no_budget_of_their_own: Final = (
+        data.max_budget_in_team is None and member_allowed_models is None and data.budget_duration is None
+    )
+    if no_budget_of_their_own and len(new_members) > 1 and len(new_user_ids) == len(new_members):
+        users, memberships = await add_new_members_sharing_a_budget(
+            user_ids=new_user_ids,
+            prisma_client=prisma_client,
+            team_id=data.team_id,
+            budget_id=await resolve_member_budget_id(
+                prisma_client=prisma_client,
+                user_api_key_dict=user_api_key_dict,
+                litellm_proxy_admin_name=litellm_proxy_admin_name,
+                max_budget_in_team=None,
+                allowed_models=None,
+                budget_duration=None,
+                default_team_budget_id=default_team_budget_id,
+                tx=tx,
+            ),
+            tx=tx,
+        )
+        return list(users), list(memberships)
+
+    for m in new_members:
         try:
             updated_user, updated_tm = await add_new_member(
                 new_member=m,
@@ -3992,9 +4017,27 @@ def schedule_team_member_add_audit_logs(
 _schedule_team_member_add_audit_logs: Final = schedule_team_member_add_audit_logs
 
 
+async def _emails_of_members_named_by_user_id(
+    members: Sequence[Member], prisma_client: PrismaClient
+) -> Mapping[str, str | None]:
+    user_ids: Final = sorted({m.user_id for m in members if m.user_id is not None and m.user_email is None})
+    if not user_ids:
+        return {}
+    return {
+        row.user_id: row.user_email
+        for row in await _user_db(prisma_client).find_many(where={"user_id": {"in": user_ids}})
+    }
+
+
+async def _email_of_user(user_id: str, prisma_client: PrismaClient) -> Mapping[str, str | None]:
+    row: Final = await _user_db(prisma_client).find_unique(where={"user_id": user_id})
+    return {} if row is None else {user_id: row.user_email}
+
+
 async def _validate_and_populate_member_user_info(
     member: Member,
     prisma_client: PrismaClient,
+    emails_by_user_id: Mapping[str, str | None] | None = None,
 ) -> Member:
     """
     Validate and populate user_email/user_id for a member.
@@ -4082,16 +4125,12 @@ async def _validate_and_populate_member_user_info(
 
     # Case 3: Only user_id provided - populate user_email from DB if user exists
     if member.user_id is not None and member.user_email is None:
-        user_by_id: Final = await _user_db(prisma_client).find_unique(where={"user_id": member.user_id})
-
-        if user_by_id is None:
-            # User doesn't exist yet - allow it to pass with user_email as None
-            # Will be upserted later with just user_id and null email
-            return member
-
-        # Populate user_email
-        member.user_email = user_by_id.user_email
-        return member
+        known_emails: Final = (
+            emails_by_user_id if emails_by_user_id is not None else await _email_of_user(member.user_id, prisma_client)
+        )
+        # A user id with no row yet keeps a null email and is created later from the id alone.
+        if member.user_id in known_emails:
+            member.user_email = known_emails[member.user_id]
 
     return member
 
@@ -4193,10 +4232,12 @@ async def team_member_add(
             prisma_client=prisma_client,
         )
     elif isinstance(data.member, list):
+        emails_by_user_id: Final = await _emails_of_members_named_by_user_id(data.member, prisma_client)
         for m in data.member:
             await _validate_and_populate_member_user_info(
                 member=m,
                 prisma_client=prisma_client,
+                emails_by_user_id=emails_by_user_id,
             )
 
     pre_existing_user_ids: Final = _pre_existing_user_ids(
