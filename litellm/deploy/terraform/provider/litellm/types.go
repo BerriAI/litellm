@@ -37,6 +37,15 @@ type ModelInfoPatchFields struct {
 	DisplayName string `json:"display_name"`
 }
 
+type ModelAccessGroupsPatch struct {
+	ModelInfo ModelAccessGroupsPatchFields `json:"model_info"`
+}
+
+type ModelAccessGroupsPatchFields struct {
+	ID           string   `json:"id"`
+	AccessGroups []string `json:"access_groups"`
+}
+
 // ModelRequest represents a request to create or update a model.
 type ModelRequest struct {
 	ModelName     string                 `json:"model_name"`
@@ -140,13 +149,14 @@ type LiteLLMParams struct {
 
 // ModelInfo represents information about a model.
 type ModelInfo struct {
-	ID          string `json:"id"`
-	DBModel     bool   `json:"db_model"`
-	BaseModel   string `json:"base_model,omitempty"`
-	Tier        string `json:"tier,omitempty"`
-	Mode        string `json:"mode"`
-	TeamID      string `json:"team_id,omitempty"`
-	DisplayName string `json:"display_name,omitempty"`
+	ID           string   `json:"id"`
+	DBModel      bool     `json:"db_model"`
+	BaseModel    string   `json:"base_model,omitempty"`
+	Tier         string   `json:"tier,omitempty"`
+	Mode         string   `json:"mode"`
+	TeamID       string   `json:"team_id,omitempty"`
+	DisplayName  string   `json:"display_name,omitempty"`
+	AccessGroups []string `json:"access_groups,omitempty"`
 }
 
 // Key represents a LiteLLM API key.
@@ -220,6 +230,8 @@ type MCPServerRequest struct {
 	MCPInfo         *MCPInfo          `json:"mcp_info,omitempty"`
 	MCPAccessGroups []string          `json:"mcp_access_groups,omitempty"`
 	AllowedTools    []string          `json:"allowed_tools,omitempty"`
+	ExtraHeaders    []string          `json:"extra_headers,omitempty"`
+	AllowAllKeys    *bool             `json:"allow_all_keys,omitempty"`
 	Command         string            `json:"command,omitempty"`
 	Args            []string          `json:"args,omitempty"`
 	Env             map[string]string `json:"env,omitempty"`
@@ -277,6 +289,8 @@ type MCPServerResponse struct {
 	Teams            []map[string]string `json:"teams,omitempty"`
 	MCPAccessGroups  []string            `json:"mcp_access_groups,omitempty"`
 	AllowedTools     []string            `json:"allowed_tools,omitempty"`
+	ExtraHeaders     []string            `json:"extra_headers,omitempty"`
+	AllowAllKeys     bool                `json:"allow_all_keys,omitempty"`
 	MCPInfo          *MCPInfo            `json:"mcp_info,omitempty"`
 	Status           string              `json:"status,omitempty"`
 	LastHealthCheck  string              `json:"last_health_check,omitempty"`

@@ -66,6 +66,7 @@ BACKEND_PATH_PREFIXES: tuple[str, ...] = (
     "/artifact/",
     "/v1/tool/",
     "/v1/agents",
+    "/v1/change_requests",
     "/agent/daily/activity/",
     # Guardrails admin
     "/v2/guardrails/",
