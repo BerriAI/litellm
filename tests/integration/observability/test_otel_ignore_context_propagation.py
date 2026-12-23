@@ -107,6 +107,63 @@ def test_a_proxy_ignoring_propagation_starts_its_own_trace_for_a_request_with_a_
     assert response.headers["traceresponse"].split("-")[1] == server["trace_id"], response.headers["traceresponse"]
 
 
+# A /v1/messages call on a chat-completions provider reaches the upstream double's chat route.
+CHAT_PROVIDER: Final[dict[str, JsonValue]] = {"model": "hosted_vllm/gpt-4o-mini"}
+
+
+@pytest.mark.parametrize(
+    "path, extra, flags, provider",
+    [
+        ("/v1/chat/completions", {"stream": True}, "01", {}),
+        ("/v1/messages", {"max_tokens": 16}, "01", CHAT_PROVIDER),
+        ("/v1/messages", {"max_tokens": 16, "stream": True}, "01", CHAT_PROVIDER),
+        ("/v1/chat/completions", {}, "00", {}),
+    ],
+    ids=["chat-stream", "messages", "messages-stream", "unsampled-caller"],
+)
+def test_a_proxy_ignoring_propagation_roots_each_route_and_an_unsampled_caller_in_its_own_trace(
+    rig: Rig,
+    audit_sinks: SpanSinks,
+    path: str,
+    extra: Mapping[str, JsonValue],
+    flags: str,
+    provider: Mapping[str, JsonValue],
+) -> None:
+    caller_trace_id: Final = uuid.uuid4().hex
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(**provider)
+        start, _ = recorded_spans(audit_sinks.operator)
+        with rig.proxy.client.stream(
+            "POST",
+            path,
+            json={"model": model, "messages": [{"role": "user", "content": f"route {uuid.uuid4().hex}"}], **extra},
+            headers={
+                "Authorization": f"Bearer {rig.proxy.key}",
+                "traceparent": f"00-{caller_trace_id}-{CALLER_SPAN}-{flags}",
+            },
+        ) as response:
+            body: Final = response.read().decode()
+        assert response.status_code == 200, body
+        call_id: Final = response.headers["x-litellm-call-id"]
+        if not rig.ignores and flags == "00":
+            assert "traceresponse" not in response.headers, response.headers
+            return
+        spans: Final = eventually(
+            lambda: recorded_spans(audit_sinks.operator, start)[1],
+            lambda seen: any(_is_model_call(span) for span in _request_spans(seen, call_id)),
+            seconds=60,
+            return_last_on_timeout=True,
+        )
+
+    request_spans: Final = _request_spans(spans, call_id)
+    (server,) = (span for span in request_spans if span["kind"] == SERVER)
+    assert (server["parent_span_id"] == "") is rig.ignores, server
+    assert (server["trace_id"] == caller_trace_id) is not rig.ignores, server
+    assert any(_is_model_call(span) for span in request_spans), sorted(span["name"] for span in request_spans)
+    assert (spans_for_trace(spans, caller_trace_id) == ()) is rig.ignores, sorted(span["name"] for span in spans)
+    assert response.headers["traceresponse"].split("-")[1] == server["trace_id"], response.headers["traceresponse"]
+
+
 def test_the_callers_traceparent_and_baggage_still_set_the_session_while_ignoring_propagation(
     rig: Rig, audit_sinks: SpanSinks
 ) -> None:

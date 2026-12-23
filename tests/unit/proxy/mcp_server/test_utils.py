@@ -254,6 +254,32 @@ class TestBuildSyntheticMcpRequest:
         assert "x-github-token" not in request.headers
         assert request.headers.get("x-nuid") == "nuid-1"
 
+    @pytest.mark.parametrize(
+        ("otel_v2", "ignore", "kept"), [("true", "true", True), ("true", "false", False), ("false", "true", False)]
+    )
+    def test_keeps_a_forwarded_traceparent_only_while_otel_v2_ignores_context_propagation(
+        self, monkeypatch, otel_v2, ignore, kept
+    ):
+        """add_litellm_data_to_request takes the request's LiteLLM trace id from this traceparent,
+        and with the flag on the server span no longer names the caller's trace to fall back on."""
+        from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+        traceparent = "00-11111111111111111111111111111111-2222222222222222-01"
+        monkeypatch.setenv("LITELLM_OTEL_V2", otel_v2)
+        monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", ignore)
+        is_otel_v2_enabled.cache_clear()
+        try:
+            with _configured_servers(_server_forwarding("traceparent", "tracestate")):
+                request = build_synthetic_mcp_request(
+                    path="/mcp/tools/call",
+                    raw_headers={"traceparent": traceparent, "tracestate": "vendor=caller"},
+                )
+        finally:
+            is_otel_v2_enabled.cache_clear()
+
+        assert request.headers.get("traceparent") == (traceparent if kept else None)
+        assert "tracestate" not in request.headers
+
     def test_keeps_identity_header_so_end_user_attribution_survives(self):
         """add_litellm_data_to_request reads user_header_name off this request to fill
         end_user_id, so forwarding that header upstream must not remove it here."""

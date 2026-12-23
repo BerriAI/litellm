@@ -842,6 +842,24 @@ def test_inject_trace_context_keeps_caller_traceparent_from_another_trace():
     assert propagated.get_span_context().trace_id != parent.get_span_context().trace_id
 
 
+def test_inject_trace_context_replaces_caller_traceparent_from_another_trace_when_ignoring_propagation(monkeypatch):
+    monkeypatch.setattr(ctx_mod, "ignores_context_propagation", lambda: True)
+
+    def run():
+        tracer = _test_tracer()
+        parent = tracer.start_span("litellm_request")
+        headers = {"Traceparent": _CALLER_TRACEPARENT, "Tracestate": "vendor=caller", "x-keep": "1"}
+        result = ctx_mod.inject_trace_context(headers, parent_span=parent)
+        propagated = get_current_span(TraceContextTextMapPropagator().extract(result))
+        return result, parent, propagated
+
+    result, parent, propagated = ContextVarContext().run(run)
+    assert propagated.get_span_context().trace_id == parent.get_span_context().trace_id
+    assert propagated.get_span_context().span_id == parent.get_span_context().span_id
+    assert "tracestate" not in result
+    assert result["x-keep"] == "1"
+
+
 def test_inject_trace_context_replaces_malformed_caller_traceparent():
     def run():
         tracer = _test_tracer()

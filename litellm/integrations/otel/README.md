@@ -183,8 +183,10 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   and extracts inbound `traceparent` headers, unless `OTEL_IGNORE_CONTEXT_PROPAGATION` is `true`
   (`ignores_context_propagation` in `plumbing/named_trace.py`). That flag starts every HTTP server span as the
   root of a new trace, so the request's spans sit in the proxy's own trace, the SDK's sampler decides whether it
-  is recorded, and a `trace_id` in the request metadata can name it. Everything else that reads the caller's
-  `traceparent` or `baggage` reads it as with the flag off. This package does **not** create
+  is recorded, and a `trace_id` in the request metadata can name it. Trace context the proxy sends upstream names
+  the proxy's trace, even when a route forwards the caller's `traceparent`, unless `preserve_trace_context` is set.
+  LiteLLM's own trace id, the spend-log session, and baggage still follow the caller's headers as with the flag
+  off. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`
   response header (`trace_response.py`). A relayed upstream `traceresponse` is

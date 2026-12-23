@@ -25,6 +25,7 @@ from opentelemetry.trace.propagation.tracecontext import (
 from litellm._internal_context import in_post_response_phase
 from litellm.integrations.otel.model.metadata import usable_user_id
 from litellm.integrations.otel.model.semconv import HTTP, User
+from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
 
 if TYPE_CHECKING:
     from litellm.integrations.otel.model.destination import OtelDestination
@@ -478,9 +479,11 @@ def _outgoing_trace_context(parent_span: object) -> Context | None:
 def _propagated_context(headers: Mapping[str, str], request_context: Context) -> Context:
     """``request_context`` when it continues the trace ``headers`` already name, else the
     caller's own context, so an explicit upstream ``traceparent`` (``x-pass-traceparent``)
-    is never swapped for an unrelated trace and its ``tracestate`` survives."""
+    is never swapped for an unrelated trace and its ``tracestate`` survives. Always
+    ``request_context`` when the proxy ignores context propagation, so the upstream joins
+    the proxy's own trace even when a route forwards the caller's ``traceparent``."""
     caller: Final = extract_traceparent(headers)
-    if caller is None:
+    if caller is None or ignores_context_propagation():
         return request_context
     caller_span: Final = get_current_span(caller).get_span_context()
     request_span: Final = get_current_span(request_context).get_span_context()
