@@ -143,7 +143,7 @@ impl SecretRotator for HashicorpVault {
         let data_key = data_key(context, &self.config.data_key);
         let key = CacheKey {
             location: location.clone(),
-            data_key: data_key.clone(),
+            data_key: Some(data_key.clone()),
         };
         with_timeout(
             context,
