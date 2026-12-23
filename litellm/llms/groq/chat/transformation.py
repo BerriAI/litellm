@@ -47,12 +47,25 @@ _OPENAI_PARAMS_GROQ_REJECTS: Final = frozenset(
 )
 
 
+def _groq_refuses_value(param: str, value: object) -> bool:
+    match param:
+        case "logprobs" | "store":
+            return value is True
+        case "logit_bias":
+            return bool(value)
+        case "n":
+            return isinstance(value, int) and value > 1
+        case _:
+            return False
+
+
 class GroqExecutedToolIdentity(LiteLLMBaseModel):
     name: str | None = None
     type: str | None = None
 
 
 _EXECUTED_TOOLS_ADAPTER: Final = TypeAdapter(tuple[GroqExecutedToolIdentity, ...])
+_REQUEST_PARAMS: Final = TypeAdapter(dict[str, object])
 _ATTRIBUTE_VALUE: Final = TypeAdapter(object)
 
 
@@ -241,6 +254,19 @@ class GroqChatConfig(OpenAILikeChatConfig):
         drop_params: bool = False,
         replace_max_completion_tokens_with_max_tokens: bool = False,  # groq supports max_completion_tokens
     ) -> dict:
+        request_params: Final = _REQUEST_PARAMS.validate_python(non_default_params)
+        refused_params: Final = tuple(
+            param for param, value in request_params.items() if _groq_refuses_value(param, value)
+        )
+        if refused_params and drop_params is not True and litellm.drop_params is not True:
+            refused_values: Final = ", ".join(f"{param}={request_params[param]!r}" for param in refused_params)
+            raise litellm.UnsupportedParamsError(
+                message=f"groq does not support {refused_values}. To drop it from the call, set "
+                "`litellm.drop_params = True` or pass `drop_params=True`",
+                llm_provider="groq",
+                model=model,
+                status_code=400,
+            )
         _response_format: Final = non_default_params.get("response_format")
         if self._should_fake_stream(non_default_params):
             optional_params["fake_stream"] = True
@@ -294,7 +320,12 @@ class GroqChatConfig(OpenAILikeChatConfig):
                     )  # only remove if it's a json_schema - handled via using groq's tool calling params.
                 # else: model supports native json_schema, let response_format pass through
         web_search_options: Final = non_default_params.pop("web_search_options", None)
-        optional_params = super().map_openai_params(non_default_params, optional_params, model, drop_params)
+        accepted_params: Final = {
+            param: value
+            for param, value in request_params.items()
+            if param in non_default_params and param not in refused_params
+        }
+        optional_params = super().map_openai_params(accepted_params, optional_params, model, drop_params)
         if web_search_options is None:
             return optional_params
 

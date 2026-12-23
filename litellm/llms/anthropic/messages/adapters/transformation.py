@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast
-from urllib.parse import urlparse
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -54,11 +53,11 @@ from litellm.llms.bedrock.common_utils import (
     is_bedrock_application_inference_profile_arn,
     strip_bedrock_routing_prefix,
 )
-from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
+from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary, resolved_openai_api_host
 from litellm.responses.utils import auto_reasoning_summary
 
 PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND: Final = frozenset({"litellm_proxy"})
-PROVIDERS_SPEAKING_OPENAIS_API_AT_ANY_HOST: Final = frozenset({"openai", "custom_openai"})
+PROVIDERS_SPEAKING_OPENAIS_API_AT_ANY_HOST: Final = frozenset({"openai", "custom_openai", "aiohttp_openai"})
 HOSTS_WHOSE_OPENAI_COMPATIBLE_API_REJECTS_PROMPT_CACHE_KEY: Final = frozenset(
     {"api.groq.com", "generativelanguage.googleapis.com"}
 )
@@ -1234,9 +1233,7 @@ class LiteLLMAnthropicMessagesAdapter:
             return False
         if (
             custom_llm_provider in PROVIDERS_SPEAKING_OPENAIS_API_AT_ANY_HOST
-            and api_base is not None
-            and urlparse(api_base if "://" in api_base else f"https://{api_base}").hostname
-            in HOSTS_WHOSE_OPENAI_COMPATIBLE_API_REJECTS_PROMPT_CACHE_KEY
+            and resolved_openai_api_host(api_base) in HOSTS_WHOSE_OPENAI_COMPATIBLE_API_REJECTS_PROMPT_CACHE_KEY
         ):
             return False
         supported_params: Final = litellm.get_supported_openai_params(

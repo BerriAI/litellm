@@ -77,6 +77,18 @@ def test_prepare_completion_kwargs_skips_prompt_cache_key_for_openai_shape_at_gr
     assert "prompt_cache_key" not in completion_kwargs
 
 
+def test_prepare_completion_kwargs_reads_base_url_before_api_base_as_completion_does():
+    completion_kwargs = _prepare(
+        "custom_openai/openai/gpt-oss-120b",
+        {
+            "custom_llm_provider": "custom_openai",
+            "api_base": "https://api.openai.com/v1",
+            "base_url": "https://api.groq.com/openai/v1",
+        },
+    )
+    assert "prompt_cache_key" not in completion_kwargs
+
+
 @pytest.mark.parametrize("api_base", ["https://api.openai.com/v1", "https://openrouter.ai/api/v1"])
 def test_prepare_completion_kwargs_keeps_prompt_cache_key_for_custom_openai_at_other_hosts(api_base: str):
     completion_kwargs = _prepare(

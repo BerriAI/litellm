@@ -1650,6 +1650,18 @@ def test_translate_anthropic_to_openai_skips_prompt_cache_key_when_provider_lack
     assert "prompt_cache_key" not in openai_request
 
 
+@pytest.mark.parametrize("env_var", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_openai_with_groq_set_in_env(
+    monkeypatch: pytest.MonkeyPatch, env_var: str
+):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setenv(env_var, "https://api.groq.com/openai/v1")
+    openai_request = _translate_with_metadata("openai/gpt-oss-120b", {"user_id": CLAUDE_CODE_USER_ID}, "openai")
+    assert openai_request["user"] == CLAUDE_CODE_USER_ID
+    assert "prompt_cache_key" not in openai_request
+
+
 def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_chained_litellm_proxy():
     assert "prompt_cache_key" in litellm.get_supported_openai_params(model="xai", custom_llm_provider="litellm_proxy")
     openai_request = _translate_with_metadata("litellm_proxy/xai", {"user_id": CLAUDE_CODE_USER_ID}, "litellm_proxy")
@@ -1657,7 +1669,7 @@ def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_chained_litell
     assert "prompt_cache_key" not in openai_request
 
 
-@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai"])
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai", "aiohttp_openai"])
 @pytest.mark.parametrize(
     "api_base",
     ["https://api.groq.com/openai/v1", "https://generativelanguage.googleapis.com/v1beta/openai/"],
