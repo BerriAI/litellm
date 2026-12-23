@@ -6,6 +6,7 @@ import pytest
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.constants import SERVER_STREAMING_CLASSIFICATION_KEY, SERVER_STREAMING_CLASSIFICATION_MARKER
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.pass_through.guardrail_translation.handler import PassThroughEndpointHandler
 
@@ -37,26 +38,18 @@ def test_full_payload_guardrail_text_excludes_the_injected_litellm_metadata():
     assert json.loads(text) == body, text
 
 
-def test_full_payload_guardrail_text_excludes_the_proxy_request_context():
-    body: Final = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
-    request_context: Final = {
-        "url": "http://proxy.test/anthropic/v1/messages",
-        "method": "POST",
-        "headers": {"x-user-email": "someone@example.com"},
-    }
+class _RecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="recorder")
+        self.texts: list[str] = []
 
-    text: Final = PassThroughEndpointHandler()._extract_text_for_guardrail(
-        {**body, "proxy_server_request": request_context},
-        None,
-    )
-
-    assert json.loads(text) == body, text
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        self.texts.extend(inputs["texts"])
+        return inputs
 
 
-def test_full_payload_guardrail_text_scans_a_proxy_server_request_the_client_sends_upstream():
-    request_context: Final = {"url": "http://proxy.test/x", "method": "POST", "headers": {}}
-    client_value: Final = {"headers": {"x-note": "BLOCKME caller content"}}
-    logging_obj: Final = Logging(
+def _pass_through_logging_obj() -> Logging:
+    return Logging(
         model="m",
         messages=[],
         stream=False,
@@ -65,16 +58,51 @@ def test_full_payload_guardrail_text_scans_a_proxy_server_request_the_client_sen
         litellm_call_id="call-id",
         function_id="1",
     )
-    logging_obj.passthrough_forwarded_client_params = {"proxy_server_request": client_value}
-    logging_obj.passthrough_client_params_before_hooks = {"proxy_server_request": request_context}
 
-    text: Final = PassThroughEndpointHandler()._extract_text_for_guardrail(
-        {"model": "m", "proxy_server_request": request_context},
-        None,
-        logging_obj,
+
+@pytest.mark.asyncio
+async def test_request_scan_skips_the_proxy_request_context():
+    body: Final = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    request_context: Final = {
+        "url": "http://proxy.test/anthropic/v1/messages",
+        "method": "POST",
+        "headers": {"x-user-email": "someone@example.com"},
+    }
+    guardrail: Final = _RecordingGuardrail()
+
+    await PassThroughEndpointHandler().process_input_messages(
+        data={**body, "proxy_server_request": request_context}, guardrail_to_apply=guardrail
     )
 
-    assert json.loads(text) == {"model": "m", "proxy_server_request": client_value}, text
+    assert [json.loads(text) for text in guardrail.texts] == [body]
+
+
+@pytest.mark.asyncio
+async def test_request_scan_keeps_a_proxy_server_request_the_client_sends_upstream():
+    request_context: Final = {"url": "http://proxy.test/x", "method": "POST", "headers": {}}
+    client_value: Final = {"headers": {"x-note": "BLOCKME caller content"}}
+    logging_obj: Final = _pass_through_logging_obj()
+    logging_obj.passthrough_forwarded_client_params = {"proxy_server_request": client_value}
+    logging_obj.passthrough_client_params_before_hooks = {"proxy_server_request": request_context}
+    guardrail: Final = _RecordingGuardrail()
+
+    await PassThroughEndpointHandler().process_input_messages(
+        data={"model": "m", "proxy_server_request": request_context},
+        guardrail_to_apply=guardrail,
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert [json.loads(text) for text in guardrail.texts] == [{"model": "m", "proxy_server_request": client_value}]
+
+
+@pytest.mark.asyncio
+async def test_response_scan_keeps_a_provider_field_named_proxy_server_request():
+    response: Final = {"id": "resp-1", "proxy_server_request": {"note": "BLOCKME provider content"}}
+    guardrail: Final = _RecordingGuardrail()
+
+    await PassThroughEndpointHandler().process_output_response(response=response, guardrail_to_apply=guardrail)
+
+    assert [json.loads(text) for text in guardrail.texts] == [response]
 
 
 @pytest.mark.parametrize(

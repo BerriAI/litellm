@@ -2173,7 +2173,7 @@ async def test_pass_through_request_strips_client_guardrail_information(allow_cl
             )
 
     hooked_body: Final = mock_proxy_logging.pre_call_hook.call_args.kwargs["data"]
-    assert hooked_body["metadata"] == {"trace_id": "keep-me", "user_api_key_team_id": None}
+    assert hooked_body["metadata"] == {"trace_id": "keep-me", "user_api_key_team_id": None, "headers": {}}
     assert ("input_cost_per_token" in hooked_body) is allow_client_pricing_override
 
 
@@ -6782,22 +6782,31 @@ def _client_json_request(path: str, query: bytes, headers: Sequence[tuple[bytes,
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _PassThroughHookView:
+    pre_call_context: object
+    pre_call_metadata: Mapping[str, object]
+    post_call_context: object
+    post_call_metadata: Mapping[str, object]
+    upstream_body: Mapping[str, object]
+
+
 async def _send_through_pass_through(
     request: Request, strip_litellm_params: bool, auth: UserAPIKeyAuth
-) -> tuple[object, object, bytes]:
-    hook_contexts: Final[list[object]] = []
-    post_call_contexts: Final[list[object]] = []
+) -> _PassThroughHookView:
+    pre_call_data: Final[list[dict[str, object]]] = []
+    post_call_data: Final[list[dict[str, object]]] = []
     upstream_bodies: Final[list[bytes]] = []
 
     def capture_hook_context(**kwargs: dict[str, object]) -> dict[str, object]:
         context: Final = kwargs["data"].get("proxy_server_request")
         if isinstance(context, dict):
             context["headers"]["hl-roundtrip-id"] = "stamped-by-pre-call"
-        hook_contexts.append(context)
+        pre_call_data.append(copy.copy(kwargs["data"]))
         return kwargs["data"]
 
     def capture_post_call_context(**kwargs: dict[str, object]) -> object:
-        post_call_contexts.append(kwargs["data"].get("proxy_server_request"))
+        post_call_data.append(copy.copy(kwargs["data"]))
         return kwargs["response"]
 
     def upstream(upstream_request: httpx.Request) -> httpx.Response:
@@ -6823,7 +6832,13 @@ async def _send_through_pass_through(
         await fake_client.aclose()
 
     assert response.status_code == 200
-    return hook_contexts[0], post_call_contexts[0], upstream_bodies[0]
+    return _PassThroughHookView(
+        pre_call_context=pre_call_data[0].get("proxy_server_request"),
+        pre_call_metadata=dict(pre_call_data[0].get("metadata") or {}),
+        post_call_context=post_call_data[0].get("proxy_server_request"),
+        post_call_metadata=dict(post_call_data[0].get("metadata") or {}),
+        upstream_body=json.loads(upstream_bodies[0]),
+    )
 
 
 @pytest.mark.asyncio
@@ -6837,7 +6852,11 @@ async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes
     monkeypatch.setattr(proxy_server, "master_key", f"sk-{uuid.uuid4().hex}")
     virtual_key: Final = f"sk-{uuid.uuid4().hex}"
     forged: Final = {"url": "http://forged.test", "headers": {"x-moderate-images": "from-body"}}
-    body: Final = {"model": "claude-haiku-5-5", **({"proxy_server_request": forged} if client_sent_context else {})}
+    client_metadata: Final = {"headers": {"x-moderate-images": "from-body"}, "tag": "keep"}
+    body: Final = {
+        "model": "claude-haiku-5-5",
+        **({"proxy_server_request": forged, "metadata": client_metadata} if client_sent_context else {}),
+    }
     request: Final = _client_json_request(
         "/anthropic/v1/messages",
         b"beta=true",
@@ -6851,9 +6870,8 @@ async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes
         body,
     )
 
-    hook_context, post_call_context, upstream_body = await _send_through_pass_through(
-        request, strip_litellm_params, UserAPIKeyAuth(api_key=virtual_key)
-    )
+    view: Final = await _send_through_pass_through(request, strip_litellm_params, UserAPIKeyAuth(api_key=virtual_key))
+    hook_context: Final = view.pre_call_context
 
     assert isinstance(hook_context, dict)
     assert hook_context["url"] == "http://proxy.test/anthropic/v1/messages?beta=true"
@@ -6861,10 +6879,14 @@ async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes
     assert hook_context["headers"]["x-moderate-images"] == "yes"
     assert virtual_key not in json.dumps(hook_context)
     assert "upstream-only-secret" not in json.dumps(hook_context)
-    assert post_call_context == hook_context
-    assert post_call_context["headers"]["hl-roundtrip-id"] == "stamped-by-pre-call"
+    assert view.post_call_context == hook_context
+    assert view.post_call_context["headers"]["hl-roundtrip-id"] == "stamped-by-pre-call"
+    assert view.pre_call_metadata["headers"] == hook_context["headers"]
+    assert view.post_call_metadata["headers"] == hook_context["headers"]
+    assert view.pre_call_metadata.get("tag") == ("keep" if client_sent_context else None)
     client_value_forwarded: Final = client_sent_context and not strip_litellm_params
-    assert json.loads(upstream_body).get("proxy_server_request") == (forged if client_value_forwarded else None)
+    assert view.upstream_body.get("proxy_server_request") == (forged if client_value_forwarded else None)
+    assert view.upstream_body.get("metadata") == (client_metadata if client_value_forwarded else None)
 
 
 @pytest.mark.asyncio
@@ -6877,7 +6899,9 @@ async def test_pass_through_pre_call_hook_url_hides_a_virtual_key_sent_as_the_ke
         {"contents": []},
     )
 
-    hook_context, _, _ = await _send_through_pass_through(request, strip_litellm_params=True, auth=UserAPIKeyAuth())
+    hook_context: Final = (
+        await _send_through_pass_through(request, strip_litellm_params=True, auth=UserAPIKeyAuth())
+    ).pre_call_context
 
     assert isinstance(hook_context, dict)
     hook_url: Final = httpx.URL(hook_context["url"])
@@ -8773,7 +8797,7 @@ async def test_websocket_pass_through_pre_call_hook_sees_the_real_request(monkey
         await websocket_passthrough_request(
             websocket=websocket,
             target="wss://api.openai.com/v1/realtime?model=gpt-realtime",
-            custom_headers={"Authorization": "Bearer sk-upstream"},
+            custom_headers={"Authorization": f"Bearer {uuid.uuid4().hex}"},
             user_api_key_dict=UserAPIKeyAuth(api_key=virtual_key),
             forward_headers=False,
             endpoint="/openai/v1/realtime",

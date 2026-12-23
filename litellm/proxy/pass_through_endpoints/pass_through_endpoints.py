@@ -1881,16 +1881,27 @@ def _prepare_passthrough_billing(
         prepare_custom_guardrail_billing(body)
 
 
-async def _guardrail_request_context(request: HTTPConnection, auth: UserAPIKeyAuth) -> GuardrailRequestContext:
+def _guardrail_request_context(request: HTTPConnection, auth: UserAPIKeyAuth) -> GuardrailRequestContext:
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import redact_caller_secrets
     from litellm.proxy.proxy_server import general_settings_view
 
-    context: Final = await guardrail_request_context(request, general_settings_view(), auth)
+    context: Final = guardrail_request_context(request, general_settings_view(), auth)
     return {
         "url": context["url"],
         "method": context["method"],
         "headers": redact_caller_secrets(context["headers"], auth),
     }
+
+
+def _guardrail_context_fields(body: object, context: GuardrailRequestContext) -> Mapping[str, object]:
+    metadata: Final = _json_object(body).get("metadata")
+    client_metadata: Final = _json_object(metadata)
+    with_headers: Final[Mapping[str, object]] = (
+        {"metadata": {**client_metadata, "headers": context["headers"]}}
+        if metadata is None or isinstance(metadata, Mapping)
+        else {}
+    )
+    return {"proxy_server_request": context, **with_headers}
 
 
 async def pass_through_request(
@@ -2083,10 +2094,10 @@ async def pass_through_request(
 
         # Store logging_obj in data so guardrails can access it
         _parsed_body["litellm_logging_obj"] = logging_obj
-        request_context: Final = await _guardrail_request_context(request, user_api_key_dict)
-        _parsed_body["proxy_server_request"] = request_context
+        request_context: Final = _guardrail_request_context(request, user_api_key_dict)
 
         typed_body: Final = cast(dict[str, object], _parsed_body)  # cast-ok: JSON request after client field filtering
+        typed_body.update(_guardrail_context_fields(typed_body, request_context))
         _prepare_passthrough_billing(typed_body, general_settings_view())
         is_streaming_pass_through: Final = bool(
             HttpPassThroughEndpointHelpers._update_stream_param_based_on_request_body(
@@ -2666,6 +2677,7 @@ async def pass_through_request(
                 existing_metadata = {}
             hook_data["metadata"] = {
                 **existing_metadata,
+                "headers": request_context["headers"],
                 "guardrails": guardrails_to_run,
                 "user_api_key_team_id": user_api_key_dict.team_id,
             }
@@ -4124,7 +4136,7 @@ async def websocket_passthrough_request(
         ledger.close_turn(lane, end_time)
 
     ### CALL HOOKS ### - modify incoming data / reject request before calling the model
-    websocket_request_context: Final = await _guardrail_request_context(websocket, user_api_key_dict)
+    websocket_request_context: Final = _guardrail_request_context(websocket, user_api_key_dict)
     websocket_hook_data: Final = guardrail_request_data_with_streaming(
         MappingProxyType({"litellm_call_id": litellm_call_id, "proxy_server_request": websocket_request_context}),
         is_streaming=True,
