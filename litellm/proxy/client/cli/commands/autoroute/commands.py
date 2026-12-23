@@ -23,7 +23,7 @@ from ..claude_settings import (
 )
 from ..up import BackupRecord as ClaudeBackupRecord
 from ..up import restore_claude_settings, write_backup
-from ..update import lite_state_dir, unusable_upgrade_lock_help, upgrade_lock
+from ..update import acquire_announcing_any_wait, lite_state_dir, unusable_upgrade_lock_help, upgrade_lock
 from .config import AUTOROUTER_MODEL_NAME, master_key_from_config
 from .process import (
     CONFIG_PATH,
@@ -80,20 +80,12 @@ def _wait_out_upgrade() -> BaseFileLock:
     starting before the proxy is recorded as running"""
     lock: Final = upgrade_lock(lite_state_dir())
     try:
-        _acquire_announcing_any_wait(lock)
+        acquire_announcing_any_wait(lock, "Waiting for a lite upgrade to finish before starting the proxy")
     except Timeout:
         raise click.ClickException("A lite upgrade is still running, try again in a few minutes")
     except OSError as e:
         raise click.ClickException(unusable_upgrade_lock_help(lock, e))
     return lock
-
-
-def _acquire_announcing_any_wait(lock: BaseFileLock) -> None:
-    try:
-        lock.acquire(timeout=0)
-    except Timeout:
-        click.echo("Waiting for a lite upgrade to finish before starting the proxy", err=True)
-        lock.acquire()
 
 
 def _refuse_when_already_started(port: int) -> None:

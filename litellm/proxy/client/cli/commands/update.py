@@ -99,6 +99,14 @@ def upgrade_lock(state_dir: Path, timeout: float = UPGRADE_TIMEOUT_SECONDS) -> B
     return FileLock(str(state_dir / UPGRADE_LOCK_NAME), timeout=timeout, mode=0o600)
 
 
+def acquire_announcing_any_wait(lock: BaseFileLock, announcement: str) -> None:
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        click.echo(announcement, err=True)
+        lock.acquire()
+
+
 def unusable_upgrade_lock_help(lock: BaseFileLock, error: OSError) -> str:
     """For an upgrade lock lite cannot open, such as one a `sudo lite` run left behind owned by root"""
     return (
@@ -455,7 +463,7 @@ def update() -> None:
         raise click.ClickException(unchangeable_install_help(prefix, unchangeable))
     lock: Final = upgrade_lock(state_dir)
     try:
-        lock.acquire()
+        acquire_announcing_any_wait(lock, "Waiting for a lite upgrade that is already running to finish")
     except Timeout:
         raise click.ClickException("Another lite upgrade is still running, try again in a few minutes")
     except OSError as e:

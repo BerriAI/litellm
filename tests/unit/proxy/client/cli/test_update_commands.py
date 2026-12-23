@@ -8,10 +8,11 @@ from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from types import MappingProxyType
 from typing import Final
 
+import click
 import pytest
 from click.testing import CliRunner
 from filelock import FileLock, Timeout
@@ -500,6 +501,42 @@ def test_lite_update_explains_an_upgrade_lock_it_cannot_open_and_never_upgrades(
     assert result.exit_code == 1
     assert str(lock_path) in result.output
     assert not upgrades.exists()
+
+
+def test_lite_update_says_it_is_waiting_for_an_upgrade_already_running_and_upgrades_once_it_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    upgrades: Final = _uv_in_home_recording_upgrades(tmp_path)
+    monkeypatch.setattr("sys.prefix", str(_tool_env(tmp_path, UNPINNED)))
+    (tmp_path / ".litellm").mkdir(mode=0o700)
+    announced: Final = Event()
+    echo: Final = click.echo
+
+    def echo_noting_the_wait(message: str | None = None, err: bool = False) -> None:
+        echo(message, err=err)
+        if message is not None and message.startswith("Waiting for a lite upgrade"):
+            announced.set()
+
+    monkeypatch.setattr(click, "echo", echo_noting_the_wait)
+    holding: Final = Event()
+
+    def running_upgrade() -> None:
+        with FileLock(str(tmp_path / ".litellm" / "upgrade.lock")):
+            holding.set()
+            announced.wait(30)
+
+    with ThreadPoolExecutor(1) as pool:
+        upgrade: Final = pool.submit(running_upgrade)
+        holding.wait(30)
+        result: Final = CliRunner().invoke(
+            cli,
+            ["update"],
+            env={"HOME": str(tmp_path), "PATH": str(tmp_path / "empty"), "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        upgrade.result()
+    assert result.exit_code == 0, result.output
+    assert "Waiting for a lite upgrade that is already running to finish" in result.output
+    assert upgrades.read_text() == "ran\n"
 
 
 @pytest.mark.parametrize(
