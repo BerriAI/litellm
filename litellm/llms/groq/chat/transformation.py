@@ -49,12 +49,10 @@ _OPENAI_PARAMS_GROQ_REJECTS: Final = frozenset(
 
 def _groq_refuses_value(param: str, value: object) -> bool:
     match param:
-        case "logprobs" | "store":
-            return value is True
-        case "logit_bias":
+        case "logprobs" | "store" | "logit_bias":
             return bool(value)
         case "n":
-            return isinstance(value, int) and value > 1
+            return isinstance(value, int | float) and value > 1
         case _:
             return False
 
@@ -255,17 +253,16 @@ class GroqChatConfig(OpenAILikeChatConfig):
         replace_max_completion_tokens_with_max_tokens: bool = False,  # groq supports max_completion_tokens
     ) -> dict:
         request_params: Final = _REQUEST_PARAMS.validate_python(non_default_params)
-        refused_params: Final = tuple(
-            param for param, value in request_params.items() if _groq_refuses_value(param, value)
+        refused_params: Final = (
+            tuple(param for param, value in request_params.items() if _groq_refuses_value(param, value))
+            if drop_params is True or litellm.drop_params is True
+            else ()
         )
-        if refused_params and drop_params is not True and litellm.drop_params is not True:
-            refused_values: Final = ", ".join(f"{param}={request_params[param]!r}" for param in refused_params)
-            raise litellm.UnsupportedParamsError(
-                message=f"groq does not support {refused_values}. To drop it from the call, set "
-                "`litellm.drop_params = True` or pass `drop_params=True`",
-                llm_provider="groq",
-                model=model,
-                status_code=400,
+        if refused_params:
+            verbose_logger.warning(
+                "Dropping %s for groq model=%s (drop_params=True) because Groq refuses those values",
+                [f"{param}={request_params[param]!r}" for param in refused_params],
+                model,
             )
         _response_format: Final = non_default_params.get("response_format")
         if self._should_fake_stream(non_default_params):

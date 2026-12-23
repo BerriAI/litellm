@@ -37,7 +37,14 @@ PARAMS_GROQ_REJECTS: Final = (
     ("top_logprobs", 0),
 )
 # Groq answers 400 for these values but 200 for logprobs=false, logit_bias={}, store=false and n=1 (checked 2026-12-23)
-VALUES_GROQ_REFUSES: Final = (("logprobs", True), ("logit_bias", {"1": 1}), ("n", 2), ("store", True))
+VALUES_GROQ_REFUSES: Final = (
+    ("logprobs", True),
+    ("logprobs", 1),
+    ("logit_bias", {"1": 1}),
+    ("n", 2),
+    ("n", 2.0),
+    ("store", True),
+)
 
 
 @pytest.mark.parametrize("param, value", PARAMS_GROQ_REJECTS + VALUES_GROQ_REFUSES)
@@ -48,12 +55,31 @@ def test_groq_drops_a_field_it_rejects_with_drop_params(param: str, value: objec
     assert param not in optional_params
 
 
-@pytest.mark.parametrize("param, value", PARAMS_GROQ_REJECTS + VALUES_GROQ_REFUSES)
+@pytest.mark.parametrize("param, value", PARAMS_GROQ_REJECTS)
 def test_groq_raises_on_a_field_it_rejects_without_drop_params(param: str, value: object):
     with pytest.raises(litellm.UnsupportedParamsError):
         get_optional_params(
             model="openai/gpt-oss-120b", custom_llm_provider="groq", drop_params=False, **{param: value}
         )
+
+
+@pytest.mark.parametrize("param, value", VALUES_GROQ_REFUSES)
+def test_groq_still_sends_a_refused_value_without_drop_params(param: str, value: object):
+    optional_params = get_optional_params(
+        model="openai/gpt-oss-120b", custom_llm_provider="groq", drop_params=False, **{param: value}
+    )
+    assert optional_params[param] == value
+
+
+def test_groq_sends_a_refused_value_the_caller_allows_even_with_drop_params():
+    optional_params = get_optional_params(
+        model="openai/gpt-oss-120b",
+        custom_llm_provider="groq",
+        drop_params=True,
+        logprobs=True,
+        allowed_openai_params=["logprobs"],
+    )
+    assert optional_params["logprobs"] is True
 
 
 def test_groq_drops_a_refused_value_without_restoring_what_the_json_workaround_removed():

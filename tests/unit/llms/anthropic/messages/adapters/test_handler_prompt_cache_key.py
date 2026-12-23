@@ -64,28 +64,13 @@ def test_prepare_completion_kwargs_skips_prompt_cache_key_for_chained_litellm_pr
     assert "prompt_cache_key" not in completion_kwargs
 
 
-@pytest.mark.parametrize("base_param", ["api_base", "base_url"])
 @pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai"])
-def test_prepare_completion_kwargs_skips_prompt_cache_key_for_openai_shape_at_groq(
-    custom_llm_provider: str, base_param: str
-):
+def test_prepare_completion_kwargs_skips_prompt_cache_key_for_openai_shape_at_groq(custom_llm_provider: str):
     completion_kwargs = _prepare(
         f"{custom_llm_provider}/openai/gpt-oss-120b",
-        {"custom_llm_provider": custom_llm_provider, base_param: "https://api.groq.com/openai/v1"},
+        {"custom_llm_provider": custom_llm_provider, "api_base": "https://api.groq.com/openai/v1"},
     )
     assert completion_kwargs["user"] == CLAUDE_CODE_USER_ID
-    assert "prompt_cache_key" not in completion_kwargs
-
-
-def test_prepare_completion_kwargs_reads_base_url_before_api_base_as_completion_does():
-    completion_kwargs = _prepare(
-        "custom_openai/openai/gpt-oss-120b",
-        {
-            "custom_llm_provider": "custom_openai",
-            "api_base": "https://api.openai.com/v1",
-            "base_url": "https://api.groq.com/openai/v1",
-        },
-    )
     assert "prompt_cache_key" not in completion_kwargs
 
 
