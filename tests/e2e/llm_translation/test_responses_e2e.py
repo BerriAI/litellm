@@ -283,6 +283,8 @@ def _assert_user_message_continues_after_a_text_answer_with_two_thinking_blocks(
         block_counts.append(_signed_thinking_block_count(first))
         if block_counts[-1] < 2 or _function_calls(first) or not _reasoning_follows_a_message(first):
             continue
+        if first.status != "completed" or first.output[-1].type != "message":
+            continue
         history: ResponseInputParam = [
             {"role": "user", "content": THINK_TWICE_ANSWER_PROMPT},
             *(cast(ResponseInputItemParam, item.model_dump(exclude_none=True)) for item in first.output),
