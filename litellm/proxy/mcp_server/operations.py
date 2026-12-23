@@ -188,6 +188,7 @@ from litellm.types.mcp import (
     DEFAULT_CREDENTIAL_HEADER,
     MCP_LEGACY_VERSIONS,
     MCPAuth,
+    MCPProxySearchMode,
     MCPTransport,
     without_header,
 )
@@ -547,6 +548,7 @@ async def _dispatch_virtual_mcp_tool(
     raw_headers: dict[str, str] | None = None,
     mcp_proxy_mode: bool = False,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
+    mcp_proxy_search_mode: MCPProxySearchMode | None = None,
 ) -> CallToolResult | None:
     """Handle the mcp_tool_search / mcp_tool_call virtual tools.
 
@@ -645,6 +647,7 @@ async def _dispatch_virtual_mcp_tool(
                 incoming_bearer_token=incoming_bearer_token,
                 guardrail_auth=proxy_guardrail_auth,
                 resolved_tool=proxy_target_tool if name == MCP_PROXY_CALL_TOOL_NAME else ...,
+                search_mode=mcp_proxy_search_mode,
             )
         except Exception as exc:
             if proxy_logging_obj is not None:
@@ -3988,7 +3991,6 @@ async def _execute_handle_list_tools(
         from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
         from litellm.proxy.mcp_server.memory_tools import memory_definitions
         from litellm.proxy.mcp_server.tool_search import (
-            current_proxy_search_mode,
             get_mcp_proxy_tool_definitions,
             get_virtual_tool_definitions,
         )
@@ -3997,7 +3999,7 @@ async def _execute_handle_list_tools(
             if params.cursor is not None:
                 raise MCPError(code=INVALID_PARAMS, message="Invalid pagination cursor; start a fresh listing")
             return ListToolsResult(
-                tools=[Tool.model_validate(d) for d in get_mcp_proxy_tool_definitions(current_proxy_search_mode())]
+                tools=[Tool.model_validate(d) for d in get_mcp_proxy_tool_definitions(context.mcp_proxy_search_mode)]
             )
         if getattr(
             getattr(user_api_key_auth, "object_permission", None),
@@ -4110,6 +4112,7 @@ async def _execute_mcp_server_tool_call(
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
             mcp_proxy_mode=context.mcp_proxy_mode,
+            mcp_proxy_search_mode=context.mcp_proxy_search_mode,
             incoming_bearer_token=context.incoming_bearer_token,
         )
         if virtual_tool_result is not None:
@@ -4423,6 +4426,7 @@ def prepare_context(
     wire_compat: WireCompat = WireCompat.LEGACY,
     protocol_version: str | None = None,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
+    mcp_proxy_search_mode: MCPProxySearchMode | None = None,
 ) -> OperationContext:
     return OperationContext(
         _caller=user_api_key_auth,
@@ -4436,6 +4440,7 @@ def prepare_context(
         wire_compat=wire_compat,
         protocol_version=protocol_version,
         incoming_bearer_token=incoming_bearer_token,
+        mcp_proxy_search_mode=mcp_proxy_search_mode,
     )
 
 

@@ -39,9 +39,8 @@ from litellm.proxy.common_utils.semantic_text_index import (
     SemanticTextIndex,
     router_embedder,
 )
-from litellm.proxy.mcp_server.mcp_context import MCPProxySearchMode, mcp_proxy_search_mode
 from litellm.proxy.mcp_server.result_conversion import WireCompat, complete_call_tool_result
-from litellm.types.mcp import MCPToolSearchSettings
+from litellm.types.mcp import MCPProxySearchMode, MCPToolSearchSettings
 
 if TYPE_CHECKING:
     from mcp.types import CallToolResult, Tool
@@ -749,10 +748,6 @@ def get_virtual_tool_definitions() -> tuple[VirtualToolDefinition, ...]:
     return (_MCP_TOOL_SEARCH_DEFINITION, _MCP_TOOL_CALL_DEFINITION, _AGENT_SEARCH_DEFINITION, _SKILL_SEARCH_DEFINITION)
 
 
-def current_proxy_search_mode() -> MCPProxySearchMode | None:
-    return mcp_proxy_search_mode.get()
-
-
 def get_mcp_proxy_tool_definitions(mode: MCPProxySearchMode | None = None) -> tuple[VirtualToolDefinition, ...]:
     search: Final = _MCP_PROXY_REGEX_SEARCH_DEFINITION if mode == "regex" else _MCP_PROXY_SEARCH_DEFINITION
     return (search, _MCP_PROXY_SCHEMA_DEFINITION, _MCP_PROXY_CALL_DEFINITION)
@@ -907,6 +902,7 @@ async def handle_mcp_proxy_tool(
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
     guardrail_auth: UserAPIKeyAuth | None = None,
     resolved_tool: Tool | None | EllipsisType = ...,
+    search_mode: MCPProxySearchMode | None = None,
 ) -> CallToolResult:
     from fastapi import HTTPException
 
@@ -933,7 +929,7 @@ async def handle_mcp_proxy_tool(
         configured: Final = mcp_tool_search_settings()
         if isinstance(configured, ValidationError):
             return _text_tool_result(str(configured), is_error=True)
-        mode: Final = current_proxy_search_mode()
+        mode: Final = search_mode
         query: Final = str(arguments.get("query", ""))
         lexical: Final = (
             regex_ranking(query) if mode == "regex" else BM25_RANKING if mode == "bm25" else KEYWORD_RANKING

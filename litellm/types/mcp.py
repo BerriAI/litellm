@@ -77,6 +77,7 @@ MCPAdvertisedVersions: TypeAlias = Annotated[tuple[MCPAdvertisedVersion, ...], F
 MCPDisableableCapability: TypeAlias = Literal["prompts", "resources"]
 
 MCPToolSearchRanking: TypeAlias = Literal["keyword", "embedding"]
+MCPProxySearchMode: TypeAlias = Literal["keyword", "bm25", "regex", "embedding"]
 MCPToolSearchEmbeddingModel: TypeAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 MCPDisabledCapabilities: TypeAlias = tuple[MCPDisableableCapability, ...]
 MCPSpecVersionType = Literal[

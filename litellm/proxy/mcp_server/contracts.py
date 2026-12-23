@@ -13,6 +13,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.tool_outcome import WireCompat
+from litellm.types.mcp import MCPProxySearchMode
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 if TYPE_CHECKING:
@@ -70,6 +71,7 @@ class OperationContext:
     raw_headers: Mapping[str, str] | None = field(default=None, repr=False)
     client_ip: str | None = None
     mcp_proxy_mode: bool = False
+    mcp_proxy_search_mode: MCPProxySearchMode | None = None
     wire_compat: WireCompat = WireCompat.LEGACY
     protocol_version: str | None = None
     incoming_bearer_token: SecretStr | None | EllipsisType = field(default=..., repr=False)
