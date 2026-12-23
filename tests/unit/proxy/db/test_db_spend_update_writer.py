@@ -34,6 +34,7 @@ from litellm.proxy.db.db_spend_update_writer import (
     _SPEND_TABLE_COMMIT_ORDER,
     _TEAM_ADVISORY_LOCK_SQL,
     _TEAM_MEMBER_SPEND_SQL,
+    apply_lifetime_spend,
     DBSpendUpdateWriter,
     _spend_tables_left_to_send,
     _SpendTableName,
@@ -6735,6 +6736,8 @@ def test_unless_the_ledger_is_on_only_a_request_charged_to_a_customer_organizati
     capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
 
     assert request_uses_spend_logs_ledger(settings, charged) is ledger
+
+
 NOT_A_STRING_AGENT_IDS: Final = (
     pytest.param({"a": 1}, id="dict"),
     pytest.param([{"a": 1}], id="list_of_dicts"),
@@ -6801,3 +6804,33 @@ async def test_update_database_conforms_post_logging_payload_overrides() -> None
     assert queued_row["spend"] == 0
     assert queued_row["team_id"] is None
     assert queued_row["organization_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_lifetime_spend_adds_to_total_spend_and_never_to_the_spend_a_budget_is_checked_against() -> None:
+    key_updates: Final[list[Mapping[str, object]]] = []  # mutable-ok: the fake batcher records each key update
+    batcher: Final = MagicMock()
+    batcher.litellm_verificationtoken.update_many.side_effect = lambda **update: key_updates.append(update)
+    transaction: Final = MagicMock()
+    transaction.batch_.return_value.__aenter__ = AsyncMock(return_value=batcher)
+    transaction.batch_.return_value.__aexit__ = AsyncMock(return_value=False)
+    transaction.execute_raw = AsyncMock(return_value=1)
+
+    await apply_lifetime_spend(
+        transaction,
+        {
+            "key_list_transactions": {"key-b": 0.5, "key-a": 0.25},
+            "team_list_transactions": {"team": 0.75},
+            "team_member_list_transactions": {"team_id::team::user_id::user": 0.75},
+        },  # pyright: ignore[reportArgumentType]  # only the entries a backlog drain carries
+    )
+
+    assert key_updates == [
+        {"where": {"token": "key-a"}, "data": {"total_spend": {"increment": 0.25}}},
+        {"where": {"token": "key-b"}, "data": {"total_spend": {"increment": 0.5}}},
+    ]
+    member_statement, member_rows = transaction.execute_raw.await_args_list[-1].args
+    assert json.loads(member_rows) == [{"user_id": "user", "team_id": "team", "cost": 0.75}]
+    updated: Final = member_statement.split("DO UPDATE")[1]
+    assert "total_spend" in updated and "SET spend" not in updated
+    assert "team_id, spend, total_spend)\nSELECT member.user_id, member.team_id, 0, member.cost" in member_statement

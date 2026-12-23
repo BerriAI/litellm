@@ -238,19 +238,26 @@ def test_group_totals_and_history_use_each_requests_snapshot_after_membership_ch
     }
 
 
-def test_a_backlog_drain_adds_to_daily_usage_and_to_nothing_a_budget_is_checked_against() -> None:
+def test_a_backlog_drain_adds_to_daily_usage_and_lifetime_totals_and_to_nothing_a_budget_is_checked_against() -> None:
     delivery: Final = DeliveryProjection(
         {**_payload(1.5), "model": "model", "custom_llm_provider": "provider", "model_group": "model"}
     )
     charged: Final = {item.table for item in project_deliveries((delivery,))}
 
-    drained: Final = project_deliveries((delivery, delivery), daily_usage_only=True)
+    drained: Final = project_deliveries((delivery, delivery), backlog=True)
 
     assert {item.table for item in drained} == {
         "LiteLLM_DailyUserSpend",
         "LiteLLM_DailyTeamSpend",
         "LiteLLM_DailyOrganizationSpend",
         "LiteLLM_DailyModelUsage",
-    }, "a backlog drain writes daily usage only"
-    assert {"LiteLLM_VerificationToken", "LiteLLM_TeamTable", "LiteLLM_BudgetWindowSpend"} <= charged
+        "LiteLLM_VerificationToken",
+        "LiteLLM_TeamMembership",
+    }, "a backlog drain keeps daily usage and the rows that hold a lifetime total"
+    assert {
+        "LiteLLM_UserTable",
+        "LiteLLM_TeamTable",
+        "LiteLLM_OrganizationTable",
+        "LiteLLM_BudgetWindowSpend",
+    } <= charged
     assert all(_spend(drained, table) == (3.0,) for table in {item.table for item in drained})

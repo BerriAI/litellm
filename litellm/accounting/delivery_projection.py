@@ -14,6 +14,7 @@ _DAILY_USAGE_TABLES: Final = frozenset(
         "LiteLLM_DailyGuardrailUsageUnits",
     )
 )
+_LIFETIME_SPEND_TABLES: Final = frozenset(("LiteLLM_VerificationToken", "LiteLLM_TeamMembership"))
 
 
 def _destination(contribution: Contribution) -> tuple[str, tuple[tuple[str, str], ...], str]:
@@ -54,14 +55,17 @@ def _sum(contributions: tuple[Contribution, ...]) -> Contribution:
     return Contribution(first.table, first.key, increments, values)
 
 
-def project_deliveries(
-    deliveries: Iterable[DeliveryProjection], *, daily_usage_only: bool = False
-) -> tuple[Contribution, ...]:
-    """`daily_usage_only` keeps what reports read and drops every spend total and budget window a budget is checked
-    against, for a backlog whose requests ran in budget periods that have since ended."""
+def project_deliveries(deliveries: Iterable[DeliveryProjection], *, backlog: bool = False) -> tuple[Contribution, ...]:
+    """`backlog` keeps daily usage and the two rows that hold a lifetime total, and drops every spend total and budget
+    window a budget is checked against, for requests that ran in budget periods that have since ended."""
     projected: Final = chain.from_iterable(project(delivery.row) for delivery in deliveries)
     ordered: Final = sorted(
-        (item for item in projected if not daily_usage_only or item.table in _DAILY_USAGE_TABLES), key=_destination
+        (
+            item
+            for item in projected
+            if not backlog or item.table in _DAILY_USAGE_TABLES or item.table in _LIFETIME_SPEND_TABLES
+        ),
+        key=_destination,
     )
     return tuple(_sum(tuple(group)) for _, group in groupby(ordered, key=_destination))
 

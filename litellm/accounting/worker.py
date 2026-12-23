@@ -140,7 +140,7 @@ async def _apply_pending_deliveries(
                 prisma_client=prisma_client,
                 writer=writer,
                 proxy_logging_obj=proxy_logging_obj,
-                daily_usage_only=backlog_drain,
+                backlog=backlog_drain,
             )
         except Exception as apply_error:
             apply_errors.append(apply_error)

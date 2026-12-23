@@ -808,6 +808,45 @@ async def _write_team_member_spend(transaction: _SpendTransaction, spend_by_memb
     _ = await transaction.execute_raw(_TEAM_MEMBER_SPEND_SQL, json.dumps(members))
 
 
+_TEAM_MEMBER_LIFETIME_SPEND_SQL: Final = """
+INSERT INTO "LiteLLM_TeamMembership" (user_id, team_id, spend, total_spend)
+SELECT member.user_id, member.team_id, 0, member.cost
+FROM jsonb_to_recordset($1::jsonb) AS member(user_id text, team_id text, cost float8)
+WHERE EXISTS (
+    SELECT 1 FROM "LiteLLM_TeamTable" t
+    WHERE t.team_id = member.team_id
+      AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', member.user_id))
+)
+   OR EXISTS (
+    SELECT 1 FROM "LiteLLM_TeamMembership" m
+    WHERE m.user_id = member.user_id AND m.team_id = member.team_id
+)
+ON CONFLICT (user_id, team_id) DO UPDATE
+SET total_spend = GREATEST("LiteLLM_TeamMembership".total_spend, "LiteLLM_TeamMembership".spend) + EXCLUDED.total_spend
+"""
+
+
+async def apply_lifetime_spend(transaction: _SpendTransaction, updates: DBSpendUpdateTransactions) -> None:
+    """Adds to `total_spend` on keys and team memberships and leaves `spend` alone, so a charge from a budget period
+    that has ended shows in the lifetime total without counting against any budget."""
+    keys: Final = updates.get("key_list_transactions") or {}
+    members: Final = updates.get("team_member_list_transactions") or {}
+    await lock_teams(transaction, tuple(sorted({key.split("::")[1] for key in members})))
+    if keys:
+        async with transaction.batch_() as batcher:
+            for token, cost in sorted(keys.items()):
+                increment: _SpendIncrement = {"increment": cost}
+                batcher.litellm_verificationtoken.update_many(where={"token": token}, data={"total_spend": increment})
+    if members:
+        rows: Final = sorted((key.split("::")[1], key.split("::")[3], cost) for key, cost in members.items())
+        _ = await transaction.execute_raw(
+            _TEAM_MEMBER_LIFETIME_SPEND_SQL,
+            json.dumps(
+                tuple(_MemberSpendRow(user_id=user_id, team_id=team_id, cost=cost) for team_id, user_id, cost in rows)
+            ),
+        )
+
+
 def get_llm_router():
     """The proxy's router, or None outside a running proxy.
 
