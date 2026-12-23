@@ -619,6 +619,62 @@ def test_a_wildcard_routes_codex_priority_orders_the_models_it_expands_to() -> N
     ]
 
 
+def test_a_paused_wildcard_deployment_does_not_choose_the_order_of_the_models_it_expands_to() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "claude-first", "litellm_params": {"model": "anthropic/claude-x"}},
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"codex_priority": 5},
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_base": "https://paused.example"},
+                "model_info": {"codex_priority": 0, "blocked": True},
+            },
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"codex_priority": 9}},
+        ]
+    )
+    listing, entries = _chat_listing("claude-first", "in-house-coder", "openai/gpt-x")
+
+    body: Final = json.loads(codex_model_list_body(listing, entries, router))
+
+    assert [(entry["slug"], entry["priority"]) for entry in body["models"]] == [
+        ("in-house-coder", 0),
+        ("openai/gpt-x", 1),
+        ("claude-first", 2),
+    ]
+
+
+def test_a_model_whose_codex_priority_is_not_a_number_stays_listed_in_listing_order() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "typo-model",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"codex_priority": "high"},
+            },
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-nano"},
+                "model_info": {"codex_priority": 0},
+            },
+            {"model_name": "plain", "litellm_params": {"model": "openai/gpt-5.4-nano"}},
+        ]
+    )
+    listing, entries = _chat_listing("typo-model", "in-house-coder", "plain")
+
+    body: Final = json.loads(codex_model_list_body(listing, entries, router))
+
+    assert router.registry().deployments("typo-model", source="named") is not None
+    assert [(entry["slug"], entry["priority"]) for entry in body["models"]] == [
+        ("in-house-coder", 0),
+        ("typo-model", 1),
+        ("plain", 2),
+    ]
+
+
 def test_upgrade_nudge_survives_only_when_its_target_is_served():
     with_target, without_target = (
         _models(_row("gpt-5.5"), _row("gpt-6-sol"))[0],

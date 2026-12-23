@@ -1064,12 +1064,16 @@ class HostModelInfo:
         model_name can route to (see _routable_deployments) sets in its own
         model_info, in model_list order, None for a deployment that sets none
         or a value that is not an integer. A wildcard-expanded name with no
-        deployment of its own takes the wildcard routes that serve it.
+        deployment of its own takes the unpaused wildcard routes that serve it.
 
         Returns an empty tuple for unknown names.
         """
         named: Final = self._routable_deployments(model_name, team_id)
-        deployments: Final = named or tuple(self._core_wildcard_route_deployments(model_name, team_id))
+        deployments: Final = named or tuple(
+            deployment
+            for deployment in self._core_wildcard_route_deployments(model_name, team_id)
+            if _configured_model_info(deployment).get("blocked") is not True
+        )
         return tuple(_operator_codex_priority(deployment) for deployment in deployments)
 
     def _core_get_routable_supported_endpoints(

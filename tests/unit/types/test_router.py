@@ -122,8 +122,14 @@ def test_invalid_pricing_is_rejected():
         ModelInfo(id="x", input_cost_per_token="free")
 
 
-@pytest.mark.parametrize(("priority", "expected"), [(-1, -1), ("0", 0)], ids=["integer", "quoted_integer"])
-def test_a_deployment_reads_its_codex_priority_as_an_integer(priority: object, expected: int) -> None:
+@pytest.mark.parametrize(
+    ("priority", "expected"),
+    [(-1, -1), ("0", 0), (" -3 ", -3), ("high", None), (2.5, None), (True, None), (False, None), ([1], None)],
+    ids=["integer", "quoted_integer", "padded_quoted_integer", "word", "fraction", "true", "false", "list"],
+)
+def test_a_deployment_keeps_any_codex_priority_and_reads_only_a_whole_number(
+    priority: object, expected: int | None
+) -> None:
     deployment: Final = Deployment(
         model_name="in-house-coder",
         litellm_params=LiteLLM_Params(model="openai/gpt-5.4-mini"),
@@ -131,15 +137,6 @@ def test_a_deployment_reads_its_codex_priority_as_an_integer(priority: object, e
     )
 
     assert deployment.model_info.codex_priority == expected
-
-
-def test_a_deployment_rejects_a_codex_priority_that_is_not_a_whole_number() -> None:
-    with pytest.raises(ValidationError, match="codex_priority"):
-        Deployment(
-            model_name="in-house-coder",
-            litellm_params=LiteLLM_Params(model="openai/gpt-5.4-mini"),
-            model_info={"codex_priority": "high"},
-        )
 
 
 @pytest.mark.parametrize(

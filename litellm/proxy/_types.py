@@ -111,7 +111,7 @@ from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 from litellm.types.proxy.request_tag_mappings import RequestTagMapping
 from litellm.types.proxy.skill_scanning import SkillScannerConfig
 from litellm.types.proxy.spend_capture_rate import SpendCaptureRateCheckSettings
-from litellm.types.router import AllowedModelRegion, RouterErrors, UpdateRouterConfig
+from litellm.types.router import AllowedModelRegion, CodexPriority, RouterErrors, UpdateRouterConfig
 from litellm.types.router_weights import validate_router_settings_dict
 from litellm.types.secret_managers.main import KeyManagementSystem
 from litellm.types.utils import (
@@ -1277,7 +1277,7 @@ class ModelInfo(LiteLLMPydanticObjectBase):
         | None
     )
     discoverable: bool | None = None
-    codex_priority: int | None = None
+    codex_priority: CodexPriority = None
 
     model_config = ConfigDict(protected_namespaces=(), extra="allow")
 

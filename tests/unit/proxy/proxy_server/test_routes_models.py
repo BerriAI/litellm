@@ -569,10 +569,10 @@ def test_codex_format_wins_over_the_anthropic_header(client, auth_as, patched_mo
 def router_with_codex_priorities(monkeypatch: pytest.MonkeyPatch) -> Router:
     router: Final = Router(
         model_list=[
-            {"model_name": "gpt-4", "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"}},
+            {"model_name": "gpt-4", "litellm_params": {"model": "openai/gpt-4"}},
             {
                 "model_name": "claude-sonnet",
-                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "sk-ant-test"},
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-5"},
                 "model_info": {"codex_priority": 0},
             },
         ]

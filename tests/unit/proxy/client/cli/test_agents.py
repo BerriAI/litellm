@@ -1114,8 +1114,24 @@ class TestCodexModelSync:
         entry = self._entries(tmp_path)["gpt-5.5"]
         assert (entry["display_name"], entry["service_tiers"]) == expected
 
-    def test_a_configured_codex_priority_takes_the_order_the_proxy_serves_this_key(self, tmp_path):
-        names = ("first", "second", "prioritized-last")
+    @staticmethod
+    def _served_in_order(*slugs: str) -> _FakeResponse:
+        return _FakeResponse(
+            200,
+            {
+                "models": [
+                    {"slug": slug, "display_name": slug, "priority": priority, "visibility": "list"}
+                    for priority, slug in enumerate(slugs)
+                ]
+            },
+        )
+
+    def _written_order(self, codex_home: Path) -> tuple[tuple[str, int], ...]:
+        written: Final = json.loads((codex_home / "litellm-models.json").read_text())["models"]
+        return tuple((model["slug"], model["priority"]) for model in written)
+
+    def test_a_configured_codex_priority_takes_the_order_the_proxy_serves_this_key(self, tmp_path: Path) -> None:
+        names: Final = ("first", "second", "prioritized-last")
         self._sync(
             self._listing(*(self._row(name) for name in names)),
             tmp_path,
@@ -1124,23 +1140,45 @@ class TestCodexModelSync:
                 self._deployment("second"),
                 self._deployment("prioritized-last", codex_priority=0),
             ),
-            served=_FakeResponse(
-                200,
-                {
-                    "models": [
-                        {"slug": slug, "display_name": slug, "priority": priority, "visibility": "list"}
-                        for priority, slug in enumerate(("prioritized-last", "first", "second"))
-                    ]
-                },
-            ),
+            served=self._served_in_order("prioritized-last", "first", "second"),
         )
 
-        written = json.loads((tmp_path / "litellm-models.json").read_text())["models"]
-        assert [(model["slug"], model["priority"]) for model in written] == [
-            ("prioritized-last", 0),
-            ("first", 1),
-            ("second", 2),
-        ]
+        assert self._written_order(tmp_path) == (("prioritized-last", 0), ("first", 1), ("second", 2))
+
+    def test_a_key_alias_keeps_the_place_the_proxy_gives_it_once_a_priority_is_set(self, tmp_path: Path) -> None:
+        self._sync(
+            self._listing(*(self._row(name) for name in ("gpt-6.1-sol", "review-bot", "in-house-coder", "my-fast"))),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("gpt-6.1-sol"),
+                self._deployment("review-bot", codex_priority=1),
+                self._deployment("in-house-coder", codex_priority=0),
+            ),
+            served=self._served_in_order("in-house-coder", "my-fast", "review-bot", "gpt-6.1-sol"),
+        )
+
+        assert self._written_order(tmp_path) == (
+            ("in-house-coder", 0),
+            ("my-fast", 1),
+            ("review-bot", 2),
+            ("gpt-6.1-sol", 3),
+        )
+
+    def test_a_teams_copy_with_a_priority_orders_the_catalog_the_proxy_serves_that_team(self, tmp_path: Path) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("coder")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("plain"),
+                self._deployment("coder"),
+                self._deployment(
+                    "model_name_team-1_d1", team_id="team-1", team_public_model_name="coder", codex_priority=-10
+                ),
+            ),
+            served=self._served_in_order("coder", "plain"),
+        )
+
+        assert self._written_order(tmp_path) == (("coder", 0), ("plain", 1))
 
     @pytest.mark.parametrize(
         "configured",

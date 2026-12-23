@@ -44,7 +44,7 @@ from pydantic import (
 )
 from typing_extensions import Protocol, ReadOnly, Required, TypedDict, runtime_checkable
 
-from litellm._logging import verbose_logger
+from litellm._logging import verbose_logger, verbose_router_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias, normalize_drop_params
@@ -302,6 +302,21 @@ def _whole_float_as_int(value: object) -> object:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
+_WHOLE_NUMBER: Final = re.compile(r"[+-]?\d+")
+
+
+def _codex_priority_or_none(value: object) -> object:
+    if value is None or (isinstance(value, int) and not isinstance(value, bool)):
+        return value
+    if isinstance(value, str) and _WHOLE_NUMBER.fullmatch(value.strip()):
+        return int(value.strip())
+    verbose_router_logger.warning("model_info.codex_priority %r is not a whole number, so it is ignored", value)
+    return None
+
+
+CodexPriority: TypeAlias = Annotated[int | None, BeforeValidator(_codex_priority_or_none)]
+
+
 def _reject_bool_keepalive_timeout(value: object) -> object:
     if isinstance(value, bool):
         raise ValueError(  # noqa: TRY004  # Pydantic BeforeValidator only converts ValueError to ValidationError
@@ -337,7 +352,7 @@ class ModelInfo(MirroredPricingParams):
     # admin-toggled pause flag; mirrors LiteLLM_ProxyModelTable.blocked
     blocked: bool | None = None
     discoverable: bool | None = None
-    codex_priority: int | None = None
+    codex_priority: CodexPriority = None
 
     access_windows: tuple[ModelAccessWindow, ...] | None = None
 

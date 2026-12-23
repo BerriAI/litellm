@@ -629,9 +629,10 @@ class ModelUpstream:
 @dataclass(frozen=True, slots=True)
 class ConfiguredModelInfo:
     """The service tiers, display name and place the proxy's own Codex catalog serves the caller for a public
-    name, each kept only where the operator configured it: `service_tiers` holds that catalog's tiers as the one
-    configured value, and is empty to keep Codex's own, and `codex_priority` is the entry's position in that
-    catalog, which puts the names configured with a priority first in the proxy's order."""
+    name, the first two kept only where the operator configured them: `service_tiers` holds that catalog's tiers
+    as the one configured value, and is empty to keep Codex's own, and `codex_priority` is the entry's position in
+    that catalog, set for every served name once any deployment configures a priority, so the written catalog
+    keeps the proxy's order for this key."""
 
     service_tiers: tuple[JsonValue, ...] = ()
     display_name: str | None = None
@@ -727,12 +728,12 @@ def _served_tier(tier: CodexServiceTier) -> JsonValue:
 
 
 def _served_info(
-    model: CodexStockModel, named: frozenset[str], tiered: frozenset[str], prioritized: frozenset[str]
+    model: CodexStockModel, named: frozenset[str], tiered: frozenset[str], served_order: bool
 ) -> ConfiguredModelInfo:
     return ConfiguredModelInfo(
         service_tiers=([_served_tier(tier) for tier in model.service_tiers],) if model.slug in tiered else (),
         display_name=model.display_name if model.slug in named else None,
-        codex_priority=model.priority if model.slug in prioritized else None,
+        codex_priority=model.priority if served_order else None,
     )
 
 
@@ -750,7 +751,9 @@ def _fetch_configured(
         return _NO_CONFIGURED
     named: Final = _configured_names(deployments, lambda info: info.display_name)
     tiered: Final = _configured_names(deployments, lambda info: info.service_tiers)
-    prioritized: Final = _configured_names(deployments, lambda info: info.codex_priority)
+    prioritized: Final = frozenset(
+        _public_name(d) for d in deployments if d.model_info is not None and d.model_info.codex_priority is not None
+    )
     undeployed: Final = frozenset(m.id for m in models if m.id != _ALL_PROXY_MODELS) - frozenset(
         _public_name(d) for d in deployments
     )
@@ -763,7 +766,7 @@ def _fetch_configured(
     if served is None:
         return _keep_codex_values(named | tiered | prioritized, f"{url} served no Codex catalog", warn)
     return MappingProxyType(
-        {m.slug: _served_info(m, named | undeployed, tiered | undeployed, prioritized) for m in served.models}
+        {m.slug: _served_info(m, named | undeployed, tiered | undeployed, bool(prioritized)) for m in served.models}
     )
 
 
@@ -1068,12 +1071,14 @@ def codex_model_sync_args(
     included when every unpaused deployment /v1/model/info lists for it routes
     to the same OpenAI model and Codex knows that model, and its version, so a
     model it does not know offers only reasoning efforts it can parse. A name
-    whose deployments on /v1/model/info set `display_name`, `service_tiers` or `codex_priority`
+    whose deployments on /v1/model/info set `display_name` or `service_tiers`
     (its shared deployments when it has any, since a team's copy only serves that
     team's keys) takes that field from the catalog the proxy serves this key at
     `/v1/models?client_version=...`, so the proxy's own team, alias and tier rules
     decide it, and a tier the proxy could only name generically takes the installed
-    Codex's name for it, and a priority takes the name's position in that catalog. A listed name
+    Codex's name for it. Once any deployment there, a team's copy included, sets
+    `codex_priority`, every name takes its position in that catalog, so the file
+    keeps the order the proxy gives this key, and a name it lacks follows them. A listed name
     with no deployment (a key's or team's alias) takes its name and tiers from that catalog too, since only the proxy can resolve its
     target, even one the key cannot see on /v1/model/info. It then
     reads the file back once before it is handed over. The key never lands in
