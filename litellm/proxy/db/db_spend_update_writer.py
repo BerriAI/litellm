@@ -59,6 +59,7 @@ from litellm.proxy._types import (
     SpendUpdateQueueItem,
     ToolDiscoveryQueueItem,
 )
+from litellm.proxy.applied_budgets.spend import add_user_spend, flush_decides_destination
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
@@ -2854,11 +2855,14 @@ class DBSpendUpdateWriter:
                             # Sort by ID for consistent lock ordering across pods to prevent deadlocks.
                             # batch_() issues statements sequentially within the tx, so iteration
                             # order = lock acquisition order.
-                            for user_id, response_cost in sorted(user_list_transactions.items()):
-                                batcher.litellm_usertable.update_many(
-                                    where={"user_id": user_id},
-                                    data=_spend_and_total_increment(response_cost),
-                                )
+                            if flush_decides_destination():
+                                add_user_spend(batcher, user_list_transactions)
+                            else:
+                                for user_id, response_cost in sorted(user_list_transactions.items()):
+                                    batcher.litellm_usertable.update_many(
+                                        where={"user_id": user_id},
+                                        data=_spend_and_total_increment(response_cost),
+                                    )
                     break
                 except Exception as e:
                     if outer_transaction is not None:

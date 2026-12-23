@@ -68,10 +68,12 @@ WITH state AS (
     DELETE FROM "LiteLLM_AppliedBudget" AS gone USING users
     WHERE NOT users.limited AND gone.entity_type = 'user' AND gone.entity_id = users.user_id
         AND gone.budget_id = users.budget_id
-    RETURNING gone.entity_id, gone.budget_id, gone.spend
+    RETURNING gone.entity_id, gone.budget_id, gone.spend, gone.unrecorded_total_spend
 ), returned_spend AS (
-    UPDATE "LiteLLM_UserTable" AS u SET spend = u.spend + removed.spend
-    FROM removed WHERE u.user_id = removed.entity_id AND removed.spend <> 0
+    UPDATE "LiteLLM_UserTable" AS u
+    SET spend = u.spend + removed.spend, total_spend = u.total_spend + removed.unrecorded_total_spend
+    FROM removed
+    WHERE u.user_id = removed.entity_id AND (removed.spend <> 0 OR removed.unrecorded_total_spend <> 0)
 ), removed_budget AS (
     DELETE FROM "LiteLLM_BudgetTable" AS gone USING removed WHERE gone.budget_id = removed.budget_id
 )

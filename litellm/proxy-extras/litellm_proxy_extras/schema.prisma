@@ -1075,6 +1075,7 @@ model LiteLLM_AppliedBudget {
   rollover_credit            Float?
   soft_budget_cooldown       Boolean   @default(false)
   is_out_of_sync_with_legacy Boolean   @default(false)
+  unrecorded_total_spend     Float     @default(0.0)
   created_at                 DateTime  @default(now())
   updated_at                 DateTime  @default(now()) @updatedAt
 

@@ -502,6 +502,7 @@ from litellm.proxy.analytics_endpoints.analytics_endpoints import (
     router as analytics_router,
 )
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload
+from litellm.proxy.applied_budgets.spend import TOTAL_SPEND_INTERVAL_SECONDS, record_user_total_spend
 from litellm.proxy.applied_budgets.store import FOLLOW_INTERVAL_SECONDS, follow_and_report
 from litellm.proxy.artifacts.endpoints import router as artifacts_router
 from litellm.proxy.auth.auth_checks import (
@@ -11771,6 +11772,18 @@ class ProxyStartupEvent:
             "interval",
             seconds=FOLLOW_INTERVAL_SECONDS,
             id="applied_budgets_follow_job",
+            replace_existing=True,
+            misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+        )
+
+        async def record_applied_total_spend() -> None:
+            _ = await record_user_total_spend(prisma_client.db)
+
+        scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
+            traced_background_job("applied_budgets_total_spend", record_applied_total_spend),
+            "interval",
+            seconds=TOTAL_SPEND_INTERVAL_SECONDS,
+            id="applied_budgets_total_spend_job",
             replace_existing=True,
             misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
         )

@@ -9,6 +9,7 @@ import pytest
 from psycopg.rows import dict_row
 
 from litellm.proxy.applied_budgets.limits import apply_user_limits, delete_applied_budgets
+from litellm.proxy.applied_budgets.spend import USER_SPEND_SQL, record_user_total_spend
 from litellm.proxy.applied_budgets.store import follow_state
 
 OWN_BUDGET: Final = """
@@ -190,3 +191,87 @@ async def test_deleting_a_user_drops_its_applied_budget_and_keeps_a_shared_budge
         [{"entity_id": "limits-kept"}],
         [{"budget_id": "applied-own:user:limits-kept"}, {"budget_id": "limits-shared"}],
     )
+
+
+SPEND: Final = """
+SELECT u.spend AS legacy, u.total_spend AS lifetime, COALESCE(a.spend, 0) AS applied,
+    COALESCE(a.unrecorded_total_spend, 0) AS waiting
+FROM "LiteLLM_UserTable" AS u
+LEFT JOIN "LiteLLM_AppliedBudget" AS a ON a.entity_type = 'user' AND a.entity_id = u.user_id
+WHERE u.user_id = %s
+"""
+
+
+@pytest.mark.parametrize(
+    ("mode", "phase", "spend"),
+    [
+        ("on", "copying_limits", {"legacy": 0.75, "lifetime": 0.75, "applied": 0.0, "waiting": 0.0}),
+        ("on", "moving_spend", {"legacy": 0.0, "lifetime": 0.0, "applied": 0.75, "waiting": 0.75}),
+        ("on", "done", {"legacy": 0.0, "lifetime": 0.0, "applied": 0.75, "waiting": 0.75}),
+        ("rolled_back", "copying_back", {"legacy": 0.75, "lifetime": 0.75, "applied": 0.0, "waiting": 0.0}),
+    ],
+)
+async def test_a_flushed_cost_lands_once_on_the_side_the_stored_state_names(
+    database: Database, mode: str, phase: str, spend: dict[str, float]
+) -> None:
+    await database.enter("on", "done")
+    await database.user("spend-a", max_budget=10.0)
+    _ = await apply_user_limits(database, ("spend-a",))
+    await database.enter(mode, phase)
+
+    _ = await database.execute_raw(USER_SPEND_SQL, ["spend-a"], [0.75])
+
+    assert await database.rows(SPEND, "spend-a") == [spend]
+
+
+async def test_a_user_with_no_applied_budget_keeps_the_legacy_write_while_on(database: Database) -> None:
+    await database.enter("on", "done")
+    await database.user("spend-b")
+
+    _ = await database.execute_raw(USER_SPEND_SQL, ["spend-b"], [0.75])
+
+    assert await database.rows(SPEND, "spend-b") == [{"legacy": 0.75, "lifetime": 0.75, "applied": 0.0, "waiting": 0.0}]
+
+
+async def test_a_user_with_two_applied_budgets_is_charged_on_both_and_its_lifetime_spend_once(
+    database: Database,
+) -> None:
+    await database.enter("on", "done")
+    await database.user("spend-c", max_budget=10.0)
+    _ = await apply_user_limits(database, ("spend-c",))
+    _ = await database.connection.execute(
+        'INSERT INTO "LiteLLM_BudgetTable" (budget_id, created_by, updated_by) VALUES (%s, %s, %s)',
+        ("spend-shared", "test", "test"),
+    )
+    _ = await database.connection.execute(
+        'INSERT INTO "LiteLLM_AppliedBudget" (id, entity_type, entity_id, budget_id, updated_at) '
+        "VALUES (%s, 'user', %s, %s, NOW())",
+        ("spend-shared-row", "spend-c", "spend-shared"),
+    )
+
+    _ = await database.execute_raw(USER_SPEND_SQL, ["spend-c"], [0.75])
+    _ = await database.execute_raw(USER_SPEND_SQL, ["spend-c"], [0.25])
+    recorded: Final = await record_user_total_spend(database)
+
+    assert (
+        recorded,
+        await database.rows(
+            'SELECT spend, unrecorded_total_spend AS waiting FROM "LiteLLM_AppliedBudget" WHERE entity_id = %s',
+            "spend-c",
+        ),
+        await database.rows('SELECT spend, total_spend FROM "LiteLLM_UserTable" WHERE user_id = %s', "spend-c"),
+    ) == (1, [{"spend": 1.0, "waiting": 0.0}, {"spend": 1.0, "waiting": 0.0}], [{"spend": 0.0, "total_spend": 1.0}])
+
+
+async def test_removing_the_limit_records_the_lifetime_spend_that_was_still_waiting(database: Database) -> None:
+    await database.enter("on", "done")
+    await database.user("spend-d", max_budget=10.0)
+    _ = await apply_user_limits(database, ("spend-d",))
+    _ = await database.execute_raw(USER_SPEND_SQL, ["spend-d"], [0.75])
+    _ = await database.connection.execute(
+        'UPDATE "LiteLLM_UserTable" SET max_budget = NULL WHERE user_id = %s', ("spend-d",)
+    )
+
+    _ = await apply_user_limits(database, ("spend-d",))
+
+    assert await database.rows(SPEND, "spend-d") == [{"legacy": 0.75, "lifetime": 0.75, "applied": 0.0, "waiting": 0.0}]

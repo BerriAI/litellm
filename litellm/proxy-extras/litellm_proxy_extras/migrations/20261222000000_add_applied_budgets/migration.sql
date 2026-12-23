@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_AppliedBudget" (
     "rollover_credit" DOUBLE PRECISION,
     "soft_budget_cooldown" BOOLEAN NOT NULL DEFAULT false,
     "is_out_of_sync_with_legacy" BOOLEAN NOT NULL DEFAULT false,
+    "unrecorded_total_spend" DOUBLE PRECISION NOT NULL DEFAULT 0.0,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
@@ -36,6 +37,8 @@ CREATE INDEX IF NOT EXISTS "LiteLLM_AppliedBudget_budget_id_idx" ON "LiteLLM_App
 CREATE INDEX IF NOT EXISTS "LiteLLM_AppliedBudget_budget_reset_at_idx" ON "LiteLLM_AppliedBudget"("budget_reset_at");
 
 CREATE INDEX IF NOT EXISTS "LiteLLM_AppliedBudget_out_of_sync_idx" ON "LiteLLM_AppliedBudget"("entity_type", "entity_id") WHERE "is_out_of_sync_with_legacy";
+
+CREATE INDEX IF NOT EXISTS "LiteLLM_AppliedBudget_unrecorded_total_spend_idx" ON "LiteLLM_AppliedBudget"("entity_type", "id") WHERE "unrecorded_total_spend" <> 0;
 
 CREATE TABLE IF NOT EXISTS "LiteLLM_AppliedBudgetMigration" (
     "id" TEXT NOT NULL DEFAULT 'applied_budgets',
