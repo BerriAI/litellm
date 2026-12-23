@@ -9,6 +9,7 @@ must be cleared rather than left at its stored value.
 """
 
 import json
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -19,6 +20,7 @@ from prisma import Json, models
 
 from litellm.proxy._types import NewMCPServerRequest, UpdateMCPServerRequest
 from litellm.proxy.mcp_server.db import (
+    McpInvalidIdentityBinding,
     create_mcp_server,
     decrypt_credentials,
     set_mcp_server_pinned_tools,
@@ -1507,3 +1509,246 @@ async def test_issuer_edit_preserves_replacement_with_same_client_id(replacement
     assert credentials["dcr_server_url"] == "https://new.example/mcp"
     assert credentials.get("client_secret") == replacement.get("client_secret")
     assert credentials.get("token_endpoint_auth_method") == replacement.get("token_endpoint_auth_method")
+
+
+_VENDOR_ISSUER: Final = "https://app.vendor.example"
+_VENDOR_URL: Final = "https://mcp.vendor.example/mcp"
+_VENDOR_CLIENT: Final = {"client_id": "vendor-client", "client_secret": "vendor-secret"}
+_PUBLIC_CLIENT: Final = {"client_id": "vendor-client"}
+_METHOD_CLIENT: Final = {**_VENDOR_CLIENT, "token_endpoint_auth_method": "client_secret_basic"}
+_BOUND: Final = {"dcr_issuer": _VENDOR_ISSUER, "dcr_server_url": _VENDOR_URL}
+_MINTED: Final = {"access_token": "old-access", "refresh_token": "old-refresh", "expires_in": 3600}
+
+
+async def _write_over_vendor_row(
+    stored: Mapping[str, object],
+    submitted: Mapping[str, object] | None,
+    previous_issuer: str | None = None,
+    **changes: str | None,
+) -> Mapping[str, object]:
+    prisma: Final = _mock_prisma()
+    prisma.db.litellm_mcpservertable.find_unique.return_value = models.LiteLLM_MCPServerTable.model_construct(
+        server_id="test-server",
+        transport="http",
+        auth_type="oauth2",
+        url=_VENDOR_URL,
+        oauth2_flow="authorization_code",
+        issuer=previous_issuer,
+        credentials=json.dumps(stored),
+    )
+    request: Final = UpdateMCPServerRequest.model_validate(
+        {
+            "server_id": "test-server",
+            "issuer": _VENDOR_ISSUER,
+            **({} if submitted is None else {"credentials": submitted}),
+            **changes,
+        }
+    )
+    await update_mcp_server(prisma, request, "admin")
+    return prisma.db.litellm_mcpservertable.update.call_args.kwargs["data"]
+
+
+def _written_credentials(written: Mapping[str, object]) -> dict[str, object]:
+    return dict(decrypt_credentials(json.loads(str(written["credentials"]))))
+
+
+async def _save_over_vendor_row(
+    stored: Mapping[str, object], submitted: Mapping[str, object] | None
+) -> dict[str, object]:
+    return _written_credentials(await _write_over_vendor_row(stored, submitted))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored,submitted,expected",
+    [
+        pytest.param(_VENDOR_CLIENT, _VENDOR_CLIENT, {**_VENDOR_CLIENT, **_BOUND}, id="confidential"),
+        pytest.param(_METHOD_CLIENT, _VENDOR_CLIENT, {**_METHOD_CLIENT, **_BOUND}, id="auth-method"),
+        pytest.param(_PUBLIC_CLIENT, _PUBLIC_CLIENT, {**_PUBLIC_CLIENT, **_BOUND}, id="no-secret"),
+        pytest.param(
+            {**_VENDOR_CLIENT, "dcr_issuer": _VENDOR_ISSUER, "dcr_server_url": "https://old.vendor.example/mcp"},
+            _VENDOR_CLIENT,
+            {**_VENDOR_CLIENT, **_BOUND},
+            id="bound-by-an-earlier-url-edit",
+        ),
+        pytest.param({**_VENDOR_CLIENT, **_MINTED}, _VENDOR_CLIENT, {**_VENDOR_CLIENT, **_BOUND}, id="minted-tokens"),
+    ],
+)
+async def test_naming_the_first_issuer_with_the_stored_client_keeps_it(
+    stored: Mapping[str, object], submitted: Mapping[str, object], expected: Mapping[str, object]
+) -> None:
+    assert await _save_over_vendor_row(stored, submitted) == expected
+
+
+_CLIENT_KEYS: Final = ("client_id", "client_secret")
+_BINDING_KEYS: Final = ("dcr_issuer", "dcr_server_url")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored,previous_issuer,changes,absent",
+    [
+        pytest.param(_VENDOR_CLIENT, "https://other.example", {}, _CLIENT_KEYS, id="stored-issuer"),
+        pytest.param(
+            {**_VENDOR_CLIENT, "dcr_issuer": "https://other.example"}, None, {}, _CLIENT_KEYS, id="registered-issuer"
+        ),
+        pytest.param(_VENDOR_CLIENT, None, {"url": "https://new.vendor.example/mcp"}, _CLIENT_KEYS, id="url"),
+        pytest.param(_VENDOR_CLIENT, None, {"auth_type": "api_key"}, _BINDING_KEYS, id="auth-type"),
+        pytest.param(
+            {**_VENDOR_CLIENT, **_BOUND},
+            _VENDOR_ISSUER,
+            {"issuer": "https://other.example"},
+            _CLIENT_KEYS,
+            id="moved-after-first-naming",
+        ),
+        pytest.param(
+            {**_VENDOR_CLIENT, **_BOUND}, _VENDOR_ISSUER, {"issuer": None}, _CLIENT_KEYS, id="cleared-after-first-naming"
+        ),
+    ],
+)
+async def test_a_stored_client_is_not_carried_to_another_issuer_url_or_auth_type(
+    stored: Mapping[str, object],
+    previous_issuer: str | None,
+    changes: Mapping[str, str | None],
+    absent: tuple[str, ...],
+) -> None:
+    written: Final = await _write_over_vendor_row(stored, _VENDOR_CLIENT, previous_issuer, **changes)
+
+    assert not set(absent) & set(_written_credentials(written))
+    assert written["oauth2_flow"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_null_issuer_on_a_row_without_one_keeps_the_client() -> None:
+    written: Final = await _write_over_vendor_row(_VENDOR_CLIENT, _VENDOR_CLIENT, issuer=None)
+
+    assert _VENDOR_CLIENT.items() <= _written_credentials(written).items()
+    assert "oauth2_flow" not in written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submitted", [_PUBLIC_CLIENT, None], ids=["client-id-only", "no-client"])
+async def test_naming_the_first_issuer_without_the_secret_drops_the_client(
+    submitted: Mapping[str, object] | None,
+) -> None:
+    written: Final = await _save_over_vendor_row(_VENDOR_CLIENT, submitted)
+
+    assert "client_id" not in written
+    assert "client_secret" not in written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored,submitted",
+    [
+        pytest.param(_VENDOR_CLIENT, {**_VENDOR_CLIENT, "client_secret": "new-secret"}, id="new-secret"),
+        pytest.param(_METHOD_CLIENT, {"client_id": "other-client", "client_secret": "other-secret"}, id="another"),
+    ],
+)
+async def test_naming_the_first_issuer_with_a_new_client_stores_it(
+    stored: Mapping[str, object], submitted: Mapping[str, object]
+) -> None:
+    assert await _save_over_vendor_row(stored, submitted) == {**submitted, **_BOUND}
+
+
+_AUTHORIZE: Final = f"{_VENDOR_ISSUER}/authorize"
+_TOKEN: Final = f"{_VENDOR_ISSUER}/token"
+
+
+async def _name_the_first_issuer(
+    stored_settings: Mapping[str, str | None], sent_settings: Mapping[str, str]
+) -> tuple[object, Mapping[str, object]]:
+    """Name the issuer with the stored client on an identity bound row, through the real binding check."""
+    prisma: Final = _mock_prisma()
+    table: Final = prisma.db.litellm_mcpservertable
+    stored: Final[Mapping[str, object]] = {
+        "server_id": "test-server",
+        "transport": "http",
+        "auth_type": "oauth2",
+        "url": _VENDOR_URL,
+        "issuer": None,
+        "credentials": _VENDOR_CLIENT,
+        "oauth_identity_binding": {"mode": "enforce", "issuer": _VENDOR_ISSUER, "audiences": ["vendor-client"]},
+        **stored_settings,
+    }
+    table.find_unique.return_value = models.LiteLLM_MCPServerTable.model_construct(
+        **{**stored, "credentials": json.dumps(_VENDOR_CLIENT)}
+    )
+
+    async def saved(data: Mapping[str, object], **_: object) -> models.LiteLLM_MCPServerTable:
+        credentials: Final = data.get("credentials")
+        return models.LiteLLM_MCPServerTable.model_construct(
+            **{**stored, **data, "credentials": json.loads(credentials) if isinstance(credentials, str) else None}
+        )
+
+    table.update.side_effect = saved
+    result: Final = await update_mcp_server(
+        prisma,
+        UpdateMCPServerRequest.model_validate(
+            {
+                "server_id": "test-server",
+                "issuer": _VENDOR_ISSUER,
+                "credentials": _VENDOR_CLIENT,
+                **sent_settings,
+            }
+        ),
+        "admin",
+    )
+    return result, table.update.call_args.kwargs["data"]
+
+
+@pytest.mark.asyncio
+async def test_naming_the_first_issuer_keeps_the_sign_in_flow() -> None:
+    result, written = await _name_the_first_issuer(
+        {"oauth2_flow": "authorization_code", "authorization_url": _AUTHORIZE}, {"token_url": _TOKEN}
+    )
+
+    assert not isinstance(result, McpInvalidIdentityBinding)
+    assert written["authorization_url"] is None
+
+    null_secret: Final = await _save_over_vendor_row(_VENDOR_CLIENT, {**_PUBLIC_CLIENT, "client_secret": None})
+    assert not null_secret.get("client_secret")
+
+    replaced: Final = {"client_id": "other-client", "client_secret": "other-secret"}
+    assert await _save_over_vendor_row({**_VENDOR_CLIENT, **_MINTED}, replaced) == {**replaced, **_BOUND}
+
+
+@pytest.mark.asyncio
+async def test_a_client_kept_for_its_first_issuer_does_not_have_its_flow_written_as_null() -> None:
+    _, written = await _name_the_first_issuer(
+        {"oauth2_flow": "authorization_code", "authorization_url": _AUTHORIZE}, {"token_url": _TOKEN}
+    )
+
+    assert written.get("oauth2_flow", "authorization_code") == "authorization_code"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,value", [("authorization_url", _AUTHORIZE), ("token_url", _TOKEN)])
+async def test_naming_the_first_issuer_keeps_the_settings_sent_with_it(field: str, value: str) -> None:
+    result, written = await _name_the_first_issuer(
+        {"oauth2_flow": "authorization_code", field: value}, {field: value}
+    )
+
+    assert not isinstance(result, McpInvalidIdentityBinding)
+    assert written[field] == value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_flow", [None, "client_credentials"])
+async def test_naming_the_first_issuer_with_a_sign_in_page_is_interactive(stored_flow: str | None) -> None:
+    urls: Final = {"authorization_url": _AUTHORIZE, "token_url": _TOKEN}
+
+    result, written = await _name_the_first_issuer({"oauth2_flow": stored_flow, **urls}, urls)
+
+    assert not isinstance(result, McpInvalidIdentityBinding)
+    assert written["oauth2_flow"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_flow,sent_flow", [(None, "authorization_code"), ("authorization_code", "client_credentials")]
+)
+async def test_naming_the_first_issuer_stores_a_sent_flow(stored_flow: str | None, sent_flow: str) -> None:
+    _, written = await _name_the_first_issuer({"oauth2_flow": stored_flow}, {"oauth2_flow": sent_flow})
+
+    assert written["oauth2_flow"] == sent_flow

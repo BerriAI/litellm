@@ -224,7 +224,7 @@ def _bind_submitted_oauth_client(
     return {**credentials, "dcr_issuer": issuer, "dcr_server_url": url}
 
 
-def is_resubmitted_oauth_client(supplied: dict[str, object], existing: dict[str, object]) -> bool:
+def is_resubmitted_oauth_client(supplied: Mapping[str, object], existing: Mapping[str, object]) -> bool:
     """Recognize the saved client without conflating same-ID clients from different issuers."""
     return bool(
         supplied.get("client_id")
@@ -234,6 +234,15 @@ def is_resubmitted_oauth_client(supplied: dict[str, object], existing: dict[str,
             for field in ("client_secret", "token_endpoint_auth_method", "dcr_issuer", "dcr_server_url")
             if field in supplied
         )
+    )
+
+
+def _proves_stored_client(supplied: Mapping[str, object], stored: Mapping[str, object], issuer: str | None) -> bool:
+    """A stored secret must be sent back; an id-only client has none to expose."""
+    return (
+        _blank_to_none(stored.get("dcr_issuer")) in (None, issuer)
+        and ("client_secret" in supplied or not stored.get("client_secret"))
+        and is_resubmitted_oauth_client(supplied, stored)
     )
 
 
@@ -248,6 +257,7 @@ def oauth_credentials_for_upstream_edit(
 
     No first-use backfill: unchanged legacy rows never enter this path. Without a known previous
     issuer, or after a known issuer change, the old client cannot be carried to the new resource.
+    A caller that proved the client belongs to a newly named issuer passes that issuer.
     """
     registered_issuer: Final = _blank_to_none(credentials.get("dcr_issuer")) or previous_issuer
     keep_client: Final = bool(registered_issuer and credentials.get("client_id") and not issuer_changed)
@@ -1634,39 +1644,49 @@ async def update_mcp_server(
     # trust-on-first-use OAuth endpoints/issuer belong to the old upstream and must re-discover.
     url_changed: Final = bool(url_provided and existing and existing.url != prepared_data["url"])
     old_issuer: Final = _blank_to_none(getattr(existing, "issuer", None)) if existing else None
-    issuer_changed: Final = bool(
-        issuer_provided and existing is not None and _blank_to_none(prepared_data.get("issuer")) != old_issuer
-    )
+    new_issuer: Final = _blank_to_none(prepared_data.get("issuer"))
+    issuer_changed: Final = bool(issuer_provided and existing is not None and new_issuer != old_issuer)
 
     oauth_upstream_edited: Final = bool(existing and existing.auth_type == "oauth2" and (url_changed or issuer_changed))
     existing_credentials: Final = _credentials_blob_to_mutable_dict((existing.credentials or {}) if existing else {})
+    supplied: Final = _credentials_blob_to_mutable_dict(_credentials_blob(prepared_data.get("credentials") or {}))
+    names_first_issuer: Final = (
+        oauth_upstream_edited
+        and old_issuer is None
+        and not (url_changed or auth_type_changed)
+        and _proves_stored_client(supplied, existing_credentials, new_issuer)
+    )
+    client_issuer: Final = new_issuer if names_first_issuer else old_issuer
+    client_left_behind: Final = auth_type_changed or (issuer_changed and not names_first_issuer)
     retained_credentials: Final = (
         oauth_credentials_for_upstream_edit(
             existing_credentials,
-            old_issuer,
+            client_issuer,
             existing.url if existing else None,
-            issuer_changed=issuer_changed or auth_type_changed,
+            issuer_changed=client_left_behind,
         )
         if oauth_upstream_edited
         else existing_credentials
     )
     edited_credentials: Final = {"credentials": safe_dumps(retained_credentials)} if oauth_upstream_edited else {}
-    cleared_auth_fields: Final = (
+    stale_fields: Final = (
         stale_mcp_auth_fields(
             prepared_data,
             lambda field: getattr(existing, field, None),
-            preserve_explicit=data.preserve_explicit_oauth_settings,
+            preserve_explicit=data.preserve_explicit_oauth_settings or names_first_issuer,
         )
         if auth_type_changed or url_changed or issuer_changed
         else {}
     )
-    supplied: Final = _credentials_blob_to_mutable_dict(_credentials_blob(prepared_data.get("credentials") or {}))
+    # A kept client keeps its flow, unless a sent sign-in page now says how users sign in.
+    keeps_flow: Final = names_first_issuer and not prepared_data.get("authorization_url")
+    cleared_auth_fields: Final = {field: None for field in stale_fields if not (keeps_flow and field == "oauth2_flow")}
     safe_submitted: Final = (
         oauth_credentials_for_upstream_edit(
             supplied,
-            old_issuer,
+            client_issuer,
             existing.url if existing else None,
-            issuer_changed=issuer_changed or auth_type_changed,
+            issuer_changed=client_left_behind,
         )
         if oauth_upstream_edited and is_resubmitted_oauth_client(supplied, existing_credentials)
         else supplied
@@ -2450,7 +2470,7 @@ async def list_user_oauth_credentials(
     return results
 
 
-def _decrypted_credential_field(creds: dict[str, object], field: str) -> object:
+def _decrypted_credential_field(creds: Mapping[str, object], field: str) -> object:
     """Return one credential field decrypted with the global salt key; non-string and legacy
     plaintext values come back unchanged (decrypt_value_helper returns the original on failure)."""
     value: Final = creds.get(field)
