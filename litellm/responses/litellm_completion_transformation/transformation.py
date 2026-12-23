@@ -2710,18 +2710,6 @@ class LiteLLMCompletionResponsesConfig:
         )
 
     @staticmethod
-    def _ensure_tool_call_output_has_corresponding_tool_call(
-        messages: list[AllMessageValues | GenericChatCompletionMessage],
-    ) -> bool:
-        """
-        If any tool call output is present, ensure there is a corresponding tool call/tool_use block
-        """
-        for message in messages:
-            if message.get("role") == "tool":
-                return True
-        return False
-
-    @staticmethod
     def _find_previous_assistant_idx(
         messages: Sequence[
             AllMessageValues

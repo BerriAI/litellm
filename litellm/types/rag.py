@@ -9,7 +9,6 @@ from pydantic import ConfigDict
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.utils import ModelResponse
 
 
 class RAGChunkingStrategy(TypedDict, total=False):
@@ -254,19 +253,3 @@ class RAGRerankConfig(TypedDict, total=False):
     model: str
     top_n: int  # final number of chunks after reranking
     return_documents: bool | None
-
-
-class RAGQueryRequest(LiteLLMBaseModel):
-    """Request body for RAG query API."""
-
-    model: str
-    messages: list[object]
-    retrieval_config: RAGRetrievalConfig
-    rerank: RAGRerankConfig | None = None
-    stream: bool | None = False
-
-    model_config = ConfigDict(extra="allow")
-
-
-class RAGQueryResponse(ModelResponse):
-    """Response from RAG query API."""

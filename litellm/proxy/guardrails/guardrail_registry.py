@@ -752,22 +752,6 @@ class GuardrailRegistry:
         except Exception as e:
             raise Exception(f"Error getting guardrail from DB: {e}")
 
-    async def get_guardrail_by_name_from_db(self, guardrail_name: str, prisma_client: PrismaClient) -> Guardrail | None:
-        """
-        Get a guardrail by its name from the database
-        """
-        try:
-            guardrail: Final = await _guardrail_table(prisma_client).find_unique(
-                where={"guardrail_name": guardrail_name}
-            )
-
-            if not guardrail:
-                return None
-
-            return guardrail_from_db_row(guardrail)
-        except Exception as e:
-            raise Exception(f"Error getting guardrail from DB: {e}")
-
     @staticmethod
     async def rotate_guardrail_params_master_key(prisma_client: PrismaClient, new_master_key: str) -> int:
         """Re-encrypt every guardrail row's sensitive litellm_params under the key the proxy decrypts with after the

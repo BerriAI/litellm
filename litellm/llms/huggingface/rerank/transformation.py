@@ -97,10 +97,6 @@ class HuggingFaceRerankResponseItem(TypedDict):
     score: float
     text: str | None  # Optional, included when return_text=True
 
-
-class HuggingFaceRerankResponse(TypedDict):
-    """Type definition for HuggingFace rerank API complete response."""
-
     # The response is a list of HuggingFaceRerankResponseItem
 
 

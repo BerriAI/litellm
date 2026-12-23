@@ -73,15 +73,6 @@ class JavelinLanguageDetectionAssessment(TypedDict):
     request_reject: bool
 
 
-class JavelinGuardResponse(TypedDict):
-    assessments: list[
-        dict[
-            str,
-            JavelinPromptInjectionAssessment | JavelinTrustSafetyAssessment | JavelinLanguageDetectionAssessment,
-        ]
-    ]
-
-
 class JavelinGuardrailConfigModel(GuardrailConfigModel):
     """Configuration parameters for the Javelin guardrail"""
 

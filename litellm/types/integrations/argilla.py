@@ -7,10 +7,6 @@ class ArgillaItem(TypedDict):
     fields: dict[str, object]
 
 
-class ArgillaPayload(TypedDict):
-    items: list[ArgillaItem]
-
-
 class ArgillaCredentialsObject(TypedDict):
     ARGILLA_API_KEY: str
     ARGILLA_DATASET_NAME: str

@@ -517,9 +517,6 @@ class QdrantSemanticCache(BaseCache):
             # cache miss !
             return None
 
-    async def _collection_info(self):
-        return self.collection_info
-
     async def async_set_cache_pipeline(self, cache_list: Iterable[Sequence[object]], **kwargs: object):
         tasks: Final = []
         for val in cache_list:

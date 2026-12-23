@@ -18,7 +18,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
 
 from pydantic import TypeAdapter
-from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._internal_context import is_internal_call
 from litellm._logging import verbose_logger
@@ -35,12 +34,6 @@ ToolParam: TypeAlias = object
 FILE_SEARCH_FUNCTION_NAME: Final = "litellm_file_search"
 
 _DECODED_JSON: Final = TypeAdapter(object)
-
-
-class FileSearchToolCallArgs(TypedDict):
-    queries: ReadOnly[NotRequired[object]]
-    query: ReadOnly[NotRequired[object]]
-    vector_store_id: ReadOnly[NotRequired[object]]
 
 
 # ---------------------------------------------------------------------------

@@ -53,7 +53,6 @@ from litellm.proxy.mcp_server.oauth_utils import (
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigRepository
-from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     MCPServerOAuthClientRepository,
@@ -1098,58 +1097,6 @@ async def get_mcp_servers_by_team(prisma_client: PrismaClient, team_id: str) -> 
     if team_record is not None and team_record.object_permission is not None:
         mcp_servers = team_record.object_permission.mcp_servers
     return mcp_servers or []
-
-
-async def get_objectpermissions_for_mcp_server(
-    prisma_client: PrismaClient, mcp_server_id: str
-) -> "Sequence[prisma_db_models.LiteLLM_ObjectPermissionTable]":
-    """
-    Get all the object permissions records and the associated team and verficiationtoken records that have access to the mcp server
-    """
-    object_permission_records: Final[
-        Sequence[prisma_db_models.LiteLLM_ObjectPermissionTable]
-    ] = await ObjectPermissionRepository(prisma_client).table.find_many(
-        where={
-            "mcp_servers": {"has": mcp_server_id},
-        },
-        include={
-            "teams": True,
-            "verification_tokens": True,
-        },
-    )
-
-    return object_permission_records
-
-
-async def get_virtualkeys_for_mcp_server(
-    prisma_client: PrismaClient, server_id: str
-) -> "Sequence[prisma_db_models.LiteLLM_VerificationToken]":
-    """
-    Get all the virtual keys that have access to the mcp server
-    """
-    virtual_keys: Final[
-        Sequence[prisma_db_models.LiteLLM_VerificationToken] | None
-    ] = await VerificationTokenRepository(prisma_client).table.find_many(
-        where={
-            "mcp_servers": {"has": server_id},
-        },
-    )
-
-    if virtual_keys is None:  # pyright: ignore[reportUnnecessaryComparison]  # unreachable per seam types; kept as-is
-        return []
-    return virtual_keys
-
-
-async def delete_mcp_server_from_team(prisma_client: PrismaClient, server_id: str):
-    """
-    Remove the mcp server from the team
-    """
-
-
-async def delete_mcp_server_from_virtualkey():
-    """
-    Remove the mcp server from the virtual key
-    """
 
 
 async def _delete_server_row(

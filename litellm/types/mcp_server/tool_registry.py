@@ -21,12 +21,6 @@ class ToolSchema(LiteLLMBaseModel):
     inputSchema: dict[str, object]
 
 
-class ListToolsResponse(LiteLLMBaseModel):
-    tools: list[ToolSchema]
-    nextCursor: str | None = None
-    _meta: dict[str, object] | None = None
-
-
 class CallToolRequest(LiteLLMBaseModel):
     method: str = "tools/call"
     params: dict[str, object]

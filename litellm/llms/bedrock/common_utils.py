@@ -7,7 +7,6 @@ Common utilities used across bedrock chat/embedding/image generation
 import contextlib
 import functools
 import json
-import os
 import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -2490,11 +2489,6 @@ class BedrockModelInfo(BaseLLMModelInfo):
         return get_bedrock_base_model(model)
 
     @staticmethod
-    def _supported_cross_region_inference_region() -> list[str]:
-        """Wrapper for standalone function. See get_bedrock_cross_region_inference_regions()."""
-        return get_bedrock_cross_region_inference_regions()
-
-    @staticmethod
     def get_bedrock_route(
         model: str,
         request_params: Mapping[str, object] | None = None,
@@ -3144,20 +3138,6 @@ class CommonBatchFilesUtils:
     def __init__(self, aws: BaseAWSLLM) -> None:
         self._base_aws = aws
 
-    def get_bedrock_model_id_from_litellm_model(self, model: str) -> str:
-        """
-        Extract the actual Bedrock model ID from LiteLLM model name.
-
-        Args:
-            model: LiteLLM model name (e.g., "bedrock/anthropic.claude-3-sonnet-20240229-v1:0")
-
-        Returns:
-            Bedrock model ID (e.g., "anthropic.claude-3-sonnet-20240229-v1:0")
-        """
-        if model.startswith("bedrock/"):
-            return model[8:]  # Remove "bedrock/" prefix
-        return model
-
     def parse_s3_uri(self, s3_uri: str) -> tuple[str, str]:
         """
         Parse S3 URI into bucket and key components.
@@ -3259,43 +3239,6 @@ class CommonBatchFilesUtils:
         job_name: Final = f"{prefix}-batch-{unique_id}"
 
         return job_name
-
-    def get_s3_bucket_and_key_from_config(
-        self,
-        litellm_params: Mapping[str, object],
-        optional_params: Mapping[str, object],
-        bucket_env_var: str = "AWS_S3_BUCKET_NAME",
-        key_prefix: str = "litellm",
-    ) -> tuple[object, str]:
-        """
-        Get S3 bucket and generate a unique key from configuration.
-
-        Args:
-            litellm_params: LiteLLM parameters
-            optional_params: Optional parameters
-            bucket_env_var: Environment variable name for bucket
-            key_prefix: Prefix for the S3 key
-
-        Returns:
-            Tuple of (bucket_name, object_key)
-        """
-        import time
-
-        from litellm._uuid import uuid
-
-        # Get bucket name
-        bucket_name: Final = (
-            litellm_params.get("s3_bucket_name") or optional_params.get("s3_bucket_name") or os.getenv(bucket_env_var)
-        )
-        if not bucket_name:
-            raise ValueError(f"S3 bucket name is required. Set 's3_bucket_name' parameter or {bucket_env_var} env var")
-
-        # Generate unique object key
-        timestamp: Final = int(time.time())
-        unique_id: Final = str(uuid.uuid4())[:8]
-        object_key: Final = f"{key_prefix}-{timestamp}-{unique_id}"
-
-        return bucket_name, object_key
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         """

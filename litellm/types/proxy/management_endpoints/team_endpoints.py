@@ -37,12 +37,6 @@ class MemberDeleteRequest(LiteLLMPydanticObjectBase):
         return values
 
 
-class GetTeamMemberPermissionsRequest(LiteLLMBaseModel):
-    """Request to get the team member permissions for a team"""
-
-    team_id: str
-
-
 class GetTeamMemberPermissionsResponse(LiteLLMBaseModel):
     """Response to get the team member permissions for a team"""
 

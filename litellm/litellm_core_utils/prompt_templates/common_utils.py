@@ -10,7 +10,7 @@ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType, ModuleType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar, cast
 
 from pydantic import TypeAdapter
 
@@ -783,24 +783,6 @@ def audio_or_image_in_message_content(message: AllMessageValues) -> bool:
 _audio_or_image_in_message_content = audio_or_image_in_message_content
 
 
-def convert_openai_message_to_only_content_messages(
-    messages: list[AllMessageValues],
-) -> list[dict[str, str]]:
-    """
-    Converts OpenAI messages to only content messages
-
-    Used for calling guardrails integrations which expect string content
-    """
-    converted_messages: Final[list[dict[str, str]]] = []
-    user_roles: Final = ["user", "tool", "function"]
-    for message in messages:
-        if message.get("role") in user_roles:
-            converted_messages.append({"role": "user", "content": convert_content_list_to_str(message)})
-        elif message.get("role") == "assistant":
-            converted_messages.append({"role": "assistant", "content": convert_content_list_to_str(message)})
-    return converted_messages
-
-
 def get_content_from_model_response(response: ModelResponse | dict) -> str:
     """
     Gets content from model response
@@ -824,33 +806,6 @@ def get_content_from_model_response(response: ModelResponse | dict) -> str:
         elif isinstance(choice, StreamingChoices):
             content += getattr(choice, "delta", {}).get("content", "") or ""
     return content
-
-
-def detect_first_expected_role(
-    messages: list[AllMessageValues],
-) -> Literal["user", "assistant"] | None:
-    """
-    Detect the first expected role based on the message sequence.
-
-    Rules:
-    1. If messages list is empty, assume 'user' starts
-    2. If first message is from assistant, expect 'user' next
-    3. If first message is from user, expect 'assistant' next
-    4. If first message is system, look at the next non-system message
-
-    Returns:
-        str: Either 'user' or 'assistant'
-        None: If no 'user' or 'assistant' messages provided
-    """
-    if not messages:
-        return "user"
-
-    for message in messages:
-        if message["role"] == "system":
-            continue
-        return "user" if message["role"] == "assistant" else "assistant"
-
-    return None
 
 
 _TEXT_BLOCK_TYPES: Final = frozenset({"text", "input_text"})

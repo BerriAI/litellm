@@ -1,7 +1,6 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from enum import Enum
 from typing import Annotated, Final, Literal, TypeAlias
 
 from pydantic import AfterValidator, ConfigDict, Field, StrictFloat, StrictInt, StrictStr
@@ -10,20 +9,6 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm.types.llms.base import LiteLLMBaseModel
 
 RETRIEVAL_QUERY_PARAMS: Final = ("retrievalQuery", "retrieval_query")
-
-
-class SupportedVectorStoreIntegrations(str, Enum):
-    """Supported vector store integrations."""
-
-    BEDROCK = "bedrock"
-    RAGFLOW = "ragflow"
-
-
-class LiteLLM_VectorStoreConfig(TypedDict, total=False):
-    """Parameters for initializing a vector store on Litellm proxy config.yaml"""
-
-    vector_store_name: str
-    litellm_params: dict[str, object] | None
 
 
 class LiteLLM_ManagedVectorStore(TypedDict, total=False):
@@ -215,24 +200,11 @@ class VectorStoreExpirationPolicy(TypedDict, total=False):
     days: int  # Number of days after anchor time that the vector store will expire
 
 
-class VectorStoreAutoChunkingStrategy(TypedDict, total=False):
-    """Auto chunking strategy configuration"""
-
-    type: Literal["auto"]  # Always "auto"
-
-
 class VectorStoreStaticChunkingStrategyConfig(TypedDict, total=False):
     """Static chunking strategy configuration"""
 
     max_chunk_size_tokens: int  # Maximum number of tokens per chunk
     chunk_overlap_tokens: int  # Number of tokens to overlap between chunks
-
-
-class VectorStoreStaticChunkingStrategy(TypedDict, total=False):
-    """Static chunking strategy"""
-
-    type: Literal["static"]  # Always "static"
-    static: VectorStoreStaticChunkingStrategyConfig
 
 
 class VectorStoreChunkingStrategy(TypedDict, total=False):
@@ -317,13 +289,6 @@ class LiteLLM_ManagedVectorStoreIndex(LiteLLMBaseModel):
 class IndexListResponse(LiteLLMBaseModel):
     object: Literal["list"] = "list"
     data: tuple[LiteLLM_ManagedVectorStoreIndex, ...]
-
-
-class VectorStoreIndexType(str, Enum):
-    """Type of vector store index"""
-
-    READ = "read"
-    WRITE = "write"
 
 
 class VectorStoreIndexEndpoints(TypedDict):

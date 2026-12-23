@@ -16,19 +16,6 @@ class AgentCoreRequestPayload(TypedDict):
     prompt: str
 
 
-class AgentCoreRequest(TypedDict, total=False):
-    """Complete request structure for AgentCore API (internal use)."""
-
-    payload: str  # JSON-encoded AgentCoreRequestPayload
-
-
-# Response SSE Event Types
-class AgentCoreMessageRole(TypedDict):
-    """Message role information."""
-
-    role: Literal["assistant"]
-
-
 class AgentCoreMessageStart(TypedDict):
     """Message start event."""
 
@@ -100,12 +87,6 @@ class AgentCoreEventPayload(TypedDict, total=False):
     metadata: AgentCoreMetadata | None
 
 
-class AgentCoreEvent(TypedDict, total=False):
-    """SSE event structure from AgentCore."""
-
-    event: AgentCoreEventPayload | None
-
-
 class AgentCoreContentBlock(TypedDict):
     """Content block in final message."""
 
@@ -117,12 +98,6 @@ class AgentCoreMessage(TypedDict):
 
     role: Literal["assistant"]
     content: list[AgentCoreContentBlock]
-
-
-class AgentCoreFinalMessage(TypedDict):
-    """Final message event containing complete response."""
-
-    message: AgentCoreMessage
 
 
 # Response parsing result (internal use)

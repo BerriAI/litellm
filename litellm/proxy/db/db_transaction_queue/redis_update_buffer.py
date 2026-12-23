@@ -857,24 +857,6 @@ class RedisUpdateBuffer:
         decoded_rows: Final = (_decode_spend_log_row(encoded) for encoded in popped)
         return tuple(row for row in decoded_rows if row is not None)
 
-    @staticmethod
-    def _number_of_transactions_to_store_in_redis(
-        db_spend_update_transactions: DBSpendUpdateTransactions,
-    ) -> int:
-        """
-        Gets the number of transactions to store in Redis
-        """
-        return sum(
-            len(_entity_transactions(db_spend_update_transactions, field)) for field in _SPEND_TRANSACTION_FIELDS
-        )
-
-    @staticmethod
-    def _remove_prefix_from_keys(data: Mapping[str, _ValueT], prefix: str) -> dict[str, _ValueT]:
-        """
-        Removes the specified prefix from the keys of a dictionary.
-        """
-        return {key.replace(prefix, "", 1): value for key, value in data.items()}
-
     @with_service_target(SPEND_QUEUE_TARGET)
     async def get_all_update_transactions_from_redis_buffer(
         self,

@@ -259,57 +259,6 @@ class AudioAttributes:
     """
 
 
-class DocumentAttributes:
-    """
-    Attributes for a document.
-    """
-
-    DOCUMENT_ID = "document.id"
-    """
-    The id of the document.
-    """
-    DOCUMENT_SCORE = "document.score"
-    """
-    The score of the document
-    """
-    DOCUMENT_CONTENT = "document.content"
-    """
-    The content of the document.
-    """
-    DOCUMENT_METADATA = "document.metadata"
-    """
-    The metadata of the document represented as a dictionary
-    JSON string, e.g. `"{ 'title': 'foo' }"`
-    """
-
-
-class RerankerAttributes:
-    """
-    Attributes for a reranker
-    """
-
-    RERANKER_INPUT_DOCUMENTS = "reranker.input_documents"
-    """
-    List of documents as input to the reranker
-    """
-    RERANKER_OUTPUT_DOCUMENTS = "reranker.output_documents"
-    """
-    List of documents as output from the reranker
-    """
-    RERANKER_QUERY = "reranker.query"
-    """
-    Query string for the reranker
-    """
-    RERANKER_MODEL_NAME = "reranker.model_name"
-    """
-    Model name of the reranker
-    """
-    RERANKER_TOP_K = "reranker.top_k"
-    """
-    Top K parameter of the reranker
-    """
-
-
 class EmbeddingAttributes:
     """
     Attributes for an embedding
@@ -345,18 +294,6 @@ class ToolCallAttributes:
     """
 
 
-class ToolAttributes:
-    """
-    Attributes for a tools
-    """
-
-    TOOL_JSON_SCHEMA = "tool.json_schema"
-    """
-    The json schema of a tool input, It is RECOMMENDED that this be in the
-    OpenAI tool calling format: https://platform.openai.com/docs/assistants/tools
-    """
-
-
 class OpenInferenceSpanKindValues(Enum):
     TOOL = "TOOL"
     CHAIN = "CHAIN"
@@ -373,24 +310,6 @@ class OpenInferenceSpanKindValues(Enum):
 class OpenInferenceMimeTypeValues(Enum):
     TEXT = "text/plain"
     JSON = "application/json"
-
-
-class OpenInferenceLLMSystemValues(Enum):
-    OPENAI = "openai"
-    ANTHROPIC = "anthropic"
-    COHERE = "cohere"
-    MISTRALAI = "mistralai"
-    VERTEXAI = "vertexai"
-
-
-class OpenInferenceLLMProviderValues(Enum):
-    OPENAI = "openai"
-    ANTHROPIC = "anthropic"
-    COHERE = "cohere"
-    MISTRALAI = "mistralai"
-    GOOGLE = "google"
-    AZURE = "azure"
-    AWS = "aws"
 
 
 class ErrorAttributes:

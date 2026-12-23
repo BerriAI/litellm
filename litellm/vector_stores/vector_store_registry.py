@@ -22,7 +22,6 @@ from litellm.repositories.table_repositories import (
 from litellm.types.vector_stores import (
     LiteLLM_ManagedVectorStore,
     LiteLLM_ManagedVectorStoreIndex,
-    LiteLLM_ManagedVectorStoreListResponse,
     VectorStoreToolParams,
 )
 
@@ -102,12 +101,6 @@ class VectorStoreIndexRegistry:
                 self.vector_store_indexes[i] = vector_store_index
                 return
         self.vector_store_indexes.append(vector_store_index)
-
-    def delete_vector_store_index(self, vector_store_index: str):
-        """
-        Deletes a vector store index from the registry
-        """
-        self.vector_store_indexes = [index for index in self.vector_store_indexes if index != vector_store_index]
 
     def is_vector_store_index(self, vector_store_index_name: str) -> bool:
         """
@@ -467,24 +460,6 @@ class VectorStoreRegistry:
         )
         validate_vector_store_fallbacks(loaded)
         self.vector_stores = list(snapshot)
-
-    def list_all_vector_stores(self) -> LiteLLM_ManagedVectorStoreListResponse:
-        """
-        List all vector stores in the required format
-
-        Returns:
-            LiteLLM_ManagedVectorStoreListResponse: A standardized response with vector store data
-        """
-        # Prepare the response
-        response: Final = LiteLLM_ManagedVectorStoreListResponse(
-            object="list",
-            data=self.vector_stores,
-            total_count=len(self.vector_stores),
-            current_page=1,
-            total_pages=1,
-        )
-
-        return response
 
     def is_config_vector_store(self, vector_store_id: str) -> bool:
         vector_store: Final = self.get_litellm_managed_vector_store_from_registry(vector_store_id=vector_store_id)

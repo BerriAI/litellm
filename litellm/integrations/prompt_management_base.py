@@ -74,13 +74,6 @@ class PromptManagementBase(ABC):
     ) -> PromptManagementClient:
         pass
 
-    def merge_messages(
-        self,
-        prompt_template: list[AllMessageValues],
-        client_messages: list[AllMessageValues],
-    ) -> list[AllMessageValues]:
-        return prompt_template + client_messages
-
     def compile_prompt(
         self,
         prompt_id: str,

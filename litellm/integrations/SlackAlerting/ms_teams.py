@@ -12,8 +12,6 @@ from typing import Final
 
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm.types.integrations.slack_alerting import AlertType
-
 MS_TEAMS_WEBHOOK_URL_ENV: Final = "MS_TEAMS_WEBHOOK_URL"
 
 MS_TEAMS_ALERTING_DESTINATION: Final = "ms_teams"
@@ -45,14 +43,6 @@ class MSTeamsMessage(TypedDict):
 
 class MSTeamsAlertText(TypedDict):
     text: ReadOnly[str]
-
-
-class MSTeamsQueueItem(TypedDict):
-    url: ReadOnly[str]
-    headers: ReadOnly[Mapping[str, str]]
-    payload: ReadOnly[MSTeamsAlertText]
-    alert_type: ReadOnly[AlertType]
-    format: ReadOnly[str]
 
 
 def get_ms_teams_webhook_url() -> str | None:

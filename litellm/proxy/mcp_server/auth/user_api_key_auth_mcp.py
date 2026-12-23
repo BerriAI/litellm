@@ -5184,11 +5184,3 @@ class MCPRequestHandler:
             except Exception:
                 return None
         return None
-
-    @staticmethod
-    def get_mcp_access_groups_from_scope(scope: Scope) -> list[str] | None:
-        """
-        Extract and parse the x-mcp-access-groups header from an ASGI scope.
-        """
-        headers: Final = MCPRequestHandler.safe_get_headers_from_scope(scope)
-        return MCPRequestHandler.get_mcp_access_groups_from_headers(headers)

@@ -78,27 +78,11 @@ _REDACTED_CHAT_ADAPTER: Final = TypeAdapter(AimRedactedChat)
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
-class AimAnalyzeResponse(TypedDict):
-    """Body returned by Aim's ``POST /fw/v1/analyze``."""
-
-    required_action: ReadOnly[AimRequiredAction]
-    analysis_result: ReadOnly[AimAnalysisResult]
-    redacted_chat: ReadOnly[NotRequired[AimRedactedChat]]
-
-
 class AimOutputGuardrailResult(TypedDict, total=False):
     """Outcome of inspecting one model completion with Aim."""
 
     detection_message: ReadOnly[object]
     redacted_output: ReadOnly[str]
-
-
-class AimStreamMessage(TypedDict, total=False):
-    """One frame of Aim's ``/fw/v1/analyze/stream`` websocket protocol."""
-
-    verified_chunk: ReadOnly[Mapping[str, object]]
-    done: ReadOnly[bool]
-    blocking_message: ReadOnly[str]
 
 
 AimStreamChunk: TypeAlias = BaseModel | Mapping[str, object] | str | bytes

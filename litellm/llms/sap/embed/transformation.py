@@ -44,11 +44,6 @@ class FinalResult(LiteLLMBaseModel):
     usage: Usage
 
 
-class EmbeddingsResponse(LiteLLMBaseModel):
-    request_id: str
-    final_result: FinalResult
-
-
 class EmbeddingModel(LiteLLMBaseModel):
     name: str
     version: str = "latest"

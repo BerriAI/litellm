@@ -28,22 +28,6 @@ class GeminiFilesSource(Enum):
     GENERATED = "GENERATED"
 
 
-class GeminiCreateFilesResponseObject(TypedDict):
-    name: str
-    displayName: str
-    mimeType: str
-    sizeBytes: str
-    createTime: str
-    updateTime: str
-    expirationTime: str
-    sha256Hash: str
-    uri: str
-    state: GeminiFilesState
-    source: GeminiFilesSource
-    error: dict
-    metadata: dict
-
-
 class BidiGenerateContentTranscription(TypedDict):
     text: str
     """Output only. The transcription of the audio."""

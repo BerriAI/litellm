@@ -715,27 +715,6 @@ class AgentRequestHandler:
         return list(config_agent_ids | db_agent_ids)
 
     @staticmethod
-    async def get_agent_access_groups(
-        user_api_key_auth: UserAPIKeyAuth | None = None,
-    ) -> list[str]:
-        """
-        Get list of agent access groups for the given user/key based on permissions.
-        """
-        access_groups: list[str] = []
-        access_groups_for_key: Final = await AgentRequestHandler._get_agent_access_groups_for_key(user_api_key_auth)
-        access_groups_for_team: Final = await AgentRequestHandler._get_agent_access_groups_for_team(user_api_key_auth)
-
-        # If team has access groups, then key must have a subset of the team's access groups
-        if len(access_groups_for_team) > 0:
-            for access_group in access_groups_for_key:
-                if access_group in access_groups_for_team:
-                    access_groups.append(access_group)
-        else:
-            access_groups = access_groups_for_key
-
-        return list(set(access_groups))
-
-    @staticmethod
     async def _get_agent_access_groups_for_key(
         user_api_key_auth: UserAPIKeyAuth | None = None,
     ) -> list[str]:

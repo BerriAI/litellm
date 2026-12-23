@@ -223,20 +223,6 @@ def _get_cached_custom_guardrail():
     return _CustomGuardrail
 
 
-def _get_cached_caching_handler_response():
-    """
-    Get cached CachingHandlerResponse class.
-    Lazy imports on first call to avoid loading caching_handler at import time.
-    Subsequent calls use cached class for better performance.
-    """
-    global _CachingHandlerResponse
-    if _CachingHandlerResponse is None:
-        from litellm.caching.caching_handler import CachingHandlerResponse
-
-        _CachingHandlerResponse = CachingHandlerResponse
-    return _CachingHandlerResponse
-
-
 def _get_cached_llm_caching_handler():
     """
     Get cached LLMCachingHandler class.
@@ -5183,17 +5169,6 @@ class _LiveDeploymentReplay:
 def add_live_deployment_replay(replay: Callable[[], None]) -> None:
     """Add a callback that re-asserts another router core's live deployments after a refresh."""
     _LiveDeploymentReplay.extra = (*_LiveDeploymentReplay.extra, replay)
-
-
-def set_live_deployment_replay(replay: Callable[[], None]) -> None:
-    """Install the callback that re-asserts live router deployments after a refresh.
-
-    ``litellm.router`` installs this at import time. The seam exists because the
-    deployment metadata a refresh has to restore belongs to whichever Router
-    objects are alive at that moment, which this module cannot see, and importing
-    the router here would be circular.
-    """
-    _LiveDeploymentReplay.callback = replay
 
 
 def reapply_runtime_model_cost_registrations() -> None:
@@ -12325,18 +12300,6 @@ class ProviderConfigManager:
             from litellm.llms.gemini.batches.transformation import GeminiBatchesConfig
 
             return GeminiBatchesConfig()
-        return None
-
-    @staticmethod
-    def get_provider_vector_store_config(
-        provider: LlmProviders,
-    ) -> CustomLogger | None:
-        from litellm.integrations.vector_store_integrations.bedrock_vector_store import (
-            BedrockVectorStore,
-        )
-
-        if LlmProviders.BEDROCK == provider:
-            return BedrockVectorStore.get_initialized_custom_logger()
         return None
 
     @staticmethod

@@ -170,10 +170,6 @@ class AgentCard(TypedDict, total=False):
     signatures: list[AgentCardSignature] | None
 
 
-class AugmentedAgentCard(AgentCard):
-    is_public: bool
-
-
 # Object permission shape for agent MCP tool access (mirrors LiteLLM_ObjectPermissionBase)
 class AgentObjectPermission(TypedDict, total=False):
     mcp_servers: list[str] | None

@@ -287,12 +287,6 @@ class SlackAlerting(CustomBatchLogger):
             outage_value["deployment_ids"] = set(deployment_ids)
         return outage_value
 
-    async def deployment_in_cooldown(self):
-        pass
-
-    async def deployment_removed_from_cooldown(self):
-        pass
-
     def selected_alert_types(self) -> Sequence[AlertType | AgentChangeAlertType]:
         """The alerts that are on. An admin who never stored a list gets the agent change alerts with the feature."""
         from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
@@ -1203,9 +1197,6 @@ Model Info:
 
         if alert_val is not None and asyncio.iscoroutine(alert_val):
             await alert_val
-
-    async def model_removed_alert(self, model_name: str):
-        pass
 
     def _deprecation_alerts_enabled(self) -> bool:
         return self.alerting is not None and AlertType.model_deprecation_warnings in self.alert_types

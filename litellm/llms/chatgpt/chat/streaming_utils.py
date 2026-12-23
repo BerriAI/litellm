@@ -18,14 +18,6 @@ from litellm.types.utils import (
 )
 
 
-class ChatGPTChunkStream(Protocol):
-    """A ChatGPT chunk source driven either synchronously or asynchronously."""
-
-    def __next__(self) -> ModelResponseStream: ...
-
-    def __anext__(self) -> Awaitable[ModelResponseStream]: ...
-
-
 class _SyncChunkStream(Protocol):
     def __next__(self) -> ModelResponseStream: ...
 

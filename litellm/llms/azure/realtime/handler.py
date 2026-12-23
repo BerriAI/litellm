@@ -39,17 +39,6 @@ class _RealtimeTextSink(Protocol):
     async def send_text(self, data: str) -> None: ...
 
 
-async def forward_messages(client_ws: _RealtimeTextSink, backend_ws: _RealtimeTextSource):
-    import websockets
-
-    try:
-        while True:
-            message = await backend_ws.recv()
-            await client_ws.send_text(message)
-    except websockets.exceptions.ConnectionClosed:
-        pass
-
-
 def azure_realtime_requires_ga(model: str) -> bool:
     try:
         azure_model_info: Final = litellm.get_model_info(model=model, custom_llm_provider="azure")

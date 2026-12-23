@@ -60,7 +60,6 @@ from .completion import CompletionRequest
 from .embedding import EmbeddingRequest
 from .litellm_params import RoutingStrategyName
 from .llms.bedrock import AwsSessionTag
-from .llms.openai import OpenAIFileObject
 from .search import SearchProvider
 from .utils import (
     # private alias: `from .types.router import *` would rebind a public Final in litellm/__init__.py
@@ -1219,10 +1218,6 @@ class GuardrailTypedDict(TypedDict, total=False):
     id: str | None  # Unique identifier for the guardrail deployment
 
 
-class FineTuningConfig(LiteLLMBaseModel):
-    custom_llm_provider: Literal["azure", "openai"]
-
-
 class CustomRoutingStrategyBase:
     async def async_get_available_deployment(
         self,
@@ -1364,15 +1359,6 @@ class RoutingStrategy(enum.Enum):
     PROVIDER_BUDGET_LIMITING = "provider-budget-routing"
 
 
-class GenericBudgetWindowDetails(LiteLLMBaseModel):
-    """Details about a provider's budget window"""
-
-    budget_start: float
-    spend_key: str
-    start_time_key: str
-    ttl_seconds: int
-
-
 class FallbackAccessCheck(Protocol):
     """
     Decides whether the caller behind `request_kwargs` may be served by fallback `model`.
@@ -1420,15 +1406,6 @@ class AutoRouterCapabilityLimit(Protocol):
     """
 
     def __call__(self) -> int | None: ...
-
-
-class LiteLLM_RouterFileObject(TypedDict, total=False):
-    """
-    Tracking the litellm params hash, used for mapping the file id to the right model
-    """
-
-    litellm_params_sensitive_credential_hash: str
-    file_object: OpenAIFileObject
 
 
 @dataclass

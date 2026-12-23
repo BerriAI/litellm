@@ -550,13 +550,6 @@ class CohereEmbeddingRequestWithModel(CohereEmbeddingRequest):
     model: Required[str]
 
 
-class CohereEmbeddingResponse(TypedDict):
-    embeddings: list[list[float]]
-    id: str
-    response_type: Literal["embedding_floats"]
-    texts: list[str]
-
-
 class AmazonTitanV2EmbeddingRequest(TypedDict, total=False):
     inputText: Required[str]
     dimensions: int
@@ -624,13 +617,6 @@ class TwelveLabsMarengoEmbeddingRequest(TypedDict, total=False):
     useFixedLengthSec: float
     minClipSec: int
     embeddingOption: list[TWELVELABS_EMBEDDING_OPTIONS]
-
-
-class TwelveLabsMarengoEmbeddingResponse(TypedDict):
-    embedding: list[float]
-    embeddingOption: TWELVELABS_EMBEDDING_OPTIONS
-    startSec: float
-    endSec: float
 
 
 TWELVELABS_MARENGO_3_INPUT_TYPES: TypeAlias = Literal["text", "image", "video", "audio", "text_image", "multi_input"]
@@ -873,22 +859,12 @@ class NovaEmbeddingItem(TypedDict, total=False):
     truncatedCharLength: int  # Only for text
 
 
-class NovaEmbeddingResponse(TypedDict):
-    embeddings: list[NovaEmbeddingItem]
-
-
 class NovaS3OutputDataConfig(TypedDict):
     s3Uri: str
 
 
 class NovaOutputDataConfig(TypedDict):
     s3OutputDataConfig: NovaS3OutputDataConfig
-
-
-class NovaAsyncInvokeRequest(TypedDict):
-    modelId: str
-    modelInput: NovaEmbeddingRequest
-    outputDataConfig: NovaOutputDataConfig
 
 
 AmazonEmbeddingRequest = (
@@ -1110,40 +1086,6 @@ class BedrockCreateBatchRequest(TypedDict, total=False):
 
 
 BedrockBatchJobStatus = Literal["Submitted", "InProgress", "Completed", "Failed", "Stopping", "Stopped"]
-
-
-class BedrockCreateBatchResponse(TypedDict):
-    """
-    Response structure from creating a Bedrock batch inference job.
-
-    Reference: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_CreateModelInvocationJob.html
-    """
-
-    jobArn: str
-    jobName: str
-    status: BedrockBatchJobStatus
-
-
-class BedrockGetBatchResponse(TypedDict, total=False):
-    """
-    Response structure from getting a Bedrock batch inference job.
-
-    Reference: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_GetModelInvocationJob.html
-    """
-
-    jobArn: str
-    jobName: str
-    modelId: str
-    roleArn: str
-    status: BedrockBatchJobStatus
-    message: str | None
-    submitTime: str | None
-    lastModifiedTime: str | None
-    endTime: str | None
-    inputDataConfig: BedrockInputDataConfig
-    outputDataConfig: BedrockOutputDataConfig
-    timeoutDurationInHours: int | None
-    clientRequestToken: str | None
 
 
 class BedrockToolBlock(TypedDict, total=False):

@@ -641,37 +641,6 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         return EndpointType.GENERIC
 
     @staticmethod
-    async def _make_non_streaming_http_request(
-        request: Request,
-        async_client: httpx.AsyncClient,
-        url: str,
-        headers: Mapping[str, str],
-        requested_query_params: dict | None = None,
-        custom_body: dict[str, object] | None = None,
-    ) -> httpx.Response:
-        """
-        Make a non-streaming HTTP request
-
-        If request is GET, don't include a JSON body
-        """
-        if request.method == "GET":
-            response = await async_client.request(
-                method=request.method,
-                url=url,
-                headers=headers,
-                params=requested_query_params,
-            )
-        else:
-            response = await async_client.request(
-                method=request.method,
-                url=url,
-                headers=headers,
-                params=requested_query_params,
-                json=custom_body,
-            )
-        return response
-
-    @staticmethod
     async def non_streaming_http_request_handler(
         request: Request,
         async_client: httpx.AsyncClient,

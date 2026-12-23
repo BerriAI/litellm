@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Final
 
 import httpx
 from pydantic import TypeAdapter
-from typing_extensions import NotRequired, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import (
@@ -44,11 +43,6 @@ SCOPE_CACHE_TTL_SECONDS: Final = 3600.0
 
 _DECODED_JSON: Final = TypeAdapter(object)
 _OBJECT_TUPLE: Final = TypeAdapter(tuple[object, ...])
-
-
-class GraphTokenResponse(TypedDict):
-    access_token: str
-    expires_in: NotRequired[int]
 
 
 def _policy_action_blocks(action: object) -> bool:

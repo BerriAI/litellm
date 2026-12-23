@@ -2181,25 +2181,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 )
 
     @staticmethod
-    def _validate_thinking_level_conflicts(
-        optional_params: dict,
-    ) -> None:
-        """
-        Validate that thinking_level and thinking_budget are not both specified.
-        Called when setting thinking_level.
-        """
-        if "thinkingConfig" in optional_params:
-            existing_config: Final = optional_params["thinkingConfig"]
-            if "thinkingBudget" in existing_config:
-                raise litellm.utils.UnsupportedParamsError(
-                    message=(
-                        "Cannot specify both `thinking_level` and `thinking_budget` in the same request. "
-                        "For Gemini 3 models, use `thinking_level` instead of `thinking_budget`."
-                    ),
-                    status_code=400,
-                )
-
-    @staticmethod
     def _thinking_asks_for_thoughts(thinking_param: Mapping[str, object]) -> bool:
         display: Final = thinking_param.get("display")
         return isinstance(thinking_param.get("summary"), str) or (display is not None and display != "omitted")

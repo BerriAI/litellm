@@ -187,49 +187,6 @@ class SkillPromptInjectionHandler:
         data["messages"] = messages
         return data
 
-    def create_execute_code_tool(self, skill_modules: list[str]) -> Mapping[str, object]:
-        """
-        Create the execute_code tool definition.
-
-        This tool allows the model to execute Python code with access
-        to the skill's modules (e.g., 'from core.gif_builder import GIFBuilder').
-
-        Args:
-            skill_modules: List of available module paths (e.g., ["core/gif_builder.py"])
-
-        Returns:
-            OpenAI-style tool definition
-        """
-        # Format module list for description
-        module_examples: Final[list[str]] = []
-        for mod in skill_modules[:5]:  # Limit to 5 examples
-            if mod.endswith(".py"):
-                # Convert path to import: "core/gif_builder.py" -> "from core.gif_builder import ..."
-                import_path = mod.replace("/", ".").replace(".py", "")
-                module_examples.append(f"from {import_path} import ...")
-
-        module_hint = ""
-        if module_examples:
-            module_hint = f" Available modules: {', '.join(module_examples)}"
-
-        return {
-            "type": "function",
-            "function": {
-                "name": "execute_code",
-                "description": f"Execute Python code in a sandboxed environment. Generated files will be returned.{module_hint}",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "code": {
-                            "type": "string",
-                            "description": "Python code to execute. You can import skill modules and use standard libraries.",
-                        }
-                    },
-                    "required": ["code"],
-                },
-            },
-        }
-
     def convert_skill_to_tool(self, skill: LiteLLM_SkillsTable) -> Mapping[str, object]:
         """
         Convert a LiteLLM skill to an OpenAI-style tool.

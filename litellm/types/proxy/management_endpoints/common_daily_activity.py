@@ -1,21 +1,10 @@
 from collections.abc import Mapping, Sequence
 from datetime import date
-from enum import Enum
 
 from pydantic import ConfigDict, Field
 from typing_extensions import TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
-
-
-class GroupByDimension(str, Enum):
-    DATE = "date"
-    MODEL = "model"
-    API_KEY = "api_key"
-    TEAM = "team"
-    ORGANIZATION = "organization"
-    MODEL_GROUP = "model_group"
-    PROVIDER = "custom_llm_provider"
 
 
 class SpendMetrics(LiteLLMBaseModel):

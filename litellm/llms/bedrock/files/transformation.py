@@ -1986,26 +1986,3 @@ class BedrockJsonlFilesTransformation:
             content = file_content.read()
 
         return _decode_batch_input(content)
-
-    def transform_s3_bucket_response_to_openai_file_object(
-        self, create_file_data: CreateFileRequest, s3_upload_response: _S3UploadResponse
-    ) -> OpenAIFileObject:
-        """
-        Transforms S3 Bucket upload file response to OpenAI FileObject
-        """
-        # S3 response typically contains ETag, key, etc.
-        object_key: Final = s3_upload_response.get("Key", "")
-        bucket_name: Final = s3_upload_response.get("Bucket", "")
-
-        # Extract filename from object key
-        filename: Final = object_key.split("/")[-1] if "/" in object_key else object_key
-
-        return OpenAIFileObject(
-            purpose=create_file_data.get("purpose", "batch"),
-            id=f"s3://{bucket_name}/{object_key}",
-            filename=filename,
-            created_at=int(time.time()),  # Current timestamp
-            status="uploaded",
-            bytes=s3_upload_response.get("ContentLength", 0),
-            object="file",
-        )

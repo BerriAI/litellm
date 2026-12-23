@@ -316,9 +316,6 @@ class BedrockEmbedding(BaseAWSLLM):
         )
         return credentials, aws_region_name
 
-    async def async_embeddings(self):
-        pass
-
     def _make_sync_call(
         self,
         client: HTTPHandler | None,

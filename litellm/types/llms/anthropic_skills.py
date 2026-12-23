@@ -91,23 +91,6 @@ class DeleteSkillResponse(LiteLLMBaseModel):
     """Deleted object type, always 'skill_deleted'"""
 
 
-# Skill Version Types
-class CreateSkillVersionRequest(TypedDict, total=False):
-    """Request parameters for creating a skill version"""
-
-    display_title: str | None
-    """Display title for this version"""
-
-    description: str | None
-    """Description of this version"""
-
-    instructions: str | None
-    """Instructions for this version"""
-
-    metadata: dict[str, object] | None
-    """Additional metadata"""
-
-
 class SkillVersion(LiteLLMBaseModel):
     """Represents a skill version"""
 
@@ -134,35 +117,3 @@ class SkillVersion(LiteLLMBaseModel):
 
     type: str = "skill.version"
     """Object type"""
-
-
-class ListSkillVersionsResponse(LiteLLMBaseModel):
-    """Response from listing skill versions"""
-
-    object: str = "list"
-    """Object type, always 'list'"""
-
-    data: list[SkillVersion]
-    """List of skill versions"""
-
-    first_id: str | None = None
-    """ID of the first version in the list"""
-
-    last_id: str | None = None
-    """ID of the last version in the list"""
-
-    has_more: bool = False
-    """Whether there are more versions available"""
-
-
-class DeleteSkillVersionResponse(LiteLLMBaseModel):
-    """Response from deleting a skill version"""
-
-    id: str
-    """The ID of the deleted version"""
-
-    object: str = "skill.version.deleted"
-    """Object type"""
-
-    deleted: bool
-    """Whether the version was successfully deleted"""

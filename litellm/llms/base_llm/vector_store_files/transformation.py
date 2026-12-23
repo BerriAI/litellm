@@ -7,7 +7,6 @@ import httpx
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.vector_store_files import (
     VectorStoreFileAuthCredentials,
-    VectorStoreFileChunkingStrategy,
     VectorStoreFileContentResponse,
     VectorStoreFileCreateRequest,
     VectorStoreFileDeleteResponse,
@@ -203,9 +202,3 @@ class BaseVectorStoreFilesConfig(ABC):
         api_key: str | None = None,
     ) -> tuple[dict[str, str], bytes | None]:
         return headers, None
-
-    def prepare_chunking_strategy(
-        self,
-        chunking_strategy: VectorStoreFileChunkingStrategy | None,
-    ) -> VectorStoreFileChunkingStrategy | None:
-        return chunking_strategy

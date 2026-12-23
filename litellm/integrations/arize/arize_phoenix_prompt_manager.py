@@ -37,10 +37,6 @@ class ArizePhoenixTemplateMessage(TypedDict, total=False):
     content: ReadOnly[Sequence[ArizePhoenixContentPart]]
 
 
-class ArizePhoenixTemplateBody(TypedDict, total=False):
-    messages: ReadOnly[Sequence[ArizePhoenixTemplateMessage]]
-
-
 class ArizePhoenixPromptMetadata(TypedDict):
     model_name: ReadOnly[object]
     model_provider: ReadOnly[object]

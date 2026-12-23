@@ -80,20 +80,6 @@ class BedrockKBSelectiveModeConfiguration(TypedDict, total=False):
     # This can be expanded based on actual requirements
 
 
-class BedrockKBMetadataConfiguration(TypedDict, total=False):
-    """Metadata configuration for reranking."""
-
-    selectionMode: str | None
-    selectiveModeConfiguration: BedrockKBSelectiveModeConfiguration | None
-
-
-class BedrockKBModelConfiguration(TypedDict, total=False):
-    """Model configuration for reranking."""
-
-    additionalModelRequestFields: dict[str, object] | None
-    modelArn: str | None
-
-
 class BedrockKBRerankingConfiguration(TypedDict, total=False):
     """Configuration for reranking in vector search."""
 
@@ -142,16 +128,6 @@ class BedrockKBGuardrailConfiguration(TypedDict, total=False):
 
 class BedrockKBUserContext(TypedDict):
     userId: ReadOnly[str]
-
-
-class BedrockKBRequest(TypedDict, total=False):
-    """Complete request structure for Bedrock Knowledge Base retrieval."""
-
-    guardrailConfiguration: BedrockKBGuardrailConfiguration | None
-    nextToken: str | None
-    retrievalConfiguration: BedrockKBRetrievalConfiguration | None
-    retrievalQuery: BedrockKBRetrievalQuery
-    userContext: ReadOnly[BedrockKBUserContext | None]
 
 
 #########################################################################

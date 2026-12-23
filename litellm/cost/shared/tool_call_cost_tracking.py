@@ -1007,21 +1007,6 @@ class StandardBuiltInToolCostTracking:
         return 0.0
 
     @staticmethod
-    def chat_completion_response_includes_annotations(
-        response_object: ModelResponse,
-    ) -> bool:
-        for _choice in response_object.choices:
-            message: Message | None = getattr(_choice, "message", None)
-            if (
-                message is not None
-                and hasattr(message, "annotations")
-                and message.annotations is not None
-                and len(message.annotations) > 0
-            ):
-                return True
-        return False
-
-    @staticmethod
     def get_web_search_options(kwargs: Mapping[str, object]) -> WebSearchOptions | None:
         web_search_options: Final = kwargs.get("web_search_options")
         if isinstance(web_search_options, dict):
