@@ -200,3 +200,49 @@ def test_a_decision_that_cannot_be_right_is_refused_before_anything_is_read(
     monkeypatch.setattr(proxy_server, "prisma_client", object())
     answer: Final = TestClient(app).post(f"{_PATH}/x/decide", content=content)
     assert (answer.status_code, answer.json()["detail"]["code"]) == (400, code)
+
+
+def test_without_a_database_the_list_is_unavailable(app: FastAPI) -> None:
+    answer: Final = TestClient(app).get(_PATH)
+    assert (answer.status_code, answer.json()["detail"]["code"]) == (503, "store_unavailable")
+
+
+def test_the_list_does_not_exist_while_change_requests_are_off(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", "false")
+    answer: Final = TestClient(app).get(_PATH)
+    assert (answer.status_code, answer.json()) == (404, {"detail": "Not Found"})
+
+
+_ROLLBACK: Final = "/v1/agents/x/rollback"
+
+
+def test_restoring_does_not_exist_while_off(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS")
+    answer: Final = TestClient(app).post(_ROLLBACK, json={"version": 0, "expected_version": 1})
+    assert (answer.status_code, answer.json()) == (404, {"detail": "Not Found"})
+
+
+@pytest.mark.parametrize("machine", [{"agent_id": "own"}, {"impersonated_by": "service"}])
+def test_restoring_is_refused_to_a_caller_that_is_not_a_person(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, machine: dict[str, str]
+) -> None:
+    # A stand-in that holds no database: reaching for it would fail the request.
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="alice", user_role=LitellmUserRoles.PROXY_ADMIN
+    ).model_copy(update=machine)
+    answer: Final = TestClient(app).post(_ROLLBACK, json={"version": 0, "expected_version": 1})
+    assert (answer.status_code, answer.json()["detail"]["code"]) == (403, "forbidden")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"{}", b'{"version":0}', b'{"version":-1,"expected_version":1}', b'{"version":"0","expected_version":1}',
+     b'{"version":0,"expected_version":2147483648}', b'{"version":0,"expected_version":1,"force":true}'],
+)  # fmt: skip
+def test_a_restore_that_cannot_be_right_is_refused_before_anything_is_read(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, content: bytes
+) -> None:
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    answer: Final = TestClient(app).post(_ROLLBACK, content=content)
+    assert (answer.status_code, answer.json()["detail"]["code"]) == (400, "invalid_field")

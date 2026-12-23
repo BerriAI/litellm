@@ -1,6 +1,7 @@
 import base64
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Final
 
 import httpx
@@ -504,3 +505,51 @@ def test_a_deployment_token_price_keeps_the_shared_per_image_billing() -> None:
     )
 
     assert cost == pytest.approx(2 * prices.get("input_cost_per_image", 0.0) + prices["output_cost_per_image"])
+
+
+@pytest.mark.parametrize(
+    ("model", "output_cost_per_image"),
+    (
+        ("qwencloud/qwen-image-2.0", 0.035),
+        ("qwencloud/qwen-image-2.0-pro", 0.075),
+        ("qwencloud/qwen-image-3.0", 0.03),
+        ("qwen_ai_platform/qwen-image-2.0", 0.028671),
+        ("qwen_ai_platform/qwen-image-2.0-pro", 0.071676),
+        ("qwen_ai_platform/qwen-image-3.0", 0.024754),
+    ),
+)
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_an_alias_edit_with_no_deployment_price_is_billed_at_the_alias_row_image_price(
+    model: str, output_cost_per_image: float
+) -> None:
+    response: Final = litellm.ImageResponse(data=[{"url": EDITED_URL}, {"url": EDITED_URL}])
+
+    cost: Final = litellm.completion_cost(
+        completion_response=response,
+        model=model,
+        call_type="aimage_edit",
+        custom_llm_provider=model.split("/")[0],
+    )
+
+    assert cost == pytest.approx(2 * output_cost_per_image)
+
+
+@pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))
+@pytest.mark.parametrize("model", ("qwen-image-2.0", "qwen-image-2.0-pro", "qwen-image-3.0", "qwen-image-3.0-pro"))
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_every_image_model_row_lists_the_image_edits_endpoint(provider: str, model: str) -> None:
+    assert litellm.model_cost[f"{provider}/{model}"]["supported_endpoints"] == [
+        "/v1/images/generations",
+        "/v1/images/edits",
+    ]
+
+
+@pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))
+@pytest.mark.parametrize(
+    "matrix", ("provider_endpoints_support.json", "litellm/provider_endpoints_support_backup.json")
+)
+def test_the_provider_support_matrix_says_image_edits_are_supported(provider: str, matrix: str) -> None:
+    repo_root: Final = Path(litellm.__file__).parent.parent
+    endpoints: Final = json.loads((repo_root / matrix).read_text())["providers"][provider]["endpoints"]
+
+    assert endpoints["image_edits"] is True

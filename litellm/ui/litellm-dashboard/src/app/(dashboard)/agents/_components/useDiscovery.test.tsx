@@ -288,4 +288,77 @@ describe("useDiscovery", () => {
     expect(result.current.revoked).toBe(true);
     expect(result.current.page).toBeUndefined();
   });
+
+  it.each(accessLoss)("stays refused when an earlier read answers after sync returns %s", async (_, response) => {
+    const { request, result } = await opened();
+    let answer: (read: Response) => void = () => {};
+    request.mockReturnValueOnce(new Promise<Response>((resolve) => (answer = resolve)));
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    poll();
+    request.mockResolvedValueOnce(response());
+    await act(async () => {
+      await result.current.sync(eastId);
+      // The read finishes before React has rerendered for the refusal.
+      answer(Response.json(first));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(result.current.revoked).toBe(true);
+    expect(result.current.page).toBeUndefined();
+  });
+
+  it.each(accessLoss)("shows the inventory again once a later read succeeds after %s", async (_, response) => {
+    const { request, result } = await opened();
+    request.mockImplementation(async () => response());
+    poll();
+    await waitFor(() => expect(result.current.revoked).toBe(true));
+    expect(result.current.page).toBeUndefined();
+    request.mockImplementation(async () => Response.json(first));
+    poll();
+    await waitFor(() => expect(result.current.page?.rows[0].name).toBe("Billing"));
+    expect(result.current.revoked).toBe(false);
+  });
+
+  it.each([
+    ["inventory_changed", 409],
+    ["invalid_input", 422],
+    ["unknown_source", 404],
+  ] as const)("lets the user start over when the read after access returns is refused as %s", async (code, status) => {
+    const { request, result } = await opened();
+    request.mockImplementation(async () => failure("forbidden", 403));
+    poll();
+    await waitFor(() => expect(result.current.revoked).toBe(true));
+    request.mockImplementation(async (url) =>
+      String(url).endsWith("/sources") ? Response.json({ sources: [source], stopped: false }) : failure(code, status),
+    );
+    poll();
+    await waitFor(() => expect(result.current.revoked).toBe(false));
+    await waitFor(() => expect(result.current.notice).toBe(code));
+    request.mockImplementation(async () => Response.json(first));
+    act(() => result.current.startOver());
+    await waitFor(() => expect(result.current.page?.rows[0].name).toBe("Billing"));
+  });
+
+  it("stays refused while the proxy cannot answer", async () => {
+    const { request, result } = await opened();
+    request.mockImplementation(async () => failure("forbidden", 403));
+    poll();
+    await waitFor(() => expect(result.current.revoked).toBe(true));
+    const reads = request.mock.calls.length;
+    request.mockImplementation(async () => failure("unavailable", 503));
+    poll();
+    await waitFor(() => expect(request.mock.calls.length).toBeGreaterThan(reads));
+    await waitFor(() => expect(result.current.notice).toBe("unavailable"));
+    expect(result.current.revoked).toBe(true);
+  });
+
+  it("reads the inventory again after access is lost behind a changed page", async () => {
+    const { request, result } = await openChangedInventory();
+    request.mockImplementation(async () => Response.json({ error: { message: "Expired" } }, { status: 401 }));
+    await act(() => result.current.sync(eastId));
+    await waitFor(() => expect(result.current.revoked).toBe(true));
+    request.mockImplementation(async () => Response.json(first));
+    poll();
+    await waitFor(() => expect(result.current.page?.rows[0].name).toBe("Billing"));
+    expect(result.current.revoked).toBe(false);
+  });
 });

@@ -63,7 +63,9 @@ _SEEN_WITH_CONFIG_READ: Final = frozenset(
     audience subject_token_type token_exchange_profile static_headers env_vars""".split()
 )
 _SEEN_IN_OUR_FORM: Final = frozenset({"mcp_info", "health_check_error"})
-_NEVER_SEEN: Final = frozenset({"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding"})
+_NEVER_SEEN: Final = frozenset(
+    {"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding", "needs_oauth_client"}
+)
 
 
 def test_every_field_of_a_server_is_placed_in_one_group() -> None:
@@ -76,6 +78,7 @@ def test_every_field_of_a_server_is_placed_in_one_group() -> None:
 _FILLED: Final = {
     "server_id": "server",
     "is_config": True,
+    "needs_oauth_client": "github",
     "server_name": "srv",
     "alias": "al",
     "description": "d",
