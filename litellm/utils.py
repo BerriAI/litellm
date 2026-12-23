@@ -8470,6 +8470,9 @@ def _look_up_model_info(
                 cache_creation_input_token_cost_above_1hr=_model_info.get(
                     "cache_creation_input_token_cost_above_1hr", None
                 ),
+                cache_creation_input_token_cost_above_1hr_batches=_model_info.get(
+                    "cache_creation_input_token_cost_above_1hr_batches", None
+                ),
                 cache_creation_input_token_cost_above_12hr=_model_info.get(
                     "cache_creation_input_token_cost_above_12hr", None
                 ),

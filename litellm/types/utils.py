@@ -368,6 +368,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     cache_creation_input_token_cost_above_272k_tokens_flex: float | None
     cache_creation_input_token_cost_above_272k_tokens_ultrafast: ReadOnly[float | None]
     cache_creation_input_token_cost_above_1hr: float | None
+    cache_creation_input_token_cost_above_1hr_batches: ReadOnly[float | None]
     cache_creation_input_token_cost_above_12hr: ReadOnly[float | None]
     cache_creation_input_token_cost_above_12hr_flex: ReadOnly[float | None]
     cache_creation_input_token_cost_above_12hr_priority: ReadOnly[float | None]
@@ -4274,6 +4275,7 @@ class MirroredPricingParams(LiteLLMBaseModel):
     explicit_cache_read_input_token_cost: float | None = None
     cache_creation_input_token_cost: float | None = None
     cache_creation_input_token_cost_above_1hr: float | None = None
+    cache_creation_input_token_cost_above_1hr_batches: float | None = None
     cache_creation_input_token_cost_above_12hr: float | None = None
     cache_creation_input_token_cost_above_12hr_flex: float | None = None
     cache_creation_input_token_cost_above_12hr_priority: float | None = None
