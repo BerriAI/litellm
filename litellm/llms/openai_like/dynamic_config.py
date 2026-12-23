@@ -497,6 +497,15 @@ def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenA
         def starts_background_runs(self, model: str, api_base: str | None) -> bool:
             return provider.special_handling_for(model).get("starts_background_runs") is True
 
+        def keeps_responses(self) -> bool:
+            return (
+                not provider.special_handling.get("force_store_false")
+                and "previous_response_id" not in provider.responses_unsupported_params
+            )
+
+        def supports_native_websocket(self) -> bool:
+            return False
+
         def _reads_prompt_cache_breakpoints(
             self, model: str, litellm_params: GenericLiteLLMParams, prompt_cache_options: object
         ) -> bool:

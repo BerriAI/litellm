@@ -43,6 +43,7 @@ from litellm.llms.litellm_proxy.responses.transformation import (
 )
 from litellm.llms.manus.responses.transformation import ManusResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.openrouter.responses.transformation import (
     OpenRouterResponsesAPIConfig,
 )
@@ -57,6 +58,7 @@ from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore
 from litellm.router_python_host import PythonHost
 from litellm.types.responses.streaming_websocket import ResponsesWebSocketRequestDefaults, ResponsesWsTurnHistory
 from litellm.types.utils import GenericStreamingChunk
+from litellm.utils import ProviderConfigManager
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -180,6 +182,15 @@ class TestResponsesAPIWebSocketSupport:
         """Hosted vLLM should use managed websocket handler"""
         config = HostedVLLMResponsesAPIConfig()
         assert config.supports_native_websocket() is False, "Hosted vLLM should use managed websocket handler"
+
+    @pytest.mark.parametrize(
+        "provider",
+        [slug for slug in JSONProviderRegistry.list_providers() if JSONProviderRegistry.supports_responses_api(slug)],
+    )
+    def test_json_providers_use_managed_websocket(self, provider: str):
+        config: Final = ProviderConfigManager.get_provider_responses_api_config(provider=provider, model="any-model")
+        assert config is not None
+        assert config.supports_native_websocket() is False
 
 
 _BASE_INSTRUCTIONS: Final[dict[str, object]] = {
