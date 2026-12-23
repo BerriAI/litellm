@@ -273,7 +273,7 @@ async def test_router_debug_truncates_a_long_fallback_error(make_core: MakeCore,
     detail = "litellm.RateLimitError: " + "x" * 3000
     assert str(raised.value) == (
         "litellm.RateLimitError: slow down\n\nLiteLLM: model group 'a' failed with the error above. "
-        f"Fallback to b also failed: {detail[:2000]}... [truncated {len(detail) - 2000} characters]"
+        f"Fallback to b also failed: {detail[:2000]}\n... [truncated {len(detail) - 2000} characters]"
     )
 
 
