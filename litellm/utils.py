@@ -886,7 +886,7 @@ def unloaded_credential_error(kwargs: Mapping[str, object]) -> BadRequestError:
     return BadRequestError(
         message=(
             f"No credential named {kwargs.get('litellm_credential_name')!r} is loaded, so the request was not sent. "
-            "Create that credential or fix this deployment's litellm_credential_name."
+            "Create that credential or change the litellm_credential_name that names it."
         ),
         model=model_name,
         llm_provider=provider if isinstance(provider, str) else None,
