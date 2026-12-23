@@ -848,6 +848,9 @@ def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
     return item_type in (None, "message") and input_item.get("role") != "assistant"
 
 
+_HOSTED_WEB_SEARCH_TEXT_PREFIX: Final = "Hosted web search: "
+
+
 def _hosted_search_sent(call: ChatCompletionAssistantToolCall) -> Mapping[str, object] | None:
     function: Final = call.get("function") or {}
     tool_name: Final = function.get("name")
@@ -2451,9 +2454,10 @@ class LiteLLMCompletionResponsesConfig:
         immediately following assistant message.
 
         Signed ``thinking_blocks`` decoded from ``encrypted_content`` travel the
-        same way. A message that only calls client tools keeps every block in
-        order, since Claude binds each block to the one before it and rejects a
-        replay with a block missing from the middle of the run. Any other assistant
+        same way. A message that only calls client tools, with or without plain
+        text, keeps every block in order, since Claude binds each block to the
+        one before it and rejects a replay with a block missing from the middle
+        of the run. Any other assistant
         message keeps only the newest one, including
         a reasoning message that hosted search text was merged onto. A reasoning item does not
         record where each block sat between the turn's server tool steps and
@@ -2512,10 +2516,20 @@ class LiteLLMCompletionResponsesConfig:
             call_ids: Final = tuple(
                 str(message_field(tool_call, "id") or "") for tool_call in parts_of(_tool_calls(msg))
             )
+            content: Final = _content(msg)
+            texts: Final = (
+                (content,)
+                if isinstance(content, (str, type(None)))
+                else tuple(
+                    message_field(part, "text") if message_field(part, "type") == "text" else None
+                    for part in parts_of(content)
+                )
+            )
             return (
-                isinstance(_content(msg), (str, type(None)))
-                and bool(call_ids)
+                bool(call_ids)
                 and not any(call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX) for call_id in call_ids)
+                and (content is None or all(isinstance(text, str) for text in texts))
+                and not any(isinstance(text, str) and text.startswith(_HOSTED_WEB_SEARCH_TEXT_PREFIX) for text in texts)
             )
 
         def _apply_pending(
@@ -3001,10 +3015,10 @@ class LiteLLMCompletionResponsesConfig:
                 return [
                     GenericChatCompletionMessage(
                         role="assistant",
-                        content="Hosted web search: " + replay.model_dump_json(exclude_none=True),
+                        content=_HOSTED_WEB_SEARCH_TEXT_PREFIX + replay.model_dump_json(exclude_none=True),
                     )
                 ]
-            hosted_search_text: Final = "Hosted web search: " + search.model_dump_json(exclude_none=True)
+            hosted_search_text: Final = _HOSTED_WEB_SEARCH_TEXT_PREFIX + search.model_dump_json(exclude_none=True)
             pending_server_tool_call: Final = _pending_claude_server_tool_call(search)
             late_result: Final = late_hosted_tool_results.get(search.id)
             if pending_server_tool_call is None and late_result is not None:

@@ -184,16 +184,12 @@ class TestEncryptedReasoningRoundTrip:
         item = {
             "type": "reasoning",
             "id": "rs_1",
-            "encrypted_content": json.dumps(
-                [{"type": "thinking", "thinking": "hidden", "signature": "sig-one"}]
-            ),
+            "encrypted_content": json.dumps([{"type": "thinking", "thinking": "hidden", "signature": "sig-one"}]),
         }
         messages = _transform_item(item)
         assert len(messages) == 1
         assert messages[0]["content"] is None
-        assert messages[0]["thinking_blocks"] == [
-            {"type": "thinking", "thinking": "hidden", "signature": "sig-one"}
-        ]
+        assert messages[0]["thinking_blocks"] == [{"type": "thinking", "thinking": "hidden", "signature": "sig-one"}]
 
     def test_unsigned_blocks_dropped(self):
         """Blocks without a signature or redacted payload are not replayed."""
@@ -235,12 +231,27 @@ class TestEncryptedReasoningRoundTrip:
         )
         assert len(messages) == 1
         assert messages[0]["reasoning_content"] == "look it up"
-        assert messages[0]["thinking_blocks"] == [
-            {"type": "thinking", "thinking": "hidden", "signature": "sig-one"}
-        ]
+        assert messages[0]["thinking_blocks"] == [{"type": "thinking", "thinking": "hidden", "signature": "sig-one"}]
         assert len(messages[0]["tool_calls"]) == 1
 
-    def test_client_tool_call_steps_replay_every_block_in_order(self) -> None:
+    @pytest.mark.parametrize(
+        "text_items",
+        [
+            pytest.param([], id="without_text"),
+            pytest.param(
+                [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "Checking the weather.", "annotations": []}],
+                    }
+                ],
+                id="with_output_text",
+            ),
+        ],
+    )
+    def test_client_tool_call_steps_replay_every_block_in_order(self, text_items: list[dict[str, object]]) -> None:
         step_blocks: Final = [
             [
                 {"type": "thinking", "thinking": "", "signature": f"sig-step-{step}-block-{position}"}
@@ -259,6 +270,7 @@ class TestEncryptedReasoningRoundTrip:
                             "summary": [],
                             "encrypted_content": json.dumps(blocks),
                         },
+                        *text_items,
                         {
                             "type": "function_call",
                             "call_id": f"call_{step}",
@@ -305,7 +317,34 @@ class TestEncryptedReasoningRoundTrip:
             pytest.param(None, "toolu_01Weather", ["a", "b"], id="client_tool_call"),
             pytest.param("Checking the weather.", "toolu_01Weather", ["a", "b"], id="client_tool_call_with_text"),
             pytest.param(
-                [{"type": "text", "text": "Checking the weather."}], "toolu_01Weather", ["b"], id="client_list_content"
+                [{"type": "text", "text": "Checking the weather."}],
+                "toolu_01Weather",
+                ["a", "b"],
+                id="client_tool_call_with_text_parts",
+            ),
+            pytest.param(
+                'Hosted web search: {"id":"ws_1","status":"completed","type":"web_search_call"}',
+                "toolu_01Weather",
+                ["b"],
+                id="client_tool_call_after_hosted_search",
+            ),
+            pytest.param(
+                [
+                    {"type": "text", "text": "Checking the weather."},
+                    {
+                        "type": "text",
+                        "text": 'Hosted web search: {"id":"ws_1","status":"completed","type":"web_search_call"}',
+                    },
+                ],
+                "toolu_01Weather",
+                ["b"],
+                id="client_tool_call_after_text_and_hosted_search",
+            ),
+            pytest.param(
+                [{"type": "image_url", "image_url": {"url": "https://example.com/map.png"}}],
+                "toolu_01Weather",
+                ["b"],
+                id="client_tool_call_with_non_text_part",
             ),
         ],
     )
