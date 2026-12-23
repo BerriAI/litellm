@@ -5,7 +5,8 @@ Tests the WebSearchInterceptionLogger class and helper functions.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import datetime
 from itertools import chain
 from types import SimpleNamespace
 from typing import Any, Final
@@ -433,7 +434,9 @@ async def test_execute_search_does_not_take_the_parents_trace_header_for_a_sessi
     sessions: Final = asyncio.Queue[str | None]()
 
     class SessionLogger(CustomLogger):
-        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
             sessions.put_nowait(get_caller_session_id(kwargs["litellm_params"]))
 
     respx_mock.post("https://api.perplexity.ai/search").respond(json={"results": []})
