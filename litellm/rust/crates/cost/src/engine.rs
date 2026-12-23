@@ -209,6 +209,7 @@ mod parity {
                             image: tokens("output_image"),
                             ..Default::default()
                         },
+                        reasoning: tokens("reasoning"),
                         ..Default::default()
                     },
                     requested_model: None,
@@ -412,6 +413,9 @@ mod parity {
     #[case::chat_tencent_cached_prompt("chat", "tencent_cached_prompt")]
     #[case::chat_amazon_nova_cached_prompt("chat", "amazon_nova_cached_prompt")]
     #[case::chat_databricks_cache_reads_and_writes("chat", "databricks_cache_reads_and_writes")]
+    #[case::chat_xai_reasoning_inside_completion("chat", "xai_reasoning_inside_completion")]
+    #[case::chat_xai_reasoning_beside_completion("chat", "xai_reasoning_beside_completion")]
+    #[case::chat_xai_ignores_a_reasoning_price("chat", "xai_ignores_a_reasoning_price")]
     #[case::session_closed_live_voice_session("session", "closed_live_voice_session")]
     #[case::session_reported_seconds_of_an_open_session(
         "session",

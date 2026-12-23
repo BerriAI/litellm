@@ -2072,6 +2072,119 @@
    }
   },
   {
+   "kind": "chat",
+   "name": "xai_reasoning_inside_completion",
+   "row_key": "xai/grok-4.5",
+   "row": {
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "cache_read_input_token_cost": 3e-07,
+    "cache_read_input_token_cost_above_200k_tokens": 6e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 4.8e-07,
+    "cache_read_input_token_cost_batches": 2.4e-07,
+    "input_cost_per_image_token": 2e-06,
+    "input_cost_per_token": 2e-06,
+    "input_cost_per_token_above_200k_tokens": 4e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 3.2e-06,
+    "input_cost_per_token_batches": 1.6e-06,
+    "litellm_provider": "xai",
+    "token_count_tool_template": "grok-4.3",
+    "token_count_framing": 1208,
+    "token_count_tool_framing": 1236,
+    "max_input_tokens": 500000,
+    "max_output_tokens": 500000,
+    "mode": "chat",
+    "output_cost_per_token": 6e-06,
+    "output_cost_per_token_above_200k_tokens": 1.2e-05,
+    "output_cost_per_token_above_200k_tokens_batches": 9.6e-06,
+    "output_cost_per_token_batches": 4.8e-06,
+    "source": "https://api.x.ai/v1/language-models"
+   },
+   "provider": "xai",
+   "usage": {
+    "text": 1234,
+    "cache_read": 777,
+    "output_text": 567,
+    "reasoning": 345
+   },
+   "expected": {
+    "prompt": 0.0027010999999999997,
+    "completion": 0.005472,
+    "total": 0.008173099999999999
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "xai_reasoning_beside_completion",
+   "row_key": "xai/grok-4.5",
+   "row": {
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "cache_read_input_token_cost": 3e-07,
+    "cache_read_input_token_cost_above_200k_tokens": 6e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 4.8e-07,
+    "cache_read_input_token_cost_batches": 2.4e-07,
+    "input_cost_per_image_token": 2e-06,
+    "input_cost_per_token": 2e-06,
+    "input_cost_per_token_above_200k_tokens": 4e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 3.2e-06,
+    "input_cost_per_token_batches": 1.6e-06,
+    "litellm_provider": "xai",
+    "token_count_tool_template": "grok-4.3",
+    "token_count_framing": 1208,
+    "token_count_tool_framing": 1236,
+    "max_input_tokens": 500000,
+    "max_output_tokens": 500000,
+    "mode": "chat",
+    "output_cost_per_token": 6e-06,
+    "output_cost_per_token_above_200k_tokens": 1.2e-05,
+    "output_cost_per_token_above_200k_tokens_batches": 9.6e-06,
+    "output_cost_per_token_batches": 4.8e-06,
+    "source": "https://api.x.ai/v1/language-models"
+   },
+   "provider": "xai",
+   "usage": {
+    "text": 1234,
+    "cache_read": 777,
+    "output_text": 567,
+    "reasoning": 345
+   },
+   "expected": {
+    "prompt": 0.0027010999999999997,
+    "completion": 0.005472,
+    "total": 0.008173099999999999
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "xai_ignores_a_reasoning_price",
+   "row_key": "capture/xai-reasoning-price",
+   "row": {
+    "litellm_provider": "xai",
+    "mode": "chat",
+    "input_cost_per_token": 3e-07,
+    "output_cost_per_token": 1.1e-06,
+    "output_cost_per_reasoning_token": 7e-06,
+    "cache_read_input_token_cost": 7e-08
+   },
+   "provider": "xai",
+   "usage": {
+    "text": 1234,
+    "cache_read": 777,
+    "output_text": 567,
+    "reasoning": 345
+   },
+   "expected": {
+    "prompt": 0.00042459,
+    "completion": 0.0010032,
+    "total": 0.0014277900000000002
+   }
+  },
+  {
    "kind": "session",
    "name": "closed_live_voice_session",
    "row_key": "capture/live-voice",

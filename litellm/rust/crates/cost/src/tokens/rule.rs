@@ -13,7 +13,7 @@ use crate::price::{
     Band, Channel, InputUnit, Meter, OutputUnit, SearchContextSize, ServiceTier, Uplift, WallClock,
 };
 use crate::priced::Quantity;
-use crate::query::{Basis, Candidate, Kind, Provider, TokenUsage, TokensQuery};
+use crate::query::{Basis, Candidate, Kind, Modalities, Provider, TokenUsage, TokensQuery};
 use crate::quote::Quote;
 use crate::row::{LoweredRow, Provenance, ProviderEntry, RowRef};
 
@@ -35,6 +35,9 @@ pub(super) enum Rule {
     AzureAi,
     /// A provider whose calculator is `generic_cost_per_token` on the row and nothing else
     Generic,
+    /// `chat/providers/xai.py` token math: the completion details are dropped, so reasoning and every output
+    /// modality bill at the output text price
+    Xai,
 }
 
 /// `vertex_ai/cost_calculator.py` `cost_router`: the models Vertex prices by token instead of by character
@@ -94,7 +97,31 @@ impl Rule {
             Provider::Other(name) if !web_search && GENERIC_PROVIDERS.contains(&name.as_str()) => {
                 Ok(Self::Generic)
             }
+            Provider::Other(name)
+                if name == "xai" && !web_search && query.header.reported.is_none() =>
+            {
+                Ok(Self::Xai)
+            }
             Provider::Other(_) => Err(Kind::Tokens),
+        }
+    }
+
+    /// The usage the provider's calculator hands to the generic token math
+    pub(super) fn billed(self, usage: &TokenUsage) -> TokenUsage {
+        match self {
+            Self::Xai => TokenUsage {
+                output: Modalities {
+                    text: usage.completion_total(),
+                    ..Modalities::default()
+                },
+                reasoning: 0,
+                ..usage.clone()
+            },
+            Self::Anthropic
+            | Self::Bedrock { .. }
+            | Self::Vertex
+            | Self::AzureAi
+            | Self::Generic => usage.clone(),
         }
     }
 
@@ -134,7 +161,7 @@ impl Rule {
                 inference_geo: geo,
                 ..base
             }),
-            Self::Bedrock { geo: false } | Self::AzureAi | Self::Generic => Some(base),
+            Self::Bedrock { geo: false } | Self::AzureAi | Self::Generic | Self::Xai => Some(base),
             Self::Vertex => Some(CallContext {
                 non_global_endpoint: basis.non_global_endpoint(),
                 ..base
@@ -154,7 +181,7 @@ impl Rule {
                 .map(|rate| rate.unit_price)
         };
         match self {
-            Self::Generic => Err(Kind::Tokens),
+            Self::Generic | Self::Xai => Err(Kind::Tokens),
             Self::Bedrock { .. } => {
                 let size = used.context.unwrap_or(SearchContextSize::Medium);
                 Ok(rate(size).map_or(Usd::ZERO, |rate| rate * Quantity::Count(used.requests)))
@@ -342,6 +369,8 @@ mod tests {
     #[case::amazon_nova("amazon_nova", TokenUsage::default(), Ok(Rule::Generic))]
     #[case::databricks("databricks", TokenUsage::default(), Ok(Rule::Generic))]
     #[case::web_search_is_priced_elsewhere("deepseek", search(1, None), Err(Kind::Tokens))]
+    #[case::xai("xai", TokenUsage::default(), Ok(Rule::Xai))]
+    #[case::xai_web_search_is_priced_elsewhere("xai", search(1, None), Err(Kind::Tokens))]
     #[case::a_provider_with_its_own_rules("openai", TokenUsage::default(), Err(Kind::Tokens))]
     fn a_provider_priced_by_the_row_alone(
         #[case] provider: &str,
