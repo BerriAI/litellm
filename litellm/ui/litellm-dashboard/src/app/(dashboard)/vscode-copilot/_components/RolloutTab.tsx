@@ -123,7 +123,7 @@ export default function RolloutTab() {
               variant="action"
               label={t("vscodeCopilot.rollout.copy")}
               copiedLabel={t("vscodeCopilot.rollout.copied")}
-              className="h-8 px-3 text-sm"
+              className="h-8 px-3 text-sm text-foreground"
             />
             <Button variant="outline" size="sm">
               <Download />
