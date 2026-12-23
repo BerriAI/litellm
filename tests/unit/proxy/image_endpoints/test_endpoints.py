@@ -138,6 +138,88 @@ async def test_image_generation_prompt_rerouting(monkeypatch):
     assert response.headers.get("x-callback-test") == "value"
 
 
+
+@pytest.mark.asyncio
+async def test_a_fallbacks_entrys_own_image_prompt_is_guarded_and_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction
+
+    content_filter: Final = ContentFilterGuardrail(
+        guardrail_name="fruit-filter",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        blocked_words=[BlockedWord(keyword="mangosteen", action=ContentFilterAction.MASK)],
+    )
+    monkeypatch.setattr(litellm, "callbacks", [content_filter])
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    proxy_logging.slack_alerting_instance = SimpleNamespace(alerting=None)
+
+    async def no_op(**_: object) -> None:
+        return None
+
+    async def passthrough_success(*, data: object, user_api_key_dict: object, response: object) -> object:
+        return response
+
+    async def no_headers(**_: object) -> dict[str, str]:
+        return {}
+
+    async def returned_data(**kwargs: object) -> object:
+        return kwargs["data"]
+
+    routed: Final[dict[str, object]] = {}
+
+    async def capture_route_request(*, data: dict[str, object], **_: object) -> object:
+        routed.update(data)
+
+        async def _inner() -> object:
+            class FakeResponse(dict):
+                _hidden_params: Final[dict[str, object]] = {}
+
+            return FakeResponse(result="ok")
+
+        return _inner()
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", returned_data)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", {})
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.proxy_logging_obj",
+        SimpleNamespace(
+            pre_call_hook=proxy_logging.pre_call_hook,
+            update_request_status=no_op,
+            post_call_failure_hook=no_op,
+            post_call_success_hook=passthrough_success,
+            post_call_response_headers_hook=no_headers,
+        ),
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
+    monkeypatch.setattr(
+        "litellm.proxy.common_request_processing.ProxyBaseLLMRequestProcessing.get_custom_headers",
+        classmethod(lambda *args, **kwargs: {}),
+    )
+    monkeypatch.setattr("litellm.proxy.image_endpoints.endpoints.route_request", capture_route_request)
+    body: Final = meteorjson.dumps(
+        {
+            "model": "primary-image",
+            "prompt": "a small blue circle on white",
+            "fallbacks": [{"model": "backup-image", "prompt": "a red mangosteen on white"}],
+        }
+    )
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    scope: Final = {"type": "http", "method": "POST", "path": "/v1/images/generations", "headers": []}
+    await endpoints.image_generation(
+        request=Request(scope, receive), fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
+    )
+
+    assert routed["prompt"] == "a small blue circle on white"
+    assert routed["fallbacks"] == [{"model": "backup-image", "prompt": "a red [KEYWORD_REDACTED] on white"}]
+    assert "messages" not in routed
+
 def _image_edit_client(monkeypatch, captured: Dict[str, Any]) -> TestClient:
     class CaptureProcessing:
         def __init__(self, data: Dict[str, Any]) -> None:

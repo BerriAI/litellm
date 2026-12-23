@@ -340,7 +340,10 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
     UnifiedLLMGuardrails,
     resolve_endpoint_translation,
 )
-from litellm.proxy.guardrails.request_fallback_entries import FallbackScanLimits, scan_request_fallback_entries
+from litellm.proxy.guardrails.request_fallback_entries import (
+    has_content_fallback_entries,
+    scan_request_fallback_entries,
+)
 from litellm.proxy.hooks import PROXY_HOOKS, get_proxy_hook
 from litellm.proxy.hooks.cache_control_check import (  # noqa: F401, RUF100  # legacy module exports
     PROXY_CacheControlCheck,
@@ -800,17 +803,6 @@ def _policy_state_metadata(data: Mapping[str, object]) -> Mapping[str, object]:
         ),
         {},
     )
-
-
-def _fallback_scan_limits() -> FallbackScanLimits:
-    return FallbackScanLimits(
-        max_content_entries=litellm.ROUTER_MAX_FALLBACKS, max_depth=2 * litellm.ROUTER_MAX_FALLBACKS
-    )
-
-
-def _entry_scan_can_run(data: Mapping[str, object]) -> bool:
-    caps: Final = ProxyLogging.callback_capabilities()
-    return caps.has_guardrail or caps.has_content_enforcer or bool(_policy_pipelines(data))
 
 
 def _policy_pipelines(data: Mapping[str, object]) -> tuple[tuple[str, "GuardrailPipeline"], ...]:
@@ -4306,7 +4298,7 @@ class ProxyLogging:
         )
         if checked is None or guardrails_only or skip_guardrails:
             return checked
-        if not _entry_scan_can_run(checked):
+        if not has_content_fallback_entries(checked) or not self.request_has_pre_call_guardrails(checked):
             return checked
 
         async def scan_fallback_entry(
@@ -4320,7 +4312,7 @@ class ProxyLogging:
                 endpoint_type=endpoint_type,
             )
 
-        return await scan_request_fallback_entries(checked, scan_fallback_entry, _fallback_scan_limits())
+        return await scan_request_fallback_entries(checked, scan_fallback_entry, litellm.ROUTER_MAX_FALLBACKS)
 
     async def _dispatch_pre_call(self, run: "_PreCallRun") -> dict[str, object] | None:  # mutable-ok: request dict
         try:
@@ -5069,7 +5061,11 @@ class ProxyLogging:
         _ = kwargs_after(
             raise_v2_abort(await run_subscribers(subscribers, KwargsFields(data, PROXY_REQUEST_KEYS), start))
         )
-        if not guardrails_only and _entry_scan_can_run(data):
+        if (
+            not guardrails_only
+            and has_content_fallback_entries(data)
+            and self.request_has_pre_call_guardrails(data, GuardrailEventHooks.during_call)
+        ):
             _ = await scan_request_fallback_entries(
                 data,
                 lambda entry_request: self.during_call_hook(
@@ -5078,7 +5074,7 @@ class ProxyLogging:
                     call_type=call_type,
                     guardrails_only=True,
                 ),
-                _fallback_scan_limits(),
+                litellm.ROUTER_MAX_FALLBACKS,
             )
         return data
 

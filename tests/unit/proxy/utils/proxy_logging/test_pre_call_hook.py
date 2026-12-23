@@ -1153,3 +1153,52 @@ async def test_a_clean_request_fallbacks_entry_passes_unchanged(proxy_logging, m
     assert out["fallbacks"] == [
         {"model": "backup-chat", "messages": [{"role": "user", "content": "tell me about mangoes"}]}
     ]
+
+
+def _request_with_content_entries(count: int) -> dict[str, object]:
+    return {
+        "model": "primary-chat",
+        "messages": [{"role": "user", "content": "hello there"}],
+        "metadata": {},
+        "fallbacks": [
+            {"model": f"backup-{index}", "messages": [{"role": "user", "content": "tell me about mangoes"}]}
+            for index in range(count)
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_more_content_entries_than_the_cap_are_refused_while_a_guardrail_runs(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.BLOCK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    with pytest.raises(HTTPException) as refused:
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(),
+            data=_request_with_content_entries(litellm.ROUTER_MAX_FALLBACKS + 1),
+            call_type="acompletion",
+        )
+    assert refused.value.status_code == 400
+    assert f"at most {litellm.ROUTER_MAX_FALLBACKS}" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_an_opt_in_guardrail_the_request_did_not_pick_leaves_its_entries_alone(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    opt_in: Final = ContentFilterGuardrail(
+        guardrail_name="fruit-filter",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=False,
+        blocked_words=[BlockedWord(keyword="mangoes", action=ContentFilterAction.BLOCK)],
+    )
+    monkeypatch.setattr(litellm, "callbacks", [opt_in])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    data: Final = _request_with_content_entries(litellm.ROUTER_MAX_FALLBACKS + 1)
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(), data=data, call_type="acompletion"
+    )
+    assert out["fallbacks"] == _request_with_content_entries(litellm.ROUTER_MAX_FALLBACKS + 1)["fallbacks"]

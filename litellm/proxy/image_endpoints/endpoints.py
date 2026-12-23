@@ -45,14 +45,33 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_inference_model,
 )
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
+from litellm.proxy.guardrails.request_fallback_entries import map_request_fallback_targets
 from litellm.proxy.route_llm_request import route_request
 from litellm.types.images.main import ImageEditRequestParams
-from litellm.types.llms.openai import ChatCompletionUserMessage
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionUserMessage
 from litellm.types.utils import CallTypes, ImageResponse
 
 router: Final = APIRouter()
 _IMAGE_GENERATION_MODEL_ADAPTER: Final[TypeAdapter[object]] = TypeAdapter(object)
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_MIRRORED_PROMPT: Final = TypeAdapter(list[AllMessageValues])
+
+
+def _prompt_mirrored_into_messages(entry: Mapping[str, object]) -> Mapping[str, object]:
+    prompt: Final = entry.get("prompt")
+    if not isinstance(prompt, str):
+        return entry
+    user_message: Final[ChatCompletionUserMessage] = {"role": "user", "content": prompt}
+    return {**entry, "messages": [user_message]}
+
+
+def _prompt_from_mirrored_messages(entry: Mapping[str, object]) -> Mapping[str, object]:
+    messages: Final = entry.get("messages")
+    if not isinstance(entry.get("prompt"), str) or not isinstance(messages, list) or not messages:
+        return entry
+    unmirrored: Final = {key: value for key, value in entry.items() if key != "messages"}
+    return {**unmirrored, "prompt": get_str_from_messages(_MIRRORED_PROMPT.validate_python(messages))}
+
 
 IMAGE_EDIT_NUMERIC_FORM_FIELDS: Final = numeric_form_fields(get_type_hints(ImageEditRequestParams))
 IMAGE_EDIT_OPTIONAL_FIELD_DEFAULTS: Final = MappingProxyType({"prompt": None, "image": None})
@@ -248,8 +267,13 @@ async def image_generation(
                 "content": prompt_value,
             }
             data["messages"] = [user_message]
-        data = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict, data=data, call_type="image_generation"
+        data = map_request_fallback_targets(
+            await proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                data=map_request_fallback_targets(data, _prompt_mirrored_into_messages),
+                call_type="image_generation",
+            ),
+            _prompt_from_mirrored_messages,
         )
 
         messages: Final = data.get("messages")

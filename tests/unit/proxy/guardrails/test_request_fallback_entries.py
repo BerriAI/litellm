@@ -7,14 +7,14 @@ from typing import Final
 import pytest
 from fastapi import HTTPException
 
-from litellm.proxy.guardrails.request_fallback_entries import FallbackScanLimits, scan_request_fallback_entries
+from litellm.proxy.guardrails.request_fallback_entries import scan_request_fallback_entries
 
 BLOCKED_WORD: Final = "pineapple"
 MASK: Final = "[MASKED]"
 CLEAN_MESSAGES: Final = ({"role": "user", "content": "hello"},)
 BLOCKED_MESSAGES: Final = ({"role": "user", "content": f"tell me about {BLOCKED_WORD}"},)
 MASKED_MESSAGES: Final = [{"role": "user", "content": f"tell me about {MASK}"}]
-LIMITS: Final = FallbackScanLimits(max_content_entries=3, max_depth=4)
+MAX_CONTENT_ENTRIES: Final = 3
 
 
 def _messages(messages: tuple[dict[str, str], ...]) -> list[dict[str, str]]:  # mutable-ok: request payload shape
@@ -59,14 +59,14 @@ class _RecordingScanner:
 async def test_a_blocked_word_in_a_fallbacks_entry_raises() -> None:
     request: Final = _request(fallbacks=[{"model": "backup", "messages": _messages(BLOCKED_MESSAGES)}])
     with pytest.raises(ValueError, match="blocked by the fake guardrail"):
-        await scan_request_fallback_entries(request, _RecordingScanner(blocks=True), LIMITS)
+        await scan_request_fallback_entries(request, _RecordingScanner(blocks=True), MAX_CONTENT_ENTRIES)
 
 
 @pytest.mark.asyncio
 async def test_a_masked_entry_lands_in_the_rebuilt_request_and_leaves_the_rest_alone() -> None:
     entry: Final = {"model": "backup", "messages": _messages(BLOCKED_MESSAGES), "temperature": 0.3, "fallbacks": None}
     request: Final = _request(fallbacks=[{"model": "plain-backup"}, entry], context_window_fallbacks=None)
-    rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner(), LIMITS)
+    rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner(), MAX_CONTENT_ENTRIES)
     assert rebuilt["fallbacks"] == [
         {"model": "plain-backup"},
         {"model": "backup", "messages": MASKED_MESSAGES, "temperature": 0.3, "fallbacks": None},
@@ -85,7 +85,7 @@ async def test_the_scan_sees_the_entry_laid_over_the_checked_request() -> None:
         max_tokens=50,
         fallbacks=[{"model": "backup", "messages": _messages(BLOCKED_MESSAGES), "max_tokens": 10}],
     )
-    await scan_request_fallback_entries(request, scanner, LIMITS)
+    await scan_request_fallback_entries(request, scanner, MAX_CONTENT_ENTRIES)
     assert scanner.inputs == [
         {
             **request,
@@ -99,14 +99,14 @@ async def test_the_scan_sees_the_entry_laid_over_the_checked_request() -> None:
 @pytest.mark.asyncio
 async def test_a_mask_written_in_place_lands_when_the_scanner_returns_nothing() -> None:
     request: Final = _request(fallbacks=[{"model": "backup", "messages": _messages(BLOCKED_MESSAGES)}])
-    rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner(returns_none=True), LIMITS)
+    rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner(returns_none=True), MAX_CONTENT_ENTRIES)
     assert rebuilt["fallbacks"] == [{"model": "backup", "messages": MASKED_MESSAGES}]
 
 
 @pytest.mark.asyncio
 async def test_a_rerouted_model_lands_in_the_entry() -> None:
     request: Final = _request(fallbacks=[{"model": "backup", "messages": _messages(BLOCKED_MESSAGES)}])
-    rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner(reroute_to="private-backup"), LIMITS)
+    rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner(reroute_to="private-backup"), MAX_CONTENT_ENTRIES)
     assert rebuilt["fallbacks"] == [{"model": "private-backup", "messages": MASKED_MESSAGES}]
 
 
@@ -126,7 +126,7 @@ async def test_a_rerouted_model_lands_in_the_entry() -> None:
 async def test_entries_without_their_own_content_cost_no_scan(fallbacks: list[object]) -> None:
     scanner: Final = _RecordingScanner(blocks=True)
     request: Final = _request(fallbacks=fallbacks, context_window_fallbacks=fallbacks)
-    assert await scan_request_fallback_entries(request, scanner, LIMITS) is request
+    assert await scan_request_fallback_entries(request, scanner, MAX_CONTENT_ENTRIES) is request
     assert scanner.inputs == []
 
 
@@ -134,7 +134,7 @@ async def test_entries_without_their_own_content_cost_no_scan(fallbacks: list[ob
 async def test_a_request_without_fallbacks_is_returned_untouched() -> None:
     scanner: Final = _RecordingScanner(blocks=True)
     request: Final = _request()
-    assert await scan_request_fallback_entries(request, scanner, LIMITS) is request
+    assert await scan_request_fallback_entries(request, scanner, MAX_CONTENT_ENTRIES) is request
     assert scanner.inputs == []
 
 
@@ -154,7 +154,7 @@ async def test_an_entry_cannot_switch_its_own_scan_off() -> None:
         "stream": True,
     }
     request: Final = _request(metadata=request_metadata, guardrails=["content-filter"], fallbacks=[entry])
-    rebuilt: Final = await scan_request_fallback_entries(request, scanner, LIMITS)
+    rebuilt: Final = await scan_request_fallback_entries(request, scanner, MAX_CONTENT_ENTRIES)
     (scan_input,) = scanner.inputs
     assert scan_input["metadata"] == request_metadata
     assert scan_input["guardrails"] == ["content-filter"]
@@ -173,26 +173,25 @@ def _entry(model: str, messages: object) -> dict[str, object]:  # mutable-ok: re
 def _shapes(messages: object) -> tuple[dict[str, object], ...]:
     return (
         {"fallbacks": [{"primary": [_entry("backup", messages)]}]},
-        {"context_window_fallbacks": [_entry("backup", messages)]},
-        {"content_policy_fallbacks": [_entry("backup", messages)]},
+        {"context_window_fallbacks": [{"primary": [_entry("backup", messages)]}, {"model": "unread"}]},
+        {"content_policy_fallbacks": [{"primary": [_entry("backup", messages)]}]},
         {"router_settings_override": {"num_retries": 1, "fallbacks": [_entry("backup", messages)]}},
-        {"fallbacks": [{"model": "backup", "fallbacks": [_entry("last", messages)]}]},
     )
 
 
 @pytest.mark.parametrize(
     ("fields", "expected"),
     tuple(zip(_shapes(list(BLOCKED_MESSAGES)), _shapes(MASKED_MESSAGES), strict=True)),
-    ids=("group-keyed", "context-window", "content-policy", "router-settings-override", "nested-entry"),
+    ids=("group-keyed", "context-window-group-map-beside-a-dict", "content-policy", "router-settings-override"),
 )
 @pytest.mark.asyncio
 async def test_every_fallbacks_shape_is_scanned_and_rebuilt_in_place(
     fields: dict[str, object], expected: dict[str, object]
 ) -> None:
-    rebuilt: Final = await scan_request_fallback_entries(_request(**copy.deepcopy(fields)), _RecordingScanner(), LIMITS)
+    rebuilt: Final = await scan_request_fallback_entries(_request(**copy.deepcopy(fields)), _RecordingScanner(), MAX_CONTENT_ENTRIES)
     assert {key: rebuilt[key] for key in fields} == expected
     with pytest.raises(ValueError, match="blocked by the fake guardrail"):
-        await scan_request_fallback_entries(_request(**copy.deepcopy(fields)), _RecordingScanner(blocks=True), LIMITS)
+        await scan_request_fallback_entries(_request(**copy.deepcopy(fields)), _RecordingScanner(blocks=True), MAX_CONTENT_ENTRIES)
 
 
 @pytest.mark.parametrize(
@@ -207,49 +206,31 @@ async def test_every_fallbacks_shape_is_scanned_and_rebuilt_in_place(
 async def test_a_target_without_a_model_is_scanned_like_the_router_sends_it(fallbacks: list[object]) -> None:
     with pytest.raises(ValueError, match="blocked by the fake guardrail"):
         await scan_request_fallback_entries(
-            _request(fallbacks=copy.deepcopy(fallbacks)), _RecordingScanner(blocks=True), LIMITS
+            _request(fallbacks=copy.deepcopy(fallbacks)), _RecordingScanner(blocks=True), MAX_CONTENT_ENTRIES
         )
     scanner: Final = _RecordingScanner()
-    await scan_request_fallback_entries(_request(fallbacks=copy.deepcopy(fallbacks)), scanner, LIMITS)
+    await scan_request_fallback_entries(_request(fallbacks=copy.deepcopy(fallbacks)), scanner, MAX_CONTENT_ENTRIES)
     assert [scan_input["messages"] for scan_input in scanner.inputs] == [list(BLOCKED_MESSAGES)]
 
 
 @pytest.mark.asyncio
 async def test_more_content_entries_than_the_limit_are_refused_before_any_scan() -> None:
     scanner: Final = _RecordingScanner()
-    entries: Final = [_entry(f"backup-{index}", CLEAN_MESSAGES) for index in range(LIMITS.max_content_entries + 1)]
+    entries: Final = [_entry(f"backup-{index}", CLEAN_MESSAGES) for index in range(MAX_CONTENT_ENTRIES + 1)]
     with pytest.raises(HTTPException) as refused:
-        await scan_request_fallback_entries(_request(fallbacks=[*entries, {"model": "plain-backup"}]), scanner, LIMITS)
+        await scan_request_fallback_entries(_request(fallbacks=[*entries, {"model": "plain-backup"}]), scanner, MAX_CONTENT_ENTRIES)
     assert refused.value.status_code == 400
-    assert f"at most {LIMITS.max_content_entries}" in str(refused.value.detail)
+    assert f"at most {MAX_CONTENT_ENTRIES}" in str(refused.value.detail)
     assert scanner.inputs == []
 
 
 @pytest.mark.asyncio
 async def test_content_entries_up_to_the_limit_are_each_scanned() -> None:
     scanner: Final = _RecordingScanner()
-    entries: Final = [_entry(f"backup-{index}", CLEAN_MESSAGES) for index in range(LIMITS.max_content_entries)]
+    entries: Final = [_entry(f"backup-{index}", CLEAN_MESSAGES) for index in range(MAX_CONTENT_ENTRIES)]
     request: Final = _request(fallbacks=[*entries, {"model": "scalar-only", "temperature": 1}])
-    await scan_request_fallback_entries(request, scanner, LIMITS)
+    await scan_request_fallback_entries(request, scanner, MAX_CONTENT_ENTRIES)
     assert [scan_input["model"] for scan_input in scanner.inputs] == [entry["model"] for entry in entries]
-
-
-def _nested(depth: int) -> list[object]:
-    if depth == 0:
-        return [_entry("leaf", BLOCKED_MESSAGES)]
-    return [{"model": f"level-{depth}", "fallbacks": _nested(depth - 1)}]
-
-
-@pytest.mark.asyncio
-async def test_nesting_past_the_depth_limit_is_refused() -> None:
-    scanner: Final = _RecordingScanner()
-    with pytest.raises(HTTPException) as refused:
-        await scan_request_fallback_entries(_request(fallbacks=_nested(LIMITS.max_depth + 1)), scanner, LIMITS)
-    assert refused.value.status_code == 400
-    assert scanner.inputs == []
-    rebuilt: Final = await scan_request_fallback_entries(_request(fallbacks=_nested(LIMITS.max_depth)), scanner, LIMITS)
-    assert len(scanner.inputs) == 1
-    assert MASK in str(rebuilt["fallbacks"])
 
 
 @pytest.mark.asyncio
@@ -258,9 +239,26 @@ async def test_only_the_chain_the_router_reads_from_a_group_map_is_scanned() -> 
     mixed: Final = ["plain-backup", {"model": "backup", "messages": list(BLOCKED_MESSAGES)}]
     group_map: Final = {"primary": [_entry("backup", BLOCKED_MESSAGES)], "other": [_entry("unread", BLOCKED_MESSAGES)]}
     request: Final = _request(fallbacks=mixed, context_window_fallbacks=[group_map])
-    rebuilt: Final = await scan_request_fallback_entries(request, scanner, LIMITS)
+    rebuilt: Final = await scan_request_fallback_entries(request, scanner, MAX_CONTENT_ENTRIES)
     assert [scan_input["model"] for scan_input in scanner.inputs] == ["backup"]
     assert rebuilt["fallbacks"] == mixed
     assert rebuilt["context_window_fallbacks"] == [
         {"primary": [{"model": "backup", "messages": MASKED_MESSAGES}], "other": group_map["other"]}
     ]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    (
+        {"fallbacks": [{"model": "backup", "fallbacks": [_entry("nested", BLOCKED_MESSAGES)]}]},
+        {"context_window_fallbacks": [_entry("backup", BLOCKED_MESSAGES)]},
+        {"content_policy_fallbacks": [_entry("backup", BLOCKED_MESSAGES)]},
+    ),
+    ids=("an-entrys-own-nested-fallbacks", "a-model-dict-in-context-window", "a-model-dict-in-content-policy"),
+)
+@pytest.mark.asyncio
+async def test_entries_the_router_never_sends_are_left_alone(fields: dict[str, object]) -> None:
+    scanner: Final = _RecordingScanner(blocks=True)
+    request: Final = _request(**copy.deepcopy(fields))
+    assert await scan_request_fallback_entries(request, scanner, MAX_CONTENT_ENTRIES) is request
+    assert scanner.inputs == []
