@@ -245,6 +245,16 @@ def _print_or_hold_enforce_prisma_migration_check_notice(
     return print_once
 
 
+def _a_supervisor_can_restart_workers(
+    *, run_gunicorn: bool, run_hypercorn: bool, run_granian: bool, num_workers: int, reload: bool
+) -> bool:
+    if run_gunicorn:
+        return True
+    if run_hypercorn:
+        return False
+    return run_granian or num_workers > 1 or reload
+
+
 def _empty_as_none(value: object) -> object:
     return value or None
 
@@ -2153,6 +2163,17 @@ def run_server(
         if skip_server_startup:
             print_startup_message("LiteLLM: Setup complete. Skipping server startup as requested.")
             return
+
+        if _a_supervisor_can_restart_workers(
+            run_gunicorn=run_gunicorn is True,
+            run_hypercorn=run_hypercorn is True,
+            run_granian=run_granian is True,
+            num_workers=num_workers,
+            reload=reload,
+        ):
+            from litellm.proxy.common_utils.load_config_utils import export_last_good_bucket_config_store
+
+            export_last_good_bucket_config_store(os.environ)
 
         # Auto-create PROMETHEUS_MULTIPROC_DIR for multi-worker setups
         prometheus_multiproc_dir: Final = prepared_prometheus_multiproc_dir(

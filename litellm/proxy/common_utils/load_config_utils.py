@@ -1,24 +1,42 @@
 import asyncio
+import atexit
+import base64
+import contextlib
+import hashlib
 import os
 import posixpath
-from collections.abc import Awaitable, Mapping
+import re
+import shutil
+import ssl
+import tempfile
+import time
+from collections.abc import Awaitable, Mapping, MutableMapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Protocol
 
 import yaml
+from cryptography.exceptions import InvalidTag
+from cryptography.fernet import Fernet, InvalidToken
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import assert_never
 
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.web_identity_session_policy import S3_OBJECT_READ_SESSION_POLICY, WebIdentitySessionPolicy
+from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.common_utils.config_includes import resolve_includes
-from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider_in_a_fips_build
+from litellm.proxy.common_utils.encrypt_decrypt_utils import fips_open_with_derived_key, fips_seal_with_derived_key
+from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider_in_a_fips_build, fips_build
 
 if TYPE_CHECKING:
     from litellm.integrations.gcs_bucket.gcs_bucket_base import GCSBucketBase
 
 _BUCKET_CONFIG_ADAPTER: Final = TypeAdapter(dict[str, object])
 _DECODED_YAML: Final = TypeAdapter(object)
+LAST_GOOD_CONFIG_DIR_ENV: Final = "LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR"
+LAST_GOOD_CONFIG_KEY_ENV: Final = "LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY"
+_SAVED_CONFIG_FILE: Final = re.compile(r"config-\d{20}\.yaml")
 
 
 class _ConfigBucketAWS(BaseAWSLLM):
@@ -203,6 +221,276 @@ async def get_config_from_bucket(
         return None
 
     return await resolve_bucket_includes(config=config, object_key=object_key, fetch=fetch)
+
+
+def _remove_directory_created_by(creator_pid: int, directory: str) -> None:
+    if os.getpid() == creator_pid:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+@dataclass(frozen=True, slots=True)
+class FipsBootKey:
+    salt_key: str
+    boot_key: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class LastGoodBucketConfigStore:
+    directory: str
+    cipher: Fernet | FipsBootKey
+
+
+_FIPS_KEY_LABEL: Final = b"litellm-last-good-bucket-config:aes-256-gcm:"
+
+
+def _cipher(boot_key: str) -> Fernet | FipsBootKey:
+    if fips_build():
+        return FipsBootKey(salt_key=os.getenv(SALT_KEY_ENV_VAR) or "", boot_key=boot_key.encode())
+    return Fernet(boot_key)
+
+
+def _seal(cipher: Fernet | FipsBootKey, plaintext: bytes) -> bytes | None:
+    match cipher:
+        case Fernet():
+            return cipher.encrypt(plaintext)
+        case FipsBootKey(salt_key=salt_key, boot_key=boot_key):
+            return fips_seal_with_derived_key(salt_key, _FIPS_KEY_LABEL, boot_key, plaintext)
+
+
+def _open(cipher: Fernet | FipsBootKey, sealed: bytes) -> bytes:
+    match cipher:
+        case Fernet():
+            return cipher.decrypt(sealed)
+        case FipsBootKey(salt_key=salt_key, boot_key=boot_key):
+            return fips_open_with_derived_key(salt_key, _FIPS_KEY_LABEL, boot_key, sealed)
+
+
+@dataclass(frozen=True, slots=True)
+class RunningBucketConfig:
+    config: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class FreshBucketConfig:
+    config: Mapping[str, object]
+    read_started_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class FallbackBucketConfig:
+    config: Mapping[str, object]
+
+
+def export_last_good_bucket_config_store(
+    environ: MutableMapping[str, str],  # mutable-ok: the store is exported to every worker started after this
+) -> LastGoodBucketConfigStore | None:
+    """
+    Each boot gets a new directory, removed when the process that created it exits, and a new encryption key that
+    only lives in the environment of this process and its workers, so a cold boot never starts from a config an
+    earlier instance left behind and a copy left on disk by a killed instance cannot be read.
+    """
+    if environ.get("LITELLM_CONFIG_BUCKET_NAME") is None:
+        return None
+    try:
+        directory: Final = tempfile.mkdtemp(prefix="litellm_bucket_config_")
+    except OSError as e:
+        verbose_proxy_logger.warning(
+            "Could not create a directory for the last good bucket config, so a worker restarted while the bucket "
+            "is unreadable will fail to start: %s",
+            e,
+        )
+        return None
+    atexit.register(_remove_directory_created_by, os.getpid(), directory)
+    key: Final = base64.urlsafe_b64encode(ssl.RAND_bytes(32)).decode()
+    environ[LAST_GOOD_CONFIG_DIR_ENV] = directory  # rebind-ok: exported to every worker started after this
+    environ[LAST_GOOD_CONFIG_KEY_ENV] = key  # rebind-ok: exported to every worker started after this
+    return LastGoodBucketConfigStore(directory=directory, cipher=_cipher(key))
+
+
+def last_good_bucket_config_store(environ: Mapping[str, str]) -> LastGoodBucketConfigStore | None:
+    directory: Final = environ.get(LAST_GOOD_CONFIG_DIR_ENV)
+    key: Final = environ.get(LAST_GOOD_CONFIG_KEY_ENV)
+    if directory is None or key is None:
+        return None
+    try:
+        return LastGoodBucketConfigStore(directory=directory, cipher=_cipher(key))
+    except ValueError as e:
+        verbose_proxy_logger.warning("Ignoring the last good bucket config, its key is not usable: %s", e)
+        return None
+
+
+def _write_encrypted(store: LastGoodBucketConfigStore, file_name: str, plaintext: bytes) -> None:
+    try:
+        sealed: Final = _seal(store.cipher, plaintext)
+    except ValueError as e:
+        verbose_proxy_logger.warning("Could not encrypt %s for %s: %s", file_name, store.directory, e)
+        return
+    if sealed is None:
+        verbose_proxy_logger.warning("Could not encrypt %s for %s with the FIPS provider", file_name, store.directory)
+        return
+    try:
+        descriptor, temporary_path = tempfile.mkstemp(dir=store.directory, suffix=".tmp")
+    except OSError as e:
+        verbose_proxy_logger.warning("Could not save %s in %s: %s", file_name, store.directory, e)
+        return
+    try:
+        with os.fdopen(descriptor, "wb") as temporary_file:
+            temporary_file.write(sealed)
+        os.replace(temporary_path, os.path.join(store.directory, file_name))
+    except OSError as e:
+        verbose_proxy_logger.warning("Could not save %s in %s: %s", file_name, store.directory, e)
+        with contextlib.suppress(OSError):
+            os.unlink(temporary_path)
+
+
+def _read_encrypted(store: LastGoodBucketConfigStore, file_name: str) -> bytes | None:
+    try:
+        with open(os.path.join(store.directory, file_name), "rb") as saved_file:
+            encrypted: Final = saved_file.read()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        verbose_proxy_logger.warning("Could not read %s in %s: %s", file_name, store.directory, e)
+        return None
+    try:
+        return _open(store.cipher, encrypted)
+    except (InvalidToken, InvalidTag, ValueError):
+        verbose_proxy_logger.warning("Could not decrypt %s in %s", file_name, store.directory)
+        return None
+
+
+def _saved_config_files(store: LastGoodBucketConfigStore) -> tuple[str, ...]:
+    try:
+        names: Final = os.listdir(store.directory)
+    except OSError as e:
+        verbose_proxy_logger.warning("Could not list the saved bucket configs in %s: %s", store.directory, e)
+        return ()
+    return tuple(sorted((name for name in names if _SAVED_CONFIG_FILE.fullmatch(name)), reverse=True))
+
+
+def save_last_good_bucket_config(store: LastGoodBucketConfigStore, read: FreshBucketConfig) -> None:
+    try:
+        dumped: Final = yaml.safe_dump(dict(read.config), sort_keys=False).encode()
+    except yaml.YAMLError as e:
+        verbose_proxy_logger.warning("Could not save the last good bucket config in %s: %s", store.directory, e)
+        return
+    _write_encrypted(store, f"config-{read.read_started_ns:020d}.yaml", dumped)
+    for older in _saved_config_files(store)[1:]:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(store.directory, older))
+
+
+def save_synced_bucket_config(
+    store: LastGoodBucketConfigStore | None, running: RunningBucketConfig, synced: FreshBucketConfig
+) -> None:
+    if store is None:
+        return
+    if repr(dict(synced.config)) != repr(dict(running.config)):
+        save_last_good_bucket_config(store, synced)
+
+
+def _newest_saved_config(store: LastGoodBucketConfigStore, attempts_left: int = 3) -> bytes | None:
+    saved_files: Final = _saved_config_files(store)
+    if not saved_files:
+        return None
+    decrypted: Final = _read_encrypted(store, saved_files[0])
+    if decrypted is not None or attempts_left <= 1 or os.path.exists(os.path.join(store.directory, saved_files[0])):
+        return decrypted
+    return _newest_saved_config(store, attempts_left - 1)
+
+
+def _saved_last_good_config(store: LastGoodBucketConfigStore) -> Mapping[str, object] | None:
+    decrypted: Final = _newest_saved_config(store)
+    if decrypted is None:
+        return None
+    try:
+        return _BUCKET_CONFIG_ADAPTER.validate_python(yaml.safe_load(decrypted))
+    except (yaml.YAMLError, ValidationError) as e:
+        verbose_proxy_logger.warning("Could not read the last good bucket config in %s: %r", store.directory, e)
+        return None
+
+
+def _remote_module_file(remote_url: str) -> str:
+    return f"module_{hashlib.sha256(remote_url.encode()).hexdigest()}.py"
+
+
+def save_last_good_remote_module(store: LastGoodBucketConfigStore, remote_url: str, source: bytes) -> None:
+    _write_encrypted(store, _remote_module_file(remote_url), source)
+
+
+def last_good_remote_module(store: LastGoodBucketConfigStore, remote_url: str) -> bytes | None:
+    source: Final = _read_encrypted(store, _remote_module_file(remote_url))
+    if source is not None:
+        verbose_proxy_logger.error(
+            "Could not download %s, so this worker loads the copy this proxy instance saved the last time it loaded it.",
+            remote_url,
+        )
+    return source
+
+
+def _last_good_config_after_failed_read(
+    *,
+    last_good: LastGoodBucketConfigStore | RunningBucketConfig | None,
+    bucket_name: str,
+    object_key: str,
+    reason: str,
+) -> FallbackBucketConfig | None:
+    match last_good:
+        case None:
+            return None
+        case RunningBucketConfig(config=running):
+            verbose_proxy_logger.warning(
+                "Could not load config object %s from bucket %s (%s), so this worker keeps the config it is running.",
+                object_key,
+                bucket_name,
+                reason,
+            )
+            return FallbackBucketConfig(running)
+        case LastGoodBucketConfigStore():
+            saved: Final = _saved_last_good_config(last_good)
+            if saved is None:
+                return None
+            verbose_proxy_logger.error(
+                "Could not load config object %s from bucket %s (%s), so this worker starts with the last config "
+                "this proxy instance loaded from it.",
+                object_key,
+                bucket_name,
+                reason,
+            )
+            return FallbackBucketConfig(saved)
+        case _:
+            assert_never(last_good)
+
+
+async def get_config_from_bucket_or_last_good(
+    *,
+    bucket_type: str | None,
+    bucket_name: str,
+    object_key: str,
+    last_good: LastGoodBucketConfigStore | RunningBucketConfig | None,
+) -> FreshBucketConfig | FallbackBucketConfig | None:
+    read_started_ns: Final = time.time_ns()
+    try:
+        config: Final = await get_config_from_bucket(
+            bucket_type=bucket_type,
+            bucket_name=bucket_name,
+            object_key=object_key,
+        )
+    except (FileNotFoundError, ValueError) as e:
+        last_good_after_error: Final = _last_good_config_after_failed_read(
+            last_good=last_good, bucket_name=bucket_name, object_key=object_key, reason=str(e)
+        )
+        if last_good_after_error is None:
+            raise
+        return last_good_after_error
+    if config is None:
+        return _last_good_config_after_failed_read(
+            last_good=last_good,
+            bucket_name=bucket_name,
+            object_key=object_key,
+            reason="the object is missing, empty or unreadable, see the error above",
+        )
+    return FreshBucketConfig(config, read_started_ns)
 
 
 def download_python_file_from_s3(

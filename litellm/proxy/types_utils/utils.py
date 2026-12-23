@@ -4,9 +4,12 @@ import importlib.util
 import os
 from collections.abc import Callable
 from types import ModuleType
-from typing import Any, Final, Literal, get_type_hints
+from typing import TYPE_CHECKING, Any, Final, Literal, get_type_hints
 
 from typing_extensions import ReadOnly, TypedDict
+
+if TYPE_CHECKING:
+    from litellm.proxy.common_utils.load_config_utils import LastGoodBucketConfigStore
 
 
 class _AttributeView(TypedDict):
@@ -168,7 +171,13 @@ def _load_instance_from_remote_storage(remote_url: str, config_file_path: str | 
         else:  # gcs
             success = asyncio.run(_download_gcs_file_wrapper(bucket_name, object_key, local_file_path))
 
-        if not success:
+        from litellm.proxy.common_utils.load_config_utils import (
+            last_good_bucket_config_store,
+            save_last_good_remote_module,
+        )
+
+        last_good_store: Final = last_good_bucket_config_store(os.environ)
+        if not success and not _restore_last_good_remote_module(last_good_store, remote_url, local_file_path):
             raise ImportError(f"Failed to download {object_key} from {storage_type} bucket {bucket_name}")
 
         # Load the module from the downloaded file using the actual module name
@@ -183,6 +192,10 @@ def _load_instance_from_remote_storage(remote_url: str, config_file_path: str | 
         attribute: Final[_AttributeView] = {"value": getattr(module, instance_name)}
         instance: Final[object] = attribute["value"]
 
+        if success and last_good_store is not None:
+            with open(local_file_path, "rb") as downloaded_file:
+                save_last_good_remote_module(last_good_store, remote_url, downloaded_file.read())
+
         # Clean up the temporary file
         try:
             os.remove(local_file_path)
@@ -194,6 +207,19 @@ def _load_instance_from_remote_storage(remote_url: str, config_file_path: str | 
 
     except Exception as e:
         raise ImportError(f"Failed to load custom logger from {remote_url}: {e}") from e
+
+
+def _restore_last_good_remote_module(
+    store: "LastGoodBucketConfigStore | None", remote_url: str, local_file_path: str
+) -> bool:
+    from litellm.proxy.common_utils.load_config_utils import last_good_remote_module
+
+    source: Final = None if store is None else last_good_remote_module(store, remote_url)
+    if source is None:
+        return False
+    with open(local_file_path, "wb") as local_file:
+        local_file.write(source)
+    return True
 
 
 async def _download_gcs_file_wrapper(bucket_name: str, object_key: str, local_file_path: str) -> bool:

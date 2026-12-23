@@ -3,6 +3,8 @@ import os
 import tempfile
 import importlib.util
 from unittest.mock import patch, MagicMock
+
+from cryptography.fernet import Fernet
 from litellm.proxy.types_utils.utils import (
     get_instance_fn,
     _load_instance_from_remote_storage,
@@ -212,6 +214,62 @@ test_logger_instance = TestCustomLogger()
 
         with pytest.raises(ImportError, match="Failed to download"):
             get_instance_fn(test_url, config_file_path="/any/path")
+
+    @pytest.fixture
+    def last_good_store(self, temp_config_dir, monkeypatch):
+        monkeypatch.setenv("LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR", temp_config_dir)
+        monkeypatch.setenv("LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY", Fernet.generate_key().decode())
+
+    @staticmethod
+    def _serve_module(mock_s3_download, source):
+        def download(bucket_name, object_key, local_file_path):
+            if source is None:
+                return False
+            with open(local_file_path, "w") as f:
+                f.write(source)
+            return True
+
+        mock_s3_download.side_effect = download
+
+    @patch("litellm.proxy.common_utils.load_config_utils.download_python_file_from_s3")
+    def test_a_worker_restarted_during_a_bucket_outage_loads_the_module_its_instance_last_loaded(
+        self, mock_s3_download, sample_custom_logger_content, last_good_store
+    ):
+        test_url = "s3://test-bucket/test_custom_logger.test_logger_instance"
+        self._serve_module(mock_s3_download, sample_custom_logger_content)
+        get_instance_fn(test_url, config_file_path="/any/path")
+        self._serve_module(mock_s3_download, None)
+
+        instance = get_instance_fn(test_url, config_file_path="/any/path")
+
+        assert instance.initialized is True
+
+    @patch("litellm.proxy.common_utils.load_config_utils.download_python_file_from_s3")
+    def test_a_module_that_fails_to_import_does_not_replace_the_saved_module(
+        self, mock_s3_download, sample_custom_logger_content, last_good_store
+    ):
+        test_url = "s3://test-bucket/test_custom_logger.test_logger_instance"
+        self._serve_module(mock_s3_download, sample_custom_logger_content)
+        get_instance_fn(test_url, config_file_path="/any/path")
+        self._serve_module(mock_s3_download, "raise RuntimeError('broken upload')\n")
+        with pytest.raises(ImportError, match="broken upload"):
+            get_instance_fn(test_url, config_file_path="/any/path")
+        self._serve_module(mock_s3_download, None)
+
+        instance = get_instance_fn(test_url, config_file_path="/any/path")
+
+        assert instance.initialized is True
+
+    @patch("litellm.proxy.common_utils.load_config_utils.download_python_file_from_s3")
+    def test_a_module_this_instance_never_loaded_still_fails_during_a_bucket_outage(
+        self, mock_s3_download, sample_custom_logger_content, last_good_store
+    ):
+        self._serve_module(mock_s3_download, sample_custom_logger_content)
+        get_instance_fn("s3://test-bucket/test_custom_logger.test_logger_instance", config_file_path="/any/path")
+        self._serve_module(mock_s3_download, None)
+
+        with pytest.raises(ImportError, match="Failed to download"):
+            get_instance_fn("s3://test-bucket/other_logger.test_logger_instance", config_file_path="/any/path")
 
     @patch("litellm.proxy.common_utils.load_config_utils.download_python_file_from_s3")
     def test_file_cleanup(self, mock_s3_download, sample_custom_logger_content):

@@ -17,6 +17,7 @@ import os
 import re
 import ssl
 import sys
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 import respx
+from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
@@ -59,6 +61,7 @@ from litellm.proxy.proxy_server import (
     validate_deployment_complexity_router_placement,
     validate_deployment_max_agentic_loops,
 )
+from litellm.proxy.types_utils.utils import get_instance_fn
 from litellm.proxy.utils import evict_config_param
 from litellm.router_api import ApplyResult, RouterSettings
 from litellm.rust_bridge import _rust
@@ -1977,6 +1980,350 @@ async def test_ProxyConfig_get_config_from_a_bucket_merges_includes(monkeypatch)
 
     assert cfg["model_list"] == [{"model_name": "included-model"}]
     assert "include" not in cfg
+
+
+def _serve_bucket_config(monkeypatch, tmp_path, objects):
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.setattr(
+        "litellm.proxy.common_utils.load_config_utils.s3_object_reader",
+        lambda bucket_name: (lambda object_key: objects.get(object_key)),
+    )
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "litellm-configs")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "configs/config.yaml")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_TYPE", "s3")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR", str(tmp_path))
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY", Fernet.generate_key().decode())
+
+
+def _bucket_model(model_name):
+    return {"model_name": model_name, "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "<API_KEY>"}}
+
+
+async def _start_worker():
+    router, _model_list, _settings = await ProxyConfig().load_config(router=None, config_file_path="config.yaml")
+    return list(router.registry().names())
+
+
+async def _started_worker():
+    worker = ProxyConfig()
+    await worker.load_config(router=None, config_file_path="config.yaml")
+    return worker
+
+
+@pytest.mark.asyncio
+async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_its_instance_already_loaded(
+    monkeypatch, tmp_path
+):
+    objects = {
+        "configs/config.yaml": {"include": ["models.yaml"], "general_settings": {"master_key": MASTER_KEY}},
+        "configs/models.yaml": {"model_list": [_bucket_model("included-model")]},
+    }
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    first_worker = await _start_worker()
+    objects.clear()
+
+    restarted_worker = await _start_worker()
+
+    assert restarted_worker == first_worker == ["included-model"]
+
+
+@pytest.mark.asyncio
+async def test_a_bucket_config_cannot_move_the_copy_a_restarted_worker_starts_from(monkeypatch, tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    def bucket_config(model_name):
+        return {
+            "model_list": [_bucket_model(model_name)],
+            "environment_variables": {
+                "LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR": str(elsewhere),
+                "LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY": Fernet.generate_key().decode(),
+            },
+        }
+
+    objects = {"configs/config.yaml": bucket_config("first-model")}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    store_names = ("LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR", "LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY")
+    inherited_store = {name: os.environ[name] for name in store_names}
+    running_worker = await _started_worker()
+    objects["configs/config.yaml"] = bucket_config("synced-model")
+    await running_worker.get_config()
+    objects.clear()
+    for name, value in inherited_store.items():
+        monkeypatch.setenv(name, value)
+
+    assert await _start_worker() == ["synced-model"]
+
+
+@pytest.mark.asyncio
+async def test_environment_variables_saved_in_the_database_cannot_move_the_copy_a_restarted_worker_starts_from(
+    monkeypatch, tmp_path
+):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("first-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    store_names = ("LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR", "LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY")
+    inherited_store = {name: os.environ[name] for name in store_names}
+    running_worker = await _started_worker()
+    running_worker.decrypt_and_set_db_env_variables(
+        {
+            "LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR": str(elsewhere),
+            "LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY": Fernet.generate_key().decode(),
+        },
+        return_original_value=True,
+    )
+    objects["configs/config.yaml"] = {"model_list": [_bucket_model("synced-model")]}
+    await running_worker.get_config()
+    objects.clear()
+    for name, value in inherited_store.items():
+        monkeypatch.setenv(name, value)
+
+    assert await _start_worker() == ["synced-model"]
+
+
+@pytest.mark.parametrize("saved_name", [str.upper, str.lower], ids=["upper-case", "lower-case"])
+def test_environment_variables_saved_in_the_database_cannot_move_where_hosted_modules_are_saved(
+    monkeypatch, tmp_path, saved_name
+):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    store_names = ("LITELLM_CONFIG_BUCKET_LAST_GOOD_DIR", "LITELLM_CONFIG_BUCKET_LAST_GOOD_KEY")
+    monkeypatch.setenv(store_names[0], str(tmp_path))
+    monkeypatch.setenv(store_names[1], Fernet.generate_key().decode())
+    for name in store_names:
+        monkeypatch.delenv(name.lower(), raising=False)
+    inherited_store = {name: os.environ[name] for name in store_names}
+    ProxyConfig()._apply_db_environment_variables(
+        {saved_name(store_names[0]): str(elsewhere), saved_name(store_names[1]): Fernet.generate_key().decode()},
+        1,
+        dict(os.environ),
+        1,
+    )
+    hosted_module = {"source": "class Hook:\n    pass\n\n\nhook = Hook()\n"}
+
+    def download(bucket_name, object_key, local_file_path):
+        if hosted_module["source"] is None:
+            return False
+        Path(local_file_path).write_text(hosted_module["source"])
+        return True
+
+    monkeypatch.setattr("litellm.proxy.common_utils.load_config_utils.download_python_file_from_s3", download)
+    get_instance_fn("s3://litellm-configs/added_hook.hook", config_file_path="config.yaml")
+    hosted_module["source"] = None
+    for name, value in inherited_store.items():
+        monkeypatch.setenv(name, value)
+
+    restored = get_instance_fn("s3://litellm-configs/added_hook.hook", config_file_path="config.yaml")
+
+    assert type(restored).__name__ == "Hook"
+
+
+@pytest.mark.asyncio
+async def test_a_running_worker_reading_the_config_during_a_bucket_outage_still_fails(monkeypatch, tmp_path):
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("working-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    await _start_worker()
+    objects.clear()
+
+    with pytest.raises(Exception, match="Unable to load config from given source"):
+        await ProxyConfig().get_config()
+
+
+@pytest.mark.asyncio
+async def test_a_worker_restarted_during_a_bucket_outage_loads_the_credentials_saved_in_the_database(
+    monkeypatch, tmp_path
+):
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("working-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    await _start_worker()
+    objects.clear()
+    restarted_worker = await _started_worker()
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+
+    await restarted_worker.get_credentials(
+        prisma_client=_fake_prisma_with_encrypted_credential("openai-cred", "<API_KEY_FROM_DB>", MASTER_KEY)
+    )
+
+    assert CredentialAccessor.get_credential_values("openai-cred") == {"api_key": "<API_KEY_FROM_DB>"}
+
+
+@pytest.mark.asyncio
+async def test_a_worker_restarted_during_a_bucket_outage_registers_the_callbacks_saved_in_the_database(
+    monkeypatch, tmp_path
+):
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("working-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    await _start_worker()
+    objects.clear()
+    restarted_worker = await _started_worker()
+
+    async def get_config_param(_, param_name):
+        if param_name != "litellm_settings":
+            return None
+        return SimpleNamespace(param_name=param_name, param_value={"success_callback": ["db_success_callback"]})
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.get_config_param", get_config_param)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", restarted_worker)
+
+    await restarted_worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
+
+    assert "db_success_callback" in litellm.success_callback
+
+
+@pytest.mark.asyncio
+async def test_a_running_worker_keeps_the_bucket_config_it_last_synced_when_the_bucket_becomes_unreadable(
+    monkeypatch, tmp_path
+):
+    from litellm.proxy import proxy_server
+
+    def bucket_config(version):
+        return {
+            "model_list": [_bucket_model("working-model")],
+            "general_settings": {"config_version": version},
+            "litellm_settings": {"success_callback": [f"{version}_callback"]},
+        }
+
+    objects = {"configs/config.yaml": bucket_config("v1")}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    worker = await _started_worker()
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", worker)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.get_config_param", AsyncMock(return_value=None))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    objects["configs/config.yaml"] = bucket_config("v2")
+    await worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
+    objects.clear()
+
+    await worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
+
+    assert proxy_server.general_settings["config_version"] == "v2"
+    assert "v2_callback" in litellm.success_callback
+
+
+async def _database_sync(worker):
+    await worker._update_llm_router(new_models=[], proxy_logging_obj=MagicMock())
+
+
+async def _admin_ui_config_read(worker):
+    await worker.get_config()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "running_worker_read",
+    [pytest.param(_database_sync, id="database-sync"), pytest.param(_admin_ui_config_read, id="admin-ui-read")],
+)
+async def test_a_worker_restarted_during_a_bucket_outage_loads_the_config_a_running_worker_read_last(
+    monkeypatch, tmp_path, running_worker_read
+):
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("first-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    running_worker = await _started_worker()
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", running_worker)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.get_config_param", AsyncMock(return_value=None))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    objects["configs/config.yaml"] = {"model_list": [_bucket_model("synced-model")]}
+    await running_worker_read(running_worker)
+    await _database_sync(running_worker)
+    objects.clear()
+    await _database_sync(running_worker)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+
+    assert await _start_worker() == ["synced-model"]
+
+
+@pytest.mark.asyncio
+async def test_a_starting_worker_that_read_an_older_bucket_config_keeps_the_newer_one_a_running_worker_saved(
+    monkeypatch, tmp_path
+):
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("first-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    running_worker = await _started_worker()
+    read_started = threading.Event()
+    release_read = threading.Event()
+    blocked_reads = iter([True])
+
+    def read(object_key):
+        snapshot = objects.get(object_key)
+        if next(blocked_reads, False):
+            read_started.set()
+            release_read.wait(timeout=30)
+        return snapshot
+
+    monkeypatch.setattr("litellm.proxy.common_utils.load_config_utils.s3_object_reader", lambda bucket_name: read)
+    starting_worker = asyncio.create_task(_start_worker())
+    await asyncio.to_thread(read_started.wait, 30)
+    objects["configs/config.yaml"] = {"model_list": [_bucket_model("synced-model")]}
+    await _admin_ui_config_read(running_worker)
+    release_read.set()
+    assert await starting_worker == ["first-model"]
+    objects.clear()
+
+    assert await _start_worker() == ["synced-model"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("broken_upload", "startup_error"),
+    [
+        pytest.param(
+            {"litellm_settings": {"callbacks": ["no_such_module.handler"]}},
+            ImportError,
+            id="callback-cannot-be-imported",
+        ),
+        pytest.param(
+            {"general_settings": {"claude_code_gateway": {"auto_enroll": True}}},
+            ValidationError,
+            id="settings-fail-validation",
+        ),
+    ],
+)
+async def test_a_bucket_config_that_stops_a_worker_starting_does_not_replace_the_saved_config(
+    monkeypatch, tmp_path, broken_upload, startup_error
+):
+    objects = {"configs/config.yaml": {"model_list": [_bucket_model("working-model")]}}
+    _serve_bucket_config(monkeypatch, tmp_path, objects)
+    await _start_worker()
+    objects["configs/config.yaml"] = {"model_list": [_bucket_model("broken-upload")], **broken_upload}
+    with pytest.raises(startup_error):
+        await _start_worker()
+    objects.clear()
+
+    assert await _start_worker() == ["working-model"]
+
+
+@pytest.mark.asyncio
+async def test_a_cold_boot_during_a_bucket_outage_still_fails(monkeypatch, tmp_path):
+    _serve_bucket_config(monkeypatch, tmp_path, {})
+
+    with pytest.raises(Exception, match="Unable to load config from given source"):
+        await _start_worker()
+
+
+@pytest.mark.asyncio
+async def test_a_bucket_config_without_an_object_key_names_the_missing_variable(monkeypatch, tmp_path):
+    _serve_bucket_config(monkeypatch, tmp_path, {})
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
+
+    with pytest.raises(Exception, match="LITELLM_CONFIG_BUCKET_OBJECT_KEY must be set"):
+        await _start_worker()
 
 
 @pytest.mark.asyncio
@@ -4925,20 +5272,22 @@ def _stub_add_deployment_collaborators(
     monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
 
 
-def _encrypted_credential_row(credential_name: str, api_key: str) -> dict[str, object]:
+def _encrypted_credential_row(credential_name: str, api_key: str, master_key: str = "sk-master") -> dict[str, object]:
     from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 
     return {
         "credential_name": credential_name,
-        "credential_values": {"api_key": encrypt_value_helper(api_key, new_encryption_key="sk-master")},
+        "credential_values": {"api_key": encrypt_value_helper(api_key, new_encryption_key=master_key)},
         "credential_info": {"custom_llm_provider": "openai"},
     }
 
 
-def _fake_prisma_with_encrypted_credential(credential_name: str, api_key: str) -> MagicMock:
+def _fake_prisma_with_encrypted_credential(
+    credential_name: str, api_key: str, master_key: str = "sk-master"
+) -> MagicMock:
     fake_prisma = MagicMock()
     fake_prisma.db.litellm_credentialstable.find_many = AsyncMock(
-        return_value=[_encrypted_credential_row(credential_name, api_key)]
+        return_value=[_encrypted_credential_row(credential_name, api_key, master_key)]
     )
     return fake_prisma
 

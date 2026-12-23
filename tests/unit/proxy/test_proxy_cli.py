@@ -1130,6 +1130,69 @@ class TestProxyInitializationHelpers:
         assert exit_info.value.code == 0
         package_proxy_server.save_worker_config.assert_called_once()
 
+    @pytest.mark.parametrize(
+        ("server_args", "gets_a_store"),
+        [
+            (("--num_workers", "2"), True),
+            (("--run_gunicorn",), True),
+            ((), False),
+            (("--num_workers", "1"), False),
+            (("--run_hypercorn", "--num_workers", "4"), False),
+        ],
+    )
+    @patch("litellm.proxy.proxy_cli.start_query_engine_reaper")
+    @patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.init_hypercorn_server")
+    @patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.run_gunicorn_server")
+    @patch("uvicorn.run")
+    @patch("atexit.register")
+    @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
+    @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema", return_value=False)
+    def test_only_workers_a_supervisor_can_restart_inherit_a_last_good_store(
+        self,
+        mock_should_update,
+        mock_setup_db,
+        mock_atexit_register,
+        mock_uvicorn_run,
+        mock_run_gunicorn,
+        mock_init_hypercorn,
+        mock_start_reaper,
+        server_args: tuple[str, ...],
+        gets_a_store: bool,
+        tmp_path: Path,
+    ):
+        from litellm.proxy.common_utils.load_config_utils import last_good_bucket_config_store
+        from litellm.proxy.proxy_cli import run_server
+
+        mock_proxy_module = MagicMock(
+            app=MagicMock(),
+            ProxyConfig=MagicMock(),
+            KeyManagementSettings=MagicMock(),
+            save_worker_config=MagicMock(),
+        )
+        bucket_env: Final = {
+            **{k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL", "NUM_WORKERS")},
+            "LITELLM_CONFIG_BUCKET_NAME": "litellm-configs",
+            "LITELLM_CONFIG_BUCKET_OBJECT_KEY": "configs/config.yaml",
+        }
+        stores: Final = []
+        for server in (mock_uvicorn_run, mock_run_gunicorn, mock_init_hypercorn):
+            server.side_effect = lambda *args, **kwargs: stores.append(last_good_bucket_config_store(os.environ))
+        with (
+            patch.dict(os.environ, bucket_env, clear=True),
+            patch.dict(
+                "sys.modules",
+                {"proxy_server": mock_proxy_module, "litellm.proxy.proxy_server": mock_proxy_module},
+            ),
+            patch("tempfile.tempdir", str(tmp_path)),
+        ):
+            result = CliRunner().invoke(run_server, ["--local", *server_args])
+
+        assert result.exit_code == 0, result.output
+        assert [store is not None and os.path.dirname(store.directory) == str(tmp_path) for store in stores] == [
+            gets_a_store
+        ]
+        assert len(list(tmp_path.iterdir())) == int(gets_a_store)
+
     @patch("uvicorn.run")
     @patch("atexit.register")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")

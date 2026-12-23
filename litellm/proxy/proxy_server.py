@@ -361,7 +361,7 @@ def generate_feedback_box():
 import contextlib
 from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import lru_cache, partial
+from functools import cached_property, lru_cache, partial
 
 import litellm
 import litellm._redis
@@ -646,7 +646,18 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
-from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
+from litellm.proxy.common_utils.load_config_utils import (
+    LAST_GOOD_CONFIG_DIR_ENV,
+    LAST_GOOD_CONFIG_KEY_ENV,
+    FallbackBucketConfig,
+    FreshBucketConfig,
+    LastGoodBucketConfigStore,
+    RunningBucketConfig,
+    get_config_from_bucket_or_last_good,
+    last_good_bucket_config_store,
+    save_last_good_bucket_config,
+    save_synced_bucket_config,
+)
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
@@ -5632,8 +5643,15 @@ class _EnvironmentVariablesConfigData(TypedDict):
 
 
 class _ConfigWithBaseline(dict[str, object]):
-    def __init__(self, config: Mapping[str, object], *, custom_guardrail_classes: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        config: Mapping[str, object],
+        *,
+        custom_guardrail_classes: tuple[str, ...] = (),
+        bucket_config: FreshBucketConfig | FallbackBucketConfig | None = None,
+    ) -> None:
         self.custom_guardrail_classes: Final = custom_guardrail_classes
+        self.bucket_config: Final = bucket_config
         super().__init__(config)
         self._baseline: Mapping[str, object] = MappingProxyType(
             {key: copy.deepcopy(value) for key, value in config.items()}
@@ -5928,6 +5946,26 @@ def _configured_db_callbacks(litellm_settings: Mapping[str, object], setting_key
     return tuple((setting_key, callback) for callback in callbacks if isinstance(callback, str))
 
 
+async def _get_config_from_config_bucket(
+    bucket_name: str, last_good: LastGoodBucketConfigStore | RunningBucketConfig | None
+) -> FreshBucketConfig | FallbackBucketConfig:
+    object_key: Final = os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
+    bucket_type: Final = os.environ.get("LITELLM_CONFIG_BUCKET_TYPE")
+    verbose_proxy_logger.debug("bucket_name: %s, object_key: %s", bucket_name, object_key)
+    if object_key is None:
+        raise Exception("LITELLM_CONFIG_BUCKET_OBJECT_KEY must be set to load the config from a bucket.")
+
+    bucket_config: Final = await get_config_from_bucket_or_last_good(
+        bucket_type=bucket_type,
+        bucket_name=bucket_name,
+        object_key=object_key,
+        last_good=last_good,
+    )
+    if bucket_config is None:
+        raise Exception("Unable to load config from given source.")
+    return bucket_config
+
+
 class ProxyConfig:
     """
     Abstraction class on top of config loading/updating logic. Gives us one place to control all config updating logic.
@@ -5938,6 +5976,7 @@ class ProxyConfig:
         self.skill_hub_refresh_tokens: object = None
         self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
         self.config: Mapping[str, object] = MappingProxyType({})
+        self._running_bucket_config: RunningBucketConfig | None = None
         self.exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: object = None
@@ -6600,7 +6639,12 @@ class ProxyConfig:
             llm_router.apply(ChangeSet(assign={"cache_responses": True}))
             verbose_proxy_logger.debug("Set router.cache_responses=True after initializing cache")
 
-    async def get_config(self, config_file_path: str | None = None) -> dict:
+    async def get_config(
+        self,
+        config_file_path: str | None = None,
+        *,
+        last_good_bucket_config: LastGoodBucketConfigStore | RunningBucketConfig | None = None,
+    ) -> dict:
         """
         Load config file
         Supports reading from:
@@ -6611,6 +6655,9 @@ class ProxyConfig:
 
         Args:
             config_file_path (str): path to the config file
+            last_good_bucket_config (LastGoodBucketConfigStore | RunningBucketConfig | None): the bucket config used
+                when the bucket cannot be read, either the last one this proxy instance loaded or the one this worker
+                is running. A running worker that reads a newer one saves it for workers started after it
         Returns:
             dict: config
 
@@ -6619,21 +6666,11 @@ class ProxyConfig:
         # Load existing config
 
         bucket_name: Final = os.environ.get("LITELLM_CONFIG_BUCKET_NAME")
-        if bucket_name is not None:
-            object_key: Final = os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
-            bucket_type: Final = os.environ.get("LITELLM_CONFIG_BUCKET_TYPE")
-            verbose_proxy_logger.debug("bucket_name: %s, object_key: %s", bucket_name, object_key)
-            if object_key is None:
-                raise Exception("LITELLM_CONFIG_BUCKET_OBJECT_KEY must be set to load the config from a bucket.")
-
-            config = await get_config_from_bucket(
-                bucket_type=bucket_type,
-                bucket_name=bucket_name,
-                object_key=object_key,
-            )
-
-            if config is None:
-                raise Exception("Unable to load config from given source.")
+        bucket_config: Final = (
+            None if bucket_name is None else await _get_config_from_config_bucket(bucket_name, last_good_bucket_config)
+        )
+        if bucket_config is not None:
+            config = dict(bucket_config.config)
         else:
             # default to file
 
@@ -6678,8 +6715,14 @@ class ProxyConfig:
         self._apply_resolved_runtime_settings(config)
 
         self.update_config_state(config=config)
+        if isinstance(bucket_config, FreshBucketConfig) and self._running_bucket_config is not None:
+            save_synced_bucket_config(self._last_good_bucket_config_store, self._running_bucket_config, bucket_config)
+        if bucket_config is not None:
+            self._running_bucket_config = RunningBucketConfig(bucket_config.config)
 
-        return _ConfigWithBaseline(config, custom_guardrail_classes=custom_guardrail_classes)
+        return _ConfigWithBaseline(
+            config, custom_guardrail_classes=custom_guardrail_classes, bucket_config=bucket_config
+        )
 
     def update_config_state(self, config: Mapping[str, object]) -> None:
         self.config = MappingProxyType({key: copy.deepcopy(value) for key, value in config.items()})
@@ -6760,7 +6803,8 @@ class ProxyConfig:
         return search_tools_parsed if search_tools_parsed else None
 
     # Environment variable keys that must not be overridden via config because
-    # they can alter process execution, library loading, or network routing.
+    # they can alter process execution, library loading, network routing, or
+    # where the proxy keeps its last good bucket config.
     _BLOCKED_ENV_KEYS: set[str] = {
         "PATH",
         "LD_PRELOAD",
@@ -6776,6 +6820,8 @@ class ProxyConfig:
         "LOGNAME",
         "NO_PROXY",
         "no_proxy",
+        LAST_GOOD_CONFIG_DIR_ENV,
+        LAST_GOOD_CONFIG_KEY_ENV,
     }
 
     def _load_environment_variables(self, config: dict):
@@ -6881,7 +6927,10 @@ class ProxyConfig:
             proxy_config_reload_interval_seconds, \
             config_passthrough_endpoints
 
-        config: Final[dict] = await self.get_config(config_file_path=config_file_path)
+        last_good_bucket_config: Final = self._last_good_bucket_config_store
+        config: Final[dict] = await self.get_config(
+            config_file_path=config_file_path, last_good_bucket_config=last_good_bucket_config
+        )
 
         self._warn_on_misplaced_jwt_keys(config=config)
 
@@ -7709,6 +7758,9 @@ class ProxyConfig:
         await self._init_non_llm_configs(config=config, config_file_path=config_file_path)
 
         _bind_general_settings_store(self.settings)
+        loaded_bucket_config: Final = config.bucket_config if isinstance(config, _ConfigWithBaseline) else None
+        if last_good_bucket_config is not None and isinstance(loaded_bucket_config, FreshBucketConfig):
+            save_last_good_bucket_config(last_good_bucket_config, loaded_bucket_config)
         return router, router.registry().deployments(), self.settings
 
     async def _init_non_llm_configs(self, config: dict, config_file_path: str | None = None):
@@ -7976,7 +8028,10 @@ class ProxyConfig:
 
         ## CONFIG MODELS ##
         try:
-            config: Final = await self.get_config(config_file_path=user_config_file_path)
+            config: Final = await self.get_config(
+                config_file_path=user_config_file_path,
+                last_good_bucket_config=self._running_bucket_config,
+            )
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Failed to load config in _delete_deployment: %s. "
@@ -8136,7 +8191,7 @@ class ProxyConfig:
         config_data: dict | None = None
         search_tools = None
         try:
-            config_data = await proxy_config.get_config()
+            config_data = await proxy_config.get_config(last_good_bucket_config=proxy_config._running_bucket_config)
             search_tools = self.parse_search_tools(config_data)
         except Exception as e:
             verbose_proxy_logger.warning(
@@ -8291,6 +8346,8 @@ class ProxyConfig:
         """
         decrypted_env_vars: Final = {}
         for k, v in environment_variables.items():
+            if isinstance(k, str) and k.upper() in (LAST_GOOD_CONFIG_DIR_ENV, LAST_GOOD_CONFIG_KEY_ENV):
+                continue
             if isinstance(k, str) and is_mcp_stdio_flag_key(k):
                 if not self._warned_db_mcp_stdio_flag_ignored:
                     verbose_proxy_logger.warning(
@@ -8886,6 +8943,10 @@ class ProxyConfig:
         if self._environment_before_db is None:
             self._environment_before_db = MappingProxyType(dict(os.environ))
         return self._environment_before_db
+
+    @cached_property
+    def _last_good_bucket_config_store(self) -> LastGoodBucketConfigStore | None:
+        return last_good_bucket_config_store(os.environ)
 
     def _apply_litellm_settings_db_values(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         self.litellm_settings.apply_db_row("litellm_settings", db_values)
@@ -10014,7 +10075,10 @@ class ProxyConfig:
         Delete any from litellm.credential_list that are not in the all-up list
         """
         ## CONFIG credentials ##
-        config: Final = await self.get_config(config_file_path=user_config_file_path)
+        config: Final = await self.get_config(
+            config_file_path=user_config_file_path,
+            last_good_bucket_config=self._running_bucket_config,
+        )
         credential_list: Final = self.load_credential_list(config=config)
 
         names_to_keep: Final = frozenset(cred.credential_name for cred in db_credentials + credential_list)
