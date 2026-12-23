@@ -8743,6 +8743,7 @@ def test_a_continued_chain_logs_its_spend_under_the_chain_session_with_request_c
     monkeypatch: pytest.MonkeyPatch, request_kwargs: Mapping[str, object], logged_metadata_key: str
 ):
     monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+    sent: Final = request_kwargs[logged_metadata_key].get(CALLER_SESSION_ID_METADATA_KEY, "")
     request: Final = _continued_chain_request(request_kwargs)
 
     assert request["litellm_trace_id"] == "chain-session"
@@ -8750,7 +8751,7 @@ def test_a_continued_chain_logs_its_spend_under_the_chain_session_with_request_c
     assert request[logged_metadata_key] == {
         **TypeAdapter(dict[str, object]).validate_python(request_kwargs[logged_metadata_key]),
         CALLER_SESSION_ID_METADATA_KEY: "chain-session",
-        SENT_SESSION_ID_METADATA_KEY: request_kwargs[logged_metadata_key].get(CALLER_SESSION_ID_METADATA_KEY, ""),
+        SENT_SESSION_ID_METADATA_KEY: sent,
     }
     assert request[logged_metadata_key] is request_kwargs[logged_metadata_key]
 

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TypeAlias
 
 from pydantic import TypeAdapter
 
-from litellm.constants import CALLER_SESSION_ID_METADATA_KEY
+from litellm.constants import SENT_SESSION_ID_METADATA_KEY
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     inherit_message_logging_privacy,
     initialize_standard_callback_dynamic_params,
@@ -23,7 +23,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     parent_session_kwargs,
     sanitized_forwardable_call_metadata,
 )
-from litellm.litellm_core_utils.provider_affinity import get_trace_header
+from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # legacy privacy owner accepts validated call details
 )
@@ -350,16 +350,6 @@ async def _generate_summary(
     )
 
 
-def _child_session_kwargs(payload: Mapping[str, object], parent_metadata: Mapping[str, object]) -> Mapping[str, str]:
-    session: Final = parent_session_kwargs(payload)
-    session_id: Final = session.get("litellm_session_id")
-    if session_id != get_trace_header(parent_metadata) or session_id == parent_metadata.get(
-        CALLER_SESSION_ID_METADATA_KEY
-    ):
-        return session
-    return MappingProxyType({key: value for key, value in session.items() if key != "litellm_session_id"})
-
-
 def _compactor_input(
     payload: Mapping[str, object],
     surface: Surface,
@@ -482,6 +472,7 @@ async def _compact_to_fit(
     metadata: Final = {
         **sanitized_forwardable_call_metadata(parent_metadata, "autorouter_compaction"),
         **minted_session_marker(parent_metadata),
+        SENT_SESSION_ID_METADATA_KEY: get_sent_session_id(payload) or "",
     }
     protocol: Final[CompactionProtocol] = "messages" if surface == "messages" else "chat"
     request: Final = MappingProxyType(
@@ -500,7 +491,7 @@ async def _compact_to_fit(
                     }
                 )
             ),
-            **_child_session_kwargs(payload, parent_metadata),
+            **parent_session_kwargs(payload),
         }
     )
     compactor, provider = await _compactor_model(ctx, state, request)
