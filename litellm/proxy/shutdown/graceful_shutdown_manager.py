@@ -27,7 +27,7 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from types import FrameType
-from typing import Final
+from typing import Final, Protocol
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.middleware.in_flight_requests_middleware import (
@@ -40,6 +40,10 @@ _DRAIN_POLL_INTERVAL: Final = 0.1
 _DRAIN_LOG_INTERVAL: Final = 5.0
 
 
+class MultiWorkerDrainCoordinator(Protocol):
+    async def request_and_wait(self, timeout: float) -> int: ...
+
+
 class GracefulShutdownManager:
     """
     Process-scoped singleton that tracks whether the worker is draining and
@@ -50,6 +54,7 @@ class GracefulShutdownManager:
     _shutdown_started_at: float | None = None
     _drain_performed: bool = False
     _sigterm_handler: Callable[[int, FrameType | None], None] | None = None
+    _multi_worker_coordinator: MultiWorkerDrainCoordinator | None = None
 
     @classmethod
     def is_shutting_down(cls) -> bool:
@@ -90,6 +95,18 @@ class GracefulShutdownManager:
             "graceful_shutdown_started in_flight_requests=%s",
             get_in_flight_requests(),
         )
+
+    @classmethod
+    def configure_multi_worker_drain(cls, coordinator: MultiWorkerDrainCoordinator) -> None:
+        cls._multi_worker_coordinator = coordinator
+
+    @classmethod
+    async def drain(cls, *, exclude_self: bool = False) -> int:
+        cls.start_shutdown()
+        coordinator: Final = cls._multi_worker_coordinator
+        if coordinator is None:
+            return await cls.wait_for_drain(exclude_self=exclude_self)
+        return await coordinator.request_and_wait(cls.remaining())
 
     @classmethod
     def remaining(cls, cap: float | None = None, *, clock: Callable[[], float] = time.monotonic) -> float:
@@ -212,3 +229,4 @@ class GracefulShutdownManager:
         cls._is_shutting_down = False
         cls._shutdown_started_at = None
         cls._drain_performed = False
+        cls._multi_worker_coordinator = None

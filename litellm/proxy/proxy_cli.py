@@ -821,11 +821,17 @@ class ProxyInitializationHelpers:
         from litellm.constants import GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS
         from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
         from litellm.proxy.shutdown.graceful_uvicorn_worker import build_graceful_shutdown_uvicorn_worker
+        from litellm.proxy.shutdown.gunicorn_multi_worker_drain import (
+            GracefulShutdownArbiter,
+            GunicornMultiWorkerDrain,
+        )
 
         if os.name == "nt":
             pass
         else:
             import gunicorn.app.base
+
+        multi_worker_drain: Final = GunicornMultiWorkerDrain.create()
 
         # Gunicorn Application Class
         class StandaloneApplication(gunicorn.app.base.BaseApplication):
@@ -880,6 +886,14 @@ class ProxyInitializationHelpers:
                 # gunicorn app function
                 return self.application
 
+            def run(self):
+                try:
+                    GracefulShutdownArbiter(self, multi_worker_drain).run()
+                except RuntimeError as error:
+                    print(f"\nError: {error}\n", file=sys.stderr)
+                    sys.stderr.flush()
+                    sys.exit(1)
+
         print_startup_message(
             f"\033[1;32mLiteLLM Proxy: Starting server on {host}:{port} with {num_workers} workers\033[0m\n"
         )
@@ -893,6 +907,7 @@ class ProxyInitializationHelpers:
                 recycle_workers=bool(max_requests_before_restart),
                 reset_pipelined_requests=reset_pipelined_requests,
                 log_pipelined_requests=log_pipelined_requests,
+                multi_worker_drain=multi_worker_drain,
             ),
             "graceful_timeout": math.ceil(graceful_shutdown_timeout) + GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS,
             "preload": True,  # Add the preload flag,
@@ -914,14 +929,20 @@ class ProxyInitializationHelpers:
             else:
                 gunicorn_options["max_requests_jitter"] = max_requests_before_restart_jitter
 
-        # Clean up prometheus .db files when a worker exits (prevents ghost gauge values)
-        if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
+        prometheus_multiproc_enabled: Final = bool(os.environ.get("PROMETHEUS_MULTIPROC_DIR"))
+        if prometheus_multiproc_enabled:
             from litellm.proxy.prometheus_cleanup import mark_worker_exit
 
-            def child_exit(server: object, worker):
+        class GunicornWorker(Protocol):
+            pid: int
+
+        def child_exit(_server: object, worker: GunicornWorker) -> None:
+            if multi_worker_drain.is_requested():
+                multi_worker_drain.complete(worker.pid, 0)
+            if prometheus_multiproc_enabled:
                 mark_worker_exit(worker.pid)
 
-            gunicorn_options["child_exit"] = child_exit
+        gunicorn_options["child_exit"] = child_exit
 
         if ssl_certfile_path is not None and ssl_keyfile_path is not None:
             print_startup_message(
@@ -936,7 +957,10 @@ class ProxyInitializationHelpers:
 
         reserve_process_for_forking("the gunicorn master")
         start_query_engine_reaper()
-        StandaloneApplication(app=app, options=gunicorn_options).run()  # Run gunicorn
+        try:
+            StandaloneApplication(app=app, options=gunicorn_options).run()  # Run gunicorn
+        finally:
+            multi_worker_drain.close()
 
     _run_gunicorn_server = run_gunicorn_server
 
