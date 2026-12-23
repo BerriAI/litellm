@@ -1513,7 +1513,7 @@ async def test_unbounded_health_sweep_keeps_few_probes_in_flight_while_they_make
     async def cpu_bound_probe(*args: object, **kwargs: object) -> dict[str, object]:
         in_flight[0] += 1
         in_flight_at_each_start.append(in_flight[0])
-        for _ in range(3):
+        for _ in range(30):
             loop_clock[0] += 0.05
             await asyncio.sleep(0)
         in_flight[0] -= 1

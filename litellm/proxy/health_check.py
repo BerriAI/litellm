@@ -721,45 +721,43 @@ _INITIAL_PROBE_WINDOW: Final = 8
 _MIN_PROBE_WINDOW: Final = 4
 
 
-async def _run_health_checks_within_loop_turn_budget(models: Sequence[Mapping[str, object]]) -> tuple[list[object], int]:
+async def _run_health_checks_within_loop_turn_budget(
+    probes: Iterable[Coroutine[object, object, object]],
+) -> tuple[Sequence[object], int]:
     """
     Run every probe with no fixed concurrency cap, but only add in-flight probes while one event loop turn stays
     under `_LOOP_TURN_BUDGET_SECONDS`. A slow turn halves the allowed in-flight count and a fast one raises it by
     one, so probes waiting on slow upstreams still overlap freely while CPU-bound bursts cannot starve the worker.
     """
     loop: Final = asyncio.get_running_loop()
-    results: Final[list[object]] = [None] * len(models)
-    index_by_task: Final[dict[asyncio.Task[object], int]] = {}
-    finished: Final[list[asyncio.Task[object]]] = []
-    remaining: Final = iter(enumerate(models))
-    window = _INITIAL_PROBE_WINDOW
-    peak_in_flight = 0
-    all_started = False
+    a_probe_settled: Final = asyncio.Event()
+    settled: Final[list[None]] = []  # mutable-ok: one entry per finished probe
+    tasks: Final[list[asyncio.Task[object]]] = []  # mutable-ok: grows as probes are started
 
-    while index_by_task or not all_started:
-        if not all_started and len(index_by_task) < window:
-            next_probe = next(remaining, None)
-            if next_probe is None:
-                all_started = True
-                continue
-            task = asyncio.create_task(_run_model_health_check(next_probe[1]))
-            task.add_done_callback(finished.append)
-            index_by_task[task] = next_probe[0]
-            peak_in_flight = max(peak_in_flight, len(index_by_task))
+    async def run_tracked(probe: Coroutine[object, object, object]) -> object:
+        try:
+            return await probe
+        finally:
+            settled.append(None)
+            a_probe_settled.set()
+
+    window = _INITIAL_PROBE_WINDOW  # rebind-ok: adapts to how long each loop turn takes
+    peak_in_flight = 0  # rebind-ok: running maximum
+    try:
+        for probe in probes:
+            while len(tasks) - len(settled) >= window:
+                a_probe_settled.clear()
+                await a_probe_settled.wait()
+            tasks.append(asyncio.create_task(run_tracked(probe)))
+            peak_in_flight = max(peak_in_flight, len(tasks) - len(settled))
             turn_started_at = loop.time()
             await asyncio.sleep(0)
             turn_was_fast = loop.time() - turn_started_at <= _LOOP_TURN_BUDGET_SECONDS
             window = window + 1 if turn_was_fast else max(_MIN_PROBE_WINDOW, window // 2)
-        else:
-            await asyncio.wait(index_by_task, return_when=asyncio.FIRST_COMPLETED)
-        while finished:
-            done_task = finished.pop()
-            index = index_by_task.pop(done_task)
-            try:
-                results[index] = done_task.result()
-            except Exception as e:
-                results[index] = e
-    return results, peak_in_flight
+        return await asyncio.gather(*tasks, return_exceptions=True), peak_in_flight
+    finally:
+        for task in tasks:
+            task.cancel()
 
 
 async def _run_health_checks_with_bounded_concurrency(models: list, concurrency_limit: int) -> tuple[list[object], int]:
@@ -819,13 +817,13 @@ async def _perform_health_check(
     cycle_id: Final = instrumentation_context.get("cycle_id", "unknown")
     source: Final = instrumentation_context.get("source", "unknown")
 
-    dispatch_mode = "unbounded"
-    peak_in_flight = 0
-    if isinstance(max_concurrency, int) and max_concurrency > 0:
-        dispatch_mode = "bounded"
-        results, peak_in_flight = await _run_health_checks_with_bounded_concurrency(model_list, max_concurrency)
-    else:
-        results, peak_in_flight = await _run_health_checks_within_loop_turn_budget(model_list)
+    concurrency_limit: Final = max_concurrency if isinstance(max_concurrency, int) and max_concurrency > 0 else None
+    dispatch_mode: Final = "unbounded" if concurrency_limit is None else "bounded"
+    results, peak_in_flight = await (
+        _run_health_checks_within_loop_turn_budget(_run_model_health_check(model) for model in model_list)
+        if concurrency_limit is None
+        else _run_health_checks_with_bounded_concurrency(model_list, concurrency_limit)
+    )
 
     if instrumentation_enabled:
         logger.debug(
