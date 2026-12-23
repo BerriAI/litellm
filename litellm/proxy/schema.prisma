@@ -2743,3 +2743,46 @@ model LiteLLM_ChatUIMessage {
 
   @@id([conversation_id, seq])
 }
+
+model LiteLLM_ResourceDiscoverySource {
+  source_id             String @id @client.Uuid
+  name                  String
+  credential_name       String
+  scope                 String
+  provider              String
+  resource_type         String
+  account               String?
+  project               String?
+  region                String?
+  project_number        String?
+  revision              BigInt @default(1)
+  inventory_revision    BigInt @default(0)
+  interval_seconds      Int
+  crashes               Int @default(0)
+  failures              Int @default(0)
+  state                 String @default("active")
+  due                   DateTime @client.Timestamptz(6)
+  retry_after           DateTime? @client.Timestamptz(6)
+  scan_id               String? @client.Uuid
+  expires               DateTime? @client.Timestamptz(6)
+  attempted             DateTime? @client.Timestamptz(6)
+  successful_finish     DateTime? @client.Timestamptz(6)
+  result                String?
+  error                 String?
+  inventory             LiteLLM_ResourceDiscoveryInventory[]
+}
+
+model LiteLLM_ResourceDiscoveryInventory {
+  source_id             String @client.Uuid
+  source                LiteLLM_ResourceDiscoverySource @relation(fields: [source_id], references: [source_id], onDelete: Restrict)
+  resource_type         String
+  external_id           String
+  name                  String
+  version               String?
+  first_seen            DateTime @client.Timestamptz(6)
+  last_seen             DateTime @client.Timestamptz(6)
+  missing_since         DateTime? @client.Timestamptz(6)
+
+  @@id([source_id, resource_type, external_id], map: "discovery_inventory_pk")
+  @@index([source_id, resource_type, missing_since], map: "discovery_missing")
+}
