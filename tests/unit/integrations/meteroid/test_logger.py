@@ -1,9 +1,10 @@
 import asyncio
+import atexit
 import json
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Iterator, Mapping
 
 import httpx
 import pytest
@@ -21,7 +22,12 @@ from litellm.litellm_core_utils.litellm_logging import build_custom_logger_compa
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy._types import ProxyException
 from litellm.integrations.meteroid.settings import resolve_settings
-from litellm.types.integrations.meteroid import CustomerSource, MeteroidInitParams
+from litellm.types.integrations.meteroid import (
+    SETTINGS_REFRESH_SECONDS,
+    CustomerSource,
+    MeteroidInitParams,
+    QueuedCall,
+)
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import ModelResponse, Usage
 from litellm.utils import register_custom_logger_for_event
@@ -54,7 +60,7 @@ class Meteroid:
         if status == 0:
             raise httpx.ConnectError("connection refused", request=request)
         if status != 200:
-            return httpx.Response(status, json={"code": "unavailable"})
+            return httpx.Response(status, json={"code": "unavailable", "request_id": f"req_{len(self.batches)}"})
         rejected: Final = [
             {"index": index, "message": f"Call {call['litellm_call_id']} names no customer Meteroid knows"}
             for index, call in enumerate(calls)
@@ -97,7 +103,9 @@ def _logger(
         http_client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=transport)),
         sync_http_client=HTTPHandler(client=httpx.Client(transport=transport)),
     )
-    return MeteroidLogger(params=configured, client=client, start_periodic_flush=False)
+    return MeteroidLogger(
+        params=configured, client=client, start_periodic_flush=False, register_at_exit=lambda _flush: None
+    )
 
 
 def _logged(
@@ -287,6 +295,46 @@ async def test_a_failure_part_way_resends_only_the_requests_not_taken():
     assert logger.log_queue == []
 
 
+async def test_calls_waiting_to_be_resent_keep_the_customer_sources_they_were_logged_with(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    meteroid: Final = Meteroid(statuses=(503,))
+    with time_machine.travel(1795000000.0, tick=False) as clock:
+        logger: Final = _logger(meteroid)
+        await _log(logger, "before-the-change")
+        await logger.flush_queue()
+        monkeypatch.setenv("METEROID_CUSTOMER_FROM", "end_user")
+        clock.shift(SETTINGS_REFRESH_SECONDS + 1)
+        await _log(logger, "after-the-change")
+        await logger.flush_queue()
+
+    sent: Final = {
+        call["litellm_call_id"]: batch.headers["meteroid-customer-from"]
+        for batch in meteroid.batches[1:]
+        for call in batch.calls
+    }
+    assert sent == {"before-the-change": "customer_org_alias,team_id", "after-the-change": "end_user"}
+    assert logger.log_queue == []
+
+
+async def test_meteroid_refusing_calls_for_a_while_is_one_warning_not_a_traceback_per_flush(
+    caplog: pytest.LogCaptureFixture,
+):
+    meteroid: Final = Meteroid(statuses=(403, 403, 403))
+    logger: Final = _logger(meteroid)
+    await _log(logger, "call-1")
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        for _ in range(4):
+            await logger.flush_queue()
+
+    warnings: Final = [record.getMessage() for record in caplog.records]
+    assert [message for message in warnings if "not taking calls now" in message] == [warnings[0]], warnings
+    assert warnings[-1] == "Meteroid: taking calls again"
+    assert all(record.exc_info is None for record in caplog.records)
+    assert meteroid.call_ids() == ("call-1",) * 4
+
+
 async def test_the_queue_drops_its_oldest_calls_beyond_its_cap():
     logger: Final = _logger(Meteroid(), batch_size=100)
     logger.max_queue_size = 2
@@ -294,7 +342,7 @@ async def test_the_queue_drops_its_oldest_calls_beyond_its_cap():
     for call in ("call-1", "call-2", "call-3"):
         await _log(logger, call)
 
-    assert [call["litellm_call_id"] for call in logger.log_queue] == ["call-2", "call-3"]
+    assert [call.usage["litellm_call_id"] for call in logger.log_queue] == ["call-2", "call-3"]
 
 
 async def test_a_queue_overflowing_during_a_flush_never_loses_the_batch_in_flight():
@@ -325,7 +373,7 @@ async def test_a_call_arriving_during_a_successful_flush_is_kept_for_the_next():
 
     await logger.flush_queue()
 
-    assert [call["litellm_call_id"] for call in logger.log_queue] == ["call-2"]
+    assert [call.usage["litellm_call_id"] for call in logger.log_queue] == ["call-2"]
 
 
 def _sync_logged(call_id: str) -> Mapping[str, object]:
@@ -363,6 +411,23 @@ def test_synchronous_calls_are_sent_in_batches_from_the_background():
 
     assert [len(batch.calls) for batch in meteroid.batches] == [2, 1]
     assert meteroid.call_ids() == ("call-1", "call-2", "call-3")
+
+
+def test_synchronous_calls_logged_with_other_customer_sources_go_in_their_own_requests():
+    meteroid: Final = Meteroid()
+    logger: Final = _logger(meteroid, batch_size=2, flush_interval=3600)
+    by_team: Final = QueuedCall({"litellm_call_id": "by-team", "metadata": {}}, ("team_id",))
+    by_end_user: Final = QueuedCall({"litellm_call_id": "by-end-user", "metadata": {}}, ("end_user",))
+
+    logger.sync_flusher.put((by_team, by_end_user))
+    logger.sync_flusher.drain()
+
+    sent: Final = {
+        call["litellm_call_id"]: batch.headers["meteroid-customer-from"]
+        for batch in meteroid.batches
+        for call in batch.calls
+    }
+    assert sent == {"by-team": "team_id", "by-end-user": "end_user"}
 
 
 def test_a_synchronous_sdk_call_sends_the_user_it_names():
@@ -408,7 +473,7 @@ def test_a_no_log_call_is_still_billed():
 
 
 @pytest.fixture
-def empty_callback_lists(monkeypatch: pytest.MonkeyPatch) -> None:
+def empty_callback_lists(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     from litellm.litellm_core_utils import litellm_logging
 
     for name in (
@@ -420,7 +485,14 @@ def empty_callback_lists(monkeypatch: pytest.MonkeyPatch) -> None:
         "_async_failure_callback",
     ):
         monkeypatch.setattr(litellm, name, [])
-    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    built: Final[list[object]] = []  # mutable-ok: LiteLLM's callback factory appends the loggers it builds
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", built)
+    yield
+    for logger in built:
+        if isinstance(logger, MeteroidLogger):
+            atexit.unregister(logger.flush_at_exit)
+            logger.sync_flusher.pending.clear()
+            logger.sync_flusher.drain()
 
 
 @pytest.mark.usefixtures("empty_callback_lists")

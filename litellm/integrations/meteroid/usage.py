@@ -7,6 +7,7 @@ beyond them) and names the customer, so LiteLLM and Meteroid's own generic-logge
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from functools import reduce
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -52,12 +53,14 @@ def _plain(value: object) -> object:
     return dump() if callable(dump) else value
 
 
+def _step(value: object, key: str) -> object:
+    mapping: Final = as_str_mapping(_plain(value))
+    return mapping.get(key) if mapping is not None else None
+
+
 def _at(value: object, *path: str) -> object:
     """The value at ``path``, ``None`` when a step of it is not a mapping."""
-    if not path:
-        return value
-    mapping: Final = as_str_mapping(_plain(value))
-    return _at(mapping.get(path[0]), *path[1:]) if mapping is not None else None
+    return reduce(_step, path, value)
 
 
 def decimal_text(value: object) -> str | None:

@@ -82,9 +82,28 @@ LoggedUsage: TypeAlias = Mapping[str, object]
 
 
 @dataclass(frozen=True, slots=True)
-class MeteroidIngestFailure:
-    """Why a batch was not taken, and whether sending it again could succeed."""
+class QueuedCall:
+    """A call's usage, with the sources Meteroid names its customer from as they were when it was logged: only
+    their identities were kept, so a call waiting to be sent again is never read by sources changed since."""
 
+    usage: LoggedUsage
+    customer_sources: tuple[CustomerSource, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class IngestBatch:
+    """One request: calls logged with the same customer sources."""
+
+    customer_sources: tuple[CustomerSource, ...]
+    calls: tuple[LoggedUsage, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MeteroidIngestFailure:
+    """Why a batch was not taken, and whether sending it again could succeed. ``reason`` stays the same while
+    the cause does: ``detail`` carries Meteroid's whole answer, a new request id each time."""
+
+    reason: str
     detail: str
     retryable: bool
 

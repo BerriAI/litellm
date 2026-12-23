@@ -2,8 +2,9 @@
 
 import asyncio
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime
+from itertools import groupby
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import quote
@@ -19,10 +20,13 @@ from litellm.types.integrations.meteroid import (
     RETRYABLE_INGEST_STATUS_CODES,
     AccessVerdict,
     BalanceCheck,
+    CustomerSource,
     FeatureCheck,
+    IngestBatch,
     LoggedUsage,
     MeteroidIngestFailure,
     MeteroidSettings,
+    QueuedCall,
 )
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
@@ -62,8 +66,41 @@ class _EntitlementCheck(LiteLLMBaseModel):
     retry_at: datetime | None = None
 
 
-class MeteroidIngestError(Exception):
-    """A batch Meteroid could not take now. It is sent again later: Meteroid bills each call once."""
+def _queued_sources(call: QueuedCall) -> tuple[CustomerSource, ...]:
+    return call.customer_sources
+
+
+def ingest_batches(queued: Sequence[QueuedCall], size: int) -> Iterator[IngestBatch]:
+    """The requests ``queued`` goes in, in order: at most ``size`` calls each, all logged with the same sources."""
+    for sources, run in groupby(queued, key=_queued_sources):
+        yield from _requests_of(sources, tuple(call.usage for call in run), size)
+
+
+def _requests_of(
+    sources: tuple[CustomerSource, ...], calls: tuple[LoggedUsage, ...], size: int
+) -> Iterator[IngestBatch]:
+    for start in range(0, len(calls), size):
+        yield IngestBatch(customer_sources=sources, calls=calls[start : start + size])
+
+
+class IngestOutage:
+    """Meteroid not taking calls now, such as with its AI module off, is warned about once and again only when
+    the reason changes, rather than on every flush while the calls wait."""
+
+    def __init__(self) -> None:
+        self.reported: str | None = None
+
+    def report(self, failure: MeteroidIngestFailure, waiting: int) -> None:
+        if failure.reason != self.reported:
+            verbose_logger.warning(
+                "Meteroid: not taking calls now, %s calls wait and are sent again, %s", waiting, failure.detail
+            )
+        self.reported = failure.reason
+
+    def clear(self) -> None:
+        if self.reported is not None:
+            verbose_logger.warning("Meteroid: taking calls again")
+        self.reported = None
 
 
 def ingest_body(calls: Sequence[LoggedUsage]) -> str:
@@ -75,6 +112,7 @@ def _ingest_outcome(response: httpx.Response) -> MeteroidIngestFailure | None:
     status: Final = response.status_code
     if response.is_error:
         return MeteroidIngestFailure(
+            reason=f"{status} {_problem_code(response) or ''}".rstrip(),
             detail=f"ingest returned {status}: {response.text}"[:500],
             retryable=status in RETRYABLE_INGEST_STATUS_CODES or status >= 500,
         )
@@ -111,15 +149,13 @@ class MeteroidClient:
             {"Authorization": f"Bearer {self.settings.api_key}", "Content-Type": "application/json"}
         )
 
-    @property
-    def ingest_headers(self) -> Mapping[str, str]:
+    def _ingest_headers(self, batch: IngestBatch) -> Mapping[str, str]:
         """Where Meteroid reads each call's customer, and the code of the token events."""
-        settings: Final = self.settings
         return MappingProxyType(
             {
                 **self.headers,
-                "Meteroid-Customer-From": ",".join(settings.customer_sources),
-                "Meteroid-Event-Code": settings.event_code,
+                "Meteroid-Customer-From": ",".join(batch.customer_sources),
+                "Meteroid-Event-Code": self.settings.event_code,
             }
         )
 
@@ -127,28 +163,32 @@ class MeteroidClient:
     def ingest_url(self) -> str:
         return f"{self.settings.api_base.rstrip('/')}{INGEST_PATH}"
 
-    async def ingest(self, calls: Sequence[LoggedUsage]) -> MeteroidIngestFailure | None:
+    async def ingest(self, batch: IngestBatch) -> MeteroidIngestFailure | None:
         try:
             response: Final = await self.http_client.client.post(
                 self.ingest_url,
-                content=ingest_body(calls),
-                headers=self.ingest_headers,
+                content=ingest_body(batch.calls),
+                headers=self._ingest_headers(batch),
                 timeout=INGEST_TIMEOUT_SECONDS,
             )
         except httpx.HTTPError as error:
-            return MeteroidIngestFailure(detail=f"ingest failed: {error!r}", retryable=True)
+            return MeteroidIngestFailure(
+                reason=type(error).__name__, detail=f"ingest failed: {error!r}", retryable=True
+            )
         return _ingest_outcome(response)
 
-    def ingest_sync(self, calls: Sequence[LoggedUsage]) -> MeteroidIngestFailure | None:
+    def ingest_sync(self, batch: IngestBatch) -> MeteroidIngestFailure | None:
         try:
             response: Final = self.sync_http_client.client.post(
                 self.ingest_url,
-                content=ingest_body(calls),
-                headers=self.ingest_headers,
+                content=ingest_body(batch.calls),
+                headers=self._ingest_headers(batch),
                 timeout=INGEST_TIMEOUT_SECONDS,
             )
         except httpx.HTTPError as error:
-            return MeteroidIngestFailure(detail=f"ingest failed: {error!r}", retryable=True)
+            return MeteroidIngestFailure(
+                reason=type(error).__name__, detail=f"ingest failed: {error!r}", retryable=True
+            )
         return _ingest_outcome(response)
 
     async def check_access(self, customer: str, check: BalanceCheck | FeatureCheck) -> AccessVerdict:

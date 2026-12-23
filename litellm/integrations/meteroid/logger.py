@@ -3,13 +3,14 @@
 import asyncio
 import atexit
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
+from itertools import accumulate
 from typing import TYPE_CHECKING, ClassVar, Final
 
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
-from litellm.integrations.meteroid.client import MeteroidClient, MeteroidIngestError
+from litellm.integrations.meteroid.client import IngestOutage, MeteroidClient, ingest_batches
 from litellm.integrations.meteroid.settings import configured_params, resolve_settings
 from litellm.integrations.meteroid.sync_flusher import SyncFlusher
 from litellm.integrations.meteroid.usage import customer_of, identities_before_call, usage_of
@@ -26,9 +27,9 @@ from litellm.types.integrations.meteroid import (
     BalanceCheck,
     CustomerSource,
     FeatureCheck,
-    LoggedUsage,
     MeteroidInitParams,
     MeteroidSettings,
+    QueuedCall,
 )
 
 if TYPE_CHECKING:
@@ -108,7 +109,6 @@ def _no_customer(sources: Sequence[CustomerSource]) -> Exception:
 
 
 class MeteroidLogger(CustomBatchLogger):
-    preserve_events_added_during_flush = True
     # Usage is billed, not merely logged: a `no-log` request is billed like any other.
     runs_on_no_log_requests: ClassVar[bool] = True
     # Added from the Admin UI, the callback is registered for success logging only: it still checks calls.
@@ -119,6 +119,7 @@ class MeteroidLogger(CustomBatchLogger):
         params: MeteroidInitParams | None = None,
         client: MeteroidClient | None = None,
         start_periodic_flush: bool = True,
+        register_at_exit: Callable[[Callable[[], None]], object] = atexit.register,
     ) -> None:
         self.params: Final = params if params is not None else configured_params()
         resolved: Final = resolve_settings(self.params)  # refuse to start without a key, not at the first flush
@@ -134,17 +135,18 @@ class MeteroidLogger(CustomBatchLogger):
             batch_size=resolved.batch_size,
             flush_interval=resolved.flush_interval,
         )
-        self.log_queue: list[LoggedUsage] = []  # mutable-ok: CustomBatchLogger drains it in place
+        self.log_queue: list[QueuedCall] = []  # mutable-ok: CustomBatchLogger drains it in place
         self.sync_flusher: Final = SyncFlusher(
             self.client.ingest_sync, resolved.batch_size, resolved.flush_interval, self.max_queue_size
         )
+        self.outage: Final = IngestOutage()
         self._in_flight: int = 0
         self._flushing: bool = False
         self._batch_flush_task: asyncio.Task[None] | None = None
         self._periodic_flush_task: asyncio.Task[None] | None = (
             self._start_periodic_flush_task() if start_periodic_flush else None
         )
-        atexit.register(self.flush_at_exit)
+        register_at_exit(self.flush_at_exit)
 
     @property
     def settings(self) -> MeteroidSettings:
@@ -175,7 +177,7 @@ class MeteroidLogger(CustomBatchLogger):
             return
         self._batch_flush_task = asyncio.get_running_loop().create_task(self.flush_queue(skip_if_flushing=True))
 
-    def _usage_of(self, kwargs: Mapping[str, object]) -> tuple[LoggedUsage, ...]:
+    def _usage_of(self, kwargs: Mapping[str, object]) -> tuple[QueuedCall, ...]:
         """The call's usage to send, none for a call LiteLLM answered from its own cache: the provider charged
         nothing. Meteroid names the customer, and says why when it bills nothing."""
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object"))
@@ -185,9 +187,10 @@ class MeteroidLogger(CustomBatchLogger):
         if not isinstance(logged_id, str) or not logged_id:
             verbose_logger.warning("Meteroid: a call without an id is not billed")
             return ()
-        return (usage_of(payload, logged_event_key(kwargs, logged_id), self.settings.customer_sources),)
+        sources: Final = self.settings.customer_sources
+        return (QueuedCall(usage_of(payload, logged_event_key(kwargs, logged_id), sources), sources),)
 
-    def _enqueue(self, calls: Sequence[LoggedUsage]) -> None:
+    def _enqueue(self, calls: Sequence[QueuedCall]) -> None:
         self.log_queue.extend(calls)
         overflow: Final = len(self.log_queue) - self.max_queue_size
         if overflow <= 0:
@@ -222,35 +225,47 @@ class MeteroidLogger(CustomBatchLogger):
             verbose_logger.exception("Meteroid: failed to queue a call's usage")
 
     async def flush_queue(self, skip_if_flushing: bool = False) -> None:
-        if skip_if_flushing and self._flushing:
+        """The base logger's flush logs a traceback each time a send fails. Meteroid refusing calls for a while,
+        as with its AI module off, is expected, so it is one warning here and the calls stay queued."""
+        if self.flush_lock is None or (skip_if_flushing and self._flushing):
             return
-        self._flushing = True
-        try:
-            await super().flush_queue()
-        finally:
-            self._flushing = False
-            self._in_flight = 0
+        async with self.flush_lock:
+            self._flushing = True
+            try:
+                await self.async_send_batch()
+            except Exception:  # noqa: BLE001  # a bug sending must not stop the periodic flush; calls stay queued
+                verbose_logger.exception("Meteroid: failed to send calls, they stay queued")
+            finally:
+                self._flushing = False
+                self._in_flight = 0
 
     async def async_send_batch(self) -> None:
-        """Sends the queue in requests of ``batch_size``. Raising keeps what is unsent for the next flush."""
+        """Sends the queue in requests of ``batch_size``. What Meteroid can't take now stays for the next flush."""
         pending: Final = tuple(self.log_queue)
         self._in_flight = len(pending)
-        for start in range(0, len(pending), self.batch_size):
-            chunk = pending[start : start + self.batch_size]
-            failure = await self.client.ingest(chunk)
+        del self.log_queue[: await self._send(pending)]
+        self.last_flush_time = time.time()
+
+    async def _send(self, pending: tuple[QueuedCall, ...]) -> int:
+        """How many of ``pending``, from the front, are done with: taken, or refused for good."""
+        batches: Final = tuple(ingest_batches(pending, self.batch_size))
+        for batch, start in zip(batches, accumulate((len(batch.calls) for batch in batches), initial=0)):
+            failure = await self.client.ingest(batch)
             if failure is None:
                 continue
             if failure.retryable:
-                del self.log_queue[:start]
-                self._in_flight = len(pending) - start
-                raise MeteroidIngestError(failure.detail)
-            verbose_logger.error("Meteroid: dropping %s calls, %s", len(chunk), failure.detail)
+                self.outage.report(failure, len(pending) - start)
+                return start
+            verbose_logger.error("Meteroid: dropping %s calls, %s", len(batch.calls), failure.detail)
+        self.outage.clear()
+        return len(pending)
 
     def flush_at_exit(self) -> None:
         self.sync_flusher.drain()
         pending: Final = tuple(self.log_queue)
-        for start in range(0, len(pending), self.batch_size):
-            failure = self.client.ingest_sync(pending[start : start + self.batch_size])
+        batches: Final = tuple(ingest_batches(pending, self.batch_size))
+        for batch, start in zip(batches, accumulate((len(batch.calls) for batch in batches), initial=0)):
+            failure = self.client.ingest_sync(batch)
             if failure is not None:
                 verbose_logger.error("Meteroid: %s calls lost at exit, %s", len(pending) - start, failure.detail)
                 return
