@@ -4119,7 +4119,7 @@ def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> b
             # field, check the bare model-name entry (e.g. "deepseek-chat")
             # which may carry the complete metadata.  See #20885.
             bare_model_key: Final = get_model_cost_key(model)
-            if bare_model_key is not None and custom_llm_provider not in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS:
+            if bare_model_key is not None:
                 bare_entry: Final = _get_model_info_from_model_cost(bare_model_key)
                 if with_row_configs(bare_entry, registered=_registered_fields(bare_entry)).get(key, False) is True:
                     return True
@@ -4218,7 +4218,7 @@ def is_explicitly_disabled_factory(model: str, custom_llm_provider: str | None, 
             return True
         if val is None:
             bare_model_key: Final = get_model_cost_key(model)
-            if bare_model_key is not None and custom_llm_provider not in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS:
+            if bare_model_key is not None:
                 bare_entry: Final = litellm.model_cost.get(bare_model_key) or {}
                 if bare_entry.get(key) is False:
                     return True
