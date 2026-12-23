@@ -414,6 +414,7 @@ export type CallMCPToolResponse = {
 // Props for the main component
 export interface MCPToolsViewerProps {
   serverId: string;
+  managesServers?: boolean;
   accessToken: string | null;
   auth_type?: string | null;
   /** Backend OAuth2 grant; `client_credentials` marks an M2M server. */
@@ -594,9 +595,11 @@ export interface DiscoverableMCPServer {
   self_hosted?: boolean;
   one_click?: boolean;
   oauth_client?: {
-    vendor?: string;
+    vendor: string;
+    vendor_name: string;
     setup_url: string;
     scopes: string[];
+    callback_pattern?: string;
     token_endpoint_auth_method?: string;
   };
   command?: string | null;
@@ -605,6 +608,7 @@ export interface DiscoverableMCPServer {
 }
 
 export interface DiscoverMCPServersResponse {
+  oauth_callback_url?: string;
   proxy_base_url_configured?: boolean;
   servers: DiscoverableMCPServer[];
   categories: string[];

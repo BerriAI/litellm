@@ -2279,6 +2279,20 @@ def _extract_model_from_first_ws_event(first_event: object) -> str | None:
     return (nested.get("model") if isinstance(nested, dict) else None) or first_event.get("model")
 
 
+def _is_response_create(first_message: str) -> bool:
+    first_event: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(first_message)))
+    return first_event is not None and first_event.get("type") == "response.create"
+
+
+async def _release_admission_budget_hold(user_api_key_dict: UserAPIKeyAuth) -> None:
+    """A socket that opens with a buffer event starts no turn, so nothing would settle the budget its admission
+    reserved until it closes. Every turn it runs later charges its cost directly, like the turns after the first."""
+    from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
+
+    await release_or_invalidate_budget_reservation(user_api_key_dict.budget_reservation)
+    user_api_key_dict.budget_reservation = None  # rebind-ok: the released hold must not reach the turn's metadata
+
+
 def _none_unless(*kinds: type[object]) -> BeforeValidator:
     def keep(value: object) -> object:
         return value if isinstance(value, kinds) else None
@@ -2956,6 +2970,8 @@ async def _responses_websocket_session(
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
             )
+        if not _is_response_create(first_message):
+            await _release_admission_budget_hold(user_api_key_dict)
         (
             data,
             litellm_logging_obj,

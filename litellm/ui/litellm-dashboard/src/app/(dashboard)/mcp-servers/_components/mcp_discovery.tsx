@@ -39,6 +39,7 @@ interface MCPDiscoveryProps {
   existing: MCPServer[];
   accessGroups: string[];
   onInstalled: () => Promise<{ data?: MCPServer[] } | undefined>;
+  onAddClient: (client: NonNullable<DiscoverableMCPServer["oauth_client"]>) => void;
 }
 
 const INITIAL_COLORS = [
@@ -105,6 +106,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   existing,
   accessGroups,
   onInstalled,
+  onAddClient,
 }) => {
   const { t } = useTranslation();
   const categoryLabel = (category: string) => {
@@ -261,6 +263,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
               categoryLabel={categoryLabel}
               onInstalled={onInstalled}
               onOpenForm={onSelectServer}
+              onAddClient={onAddClient}
             />
           )}
 

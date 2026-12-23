@@ -658,8 +658,16 @@ _FINISH_REASON_MAP: Final[Mapping[str, OpenAIChatCompletionFinishReason]] = {
 }
 
 
-def map_finish_reason(finish_reason: str) -> OpenAIChatCompletionFinishReason:
-    mapped: Final = _FINISH_REASON_MAP.get(finish_reason)
+def finish_reason_cuts_generation_short(finish_reason: object) -> bool:
+    return (
+        not isinstance(finish_reason, str)
+        or finish_reason not in _FINISH_REASON_MAP
+        or finish_reason == "network_error"
+    )
+
+
+def map_finish_reason(finish_reason: object) -> OpenAIChatCompletionFinishReason:
+    mapped: Final = _FINISH_REASON_MAP.get(finish_reason) if isinstance(finish_reason, str) else None
     if mapped is None:
         verbose_logger.warning("Unmapped finish_reason '%s', defaulting to 'stop'", finish_reason)
         return "stop"
