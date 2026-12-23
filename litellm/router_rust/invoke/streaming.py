@@ -2451,9 +2451,10 @@ async def _anthropic_yield_recovered(
 
 
 def _provider_stream(source: object) -> object:
-    if isinstance(source, FallbackAwareAnthropicMessagesStream):
-        return _provider_stream(source._source_iterator)  # pyright: ignore[reportPrivateUsage]  # the stream it wraps
-    return source
+    stream = source  # rebind-ok: steps through each fallback wrapper to the stream it wraps
+    while isinstance(stream, FallbackAwareAnthropicMessagesStream):
+        stream = stream._source_iterator  # pyright: ignore[reportPrivateUsage]  # the stream it wraps
+    return stream
 
 
 def _raise_a_held_error_frame(frame: bytes, source: object, model: str) -> None:
