@@ -97,6 +97,13 @@ def test_the_cloud_tag_resolves_to_the_same_ollama_model(provider: str, model: s
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("model", FLAT_RATE_MODELS + OFF_PEAK_MODELS)
+def test_the_cloud_tag_is_still_sent_to_ollama(provider: str, model: str):
+    assert litellm.get_llm_provider(model=f"{provider}/{model}:cloud")[0] == f"{model}:cloud"
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("model", FLAT_RATE_MODELS + OFF_PEAK_MODELS)
 def test_ollama_and_ollama_chat_agree_on_price_limits_and_capabilities(model: str):
     provider_specific: Final = {"key", "litellm_provider", "supported_openai_params"}

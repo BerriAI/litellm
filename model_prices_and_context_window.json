@@ -58341,6 +58341,7 @@
     },
     "ollama/deepseek-v4-pro": {
         "cache_read_input_token_cost": 4.4e-08,
+        "deprecation_date": "2027-01-07",
         "input_cost_per_token": 1.32e-06,
         "litellm_provider": "ollama",
         "max_input_tokens": 1048576,
@@ -58379,7 +58380,44 @@
         "supports_reasoning": true
     },
     "ollama/deepseek-v4-pro:cloud": {
-        "alias_of": "ollama/deepseek-v4-pro"
+        "cache_read_input_token_cost": 4.4e-08,
+        "deprecation_date": "2027-01-07",
+        "input_cost_per_token": 1.32e-06,
+        "litellm_provider": "ollama",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 2.2e-08,
+            "input_cost_per_token": 6.6e-07,
+            "output_cost_per_token": 1.98e-06,
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-12:00",
+                        "18:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        },
+        "output_cost_per_token": 3.96e-06,
+        "source": "https://ollama.com/library/deepseek-v4-pro",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true
     },
     "ollama/deepseek-v4.1-flash": {
         "cache_read_input_token_cost": 6e-09,
@@ -58422,7 +58460,44 @@
         "supports_vision": true
     },
     "ollama/deepseek-v4.1-flash:cloud": {
-        "alias_of": "ollama/deepseek-v4.1-flash"
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "ollama",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 3e-09,
+            "input_cost_per_token": 1.5e-07,
+            "output_cost_per_token": 6e-07,
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-12:00",
+                        "18:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        },
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://ollama.com/library/deepseek-v4.1-flash",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
     },
     "ollama/glm-5.3-flash": {
         "cache_read_input_token_cost": 3e-08,
@@ -58438,7 +58513,17 @@
         "supports_vision": true
     },
     "ollama/glm-5.3-flash:cloud": {
-        "alias_of": "ollama/glm-5.3-flash"
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "ollama",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 5e-07,
+        "source": "https://ollama.com/library/glm-5.3-flash",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
     },
     "ollama/glm-5.4": {
         "cache_read_input_token_cost": 2.6e-07,
@@ -58454,7 +58539,17 @@
         "supports_vision": true
     },
     "ollama/glm-5.4:cloud": {
-        "alias_of": "ollama/glm-5.4"
+        "cache_read_input_token_cost": 2.6e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "ollama",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://ollama.com/library/glm-5.4",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
     },
     "ollama/gpt-oss:120b-cloud": {
         "input_cost_per_token": 0.0,
@@ -58497,7 +58592,17 @@
         "supports_vision": true
     },
     "ollama/kimi-k3.1-pro:cloud": {
-        "alias_of": "ollama/kimi-k3.1-pro"
+        "cache_read_input_token_cost": 2e-07,
+        "input_cost_per_token": 2e-06,
+        "litellm_provider": "ollama",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1e-05,
+        "source": "https://ollama.com/library/kimi-k3.1-pro",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
     },
     "ollama/llama2": {
         "input_cost_per_token": 0.0,
@@ -58653,6 +58758,7 @@
     },
     "ollama_chat/deepseek-v4-pro": {
         "cache_read_input_token_cost": 4.4e-08,
+        "deprecation_date": "2027-01-07",
         "input_cost_per_token": 1.32e-06,
         "litellm_provider": "ollama_chat",
         "max_input_tokens": 1048576,
@@ -58691,7 +58797,44 @@
         "supports_reasoning": true
     },
     "ollama_chat/deepseek-v4-pro:cloud": {
-        "alias_of": "ollama_chat/deepseek-v4-pro"
+        "cache_read_input_token_cost": 4.4e-08,
+        "deprecation_date": "2027-01-07",
+        "input_cost_per_token": 1.32e-06,
+        "litellm_provider": "ollama_chat",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 2.2e-08,
+            "input_cost_per_token": 6.6e-07,
+            "output_cost_per_token": 1.98e-06,
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-12:00",
+                        "18:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        },
+        "output_cost_per_token": 3.96e-06,
+        "source": "https://ollama.com/library/deepseek-v4-pro",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true
     },
     "ollama_chat/deepseek-v4.1-flash": {
         "cache_read_input_token_cost": 6e-09,
@@ -58734,7 +58877,44 @@
         "supports_vision": true
     },
     "ollama_chat/deepseek-v4.1-flash:cloud": {
-        "alias_of": "ollama_chat/deepseek-v4.1-flash"
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "ollama_chat",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 3e-09,
+            "input_cost_per_token": 1.5e-07,
+            "output_cost_per_token": 6e-07,
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-12:00",
+                        "18:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        },
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://ollama.com/library/deepseek-v4.1-flash",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
     },
     "ollama_chat/glm-5.3-flash": {
         "cache_read_input_token_cost": 3e-08,
@@ -58750,7 +58930,17 @@
         "supports_vision": true
     },
     "ollama_chat/glm-5.3-flash:cloud": {
-        "alias_of": "ollama_chat/glm-5.3-flash"
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "ollama_chat",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 5e-07,
+        "source": "https://ollama.com/library/glm-5.3-flash",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
     },
     "ollama_chat/glm-5.4": {
         "cache_read_input_token_cost": 2.6e-07,
@@ -58766,7 +58956,17 @@
         "supports_vision": true
     },
     "ollama_chat/glm-5.4:cloud": {
-        "alias_of": "ollama_chat/glm-5.4"
+        "cache_read_input_token_cost": 2.6e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "ollama_chat",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://ollama.com/library/glm-5.4",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
     },
     "ollama_chat/kimi-k3.1-pro": {
         "cache_read_input_token_cost": 2e-07,
@@ -58782,7 +58982,17 @@
         "supports_vision": true
     },
     "ollama_chat/kimi-k3.1-pro:cloud": {
-        "alias_of": "ollama_chat/kimi-k3.1-pro"
+        "cache_read_input_token_cost": 2e-07,
+        "input_cost_per_token": 2e-06,
+        "litellm_provider": "ollama_chat",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1e-05,
+        "source": "https://ollama.com/library/kimi-k3.1-pro",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
     },
     "omni-moderation-2024-09-26": {
         "input_cost_per_token": 0.0,
