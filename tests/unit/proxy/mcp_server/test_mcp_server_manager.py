@@ -2976,14 +2976,16 @@ class TestMCPServerManager:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("settings", "expected"),
+        ("upstream_resource", "expected"),
         [
-            ({"resource": "https://api.example.com"}, "https://api.example.com"),
-            ({"upstream_resource": "auto"}, "https://up.example.com/mcp"),
-            ({"resource": "   "}, None),
+            ("https://api.example.com", "https://api.example.com"),
+            ("auto", "https://up.example.com/mcp"),
+            ("   ", None),
         ],
     )
-    async def test_token_exchange_resource_from_config(self, settings: MCPServerConfig, expected: str | None) -> None:
+    async def test_token_exchange_resource_from_config(
+        self, upstream_resource: str, expected: str | None
+    ) -> None:
         from litellm.proxy.mcp_server.outbound_credentials.adapter import to_server_spec
         from litellm.proxy.mcp_server.outbound_credentials.types import TokenExchangeConfig
 
@@ -2997,7 +2999,7 @@ class TestMCPServerManager:
                     "token_exchange_endpoint": "https://idp.example.com/token",
                     "client_id": "cid",
                     "client_secret": "csec",
-                    **settings,
+                    "upstream_resource": upstream_resource,
                 }
             }
         )

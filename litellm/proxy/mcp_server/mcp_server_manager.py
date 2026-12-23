@@ -525,7 +525,6 @@ class MCPServerConfig(TypedDict, total=False):
     audience: str
     subject_token_type: str
     upstream_resource: str
-    resource: ReadOnly[str]
     upstream_token_header: ReadOnly[str]
     id_jag_resource_token_endpoint: str
     id_jag_resource: str
@@ -3439,11 +3438,7 @@ class MCPServerManager:
                     "subject_token_type",
                     DEFAULT_SUBJECT_TOKEN_TYPE,
                 ),
-                upstream_resource=(
-                    server_config.get("resource", server_config.get("upstream_resource"))
-                    if auth_type == MCPAuth.oauth2_token_exchange
-                    else server_config.get("upstream_resource")
-                ),
+                upstream_resource=server_config.get("upstream_resource"),
                 upstream_token_header=server_config.get("upstream_token_header", None),
                 # ID-JAG fields
                 id_jag_resource_token_endpoint=server_config.get("id_jag_resource_token_endpoint", None),

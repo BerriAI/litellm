@@ -276,9 +276,8 @@ class MCPCredentials(TypedDict, total=False):
     """
     Optional RFC 8707 resource indicator for upstream OAuth and RFC 8693 token exchange.
     Omitted when unset. "auto" derives the canonical URI from the server URL.
-    For oauth2_token_exchange, config.yaml also accepts ``resource``, which takes precedence.
     Distinct from ``id_jag_resource``, which is the same parameter on the ID-JAG exchange, and from
-    ``audience``, which is the RFC 8693 token-exchange parameter.
+    ``audience``, which RFC 8693 allows alongside ``resource``.
     """
 
     upstream_token_header: str | None  # writable-ok: pydantic warns it cannot honour ReadOnly here
