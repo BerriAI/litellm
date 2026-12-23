@@ -4854,16 +4854,6 @@ _RESPONSES_BATCH_LINE_WITH_AN_S3_IMAGE: Final = json.dumps(
             id="null-model",
         ),
         pytest.param(
-            f"{_VALID_BATCH_LINE}\n{_batch_line_with_body('messages', 'hi')}\n".encode(),
-            "Batch input file line 2 could not be converted to a Bedrock batch record",
-            id="string-messages",
-        ),
-        pytest.param(
-            f"{_VALID_BATCH_LINE}\n{_batch_line(_CLAUDE_BODY_WITH_A_LIST_ROLE_BEFORE_A_SYSTEM_MESSAGE)}\n".encode(),
-            "Batch input file line 2 could not be converted to a Bedrock batch record",
-            id="claude-list-role-before-a-system-message",
-        ),
-        pytest.param(
             f"{_VALID_BATCH_LINE}\n{_CHAT_BATCH_LINE_WITH_AN_S3_IMAGE}\n".encode(),
             _BATCH_S3_MEDIA_REFUSAL,
             id="chat-s3-image",
@@ -4964,6 +4954,39 @@ async def test_create_file_keeps_the_unsupported_params_error_of_a_refused_row_a
 
 @pytest.mark.usefixtures(httpx_transport.__name__)
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unconvertible_line",
+    [
+        pytest.param(_batch_line_with_body("messages", "hi"), id="string-messages"),
+        pytest.param(_batch_line(_CLAUDE_BODY_WITH_A_LIST_ROLE_BEFORE_A_SYSTEM_MESSAGE), id="claude-list-role"),
+        pytest.param(
+            json.dumps(
+                {
+                    "custom_id": "req-2",
+                    "method": "POST",
+                    "url": "/v1/embeddings",
+                    "body": {"model": "bedrock/cohere.embed-english-v3", "input": "hi"},
+                }
+            ),
+            id="unsupported-embedding-model",
+        ),
+    ],
+)
+async def test_create_file_refuses_an_unconvertible_row_with_a_bad_request_error_naming_its_line(
+    respx_mock: respx.MockRouter, unconvertible_line: str
+) -> None:
+    put_route: Final = respx_mock.put(url__regex=r"https://s3\..+").respond(status_code=200)
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        await _create_batch_file(f"{_VALID_BATCH_LINE}\n{unconvertible_line}\n")
+
+    assert exc_info.value.status_code == 400
+    assert str(exc_info.value).startswith(_UNCONVERTIBLE_SECOND_LINE)
+    assert not put_route.called
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@pytest.mark.asyncio
 async def test_create_file_keeps_the_param_and_code_of_a_refused_responses_row(respx_mock: respx.MockRouter) -> None:
     put_route: Final = respx_mock.put(url__regex=r"https://s3\..+").respond(status_code=200)
     roleless_line: Final = json.dumps(
@@ -5011,7 +5034,7 @@ async def test_create_file_answers_a_failed_image_fetch_with_a_400_naming_the_li
     respx_mock.get(f"{scheme}://images.example.com/cat.png").mock(side_effect=[fetch_outcome] * 3)
     put_route: Final = respx_mock.put(url__regex=r"https://s3\..+").respond(status_code=200)
 
-    with pytest.raises(BedrockError) as exc_info:
+    with pytest.raises(litellm.BadRequestError) as exc_info:
         await _create_batch_file(f"{_VALID_BATCH_LINE}\n{_image_batch_line(model, f'{scheme}://{host}/cat.png')}\n")
 
     assert exc_info.value.status_code == 400

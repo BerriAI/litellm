@@ -395,6 +395,7 @@ class _BatchInputLine:
 _BATCH_RECORD_CONVERSION_ERRORS: Final = (
     AttributeError,
     LookupError,
+    NotImplementedError,
     TypeError,
     ValueError,
     AnthropicError,
@@ -403,19 +404,16 @@ _BATCH_RECORD_CONVERSION_ERRORS: Final = (
 )
 
 
-def _batch_line_message(line_number: int, problem: str) -> str:
-    return f"Batch input file line {line_number} {problem}"
-
-
 def _batch_line_error(line_number: int, problem: str) -> BedrockError:
-    return _client_error(_batch_line_message(line_number, problem))
+    return _client_error(f"Batch input file line {line_number} {problem}")
 
 
 _ERROR_NAME_PREFIXES: Final = re.compile(r"^(?:litellm\.\w+: )+")
 
 
-def _unconvertible_line_problem(error: Exception) -> str:
-    return f"could not be converted to a Bedrock batch record: {_ERROR_NAME_PREFIXES.sub('', str(error))}"
+def _unconvertible_line_message(line_number: int, error: Exception) -> str:
+    reason: Final = _ERROR_NAME_PREFIXES.sub("", str(error))
+    return f"Batch input file line {line_number} could not be converted to a Bedrock batch record: {reason}"
 
 
 class _S3MediaInBatchRecord(ValueError):
@@ -1340,10 +1338,12 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         except _S3MediaInBatchRecord as e:
             raise _batch_line_error(batch_input_line.line_number, str(e)) from e
         except BadRequestError as e:
-            e.message = _batch_line_message(batch_input_line.line_number, _unconvertible_line_problem(e))
+            e.message = _unconvertible_line_message(batch_input_line.line_number, e)
             raise
         except _BATCH_RECORD_CONVERSION_ERRORS as e:
-            raise _batch_line_error(batch_input_line.line_number, _unconvertible_line_problem(e)) from e
+            refusal: Final = BadRequestError(message=str(e), model=target_model, llm_provider="bedrock")
+            refusal.message = _unconvertible_line_message(batch_input_line.line_number, e)
+            raise refusal from e
 
     def _transform_openai_batch_record(
         self,
