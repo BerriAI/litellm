@@ -42,8 +42,9 @@ WITH effective AS (
         rpm_limit = EXCLUDED.rpm_limit, tpd_limit = EXCLUDED.tpd_limit,
         model_max_budget = EXCLUDED.model_max_budget, budget_duration = EXCLUDED.budget_duration,
         updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by
-    WHERE stored.created_by = EXCLUDED.created_by AND (stored.max_budget, stored.soft_budget, stored.max_parallel_requests, stored.tpm_limit, stored.rpm_limit,
-        stored.tpd_limit, stored.model_max_budget, stored.budget_duration)
+    WHERE stored.created_by = EXCLUDED.created_by
+        AND (stored.max_budget, stored.soft_budget, stored.max_parallel_requests, stored.tpm_limit,
+        stored.rpm_limit, stored.tpd_limit, stored.model_max_budget, stored.budget_duration)
         IS DISTINCT FROM (EXCLUDED.max_budget, EXCLUDED.soft_budget, EXCLUDED.max_parallel_requests,
         EXCLUDED.tpm_limit, EXCLUDED.rpm_limit, EXCLUDED.tpd_limit, EXCLUDED.model_max_budget,
         EXCLUDED.budget_duration)
