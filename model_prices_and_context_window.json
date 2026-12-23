@@ -58377,7 +58377,9 @@
         "source": "https://ollama.com/library/deepseek-v4-pro",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
-        "supports_reasoning": true
+        "supports_reasoning": true,
+        "supports_response_schema": false,
+        "supports_tool_choice": false
     },
     "ollama/deepseek-v4-pro:cloud": {
         "cache_read_input_token_cost": 4.4e-08,
@@ -58417,7 +58419,9 @@
         "source": "https://ollama.com/library/deepseek-v4-pro",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
-        "supports_reasoning": true
+        "supports_reasoning": true,
+        "supports_response_schema": false,
+        "supports_tool_choice": false
     },
     "ollama/deepseek-v4.1-flash": {
         "cache_read_input_token_cost": 6e-09,
@@ -58530,6 +58534,7 @@
         "input_cost_per_token": 1.4e-06,
         "litellm_provider": "ollama",
         "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 4.4e-06,
         "source": "https://ollama.com/library/glm-5.4",
@@ -58543,6 +58548,7 @@
         "input_cost_per_token": 1.4e-06,
         "litellm_provider": "ollama",
         "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 4.4e-06,
         "source": "https://ollama.com/library/glm-5.4",
@@ -58794,7 +58800,9 @@
         "source": "https://ollama.com/library/deepseek-v4-pro",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
-        "supports_reasoning": true
+        "supports_reasoning": true,
+        "supports_response_schema": false,
+        "supports_tool_choice": false
     },
     "ollama_chat/deepseek-v4-pro:cloud": {
         "cache_read_input_token_cost": 4.4e-08,
@@ -58834,7 +58842,9 @@
         "source": "https://ollama.com/library/deepseek-v4-pro",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
-        "supports_reasoning": true
+        "supports_reasoning": true,
+        "supports_response_schema": false,
+        "supports_tool_choice": false
     },
     "ollama_chat/deepseek-v4.1-flash": {
         "cache_read_input_token_cost": 6e-09,
@@ -58947,6 +58957,7 @@
         "input_cost_per_token": 1.4e-06,
         "litellm_provider": "ollama_chat",
         "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 4.4e-06,
         "source": "https://ollama.com/library/glm-5.4",
@@ -58960,6 +58971,7 @@
         "input_cost_per_token": 1.4e-06,
         "litellm_provider": "ollama_chat",
         "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 4.4e-06,
         "source": "https://ollama.com/library/glm-5.4",

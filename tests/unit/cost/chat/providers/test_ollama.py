@@ -1,4 +1,4 @@
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from datetime import datetime, timezone
 from typing import Final
 
@@ -7,6 +7,7 @@ import pytest
 import litellm
 from litellm._internal_context import pinned_billing_time
 from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
+from litellm.utils import supports_response_schema, supports_tool_choice
 
 PROVIDERS: Final = ("ollama", "ollama_chat")
 FLAT_RATE_MODELS: Final = ("glm-5.3-flash", "glm-5.4", "kimi-k3.1-pro")
@@ -125,3 +126,25 @@ def test_ollama_and_ollama_chat_agree_on_price_limits_and_capabilities(model: st
     )
     assert ollama == ollama_chat
     assert ollama["supports_reasoning"] and ollama["supports_function_calling"] and ollama["supports_prompt_caching"]
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("supports", [supports_response_schema, supports_tool_choice])
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("model", FLAT_RATE_MODELS + OFF_PEAK_MODELS)
+def test_a_same_named_row_from_another_provider_does_not_lend_ollama_its_capabilities(
+    supports: Callable[..., bool], provider: str, model: str
+):
+    assert supports(model=f"{provider}/{model}") == supports(model=f"{provider}/{model}:cloud")
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("model", ["glm-5.4", "glm-5.4:cloud"])
+def test_a_listed_ollama_cloud_output_cap_is_reported_as_max_tokens_instead_of_the_context_window(
+    provider: str, model: str
+):
+    # https://ollama.com/library/glm-5.4 on 2026-12-23: "1M token context window and up to 128K output tokens"
+    info: Final = litellm.get_model_info(model=model, custom_llm_provider=provider)
+    assert info["max_tokens"] == info["max_output_tokens"]
+    assert info["max_output_tokens"] < info["max_input_tokens"]
