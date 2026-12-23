@@ -17,7 +17,7 @@ from litellm.proxy.agent_discovery.contracts import Agent, DiscoverySource, Page
 from litellm.proxy.agent_discovery.replies import Retryable, Throttled
 
 AWS: Final = DiscoverySource(
-    provider="aws_agentcore", account="123456789012", region="us-east-1", name="Finance", identity_ref="qa"
+    provider="aws_agentcore", account="123456789012", region="us-east-1", name="Finance", credential_name="qa"
 )
 
 
@@ -42,7 +42,7 @@ def foundry_identity(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.usefixtures("foundry_identity")
 def test_foundry_preserves_first_identity_throttle_without_listing():
     source: Final = DiscoverySource(
-        provider="azure_foundry", account="finance", project="Core", name="test", identity_ref="qa"
+        provider="azure_foundry", account="finance", project="Core", name="test", credential_name="qa"
     )
     response: Final = httpx.Response(429, headers={"Retry-After": "900"})
     with patch("httpx.stream", return_value=nullcontext(response)) as stream, pytest.raises(Throttled) as error:
@@ -64,7 +64,7 @@ def test_foundry_preserves_first_identity_throttle_without_listing():
 @pytest.mark.usefixtures("foundry_identity")
 def test_named_foundry_walk_uses_last_id_and_preserves_exact_project():
     source: Final = DiscoverySource(
-        provider="azure_foundry", account="finance", project="Core.Project_1", name="test", identity_ref="qa"
+        provider="azure_foundry", account="finance", project="Core.Project_1", name="test", credential_name="qa"
     )
     responses: Final = [
         nullcontext(
@@ -102,7 +102,7 @@ def test_named_foundry_walk_uses_last_id_and_preserves_exact_project():
 @pytest.mark.usefixtures("foundry_identity")
 def test_foundry_cannot_repeat_an_object_under_a_new_name_on_the_final_page():
     source: Final = DiscoverySource(
-        provider="azure_foundry", account="finance", project="Core", name="test", identity_ref="qa"
+        provider="azure_foundry", account="finance", project="Core", name="test", credential_name="qa"
     )
     responses: Final = [
         nullcontext(
@@ -159,7 +159,7 @@ def test_vertex_checks_project_before_listing_even_on_empty_page(
         project_number="123",
         region="us-central1",
         name="test",
-        identity_ref="qa",
+        credential_name="qa",
     )
     key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     account: Final = {
@@ -167,9 +167,7 @@ def test_vertex_checks_project_before_listing_even_on_empty_page(
         "private_key": key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode(),
         "token_uri": "https://oauth2.googleapis.com/token",
     }
-    identity: Final = tmp_path / "identity.json"
-    identity.write_text(json.dumps(account))
-    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(identity))
+    monkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_JSON", json.dumps(account))
     responses: Final = [
         nullcontext(httpx.Response(200, json={"access_token": "issued", "expires_in": 3600})),
         nullcontext(httpx.Response(200, json=metadata)),
@@ -308,7 +306,7 @@ def test_aws_wait_rounds_milliseconds_up_to_whole_seconds(status: int, headers: 
 
 
 FOUNDRY: Final = DiscoverySource(
-    provider="azure_foundry", account="finance", project="Core", name="test", identity_ref="qa"
+    provider="azure_foundry", account="finance", project="Core", name="test", credential_name="qa"
 )
 VERTEX: Final = DiscoverySource(
     provider="vertex_ai",
@@ -316,7 +314,7 @@ VERTEX: Final = DiscoverySource(
     project_number="123",
     region="us-central1",
     name="test",
-    identity_ref="qa",
+    credential_name="qa",
 )
 OVERSIZED: Final = b"x" * (8 * 1024 * 1024 + 1)
 TOKEN: Final = {"access_token": "issued", "expires_in": 3600}
@@ -324,20 +322,15 @@ PROJECT: Final = {"name": "projects/123", "projectId": "my-project"}
 
 
 @pytest.fixture
-def vertex_identity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+def vertex_identity(monkeypatch: pytest.MonkeyPatch) -> Mapping[str, str]:
     key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    identity: Final = tmp_path / "identity.json"
-    identity.write_text(
-        json.dumps(
-            {
-                "client_email": "<service-account>@<project>.iam.gserviceaccount.com",
-                "private_key": key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode(),
-                "token_uri": "https://oauth2.googleapis.com/token",
-            }
-        )
-    )
-    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(identity))
-    return identity
+    account: Final = {
+        "client_email": "<service-account>@<project>.iam.gserviceaccount.com",
+        "private_key": key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode(),
+        "token_uri": "https://oauth2.googleapis.com/token",
+    }
+    monkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_JSON", json.dumps(account))
+    return account
 
 
 def reply(status: int = 200, content: bytes | None = None, body: object = None):
@@ -360,7 +353,7 @@ def test_foundry_reads_one_agent_at_a_time_after_an_oversized_page():
     assert [call.kwargs["timeout"] for call in stream.call_args_list] == [4, listing_wait, listing_wait]
 
 
-def test_vertex_reads_one_agent_at_a_time_after_an_oversized_page(vertex_identity: Path):
+def test_vertex_reads_one_agent_at_a_time_after_an_oversized_page(vertex_identity: Mapping[str, str]):
     responses: Final = [reply(body=TOKEN), reply(body=PROJECT), reply(content=OVERSIZED), reply(body={})]
     with patch("httpx.stream", side_effect=responses) as stream:
         assert Reader(VERTEX).read_page("next") == Page(agents=())
@@ -382,9 +375,11 @@ def test_foundry_sends_nothing_for_a_tenant_that_would_change_the_sign_in_url(
     stream.assert_not_called()
 
 
-def test_vertex_sends_nothing_when_the_key_file_names_another_sign_in_address(vertex_identity: Path):
-    account: Final = json.loads(vertex_identity.read_text())
-    vertex_identity.write_text(json.dumps({**account, "token_uri": "https://tokens.example.invalid/token"}))
+def test_vertex_sends_nothing_when_the_key_names_another_sign_in_address(
+    vertex_identity: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
+):
+    other: Final = {**vertex_identity, "token_uri": "https://tokens.example.invalid/token"}
+    monkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_JSON", json.dumps(other))
     with patch("httpx.stream") as stream, pytest.raises(PermissionError):
         Reader(VERTEX).read_page(None)
     stream.assert_not_called()
@@ -401,7 +396,7 @@ def test_foundry_sign_in_without_a_usable_token_is_denied_before_listing(status:
 
 @pytest.mark.parametrize("status, body", [(400, {"error": "invalid_grant"}), (200, {}), (200, {"access_token": " "})])
 def test_vertex_sign_in_without_a_usable_token_is_denied_before_listing(
-    vertex_identity: Path, status: int, body: Mapping[str, object]
+    vertex_identity: Mapping[str, str], status: int, body: Mapping[str, object]
 ):
     with patch("httpx.stream", return_value=reply(status, body=body)) as stream:
         with pytest.raises(PermissionError):
