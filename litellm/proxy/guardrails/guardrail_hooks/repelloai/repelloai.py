@@ -547,7 +547,7 @@ class RepelloAIGuardrail(CustomGuardrail):
             if item_type in ("function_call", "custom_tool_call"):
                 arguments = output_item.get("arguments" if item_type == "function_call" else "input")
                 if isinstance(arguments, str) and arguments:
-                    texts.append(arguments)
+                    texts.append(f"\n{arguments}\n")
                 continue
             if item_type != "message":
                 continue
@@ -562,7 +562,7 @@ class RepelloAIGuardrail(CustomGuardrail):
                 text = content_item.get("text")
                 if isinstance(text, str) and text:
                     texts.append(text)
-        return "\n".join(texts) if texts else None
+        return "".join(texts).strip("\n") or None
 
     @staticmethod
     def get_config_model() -> type[GuardrailConfigModel[BaseModel]] | None:
