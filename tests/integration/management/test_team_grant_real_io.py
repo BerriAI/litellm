@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import timezone
+from functools import partial
 from itertools import product
 from typing import Final
 
@@ -11,6 +12,7 @@ import pytest
 
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+from litellm.proxy.agent_endpoints.agent_versions import stored_agents
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 from litellm.proxy.agent_endpoints.team_grant import (
@@ -18,6 +20,7 @@ from litellm.proxy.agent_endpoints.team_grant import (
     TeamIdentity,
     access_at_review,
     access_of_author,
+    editable,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import PrismaClient
@@ -285,18 +288,33 @@ async def test_an_approval_and_a_proposal_agree_on_a_managed_agent(
     cases: Final = tuple(product(teams, agents, (False, True)))
     async with _proxy(database, monkeypatch) as client:
 
-        async def outcome(grant: str, state: str, held: bool) -> tuple[bool, bool]:
-            team: Final = teams[grant]
-            token: Final = keys[team, held]
-            auth: Final = _key(team, *(agents.values() if held else ())).model_copy(
+        def key(grant: str, held: bool) -> UserAPIKeyAuth:
+            token: Final = keys[teams[grant], held]
+            return _key(teams[grant], *(agents.values() if held else ())).model_copy(
                 update={"api_key": token, "token": token, "object_permission_id": token if held else None}
             )
+
+        async def outcome(grant: str, state: str, held: bool) -> tuple[bool, bool]:
+            team: Final = teams[grant]
+            auth: Final = key(grant, held)
             proposal: Final = await access_of_author(client, auth, team, agents[state], creating=False)
             identity: Final = TeamIdentity(team, created[team].replace(tzinfo=timezone.utc))
             approval: Final = await access_at_review(client, identity, "alice", agents[state], creating=False)
             return isinstance(proposal, TeamIdentity), approval is None
 
         outcomes: Final = {case: await outcome(*case) for case in cases}
+        lists: Final = {
+            (grant, held): await editable(client, key(grant, held), teams[grant], partial(stored_agents, client))
+            for grant, held in product(teams, (False, True))
+        }
+    states_of: Final = {agent: state for state, agent in agents.items()}
+    listed: Final = {
+        (grant, states_of[agent.agent_id], held)
+        for (grant, held), found in lists.items()
+        if not isinstance(found, Refused)
+        for agent in found
+        if agent.agent_id in states_of
+    }
     proposing: Final = {case for case, (proposes, _) in outcomes.items() if proposes}
     approving: Final = {case for case, (_, approves) in outcomes.items() if approves}
-    assert proposing == approving == {("named", "enabled", False), ("named", "enabled", True)}
+    assert listed == proposing == approving == {("named", "enabled", False), ("named", "enabled", True)}
