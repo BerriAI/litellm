@@ -155,7 +155,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
     def get_api_base(api_base: str | None = None) -> str:
         from litellm.secret_managers.main import get_secret_str
 
-        return api_base or litellm.api_base or get_secret_str("OLLAMA_API_BASE") or "http://localhost:11434"
+        # env var OLLAMA_API_BASE or default
+        return api_base or get_secret_str("OLLAMA_API_BASE") or "http://localhost:11434"
 
     @classmethod
     def get_server_api_base(cls, api_base: str | None = None) -> str:
@@ -180,7 +181,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
 
         passed_api_base: Final = api_base
         base: Final = self.get_server_api_base(api_base)
-        api_key = self.get_api_key(api_key) if passed_api_base is None or api_key else None
+        route_key: Final = self._route_api_key(self.custom_llm_provider)
+        api_key = self.get_api_key(api_key or route_key) if passed_api_base is None or api_key else None
         headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
         names: Final[set[str]] = set()
@@ -215,6 +217,10 @@ class OllamaModelInfo(BaseLLMModelInfo):
         # assemble full model names
         result: Final = sorted(names)
         return result
+
+    @staticmethod
+    def _route_api_key(route: str) -> str | None:
+        return litellm.ollama_key if route == "ollama_chat" else None
 
     @staticmethod
     def _strip_ollama_model_prefix(model: str) -> str:
@@ -297,11 +303,11 @@ class OllamaModelInfo(BaseLLMModelInfo):
         route: Final = (
             model.partition("/")[0] if model.startswith(("ollama/", "ollama_chat/")) else self.custom_llm_provider
         )
-        ollama_chat_key: Final = litellm.ollama_key if route == "ollama_chat" else None
+        route_key: Final = self._route_api_key(route)
         model = self._strip_ollama_model_prefix(model)
         passed_api_base: Final = api_base
-        api_base = self.get_server_api_base(api_base)
-        api_key = self.get_api_key(api_key or ollama_chat_key) if passed_api_base is None or api_key else None
+        api_base = self.get_server_api_base(api_base or litellm.api_base)
+        api_key = self.get_api_key(api_key or route_key) if passed_api_base is None or api_key else None
         headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
         try:
