@@ -433,6 +433,16 @@ def _is_token_rate(field: str) -> bool:
     return "token" in field and "cost" in field
 
 
+def _discounts_an_own_cache_rate(
+    field: str, model_info: Mapping[str, object], lent: Mapping[str, object], backend_entry: Mapping[str, object]
+) -> bool:
+    if not (field.startswith("cache_") and field.endswith("_batches")):
+        return False
+    real_time: Final = field.removesuffix("_batches")
+    own_rate: Final = model_info.get(real_time)
+    return (lent.get(real_time) if own_rate is None else own_rate) != backend_entry.get(real_time)
+
+
 def _inherited_unset_prices(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
@@ -442,7 +452,9 @@ def _inherited_unset_prices(
     never copied beside a token price and an entry that sets one inherits nothing. An uplift multiplier scales token
     rates and is no price of its own, so it neither blocks nor starts the fallback. A set flat rate also stands in for
     its direction's image, audio, and reasoning token rates, which would otherwise bill ahead of it, and a set batch
-    rate for its direction's other batch rates."""
+    rate for its direction's other batch rates. Beside a set flat input rate, a cost map cache batch rate stays only
+    next to the cost map real-time rate it discounts, so a cache price the entry sets or replaces gets its batch rate
+    from that price."""
     custom_prices: Final = tuple(
         field
         for field, value in model_info.items()
@@ -473,19 +485,23 @@ def _inherited_unset_prices(
         *(("input_", "cache_") if model_info.get("input_cost_per_token_batches") is not None else ()),
         *(("output_",) if model_info.get("output_cost_per_token_batches") is not None else ()),
     )
+    lent: Final = {
+        field: value
+        for field, value in backend_entry.items()
+        if (
+            _is_token_rate(field)
+            and not (field.startswith("cache_read_input_token_cost_") and field.endswith(replaced_cache_read_variants))
+            and not field.startswith(modality_rates_of_set_directions)
+            and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))
+        )
+        or (field == "tiered_pricing" and not sets_both_flat_rates)
+    }
+    sets_flat_input: Final = model_info.get("input_cost_per_token") is not None
     resolved: Final = pricing_with_overrides(
         {
             field: value
-            for field, value in backend_entry.items()
-            if (
-                _is_token_rate(field)
-                and not (
-                    field.startswith("cache_read_input_token_cost_") and field.endswith(replaced_cache_read_variants)
-                )
-                and not field.startswith(modality_rates_of_set_directions)
-                and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))
-            )
-            or (field == "tiered_pricing" and not sets_both_flat_rates)
+            for field, value in lent.items()
+            if not (sets_flat_input and _discounts_an_own_cache_rate(field, model_info, lent, backend_entry))
         },
         model_info,
     )
