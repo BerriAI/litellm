@@ -399,6 +399,12 @@ export const GUARDRAIL_PRESETS: Record<string, GuardrailPreset> = {
     mode: ["pre_call", "post_call"],
     defaultOn: false,
   },
+  raivana: {
+    provider: "Raivana",
+    guardrailNameSuggestion: "Raivana",
+    mode: ["post_call"],
+    defaultOn: false,
+  },
   reco: {
     provider: "Reco",
     guardrailNameSuggestion: "Reco Guardrail",

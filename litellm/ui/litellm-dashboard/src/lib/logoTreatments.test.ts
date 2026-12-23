@@ -4,6 +4,7 @@ import { logoTreatmentFor } from "./logoTreatments";
 describe("logoTreatmentFor", () => {
   it("marks a monochrome transparent mark for inversion", () => {
     expect(logoTreatmentFor("/ui/assets/logos/github.svg")).toBe("invert");
+    expect(logoTreatmentFor("/ui/assets/logos/raivana.svg")).toBe("invert");
   });
 
   it("inverts the bundled LiteLLM monogram into the white brand mark on dark", () => {

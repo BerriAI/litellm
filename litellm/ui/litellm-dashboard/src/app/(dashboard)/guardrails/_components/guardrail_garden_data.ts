@@ -728,6 +728,16 @@ export const PARTNER_GUARDRAIL_CARDS: GuardrailCardInfo[] = [
     providerKey: "Collieai",
   },
   {
+    id: "raivana",
+    name: "Raivana",
+    description:
+      "Raivana refuses a model response whose tool call would send data out once the conversation already holds private data and untrusted input, the lethal trifecta. It runs locally from tool name rules with no API key, on chat completions, /v1/messages, and /v1/responses, streamed or not.",
+    category: "partner",
+    logo: guardrailLogoMap["Raivana"],
+    tags: ["Security", "Agents", "Tool Calls", "Data Exfiltration", "MCP"],
+    providerKey: "Raivana",
+  },
+  {
     id: "reco",
     name: "Reco",
     description:
