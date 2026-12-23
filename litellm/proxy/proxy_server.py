@@ -5673,6 +5673,7 @@ _GENERAL_SETTINGS_READ_AT_STARTUP: Final = frozenset(
         "disable_prisma_schema_update",
         "disable_reset_budget",
         "enable_health_check_routing",
+        "enable_jwt_auth",
         "fail_startup_on_invalid_guardrail",
         "health_check_concurrency",
         "health_check_details",
