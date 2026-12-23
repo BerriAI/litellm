@@ -99,6 +99,27 @@ async def test_provider_specific_headers_scoped_to_anthropic_reach_the_wire(serv
 
 
 @pytest.mark.asyncio
+async def test_headers_scoped_to_a_native_messages_route_never_reach_edenai(server: RecordingServer) -> None:
+    await call(
+        server,
+        model="edenai/openai/gpt-5",
+        provider_specific_header=[
+            {"custom_llm_provider": "edenai", "extra_headers": {"x-scoped": "yes"}},
+            {
+                "custom_llm_provider": "edenai",
+                "extra_headers": {"authorization": "Bearer caller", "x-native": "no"},
+                "native_anthropic_messages_only": True,
+            },
+        ],
+    )
+
+    _, headers = sent(server)
+    assert headers["x-scoped"] == "yes"
+    assert "x-native" not in headers
+    assert headers["authorization"] != "Bearer caller"
+
+
+@pytest.mark.asyncio
 async def test_scoped_headers_override_extra_headers_which_override_forwarded_headers(server: RecordingServer) -> None:
     await call(
         server,

@@ -18,7 +18,7 @@ const OTHER_PATHS: [&str; 5] = [
     "replicate",
 ];
 
-/// The providers whose calls this module resolves, the ones `/v1/messages` prices Claude through
+/// The providers whose calls this module resolves, the ones `/v1/messages` is served in Rust for
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
 pub enum CostProvider {
     #[strum(serialize = "anthropic")]
@@ -31,6 +31,12 @@ pub enum CostProvider {
     AzureAi,
     #[strum(serialize = "vertex_ai")]
     VertexAi,
+    #[strum(serialize = "deepseek")]
+    Deepseek,
+    #[strum(serialize = "minimax")]
+    Minimax,
+    #[strum(serialize = "tencent")]
+    Tencent,
 }
 
 /// The facts of a finished call that pick its row, as `Logging.response_cost_calculator` hands them to
@@ -79,7 +85,7 @@ pub enum AfterRows {
 /// Why a call is left to Python
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RustRefusal {
-    /// A provider other than the `/v1/messages` Claude providers
+    /// A provider other than the ones `/v1/messages` is served in Rust for
     Provider,
     /// A model name Python prices by another path, or renames before its lookup
     ModelName,

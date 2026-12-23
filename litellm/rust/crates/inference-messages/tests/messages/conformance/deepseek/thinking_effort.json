@@ -14,7 +14,7 @@
           "2023-06-01"
         ],
         "content-length": [
-          "91"
+          "176"
         ],
         "content-type": [
           "application/json"
@@ -34,7 +34,14 @@
             "content": "hi"
           }
         ],
-        "max_tokens": 2048
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        },
+        "output_config": {
+          "effort": "high"
+        }
       }
     }
   ],

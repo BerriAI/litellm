@@ -851,9 +851,13 @@ async def test_anthropic_runs_on_rust_without_the_opt_in(
         pytest.param("bedrock/mantle/anthropic.claude-sonnet-5", id="mantle-route"),
         pytest.param("bedrock_mantle/anthropic.claude-sonnet-5", id="bedrock-mantle"),
         pytest.param("bedrock/claude_platform/claude-sonnet-4-5", id="claude-platform"),
+        pytest.param("minimax/MiniMax-M2.5", id="minimax"),
+        pytest.param("tencent/glm-5.4", id="tencent"),
+        pytest.param("edenai/openai/gpt-5", id="edenai"),
+        pytest.param("deepseek/deepseek-v4-flash", id="deepseek"),
     ),
 )
-async def test_bedrock_messages_run_on_rust_without_the_opt_in(
+async def test_native_messages_run_on_rust_without_the_opt_in(
     monkeypatch: pytest.MonkeyPatch, shipped_native: list[str], asynchronous: bool, model: str
 ) -> None:
     monkeypatch.setenv("LITELLM_RUST", "0")
@@ -1045,7 +1049,7 @@ async def test_other_providers_keep_python_for_the_same_features(
     monkeypatch: pytest.MonkeyPatch, shipped_native: list[str], asynchronous: bool
 ) -> None:
     monkeypatch.setattr(litellm, "callbacks", [])
-    python_result: Final = response("deepseek/deepseek-v4-flash")
+    python_result: Final = response("openai/gpt-5.5")
 
     def python(*call_args: object, **call_kwargs: object) -> AnthropicMessagesResponse:  # kwargs-ok: stub
         return python_result
@@ -1054,7 +1058,7 @@ async def test_other_providers_keep_python_for_the_same_features(
         return python_result
 
     with rebound(dispatch, "_PYTHON_MESSAGES", python), rebound(dispatch, "_PYTHON_AMESSAGES", apython):
-        result: Final = await _public(asynchronous, "deepseek/deepseek-v4-flash", {"client": object()})
+        result: Final = await _public(asynchronous, "openai/gpt-5.5", {"client": object()})
 
     assert result is python_result
     assert shipped_native == []
@@ -1125,7 +1129,11 @@ async def test_azure_ai_runs_on_rust_only_where_its_claude_config_serves_the_cal
         pytest.param("bedrock/claude_platform/claude-sonnet-4-5", {}, True, id="claude-platform"),
         pytest.param("bedrock_mantle/openai.gpt-oss-120b", {}, False, id="bedrock-mantle-non-claude"),
         pytest.param("bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0", {}, False, id="converse"),
-        pytest.param("deepseek/deepseek-v4-flash", {}, False, id="deepseek"),
+        pytest.param("minimax/MiniMax-M2.5", {}, True, id="minimax"),
+        pytest.param("tencent/glm-5.4", {}, True, id="tencent"),
+        pytest.param("edenai/openai/gpt-5", {}, True, id="edenai"),
+        pytest.param("deepseek/deepseek-v4-flash", {}, True, id="deepseek"),
+        pytest.param("openrouter/anthropic/claude-sonnet-4.5", {}, False, id="openrouter"),
     ),
 )
 async def test_a_failing_detector_refuses_only_the_rust_only_provider(

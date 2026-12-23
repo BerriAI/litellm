@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 #[case::number(json!(0.025), Some(0.025))]
 #[case::free(json!(0), Some(0.0))]
 #[case::text(json!("0.75"), Some(0.75))]
+#[case::text_with_whitespace(json!(" 0.5 "), Some(0.5))]
 #[case::absent(Value::Null, None)]
 #[case::malformed(json!("not-a-cost"), None)]
 #[case::negative(json!(-1), None)]

@@ -19,7 +19,7 @@ const MESSAGE_SSE: &str = "event: message_start\ndata: {\"type\":\"message_start
 #[rstest]
 #[case::anthropic("anthropic/claude-test-model", "/v1/messages", true)]
 #[case::azure("azure_ai/claude-test-model", "/anthropic/v1/messages", false)]
-#[case::deepseek("deepseek/claude-test-model", "/anthropic/v1/messages", true)]
+#[case::deepseek("deepseek/claude-test-model", "/anthropic/v1/messages", false)]
 #[tokio::test]
 async fn messages_reaches_the_provider_and_preserves_json_or_sse(
     #[case] model: &str,

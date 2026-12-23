@@ -118,6 +118,7 @@ from litellm.llms.anthropic.messages.safeguards import (
     SafeguardsEvaluator,
     StreamedSafeguardResults,
     native_route_classifies,
+    proxy_serves_safeguards,
     with_safeguard_results,
 )
 from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp, is_reasoning_auto_summary_enabled
@@ -185,6 +186,7 @@ class MessagesSettings:
     detached_drain_timeout: float | None = None
     detached_drain_limit: int | None = None
     connect_retry: bool = False
+    proxy_serves_safeguards: bool = False
     pricing: PricingIdentity | None = None
 
 
@@ -261,7 +263,7 @@ def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
             dropped,
         )
     )
-    stamp: Final = current_messages_key_hash_stamp()
+    stamp: Final = current_messages_key_hash_stamp() if _takes_key_hash_stamp(request) else None
     stamped_params: Final = (
         {
             **params,
@@ -273,6 +275,15 @@ def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
     if deployment_reasoning_effort_levels(request.get("model_info")) is None:
         return stamped_params
     return _with_deployment_effort(stamped_params, request)
+
+
+def _takes_key_hash_stamp(request: Mapping[str, object]) -> bool:
+    return current_messages_key_hash_stamp() is not None and _is_native_messages_route(request)
+
+
+def _is_native_messages_route(request: Mapping[str, object]) -> bool:
+    _, config = _messages_config(request)
+    return config is None or config.is_native_messages_route()
 
 
 def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicMessagesConfig | None]:
@@ -829,6 +840,11 @@ _MISSING_KEY: Final = (
     "either in the environment variables or via params. Please set `ANTHROPIC_API_KEY` "
     "or `ANTHROPIC_AUTH_TOKEN` in your environment vars"
 )
+_PROVIDER_MISSING_KEY: Final[Mapping[str, str]] = {
+    "edenai": "Missing Eden AI API key: set EDENAI_API_KEY or pass api_key",
+    "minimax": "Missing MiniMax API key: set MINIMAX_API_KEY or pass api_key",
+    "tencent": "Missing Tencent API key: set TENCENT_API_KEY or pass api_key",
+}
 
 
 def _rejection(error: Exception, request: Mapping[str, object], request_provider: str, asynchronous: bool) -> Exception:
@@ -1440,7 +1456,8 @@ def map_failure(
     if getattr(error, "messages_missing_credential", False):
         return _raised_like_python(
             litellm.AuthenticationError(
-                message=optional_str(getattr(error, "messages_missing_param", None)) or _MISSING_KEY,
+                message=optional_str(getattr(error, "messages_missing_param", None))
+                or _PROVIDER_MISSING_KEY.get(request_provider, _MISSING_KEY),
                 llm_provider=request_provider,
                 model=str(
                     getattr(error, "messages_raised_model", str(request["model"]).removeprefix(f"{request_provider}/"))
@@ -1525,7 +1542,7 @@ def _scope_provider_specific_header(request: Mapping[str, object]) -> None:
             ProviderSpecificHeader | None, scoped
         ),
         custom_llm_provider=_resolved_provider(request),
-        native_anthropic_messages=True,
+        native_anthropic_messages=_is_native_messages_route(request),
     )
 
 
@@ -1572,6 +1589,7 @@ def settings(
         reasoning_auto_summary=is_reasoning_auto_summary_enabled(),
         additional_drop_params=handler.additional_drop_paths(kwargs),
         request_timeout=get_configured_request_timeout(),
+        proxy_serves_safeguards=proxy_serves_safeguards(kwargs.get("safeguards")),
         drops_unsupported_params=drops_unsupported_params(kwargs.get("drop_params")),
         ascii_response_headers=aiohttp,
         joined_reads=aiohttp,
@@ -1706,7 +1724,7 @@ def _affinity_extra_headers(
                 ProviderSpecificHeader | None, request.get("provider_specific_header")
             ),
             custom_llm_provider=provider,
-            native_anthropic_messages=True,
+            native_anthropic_messages=_is_native_messages_route(request),
         ),
     )
     try:
@@ -2521,7 +2539,19 @@ def _handler_model(request: Mapping[str, object]) -> tuple[str, str | None]:
     return model, provider
 
 
+def _host_leaves_safeguards_to_the_proxy(request: Mapping[str, object]) -> bool:
+    """Whether the call's config forwards every beta yet says its host answers no safeguards."""
+    if not proxy_serves_safeguards(request["safeguards"]):
+        return False
+    _, config = _messages_config(request)
+    return config is not None and not config.should_filter_anthropic_beta_headers() and not config.supports_safeguards()
+
+
 def safeguards(request: Mapping[str, object]) -> MessagesSafeguards | None:
-    if "safeguards" not in request or not native_route_classifies(str(request["model"]), request["safeguards"]):
+    if "safeguards" not in request:
+        return None
+    if not native_route_classifies(
+        str(request["model"]), request["safeguards"]
+    ) and not _host_leaves_safeguards_to_the_proxy(request):
         return None
     return MessagesSafeguards(request)

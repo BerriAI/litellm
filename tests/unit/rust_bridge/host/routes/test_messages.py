@@ -129,6 +129,7 @@ def test_settings_project_caller_configuration_without_resolving_a_model(monkeyp
         "detached_drain_timeout": None,
         "detached_drain_limit": None,
         "connect_retry": False,
+        "proxy_serves_safeguards": False,
         "pricing": None,
     }
 
@@ -228,6 +229,18 @@ def test_rust_messages_keep_authenticated_metadata_when_filtering_optional_field
     assert settings["additional_drop_params"] == ()
 
 
+def test_the_key_hash_never_reaches_edenai() -> None:
+    from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
+
+    with messages_key_hash_stamp(MessagesKeyHashStamp("authenticated-id", None)):
+        body: Final = messages_host.body_params(
+            {"model": "edenai/openai/gpt-5", "messages": [], "max_tokens": 8, "metadata": {"user_id": "caller-id"}},
+            asynchronous=True,
+        )
+
+    assert body["metadata"] == {"user_id": "caller-id"}
+
+
 def test_native_request_rejections_map_to_the_public_400() -> None:
     from types import MappingProxyType
 
@@ -279,6 +292,26 @@ def test_a_rejection_before_the_send_names_the_resolved_provider_and_is_raised_a
     assert mapped.status_code == 400
     assert (mapped.model, mapped.llm_provider) == ("anthropic/claude-sonnet-5", "anthropic")
     assert mapped.__traceback__ is not None
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "variable"),
+    (
+        pytest.param("edenai", "anthropic/claude-sonnet-5-5", "EDENAI_API_KEY", id="edenai"),
+        pytest.param("minimax", "MiniMax-M2.5", "MINIMAX_API_KEY", id="minimax"),
+        pytest.param("tencent", "glm-5.4", "TENCENT_API_KEY", id="tencent"),
+    ),
+)
+def test_a_missing_provider_key_names_the_providers_variable(provider: str, model: str, variable: str) -> None:
+    missing: Final = ValueError("missing credential")
+    missing.messages_missing_credential = True  # pyright: ignore[reportAttributeAccessIssue]  # marker the native host sets
+
+    mapped: Final = messages_host.map_failure(missing, {"model": f"{provider}/{model}", "messages": []}, provider)
+
+    assert isinstance(mapped, litellm.AuthenticationError)
+    assert variable in mapped.message
+    assert "ANTHROPIC_API_KEY" not in mapped.message
+    assert mapped.model == model
 
 
 def test_stream_hidden_params_projects_upstream_headers_the_way_the_python_handler_does() -> None:
@@ -2139,6 +2172,18 @@ _AVAILABLE: Final = ({"type": "dangerous_tool_use", "status": {"type": "availabl
 @pytest.mark.parametrize(
     ("request_fields", "general_settings", "classifies"),
     (
+        pytest.param(
+            {"model": "edenai/anthropic/claude-sonnet-4-5", "safeguards": _DANGEROUS_TOOL_USE},
+            _CLASSIFIER_SETTINGS,
+            True,
+            id="claude-on-a-host-without-safeguards",
+        ),
+        pytest.param(
+            {"model": "edenai/anthropic/claude-sonnet-4-5", "safeguards": _DANGEROUS_TOOL_USE},
+            {},
+            False,
+            id="unconfigured-host-without-safeguards",
+        ),
         pytest.param(
             {"model": "anthropic/parity-tool-model", "safeguards": _DANGEROUS_TOOL_USE},
             _CLASSIFIER_SETTINGS,

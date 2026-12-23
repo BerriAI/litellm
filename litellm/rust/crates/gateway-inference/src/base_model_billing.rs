@@ -70,6 +70,9 @@ fn seller(table: &impl PricingTable, key: &str) -> Option<CostProvider> {
         Provider::BedrockMantle => Some(CostProvider::BedrockMantle),
         Provider::VertexAi => Some(CostProvider::VertexAi),
         Provider::AzureAi => Some(CostProvider::AzureAi),
+        Provider::Deepseek => Some(CostProvider::Deepseek),
+        Provider::Minimax => Some(CostProvider::Minimax),
+        Provider::Tencent => Some(CostProvider::Tencent),
         Provider::Other(_) => None,
     }
 }
@@ -92,6 +95,10 @@ mod tests {
         "vertex_ai/claude-own-9",
         BilledUnder::RowsProvider(CostProvider::VertexAi)
     )]
+    #[case::a_row_of_a_provider_priced_generically(
+        "minimax/own-9",
+        BilledUnder::RowsProvider(CostProvider::Minimax)
+    )]
     #[case::a_name_no_row_keys("claude-unlisted-9", BilledUnder::Python)]
     #[case::a_row_of_a_provider_the_route_does_not_price("gpt-own-9", BilledUnder::Python)]
     fn a_base_model_is_billed_under_the_provider_that_sells_its_row(
@@ -103,6 +110,7 @@ mod tests {
             "claude-own-9": row("anthropic"),
             "anthropic.claude-own-9": row("bedrock_converse"),
             "vertex_ai/claude-own-9": row("vertex_ai-anthropic_models"),
+            "minimax/own-9": row("minimax"),
             "gpt-own-9": row("openai"),
         });
         let cost_map = CostMap::read(

@@ -29,9 +29,9 @@ config:
       litellm_params:
         model: anthropic/claude-haiku-5-5
         api_key: provider-key
-    - model_name: deepseek
+    - model_name: openai
       litellm_params:
-        model: deepseek/deepseek-chat
+        model: openai/gpt-5.5
         api_key: provider-key
   router_settings:
     fallbacks:
@@ -148,7 +148,7 @@ requests:
 
   - name: other provider
     headers: {authorization: Bearer gateway-key}
-    body: {model: deepseek, max_tokens: 16, messages: []}
+    body: {model: openai, max_tokens: 16, messages: []}
     expect: python
     reason: model
 
@@ -160,18 +160,18 @@ requests:
 
   - name: a header outranks the caller and the body
     headers: {authorization: Bearer sk-someone-else, x-litellm-tags: paid}
-    body: {model: deepseek, max_tokens: 16, messages: [], user: end-user}
+    body: {model: openai, max_tokens: 16, messages: [], user: end-user}
     expect: python
     reason: headers
 
   - name: the caller outranks the body
     headers: {authorization: Bearer sk-someone-else}
-    body: {model: deepseek, max_tokens: 16, messages: [], user: end-user}
+    body: {model: openai, max_tokens: 16, messages: [], user: end-user}
     expect: python
     reason: credential
 
   - name: the body outranks the model
     headers: {authorization: Bearer gateway-key}
-    body: {model: deepseek, max_tokens: 16, messages: [], user: end-user}
+    body: {model: openai, max_tokens: 16, messages: [], user: end-user}
     expect: python
     reason: body

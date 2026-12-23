@@ -225,6 +225,7 @@ fn provider_rejection(rejection: &(dyn StdError + 'static)) -> Option<ProviderRe
         }),
         Some(
             detail @ (litellm_llms::ErrorDetail::InvalidReasoningEffort { .. }
+            | litellm_llms::ErrorDetail::InvalidDeepSeekEffort { .. }
             | litellm_llms::ErrorDetail::UnsupportedValue {
                 field: "effort", ..
             }),

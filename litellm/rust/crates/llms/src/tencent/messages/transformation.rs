@@ -1,9 +1,7 @@
 use crate::anthropic::messages::transformation::{
     ANTHROPIC_MESSAGES_CONFIG, retry_anthropic_messages_after_http_error,
 };
-use litellm_auth::CredentialPlacement;
 use litellm_host::interceptors::RetriedRequest;
-use litellm_secret_value::SecretValue;
 use serde_json::Value;
 
 use litellm_env::resolve_non_empty;
@@ -16,14 +14,14 @@ use litellm_router_types::LitellmParams;
 use crate::{
     Error,
     anthropic::{
-        common_utils::{has_anthropic_credential, strip_billing_metadata_from_system},
+        beta_headers::BetaPolicy,
+        common_utils::{keyed_environment, strip_billing_metadata_from_system},
         messages::{
-            handler::shape_anthropic_messages_request,
-            transformation::{transform_messages_request, update_headers_with_anthropic_beta},
+            handler::shape_anthropic_messages_request, transformation::transform_messages_request,
         },
     },
     base_llm::{
-        auth::{AuthScheme, Headers, ValidatedEnvironment},
+        auth::{Headers, ValidatedEnvironment},
         messages::{
             context::{MessagesShapeOptions, MessagesTransformContext},
             transformation::{MessagesAuth, MessagesDialect, MessagesEndpoint, MessagesReply},
@@ -83,25 +81,22 @@ impl MessagesAuth for TencentMessagesConfig {
         _params: &LitellmParams,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ValidatedEnvironment, Error> {
-        if has_anthropic_credential(&headers) {
-            return Ok(ValidatedEnvironment {
-                headers,
-                auth: AuthScheme::Forwarded,
-            });
-        }
-        let key = resolve_non_empty(api_key, env, &[API_KEY_ENV]).ok_or(Error::Auth(
+        keyed_environment(
+            headers,
+            resolve_non_empty(api_key, env, &[API_KEY_ENV]),
             litellm_auth::Error::MissingApiKey {
                 provider: "Tencent",
                 environment_variable: API_KEY_ENV,
             },
-        ))?;
-        Ok(ValidatedEnvironment {
-            headers,
-            auth: AuthScheme::Credential {
-                placement: CredentialPlacement::Header("x-api-key"),
-                secret: SecretValue::new(key),
-            },
-        })
+        )
+    }
+
+    fn skips_module_api_key(
+        &self,
+        _params: &LitellmParams,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        resolve_non_empty(None, env, &[API_KEY_ENV]).is_some()
     }
 }
 
@@ -150,8 +145,9 @@ impl MessagesDialect for TencentMessagesConfig {
         DEFAULT_HEADERS
     }
 
-    fn request_headers(&self, headers: Headers, request: &MessagesRequest) -> Headers {
-        update_headers_with_anthropic_beta(headers, request)
+    /// Python filters every beta out, since its beta config lists none for Tencent.
+    fn request_headers(&self, headers: Headers, _request: &MessagesRequest) -> Headers {
+        BetaPolicy::Drop.apply(headers)
     }
 }
 
@@ -172,6 +168,8 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::base_llm::auth::AuthScheme;
+    use litellm_auth::CredentialPlacement;
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -292,6 +290,21 @@ mod tests {
                 placement: CredentialPlacement::Header("x-api-key"), ref secret
             } if secret.expose() == expected
         ));
+    }
+
+    #[rstest]
+    #[case::the_environment_has_a_key(Some("environment"), true)]
+    #[case::the_environment_key_is_blank(Some(" "), false)]
+    #[case::the_environment_has_none(None, false)]
+    fn the_module_key_is_read_only_without_an_environment_key(
+        #[case] env_key: Option<&str>,
+        #[case] skipped: bool,
+    ) {
+        let env = |name: &str| env_key.filter(|_| name == API_KEY_ENV).map(str::to_owned);
+        assert_eq!(
+            TENCENT_MESSAGES_CONFIG.skips_module_api_key(&LitellmParams::default(), &env),
+            skipped
+        );
     }
 
     #[rstest]

@@ -404,7 +404,6 @@ async fn azure_username_and_password_come_from_the_process_environment(
 
 #[rstest]
 #[case::anthropic("anthropic")]
-#[case::deepseek("deepseek")]
 #[case::minimax("minimax")]
 #[tokio::test]
 async fn a_call_without_credentials_fails_before_sending(
@@ -424,6 +423,25 @@ async fn a_call_without_credentials_fails_before_sending(
 
     assert!(error.is_missing_credential(), "{error:?}");
     assert!(received(&upstream).await.is_empty());
+}
+
+/// Python's DeepSeek config adds a key only when it has one, so a keyless proxy can take the call.
+#[rstest]
+#[tokio::test]
+async fn deepseek_without_a_key_is_called_unauthenticated(call: MessagesCall) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        custom_llm_provider: Some("deepseek".into()),
+        litellm_params: Default::default(),
+        api_base: Some(upstream.uri()),
+        ..call
+    })
+    .await;
+
+    let request = only_request(&upstream).await;
+    assert_eq!(request.header("x-api-key"), None);
+    assert_eq!(request.header("authorization"), None);
 }
 
 #[rstest]
@@ -799,7 +817,6 @@ fn sent_betas(request: &wiremock::Request) -> BetaSet {
 #[tokio::test]
 async fn feature_betas_join_the_callers_betas_in_one_sorted_header(
     call: MessagesCall,
-    #[values("anthropic", "minimax")] provider: &str,
     #[case] fields: Value,
     #[case] features: &[AnthropicBeta],
 ) {
@@ -811,7 +828,7 @@ async fn feature_betas_join_the_callers_betas_in_one_sorted_header(
 
     run_message(with_fields(
         MessagesCall {
-            custom_llm_provider: Some(provider.into()),
+            custom_llm_provider: Some("anthropic".into()),
             api_key: Some("sk".into()),
             api_base: Some(upstream.uri()),
             extra_headers: headers([("Anthropic-Beta", "caller-beta-2025-01-01")]),
@@ -836,8 +853,7 @@ async fn feature_betas_join_the_callers_betas_in_one_sorted_header(
 
 #[rstest]
 #[case::anthropic("anthropic", &[AnthropicBeta::DangerousToolUse20260903])]
-#[case::deepseek("deepseek", &[])]
-#[case::minimax("minimax", &[])]
+#[case::edenai("edenai", &[])]
 #[tokio::test]
 async fn safeguards_add_the_dangerous_tool_use_beta_only_where_the_beta_map_has_a_column(
     call: MessagesCall,
@@ -872,11 +888,85 @@ async fn safeguards_add_the_dangerous_tool_use_beta_only_where_the_beta_map_has_
     );
 }
 
+/// Python's beta config has no column for these providers, so its filter keeps nothing.
+#[rstest]
+#[case::the_callers(json!({}), &[("Anthropic-Beta", "caller-beta-2025-01-01")])]
+#[case::a_features(json!({"output_format": {"type": "json_schema"}}), &[])]
+#[case::an_oauth_tokens(json!({}), &[("Authorization", concat!("Bearer sk-", "ant-oat01-caller"))])]
+#[tokio::test]
+async fn a_provider_without_a_beta_column_is_sent_no_beta(
+    call: MessagesCall,
+    #[values("deepseek", "minimax", "tencent")] provider: &str,
+    #[case] fields: Value,
+    #[case] extra_headers: &[(&str, &str)],
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some(provider.into()),
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            extra_headers: headers(extra_headers.iter().copied()),
+            ..call
+        },
+        fields,
+    ))
+    .await;
+
+    let sent = only_request(&upstream)
+        .await
+        .header_values("anthropic-beta")
+        .len();
+    assert_eq!(sent, 0);
+}
+
+/// Python reads the provider's own variable before `litellm.api_key`.
+#[rstest]
+#[case::the_calls_key(Some("call-key"), &[("MINIMAX_API_KEY", "env-key"), ("TENCENT_API_KEY", "env-key"), ("DEEPSEEK_API_KEY", "env-key")], "call-key")]
+#[case::the_environments(None, &[("MINIMAX_API_KEY", "env-key"), ("TENCENT_API_KEY", "env-key"), ("DEEPSEEK_API_KEY", "env-key")], "env-key")]
+#[case::the_modules(None, &[], "module-key")]
+#[tokio::test]
+async fn the_module_key_is_the_last_one_a_provider_is_sent(
+    call: MessagesCall,
+    #[values("deepseek", "minimax", "tencent")] provider: &str,
+    #[case] api_key: Option<&str>,
+    #[case] secrets: &[(&str, &str)],
+    #[case] expected: &str,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_hosted_with(
+        Arc::new(RecordingSecrets::new(secrets.iter().copied())),
+        MessagesCall {
+            custom_llm_provider: Some(provider.into()),
+            litellm_params: Default::default(),
+            api_key: api_key.map(Into::into),
+            api_base: Some(upstream.uri()),
+            shaping: MessagesShaping {
+                settings: MessagesSettings {
+                    module_api_key: Some(SecretValue::new("module-key")),
+                    ..MessagesSettings::default()
+                },
+                ..MessagesShaping::default()
+            },
+            ..call
+        },
+    )
+    .await
+    .expect("messages call succeeds");
+
+    assert_eq!(
+        only_request(&upstream).await.header_values("x-api-key"),
+        [expected]
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn null_safeguards_are_dropped_instead_of_sent_without_their_beta(
     call: MessagesCall,
-    #[values("anthropic", "azure_ai", "bedrock_mantle", "deepseek", "minimax")] provider: &str,
+    #[values("anthropic", "azure_ai", "bedrock_mantle")] provider: &str,
 ) {
     let upstream = upstream([message_response()]).await;
 
@@ -1360,7 +1450,7 @@ async fn reasoning_auto_summary_marks_active_thinking_on_the_wire(
 #[tokio::test]
 async fn reasoning_is_translated_by_the_model_capabilities(
     call: MessagesCall,
-    #[values("anthropic", "minimax")] provider: &str,
+    #[values("anthropic", "edenai", "minimax")] provider: &str,
     #[case] capabilities: MessagesModelCapabilities,
     #[case] fields: Value,
     #[case] expected: Value,
@@ -1711,7 +1801,7 @@ async fn vertex_ai_addresses_the_model_in_the_url_and_not_in_the_body(
 #[tokio::test]
 async fn an_invalid_request_fails_before_sending(
     call: MessagesCall,
-    #[values("anthropic", "minimax")] provider: &str,
+    #[values("anthropic", "edenai", "minimax")] provider: &str,
     #[case] fields: Value,
 ) {
     let upstream = upstream([message_response()]).await;
@@ -1887,7 +1977,7 @@ async fn provider_validation_runs_before_caller_parameter_removal(
 
 #[rstest]
 #[tokio::test]
-async fn edenai_preserves_native_thinking_and_strips_billing_and_cache_extensions(
+async fn edenai_keeps_native_thinking_without_a_temperature_and_strips_billing_and_cache_extensions(
     call: MessagesCall,
 ) {
     let upstream = upstream([message_response()]).await;
@@ -1914,7 +2004,7 @@ async fn edenai_preserves_native_thinking_and_strips_billing_and_cache_extension
         sent.json(),
         json!({
             "model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}],
-            "thinking": thinking, "temperature": 0.25,
+            "thinking": thinking,
             "system": [{"type": "text", "text": "keep", "cache_control": {"type": "ephemeral"}}],
         })
     );

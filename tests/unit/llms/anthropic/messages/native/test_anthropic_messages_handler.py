@@ -4277,6 +4277,7 @@ async def test_a_messages_api_route_ignores_deferred_tools_under_drop_params(
                 tools=_CLAUDE_CODE_TOOL_SEARCH_TOOLS,
                 model_info=model_info,
                 drop_params=True,
+                client=AsyncHTTPHandler(),
             )
 
     bodies: Final = [json.loads(call.request.content) for call in upstream.calls]

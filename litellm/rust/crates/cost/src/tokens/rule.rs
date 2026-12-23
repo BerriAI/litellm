@@ -3,7 +3,8 @@
 //! (`llms/anthropic/cost_calculation.py`), Bedrock multiplies geo when it looked the row up by name
 //! (`llms/bedrock/cost_calculation.py`), Vertex multiplies its regional endpoint uplift, Azure AI nothing. Bedrock
 //! Mantle has no branch of its own, so Python prices it with `generic_cost_per_token` alone and bills its web search per
-//! call, as Bedrock does for a row it did not look up by name
+//! call, as Bedrock does for a row it did not look up by name. MiniMax is priced the same way, through the fallback
+//! branch of `cost/dispatch.py` `_provider_cost`, and DeepSeek and Tencent through branches that leave the service tier out
 
 use std::num::NonZeroU64;
 
@@ -33,6 +34,11 @@ pub(super) enum Rule {
     },
     Vertex,
     AzureAi,
+    /// A provider Python prices with `generic_cost_per_token` alone. `tiered` is false when its branch leaves the
+    /// service tier out, so the call bills the standard rates
+    Generic {
+        tiered: bool,
+    },
 }
 
 /// `vertex_ai/cost_calculator.py` `cost_router`: the models Vertex prices by token instead of by character
@@ -86,6 +92,8 @@ impl Rule {
                 Err(Kind::Tokens)
             }
             Provider::AzureAi => Ok(Self::AzureAi),
+            Provider::Minimax => Ok(Self::Generic { tiered: true }),
+            Provider::Deepseek | Provider::Tencent => Ok(Self::Generic { tiered: false }),
             Provider::Other(_) => Err(Kind::Tokens),
         }
     }
@@ -126,7 +134,13 @@ impl Rule {
                 inference_geo: geo,
                 ..base
             }),
-            Self::Bedrock { geo: false } | Self::AzureAi => Some(base),
+            Self::Bedrock { geo: false } | Self::AzureAi | Self::Generic { tiered: true } => {
+                Some(base)
+            }
+            Self::Generic { tiered: false } => Some(CallContext {
+                tier: ServiceTier::Standard,
+                ..base
+            }),
             Self::Vertex => Some(CallContext {
                 non_global_endpoint: basis.non_global_endpoint(),
                 ..base
@@ -135,7 +149,7 @@ impl Rule {
     }
 
     /// The web search tool fee. Anthropic, Vertex and Azure AI bill each reported request at the medium context
-    /// price. Bedrock bills per call at the requested context size, and a response reporting zero requests still
+    /// price. Bedrock and a generic provider bill per call at the requested context size, and a response reporting zero requests still
     /// bills one. `Err` where Python would read the price off the served model's row instead
     pub(super) fn web_search_fee(self, quote: &Quote<'_>, usage: &TokenUsage) -> Result<Usd, Kind> {
         let Some(used) = usage.web_search else {
@@ -147,7 +161,7 @@ impl Rule {
                 .map(|rate| rate.unit_price)
         };
         match self {
-            Self::Bedrock { .. } => {
+            Self::Bedrock { .. } | Self::Generic { .. } => {
                 let size = used.context.unwrap_or(SearchContextSize::Medium);
                 let calls = used.requests.max(1);
                 Ok(rate(size).map_or(Usd::ZERO, |rate| rate * Quantity::Count(calls)))
@@ -247,6 +261,8 @@ mod tests {
     #[case::bedrock_requested_size(Rule::Bedrock { geo: true }, search(3, Some(SearchContextSize::High)), 15.0)]
     #[case::bedrock_defaults_to_medium(Rule::Bedrock { geo: true }, search(3, None), 6.0)]
     #[case::bedrock_bills_one_call_for_zero_requests(Rule::Bedrock { geo: false }, search(0, None), 2.0)]
+    #[case::generic_requested_size(Rule::Generic { tiered: true }, search(3, Some(SearchContextSize::High)), 15.0)]
+    #[case::generic_bills_one_call_for_zero_requests(Rule::Generic { tiered: true }, search(0, None), 2.0)]
     #[case::no_search(Rule::Anthropic, TokenUsage::default(), 0.0)]
     fn web_search_bills_by_provider(
         #[case] rule: Rule,
@@ -272,6 +288,23 @@ mod tests {
             rule.web_search_fee(&quote, &usage).map(Usd::get),
             Ok(expected)
         );
+    }
+
+    #[rstest]
+    #[case::minimax(Provider::Minimax, ServiceTier::Priority)]
+    #[case::deepseek(Provider::Deepseek, ServiceTier::Standard)]
+    #[case::tencent(Provider::Tencent, ServiceTier::Standard)]
+    fn a_generic_provider_bills_the_tier_its_python_branch_passes_on(
+        #[case] provider: Provider,
+        #[case] billed: ServiceTier,
+    ) {
+        let rule = rule_for(provider, "m", &text_row(1.0, 1.0), TokenUsage::default()).unwrap();
+        let basis = Basis {
+            service_tier: ServiceTier::Priority,
+            ..crate::testing::basis()
+        };
+        let call = rule.call(&basis, &TokenUsage::default(), &ProviderEntry::Readable);
+        assert_eq!(call.unwrap().tier, billed);
     }
 
     #[rstest]
@@ -336,6 +369,13 @@ mod tests {
         text_row(1.0, 1.0),
         Ok(Rule::Vertex)
     )]
+    #[case::minimax(
+        Provider::Minimax,
+        "MiniMax-M2.5",
+        text_row(1.0, 1.0),
+        Ok(Rule::Generic { tiered: true })
+    )]
+    #[case::tencent(Provider::Tencent, "glm-5.4", text_row(1.0, 1.0), Ok(Rule::Generic { tiered: false }))]
     #[case::vertex_gemini_2(
         Provider::VertexAi,
         "gemini-2.5-pro",
