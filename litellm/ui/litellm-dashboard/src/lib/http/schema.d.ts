@@ -20982,6 +20982,8 @@ export interface paths {
          *     - all_users: Optional[bool] - Set to true to update all users in the system
          *     - user_updates: Optional[UpdateUserRequest] - Updates to apply when all_users=True
          *
+         *     `blocked` is proxy admin only. Set it on each entry in `users` to disable or re-enable that user with the same behavior as SCIM deactivation. It is refused inside `user_updates`.
+         *
          *     Returns:
          *     - results: List of individual update results
          *     - total_requested: Total number of users requested for update
@@ -21502,7 +21504,7 @@ export interface paths {
          *         - aliases: Optional[dict] - Model aliases for the user - [Docs](https://litellm.vercel.app/docs/proxy/virtual_keys#model-aliases)
          *         - config: Optional[dict] - [DEPRECATED PARAM] User-specific config.
          *         - allowed_cache_controls: Optional[list] - List of allowed cache control values. Example - ["no-cache", "no-store"]. See all values - https://docs.litellm.ai/docs/proxy/caching#turn-on--off-caching-per-request-
-         *         - blocked: Optional[bool] - [Not Implemented Yet] Whether the user is blocked.
+         *         - blocked: Optional[bool] - Proxy admin only. Set to true to disable the user with the same behavior as SCIM deactivation. Set to false to re-enable the user.
          *         - guardrails: Optional[List[str]] - [Not Implemented Yet] List of active guardrails for the user
          *         - policies: Optional[List[str]] - List of policy names to apply to the user. Policies define guardrails, conditions, and inheritance rules.
          *         - permissions: Optional[dict] - [Not Implemented Yet] User-specific permissions, eg. turning off pii masking.
