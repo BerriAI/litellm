@@ -15,8 +15,10 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.constants import JITTER
+from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.openai import OpenAIFileObject
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 NATIVE_VERTEX_ROWS: Final = (
     b'{"request": {"contents": [{"role": "user", "parts": [{"text": "Who won the 2024 Tour de France?"}]}],'
@@ -924,3 +926,46 @@ def test_hosted_vllm_files_without_an_api_base_keep_the_openai_host_and_key(
 
     assert route.calls.last.request.url.host == expected_host
     assert route.calls.last.request.headers["authorization"] == expected_authorization
+
+
+class _SecretManagerWithAnotherOpenAIKey(CustomSecretManager):
+    def __init__(self) -> None:
+        super().__init__(secret_manager_name="unit-test")
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: dict | None = None, timeout: float | httpx.Timeout | None = None
+    ) -> str | None:
+        return self.sync_read_secret(secret_name, optional_params, timeout)
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: dict | None = None, timeout: float | httpx.Timeout | None = None
+    ) -> str | None:
+        return "manager-canary"
+
+
+def test_openai_files_keep_the_environment_key_when_a_secret_manager_is_configured(monkeypatch: pytest.MonkeyPatch):
+    for attribute in ("api_key", "openai_key", "api_base"):
+        monkeypatch.setattr(litellm, attribute, None)
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "secret_manager_client", _SecretManagerWithAnotherOpenAIKey())
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.get(url__regex=r".*/files/file-1$").respond(
+            200,
+            json={
+                "id": "file-1",
+                "object": "file",
+                "bytes": 2,
+                "created_at": 1,
+                "filename": "f.jsonl",
+                "purpose": "batch",
+            },
+        )
+        litellm.file_retrieve(file_id="file-1", custom_llm_provider="openai")
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer openai-canary"

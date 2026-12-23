@@ -335,7 +335,7 @@ def _get_realtime_http_provider_config(
     resolved_api_key: Final = (
         provider_config.get_api_key(api_key=raw_api_key, litellm_params=litellm_params)
         if provider_config is not None
-        else (resolve_openai_compatible_api_key(raw_api_key, custom_llm_provider, raw_api_base) or "")
+        else (resolve_openai_compatible_api_key(raw_api_key, custom_llm_provider, raw_api_base, get_secret_str) or "")
     )
     resolved_api_base: Final = (
         provider_config.get_api_base(api_base=raw_api_base)

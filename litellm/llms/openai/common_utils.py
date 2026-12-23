@@ -781,13 +781,16 @@ def resolve_openai_compatible_api_base(api_base: str | None) -> str:
 
 
 def resolve_openai_compatible_api_key(
-    api_key: str | None, custom_llm_provider: str | None, api_base: str | None = None
+    api_key: str | None,
+    custom_llm_provider: str | None,
+    api_base: str | None = None,
+    read_openai_key: Callable[[str], str | None] = os.getenv,
 ) -> str | None:
     own_api_key: Final = api_key or litellm.api_key
     if custom_llm_provider == "hosted_vllm" and (api_base or litellm.api_base):
         return own_api_key or get_secret_str("HOSTED_VLLM_API_KEY") or "fake-api-key"
     if accepts_openai_key(custom_llm_provider) or custom_llm_provider == "hosted_vllm":
-        return own_api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
+        return own_api_key or litellm.openai_key or read_openai_key("OPENAI_API_KEY")
     return own_api_key
 
 
