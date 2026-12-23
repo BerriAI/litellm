@@ -273,7 +273,7 @@ def test_team_list_pages_tied_sort_values_by_team_id(
     )
     assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
     assert tuple(team["team_id"] for team in chain.from_iterable(page.json()["teams"] for page in pages)) == tuple(
-        sorted(ids)
+        sorted(ids, reverse=field == "created_at" and direction == "asc")
     )
 
 
@@ -310,6 +310,74 @@ def test_deleted_team_list_pages_tied_creation_times_by_team_id(gateway: Gateway
         )
         for page in (1, 2, 3)
     )
+    assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
+    assert tuple(team["team_id"] for team in chain.from_iterable(page.json()["teams"] for page in pages)) == tuple(
+        sorted(ids)
+    )
+
+
+@pytest.mark.parametrize("field", ("created_at", None))
+@pytest.mark.parametrize("direction", ("asc", "desc"))
+def test_unfiltered_team_list_pages_tied_creation_times_by_team_id(
+    field: str | None, direction: str, gateway: Gateway, scenario: Scenario
+) -> None:
+    prefix: Final = f"unfiltered-tie-{uuid4().hex}"
+    ids: Final = tuple(
+        scenario.team(team_id=f"{prefix}-{index}", team_alias="unfiltered tied") for index in (4, 2, 5, 1, 3, 0)
+    )
+    write_rows(
+        "UPDATE \"LiteLLM_TeamTable\" SET created_at = timestamp '2999-01-01' WHERE team_id LIKE %s",
+        (f"{prefix}-%",),
+    )
+    params: Final = {**({"sort_by": field} if field is not None else {}), "sort_order": direction, "page_size": "2"}
+    first: Final = gateway.request("GET", "/v2/team/list", params={**params, "page": "1"})
+    assert first.status_code == 200, first.text
+    pages: Final = (
+        first,
+        *(
+            gateway.request("GET", "/v2/team/list", params={**params, "page": str(page)})
+            for page in range(2, first.json()["total_pages"] + 1)
+        ),
+    )
+    assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
+    assert tuple(
+        team["team_id"]
+        for team in chain.from_iterable(page.json()["teams"] for page in pages)
+        if team["team_id"].startswith(prefix)
+    ) == tuple(sorted(ids, reverse=field == "created_at" and direction == "asc"))
+
+
+def test_unfiltered_team_filter_ui_pages_tied_creation_times_by_team_id(gateway: Gateway, scenario: Scenario) -> None:
+    prefix: Final = f"unfiltered-filter-tie-{uuid4().hex}"
+    ids: Final = tuple(scenario.team(team_id=f"{prefix}-{index}") for index in (4, 2, 5, 1, 3, 0))
+    write_rows(
+        "UPDATE \"LiteLLM_TeamTable\" SET created_at = timestamp '2999-01-01' WHERE team_id LIKE %s",
+        (f"{prefix}-%",),
+    )
+    pages: Final = tuple(
+        gateway.request("GET", "/team/filter/ui", params={"page_size": "2", "page": str(page)}) for page in (1, 2, 3)
+    )
+    assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
+    assert tuple(team["team_id"] for team in chain.from_iterable(page.json() for page in pages)) == tuple(sorted(ids))
+
+
+def test_unfiltered_deleted_team_list_pages_tied_creation_times_by_team_id(gateway: Gateway) -> None:
+    prefix: Final = f"unfiltered-deleted-tie-{uuid4().hex}"
+    ids: Final = tuple(f"{prefix}-{index}" for index in (4, 2, 5, 1, 3, 0))
+    for team_id in ids:
+        gateway.post("/team/new", {"team_id": team_id, "team_alias": f"{prefix} tied"})
+    gateway.post("/team/delete", {"team_ids": list(ids)})
+    write_rows(
+        "UPDATE \"LiteLLM_DeletedTeamTable\" SET created_at = timestamp '2999-01-01' WHERE team_id LIKE %s",
+        (f"{prefix}-%",),
+    )
+    try:
+        pages: Final = tuple(
+            gateway.request("GET", "/v2/team/list", params={"status": "deleted", "page_size": "2", "page": str(page)})
+            for page in (1, 2, 3)
+        )
+    finally:
+        write_rows('DELETE FROM "LiteLLM_DeletedTeamTable" WHERE team_id LIKE %s', (f"{prefix}-%",))
     assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
     assert tuple(team["team_id"] for team in chain.from_iterable(page.json()["teams"] for page in pages)) == tuple(
         sorted(ids)

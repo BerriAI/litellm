@@ -6842,13 +6842,13 @@ async def list_team_v2(
         if nullable_sort
         else {"team_id": sort_direction}
         if sort_by == "team_id"
+        else ({"created_at": "asc"}, {"team_id": "desc"})
+        if sort_by == "created_at" and sort_direction == "asc"
         else ({sort_by: sort_direction}, {"team_id": "asc"})
-        if sort_by in ("spend", "updated_at") or (where_conditions and sort_by in valid_sort_columns)
+        if sort_by in ("spend", "updated_at", "created_at") or (where_conditions and sort_by in valid_sort_columns)
         else {sort_by: sort_direction}
         if sort_by in valid_sort_columns
         else ({"created_at": "desc"}, {"team_id": "asc"})
-        if where_conditions
-        else {"created_at": "desc"}
     )
     computed_sort: Final = not use_deleted_table and sort_by in COMPUTED_TEAM_SORTS
     sorted_ids: Final = (
@@ -7196,7 +7196,7 @@ async def ui_view_teams(
             where=where_conditions,
             skip=skip,
             take=page_size,
-            order=({"created_at": "desc"}, {"team_id": "asc"}) if where_conditions else {"created_at": "desc"},
+            order=({"created_at": "desc"}, {"team_id": "asc"}),
         )
 
         if not teams:
