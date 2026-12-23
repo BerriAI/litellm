@@ -32,7 +32,7 @@ REPLACEMENT_ENV: Final = "LITELLM_GRANIAN_REPLACEMENT_WORKER"
 RESPAWN_ON_NOTICE: Final = "LiteLLM Proxy: a Granian worker started, so a worker that exits is now replaced"
 STOP_WARNING: Final = "LiteLLM Proxy: a Granian worker failed its startup, so the proxy stops"
 CRASH_LOOP_WARNING: Final = (
-    "LiteLLM Proxy: a Granian worker exited right after its startup, so the next worker exit stops the proxy"
+    "LiteLLM Proxy: a Granian worker died right after its startup, so the next worker exit stops the proxy"
 )
 _CRASH_LOOP_NS: Final = 5_500_000_000
 _POLL_SECONDS: Final = 0.1
