@@ -3706,6 +3706,27 @@ def _stateful_upstream() -> Starlette:
     )
 
 
+@pytest.mark.asyncio
+async def test_injected_upstream_transport_works_when_ssl_configuration_cannot_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unloadable_bundle: Final = tmp_path / "not-a-ca-bundle.pem"
+    unloadable_bundle.write_text("this is not a PEM bundle\n")
+    monkeypatch.delenv("SSL_VERIFY", raising=False)
+    monkeypatch.setenv("SSL_CERT_FILE", str(unloadable_bundle))
+    app: Final = _stateful_upstream()
+
+    async with app.router.lifespan_context(app):
+        client: Final = MCPClient(
+            server_url="http://upstream/mcp",
+            transport_type=MCPTransport.http,
+            upstream_transport=httpx2.ASGITransport(app=app),
+        )
+        tools: Final = await client.list_tools()
+
+    assert sorted(tool.name for tool in tools) == ["create_feature", "select_project"]
+
+
 def _upstream_with_status_for_method(method: str, status_code: int) -> Starlette:
     service: Final = UpstreamServer("status upstream")
 

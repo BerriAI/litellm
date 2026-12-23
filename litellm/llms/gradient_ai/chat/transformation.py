@@ -1,8 +1,11 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import replace
 from types import MappingProxyType
 from typing import Final, Literal
 
+import litellm
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -12,6 +15,15 @@ from ...openai_like.chat.transformation import OpenAILikeChatConfig
 
 # Default GradientAI endpoint
 GRADIENT_AI_SERVERLESS_ENDPOINT: Final = "https://inference.do-ai.run"
+SERVERLESS_ONLY_PARAMS: Final = ("seed", "tool_choice", "tools")
+
+
+def _agent_endpoint(api_base: object) -> str | None:
+    for candidate in (api_base, get_secret_str("GRADIENT_AI_AGENT_ENDPOINT")):
+        endpoint = candidate.rstrip("/") if isinstance(candidate, str) else ""
+        if endpoint and endpoint != GRADIENT_AI_SERVERLESS_ENDPOINT:
+            return endpoint
+    return None
 
 
 class GradientAIConfig(OpenAILikeChatConfig):
@@ -60,11 +72,15 @@ class GradientAIConfig(OpenAILikeChatConfig):
             "max_tokens",
             "max_completion_tokens",
             "presence_penalty",
+            "seed",
             "stop",
             "stream",
             "stream_options",
             "temperature",
+            "tool_choice",
+            "tools",
             "top_p",
+            "user",
             # GradientAI specific parameters
             "k",
             "kb_filters",
@@ -106,11 +122,8 @@ class GradientAIConfig(OpenAILikeChatConfig):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        clean_api_base: Final = (api_base or "").rstrip("/")
-        if clean_api_base and clean_api_base != GRADIENT_AI_SERVERLESS_ENDPOINT:
-            return join_api_base(clean_api_base, "api/v1/chat/completions")
-        agent_endpoint: Final = (get_secret_str("GRADIENT_AI_AGENT_ENDPOINT") or "").rstrip("/")
-        if agent_endpoint and agent_endpoint != GRADIENT_AI_SERVERLESS_ENDPOINT:
+        agent_endpoint: Final = _agent_endpoint(api_base)
+        if agent_endpoint:
             return join_api_base(agent_endpoint, "api/v1/chat/completions")
         return f"{GRADIENT_AI_SERVERLESS_ENDPOINT}/v1/chat/completions"
 
@@ -143,15 +156,13 @@ class GradientAIConfig(OpenAILikeChatConfig):
         replace_max_completion_tokens_with_max_tokens: bool = False,
     ) -> dict[str, object]:
         supported_openai_params: Final = self.get_supported_openai_params(model=model)
-        for param, value in non_default_params.items():
-            if param in supported_openai_params:
-                optional_params[param] = value
-            elif not drop_params:
-                from litellm.utils import UnsupportedParamsError
-
-                raise UnsupportedParamsError(
-                    status_code=400,
-                    message=f"GradientAI does not support parameter '{param}'. To drop unsupported params, set `drop_params=True`.",
-                )
-
+        optional_params.update(
+            {param: value for param, value in non_default_params.items() if param in supported_openai_params}
+        )
         return optional_params
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(target, api_base=litellm.api_base or target.api_base)
+
+    def openai_params_unsupported_at_api_base(self, api_base: str | None) -> Collection[str]:
+        return SERVERLESS_ONLY_PARAMS if _agent_endpoint(litellm.api_base or api_base) is not None else ()

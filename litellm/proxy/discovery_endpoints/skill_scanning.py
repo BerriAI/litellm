@@ -17,6 +17,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.repositories import SkillSubmissionRepositoryDep
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.proxy.skill_scanning import (
     SkillScan,
@@ -173,6 +174,7 @@ async def get_skill_scan(
     "/skill-hub/submissions/{submission_id}/scan",
     tags=["Skills Hub"],
     response_model=SkillScanResponse,
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
 )
 async def start_skill_scan(
     submission_id: str,

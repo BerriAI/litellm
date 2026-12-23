@@ -136,6 +136,14 @@ def inference_chat_params(
             return {**request_params, **_responses_reasoning_effort(responses_request)}
 
 
+def _api_base(litellm_params: Mapping[str, object]) -> str | None:
+    match litellm_params.get("api_base"):
+        case str() as api_base:
+            return api_base
+        case _:
+            return None
+
+
 def dropped_tool_params(
     target: DroppingCompletionTarget | None, sent_params: Mapping[str, object], configured_drops: frozenset[str]
 ) -> frozenset[str]:
@@ -156,5 +164,6 @@ def dropped_tool_params(
             target.litellm_params.get("allowed_openai_params"),
             tuple(drop_policy(target.litellm_params).additional_drop_params),
             target.model_info,
+            _api_base(target.litellm_params),
         )
     )

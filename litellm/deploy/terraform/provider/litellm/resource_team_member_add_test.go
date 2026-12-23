@@ -272,3 +272,43 @@ func TestTeamMemberAddUpdateLeavesUnchangedSettingsAlone(t *testing.T) {
 		t.Fatalf("member_update payload must not touch unchanged allowed_models, got %v", update["allowed_models"])
 	}
 }
+
+func TestTeamMemberAddSendsBudgetOnlyAsConfigured(t *testing.T) {
+	res := resourceLiteLLMTeamMemberAdd()
+	client, requests := newTeamMemberRecordingClient(t)
+	config := func(users []string, budget ...float64) map[string]interface{} {
+		members := make([]interface{}, 0, len(users))
+		for _, user := range users {
+			members = append(members, map[string]interface{}{"user_id": user, "role": "user"})
+		}
+		c := map[string]interface{}{"team_id": "team-1", "member": members}
+		if len(budget) == 1 {
+			c["max_budget_in_team"] = budget[0]
+		}
+		return c
+	}
+
+	state := planAndApplyTeamMember(t, res, client, nil, config([]string{"user-1"}))
+	assertMemberBudget(t, "create without a budget", lastTeamMemberPayload(t, requests, "/team/member_add"), false, nil)
+
+	state = planAndApplyTeamMember(t, res, client, state, config([]string{"user-1", "user-2"}))
+	assertMemberBudget(t, "member added without a budget", lastTeamMemberPayload(t, requests, "/team/member_add"), false, nil)
+
+	state = planAndApplyTeamMember(t, res, client, state, config([]string{"user-1"}))
+	*requests = nil
+
+	state = planAndApplyTeamMember(t, res, client, state, config([]string{"user-1"}, 0))
+	assertMemberBudget(t, "explicit zero added", lastTeamMemberPayload(t, requests, "/team/member_update"), true, float64(0))
+
+	state = planAndApplyTeamMember(t, res, client, state, config([]string{"user-1"}))
+	assertMemberBudget(t, "explicit zero removed", lastTeamMemberPayload(t, requests, "/team/member_update"), true, nil)
+
+	state = planAndApplyTeamMember(t, res, client, state, config([]string{"user-1"}, 25))
+	assertMemberBudget(t, "budget added", lastTeamMemberPayload(t, requests, "/team/member_update"), true, float64(25))
+
+	planAndApplyTeamMember(t, res, client, state, config([]string{"user-1"}))
+	assertMemberBudget(t, "budget removed", lastTeamMemberPayload(t, requests, "/team/member_update"), true, nil)
+
+	planAndApplyTeamMember(t, res, client, nil, config([]string{"user-1"}, 0))
+	assertMemberBudget(t, "create with an explicit zero", lastTeamMemberPayload(t, requests, "/team/member_add"), true, float64(0))
+}

@@ -109,6 +109,8 @@ pub struct Admit {
     companion: Companion,
     /// Where `prometheus_system` records how long authenticating each admitted caller took.
     services: Option<Arc<Services>>,
+    /// The spend settings the running spend log writer carries out, the defaults without one.
+    spend: litellm_config::SpendSettings,
 }
 
 /// Where the end user a body names and the customer app definition are read from.
@@ -216,6 +218,11 @@ impl Admit {
             mcp_servers: state.mcp_servers.clone(),
             companion,
             services: state.services.clone(),
+            spend: state
+                .spend_logs
+                .as_ref()
+                .map(|logs| logs.settings())
+                .unwrap_or_default(),
             ..Self::with_defaults(config, state.inference.router.clone(), deployed)
         }
     }
@@ -255,6 +262,7 @@ impl Admit {
             mcp_servers: McpServers::default(),
             companion: Companion::Alone,
             services: None,
+            spend: litellm_config::SpendSettings::default(),
         }
     }
 

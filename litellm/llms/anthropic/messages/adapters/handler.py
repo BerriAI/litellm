@@ -1,7 +1,8 @@
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, reduce
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -18,6 +19,7 @@ from litellm._logging import verbose_logger
 from litellm.caching.caching import with_caller_message_count
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
@@ -29,6 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import (
     ROUTES_WITHOUT_MCP_SERVERS,
+    drop_policy,
     drops_mcp_servers,
     tools_without_mcp_servers,
 )
@@ -61,14 +64,23 @@ from litellm.llms.anthropic.messages.utils import (
     REASONING_EFFORT_OFF,
     RESPONSES_API_PROVIDERS,
     ProxySubCallLoggingKwargs,
+    anthropic_tool_choice_to_send,
+    current_messages_key_hash_stamp,
     drops_off_switch,
     is_reasoning_auto_summary_enabled,
     is_unconfirmed_none,
     litellm_logging_obj_from_kwargs,
     local_model_name,
+    preserving_original_request_for_replay,
     proxy_sub_call_logging_kwargs,
     proxy_sub_call_trace_id,
+    record_recovered_messages_adapter_error,
     requested_reasoning_summary,
+)
+from litellm.llms.bedrock.common_utils import (
+    BEDROCK_CONVERSE_ROUTE_PREFIX,
+    bedrock_capability_model,
+    get_bedrock_base_model,
 )
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
 from litellm.types.llms.anthropic_messages.anthropic_response import (
@@ -212,15 +224,27 @@ def _is_resent_rejection(messages: _AnthropicMessages, sent_encrypted_reasoning:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _MessagesReplay:
+    trigger: str
+    messages: _AnthropicMessages
+
+
 def _replayed_messages(
     messages: _AnthropicMessages,
     error: litellm.BadRequestError,
     completion_kwargs: _CompletionKwargs,
     sent_encrypted_reasoning: bool,
-) -> "_AnthropicMessages | None":
-    return _messages_without_rejected_reasoning(
+) -> _MessagesReplay | None:
+    without_reasoning: Final = _messages_without_rejected_reasoning(
         messages, error, completion_kwargs, sent_encrypted_reasoning
-    ) or _messages_with_renamed_tool_use_ids(messages, error)
+    )
+    if without_reasoning is not None:
+        return _MessagesReplay(trigger="rejected_encrypted_reasoning_strip", messages=without_reasoning)
+    renamed_tool_ids: Final = _messages_with_renamed_tool_use_ids(messages, error)
+    if renamed_tool_ids is not None:
+        return _MessagesReplay(trigger="tool_use_id_rename", messages=renamed_tool_ids)
+    return None
 
 
 async def _acompletion_without_rejected_reasoning(
@@ -233,11 +257,20 @@ async def _acompletion_without_rejected_reasoning(
         with resent_on(partial(_is_resent_rejection, messages, sent_encrypted_reasoning)):
             return completion_kwargs, await litellm.acompletion(**completion_kwargs)
     except litellm.BadRequestError as error:
-        replayed_messages: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
-        if replayed_messages is None:
+        replay: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
+        if replay is None:
             raise
-        replay_kwargs: Final = prepare_replay(replayed_messages)
-        return replay_kwargs, await litellm.acompletion(**replay_kwargs)
+        replay_kwargs: Final = prepare_replay(replay.messages)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(completion_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger=replay.trigger,
+            model=_completion_text(completion_kwargs, "model"),
+            retried_request_kwargs=replay_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return replay_kwargs, await litellm.acompletion(**replay_kwargs)
 
 
 def _completion_without_rejected_reasoning(
@@ -250,11 +283,20 @@ def _completion_without_rejected_reasoning(
         with resent_on(partial(_is_resent_rejection, messages, sent_encrypted_reasoning)):
             return completion_kwargs, litellm.completion(**completion_kwargs)
     except litellm.BadRequestError as error:
-        replayed_messages: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
-        if replayed_messages is None:
+        replay: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
+        if replay is None:
             raise
-        replay_kwargs: Final = prepare_replay(replayed_messages)
-        return replay_kwargs, litellm.completion(**replay_kwargs)
+        replay_kwargs: Final = prepare_replay(replay.messages)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(completion_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger=replay.trigger,
+            model=_completion_text(completion_kwargs, "model"),
+            retried_request_kwargs=replay_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return replay_kwargs, litellm.completion(**replay_kwargs)
 
 
 def _is_compaction_block(block: object) -> bool:
@@ -584,6 +626,19 @@ def _record_bridged_model_response(logging_obj: LiteLLMLoggingObject | None, com
         logging_obj.record_bridged_model_response(completion_response)
 
 
+_CONVERSE_STAMP_PROBE: Final[Mapping[str, object]] = MappingProxyType(
+    {"metadata": {"user_id": ""}, "extra_body": {"metadata": {"user_id": ""}}}
+)
+
+
+def _drops_converse_stamp(param: object) -> bool:
+    if not isinstance(param, str):
+        return False
+    return param in _CONVERSE_STAMP_PROBE or delete_nested_value(_CONVERSE_STAMP_PROBE, param) != dict(
+        _CONVERSE_STAMP_PROBE
+    )
+
+
 class LiteLLMMessagesToCompletionTransformationHandler:
     @staticmethod
     def _route_openai_thinking_to_responses_api_if_needed(
@@ -890,8 +945,18 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             request_data["temperature"] = temperature
         if thinking:
             request_data["thinking"] = thinking
-        if tool_choice and (request_tools or not tools):
-            request_data["tool_choice"] = tool_choice
+        sent_tool_choice: Final = (
+            anthropic_tool_choice_to_send(
+                tool_choice,
+                dropped="tool_choice" in drop_policy(provider_kwargs).additional_drop_params,
+                model=model,
+                llm_provider=target_provider,
+            )
+            if request_tools or not tools
+            else None
+        )
+        if sent_tool_choice:
+            request_data["tool_choice"] = sent_tool_choice
         if request_tools:
             request_data["tools"] = request_tools
         if top_k is not None:
@@ -910,6 +975,8 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         extra_kwargs = extra_kwargs if extra_kwargs is not None else {}
         if "output_config" in extra_kwargs:
             request_data["output_config"] = extra_kwargs["output_config"]
+        if extra_kwargs.get("service_tier") is not None:
+            request_data["service_tier"] = extra_kwargs["service_tier"]
 
         deployment_model_info: Final = model_info_with_request_base_model(provider_kwargs)
         deployment_effort: Final = reasoning_effort_level(extra_kwargs.get("reasoning_effort"))
@@ -998,6 +1065,51 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             if key not in excluded_keys and key not in completion_kwargs and value is not None:
                 completion_kwargs[key] = value
 
+        stamp: Final = current_messages_key_hash_stamp()
+        is_bedrock_converse: Final = target_provider == "bedrock" and model.removeprefix("bedrock/").startswith(
+            BEDROCK_CONVERSE_ROUTE_PREFIX
+        )
+        if (
+            stamp is not None
+            and is_bedrock_converse
+            and get_bedrock_base_model(
+                bedrock_capability_model(
+                    model, None if deployment_model_info is None else deployment_model_info.get("base_model")
+                )
+            ).startswith("anthropic.claude")
+        ):
+            converse_drops: Final = as_object_list(completion_kwargs.get("additional_drop_params")) or []
+            stamp_drops: Final = [param for param in converse_drops if _drops_converse_stamp(param)]
+            extra_body: Final = (
+                as_str_mapping(
+                    reduce(
+                        delete_nested_value,
+                        (param for param in stamp_drops if isinstance(param, str)),
+                        {"extra_body": as_str_mapping(completion_kwargs.get("extra_body")) or {}},
+                    ).get("extra_body")
+                )
+                or {}
+            )
+            extra_metadata: Final = (
+                {} if "metadata" in stamp_drops else as_str_mapping(extra_body.get("metadata")) or {}
+            )
+            completion_kwargs["extra_body"] = {
+                **{key: value for key, value in extra_body.items() if key != "user"},
+                "metadata": {**extra_metadata, "user_id": stamp.key_hash},
+            }
+            if stamp_drops:
+                completion_kwargs["additional_drop_params"] = [
+                    param for param in converse_drops if param not in stamp_drops
+                ]
+            completion_kwargs.pop("user", None)
+        elif stamp is not None:
+            caller_extra_body: Final = as_str_mapping(completion_kwargs.get("extra_body"))
+            if caller_extra_body is not None and "user" in caller_extra_body:
+                completion_kwargs["extra_body"] = {**caller_extra_body, "user": stamp.key_hash}
+            requested_drops: Final = as_object_list(completion_kwargs.get("additional_drop_params"))
+            if requested_drops is not None:
+                completion_kwargs["additional_drop_params"] = [param for param in requested_drops if param != "user"]
+
         if (
             "reasoning_effort" in openai_request
             and LiteLLMMessagesToCompletionTransformationHandler._drops_client_effort(
@@ -1007,8 +1119,17 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             del completion_kwargs["reasoning_effort"]
 
         explicit_prompt_cache_key: Final = extra_kwargs.get("prompt_cache_key")
+        cache_key_hint: Final = None if stamp is None else stamp.cache_key_hint
         if explicit_prompt_cache_key is not None:
             completion_kwargs["prompt_cache_key"] = explicit_prompt_cache_key
+        elif (
+            "prompt_cache_key" not in completion_kwargs
+            and cache_key_hint is not None
+            and LiteLLMAnthropicMessagesAdapter.supports_prompt_cache_key(
+                cache_key_hint, model, target_provider, api_base if isinstance(api_base, str) else None
+            )
+        ):
+            completion_kwargs["prompt_cache_key"] = cache_key_hint
 
         # Normalize reasoning_effort based on model capabilities
         # (e.g. "max" → "xhigh"/"high", "minimal" → "low" if unsupported)
@@ -1043,7 +1164,9 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         if not isinstance(model, str):
             return None
         thinking: Final = as_str_mapping(request_options.get("thinking"))
-        tool_choice: Final = as_str_mapping(request_options.get("tool_choice"))
+        tool_choice: Final = anthropic_tool_choice_to_send(
+            as_str_mapping(request_options.get("tool_choice")), dropped=True, model=model, llm_provider=None
+        )
         requested_output_format: Final = as_str_mapping(output_format)
         output_config: Final = request_options.get("output_config")
         try:
