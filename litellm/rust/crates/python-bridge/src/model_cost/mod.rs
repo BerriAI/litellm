@@ -219,6 +219,17 @@ impl ModelCostMap {
         }
     }
 
+    /// `install` for the host's own file, which an operator may trim to the models they serve, so it is never size
+    /// checked
+    fn install_local(&self, py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
+        match crate::logger::capture(py)
+            .scope(|| CostMap::read(body, None, IntegrityLimits::UNCHECKED))
+        {
+            Ok(cost_map) => self.install_document(py, cost_map),
+            Err(error) => to_rejected(py, &error),
+        }
+    }
+
     #[getter]
     fn min_model_count(&self) -> usize {
         self.limits.min_model_count()
