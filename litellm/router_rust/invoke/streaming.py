@@ -271,7 +271,6 @@ class StreamAttempt:
         return self.total_deadline is not None and self.total_deadline.remaining() == 0
 
     def fallback_sync(self, trigger: BaseException) -> object:
-        self._drop_first_token()
         self.close_pod_lease()
         with under_total_deadline(self.total_deadline):
             return self.core.recover_stream_sync(
