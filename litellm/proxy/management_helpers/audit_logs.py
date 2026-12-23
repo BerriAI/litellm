@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import functools
 import json
+import os
 import queue
+import select
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -20,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, redact_credentials_in_payload
 from litellm.proxy._types import (
@@ -48,8 +51,19 @@ _STDOUT_AUDIT_LOG_REDACTOR: Final = SensitiveDataMasker(sensitive_patterns={"pas
 
 
 def _write_stdout_line(line: str) -> None:
-    _ = sys.stdout.write(line)
-    sys.stdout.flush()
+    """Writes to the stdout file descriptor directly, so a stuck write never holds the sys.stdout lock that interpreter exit needs."""
+    try:
+        fd: Final = sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        _ = sys.stdout.write(line)
+        sys.stdout.flush()
+        return
+    pending = memoryview(line.encode())
+    while pending:
+        try:
+            pending = pending[os.write(fd, pending) :]
+        except BlockingIOError:
+            _ = select.select([], [fd], [])
 
 
 class _StdoutAuditLogWriter:
@@ -96,31 +110,33 @@ class _StdoutAuditLogWriter:
 _STDOUT_AUDIT_LOG_WRITER: Final = _StdoutAuditLogWriter()
 
 
-def _redact_json_string(value: str) -> str:
+def _redact_json_string(value: str, depth: int) -> str:
     try:
         decoded: Final[JsonValue] = json.loads(value)
     except json.JSONDecodeError:
         return value
-    return json.dumps(_redact_json_values(decoded)) if isinstance(decoded, dict | list) else value
+    return json.dumps(_redact_json_values(decoded, depth)) if isinstance(decoded, dict | list) else value
 
 
-def _redact_json_values(value: JsonValue) -> object:
+def _redact_json_values(value: JsonValue, depth: int = 0) -> object:
     """Redacts sensitive keys, including inside strings that hold a JSON object or array, such as team metadata."""
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return value
     match value:
         case dict():
             return redact_credentials_in_payload(
-                {key: _redact_json_values(item) for key, item in value.items()}, _STDOUT_AUDIT_LOG_REDACTOR
+                {key: _redact_json_values(item, depth + 1) for key, item in value.items()}, _STDOUT_AUDIT_LOG_REDACTOR
             )
         case list():
-            return [_redact_json_values(item) for item in value]
+            return [_redact_json_values(item, depth + 1) for item in value]
         case str():
-            return _redact_json_string(value)
+            return _redact_json_string(value, depth + 1)
         case _:
             return value
 
 
 def _stdout_audit_value(value: str | None) -> str | None:
-    return None if value is None else _redact_json_string(value)
+    return None if value is None else _redact_json_string(value, 0)
 
 
 class _StdoutAuditLogger(CustomLogger):

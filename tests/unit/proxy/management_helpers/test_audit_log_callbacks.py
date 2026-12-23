@@ -6,6 +6,7 @@ Tests the flow: create_audit_log_for_update -> _dispatch_audit_log_to_callbacks 
 
 import asyncio
 import json
+import os
 import sys
 import threading
 from datetime import datetime, timezone
@@ -733,6 +734,30 @@ async def test_stdout_audit_callback_drops_lines_once_the_queue_is_full(
     assert [r.getMessage() for r in caplog.records] == [
         "stdout audit log queue is full (1 lines), dropping audit log audit-2"
     ]
+
+
+@pytest.mark.asyncio
+async def test_stdout_audit_writer_writes_a_whole_line_to_a_non_blocking_stdout_pipe(monkeypatch: pytest.MonkeyPatch):
+    read_end, write_end = os.pipe()
+    os.set_blocking(write_end, False)
+
+    class _PipeStdout:
+        def fileno(self) -> int:
+            return write_end
+
+    line = json.dumps({"id": "audit-1", "note": "x" * 300_000}) + "\n"
+    monkeypatch.setattr(sys, "stdout", _PipeStdout())
+    writer = audit_logs_module._StdoutAuditLogWriter()
+    reading = asyncio.ensure_future(asyncio.to_thread(lambda: b"".join(iter(lambda: os.read(read_end, 65536), b""))))
+    try:
+        assert writer.submit(line)
+        await asyncio.wait_for(asyncio.to_thread(writer.join), 5)
+    finally:
+        os.close(write_end)
+        received = await reading
+        os.close(read_end)
+
+    assert received.decode() == line
 
 
 @pytest.mark.asyncio

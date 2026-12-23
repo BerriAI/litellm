@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 from typing import Final
 
-_EVENTS: Final = 200
+_EVENTS: Final = 2000
 
 _FILL_STUCK_STDOUT_THEN_EXIT: Final = f"""
 import asyncio, json, sys
@@ -41,7 +41,6 @@ print("event loop finished", file=sys.stderr, flush=True)
 
 
 def test_stdout_audit_callback_lets_the_process_exit_while_stdout_is_not_read(tmp_path: Path):
-    """Python may abort at shutdown when the stuck writer holds the stdout lock, so only the exit itself is asserted."""
     stderr_path: Final = tmp_path / "stderr.txt"
     unread, stdout = os.pipe()
     try:
@@ -59,6 +58,7 @@ def test_stdout_audit_callback_lets_the_process_exit_while_stdout_is_not_read(tm
     except subprocess.TimeoutExpired as error:
         raise AssertionError(f"process did not exit with {_EVENTS} audit lines stuck on stdout: {stderr_path.read_text()}") from error
 
-    assert "event loop finished" in stderr_path.read_text(), f"exit code {child.returncode}: {stderr_path.read_text()}"
+    assert child.returncode == 0, f"exit code {child.returncode}: {stderr_path.read_text()}"
+    assert "event loop finished" in stderr_path.read_text(), stderr_path.read_text()
     assert 0 < len(printed) < _EVENTS, f"{len(printed)} lines printed before exit"
     assert json.loads(printed[0])["id"] == "audit-0"
