@@ -773,7 +773,11 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
 
         if purpose == "batch":
             if passthrough:
-                return _batch_s3_object_name(model or "")
+                if not model or not model.strip():
+                    raise ValueError(
+                        "Bedrock passthrough batch upload requires a non-empty `model` for S3 object naming."
+                    )
+                return _batch_s3_object_name(model)
             ## 1. If jsonl, check if there's a model name
             file_content: Final = self._get_content_from_openai_file(extracted_file_data_content)
             batch_model: Final = _batch_file_model(file_content)

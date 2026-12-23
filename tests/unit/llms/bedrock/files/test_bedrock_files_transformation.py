@@ -5400,3 +5400,11 @@ def test_bedrock_passthrough_create_file_uploads_raw_native_jsonl_and_uses_deplo
         request["url"]
     )
     assert str(request["url"]).endswith(".jsonl")
+
+    with pytest.raises(ValueError, match="non-empty `model`"):
+        config.get_object_name(
+            {"content": native_content.encode("utf-8")},
+            "batch",
+            passthrough=True,
+            model="",
+        )

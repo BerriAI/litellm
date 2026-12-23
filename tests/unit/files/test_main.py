@@ -990,6 +990,16 @@ def test_create_file_passthrough_allows_bedrock_batch_and_rejects_non_batch(monk
     assert exc_info.value.status_code == 400
     assert "bedrock" in exc_info.value.message
 
+    with pytest.raises(litellm.exceptions.BadRequestError) as missing_model_exc:
+        litellm.create_file(
+            file=("native.jsonl", native_jsonl, "application/jsonl"),
+            purpose="batch",
+            custom_llm_provider="bedrock",
+            passthrough=True,
+        )
+    assert missing_model_exc.value.status_code == 400
+    assert "model" in missing_model_exc.value.message
+
     with respx.mock() as upstream:
         put_route: Final = upstream.put(
             url__regex=r"https://s3\.us-east-1\.amazonaws\.com/my-bucket/.*\.jsonl$"

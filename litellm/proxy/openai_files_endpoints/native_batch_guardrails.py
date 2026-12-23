@@ -18,16 +18,53 @@ from litellm.types.utils import CallTypes, CallTypesLiteral
 
 _ALLOWED_TEXT_BLOCK_KEYS: Final = frozenset({"type", "text", "cache_control", "cachePoint"})
 _BENIGN_METADATA_BLOCK_KEYS: Final = frozenset({"cachePoint", "cache_control"})
-_UNSCANNABLE_TOP_LEVEL_KEYS: Final = frozenset(
+_FAMILY_PRIMARY_KEYS: Final = frozenset({"messages", "prompt", "inputText", "texts"})
+_MESSAGES_ALLOWED_TOP_LEVEL_KEYS: Final = frozenset(
     {
-        "tools",
-        "toolConfig",
-        "tool_choice",
-        "functions",
-        "function_call",
-        "inputImage",
-        "images",
-        "documents",
+        "messages",
+        "system",
+        "anthropic_version",
+        "anthropic_beta",
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stop_sequences",
+        "thinking",
+        "metadata",
+        "inferenceConfig",
+        "schemaVersion",
+        "performanceConfig",
+    }
+)
+_PROMPT_ALLOWED_TOP_LEVEL_KEYS: Final = frozenset(
+    {
+        "prompt",
+        "max_gen_len",
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stop",
+        "stop_sequences",
+    }
+)
+_INPUT_TEXT_ALLOWED_TOP_LEVEL_KEYS: Final = frozenset(
+    {
+        "inputText",
+        "textGenerationConfig",
+        "dimensions",
+        "normalize",
+        "embeddingTypes",
+    }
+)
+_COHERE_TEXTS_ALLOWED_TOP_LEVEL_KEYS: Final = frozenset(
+    {
+        "texts",
+        "input_type",
+        "truncate",
+        "embedding_types",
+        "output_dimension",
     }
 )
 
@@ -308,18 +345,28 @@ def _project_cohere_texts(model_input: Mapping[str, object]) -> NativeScanProjec
 def project_bedrock_model_input(model_input: Mapping[str, object]) -> NativeScanProjection | None:
     """
     Map a native Bedrock ``modelInput`` object to standard chat ``messages`` for pre-call
-    guardrail scanning. Returns ``None`` (fail closed) on any schema, non-text block, or
-    unprojected content-bearing field (such as ``tools`` / ``toolConfig``) that cannot be
-    read and redacted safely.
+    guardrail scanning. Returns ``None`` (fail closed) unless exactly one supported family
+    is present and every top-level key is in that family's allowlist, so unprojected
+    content-bearing fields (such as ``tools``, ``toolConfig``, or
+    ``additionalModelRequestFields``) can never bypass scanning.
     """
-    if model_input.keys() & _UNSCANNABLE_TOP_LEVEL_KEYS:
+    matched_families: Final = model_input.keys() & _FAMILY_PRIMARY_KEYS
+    if len(matched_families) != 1:
         return None
-    if "messages" in model_input:
+    if "messages" in matched_families:
+        if model_input.keys() - _MESSAGES_ALLOWED_TOP_LEVEL_KEYS:
+            return None
         return _project_messages_family(model_input)
-    if "prompt" in model_input:
+    if "prompt" in matched_families:
+        if model_input.keys() - _PROMPT_ALLOWED_TOP_LEVEL_KEYS:
+            return None
         return _project_top_level_string(model_input, key="prompt", family=BedrockNativeBatchInputFamily.PROMPT)
-    if "inputText" in model_input:
+    if "inputText" in matched_families:
+        if model_input.keys() - _INPUT_TEXT_ALLOWED_TOP_LEVEL_KEYS:
+            return None
         return _project_top_level_string(model_input, key="inputText", family=BedrockNativeBatchInputFamily.INPUT_TEXT)
-    if "texts" in model_input:
+    if "texts" in matched_families:
+        if model_input.keys() - _COHERE_TEXTS_ALLOWED_TOP_LEVEL_KEYS:
+            return None
         return _project_cohere_texts(model_input)
     return None

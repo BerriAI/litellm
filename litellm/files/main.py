@@ -241,6 +241,22 @@ def create_file(
                     request=httpx.Request(method="create_file", url="https://github.com/BerriAI/litellm"),
                 ),
             )
+        if litellm_params_dict.get("passthrough") is True and custom_llm_provider == "bedrock":
+            bedrock_model: Final = litellm_params_dict.get("model")
+            if not isinstance(bedrock_model, str) or not bedrock_model.strip():
+                raise litellm.exceptions.BadRequestError(
+                    message=(
+                        "`passthrough=True` with custom_llm_provider='bedrock' requires a non-empty `model` "
+                        "so LiteLLM can encode the Bedrock model in the S3 batch object key."
+                    ),
+                    model="n/a",
+                    llm_provider="bedrock",
+                    response=httpx.Response(
+                        status_code=400,
+                        content="bedrock passthrough requires model",
+                        request=httpx.Request(method="create_file", url="https://github.com/BerriAI/litellm"),
+                    ),
+                )
 
         ### TIMEOUT LOGIC ###
         timeout = optional_params.timeout or kwargs.get("request_timeout", 600) or 600

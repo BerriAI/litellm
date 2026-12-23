@@ -1381,6 +1381,14 @@ async def test_native_bedrock_blocked_row_drops_and_reports_record_id():
             "messages": [{"role": "user", "content": [{"text": "hello"}]}],
             "toolConfig": {"tools": [{"toolSpec": {"name": "lookup", "description": "secret-tool-desc"}}]},
         },
+        {
+            "messages": [{"role": "user", "content": [{"text": "hello"}]}],
+            "additionalModelRequestFields": {"extra_prompt": "unscanned-secret"},
+        },
+        {
+            "messages": [{"role": "user", "content": "hello"}],
+            "prompt": "unscanned-second-family",
+        },
         {"unknownField": "cannot-read"},
         {"texts": ["ok", 123]},
     ],
@@ -1390,6 +1398,8 @@ async def test_native_bedrock_blocked_row_drops_and_reports_record_id():
         "extra-turn-key",
         "anthropic-tools",
         "converse-tool-config",
+        "additional-model-request-fields",
+        "dual-family-messages-and-prompt",
         "unknown-schema",
         "non-str-cohere-texts",
     ],
