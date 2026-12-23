@@ -1518,7 +1518,9 @@ def _make_agent_command(binary: str, display_name: str) -> click.Command:
     @click.command(
         name=binary,
         context_settings={"ignore_unknown_options": True},
-        short_help=f"Run {display_name} through your LiteLLM proxy",
+        short_help="Run Claude Code through LiteLLM or with a local connection"
+        if binary == "claude"
+        else f"Run {display_name} through your LiteLLM proxy",
         hidden=binary in _HIDDEN_AGENTS,
     )
     @click.option("--skip-verify", is_flag=True, default=False, help=_SKIP_VERIFY_HELP)
@@ -1545,7 +1547,11 @@ def _make_agent_command(binary: str, display_name: str) -> click.Command:
         _launch(ctx, binary, list(args), skip_verify=skip_verify, subscription=subscription)
 
     _command.help = (
-        f"Run {display_name} routed through your LiteLLM proxy.\n\n"
+        "By default, route Claude Code through your LiteLLM proxy and forward arguments to claude. "
+        "With --user-connection, LiteLLM checks your linked account and Claude Code sends a single prompt "
+        "directly to Anthropic. Supply it on stdin without other options or arguments."
+        if binary == "claude"
+        else f"Run {display_name} routed through your LiteLLM proxy.\n\n"
         f"Logs in with LiteLLM if needed, verifies your key against the proxy, "
         f"exports the env vars {binary} reads, then hands off. Any arguments are "
         f"forwarded to `{binary}`."
