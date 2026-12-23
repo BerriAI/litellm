@@ -1389,6 +1389,14 @@ async def test_native_bedrock_blocked_row_drops_and_reports_record_id():
             "messages": [{"role": "user", "content": "hello"}],
             "prompt": "unscanned-second-family",
         },
+        {
+            "messages": [{"role": "user", "content": "hello"}],
+            "output_config": {"format": {"type": "json_schema", "schema": {"description": "unscanned-secret"}}},
+        },
+        {
+            "messages": [{"role": "user", "content": "hello"}],
+            "output_config": {"effort": "unscanned-secret"},
+        },
         {"unknownField": "cannot-read"},
         {"texts": ["ok", 123]},
     ],
@@ -1400,6 +1408,8 @@ async def test_native_bedrock_blocked_row_drops_and_reports_record_id():
         "converse-tool-config",
         "additional-model-request-fields",
         "dual-family-messages-and-prompt",
+        "output-config-format-schema",
+        "output-config-freeform-effort",
         "unknown-schema",
         "non-str-cohere-texts",
     ],
@@ -1469,3 +1479,35 @@ async def test_native_bedrock_literal_skip_text_is_scanned_and_redacted():
     rewritten = json.loads(rewrite_batch_input_file(source, result).read().decode("utf-8").strip())
     assert rewritten["modelInput"]["system"][0]["text"] == "[REDACTED]"
     assert rewritten["modelInput"]["messages"][0]["content"][0]["text"] == "[REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_native_bedrock_output_config_effort_is_preserved_during_guardrail_scan():
+    row = {
+        "recordId": "rec-effort",
+        "modelInput": {
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": 128,
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": "redact secret-effort"}],
+        },
+    }
+    source = _jsonl(row)
+
+    def _redact_secret(data):
+        for msg in data["messages"]:
+            msg["content"] = msg["content"].replace("secret-effort", "[REDACTED]")
+        return data
+
+    result = await scan_batch_input_file(
+        file_source=source,
+        request_metadata={},
+        user_api_key_dict=UserAPIKeyAuth(api_key="k"),
+        proxy_logging_obj=FakeProxyLogging(_redact_secret),
+        native_provider="bedrock",
+    )
+
+    assert isinstance(result, BatchScanResult)
+    rewritten = json.loads(rewrite_batch_input_file(source, result).read().decode("utf-8").strip())
+    assert rewritten["modelInput"]["output_config"] == {"effort": "high"}
+    assert rewritten["modelInput"]["messages"] == [{"role": "user", "content": "redact [REDACTED]"}]

@@ -32,11 +32,13 @@ _MESSAGES_ALLOWED_TOP_LEVEL_KEYS: Final = frozenset(
         "stop_sequences",
         "thinking",
         "metadata",
+        "output_config",
         "inferenceConfig",
         "schemaVersion",
         "performanceConfig",
     }
 )
+_ALLOWED_OUTPUT_CONFIG_EFFORTS: Final = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
 _PROMPT_ALLOWED_TOP_LEVEL_KEYS: Final = frozenset(
     {
         "prompt",
@@ -279,7 +281,19 @@ def _project_message_turn(
     return (messages, slots)
 
 
+def _is_safe_output_config(value: object) -> bool:
+    config: Final = as_str_mapping(value)
+    if config is None or config.keys() - {"effort"}:
+        return False
+    if "effort" not in config:
+        return True
+    effort: Final = config["effort"]
+    return isinstance(effort, str) and effort in _ALLOWED_OUTPUT_CONFIG_EFFORTS
+
+
 def _project_messages_family(model_input: Mapping[str, object]) -> NativeScanProjection | None:
+    if "output_config" in model_input and not _is_safe_output_config(model_input["output_config"]):
+        return None
     raw_messages: Final = as_object_list(model_input.get("messages"))
     if not raw_messages:
         return None
