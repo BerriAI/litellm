@@ -406,8 +406,10 @@ async def test_silent_pooler_cannot_hold_the_scheduler(store: Store, operation: 
     async def reaped() -> bool:
         return bool(children) and children[0].returncode is not None
 
-    async def ended_as_crash() -> bool:
-        return (await saved(store, source.source_id)).error == "crash"
+    async def claim_ended() -> bool:
+        # The release can still get through once the pooler heals. If not, the claim expires and is saved as a crash.
+        record: Final = await saved(store, source.source_id)
+        return (record.result, record.error) in (("cancelled", None), ("failed", "crash"))
 
     async def succeeded() -> bool:
         return (await saved(store, source.source_id)).result == "succeeded"
@@ -428,7 +430,7 @@ async def test_silent_pooler_cannot_hold_the_scheduler(store: Store, operation: 
                     await eventually(reaped, 40)
                     assert loop.time() - began < 30
                     pooler.heal()
-                    await eventually(ended_as_crash, 25)
+                    await eventually(claim_ended, 25)
                 case "finish":
                     await eventually(succeeded, 14)
                 case _:
