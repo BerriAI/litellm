@@ -23150,6 +23150,7 @@
       "gatewayUrlHint": "Filled in for the developer and locked",
       "signIn": "Sign-in",
       "signInHint": "No virtual keys are handed out",
+      "signInKeyHint": "Each developer pastes a virtual key",
       "signInSso": "SSO",
       "signInKey": "Virtual key",
       "lockConnection": "Models come from the gateway only",

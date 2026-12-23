@@ -57,9 +57,10 @@ export default function DevelopersTab({ onSeeSpend }: { onSeeSpend: () => void }
         <StatCard value={ROLLOUT.bypassedRequests} label={t("vscodeCopilot.developers.stats.bypassed")} />
       </div>
       <Card>
-        <CardContent className="flex flex-col gap-4">
+        <CardContent className="flex min-w-0 flex-col gap-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <ToggleGroup
+              className="max-w-full flex-wrap"
               variant="outline"
               size="sm"
               value={[filter]}
@@ -75,7 +76,7 @@ export default function DevelopersTab({ onSeeSpend }: { onSeeSpend: () => void }
             <Input
               aria-label={t("vscodeCopilot.developers.search")}
               placeholder={t("vscodeCopilot.developers.search")}
-              className="w-64"
+              className="w-64 max-w-full"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
             />

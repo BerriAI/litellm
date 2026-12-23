@@ -16,12 +16,12 @@ type SignIn = "sso" | "key";
 
 function SettingRow({ label, hint, children }: { label: string; hint: string; children: React.ReactNode }) {
   return (
-    <div className="flex items-center justify-between gap-6 py-4 first:pt-0 last:pb-0">
-      <div className="min-w-0">
+    <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-4 first:pt-0 last:pb-0">
+      <div className="min-w-0 flex-1 basis-48">
         <p className="text-sm font-medium text-foreground">{label}</p>
         <p className="mt-0.5 text-sm text-muted-foreground">{hint}</p>
       </div>
-      <div className="shrink-0">{children}</div>
+      <div className="max-w-full">{children}</div>
     </div>
   );
 }
@@ -44,7 +44,7 @@ export default function RolloutTab() {
   const policy = JSON.stringify(settings, null, 2);
 
   return (
-    <div className="grid items-start gap-6 lg:grid-cols-2">
+    <div className="grid items-start gap-6 *:min-w-0 lg:grid-cols-2">
       <Card>
         <CardHeader>
           <CardTitle>{t("vscodeCopilot.rollout.settingsTitle")}</CardTitle>
@@ -54,12 +54,15 @@ export default function RolloutTab() {
           <SettingRow label={t("vscodeCopilot.rollout.gatewayUrl")} hint={t("vscodeCopilot.rollout.gatewayUrlHint")}>
             <Input
               aria-label={t("vscodeCopilot.rollout.gatewayUrl")}
-              className="w-64 font-mono text-xs"
+              className="w-64 max-w-full font-mono text-xs"
               value={gatewayUrl}
               onChange={(event) => setGatewayUrl(event.target.value)}
             />
           </SettingRow>
-          <SettingRow label={t("vscodeCopilot.rollout.signIn")} hint={t("vscodeCopilot.rollout.signInHint")}>
+          <SettingRow
+            label={t("vscodeCopilot.rollout.signIn")}
+            hint={t(signIn === "sso" ? "vscodeCopilot.rollout.signInHint" : "vscodeCopilot.rollout.signInKeyHint")}
+          >
             <Select
               items={[
                 { value: "sso", label: t("vscodeCopilot.rollout.signInSso") },
