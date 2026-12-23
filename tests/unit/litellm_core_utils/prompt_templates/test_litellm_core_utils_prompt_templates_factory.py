@@ -49,6 +49,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_ollama_image,
     convert_url_to_base64,
     create_anthropic_image_param,
+    custom_prompt,
     encode_tool_call_id_with_signature,
     function_call_prompt,
     get_thought_signature_from_tool,
@@ -56,6 +57,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     has_tool_with_name,
     llama_2_chat_pt,
     make_valid_bedrock_tool_name,
+    map_system_message_pt,
     ollama_pt,
     parse_mime_type,
     prompt_factory,
@@ -1300,7 +1302,9 @@ async def test_bedrock_converse_lets_modify_params_continue_an_empty_trailing_us
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
-    "content", ["", "   ", [{"type": "text", "text": ""}]], ids=["empty-string", "whitespace-string", "empty-text-block"]
+    "content",
+    ["", "   ", [{"type": "text", "text": ""}]],
+    ids=["empty-string", "whitespace-string", "empty-text-block"],
 )
 async def test_bedrock_converse_fills_a_blank_trailing_user_turn_under_a_guardrail(
     use_async: bool, content: object
@@ -2374,24 +2378,30 @@ def test_bedrock_get_document_format_mimetypes_success():
 #     assert result["images"] == ["http://example.com/image.jpg"]
 
 
-def test_vertex_ai_transform_empty_function_call_arguments():
-    """
-    Test that the _transform_parts method handles empty function call arguments correctly
-    """
+@pytest.mark.parametrize(
+    "function",
+    [{"name": "list_directory", "arguments": ""}, {"name": "list_directory"}],
+    ids=["empty_string_arguments", "missing_arguments"],
+)
+@pytest.mark.parametrize("legacy_function_call", [False, True], ids=["tool_calls", "function_call"])
+def test_convert_to_gemini_tool_call_invoke_sends_empty_args_for_a_call_without_arguments(
+    function: dict[str, str], legacy_function_call: bool
+) -> None:
     from litellm.litellm_core_utils.prompt_templates.factory import (
-        VertexFunctionCall,
-        _gemini_tool_call_invoke_helper,
+        convert_to_gemini_tool_call_invoke,
     )
 
-    function_call = {
-        "name": "get_weather",
-        "arguments": "",
-    }
-    result: VertexFunctionCall = _gemini_tool_call_invoke_helper(function_call)
-    print(result)
-    assert result["args"] == {
-        "type": "object",
-    }
+    message: Final = (
+        {"role": "assistant", "content": None, "function_call": function}
+        if legacy_function_call
+        else {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": function}],
+        }
+    )
+    parts: Final = convert_to_gemini_tool_call_invoke(message)
+    assert [part["function_call"] for part in parts] == [{"name": "list_directory", "args": {}}]
 
 
 @pytest.mark.parametrize(
@@ -2514,7 +2524,9 @@ async def test_bedrock_process_image_async_factory():
     image_url = "data:application/pdf; qs=0.001;base64,JVBERi0xLjQKJcOkw7zDtsOfCjIgMCBvYmoKPDwvTGVuZ3RoIDMgMCBSL0ZpbHRlci9GbGF0ZURlY29kZT4"
 
     content_block = await BedrockImageProcessor.process_image_async(image_url=image_url, format=None)
-    print(f"content_block: {content_block}")
+
+    assert content_block["document"]["format"] == "pdf"
+    assert content_block["document"]["source"] == {"bytes": image_url.partition("base64,")[2]}
 
 
 def test_unpack_defs_resolves_nested_ref_inside_anyof_items():
@@ -2918,10 +2930,20 @@ _CLIP_WITH_SETTINGS_RESULT: Final = {
         {"type": "text", "text": '{"ok":true}'},
         {
             "type": "video_url",
-            "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "detail": "high", "video_metadata": {"fps": 2}},
+            "video_url": {
+                "url": "data:video/mp4;base64,AAAAGGZ0eXA=",
+                "detail": "high",
+                "video_metadata": {"fps": 2, "content_layers": ["FRAMES"]},
+            },
         },
     ],
 }
+_CLIP_WITH_CONTENT_LAYERS_RESULT: Final = _tool_result_with(
+    {
+        "type": "video_url",
+        "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"content_layers": ["AUDIO"]}},
+    }
+)
 
 
 def test_gemini_tool_result_video_carries_its_detail_and_metadata_into_the_function_response() -> None:
@@ -2938,7 +2960,7 @@ def test_gemini_tool_result_video_carries_its_detail_and_metadata_into_the_funct
                     {
                         "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
                         "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"},
-                        "video_metadata": {"fps": 2},
+                        "video_metadata": {"fps": 2, "contentLayers": ["FRAMES"]},
                     }
                 ],
             }
@@ -2946,53 +2968,239 @@ def test_gemini_tool_result_video_carries_its_detail_and_metadata_into_the_funct
     ]
 
 
-def test_vertex_tool_result_video_settings_are_a_bad_request_since_vertex_ignores_them() -> None:
-    with pytest.raises(litellm.BadRequestError, match="Vertex ignores detail and video_metadata") as excinfo:
-        convert_to_gemini_tool_call_result(
-            _CLIP_WITH_SETTINGS_RESULT, None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash"
-        )
+_INLINE_CLIP: Final = {"inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"}}
+_INLINE_SOUND: Final = {"inline_data": {"data": "c291bmQ=", "mime_type": "audio/mpeg"}}
+_INLINE_PDF: Final = {"inline_data": {"data": "JVBERg==", "mime_type": "application/pdf"}}
+_SHEET_MIME: Final = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_SOUND_SLICE: Final = {"start_offset": "60s", "end_offset": "90s"}
+_VERTEX_IGNORED_SETTINGS: Final = pytest.mark.parametrize(
+    ("result", "ignored", "kept"),
+    [
+        pytest.param(
+            _CLIP_WITH_SETTINGS_RESULT,
+            "detail, video_metadata, video_metadata.content_layers",
+            _INLINE_CLIP,
+            id="video-detail-and-metadata",
+        ),
+        pytest.param(
+            _CLIP_WITH_CONTENT_LAYERS_RESULT, "video_metadata.content_layers", _INLINE_CLIP, id="video-content-layers"
+        ),
+        pytest.param(
+            _tool_result_with(
+                {
+                    "type": "file",
+                    "file": {"file_data": "data:audio/mpeg;base64,c291bmQ=", "audio_metadata": _SOUND_SLICE},
+                }
+            ),
+            "audio_metadata",
+            _INLINE_SOUND,
+            id="file-audio-slice",
+        ),
+        pytest.param(
+            _tool_result_with(
+                {
+                    "type": "input_audio",
+                    "input_audio": {"data": "c291bmQ=", "format": "mpeg", "audio_metadata": _SOUND_SLICE},
+                }
+            ),
+            "audio_metadata",
+            _INLINE_SOUND,
+            id="input-audio-slice",
+        ),
+        pytest.param(
+            _tool_result_with(
+                {
+                    "type": "file",
+                    "file": {
+                        "file_data": "data:application/pdf;base64,JVBERg==",
+                        "detail": "high",
+                        "document_metadata": {"start_page": 2},
+                    },
+                }
+            ),
+            "document_metadata",
+            _INLINE_PDF,
+            id="document-pages-beside-detail",
+        ),
+        pytest.param(
+            _tool_result_with(
+                {
+                    "type": "file",
+                    "file": {
+                        "file_data": f"data:{_SHEET_MIME};base64,UEsDBA==",
+                        "spreadsheet_metadata": {"sheet_index": 2},
+                    },
+                }
+            ),
+            "spreadsheet_metadata",
+            {"inline_data": {"data": "UEsDBA==", "mime_type": _SHEET_MIME}},
+            id="spreadsheet-sheet",
+        ),
+    ],
+)
+
+
+@_VERTEX_IGNORED_SETTINGS
+def test_vertex_tool_result_media_settings_are_a_bad_request_since_vertex_ignores_them(
+    result: ChatCompletionToolMessage, ignored: str, kept: dict[str, object]
+) -> None:
+    message: Final = f"Vertex ignores {ignored} on media inside a tool result"
+    with pytest.raises(litellm.BadRequestError, match=message) as excinfo:
+        convert_to_gemini_tool_call_result(result, None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash")
 
     assert (excinfo.value.llm_provider, excinfo.value.model) == ("vertex_ai", "gemini-3.8-flash")
 
 
+_MOVE_TO_USER_MESSAGE: Final = "Move the media to a user message, use a gemini/ model"
+
+
 @pytest.mark.parametrize(
-    "settings",
-    [pytest.param({"detail": "auto"}, id="detail-auto"), pytest.param({"video_metadata": {"label": "x"}}, id="no-op-metadata")],
+    ("media", "fixes"),
+    [
+        pytest.param(
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "detail": "high"}},
+            _MOVE_TO_USER_MESSAGE,
+            id="video-detail",
+        ),
+        pytest.param(
+            {
+                "type": "video_url",
+                "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"start_offset": "5s"}},
+            },
+            _MOVE_TO_USER_MESSAGE,
+            id="video-offsets",
+        ),
+        pytest.param(
+            {
+                "type": "video_url",
+                "video_url": {
+                    "url": "data:video/mp4;base64,AAAAGGZ0eXA=",
+                    "video_metadata": {"start_offset": "5s", "content_layers": ["AUDIO"]},
+                },
+            },
+            "Use a gemini/ model",
+            id="video-content-layers",
+        ),
+        pytest.param(
+            {"type": "file", "file": {"file_data": "data:audio/mpeg;base64,c291bmQ=", "audio_metadata": _SOUND_SLICE}},
+            "Use a gemini/ model",
+            id="audio-slice",
+        ),
+    ],
 )
-def test_vertex_tool_result_video_settings_that_change_nothing_are_sent_without_error(
-    settings: dict[str, object],
+def test_vertex_tool_result_refusal_suggests_a_user_message_only_when_vertex_honors_the_settings_there(
+    media: dict[str, object], fixes: str
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match=re.escape(f"inside a tool result. {fixes}, remove them")):
+        convert_to_gemini_tool_call_result(
+            _tool_result_with(media), None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash"
+        )
+
+
+@pytest.mark.parametrize(
+    ("media", "kept"),
+    [
+        pytest.param(
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "detail": "auto"}},
+            _INLINE_CLIP,
+            id="detail-auto",
+        ),
+        pytest.param(
+            {
+                "type": "video_url",
+                "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"label": "x"}},
+            },
+            _INLINE_CLIP,
+            id="no-op-metadata",
+        ),
+        pytest.param(
+            {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERg==", "detail": "high"}},
+            _INLINE_PDF,
+            id="detail-on-a-document",
+        ),
+        pytest.param(
+            {
+                "type": "file",
+                "file": {"file_data": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"start_offset": "5s"}},
+            },
+            _INLINE_CLIP,
+            id="offsets-on-a-video-file",
+        ),
+        pytest.param(
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"start_offset": "5s"}},
+            },
+            _INLINE_CLIP,
+            id="offsets-on-a-video-image-url",
+        ),
+        pytest.param(
+            {
+                "type": "video_url",
+                "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", "video_metadata": {"content_layers": []}},
+            },
+            _INLINE_CLIP,
+            id="empty-content-layers",
+        ),
+    ],
+)
+def test_vertex_tool_result_media_settings_that_change_nothing_are_sent_without_error(
+    media: dict[str, object], kept: dict[str, object]
 ) -> None:
     delivered: Final = convert_to_gemini_tool_call_result(
-        _tool_result_with({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXA=", **settings}}),
+        _tool_result_with(media), None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash"
+    )
+
+    assert delivered == [{"function_response": {"name": "find_clip", "response": {"ok": True}, "parts": [kept]}}]
+
+
+@_VERTEX_IGNORED_SETTINGS
+def test_drop_params_sends_vertex_tool_result_media_without_its_settings(
+    result: ChatCompletionToolMessage, ignored: str, kept: dict[str, object]
+) -> None:
+    delivered: Final = convert_to_gemini_tool_call_result(
+        result, None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash", drop_params=True
+    )
+
+    assert delivered == [{"function_response": {"name": "find_clip", "response": {"ok": True}, "parts": [kept]}}]
+
+
+_CLIP_WITH_SLICE_AND_LAYERS: Final = {
+    "type": "video_url",
+    "video_url": {
+        "url": "data:video/mp4;base64,AAAAGGZ0eXA=",
+        "video_metadata": {"start_offset": "5s", "end_offset": "30s", "content_layers": ["AUDIO"]},
+    },
+}
+
+
+def test_vertex_tool_result_media_sent_beside_the_function_response_is_refused_like_user_media() -> None:
+    with pytest.raises(
+        litellm.BadRequestError,
+        match=re.escape("Vertex ignores video_metadata.content_layers on media. Use a gemini/ model"),
+    ):
+        convert_to_gemini_tool_call_result(
+            _tool_result_with(_CLIP_WITH_SLICE_AND_LAYERS),
+            None,
+            custom_llm_provider="vertex_ai",
+            model="gemini-3.8-flash",
+            supports_multimodal_function_responses=False,
+        )
+
+
+def test_drop_params_keeps_the_offsets_vertex_honors_on_tool_result_media_beside_the_function_response() -> None:
+    delivered: Final = convert_to_gemini_tool_call_result(
+        _tool_result_with(_CLIP_WITH_SLICE_AND_LAYERS),
         None,
         custom_llm_provider="vertex_ai",
         model="gemini-3.8-flash",
+        supports_multimodal_function_responses=False,
+        drop_params=True,
     )
 
     assert delivered == [
-        {
-            "function_response": {
-                "name": "find_clip",
-                "response": {"ok": True},
-                "parts": [{"inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"}}],
-            }
-        }
-    ]
-
-
-def test_drop_params_sends_a_vertex_tool_result_video_without_its_settings() -> None:
-    delivered: Final = convert_to_gemini_tool_call_result(
-        _CLIP_WITH_SETTINGS_RESULT, None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash", drop_params=True
-    )
-
-    assert delivered == [
-        {
-            "function_response": {
-                "name": "find_clip",
-                "response": {"ok": True},
-                "parts": [{"inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"}}],
-            }
-        }
+        {"function_response": {"name": "find_clip", "response": {"ok": True}}},
+        {**_INLINE_CLIP, "video_metadata": {"startOffset": "5s", "endOffset": "30s"}},
     ]
 
 
@@ -3001,7 +3209,9 @@ def test_gemini_tool_result_image_carries_its_detail_into_the_function_response(
         {
             "role": "tool",
             "name": "find_clip",
-            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "low"}}],
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "low"}}
+            ],
         },
         None,
         custom_llm_provider="gemini",
@@ -3056,7 +3266,7 @@ def test_gemini_tool_result_video_keeps_its_settings_beside_the_function_respons
         {
             "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
             "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"},
-            "video_metadata": {"fps": 2},
+            "video_metadata": {"fps": 2, "contentLayers": ["FRAMES"]},
         },
     ]
 
@@ -3482,6 +3692,500 @@ def test_bedrock_tools_pt_sends_malformed_parameters_as_an_object_schema(paramet
 
     assert input_schema["type"] == "object"
     assert "$defs" not in input_schema
+
+
+_ADDRESS_SCHEMA: Final = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+
+
+@pytest.mark.parametrize(
+    ("legacy_defs", "ref"),
+    [
+        ({"definitions": {"Address": _ADDRESS_SCHEMA}}, "#/definitions/Address"),
+        ({"components": {"schemas": {"Address": _ADDRESS_SCHEMA}}}, "#/components/schemas/Address"),
+    ],
+    ids=["definitions", "components_schemas"],
+)
+def test_bedrock_tools_pt_inlines_legacy_definitions_for_claude(legacy_defs: dict[str, object], ref: str) -> None:
+    parameters: Final = {"type": "object", "properties": {"home": {"$ref": ref}}, "required": ["home"], **legacy_defs}
+    tools: Final = [{"type": "function", "function": {"name": "save_address", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == {"type": "object", "properties": {"home": _ADDRESS_SCHEMA}, "required": ["home"]}
+
+
+@pytest.mark.parametrize(
+    "legacy_defs",
+    [{"definitions": 5}, {"components": "openapi", "definitions": {"Address": _ADDRESS_SCHEMA}}],
+    ids=["definitions_not_a_map", "components_not_a_map"],
+)
+def test_bedrock_tools_pt_drops_a_malformed_legacy_defs_block_for_claude(legacy_defs: dict[str, object]) -> None:
+    parameters: Final = {"type": "object", "properties": {"name": {"type": "string"}}, **legacy_defs}
+    tools: Final = [{"type": "function", "function": {"name": "save_name", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == {"type": "object", "properties": {"name": {"type": "string"}}, "required": []}
+
+
+def test_bedrock_tools_pt_sends_strict_claude_tools_with_their_defs() -> None:
+    parameters: Final = {
+        "type": "object",
+        "properties": {"home": {"$ref": "#/$defs/Address"}},
+        "required": ["home"],
+        "additionalProperties": False,
+        "$defs": {"Address": {**_ADDRESS_SCHEMA, "additionalProperties": False}},
+    }
+    tools: Final = [
+        {"type": "function", "function": {"name": "save_address", "strict": True, "parameters": parameters}}
+    ]
+
+    tool_spec: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-haiku-4-5-20251001-v1:0")[0]["toolSpec"]
+
+    assert tool_spec["strict"] is True
+    assert tool_spec["inputSchema"]["json"] == parameters
+
+
+def test_bedrock_tools_pt_resolves_a_root_ref_for_claude_and_keeps_its_defs() -> None:
+    node: Final = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "children": {"type": "array", "items": {"$ref": "#/$defs/Node"}}},
+        "required": ["name", "children"],
+    }
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {"name": "save_tree", "parameters": {"$defs": {"Node": node}, "$ref": "#/$defs/Node"}},
+        }
+    ]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == {**node, "$defs": {"Node": node}}
+
+
+def test_bedrock_tools_pt_follows_a_chain_of_root_refs_for_claude() -> None:
+    defs: Final = {"Alias": {"$ref": "#/$defs/Address"}, "Address": _ADDRESS_SCHEMA}
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias", "$defs": defs}},
+        }
+    ]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == _ADDRESS_SCHEMA
+
+
+@pytest.mark.parametrize("hops", [32, 40])
+def test_bedrock_tools_pt_keeps_the_arguments_of_a_root_ref_chain_past_the_hop_limit_for_claude(hops: int) -> None:
+    aliases: Final = {f"Alias{i}": {"$ref": f"#/$defs/Alias{i + 1}"} for i in range(hops)}
+    defs: Final = {**aliases, f"Alias{hops}": _ADDRESS_SCHEMA}
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias0", "$defs": defs}},
+        }
+    ]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent["properties"] == _ADDRESS_SCHEMA["properties"]
+    assert sent["required"] == _ADDRESS_SCHEMA["required"]
+
+
+_ORDER_SCHEMA: Final = {
+    "type": "object",
+    "properties": {"street": {"type": "string"}, "city": {"type": "string"}},
+    "required": ["street", "city"],
+}
+
+
+@pytest.mark.parametrize(
+    ("siblings", "expected"),
+    [
+        (
+            {"type": "object", "properties": {}, "additionalProperties": False},
+            {**_ORDER_SCHEMA, "additionalProperties": False},
+        ),
+        (
+            {
+                "properties": {"city": {"type": "string", "enum": ["Paris"]}, "note": {"type": "string"}},
+                "required": ["note"],
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "street": {"type": "string"},
+                    "city": {"type": "string", "enum": ["Paris"]},
+                    "note": {"type": "string"},
+                },
+                "required": ["street", "city", "note"],
+            },
+        ),
+    ],
+    ids=["mcp_normalized_empty_properties", "root_properties_win"],
+)
+def test_bedrock_tools_pt_merges_root_ref_siblings_into_its_target_for_claude(
+    siblings: dict[str, object], expected: dict[str, object]
+) -> None:
+    parameters: Final = {"$ref": "#/$defs/Order", "$defs": {"Order": _ORDER_SCHEMA}, **siblings}
+    tools: Final = [{"type": "function", "function": {"name": "ship_order", "strict": True, "parameters": parameters}}]
+
+    tool_spec: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-haiku-4-5-20251001-v1:0")[0]["toolSpec"]
+
+    assert tool_spec["inputSchema"]["json"] == expected
+
+
+def test_bedrock_tools_pt_sends_claude_only_the_defs_its_refs_reach() -> None:
+    defs: Final = {
+        "Home": {"type": "object", "properties": {"address": {"$ref": "#/$defs/Address"}}},
+        "Address": _ADDRESS_SCHEMA,
+        "Place": _ORDER_SCHEMA,
+        "Unused": {"type": "string"},
+    }
+    properties: Final = {
+        "home": {"$ref": "#/$defs/Home"},
+        "city": {"$ref": "#/$defs/Place/properties/city"},
+        "same_home": {"$ref": "#/properties/home"},
+        "parent": {"$ref": "#"},
+    }
+    parameters: Final = {"type": "object", "properties": properties, "$defs": defs}
+    tools: Final = [{"type": "function", "function": {"name": "save_home", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent["$defs"] == {"Home": defs["Home"], "Address": _ADDRESS_SCHEMA, "Place": _ORDER_SCHEMA}
+
+
+def test_bedrock_tools_pt_keeps_a_claude_def_whose_name_its_ref_escapes() -> None:
+    defs: Final = {"a/b c~1": _ADDRESS_SCHEMA, "Unused": {"type": "string"}}
+    parameters: Final = {"type": "object", "properties": {"home": {"$ref": "#/$defs/a~1b%20c~01"}}, "$defs": defs}
+    tools: Final = [{"type": "function", "function": {"name": "save_home", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent["$defs"] == {"a/b c~1": _ADDRESS_SCHEMA}
+
+
+@pytest.mark.parametrize(
+    "home",
+    [{"$ref": "#home"}, {"$dynamicRef": "#home"}, {"$ref": "#/$defs"}],
+    ids=["anchor_ref", "dynamic_ref", "whole_defs_ref"],
+)
+def test_bedrock_tools_pt_keeps_every_claude_def_when_a_ref_may_reach_one_by_other_means(
+    home: dict[str, object],
+) -> None:
+    defs: Final = {"Home": {"$anchor": "home", **_ADDRESS_SCHEMA}, "Spare": {"type": "string"}}
+    parameters: Final = {"type": "object", "properties": {"home": home}, "$defs": defs}
+    tools: Final = [{"type": "function", "function": {"name": "save_home", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent["$defs"] == defs
+
+
+def _with_root_defs_inlined(schema: object, defs: Mapping[str, object]) -> object:
+    if isinstance(schema, list):
+        return [_with_root_defs_inlined(item, defs) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    ref: Final = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        return _with_root_defs_inlined(defs[ref.removeprefix("#/$defs/")], defs)
+    return {key: _with_root_defs_inlined(value, defs) for key, value in schema.items()}
+
+
+_SHIP_TO: Final = {"type": "object", "properties": {"to": {"$ref": "#/$defs/Address"}}, "required": ["to"]}
+_ZIP_ONLY: Final = {"type": "object", "properties": {"zip": {"type": "string"}}, "required": ["zip"]}
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"$ref": "#/definitions/Ship", "definitions": {"Ship": _SHIP_TO}, "$defs": {"Address": _ADDRESS_SCHEMA}},
+        {"$ref": "#/$defs/Ship", "$defs": {"Ship": {**_SHIP_TO, "$defs": {"Address": _ADDRESS_SCHEMA}}}},
+        {
+            "type": "object",
+            "properties": {"to": {"$ref": "#/%24defs/Address"}},
+            "required": ["to"],
+            "$defs": {"Address": _ADDRESS_SCHEMA},
+        },
+        {
+            "type": "object",
+            "properties": {"to": {"$ref": "#/definitions/Address"}},
+            "required": ["to"],
+            "$defs": {"Address": _ADDRESS_SCHEMA},
+        },
+        {
+            "type": "object",
+            "properties": {"ship": {"$ref": "#/definitions/Ship"}},
+            "required": ["ship"],
+            "definitions": {"Ship": _SHIP_TO},
+            "$defs": {"Address": _ADDRESS_SCHEMA},
+        },
+        {
+            "type": "object",
+            "properties": {"ship": {**_SHIP_TO, "$defs": {"Address": _ADDRESS_SCHEMA}}},
+            "required": ["ship"],
+            "$defs": {"Unused": {"type": "string"}},
+        },
+        {
+            "type": "object",
+            "properties": {
+                "ship": {
+                    "type": "object",
+                    "properties": {"gift": {"type": "boolean"}},
+                    "dependencies": {"gift": {"properties": {"to": {"$ref": "#/$defs/Address"}}}},
+                }
+            },
+            "$defs": {"Address": _ADDRESS_SCHEMA},
+        },
+        {
+            "type": "object",
+            "properties": {"ship": {**_SHIP_TO, "$defs": {"Address": _ZIP_ONLY}}},
+            "required": ["ship"],
+            "$defs": {"Address": _ADDRESS_SCHEMA},
+        },
+        {
+            "type": "object",
+            "properties": {"ship": {"$ref": "#/$defs/Ship"}},
+            "required": ["ship"],
+            "$defs": {"Ship": {**_SHIP_TO, "$defs": {"Address": _ZIP_ONLY}}, "Address": _ADDRESS_SCHEMA},
+        },
+        {"$ref": "/$defs/Ship", "$defs": {"Ship": _SHIP_TO, "Address": _ADDRESS_SCHEMA}},
+        {
+            "type": "object",
+            "properties": {"to": {"$ref": "/$defs/Address"}},
+            "required": ["to"],
+            "$defs": {"Address": _ADDRESS_SCHEMA},
+        },
+    ],
+    ids=[
+        "root_ref_into_definitions_beside_defs",
+        "root_ref_target_with_its_own_defs",
+        "percent_encoded_defs_pointer",
+        "definitions_pointer_into_root_defs",
+        "property_ref_into_definitions_that_refs_defs",
+        "property_with_its_own_defs",
+        "ref_under_dependencies",
+        "property_defs_shadowing_a_root_name",
+        "defs_entry_shadowing_a_root_name",
+        "root_ref_without_a_leading_hash",
+        "property_ref_without_a_leading_hash",
+    ],
+)
+def test_bedrock_tools_pt_sends_claude_a_schema_that_means_what_full_inlining_does(
+    parameters: dict[str, object],
+) -> None:
+    tools: Final = [{"type": "function", "function": {"name": "ship", "parameters": parameters}}]
+
+    claude: Final = _bedrock_tools_pt(deepcopy(tools), model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]
+    inlined: Final = _bedrock_tools_pt(deepcopy(tools), model="us.amazon.nova-2-lite-v1:0")[0]["toolSpec"]
+
+    claude_schema: Final = claude["inputSchema"]["json"]
+    claude_body: Final = {key: value for key, value in claude_schema.items() if key != "$defs"}
+    assert _with_root_defs_inlined(claude_body, claude_schema.get("$defs", {})) == inlined["inputSchema"]["json"]
+
+
+def test_bedrock_tools_pt_spends_no_inlining_budget_on_unused_claude_defs() -> None:
+    big: Final = {"type": "string", "description": "x" * 1_000_000}
+    unused: Final = {f"Unused{i}": {"$ref": "#/definitions/Big"} for i in range(11)}
+    parameters: Final = {
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "required": ["a"],
+        "$defs": unused,
+        "definitions": {"Big": big},
+    }
+    tools: Final = [{"type": "function", "function": {"name": "t", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}
+
+
+def test_bedrock_tools_pt_spends_no_inlining_budget_on_claude_defs_only_unused_definitions_reach() -> None:
+    big: Final = {"type": "string", "description": "x" * 1_000_000}
+    heavy: Final = {"type": "object", "properties": {f"p{i}": {"$ref": "#/definitions/Big"} for i in range(11)}}
+    parameters: Final = {
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "required": ["a"],
+        "$defs": {"Heavy": heavy},
+        "definitions": {"Big": big, "Unused": {"$ref": "#/$defs/Heavy"}},
+    }
+    tools: Final = [{"type": "function", "function": {"name": "t", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}
+
+
+@pytest.mark.parametrize("model", ["us.anthropic.claude-sonnet-5-5", "us.amazon.nova-2-lite-v1:0"])
+def test_bedrock_tools_pt_spends_no_inlining_budget_on_unused_legacy_definitions(model: str) -> None:
+    big: Final = {"type": "string", "description": "x" * 1_000_000}
+    unused: Final = {f"Unused{i}": {"$ref": "#/definitions/Big"} for i in range(11)}
+    parameters: Final = {
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "required": ["a"],
+        "definitions": {"Big": big, **unused},
+    }
+    tools: Final = [{"type": "function", "function": {"name": "t", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model=model)[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}
+
+
+def test_bedrock_tools_pt_resolves_a_root_ref_targets_refs_to_its_own_defs_for_claude() -> None:
+    zip_only: Final = {"type": "object", "properties": {"zip": {"type": "string"}}, "required": ["zip"]}
+    request: Final = {
+        "type": "object",
+        "properties": {"to": {"$ref": "#/$defs/Address"}},
+        "required": ["to"],
+        "$defs": {"Address": zip_only},
+    }
+    parameters: Final = {"$ref": "#/$defs/Request", "$defs": {"Request": request, "Address": _ADDRESS_SCHEMA}}
+    tools: Final = [{"type": "function", "function": {"name": "send", "parameters": parameters}}]
+
+    sent_to_claude: Final = _bedrock_tools_pt(deepcopy(tools), model="us.anthropic.claude-sonnet-5-5")
+    sent_to_nova: Final = _bedrock_tools_pt(deepcopy(tools), model="us.amazon.nova-2-lite-v1:0")
+
+    assert sent_to_claude[0]["toolSpec"]["inputSchema"]["json"]["properties"] == {"to": zip_only}
+    assert sent_to_claude == sent_to_nova
+
+
+def test_bedrock_tools_pt_keeps_defs_a_root_ref_target_repeats_unchanged_for_claude() -> None:
+    request: Final = {
+        "type": "object",
+        "properties": {"to": {"$ref": "#/$defs/Address"}},
+        "required": ["to"],
+        "$defs": {"Address": _ADDRESS_SCHEMA},
+    }
+    parameters: Final = {"$ref": "#/$defs/Request", "$defs": {"Request": request, "Address": _ADDRESS_SCHEMA}}
+    tools: Final = [{"type": "function", "function": {"name": "send", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == {
+        "type": "object",
+        "properties": {"to": {"$ref": "#/$defs/Address"}},
+        "required": ["to"],
+        "$defs": {"Address": _ADDRESS_SCHEMA},
+    }
+
+
+def test_bedrock_tools_pt_sends_claude_tools_whose_properties_have_non_string_keys() -> None:
+    parameters: Final = {
+        "type": "object",
+        "properties": {1: {"type": "string"}, "home": {"$ref": "#/$defs/Address"}},
+        "$defs": {"Address": _ADDRESS_SCHEMA},
+    }
+    tools: Final = [{"type": "function", "function": {"name": "t", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent["properties"] == {1: {"type": "string"}, "home": {"$ref": "#/$defs/Address"}}
+    assert sent["$defs"] == {"Address": _ADDRESS_SCHEMA}
+
+
+def test_bedrock_tools_pt_inlines_boolean_definitions_as_the_schemas_they_mean() -> None:
+    parameters: Final = {
+        "type": "object",
+        "properties": {"anything": {"$ref": "#/$defs/Anything"}, "nothing": {"$ref": "#/$defs/Nothing"}},
+        "$defs": {"Anything": True, "Nothing": False},
+    }
+    tools: Final = [{"type": "function", "function": {"name": "t", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.amazon.nova-2-lite-v1:0")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent["properties"] == {"anything": {}, "nothing": {"not": {}}}
+
+
+def test_bedrock_tools_pt_keeps_defs_for_claude_behind_any_region_prefix() -> None:
+    parameters: Final = {
+        "type": "object",
+        "properties": {"to": {"$ref": "#/$defs/Address"}},
+        "required": ["to"],
+        "$defs": {"Address": _ADDRESS_SCHEMA},
+    }
+    tools: Final = [{"type": "function", "function": {"name": "ship", "parameters": deepcopy(parameters)}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="ca.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == parameters
+
+
+def test_bedrock_tools_pt_sends_no_defs_to_models_that_need_inlining() -> None:
+    parameters: Final = {"$ref": "#/$defs/Ship", "$defs": {"Ship": {**_SHIP_TO, "$defs": {"Address": _ADDRESS_SCHEMA}}}}
+    tools: Final = [{"type": "function", "function": {"name": "ship", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.amazon.nova-2-lite-v1:0")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == {"type": "object", "properties": {"to": _ADDRESS_SCHEMA}, "required": ["to"]}
+
+
+def test_bedrock_tools_pt_inlines_legacy_refs_under_a_root_defs_ref_for_claude() -> None:
+    defs: Final = {
+        "Home": {
+            "type": "object",
+            "properties": {"address": {"$ref": "#/definitions/Address"}},
+            "required": ["address"],
+        }
+    }
+    parameters: Final = {"$ref": "#/$defs/Home", "$defs": defs, "definitions": {"Address": _ADDRESS_SCHEMA}}
+    tools: Final = [{"type": "function", "function": {"name": "save_home", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == {"type": "object", "properties": {"address": _ADDRESS_SCHEMA}, "required": ["address"]}
+
+
+def test_bedrock_tools_pt_inlines_only_legacy_refs_for_claude() -> None:
+    parameters: Final = {
+        "type": "object",
+        "properties": {"home": {"$ref": "#/definitions/Address"}, "work": {"$ref": "#/$defs/Address"}},
+        "required": ["home", "work"],
+        "definitions": {"Address": _ADDRESS_SCHEMA},
+        "$defs": {"Address": {"type": "string"}},
+    }
+    tools: Final = [{"type": "function", "function": {"name": "save_addresses", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == {
+        "type": "object",
+        "properties": {"home": _ADDRESS_SCHEMA, "work": {"$ref": "#/$defs/Address"}},
+        "required": ["home", "work"],
+        "$defs": {"Address": {"type": "string"}},
+    }
+
+
+def test_bedrock_tools_pt_keeps_claude_defs_refs_beside_an_empty_definitions_block() -> None:
+    depth: Final = 17
+    branches: Final = {
+        f"L{i}": {
+            "type": "object",
+            "properties": {"left": {"$ref": f"#/$defs/L{i + 1}"}, "right": {"$ref": f"#/$defs/L{i + 1}"}},
+        }
+        for i in range(depth)
+    }
+    defs: Final = {**branches, f"L{depth}": {"type": "string"}}
+    parameters: Final = {
+        "type": "object",
+        "properties": {"root": {"$ref": "#/$defs/L0"}},
+        "$defs": defs,
+        "definitions": {},
+    }
+    tools: Final = [{"type": "function", "function": {"name": "tree", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent["properties"] == {"root": {"$ref": "#/$defs/L0"}}
+    assert sent["$defs"] == defs
 
 
 def test_bedrock_tools_pt_strict_parameter():
@@ -7456,6 +8160,63 @@ def test_thought_signatures_are_kept_for_a_gemini_target(model, custom_llm_provi
     )
 
 
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("vertex_ai/1234567890", "vertex_ai/gemini-3.8-flash"),
+        ("vertex_ai/1234567890", None),
+        ("vertex_ai/claude-sonnet-4-5", "vertex_ai/gemini-3.8-flash"),
+    ],
+)
+def test_thought_signatures_are_kept_for_a_vertex_target_on_the_gemini_api_without_gemini_in_its_name(
+    model: str, base_model: str | None
+) -> None:
+    assert (
+        messages_without_foreign_thought_signatures(
+            "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("vertex_ai/claude-sonnet-4-5", None),
+        ("openai/1234567890", "gemini/gemini-3.8-flash"),
+        ("litellm_proxy/g38flash", None),
+    ],
+)
+def test_thought_signatures_are_cut_for_a_target_not_known_to_reach_gemini(model: str, base_model: str | None) -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+
+
+def test_thought_signatures_are_cut_from_tool_calls_sent_as_a_tuple() -> None:
+    user, assistant, tool = _signed_tool_turn("call_1")
+    messages: Final = [user, {**assistant, "tool_calls": tuple(assistant["tool_calls"])}, tool]
+
+    stripped: Final = messages_without_foreign_thought_signatures("acompletion", "gpt-4", messages, "openai")
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
+def test_thought_signatures_are_cut_from_messages_sent_as_a_tuple() -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", "gpt-4", tuple(_signed_tool_turn("call_1")), "openai"
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
 def test_messages_without_signed_tool_call_ids_are_left_alone_for_a_non_gemini_target():
     messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi there!"}]
 
@@ -8196,6 +8957,101 @@ def test_ensure_alternating_roles(messages, expected_messages, user_continue_mes
     print(messages)
 
     assert messages == expected_messages
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        pytest.param([{"role": "assistant", "content": "Hello!"}], id="before_a_first_assistant_message"),
+        pytest.param(
+            [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+                {"role": "assistant", "content": "Still there?"},
+            ],
+            id="between_adjacent_assistant_messages",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+                {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+                {"role": "assistant", "content": "Still there?"},
+            ],
+            id="between_assistant_messages_split_by_a_tool_result",
+        ),
+        pytest.param(
+            [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}],
+            id="after_a_last_assistant_message",
+        ),
+        pytest.param(
+            [{"role": "user", "content": "Hi"}, {"role": "user", "content": "Anyone there?"}],
+            id="between_adjacent_user_messages",
+        ),
+    ],
+)
+def test_folding_a_system_prompt_into_an_inserted_continue_message_never_changes_a_later_request(
+    messages: list[dict[str, str]],
+) -> None:
+    def completion_messages() -> list[dict[str, str]]:
+        return get_completion_messages(
+            messages=messages,
+            assistant_continue_message=None,
+            user_continue_message=None,
+            ensure_alternating_roles=True,
+        )
+
+    first: Final = completion_messages()
+    untouched: Final = json.loads(json.dumps(first))
+    for inserted in (message for message in first if message not in messages):
+        map_system_message_pt([{"role": "system", "content": "First tenant secret"}, inserted])
+
+    assert completion_messages() == untouched
+
+
+_STRICT_TEMPLATE_API_BASE: Final = "https://strict-template.example.com/v1"
+_STRICT_TEMPLATE_REPLY: Final = {
+    "id": "chatcmpl-strict",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "strict-template-model",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.mark.parametrize(
+    "user_continue_message", [None, {"role": "user", "content": "Keep going"}], ids=["default", "configured"]
+)
+def test_a_system_prompt_folded_into_the_continue_message_never_reaches_a_later_request(
+    respx_mock: respx.MockRouter, user_continue_message: dict[str, str] | None
+) -> None:
+    route: Final = respx_mock.post(f"{_STRICT_TEMPLATE_API_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=_STRICT_TEMPLATE_REPLY)
+    )
+
+    def send(messages: list[dict[str, str]]) -> None:
+        litellm.completion(
+            model="openai/strict-template-model",
+            api_base=_STRICT_TEMPLATE_API_BASE,
+            api_key="test-key",
+            messages=messages,
+            ensure_alternating_roles=True,
+            supports_system_message=False,
+            user_continue_message=user_continue_message,
+        )
+
+    send(
+        [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello!"},
+            {"role": "system", "content": "First tenant secret"},
+            {"role": "assistant", "content": "Anything else?"},
+        ]
+    )
+    send([{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}])
+
+    assert "First tenant secret" not in json.dumps(json.loads(route.calls.last.request.read())["messages"])
 
 
 def test_ensure_alternating_roles_with_tool_calls():
@@ -9705,6 +10561,501 @@ def test_anthropic_messages_pt_paused_turn_resent_without_search_results_runs_on
     assert [block["type"] for block in replayed if block["type"] == "thinking"] == []
 
 
+_CODE_EXECUTION_CALLER: Final = {"type": "code_execution_20250825", "tool_id": "srvtoolu_01Code"}
+_RUN_CODE_THINKING: Final = ({"type": "thinking", "thinking": "Run code for the weather", "signature": "sig_1"},)
+_PROGRAMMATIC_THINKING_CASES: Final = pytest.mark.parametrize(
+    "thinking_blocks", [(), _RUN_CODE_THINKING], ids=["without_thinking", "with_thinking"]
+)
+
+
+def _code_execution_call(tool_id: str, code: str) -> dict[str, object]:
+    return {
+        "id": tool_id,
+        "type": "function",
+        "function": {"name": "code_execution", "arguments": json.dumps({"code": code})},
+    }
+
+
+def _weather_call(tool_id: str, city: str, caller: Mapping[str, object] | None) -> dict[str, object]:
+    call: Final = {
+        "id": tool_id,
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+    }
+    return call if caller is None else {**call, "caller": caller}
+
+
+def _server_tool_use(tool_id: str, code: str) -> dict[str, object]:
+    return {"type": "server_tool_use", "id": tool_id, "name": "code_execution", "input": {"code": code}}
+
+
+def _tool_use(tool_id: str, city: str, caller: Mapping[str, object] | None) -> dict[str, object]:
+    block: Final = {"type": "tool_use", "id": tool_id, "name": "get_weather", "input": {"city": city}}
+    return block if caller is None else {**block, "caller": caller}
+
+
+def _programmatic_turn(
+    tool_calls: Sequence[Mapping[str, object]],
+    server_tool_calls: Sequence[Mapping[str, object]],
+    thinking_blocks: Sequence[Mapping[str, object]],
+    content: object = None,
+    tool_results: Sequence[Mapping[str, object]] = (),
+) -> dict[str, object]:
+    turn: Final = {
+        "role": "assistant",
+        "content": content,
+        "tool_calls": list(tool_calls),
+        "provider_specific_fields": {
+            "server_tool_calls": list(server_tool_calls),
+            "container": {"id": "container_01"},
+            **({"tool_results": list(tool_results)} if tool_results else {}),
+        },
+    }
+    return {**turn, "thinking_blocks": list(thinking_blocks)} if thinking_blocks else turn
+
+
+def _tool_blocks(content: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+    return [block for block in content if block["type"] in ("server_tool_use", "tool_use")]
+
+
+@_PROGRAMMATIC_THINKING_CASES
+@pytest.mark.parametrize(
+    "content",
+    [None, "", "Let me check.", [{"type": "text", "text": "Let me check."}]],
+    ids=["none", "empty", "text", "text_parts"],
+)
+def test_anthropic_messages_pt_replays_a_programmatic_tool_call_after_the_code_execution_that_called_it(
+    thinking_blocks: Sequence[Mapping[str, object]], content: object
+) -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            _programmatic_turn(
+                [_weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER)],
+                [_code_execution_call("srvtoolu_01Code", "get_weather('Paris')")],
+                thinking_blocks,
+                content,
+            ),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert _tool_blocks(result[1]["content"]) == [
+        _server_tool_use("srvtoolu_01Code", "get_weather('Paris')"),
+        _tool_use("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER),
+    ]
+
+
+def test_anthropic_messages_pt_replays_the_response_message_of_a_programmatic_tool_call_passed_back_whole() -> None:
+    response_message: Final = litellm.Message(
+        content=None,
+        tool_calls=[_weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER)],
+        thinking_blocks=list(_RUN_CODE_THINKING),
+        provider_specific_fields={
+            "server_tool_calls": [_code_execution_call("srvtoolu_01Code", "get_weather('Paris')")],
+            "container": {"id": "container_01"},
+        },
+    )
+
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            response_message,
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert result[1]["content"] == [
+        *_RUN_CODE_THINKING,
+        _server_tool_use("srvtoolu_01Code", "get_weather('Paris')"),
+        _tool_use("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER),
+    ]
+
+
+@_PROGRAMMATIC_THINKING_CASES
+@pytest.mark.parametrize("caller_type", ["code_execution_20250825", "code_execution_20260120"])
+def test_anthropic_messages_pt_gives_every_tool_call_of_one_code_execution_its_caller(
+    thinking_blocks: Sequence[Mapping[str, object]], caller_type: str
+) -> None:
+    caller: Final = {"type": caller_type, "tool_id": "srvtoolu_01Code"}
+
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Compare the weather in Paris and Rome."},
+            _programmatic_turn(
+                [_weather_call("toolu_01Paris", "Paris", caller), _weather_call("toolu_02Rome", "Rome", caller)],
+                [_code_execution_call("srvtoolu_01Code", "compare('Paris', 'Rome')")],
+                thinking_blocks,
+            ),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            {"role": "tool", "tool_call_id": "toolu_02Rome", "content": "rainy"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert _tool_blocks(result[1]["content"]) == [
+        _server_tool_use("srvtoolu_01Code", "compare('Paris', 'Rome')"),
+        _tool_use("toolu_01Paris", "Paris", caller),
+        _tool_use("toolu_02Rome", "Rome", caller),
+    ]
+
+
+def test_anthropic_messages_pt_keeps_the_caller_on_a_later_turn_of_a_code_execution_still_running() -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Compare the weather in Paris and Rome."},
+            _programmatic_turn(
+                [_weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER)],
+                [_code_execution_call("srvtoolu_01Code", "compare('Paris', 'Rome')")],
+                _RUN_CODE_THINKING,
+            ),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [_weather_call("toolu_02Rome", "Rome", _CODE_EXECUTION_CALLER)],
+            },
+            {"role": "tool", "tool_call_id": "toolu_02Rome", "content": "rainy"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert [message["role"] for message in result] == ["user", "assistant", "user", "assistant", "user"]
+    assert result[3]["content"] == [_tool_use("toolu_02Rome", "Rome", _CODE_EXECUTION_CALLER)]
+
+
+_FINISHED_CODE_RESULT: Final = {
+    "type": "code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01Done",
+    "content": {"type": "code_execution_result", "stdout": "3\n", "stderr": "", "return_code": 0, "content": []},
+}
+_NEXT_CODE_CALLER: Final = {"type": "code_execution_20250825", "tool_id": "srvtoolu_02Code"}
+_FIRST_CODE_THINKING: Final = {"type": "thinking", "thinking": "Add first", "signature": "sig_1"}
+_NEXT_CODE_THINKING: Final = {"type": "thinking", "thinking": "Now check the weather", "signature": "sig_2"}
+
+
+@pytest.mark.parametrize(
+    ("thinking_blocks", "expected_thinking_before"),
+    [((), ((), ())), ((_FIRST_CODE_THINKING, _NEXT_CODE_THINKING), ((_FIRST_CODE_THINKING,), (_NEXT_CODE_THINKING,)))],
+    ids=["without_thinking", "with_thinking"],
+)
+def test_anthropic_messages_pt_replays_a_finished_code_execution_before_the_next_one_and_its_tool_call(
+    thinking_blocks: Sequence[Mapping[str, object]],
+    expected_thinking_before: tuple[Sequence[Mapping[str, object]], Sequence[Mapping[str, object]]],
+) -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Add 1 and 2, then check the weather in Paris."},
+            _programmatic_turn(
+                [_weather_call("toolu_01Paris", "Paris", _NEXT_CODE_CALLER)],
+                [
+                    _code_execution_call("srvtoolu_01Done", "print(1 + 2)"),
+                    _code_execution_call("srvtoolu_02Code", "get_weather('Paris')"),
+                ],
+                thinking_blocks,
+                tool_results=[_FINISHED_CODE_RESULT],
+            ),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    first_thinking, next_thinking = expected_thinking_before
+    assert result[1]["content"] == [
+        *first_thinking,
+        _server_tool_use("srvtoolu_01Done", "print(1 + 2)"),
+        _FINISHED_CODE_RESULT,
+        *next_thinking,
+        _server_tool_use("srvtoolu_02Code", "get_weather('Paris')"),
+        _tool_use("toolu_01Paris", "Paris", _NEXT_CODE_CALLER),
+    ]
+
+
+@_PROGRAMMATIC_THINKING_CASES
+@pytest.mark.parametrize("direct_caller", [None, {"type": "direct"}], ids=["no_caller", "direct_caller"])
+def test_anthropic_messages_pt_sends_a_direct_tool_call_without_a_caller_next_to_a_programmatic_one(
+    thinking_blocks: Sequence[Mapping[str, object]], direct_caller: Mapping[str, object] | None
+) -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Check the weather in Paris and Rome."},
+            _programmatic_turn(
+                [
+                    _weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER),
+                    _weather_call("toolu_02Rome", "Rome", direct_caller),
+                ],
+                [_code_execution_call("srvtoolu_01Code", "get_weather('Paris')")],
+                thinking_blocks,
+            ),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            {"role": "tool", "tool_call_id": "toolu_02Rome", "content": "rainy"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert _tool_blocks(result[1]["content"]) == [
+        _server_tool_use("srvtoolu_01Code", "get_weather('Paris')"),
+        _tool_use("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER),
+        _tool_use("toolu_02Rome", "Rome", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "cache_control", [None, {"type": "ephemeral"}], ids=["without_cache_control", "with_cache_control"]
+)
+def test_anthropic_messages_pt_drops_a_caller_whose_code_execution_the_request_does_not_carry(
+    cache_control: Mapping[str, object] | None,
+) -> None:
+    tool_call: Final = _weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER)
+
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": "Checking Paris.",
+                "tool_calls": [tool_call if cache_control is None else {**tool_call, "cache_control": cache_control}],
+            },
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    tool_use: Final = _tool_use("toolu_01Paris", "Paris", None)
+    assert result[1]["content"] == [
+        {"type": "text", "text": "Checking Paris."},
+        tool_use if cache_control is None else {**tool_use, "cache_control": cache_control},
+    ]
+
+
+_CODE_RESULT: Final = {
+    "type": "code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01Code",
+    "content": {"type": "code_execution_result", "stdout": "sunny\n", "stderr": "", "return_code": 0, "content": []},
+}
+_ANSWER_THINKING: Final = {"type": "thinking", "thinking": "Paris is sunny", "signature": "sig_2"}
+
+
+def _paris_code_turn() -> dict[str, object]:
+    return _programmatic_turn(
+        [_weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER)],
+        [_code_execution_call("srvtoolu_01Code", "print(get_weather('Paris'))")],
+        (),
+    )
+
+
+def _answer_turn(thinking_blocks: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    turn: Final = {
+        "role": "assistant",
+        "content": "Paris is sunny.",
+        "provider_specific_fields": {"tool_results": [_CODE_RESULT], "container": {"id": "container_01"}},
+    }
+    return {**turn, "thinking_blocks": list(thinking_blocks)} if thinking_blocks else turn
+
+
+@pytest.mark.parametrize("thinking_blocks", [(), (_ANSWER_THINKING,)], ids=["without_thinking", "with_thinking"])
+def test_anthropic_messages_pt_replays_a_code_execution_result_on_the_answer_that_came_after_its_tool_call(
+    thinking_blocks: Sequence[Mapping[str, object]],
+) -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            _paris_code_turn(),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            _answer_turn(thinking_blocks),
+            {"role": "user", "content": "Thanks. And tomorrow?"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert result[3]["content"] == [_CODE_RESULT, *thinking_blocks, {"type": "text", "text": "Paris is sunny."}]
+
+
+@_PROGRAMMATIC_THINKING_CASES
+def test_anthropic_messages_pt_replays_a_code_execution_result_before_the_next_code_execution(
+    thinking_blocks: Sequence[Mapping[str, object]],
+) -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Check the weather in Paris, then in Rome."},
+            _paris_code_turn(),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            _programmatic_turn(
+                [_weather_call("toolu_02Rome", "Rome", _NEXT_CODE_CALLER)],
+                [_code_execution_call("srvtoolu_02Code", "print(get_weather('Rome'))")],
+                thinking_blocks,
+                tool_results=[_CODE_RESULT],
+            ),
+            {"role": "tool", "tool_call_id": "toolu_02Rome", "content": "rainy"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert result[3]["content"] == [
+        _CODE_RESULT,
+        *thinking_blocks,
+        _server_tool_use("srvtoolu_02Code", "print(get_weather('Rome'))"),
+        _tool_use("toolu_02Rome", "Rome", _NEXT_CODE_CALLER),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("earlier_turns", "expected_results"),
+    [
+        (
+            [
+                _paris_code_turn(),
+                {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+                _answer_turn(()),
+            ],
+            [_CODE_RESULT],
+        ),
+        (
+            [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [_weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER)],
+                },
+                {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            ],
+            [],
+        ),
+    ],
+    ids=["result_already_replayed", "code_execution_not_in_request"],
+)
+def test_anthropic_messages_pt_replays_a_code_execution_result_only_once_and_only_after_its_call(
+    earlier_turns: Sequence[Mapping[str, object]], expected_results: Sequence[Mapping[str, object]]
+) -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            *earlier_turns,
+            {"role": "user", "content": "Thanks."},
+            _answer_turn(()),
+            {"role": "user", "content": "And tomorrow?"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assistant_blocks: Final = [block for message in result[:-1] for block in message["content"]]
+    assert [block for block in assistant_blocks if block["type"] == "code_execution_tool_result"] == expected_results
+    assert result[-2]["content"] == [{"type": "text", "text": "Paris is sunny."}]
+
+
+def test_anthropic_messages_pt_sends_a_code_execution_result_once_when_the_answer_content_already_holds_it() -> None:
+    answer_text: Final = {"type": "text", "text": "Paris is sunny."}
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            _paris_code_turn(),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            {**_answer_turn(()), "content": [_CODE_RESULT, answer_text]},
+            {"role": "user", "content": "Thanks. And tomorrow?"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert result[3]["content"] == [_CODE_RESULT, answer_text]
+
+
+def _chained_code_result(code_run: int) -> dict[str, object]:
+    return {**_CODE_RESULT, "tool_use_id": f"srvtoolu_{code_run:05d}"}
+
+
+def _chained_code_turns(code_run: int) -> tuple[dict[str, object], dict[str, object]]:
+    caller: Final = {"type": "code_execution_20260120", "tool_id": f"srvtoolu_{code_run:05d}"}
+    return (
+        _programmatic_turn(
+            [_weather_call(f"toolu_{code_run:05d}", "Paris", caller)],
+            [_code_execution_call(f"srvtoolu_{code_run:05d}", "print(get_weather('Paris'))")],
+            (),
+            tool_results=[_chained_code_result(code_run - 1)] if code_run else (),
+        ),
+        {"role": "tool", "tool_call_id": f"toolu_{code_run:05d}", "content": "sunny"},
+    )
+
+
+def test_anthropic_messages_pt_replays_each_result_of_a_chain_of_code_executions_once_and_in_order() -> None:
+    code_runs: Final = 5
+    messages: Final = [
+        {"role": "user", "content": "Check the weather in Paris every hour."},
+        *chain.from_iterable(map(_chained_code_turns, range(code_runs))),
+    ]
+
+    result: Final = anthropic_messages_pt(messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+
+    assert [block for block in result[-2]["content"] if block["type"] == "code_execution_tool_result"] == [
+        _chained_code_result(code_runs - 2)
+    ]
+    blocks: Final = chain.from_iterable(message["content"] for message in result)
+    assert [block["tool_use_id"] for block in blocks if block["type"] == "code_execution_tool_result"] == [
+        f"srvtoolu_{code_run:05d}" for code_run in range(code_runs - 1)
+    ]
+
+
+def test_anthropic_messages_pt_leaves_a_server_tool_use_with_a_list_id_for_the_provider_to_reject() -> None:
+    list_id_call: Final = {"type": "server_tool_use", "id": ["srvtoolu_01Code"], "name": "code_execution", "input": {}}
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {"role": "assistant", "content": [list_id_call]},
+            {"role": "user", "content": "Thanks."},
+            _answer_turn(()),
+            {"role": "user", "content": "And tomorrow?"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert [result[1]["content"], result[3]["content"]] == [
+        [list_id_call],
+        [{"type": "text", "text": "Paris is sunny."}],
+    ]
+
+
+def test_anthropic_messages_pt_gives_each_tool_use_split_from_concatenated_arguments_the_caller() -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Compare the weather in Paris and Rome."},
+            _programmatic_turn(
+                [
+                    {
+                        "id": "toolu_01Paris",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}{"city": "Rome"}'},
+                        "caller": _CODE_EXECUTION_CALLER,
+                    }
+                ],
+                [_code_execution_call("srvtoolu_01Code", "compare('Paris', 'Rome')")],
+                (),
+            ),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    tool_uses: Final = [block for block in result[1]["content"] if block["type"] == "tool_use"]
+    assert [(block["input"], block.get("caller")) for block in tool_uses] == [
+        ({"city": "Paris"}, _CODE_EXECUTION_CALLER),
+        ({"city": "Rome"}, _CODE_EXECUTION_CALLER),
+    ]
+
+
 def test_anthropic_messages_pt_list_content_with_thinking_preserves_order():
     """
     Test that when assistant content is already a list containing interleaved
@@ -9969,23 +11320,21 @@ def test_anthropic_messages_pt_keeps_a_replayed_tool_search_call_the_caller_answ
     ]
 
 
-def _merged_assistant_run_cost(run_length: int) -> float:
+def _merged_assistant_run_seconds(run_length: int) -> float:
     messages: Final = [
         {"role": "user", "content": "Plan the trip"},
         *({"role": "assistant", "content": "Working on it", "tool_calls": []} for _ in range(run_length)),
         {"role": "user", "content": "Go on"},
     ]
-
-    def once() -> float:
-        started: Final = time.perf_counter()
-        anthropic_messages_pt(messages=messages, model="claude-sonnet-5-5", llm_provider="anthropic")
-        return time.perf_counter() - started
-
-    return min(once() for _ in range(3))
+    started: Final = time.perf_counter()
+    anthropic_messages_pt(messages=messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+    return time.perf_counter() - started
 
 
 def test_anthropic_messages_pt_merges_a_long_assistant_run_in_linear_time():
-    growth: Final = _merged_assistant_run_cost(4000) / _merged_assistant_run_cost(1000)
+    _merged_assistant_run_seconds(1000)
+    _merged_assistant_run_seconds(4000)
+    growth: Final = min(_merged_assistant_run_seconds(4000) / _merged_assistant_run_seconds(1000) for _ in range(5))
 
     assert growth < 8.0, f"cost grew {growth:.1f}x for 4x the assistant run"
 
@@ -10496,3 +11845,209 @@ def test_anthropic_messages_pt_copies_results_only_into_the_turn_that_split():
     assert {block["tool_use_id"] for block in split_results["content"]} == {
         block["id"] for block in split_assistant["content"] if block["type"] == "tool_use"
     }
+
+
+@pytest.mark.parametrize("tool_call_id", [5, ["srvtoolu_"]], ids=["int", "list"])
+@pytest.mark.parametrize("rewrites_tool_use_ids", [True, False], ids=["renamed", "callers"])
+def test_a_tool_message_whose_tool_call_id_is_not_a_string_is_refused_whether_or_not_ids_are_renamed(
+    tool_call_id: object, rewrites_tool_use_ids: bool
+) -> None:
+    messages: Final = [
+        {"role": "user", "content": "weather?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "toolu_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": tool_call_id, "content": "sunny"},
+    ]
+    with pytest.raises(TypeError):
+        anthropic_messages_pt(
+            messages=messages,  # pyright: ignore[reportArgumentType]  # the malformed id a caller can send
+            model="claude-sonnet-4-5",
+            llm_provider="anthropic",
+            rewrites_tool_use_ids=rewrites_tool_use_ids,
+        )
+
+
+def test_custom_prompt_keeps_every_text_part_including_bare_strings():
+    prompt: Final = custom_prompt(
+        role_dict={"user": {"pre_message": "[INST] ", "post_message": " [/INST]"}},
+        messages=[
+            {
+                "role": "user",
+                "content": ["Hello, ", "some text here, ", {"type": "text", "text": "and a typed part"}],
+            }
+        ],
+    )
+
+    assert prompt == "[INST] Hello, some text here, and a typed part [/INST]"
+
+
+_DOUBLE_ENCODED_TOOL_INPUT: Final = {"method": "POST", "path": "/studies/test/scenarios", "body": {"title": "SC1"}}
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected_input"),
+    [
+        pytest.param(json.dumps(_DOUBLE_ENCODED_TOOL_INPUT), _DOUBLE_ENCODED_TOOL_INPUT, id="encoded-once"),
+        pytest.param(
+            json.dumps(json.dumps(_DOUBLE_ENCODED_TOOL_INPUT)), _DOUBLE_ENCODED_TOOL_INPUT, id="encoded-twice"
+        ),
+        pytest.param(json.dumps("plain text"), "plain text", id="plain-string-kept"),
+        pytest.param(json.dumps(json.dumps([1, 2])), json.dumps([1, 2]), id="string-holding-a-list-kept"),
+    ],
+)
+def test_anthropic_messages_pt_replays_tool_call_arguments_as_tool_use_input(
+    arguments: str, expected_input: object
+) -> None:
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Create scenario SC1"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "toolu_test", "type": "function", "function": {"name": "execute", "arguments": arguments}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "toolu_test", "content": "done"},
+    ]
+
+    replayed: Final = anthropic_messages_pt(messages=messages, model="claude-haiku-4-5", llm_provider="azure_ai")
+
+    assert [block["input"] for block in replayed[1]["content"] if block["type"] == "tool_use"] == [expected_input]
+
+
+_LATE_SEARCH_RESULT: Final = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_late",
+    "content": [
+        {"type": "web_search_result", "url": "https://rates.example", "title": "Rates", "encrypted_content": "e"}
+    ],
+}
+
+
+def _search_beside_a_client_tool_then_a_turn_holding(
+    search_results: Sequence[object], later_content: object
+) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Search the rate and run both stages."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "toolu_one", "type": "function", "function": {"name": "exec_command", "arguments": "{}"}}
+            ],
+            "provider_specific_fields": {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_late",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": '{"query": "usd to php"}'},
+                    }
+                ]
+            },
+        },
+        {"role": "tool", "tool_call_id": "toolu_one", "content": "one"},
+        {
+            "role": "assistant",
+            "content": later_content,
+            "provider_specific_fields": {"web_search_results": list(search_results)},
+        },
+        {"role": "user", "content": "Summarize."},
+    ]
+
+
+def _assistant_blocks(messages: Sequence[Mapping[str, object]]) -> list[list[tuple[object, object]]]:
+    return [
+        [
+            (block["type"], block.get("id") or block.get("tool_use_id") or block.get("text"))
+            for block in message["content"]
+        ]
+        for message in messages
+        if message["role"] == "assistant"
+    ]
+
+
+_LATE_RESULT_THEN_TEXT: Final = [("web_search_tool_result", "srvtoolu_late"), ("text", "Stage two.")]
+
+
+@pytest.mark.parametrize(
+    ("search_results", "later_content", "second_assistant_turn"),
+    [
+        ([_LATE_SEARCH_RESULT], "Stage two.", _LATE_RESULT_THEN_TEXT),
+        ([{**_LATE_SEARCH_RESULT, "tool_use_id": "srvtoolu_never_sent"}], "Stage two.", [("text", "Stage two.")]),
+        ([{**_LATE_SEARCH_RESULT, "tool_use_id": ["srvtoolu_late"]}], "Stage two.", [("text", "Stage two.")]),
+        (
+            [_LATE_SEARCH_RESULT],
+            [_LATE_SEARCH_RESULT, {"type": "text", "text": "Stage two."}],
+            _LATE_RESULT_THEN_TEXT,
+        ),
+    ],
+    ids=[
+        "answers_the_earlier_search",
+        "has_no_search_to_answer",
+        "has_a_malformed_tool_use_id",
+        "already_answers_it_in_its_content",
+    ],
+)
+def test_anthropic_messages_pt_sends_a_search_result_back_in_the_later_turn_that_received_it(
+    search_results: Sequence[object], later_content: object, second_assistant_turn: list[tuple[str, str]]
+) -> None:
+    sent: Final = anthropic_messages_pt(
+        messages=_search_beside_a_client_tool_then_a_turn_holding(search_results, later_content),
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert _assistant_blocks(sent) == [
+        [("server_tool_use", "srvtoolu_late"), ("tool_use", "toolu_one")],
+        second_assistant_turn,
+    ], "a result is replayed only in answer to a server_tool_use an earlier turn left unanswered"
+
+
+def test_anthropic_messages_pt_keeps_an_unrun_web_search_after_the_tool_call_claude_wrote_before_it():
+    """Claude signs later thinking over the order it wrote, so a reply of thinking, a tool call
+    and a web search it has not run yet must be sent back in that order."""
+    messages: Final = [
+        {"role": "user", "content": "Save a note, and search for the current Python version."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "toolu_01Note",
+                    "type": "function",
+                    "function": {"name": "save_note", "arguments": '{"text": "started research"}'},
+                    "caller": {"type": "direct"},
+                }
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "Both at once.", "signature": "signed"}],
+            "provider_specific_fields": {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_01Search",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": '{"query": "current Python version"}'},
+                        "caller": {"type": "direct"},
+                    }
+                ]
+            },
+        },
+        {"role": "tool", "tool_call_id": "toolu_01Note", "content": "saved"},
+    ]
+
+    result: Final = anthropic_messages_pt(messages=messages, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert result[1]["content"] == [
+        {"type": "thinking", "thinking": "Both at once.", "signature": "signed"},
+        {"type": "tool_use", "id": "toolu_01Note", "name": "save_note", "input": {"text": "started research"}},
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_01Search",
+            "name": "web_search",
+            "input": {"query": "current Python version"},
+        },
+    ]

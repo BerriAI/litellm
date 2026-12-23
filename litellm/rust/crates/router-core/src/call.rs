@@ -11,28 +11,32 @@ use serde_json::{Map, Value};
 use tracing::warn;
 
 use crate::{
-    Call, RouterStateSnapshot,
+    Call, FailureReport, RouterStateSnapshot,
     config::Op,
-    error::{AttemptError, Error, FailureKind},
-    fallback::{FallbackKeys, FallbackTarget, Fallbacks},
+    error::{AttemptError, Error, FailureKind, RaisedBy},
+    fallback::{FallbackKeys, FallbackTarget, Fallbacks, fallback_lookup_groups},
     health::{GroupShape, should_retry_status, team_model_has_alternatives},
+    health_routing::WhenAllUnhealthy,
     host::{
         Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
         UncountedRetries,
     },
-    host_index::python_str,
+    host_index::id_text,
     lookup::Lookup,
     mock::MockFailure,
+    model_info::provider_model_id,
     outcome::{OutcomeCallbacks, OutcomeWrite},
+    pre_call_checks::Settled,
+    precall::{PreCallFacts, named_model},
     prerouting::{PreRoute, PreRouted},
-    registry::{ResolveKind, ResolveScope},
+    registry::{Deployment, ResolveKind, ResolveScope},
     retry::{RetryContext, RetryState, RetryStep, resolve_retry_policy, retry_step},
-    select::{Candidates, SelectInputs},
+    select::{Candidates, SelectInputs, skips_batch_only},
 };
 
 mod stream;
 
-pub use self::stream::{StreamOrigin, StreamPolicy, TakeOver, Unanswered};
+pub use self::stream::{NoResponse, StreamOrigin, StreamPolicy, TakeOver};
 
 #[derive(Clone, Debug)]
 pub struct RouterResponse<R> {
@@ -62,6 +66,14 @@ struct Failed {
     routed: Option<String>,
     /// The group the host stamped that attempt as served for ([`Candidates::served_as`]).
     served_as: Option<String>,
+    /// The pick raised it, so the host never ran this attempt on a deployment.
+    raised_while_picking: bool,
+}
+
+impl Failed {
+    fn reached_a_deployment(&self) -> bool {
+        !self.raised_while_picking && matches!(*self.error, Error::Attempt { .. })
+    }
 }
 
 impl From<Error> for Failed {
@@ -71,6 +83,7 @@ impl From<Error> for Failed {
             deployment_id: None,
             routed: None,
             served_as: None,
+            raised_while_picking: false,
         }
     }
 }
@@ -90,6 +103,35 @@ struct FallbackHop {
 struct FallbackChain {
     attempted: Vec<Tried>,
     scopes: u32,
+    provider_refused_window: bool,
+    reached_a_deployment: bool,
+    /// A guardrail blocked a retry: the block is the caller's answer, whichever hop it came on.
+    guardrail_blocked_a_retry: bool,
+    /// A deployment of the chain failed with a status a retry is due for, or with none.
+    a_retry_is_due: bool,
+    /// The order tier the chain's latest hop serves, of whichever group walked it, unset when
+    /// that hop is a fallback group.
+    last_hop_tier: Option<(String, i64)>,
+}
+
+impl FallbackChain {
+    fn record(&mut self, failed: &Failed) {
+        let reached = failed.reached_a_deployment();
+        self.reached_a_deployment |= reached;
+        self.a_retry_is_due |= reached
+            && !matches!(&*failed.error, Error::Attempt { failure, .. }
+                if failure.status.is_some_and(|status| !should_retry_status(status)));
+    }
+
+    fn attempted_targets(&self) -> Vec<FallbackTarget> {
+        self.attempted
+            .iter()
+            .filter_map(|tried| match tried {
+                Tried::Target(target) => Some(target.clone()),
+                Tried::Order(..) | Tried::Failover(..) => None,
+            })
+            .collect()
+    }
 }
 
 /// What one level of the chain serves: a group, or the same group at a later `order`, with the
@@ -106,6 +148,7 @@ struct Target {
     failover_excluded: Arc<[String]>,
     /// The group a pre-routing hook selected for the level's failed attempt, if it rewrote it.
     routed: Option<String>,
+    last_resort: bool,
 }
 
 /// One level of the fallback chain as every step of it sees it: the call it belongs to, the
@@ -122,7 +165,9 @@ struct Level<'a> {
 /// A step of a level's fallback chain: a configured target, or an order level of the group.
 #[derive(Clone, Debug)]
 enum Next {
-    Fallback(FallbackTarget),
+    /// A configured target, with the order level a dict target of the router's own lists pins
+    /// through `_target_order`. A list the request passed never pins one.
+    Fallback(FallbackTarget, Option<i64>),
     Order(String, i64),
     /// A weighted failover hop: the same group without the deployments already excluded.
     Failover(String, Arc<[String]>),
@@ -180,6 +225,7 @@ fn unattempted_chain(
     served: (Option<&str>, Option<&str>),
 ) -> bool {
     let Level {
+        snapshot,
         request,
         target,
         at,
@@ -188,22 +234,52 @@ fn unattempted_chain(
     } = level;
     let attempted = &chain.attempted;
     let (routed, served_as) = served;
-    let mut lookup: Vec<&str> = Vec::new();
-    for group in routed
-        .into_iter()
-        .chain(served_as)
-        .chain([target.group.as_str(), request.model.as_str()])
-    {
-        if !lookup.contains(&group) {
-            lookup.push(group);
-        }
-    }
+    let lookup = fallback_lookup(snapshot, routed, served_as, target, request);
     list.lookup_groups(&lookup, lists.keys)
         .is_some_and(|targets| {
             at.level == 0
                 || targets.iter().any(|next| match next.identity() {
                     FallbackTarget::Params(_) => true,
                     identity => !attempted.contains(&Tried::Target(identity)),
+                })
+        })
+}
+
+fn refused_by_provider(error: &Error) -> bool {
+    error
+        .attempt()
+        .is_some_and(|failure| failure.is_a("ContextWindowExceededError"))
+}
+
+fn context_window_fallback_resolves(level: &Level<'_>) -> bool {
+    let Level {
+        snapshot,
+        request,
+        target,
+        at,
+        chain,
+        ..
+    } = level;
+    let max_fallbacks = request
+        .max_fallbacks
+        .unwrap_or(snapshot.settings.max_fallbacks);
+    if request.disable_fallbacks || at.depth >= max_fallbacks {
+        return false;
+    }
+    let lists = Lists::of(snapshot, request);
+    let failed = target.routed.as_deref().unwrap_or(&target.group);
+    let lookup = fallback_lookup(snapshot, target.routed.as_deref(), None, target, request);
+    lists
+        .context_window
+        .and_then(|list| list.lookup_groups(&lookup, lists.keys))
+        .is_some_and(|targets| {
+            targets
+                .iter()
+                .map(FallbackTarget::identity)
+                .any(|identity| match identity {
+                    FallbackTarget::Name(ref name) if name == failed => false,
+                    FallbackTarget::Params(_) => true,
+                    identity => !chain.attempted.contains(&Tried::Target(identity)),
                 })
         })
 }
@@ -272,13 +348,14 @@ fn is_bad_request_without_fallback(failure: &AttemptError) -> bool {
     if failure.is_a("UnsupportedParamsError") {
         return true;
     }
-    if [
-        "ContextWindowExceededError",
-        "ContentPolicyViolationError",
-        "UnsupportedEndpointError",
-    ]
-    .iter()
-    .any(|class| failure.is_a(class))
+    if failure.is_retried_refusal()
+        || [
+            "ContextWindowExceededError",
+            "ContentPolicyViolationError",
+            "UnresolvablePreviousResponseError",
+        ]
+        .iter()
+        .any(|class| failure.is_a(class))
     {
         return false;
     }
@@ -298,11 +375,105 @@ fn retried_failure(error: &Error) -> Option<Cow<'_, AttemptError>> {
     }
 }
 
-/// The host refused an attempt, or the dynamic queue did, somewhere in the walk: the request ends
-/// with that error, whichever level or fallback hop raised it.
+fn served_model(deployment: &Deployment) -> String {
+    provider_model_id(&named_model(deployment), deployment.provider()).to_owned()
+}
+
+fn serving_the_refused_model<'a>(
+    snapshot: &RouterStateSnapshot,
+    refused: &'a str,
+    candidates: &'a Candidates,
+) -> impl Iterator<Item = String> + 'a {
+    let model = candidates
+        .healthy
+        .iter()
+        .find(|d| d.id == refused)
+        .map(|d| served_model(d))
+        .or_else(|| {
+            snapshot
+                .registry
+                .deployment(refused)
+                .map(|deployment| served_model(&deployment))
+        });
+    let refused_window = candidates.pre_call.max_input_tokens(refused);
+    let has_a_larger_window = move |d: &Deployment| {
+        matches!(
+            (candidates.pre_call.max_input_tokens(&d.id), refused_window),
+            (Some(window), Some(limit)) if window > limit
+        )
+    };
+    candidates
+        .healthy
+        .iter()
+        .filter(move |d| {
+            d.id == refused || (model.as_ref() == Some(&served_model(d)) && !has_a_larger_window(d))
+        })
+        .map(|d| d.id.clone())
+}
+
+fn context_window_refusal(failed: &Failed) -> Option<Failed> {
+    match &*failed.error {
+        Error::Attempt { failure, raised_by } if failure.is_a("ContextWindowExceededError") => {
+            Some(Failed {
+                error: Box::new(Error::Attempt {
+                    failure: failure.clone(),
+                    raised_by: raised_by.clone(),
+                }),
+                deployment_id: failed.deployment_id.clone(),
+                routed: failed.routed.clone(),
+                served_as: failed.served_as.clone(),
+                raised_while_picking: failed.raised_while_picking,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn raised_by_the_same_attempt(refusal: &Failed, failed: &Failed) -> bool {
+    let slot = |error: &Error| match error {
+        Error::Attempt {
+            raised_by: RaisedBy::Host(raised_at),
+            ..
+        } => Some(*raised_at),
+        _ => None,
+    };
+    slot(&refusal.error) == slot(&failed.error) && refusal.deployment_id == failed.deployment_id
+}
+
+fn blocked_by_guardrail(error: &Error) -> bool {
+    retried_failure(error).is_some_and(|failure| failure.kind == FailureKind::GuardrailIntervention)
+}
+
+/// `fallback_lookup_groups`: the group a pre-routing hook selected, the group being served, then
+/// the group the request was for.
+fn fallback_lookup<'a>(
+    snapshot: &'a RouterStateSnapshot,
+    routed: Option<&'a str>,
+    served_as: Option<&'a str>,
+    target: &'a Target,
+    request: &'a RouterRequest,
+) -> Vec<&'a str> {
+    fallback_lookup_groups(
+        routed
+            .into_iter()
+            .chain(served_as)
+            .chain([target.group.as_str(), request.model.as_str()]),
+        (!request.specific_deployment).then_some(&snapshot.registry),
+    )
+}
+
+/// The host refused an attempt, the dynamic queue did, or no deployment can answer the request,
+/// somewhere in the walk: the request ends with that error, whichever level or fallback hop raised
+/// it.
 fn ends_call(error: &Error) -> bool {
     matches!(error, Error::Refused(_))
-        || retried_failure(error).is_some_and(|failure| failure.queue_rejected())
+        || retried_failure(error).is_some_and(|failure| {
+            failure.queue_rejected() || failure.invalid_on_every_deployment()
+        })
+}
+
+fn may_have_created(error: &Error) -> bool {
+    retried_failure(error).is_some_and(|failure| failure.create_may_exist)
 }
 
 impl<H: RouterHost> Call<'_, H> {
@@ -320,6 +491,7 @@ impl<H: RouterHost> Call<'_, H> {
             excluded: Arc::from([]),
             failover_excluded: Arc::from([]),
             routed: None,
+            last_resort: false,
         };
         let level = Level {
             snapshot: &snapshot,
@@ -341,10 +513,10 @@ impl<H: RouterHost> Call<'_, H> {
     /// fallbacks if every attempt failed.
     fn with_fallbacks<'a>(
         &'a self,
-        level: Level<'a>,
+        mut level: Level<'a>,
     ) -> BoxFuture<'a, Result<RouterResponse<H::Response>, Error>> {
         Box::pin(async move {
-            let failed = match self.with_retries(&level).await {
+            let failed = match self.with_retries(&mut level).await {
                 Ok(response) => return Ok(response),
                 Err(failed) => failed,
             };
@@ -354,8 +526,11 @@ impl<H: RouterHost> Call<'_, H> {
 
     /// The level after its own failure: the no-fallback checks, weighted failover, then the
     /// fallback targets. A level that fails raises its own error, whatever its fallbacks raised,
-    /// except an order chain's failure on any error but a context window or content policy one,
-    /// which raises what the chain's last hop raised ([`RouterEvent::OrderChainFailed`]).
+    /// except an order chain's failure, which raises what the chain's last hop raised
+    /// ([`RouterEvent::OrderChainFailed`]) unless the level's error is a context window or content
+    /// policy one, or the last tier had none to try and the error is a deployment's own answer
+    /// while no deployment of that tier is cooling down, or a refusal with its own status that the
+    /// host raised while picking when no tier reached a deployment.
     /// A stream that fails before content re-enters here (`fallback_stream`), so the group's
     /// retry loop does not run again.
     async fn fall_back(
@@ -363,13 +538,27 @@ impl<H: RouterHost> Call<'_, H> {
         mut level: Level<'_>,
         failed: Failed,
     ) -> Result<RouterResponse<H::Response>, Error> {
+        let failed_on_a_deployment = failed.reached_a_deployment();
+        level.chain.record(&failed);
         let Failed {
             error,
             deployment_id: failed_id,
             routed,
             served_as,
+            raised_while_picking,
         } = failed;
         let error = *error;
+        let last_resort = matches!(
+            error,
+            Error::ContextWindowExceeded {
+                held_for_fallback: true,
+                ..
+            }
+        )
+        .then(|| Target {
+            last_resort: true,
+            ..level.target.clone()
+        });
         let (snapshot, request, at) = (level.snapshot, level.request, level.at);
         self.level_failed(&level, &error, false);
         if self.raises_without_fallback(snapshot, request, &error) {
@@ -420,8 +609,14 @@ impl<H: RouterHost> Call<'_, H> {
             level.target.failover_excluded = excluded;
             match self.run_fallbacks(&mut level, vec![failover]).await {
                 Ok(response) => return Ok(response),
-                Err(Some(raised)) if ends_call(&raised) => return Err(raised),
-                Err(raised) if defers_to_regular_fallbacks(raised.as_ref().unwrap_or(&error)) => {}
+                Err(Some(raised))
+                    if ends_call(&raised) || level.chain.guardrail_blocked_a_retry =>
+                {
+                    return Err(raised);
+                }
+                Err(raised)
+                    if !raised.as_ref().is_some_and(may_have_created)
+                        && defers_to_regular_fallbacks(raised.as_ref().unwrap_or(&error)) => {}
                 // Outside the `try` around the regular fallbacks: the level raises it as it is.
                 Err(raised) => {
                     self.host.observe(&RouterEvent::OrderChainFailed {
@@ -442,29 +637,108 @@ impl<H: RouterHost> Call<'_, H> {
         };
         let last_hop_error = match self.run_fallbacks(&mut level, targets).await {
             Ok(response) => return Ok(response),
-            Err(Some(raised)) if ends_call(&raised) => return Err(raised),
+            Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry => {
+                return Err(raised);
+            }
             Err(raised) => raised,
         };
         if !order_path {
+            let error = match last_resort.filter(|_| !level.chain.provider_refused_window) {
+                Some(last_resort) => {
+                    level.target = last_resort;
+                    match self.with_retries(&mut level).await {
+                        Ok(response) => return Ok(response),
+                        Err(failed) => *failed.error,
+                    }
+                }
+                None => error,
+            };
             self.host.observe(&RouterEvent::FallbacksFailed {
                 level: at.level,
                 chain: true,
                 last_hop: last_hop_error.is_some(),
             });
-            return Err(error);
+            return Err(last_hop_error.filter(may_have_created).unwrap_or(error));
         }
-        // The order path's `raise`, outside the `try` that re-raises the original error: only a
-        // context window or content policy error stays the one the caller sees.
-        let keeps_original = retried_failure(&error).is_some_and(|failure| {
-            failure.is_a("ContextWindowExceededError")
-                || failure.is_a("ContentPolicyViolationError")
-        });
+        // The order path's `raise`, outside the `try` that re-raises the original error: a context
+        // window or content policy error stays the one the caller sees, and so does a refusal with
+        // its own status that the host raised while picking (a routing filter's, with its headers)
+        // when no tier of the chain reached a deployment and the last one had none to try. A
+        // deployment's own answer stays too when no deployment of the chain failed with a status a
+        // retry is due for and the chain ends
+        // on a tier of this order walk that had none to try and none of its deployments is out
+        // only for now, since no wait makes that tier serve the request.
+        let refused_before_any_attempt = raised_while_picking
+            && !level.chain.reached_a_deployment
+            && matches!(&error, Error::Attempt { failure, .. } if failure.status.is_some());
+        let last_tier_was_empty =
+            matches!(last_hop_error, Some(Error::NoHealthyDeployments { .. }));
+        let order_group = level
+            .target
+            .routed
+            .as_deref()
+            .unwrap_or(&level.target.group);
+        let keeps_original = (last_tier_was_empty
+            && (refused_before_any_attempt
+                || (failed_on_a_deployment
+                    && !level.chain.a_retry_is_due
+                    && match &level.chain.last_hop_tier {
+                        Some(tier) if tier.0 == order_group => {
+                            !self.is_out_for_now(&level, tier).await
+                        }
+                        _ => false,
+                    })))
+            || retried_failure(&error).is_some_and(|failure| {
+                failure.is_a("ContextWindowExceededError")
+                    || failure.is_a("ContentPolicyViolationError")
+            });
         let raised = last_hop_error.filter(|_| !keeps_original);
         self.host.observe(&RouterEvent::OrderChainFailed {
             level: at.level,
             last_hop: raised.is_some(),
         });
         Err(raised.unwrap_or(error))
+    }
+
+    /// Whether a deployment of the order tier is only out for now, cooling down or marked
+    /// unhealthy by the background health checks, so a later try of the same request can find
+    /// it. It reads the pool a pick's cooldown and health-check filters read.
+    async fn is_out_for_now(&self, level: &Level<'_>, (group, order): &(String, i64)) -> bool {
+        let Ok(candidates) = self
+            .select_candidates(level.snapshot, level.op, level.request, group, &counting())
+            .await
+        else {
+            return false;
+        };
+        let unpaused: Vec<_> = candidates
+            .all
+            .iter()
+            .filter(|d| !d.model_info.blocked)
+            .cloned()
+            .collect();
+        let ids: Vec<String> = unpaused
+            .iter()
+            .filter(|d| d.order() == Some(*order))
+            .map(|d| d.id.clone())
+            .collect();
+        if self
+            .health()
+            .cooling(&ids, !candidates.skips_batch_only)
+            .await
+            .is_ok_and(|cooling| !cooling.is_empty())
+        {
+            return true;
+        }
+        let when_all_unhealthy = if level.request.health_check_probe {
+            WhenAllUnhealthy::Nothing
+        } else {
+            WhenAllUnhealthy::KeepAll
+        };
+        let checked = self
+            .health()
+            .health_check_filter(&level.snapshot.settings, unpaused, when_all_unhealthy)
+            .await;
+        checked.iter().filter(|d| ids.contains(&d.id)).count() < ids.len()
     }
 
     /// `run_async_fallback` over one chain: the depth is checked once on entry, then every
@@ -498,7 +772,7 @@ impl<H: RouterHost> Call<'_, H> {
             let dicts: Vec<Map<String, Value>> = targets
                 .iter()
                 .filter_map(|next| match next {
-                    Next::Fallback(FallbackTarget::Params(dict)) => Some(dict.clone()),
+                    Next::Fallback(FallbackTarget::Params(dict), _) => Some(dict.clone()),
                     _ => None,
                 })
                 .collect();
@@ -537,20 +811,20 @@ impl<H: RouterHost> Call<'_, H> {
                     }
                     // The group that just failed: the pre-routing selection when there was one, so
                     // a subagent bound to another tier can fall back to the model it asked for.
-                    Next::Fallback(FallbackTarget::Name(name))
+                    Next::Fallback(FallbackTarget::Name(name), _)
                         if *name == target.routed.as_deref().unwrap_or(&target.group) =>
                     {
                         continue;
                     }
                     // A provider-scoped request never leaves its group; a dict target with no
                     // `model` names no group, so it is skipped too.
-                    Next::Fallback(fallback)
+                    Next::Fallback(fallback, _)
                         if request.same_group_fallbacks_only
                             && fallback.model() != Some(target.group.as_str()) =>
                     {
                         continue;
                     }
-                    Next::Fallback(fallback) => {
+                    Next::Fallback(fallback, order) => {
                         if let Some(model) = fallback.model()
                             && model != target.group
                         {
@@ -563,14 +837,14 @@ impl<H: RouterHost> Call<'_, H> {
                             }
                         }
                         let group = fallback.model().unwrap_or(&target.group).to_owned();
-                        (Tried::Target(fallback.identity()), group, None)
+                        (Tried::Target(fallback.identity()), group, *order)
                     }
                 };
                 if chain.attempted.contains(&tried) {
                     continue;
                 }
                 chain.attempted.push(tried);
-                if let Next::Fallback(fallback) = &next
+                if let Next::Fallback(fallback, _) = &next
                     && let Some(merged) = fallback.params()
                 {
                     let mut combined = params.as_deref().cloned().unwrap_or_default();
@@ -578,14 +852,14 @@ impl<H: RouterHost> Call<'_, H> {
                     params = Some(Arc::new(combined));
                 }
                 match &next {
-                    Next::Fallback(fallback) if fallback.model().is_none() => {
+                    Next::Fallback(fallback, _) if fallback.model().is_none() => {
                         if let Some(model) = fallback.unroutable_model() {
                             unroutable = Some(model.clone());
                         }
                     }
                     _ => unroutable = None,
                 }
-                let group = unroutable.as_ref().map_or(group, python_str);
+                let group = unroutable.as_ref().map_or(group, id_text);
                 hop += 1;
                 self.host.observe(&RouterEvent::RetryLogged {
                     scope: at.scope,
@@ -606,6 +880,10 @@ impl<H: RouterHost> Call<'_, H> {
                     max_fallbacks,
                     unroutable: unroutable.clone(),
                 });
+                chain.last_hop_tier = match &next {
+                    Next::Order(group, order) => Some((group.clone(), *order)),
+                    _ => None,
+                };
                 let excluded = match &next {
                     Next::Failover(_, excluded) => excluded.clone(),
                     _ => target.excluded.clone(),
@@ -617,6 +895,7 @@ impl<H: RouterHost> Call<'_, H> {
                     excluded,
                     failover_excluded: target.failover_excluded.clone(),
                     routed: None,
+                    last_resort: false,
                 };
                 let parent = at;
                 let at = FallbackHop {
@@ -655,7 +934,13 @@ impl<H: RouterHost> Call<'_, H> {
                         response.attempted_fallbacks = hop;
                         return Ok(response);
                     }
-                    Err(raised) if ends_call(&raised) => return Err(Some(raised)),
+                    Err(raised)
+                        if ends_call(&raised)
+                            || may_have_created(&raised)
+                            || chain.guardrail_blocked_a_retry =>
+                    {
+                        return Err(Some(raised));
+                    }
                     Err(raised) => last_hop_error = Some(raised),
                 }
             }
@@ -700,7 +985,7 @@ impl<H: RouterHost> Call<'_, H> {
         let (strategy, _) = crate::strategy::routing_context(
             &snapshot.registry,
             &snapshot.settings.routing_strategy,
-            request.routing_strategy.as_deref(),
+            request.routing_strategy.as_ref(),
             &kind,
             &target.group,
         );
@@ -715,14 +1000,19 @@ impl<H: RouterHost> Call<'_, H> {
             excluded.push(failed_id.to_owned());
         }
         let listing_team = request.listing_team_id.as_deref();
-        let ids: Vec<String> = group_members(snapshot, &target.group, listing_team)
-            .iter()
+        let members: Vec<_> = group_members(snapshot, &target.group, listing_team)
+            .into_iter()
             .filter(|d| d.listed_for_team(listing_team))
+            .collect();
+        let skip_batch_only = skips_batch_only(request, &members);
+        let ids: Vec<String> = members
+            .iter()
+            .filter(|d| !skip_batch_only || !d.serves_only_batches())
             .map(|d| d.id.clone())
             .collect();
         let cooling = self
             .health()
-            .active_cooldowns(&ids)
+            .cooling(&ids, !skip_batch_only)
             .await
             .unwrap_or_default();
         let remaining = ids
@@ -732,7 +1022,8 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// `async_function_with_fallbacks_common_utils` raises before looking for any fallback:
-    /// fallbacks are off, the error is a guardrail's, a bad request without
+    /// fallbacks are off, the error is a guardrail's or the request is invalid as sent (an unknown
+    /// follow-up, a Responses message without a role), a bad request without
     /// `fallback_on_unsupported_params`, or no fallback serves the error at all.
     fn raises_without_fallback(
         &self,
@@ -748,7 +1039,9 @@ impl<H: RouterHost> Call<'_, H> {
         // pick raises (no Python exception stands behind it) has no fallback.
         retried_failure(error).is_none_or(|failure| {
             failure.kind == FailureKind::GuardrailIntervention
+                || failure.create_may_exist
                 || failure.queue_rejected()
+                || failure.invalid_as_sent()
                 || (!snapshot.settings.fallback_on_unsupported_params
                     && is_bad_request_without_fallback(&failure))
         })
@@ -774,17 +1067,7 @@ impl<H: RouterHost> Call<'_, H> {
         let failure = retried_failure(error);
         let is_a = |name: &str| failure.as_ref().is_some_and(|f| f.is_a(name));
         let lists = Lists::of(snapshot, request);
-        // `fallback_lookup_groups`: the group a pre-routing hook selected, the group being served,
-        // then the group the request was for.
-        let mut lookup: Vec<&str> = routed.into_iter().collect();
-        for group in served_as
-            .into_iter()
-            .chain([target.group.as_str(), request.model.as_str()])
-        {
-            if !lookup.contains(&group) {
-                lookup.push(group);
-            }
-        }
+        let lookup = fallback_lookup(snapshot, routed, served_as, target, request);
         // `order_model_group`: the pre-routing selection's order levels, else the level's own.
         let order_group = routed.unwrap_or(target.group.as_str());
         let chain = |list: &Fallbacks| {
@@ -794,18 +1077,32 @@ impl<H: RouterHost> Call<'_, H> {
                 list.lookup_groups(&lookup, lists.keys)
             }
         };
-        let fallbacks_of = |targets: Vec<FallbackTarget>| {
-            targets.into_iter().map(Next::Fallback).collect::<Vec<_>>()
+        let fallbacks_of = |targets: Vec<FallbackTarget>, router_owned: bool| {
+            targets
+                .into_iter()
+                .map(|target| {
+                    let order = target.target_order().filter(|_| router_owned);
+                    Next::Fallback(target, order)
+                })
+                .collect::<Vec<_>>()
         };
+        let regular_router_owned = request.fallbacks.is_none();
         // Only an error-specific chain the group matched takes precedence; an unmatched one falls
         // through to the order tiers and the regular fallbacks.
-        let error_specific_list = if is_a("ContextWindowExceededError") {
-            lists.context_window
-        } else if is_a("ContentPolicyViolationError") {
-            lists.content_policy
-        } else {
-            None
-        };
+        let (error_specific_list, error_specific_router_owned) =
+            if is_a("ContextWindowExceededError") {
+                (
+                    lists.context_window,
+                    request.context_window_fallbacks.is_none(),
+                )
+            } else if is_a("ContentPolicyViolationError") {
+                (
+                    lists.content_policy,
+                    request.content_policy_fallbacks.is_none(),
+                )
+            } else {
+                (None, false)
+            };
         let error_specific_targets =
             error_specific_list.and_then(|list| list.lookup_groups(&lookup, lists.keys));
         if error_specific_targets.is_none() {
@@ -817,9 +1114,11 @@ impl<H: RouterHost> Call<'_, H> {
                 .collect();
             let batch_levels_only =
                 request.batch_create && members.iter().any(|d| d.is_batch_capable());
+            let skips_batch_only = skips_batch_only(request, &members);
             let mut orders: Vec<i64> = members
                 .iter()
                 .filter(|d| !batch_levels_only || !d.cannot_run_batches())
+                .filter(|d| !skips_batch_only || !d.serves_only_batches())
                 .filter_map(|d| d.order())
                 .collect();
             orders.sort_unstable();
@@ -835,7 +1134,10 @@ impl<H: RouterHost> Call<'_, H> {
                     .map(|order| Next::Order(order_group.to_owned(), order))
                     .collect();
                 if let Some(list) = lists.fallbacks {
-                    targets.extend(fallbacks_of(chain(list).unwrap_or_default()));
+                    targets.extend(fallbacks_of(
+                        chain(list).unwrap_or_default(),
+                        regular_router_owned,
+                    ));
                 }
                 if !targets.is_empty() {
                     return (Some(targets), true);
@@ -843,18 +1145,24 @@ impl<H: RouterHost> Call<'_, H> {
             }
         }
         if let Some(targets) = error_specific_targets {
-            return (Some(fallbacks_of(targets)), false);
+            return (
+                Some(fallbacks_of(targets, error_specific_router_owned)),
+                false,
+            );
         }
         if let Some(list) = lists.fallbacks
             && list.is_client_side(lists.keys)
         {
-            return (Some(fallbacks_of(list.as_chain())), false);
+            return (
+                Some(fallbacks_of(list.as_chain(), regular_router_owned)),
+                false,
+            );
         }
         (
             lists
                 .fallbacks
                 .and_then(|list| list.lookup_groups(&lookup, lists.keys))
-                .map(fallbacks_of),
+                .map(|targets| fallbacks_of(targets, regular_router_owned)),
             false,
         )
     }
@@ -876,15 +1184,24 @@ impl<H: RouterHost> Call<'_, H> {
             .snapshot
             .registry
             .group(&level.target.group)
-            .filter(|group| group.len() == 1)
-            .and_then(|group| group[0].raw_params.get("num_retries")?.as_u64())
+            .and_then(|group| {
+                let skips_batch_only = skips_batch_only(level.request, &group);
+                let mut usable = group
+                    .into_iter()
+                    .filter(|d| !skips_batch_only || !d.serves_only_batches());
+                usable.next().filter(|_| usable.next().is_none())
+            })
+            .and_then(|deployment| deployment.raw_params.get("num_retries")?.as_u64())
             .and_then(|retries| u32::try_from(retries).ok());
         Err(self.mock_failed(MockFailure::RateLimit, level, lone).into())
     }
 
     /// `async_function_with_retries` for one level: the first attempt, then a retry while
     /// [`retry_step`] grants one. The loop sleeps, attempts and reports. The step decides.
-    async fn with_retries(&self, level: &Level<'_>) -> Result<RouterResponse<H::Response>, Failed> {
+    async fn with_retries(
+        &self,
+        level: &mut Level<'_>,
+    ) -> Result<RouterResponse<H::Response>, Failed> {
         let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
         let target = &level.target;
         let mut inputs = SelectInputs {
@@ -892,6 +1209,7 @@ impl<H: RouterHost> Call<'_, H> {
             excluded_ids: target.excluded.clone(),
             requested: Some(target.group.clone()),
             fallback_hop: at.level > 0,
+            refuse_uncertain: level.refuses_uncertain(),
             ..SelectInputs::default()
         };
         let counting = counting();
@@ -906,13 +1224,18 @@ impl<H: RouterHost> Call<'_, H> {
             Ok(response) => return Ok(response),
             Err(failed) => failed,
         };
+        level.chain.record(&failed);
+        level.chain.provider_refused_window |= refused_by_provider(&failed.error);
         self.pick_failed(level, &failed.error);
-        // A guardrail's block and a failure no retry can clear are re-raised as they are, before
-        // anything else looks at them (`async_function_with_retries`).
+        // A guardrail's block, a failure no retry can clear and a create the provider may already
+        // hold are re-raised as they are, before anything else looks at them
+        // (`async_function_with_retries`).
         if matches!(
             &*failed.error,
             Error::Attempt { failure, .. }
-                if failure.kind == FailureKind::GuardrailIntervention || failure.ends_retries()
+                if failure.kind == FailureKind::GuardrailIntervention
+                    || failure.ends_retries()
+                    || failure.create_may_exist
         ) {
             return Err(failed);
         }
@@ -932,29 +1255,62 @@ impl<H: RouterHost> Call<'_, H> {
             return Err(failed);
         };
         let (num_retries, policy_applies) = unary_retry_budget(level, &first_failure);
+        let mut refusal = if policy_applies {
+            None
+        } else {
+            context_window_refusal(&failed)
+        };
+        let refused_or =
+            |refusal: Option<Failed>, failed: Failed| self.refused_or(at.level, refusal, failed);
         drop(first_failure);
         let all = self
-            .candidates(snapshot, op, request, &target.group, &counting)
+            .select_candidates(snapshot, op, request, &target.group, &counting)
             .await
-            .map(|c| counted(&c, c.all.len()))
+            .map(|c| retry_deployment_count(&c, c.routable()))
             .unwrap_or(0);
 
         for retry in 0..=num_retries {
             if retry > 0 {
                 self.log_retry(level, retry, &failed.error);
             }
-            let healthy_ids = self.healthy_ids(level, &counting).await;
-            let healthy = healthy_ids.len();
+            let healthy_deployments = self.healthy_deployments(level, &counting).await;
+            let healthy = healthy_deployments.len();
             // A pick's error is retried as Python's loop retries any exception: a retry policy
             // keeps going, else `should_retry_this_error` decides (it raises when nothing is
             // healthy).
             let Some(failure) = retried_failure(&failed.error) else {
-                return Err(failed);
+                return Err(refused_or(refusal, failed));
             };
+            let refused_by = failure
+                .failed_deployment_id
+                .as_ref()
+                .or(failed.deployment_id.as_ref());
+            if let Some(id) = refused_by
+                && !inputs.failed_ids.contains(id)
+            {
+                inputs.failed_ids.push(id.clone());
+            }
+            let provider_refused_window =
+                failure.is_a("ContextWindowExceededError") && failed.error.attempt().is_some();
+            inputs.refuse_uncertain |= provider_refused_window;
+            let untried = match refused_by {
+                Some(refused) if !policy_applies && failure.is_a("ContextWindowExceededError") => {
+                    let group = failed.routed.as_deref().unwrap_or(target.group.as_str());
+                    self.refuse(level, group, refused, &mut inputs).await
+                }
+                _ => 0,
+            };
+            let lookup = fallback_lookup(
+                snapshot,
+                failed.routed.as_deref(),
+                failed.served_as.as_deref(),
+                target,
+                request,
+            );
             let budget = (num_retries, policy_applies);
-            let step = level.retry_step(&failure, budget, retry, healthy, all);
+            let step = level.retry_step(&failure, budget, retry, (healthy, untried), all, &lookup);
             let backoff = match step {
-                RetryStep::Raise => return Err(failed),
+                RetryStep::Raise => return Err(refused_or(refusal, failed)),
                 RetryStep::Retry { backoff } | RetryStep::Exhausted { backoff } => backoff,
             };
             let uncounted = request.uncounted_retries.filter(|_| !policy_applies);
@@ -965,6 +1321,9 @@ impl<H: RouterHost> Call<'_, H> {
                 });
             }
             if uncounted == Some(UncountedRetries::Raises) {
+                if let Some(refusal) = refusal {
+                    return Err(refusal);
+                }
                 self.host.observe(&RouterEvent::RetryCountRaised {
                     level: at.level,
                     model: target.group.clone(),
@@ -975,19 +1334,12 @@ impl<H: RouterHost> Call<'_, H> {
                 ]))));
             }
             if num_retries == 0 {
-                return Err(failed);
+                return Err(refused_or(refusal, failed));
             }
             if retry == 0 {
                 self.log_retry(level, 0, &failed.error);
             }
-            let named = failure.failed_deployment_id.as_ref();
-            let failed_on = named.or(failed.deployment_id.as_ref());
-            if let Some(id) = failed_on
-                && !inputs.failed_ids.contains(id)
-            {
-                inputs.failed_ids.push(id.clone());
-            }
-            if let (Some(status), Some(id)) = (failure.status, failed_on)
+            if let (Some(status), Some(id)) = (failure.status, refused_by)
                 && !should_retry_status(status)
                 && !inputs.skipped_ids.contains(id)
             {
@@ -996,46 +1348,131 @@ impl<H: RouterHost> Call<'_, H> {
             // An endpoint a deployment does not serve is retried on the others, until every
             // one refused (`_every_deployment_refused`).
             if failure.is_a("UnsupportedEndpointError")
-                && healthy_ids.iter().all(|id| inputs.skipped_ids.contains(id))
+                && healthy_deployments
+                    .iter()
+                    .all(|d| inputs.skipped_ids.contains(&d.id))
             {
-                return Err(failed);
+                return Err(refused_or(refusal, failed));
             }
             let delay = backoff.delay(|| self.rng.next_f64());
             self.host.sleep(delay).await;
             if matches!(step, RetryStep::Exhausted { .. }) {
+                let raised = refused_or(refusal, failed);
                 self.host.observe(&RouterEvent::RetriesExhausted {
                     model_group: target.group.clone(),
                     attempted: num_retries,
                     max: num_retries,
                     level: at.level,
-                    picked: failed.error.attempt().is_none(),
+                    picked: raised.error.attempt().is_none(),
                 });
-                break;
+                return Err(raised);
             }
             self.host.observe(&RouterEvent::Retry {
                 model_group: target.group.clone(),
                 retry: retry + 1,
                 delay,
             });
-            match self.attempt(level, &inputs, (retry + 1, num_retries)).await {
+            let attempted = self.attempt(level, &inputs, (retry + 1, num_retries)).await;
+            if let Err(next) = &attempted {
+                level.chain.record(next);
+            }
+            match attempted {
                 Ok(mut response) => {
                     response.max_retries = Some(num_retries);
                     return Ok(response);
                 }
-                Err(next) if next.error.attempt().is_some_and(AttemptError::ends_retries) => {
+                Err(next) if next.error.attempt().is_some_and(|f| f.create_may_exist) => {
                     return Err(next);
                 }
+                Err(next) if next.error.attempt().is_some_and(AttemptError::ends_retries) => {
+                    level.chain.guardrail_blocked_a_retry |= blocked_by_guardrail(&next.error);
+                    return Err(refused_or(refusal, next));
+                }
+                Err(next)
+                    if provider_refused_window
+                        && matches!(*next.error, Error::ContextWindowExceeded { .. }) =>
+                {
+                    return Err(refused_or(refusal, failed));
+                }
                 Err(next) => {
+                    level.chain.provider_refused_window |= refused_by_provider(&next.error);
                     self.pick_failed(level, &next.error);
+                    refusal = refusal
+                        .or_else(|| context_window_refusal(&next).filter(|_| !policy_applies));
                     failed = next;
                 }
             }
         }
-        Err(failed)
+        Err(refused_or(refusal, failed))
     }
 
-    /// The ids `_async_get_healthy_deployments` counts as healthy for the level's group.
-    async fn healthy_ids(&self, level: &Level<'_>, counting: &SelectInputs) -> Vec<String> {
+    fn refused_or(&self, level: u32, refusal: Option<Failed>, failed: Failed) -> Failed {
+        match refusal {
+            Some(refusal)
+                if !ends_call(&failed.error)
+                    && !retried_failure(&failed.error)
+                        .is_some_and(|failure| failure.invalid_as_sent())
+                    && !blocked_by_guardrail(&failed.error) =>
+            {
+                if !raised_by_the_same_attempt(&refusal, &failed) {
+                    self.host.observe(&RouterEvent::ContextWindowRaised {
+                        level,
+                        deployment_id: refusal.deployment_id.clone(),
+                        stream_origin: matches!(
+                            &*refusal.error,
+                            Error::Attempt {
+                                raised_by: RaisedBy::Core,
+                                ..
+                            }
+                        ),
+                    });
+                }
+                refusal
+            }
+            _ => failed,
+        }
+    }
+
+    async fn refuse(
+        &self,
+        level: &Level<'_>,
+        group: &str,
+        refused: &str,
+        inputs: &mut SelectInputs,
+    ) -> usize {
+        let Level {
+            snapshot,
+            op,
+            request,
+            ..
+        } = level;
+        if !snapshot.settings.enable_pre_call_checks {
+            return 0;
+        }
+        let candidates = match self
+            .select_candidates(snapshot, op, request, group, inputs)
+            .await
+        {
+            Ok(c) if !c.kind.is_single() => c,
+            _ => return 0,
+        };
+        let serving: Vec<String> =
+            serving_the_refused_model(snapshot, refused, &candidates).collect();
+        let untried = candidates
+            .healthy
+            .iter()
+            .filter(|d| !serving.contains(&d.id))
+            .count();
+        inputs.refused_ids.extend(serving);
+        untried
+    }
+
+    /// The deployments `_async_get_healthy_deployments` counts as healthy for the level's group.
+    async fn healthy_deployments(
+        &self,
+        level: &Level<'_>,
+        counting: &SelectInputs,
+    ) -> Vec<Arc<Deployment>> {
         let Level {
             snapshot,
             op,
@@ -1044,12 +1481,12 @@ impl<H: RouterHost> Call<'_, H> {
             ..
         } = level;
         match self
-            .candidates(snapshot, op, request, &target.group, counting)
+            .select_candidates(snapshot, op, request, &target.group, counting)
             .await
         {
             Ok(c) => {
-                let ids = c.healthy.iter().map(|d| d.id.clone());
-                ids.take(counted(&c, c.healthy.len())).collect()
+                let healthy = retry_deployment_count(&c, c.healthy.len());
+                c.healthy.into_iter().take(healthy).collect()
             }
             // `_async_get_healthy_deployments` swallows the lookup's error and still reads the
             // cooldowns: a Redis round trip the refused pick's failure log runs across.
@@ -1127,13 +1564,22 @@ impl<H: RouterHost> Call<'_, H> {
             return self.unrouted_attempt(level, (retry, max_retries)).await;
         }
         let pick_started = self.health().now_time();
-        let (deployment, candidates) = match self.picked(level, inputs, retry).await {
+        let (deployment, candidates) = match self.pick_for_attempt(level, inputs, retry).await {
             Ok(picked) => picked,
-            Err(failed) if request.passthrough_on_no_deployment => {
+            Err(failed)
+                if request.passthrough_on_no_deployment
+                    && !(request.keep_callback_filter_refusal
+                        && failed.error.is_callback_filter_refusal()) =>
+            {
                 self.pick_failed(level, &failed.error);
                 return self.unrouted_attempt(level, (retry, max_retries)).await;
             }
-            Err(failed) => return Err(failed),
+            Err(failed) => {
+                return Err(Failed {
+                    raised_while_picking: true,
+                    ..failed
+                });
+            }
         };
         self.host.observe(&RouterEvent::Selected {
             model_group: candidates.model_group.clone(),
@@ -1155,6 +1601,7 @@ impl<H: RouterHost> Call<'_, H> {
                     crate::resolve::Caller {
                         team_id: request.team_id.as_deref(),
                         proxy_admin: request.proxy_admin,
+                        key_models: &request.key_models,
                         allowed_models: &request.allowed_models,
                         wildcard_request: candidates.wildcard_request.as_deref(),
                         refuse_cross_group_litellm_model: snapshot
@@ -1189,13 +1636,42 @@ impl<H: RouterHost> Call<'_, H> {
             scope: at.scope,
             max_retries,
             model_group_size: snapshot.registry.model_list_len(&target.group),
+            refused_ids: inputs.refused_ids.clone(),
+            provider_refused_window: level.chain.provider_refused_window,
+            attempted_targets: level.chain.attempted_targets(),
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the
         // request's `OutcomeCallbacks` reach, except a deferred stream's: its request counts now
         // (`increment_deployment_usage_for_response`), its success or failure when the host reports
         // the stream's end.
-        match self.host.attempt(&attempt).await {
+        let checks = &self.core.config.pre_call_checks;
+        let admitted = checks
+            .admit(self.host.cache(), &deployment, self.core.clock.now())
+            .await;
+        let ran = match admitted {
+            Err(refusal) => Err(refusal),
+            Ok(()) => self
+                .host
+                .attempt(&attempt)
+                .await
+                .map_err(|failure| self.record_attempt_failure(failure, Some(&deployment.id))),
+        };
+        match ran {
             Ok(output) => {
+                let tpm_tokens = deployment.tpm_tokens(output.total_tokens, output.cached_tokens);
+                if !output.deferred {
+                    checks
+                        .settle(
+                            self.host.cache(),
+                            Settled::LoggedUsage {
+                                deployment: &deployment,
+                                total_tokens: output.total_tokens,
+                                tpm_tokens,
+                            },
+                            self.core.clock.now(),
+                        )
+                        .await;
+                }
                 // `_should_raise_content_policy_error`: a blocked response is raised only when
                 // a content-policy fallback would serve it, and counts as no failure.
                 let routed = routed_name(target, &candidates);
@@ -1219,7 +1695,7 @@ impl<H: RouterHost> Call<'_, H> {
                 };
                 let recorded = match (output.deferred, tracks) {
                     (true, true) => {
-                        let tokens = output.total_tokens as f64;
+                        let tokens = tpm_tokens as f64;
                         self.health()
                             .add_usage(&deployment, None, tokens, 1.0)
                             .await
@@ -1228,7 +1704,7 @@ impl<H: RouterHost> Call<'_, H> {
                     (true, false) => Ok(()),
                     (false, _) => {
                         self.health()
-                            .record_success(callbacks, &deployment, output.total_tokens, tracks)
+                            .record_success(callbacks, &deployment, tpm_tokens, tracks)
                             .await
                     }
                 };
@@ -1252,6 +1728,7 @@ impl<H: RouterHost> Call<'_, H> {
                         deployment_id: Some(deployment.id.clone()),
                         routed: routed_name(target, &candidates),
                         served_as: candidates.served_as.clone(),
+                        raised_while_picking: false,
                     });
                 }
                 Ok(RouterResponse {
@@ -1267,25 +1744,40 @@ impl<H: RouterHost> Call<'_, H> {
                             routed,
                             ..target.clone()
                         },
-                        at,
                         Some(deployment.id.clone()),
-                        retry,
+                        &attempt,
                     ),
                 })
             }
-            Err(failure) => {
-                let error = self.failed(failure, Some(&deployment.id));
-                let failed_deployment = match &error {
-                    Error::Attempt { failure, .. } => {
-                        if !failure.recorded && !failure.queue_rejected() {
-                            self.record_failure(
-                                snapshot,
-                                request,
-                                &candidates,
-                                &deployment,
-                                failure,
-                            )
-                            .await;
+            Err(mut error) => {
+                let failed_deployment = match &mut error {
+                    Error::Attempt { failure, raised_by } => {
+                        match raised_by {
+                            // A refused deployment that cooled down is retried as Python's loop
+                            // retries it, on a healthy sibling at once. One that stayed healthy (a
+                            // lone deployment) would be retried after its `retry-after`, a minute,
+                            // so its refusal is answered now.
+                            RaisedBy::PreCallCheck(_) => {
+                                let cooled = self
+                                    .cool_down_refused(snapshot, request, &deployment, failure)
+                                    .await;
+                                if !cooled {
+                                    failure.num_retries = Some(0);
+                                }
+                            }
+                            RaisedBy::Host(_) | RaisedBy::Core | RaisedBy::CallbackFilter
+                                if !failure.recorded && !failure.queue_rejected() =>
+                            {
+                                self.record_failure(
+                                    snapshot,
+                                    request,
+                                    &candidates,
+                                    &deployment,
+                                    failure,
+                                )
+                                .await;
+                            }
+                            RaisedBy::Host(_) | RaisedBy::Core | RaisedBy::CallbackFilter => {}
                         }
                         Some(deployment.id.clone())
                     }
@@ -1296,13 +1788,14 @@ impl<H: RouterHost> Call<'_, H> {
                     deployment_id: failed_deployment,
                     routed: routed_name(target, &candidates),
                     served_as: candidates.served_as.clone(),
+                    raised_while_picking: false,
                 })
             }
         }
     }
 
     /// The attempt's pick: the deployment and the candidates it was picked from.
-    async fn picked(
+    async fn pick_for_attempt(
         &self,
         level: &Level<'_>,
         inputs: &SelectInputs,
@@ -1318,6 +1811,8 @@ impl<H: RouterHost> Call<'_, H> {
         self.host.observe(&RouterEvent::PickStarted {
             model: target.group.clone(),
         });
+        let excluded_ids = union_of(&request.excluded_ids, &inputs.excluded_ids);
+        let skipped_ids = union_of(&request.retry_skipped_ids, &inputs.skipped_ids);
         let routed = self
             .pre_routed(PreRoute {
                 op,
@@ -1325,6 +1820,11 @@ impl<H: RouterHost> Call<'_, H> {
                 name: &target.group,
                 fallback_depth: at.depth,
                 retry,
+                excluded_ids: &excluded_ids,
+                skipped_ids: &skipped_ids,
+                target_order: inputs
+                    .target_order
+                    .or(request.target_order.filter(|_| !inputs.fallback_hop)),
             })
             .await?;
         let (routed, served_as) = match routed {
@@ -1333,7 +1833,10 @@ impl<H: RouterHost> Call<'_, H> {
         };
         match routed {
             PreRouted::Model(name) => {
-                match self.resolved(snapshot, op, request, &name, inputs).await {
+                match self
+                    .pick_in_group(snapshot, op, request, &name, inputs)
+                    .await
+                {
                     Ok((deployment, candidates)) => Ok((
                         deployment,
                         Candidates {
@@ -1360,8 +1863,10 @@ impl<H: RouterHost> Call<'_, H> {
                     kind: ResolveKind::Group,
                     all: vec![deployment.clone()],
                     healthy: vec![deployment.clone()],
+                    skips_batch_only: skips_batch_only(request, std::slice::from_ref(&deployment)),
                     wildcard_request: None,
                     served_as: None,
+                    pre_call: PreCallFacts::default(),
                 };
                 Ok((deployment, candidates))
             }
@@ -1369,7 +1874,7 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// The pick among the deployments of `name`.
-    async fn resolved(
+    async fn pick_in_group(
         &self,
         snapshot: &RouterStateSnapshot,
         op: &Op,
@@ -1378,7 +1883,9 @@ impl<H: RouterHost> Call<'_, H> {
         inputs: &SelectInputs,
     ) -> Result<(Arc<crate::registry::Deployment>, Candidates), Error> {
         snapshot.missing_routing_group(request, name)?;
-        let candidates = self.candidates(snapshot, op, request, name, inputs).await?;
+        let candidates = self
+            .select_candidates(snapshot, op, request, name, inputs)
+            .await?;
         if candidates.healthy.is_empty() {
             return Err(candidates.none_healthy(&snapshot.registry));
         }
@@ -1395,8 +1902,9 @@ impl<H: RouterHost> Call<'_, H> {
     ) -> Result<RouterResponse<H::Response>, Failed> {
         let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
         let target = &level.target;
-        let deployment =
-            Arc::new(crate::registry::Deployment::unrouted(&target.group).map_err(Error::from)?);
+        let deployment = Arc::new(
+            crate::registry::Deployment::unrouted_stand_in(&target.group).map_err(Error::from)?,
+        );
         let attempt = Attempt {
             op: op.clone(),
             request: request.clone(),
@@ -1414,6 +1922,9 @@ impl<H: RouterHost> Call<'_, H> {
             scope: at.scope,
             max_retries,
             model_group_size: snapshot.registry.model_list_len(&target.group),
+            refused_ids: Vec::new(),
+            provider_refused_window: level.chain.provider_refused_window,
+            attempted_targets: level.chain.attempted_targets(),
         };
         match self.host.attempt(&attempt).await {
             Ok(output) => Ok(RouterResponse {
@@ -1429,12 +1940,11 @@ impl<H: RouterHost> Call<'_, H> {
                         routed: None,
                         ..target.clone()
                     },
-                    at,
                     None,
-                    retry,
+                    &attempt,
                 ),
             }),
-            Err(failure) => Err(self.failed(failure, None).into()),
+            Err(failure) => Err(self.record_attempt_failure(failure, None).into()),
         }
     }
 
@@ -1444,11 +1954,64 @@ impl<H: RouterHost> Call<'_, H> {
         deployment: &crate::registry::Deployment,
         failure: &AttemptError,
     ) {
-        if failure.uncounted_request {
+        let counted = if failure.billed_response_tokens > 0 {
+            self.health()
+                .add_usage(
+                    deployment,
+                    None,
+                    f64::from(failure.billed_response_tokens),
+                    1.0,
+                )
+                .await
+                .map(|_| ())
+        } else if failure.uncounted_request {
             return;
-        }
-        if let Err(error) = self.health().count_failed_request(deployment, None).await {
+        } else {
+            self.health().count_failed_request(deployment, None).await
+        };
+        if let Err(error) = counted {
             warn!(deployment_id = %deployment.id, error = %error, "usage was not recorded");
+        }
+    }
+
+    /// `async_routing_strategy_pre_call_checks`' cooldown for a deployment a pre-call check
+    /// refused: `set_cooldown_deployments` alone, as the Python host reports its own refusal.
+    /// Returns whether the deployment was cooled down.
+    async fn cool_down_refused(
+        &self,
+        snapshot: &RouterStateSnapshot,
+        request: &RouterRequest,
+        deployment: &crate::registry::Deployment,
+        failure: &AttemptError,
+    ) -> bool {
+        let report = FailureReport {
+            uncounted: true,
+            batch_api: request.batch_api,
+            ..FailureReport::default()
+        };
+        let cooled = self
+            .core
+            .reported_failure(
+                snapshot,
+                self.host.cache(),
+                &deployment.id,
+                failure,
+                &report,
+            )
+            .await;
+        match cooled {
+            Ok(Some(cooldown)) => {
+                self.host.observe(&RouterEvent::CooldownSet {
+                    deployment_id: deployment.id.clone(),
+                    cooldown,
+                });
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                warn!(deployment_id = %deployment.id, error = %error, "cooldown was not recorded");
+                false
+            }
         }
     }
 
@@ -1465,6 +2028,21 @@ impl<H: RouterHost> Call<'_, H> {
             kind: failure.kind,
             status: failure.status,
         });
+        if failure.billed_response_tokens > 0 {
+            self.core
+                .config
+                .pre_call_checks
+                .settle(
+                    self.host.cache(),
+                    Settled::LoggedUsage {
+                        deployment,
+                        total_tokens: u64::from(failure.billed_response_tokens),
+                        tpm_tokens: u64::from(failure.billed_response_tokens),
+                    },
+                    self.core.clock.now(),
+                )
+                .await;
+        }
         let recorded = request.outcome_callbacks.record(
             OutcomeWrite::Failure,
             self.attempt_failure(snapshot, request, candidates, deployment, failure),
@@ -1501,24 +2079,28 @@ impl<H: RouterHost> Call<'_, H> {
         } else {
             deployment
         };
-        let shape = GroupShape {
+        let has_fallback_group = snapshot
+            .settings
+            .dynamic
+            .fallback_targets(&[candidates.model_group.as_str()])
+            .is_some();
+        let batch_call = !candidates.skips_batch_only;
+        let shape = GroupShape::of_failure(batch_call, has_fallback_group, |batch_call| {
             // The deployment's own group decides, also when the call named the deployment by id.
-            single_deployment: snapshot
+            snapshot
                 .registry
                 .group(&deployment.model_name)
-                .map_or(candidates.all.len() == 1, |group| group.len() == 1)
+                .map_or(deployment.peers_in(&candidates.all, batch_call) == 1, |group| {
+                    deployment.peers_in(&group, batch_call) == 1
+                })
                 // A routing group call with alternatives cools its member down so selection
                 // moves on (`routing_group_alternatives`).
-                && !(candidates.kind == ResolveKind::RoutingGroup && candidates.all.len() > 1)
+                && !(candidates.kind == ResolveKind::RoutingGroup
+                    && deployment.peers_in(&candidates.all, batch_call) > 1)
                 // As does a team deployment with a sibling under its public name
                 // (`team_model_alternatives`).
-                && !team_model_has_alternatives(&snapshot.registry, deployment),
-            has_fallback_group: snapshot
-                .settings
-                .dynamic
-                .fallback_targets(&[candidates.model_group.as_str()])
-                .is_some(),
-        };
+                && !team_model_has_alternatives(&snapshot.registry, deployment, batch_call)
+        });
         self.count_failed_request(deployment, failure).await;
         match self
             .health()
@@ -1581,7 +2163,7 @@ fn counting() -> SelectInputs {
 
 /// `_async_get_healthy_deployments` finds no group for a deployment id, so a call by id counts no
 /// deployments when deciding whether to retry.
-fn counted(candidates: &Candidates, n: usize) -> usize {
+fn retry_deployment_count(candidates: &Candidates, n: usize) -> usize {
     if candidates.kind.is_single() { 0 } else { n }
 }
 
@@ -1617,6 +2199,11 @@ fn unary_retry_budget(level: &Level<'_>, failure: &AttemptError) -> (u32, bool) 
 }
 
 impl Level<'_> {
+    fn refuses_uncertain(&self) -> bool {
+        self.chain.provider_refused_window
+            || (!self.target.last_resort && context_window_fallback_resolves(self))
+    }
+
     /// [`retry_step`] for a failure in this level's group, with the fallback lists the request
     /// reads and the router's `retry_after`.
     fn retry_step(
@@ -1624,8 +2211,9 @@ impl Level<'_> {
         failure: &AttemptError,
         (budget, policy_applies): (u32, bool),
         attempted: u32,
-        healthy: usize,
+        (healthy, untried): (usize, usize),
         all: usize,
+        lookup: &[&str],
     ) -> RetryStep {
         let lists = Lists::of(self.snapshot, self.request);
         retry_step(RetryState {
@@ -1635,8 +2223,11 @@ impl Level<'_> {
             policy_applies,
             context: RetryContext {
                 healthy,
+                untried,
                 all,
-                has_context_window_fallbacks: lists.context_window.is_some(),
+                has_context_window_fallbacks: lists
+                    .context_window
+                    .is_some_and(|list| list.lookup_groups(lookup, lists.keys).is_some()),
                 has_content_policy_fallbacks: lists.content_policy.is_some(),
                 has_regular_fallbacks: lists.has_regular(),
             },
@@ -1646,6 +2237,11 @@ impl Level<'_> {
 }
 
 /// The name a pre-routing hook rewrote the level's group to for this pick, if it did.
+fn union_of(first: &[String], second: &[String]) -> Vec<String> {
+    let added = second.iter().filter(|id| !first.contains(id));
+    first.iter().chain(added).cloned().collect()
+}
+
 fn routed_name(target: &Target, candidates: &Candidates) -> Option<String> {
     (candidates.name != target.group).then(|| candidates.name.clone())
 }

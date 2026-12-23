@@ -1,8 +1,13 @@
 package litellm
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
@@ -14,6 +19,8 @@ func resourceLiteLLMTeamMember() *schema.Resource {
 		Read:   resourceLiteLLMTeamMemberRead,
 		Update: resourceLiteLLMTeamMemberUpdate,
 		Delete: resourceLiteLLMTeamMemberDelete,
+
+		CustomizeDiff: trackMemberBudgetConfigured,
 
 		Schema: map[string]*schema.Schema{
 			"team_id": {
@@ -43,12 +50,18 @@ func resourceLiteLLMTeamMember() *schema.Resource {
 				Type:     schema.TypeFloat,
 				Optional: true,
 			},
+			memberBudgetConfiguredAttr: {
+				Type:        schema.TypeBool,
+				Computed:    true,
+				Description: "Whether max_budget_in_team is set in the configuration. Terraform stores an unset budget and an explicit 0 as the same value, so this is what lets the provider tell them apart.",
+			},
 		},
 	}
 }
 
 func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
+	maxBudget := configuredKeyFloat(d, "max_budget_in_team")
 
 	memberData := map[string]interface{}{
 		"member": []map[string]interface{}{
@@ -58,9 +71,9 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 				"user_email": d.Get("user_email").(string),
 			},
 		},
-		"team_id":            d.Get("team_id").(string),
-		"max_budget_in_team": d.Get("max_budget_in_team").(float64),
+		"team_id": d.Get("team_id").(string),
 	}
+	applyMemberBudget(d, memberData)
 
 	log.Printf("[DEBUG] Create team member request payload: %+v", memberData)
 
@@ -74,6 +87,22 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 		return err
 	}
 
+	if maxBudget != nil && !memberAddCreatedMembership(resp.Body) {
+		budgetResp, err := MakeRequest(client, "POST", "/team/member_update", map[string]interface{}{
+			"team_id":            d.Get("team_id").(string),
+			"user_id":            d.Get("user_id").(string),
+			"max_budget_in_team": *maxBudget,
+		})
+		if err != nil {
+			return fmt.Errorf("error setting team member budget: %v", err)
+		}
+		defer budgetResp.Body.Close()
+
+		if err := handleResponse(budgetResp, "setting team member budget"); err != nil {
+			return err
+		}
+	}
+
 	// Set a composite ID since there's no specific member ID returned
 	d.SetId(fmt.Sprintf("%s:%s", d.Get("team_id").(string), d.Get("user_id").(string)))
 
@@ -82,24 +111,153 @@ func resourceLiteLLMTeamMemberCreate(d *schema.ResourceData, m interface{}) erro
 	return resourceLiteLLMTeamMemberRead(d, m)
 }
 
+func memberAddCreatedMembership(body io.Reader) bool {
+	var added struct {
+		UpdatedTeamMemberships []json.RawMessage `json:"updated_team_memberships"`
+	}
+	return json.NewDecoder(body).Decode(&added) == nil && len(added.UpdatedTeamMemberships) > 0
+}
+
 func resourceLiteLLMTeamMemberRead(d *schema.ResourceData, m interface{}) error {
-	// There's no specific endpoint to read a single team member
-	// We might need to read the entire team and find the member
-	// For now, we'll just return the data we have in the state
-	log.Printf("[INFO] Reading team member with ID: %s", d.Id())
+	roster, err := getTeamRoster(m.(*Client), d.Get("team_id").(string))
+	if err != nil {
+		return err
+	}
+	if roster == nil {
+		log.Printf("[WARN] Team for team member %s not found, removing from state", d.Id())
+		d.SetId("")
+		return nil
+	}
+	member := roster.findMember(d.Get("user_id").(string), d.Get("user_email").(string))
+	if member == nil {
+		log.Printf("[WARN] Team member %s not found in team, removing from state", d.Id())
+		d.SetId("")
+		return nil
+	}
+
+	if err := d.Set("role", member.Role); err != nil {
+		return err
+	}
+	if member.UserEmail != "" {
+		if err := d.Set("user_email", member.UserEmail); err != nil {
+			return err
+		}
+	}
+	if !isManagedSetting(d, "max_budget_in_team") {
+		return nil
+	}
+	return setMemberBudget(d, roster.settingsFor(member).MaxBudget)
+}
+
+// A setting is refreshed only while the configuration sets it. A budget of 0 is
+// a real setting that GetOk reports as unset, so the budget goes by its
+// configured flag, which state written before that flag existed does not have.
+func isManagedSetting(d *schema.ResourceData, key string) bool {
+	if key == "max_budget_in_team" && d.Get(memberBudgetConfiguredAttr).(bool) {
+		return true
+	}
+	_, ok := d.GetOk(key)
+	return ok
+}
+
+// A member whose budget was cleared on the proxy has no cap, which a stored 0
+// cannot say, so the configured flag is dropped and the next plan sets the
+// budget again.
+func setMemberBudget(d *schema.ResourceData, budget *float64) error {
+	if budget != nil {
+		return d.Set("max_budget_in_team", *budget)
+	}
+	if err := d.Set("max_budget_in_team", 0); err != nil {
+		return err
+	}
+	return d.Set(memberBudgetConfiguredAttr, false)
+}
+
+type teamRosterMember struct {
+	UserID    string `json:"user_id"`
+	UserEmail string `json:"user_email"`
+	Role      string `json:"role"`
+}
+
+type teamMemberSettings struct {
+	MaxBudget      *float64 `json:"max_budget"`
+	TPMLimit       int      `json:"tpm_limit"`
+	RPMLimit       int      `json:"rpm_limit"`
+	BudgetDuration string   `json:"budget_duration"`
+	AllowedModels  []string `json:"allowed_models"`
+}
+
+type teamRoster struct {
+	TeamInfo struct {
+		MembersWithRoles []teamRosterMember `json:"members_with_roles"`
+	} `json:"team_info"`
+	TeamMemberships []struct {
+		UserID      string              `json:"user_id"`
+		BudgetTable *teamMemberSettings `json:"litellm_budget_table"`
+	} `json:"team_memberships"`
+}
+
+func getTeamRoster(client *Client, teamID string) (*teamRoster, error) {
+	resp, err := MakeRequest(client, "GET", fmt.Sprintf("%s?team_id=%s", endpointTeamInfo, url.QueryEscape(teamID)), nil)
+	if err != nil {
+		return nil, fmt.Errorf("error reading team members: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if err := handleResponse(resp, "reading team members"); err != nil {
+		return nil, err
+	}
+
+	var roster teamRoster
+	if err := json.NewDecoder(resp.Body).Decode(&roster); err != nil {
+		return nil, fmt.Errorf("error decoding team info response: %w", err)
+	}
+	return &roster, nil
+}
+
+func (r *teamRoster) findMember(userID, userEmail string) *teamRosterMember {
+	for i := range r.TeamInfo.MembersWithRoles {
+		member := &r.TeamInfo.MembersWithRoles[i]
+		if userID != "" {
+			if member.UserID == userID {
+				return member
+			}
+			continue
+		}
+		if userEmail != "" && strings.EqualFold(member.UserEmail, userEmail) {
+			return member
+		}
+	}
 	return nil
+}
+
+func (r *teamRoster) settingsFor(member *teamRosterMember) teamMemberSettings {
+	settings := teamMemberSettings{}
+	for _, membership := range r.TeamMemberships {
+		if membership.UserID == member.UserID && membership.BudgetTable != nil {
+			settings = *membership.BudgetTable
+			break
+		}
+	}
+	if settings.AllowedModels == nil {
+		settings.AllowedModels = []string{}
+	}
+	return settings
 }
 
 func resourceLiteLLMTeamMemberUpdate(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
 
 	updateData := map[string]interface{}{
-		"user_id":            d.Get("user_id").(string),
-		"user_email":         d.Get("user_email").(string),
-		"team_id":            d.Get("team_id").(string),
-		"role":               d.Get("role").(string),
-		"max_budget_in_team": d.Get("max_budget_in_team").(float64),
+		"user_id":    d.Get("user_id").(string),
+		"user_email": d.Get("user_email").(string),
+		"team_id":    d.Get("team_id").(string),
+		"role":       d.Get("role").(string),
 	}
+	applyMemberBudgetUpdate(d, updateData)
 
 	log.Printf("[DEBUG] Update team member request payload: %+v", updateData)
 
@@ -135,7 +293,7 @@ func resourceLiteLLMTeamMemberDelete(d *schema.ResourceData, m interface{}) erro
 	}
 	defer resp.Body.Close()
 
-	if err := handleResponse(resp, "deleting team member"); err != nil {
+	if err := handleTeamMemberDeleteResponse(resp); err != nil {
 		return err
 	}
 
@@ -143,4 +301,24 @@ func resourceLiteLLMTeamMemberDelete(d *schema.ResourceData, m interface{}) erro
 
 	d.SetId("")
 	return nil
+}
+
+func handleTeamMemberDeleteResponse(resp *http.Response) error {
+	if resp.StatusCode != http.StatusBadRequest {
+		return handleResponse(resp, "deleting team member")
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("error reading team member delete response: %w", err)
+	}
+	var parsed struct {
+		Detail struct {
+			Error string `json:"error"`
+		} `json:"detail"`
+	}
+	if json.Unmarshal(body, &parsed) == nil && parsed.Detail.Error == "User not found in team" {
+		log.Printf("[WARN] Team member already removed: %s", resp.Status)
+		return nil
+	}
+	return fmt.Errorf("error deleting team member: %s - %s", resp.Status, redactResponseBody(body))
 }

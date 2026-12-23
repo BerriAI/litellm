@@ -15,6 +15,7 @@ image-scan workflow). Requires a working docker CLI.
 """
 
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -74,6 +75,33 @@ def offline_postgres():
     finally:
         _docker("rm", "-f", pg, check=False)
         _docker("network", "rm", network, check=False)
+
+
+def _prisma_openssl_version() -> str:
+    assert IMAGE is not None
+    probe: Final = _docker(
+        "run", "--rm", "--user", NON_ROOT_UID, "--entrypoint", "python", IMAGE, "-c",
+        "from ctypes import CDLL, c_char_p;"
+        " lib = CDLL('libssl.so.3');"
+        " lib.OpenSSL_version.restype = c_char_p;"
+        " print(lib.OpenSSL_version(0).decode())",
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    return probe.stdout
+
+
+def test_prisma_openssl_abi_uses_the_lts_series() -> None:
+    version: Final = _prisma_openssl_version()
+    assert version.startswith("OpenSSL 3.5."), version
+
+
+def test_prisma_openssl_carries_the_3_5_10_security_fixes() -> None:
+    version: Final = _prisma_openssl_version()
+    patch: Final = re.match(r"OpenSSL 3\.5\.(\d+) ", version)
+    assert patch is not None, version
+    # 3.5.10 (2026-12-01) fixes 13 CVEs in the 3.5 line: https://github.com/openssl/openssl/releases/tag/openssl-3.5.10
+    assert int(patch.group(1)) >= 10, version
 
 
 def _wait_until_ready(pg: str, attempts: int = 60) -> None:

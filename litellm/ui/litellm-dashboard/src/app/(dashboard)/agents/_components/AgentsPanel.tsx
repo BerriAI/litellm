@@ -1,12 +1,13 @@
 import { useTerminology } from "@/contexts/TerminologyContext";
 import { PageContent } from "@/components/shared/Page";
-import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
+import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
 import React, { useState, useEffect } from "react";
 import { Bot, Info, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getAgentsList, deleteAgentCall } from "@/components/networking";
 import AddAgentForm from "./add_agent_form";
-import { isAdminRole } from "@/utils/roles";
+import AgentChanges from "./AgentChanges";
+import { isAdminRole, isProxyAdminRole } from "@/utils/roles";
 import AgentInfoView from "./agent_info";
 import AgentsTable from "./AgentsTable";
 import { toast } from "@/lib/toast";
@@ -28,13 +29,15 @@ interface AgentsPanelProps {
   accessToken: string | null;
   userRole?: string;
   teams?: Team[] | null;
+  /** The signed-in user, when they may propose changes. */
+  proposerId?: string | null;
 }
 
 interface AgentsResponse {
   agents: Agent[];
 }
 
-const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams }) => {
+const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams, proposerId }) => {
   const term = useTerminology();
   const { t } = useTranslation();
   const [agentsList, setAgentsList] = useState<Agent[]>([]);
@@ -116,6 +119,12 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
     refetchAgents(healthCheckEnabled);
   };
 
+  const handleDeployed = (agentId: string) => {
+    // Its open page still holds the settings from before, and could save them again.
+    setSelectedAgentId((open) => (open === agentId ? null : open));
+    refetchAgents(healthCheckEnabled);
+  };
+
   const handleDeleteClick = (agentId: string, agentName: string) => {
     setAgentToDelete({ id: agentId, name: agentName });
   };
@@ -149,14 +158,6 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
           {t("agents.panel.title")}
         </PageHeaderTitle>
         <PageHeaderDescription>{term(t("agents.panel.description"))}</PageHeaderDescription>
-        {isAdmin && (
-          <PageHeaderControls>
-            <Button onClick={handleAddAgent} disabled={!accessToken}>
-              <Plus />
-              {t("agents.panel.addAgent")}
-            </Button>
-          </PageHeaderControls>
-        )}
       </PageHeader>
 
       <Alert>
@@ -164,6 +165,26 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
         <AlertTitle>{t("agents.panel.authAlert.title")}</AlertTitle>
         <AlertDescription>{t("agents.panel.authAlert.description")}</AlertDescription>
       </Alert>
+
+      {(isAdmin || proposerId) && (
+        <div className="flex flex-wrap gap-2">
+          {isAdmin && (
+            <Button onClick={handleAddAgent} disabled={!accessToken}>
+              <Plus />
+              {t("agents.panel.addAgent")}
+            </Button>
+          )}
+          {proposerId && (
+            <AgentChanges
+              admin={isProxyAdminRole(userRole ?? "")}
+              userId={proposerId}
+              agents={agentsList}
+              teams={teams ?? []}
+              onDeployed={handleDeployed}
+            />
+          )}
+        </div>
+      )}
 
       {selectedAgentId ? (
         <AgentInfoView
@@ -177,6 +198,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
           agents={agentsList}
           isLoading={isLoading}
           isAdmin={isAdmin}
+          canPropose={Boolean(proposerId)}
           healthCheckEnabled={healthCheckEnabled}
           isHealthCheckLoading={isHealthCheckLoading}
           onHealthCheckToggle={handleHealthCheckToggle}

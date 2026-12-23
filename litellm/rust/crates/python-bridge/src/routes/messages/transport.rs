@@ -1,15 +1,9 @@
 use std::fmt;
 
 use bytes::Bytes;
-use futures_util::{StreamExt, future::BoxFuture};
-use litellm_host::{
-    machine::HostServices,
-    protocol::{Protocol, Reply},
-};
+use litellm_host::protocol::Reply;
 use litellm_host_python::to_py;
-use litellm_inference_messages::{
-    Delivered, Error, Transport, TransportRequest, TransportResponse,
-};
+use litellm_inference_messages::{Error, Sent, SentBody, TransportCall};
 use pyo3::{
     exceptions::{PyBaseException, PyException, PyStopAsyncIteration},
     gc::{PyTraverseError, PyVisit},
@@ -18,74 +12,6 @@ use pyo3::{
 };
 
 use super::host::ROUTE_HOST_MODULE;
-
-pub(crate) enum TransportCall {
-    Send {
-        request: TransportRequest,
-        reply: Reply<Result<Sent, Error>>,
-    },
-    Read {
-        reply: Reply<Result<Option<Bytes>, Error>>,
-    },
-}
-
-pub(crate) struct Sent {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: SentBody,
-}
-
-enum SentBody {
-    Text(String),
-    Stream,
-    Rejected { text: String, error: Error },
-}
-
-pub(super) struct PythonTransport<P: Protocol> {
-    services: HostServices<P>,
-}
-
-impl<P: Protocol> PythonTransport<P> {
-    pub(super) fn new(services: HostServices<P>) -> Self {
-        Self { services }
-    }
-}
-
-impl<P> Transport for PythonTransport<P>
-where
-    P: Protocol<Error = Error>,
-    P::HostCall: From<TransportCall>,
-{
-    fn send(
-        &self,
-        request: TransportRequest,
-    ) -> BoxFuture<'static, Result<TransportResponse, Error>> {
-        let services = self.services.clone();
-        Box::pin(async move {
-            let sent = services
-                .call(|reply| TransportCall::Send { request, reply }.into())
-                .await??;
-            let delivered = match sent.body {
-                SentBody::Text(text) => Delivered::Complete(text),
-                SentBody::Rejected { text, error } => Delivered::Rejected { text, error },
-                SentBody::Stream => Delivered::Stream(
-                    futures_util::stream::try_unfold(services, |services| async move {
-                        let chunk = services
-                            .call(|reply| TransportCall::Read { reply }.into())
-                            .await??;
-                        Ok(chunk.map(|chunk| (chunk, services)))
-                    })
-                    .boxed(),
-                ),
-            };
-            Ok(TransportResponse {
-                status: sent.status,
-                headers: sent.headers,
-                delivered,
-            })
-        })
-    }
-}
 
 #[derive(thiserror::Error)]
 #[error("the Python HTTP client failed")]
@@ -139,7 +65,7 @@ pub(super) struct HostedTransport {
 
 impl HostedTransport {
     /// Whether the call sends through Python's client, and the secrets the host read to decide it,
-    /// which the native route reuses rather than reading again.
+    /// which the Rust route reuses rather than reading again.
     pub(super) fn select(
         &mut self,
         py: Python<'_>,
@@ -224,7 +150,7 @@ impl HostedTransport {
         match self.pending.take() {
             Some(Pending::Send(reply)) => {
                 reply.send(match result {
-                    Ok(sent) => self.sent(py, sent.bind(py))?,
+                    Ok(sent) => self.read_sent(py, sent.bind(py))?,
                     Err(error) => Err(self.send_failure(py, error)?),
                 });
             }
@@ -257,7 +183,11 @@ impl HostedTransport {
         Ok(failed(py, error, false))
     }
 
-    fn sent(&mut self, py: Python<'_>, sent: &Bound<'_, PyAny>) -> PyResult<Result<Sent, Error>> {
+    fn read_sent(
+        &mut self,
+        py: Python<'_>,
+        sent: &Bound<'_, PyAny>,
+    ) -> PyResult<Result<Sent, Error>> {
         let status: u16 = sent.getattr("status")?.extract()?;
         let headers: Vec<(String, String)> = sent.getattr("headers")?.extract()?;
         let text: Option<String> = sent.getattr("text")?.extract()?;

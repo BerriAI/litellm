@@ -248,7 +248,8 @@ class KeyringVault:
         The secret is staged and read back before the live entry is touched, so a process stopped
         anywhere after that leaves it for the next read. A live write that fails while the process
         is still running takes the staged copy back out, because the caller then keeps the secret
-        in the token file instead.
+        in the token file instead. A secret an earlier stopped write left only in staging goes back
+        into the live entry first, so replacing the staged copy never leaves it in neither.
 
         The keychain is pre-flighted first, because one that blocks rather than answering would
         otherwise hang `lite login` outright.
@@ -263,9 +264,16 @@ class KeyringVault:
             return KeyringUnreachable()
         _forget(api, KEYRING_PREFLIGHT_ACCOUNT)
         try:
-            replaced: Final = api.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
+            live: Final = api.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
+            unfinished: Final = api.get_password(KEYRING_SERVICE, KEYRING_STAGING_ACCOUNT)
         except Exception:  # noqa: BLE001  # backends raise outside keyring.errors; never break the SDK
             return KeyringUnreachable()
+        newest: Final = _newest(live, _parse_staged_write(unfinished))
+        replaced: Final = newest.blob if isinstance(newest, SecretFound) else None
+        if replaced is not None and replaced != live:
+            promoted: Final = _store(api, KEYRING_ACCOUNT, replaced)
+            if not isinstance(promoted, SecretStored):
+                return promoted
         staging: Final = _StagedWrite(replaces=_fingerprint(replaced), secret=blob).model_dump_json()
         staged: Final = _store(api, KEYRING_STAGING_ACCOUNT, staging)
         if not isinstance(staged, SecretStored):

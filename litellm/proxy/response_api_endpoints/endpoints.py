@@ -28,7 +28,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from openai.types.responses import ResponseItemList
 from openai.types.responses.response_create_params import ResponseInputParam
-from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
+from pydantic import BeforeValidator, ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
@@ -37,22 +37,32 @@ from litellm._logging import verbose_proxy_logger
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
 from litellm.caching.dual_cache import DualCache
 from litellm.constants import (
+    AGENT_ATTRIBUTION_METADATA_KEYS,
     CALLER_SESSION_ID_METADATA_KEY,
     EMPTY_MAPPING,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     TERMINAL_RESPONSE_STATUSES,
 )
+from litellm.cost.shared.response_usage import requested_background_options
 from litellm.exceptions import EndpointNotSupportedByModelError, RateLimitError
 from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
     guardrail_request_data_with_streaming,
     without_server_streaming_classification,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs
+from litellm.litellm_core_utils.attempt_settlement import release_in_background
+from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
+    apply_best_effort_alias,
+    as_str_mapping,
+    get_metadata_variable_name_from_kwargs,
+)
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, first_validation_error
 from litellm.llms.openai.responses.guardrail_translation.handler import (
@@ -77,6 +87,7 @@ from litellm.proxy.common_request_processing import (
     cost_headers,
     create_response,
     proxy_exception_from_route_error,
+    refuse_response_vector_stores_the_key_may_not_use,
     refuse_s3_media_the_key_may_not_read,
     resolve_counted_tool_fields,
     resolve_litellm_call_id,
@@ -126,6 +137,7 @@ from litellm.responses.streaming_iterator import (
     GuardedResponsesWsFrame,
     ResponsesWsFrameGuard,
     ResponsesWsFrameRejection,
+    is_warmup_response_create,
     responses_ws_error_frame,
     responses_ws_error_type,
     spawn_logging_task,
@@ -292,8 +304,8 @@ def _convert_tool_envelope(obj: object, *, to_chat: bool) -> object:
 
 
 def _normalize_tool_dialect(
-    data: dict, *, to_chat: bool
-) -> dict:  # mutable-ok: the parsed request body contract is a plain dict
+    data: dict[str, object], *, to_chat: bool
+) -> dict[str, object]:  # mutable-ok: the parsed request body contract is a plain dict
     tools: Final = data.get("tools")
     tool_choice: Final = data.get("tool_choice")
     normalized_tools: Final = (
@@ -336,8 +348,8 @@ def _router_can_serve(model: str, llm_router: "Router | None") -> bool:
 
 
 def _resolve_cursor_model_variant(
-    data: dict, llm_router: "Router | None"
-) -> dict:  # mutable-ok: the parsed request body contract is a plain dict
+    data: dict[str, object], llm_router: "Router | None"
+) -> dict[str, object]:  # mutable-ok: the parsed request body contract is a plain dict
     model: Final = data.get("model")
     if not isinstance(model, str) or _router_can_serve(model, llm_router):
         return data
@@ -423,6 +435,7 @@ async def responses_api(
     ```
     """
     from litellm.proxy.proxy_server import (
+        background_responses_input_error,
         general_settings,
         llm_router,
         native_background_mode,
@@ -472,7 +485,7 @@ async def responses_api(
         # Run pre-call checks (rate limits, guardrails, budget) BEFORE creating
         # polling ID. This ensures rate-limited requests get a synchronous 429
         # instead of a polling ID that immediately fails in the background task.
-        processor = ProxyBaseLLMRequestProcessing(data=data)
+        processor = ProxyBaseLLMRequestProcessing(data=data, route_type="aresponses")
         try:
             # A background request runs after its polling id is returned, so a total_timeout it
             # cannot apply is refused (or a header one dropped) before the id is handed out.
@@ -493,7 +506,11 @@ async def responses_api(
                 route_type="aresponses",
                 llm_router=llm_router,
             )
-            raise_if_required_body_param_missing(route_type="aresponses", data=data, llm_router=llm_router)
+            responses_request: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
+            raise_if_required_body_param_missing(route_type="aresponses", data=responses_request, llm_router=llm_router)
+            refused_input: Final = background_responses_input_error(responses_request)
+            if refused_input is not None:
+                raise refused_input
         except Exception as e:
             raise await processor.handle_llm_api_exception(
                 e=e,
@@ -587,14 +604,15 @@ async def responses_api(
                             response.id,
                         )
                         raise Exception("No model_id found in response hidden params")
+                    request_data: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(processor.data)
                     await managed_files_obj.store_unified_object_id(
                         unified_object_id=response.id,
-                        file_object=response,
+                        file_object=_with_requested_background_options(response, request_data),
                         litellm_parent_otel_span=None,
                         model_object_id=decrypted_response_id(response.id),
                         file_purpose="response",
                         user_api_key_dict=user_api_key_dict,
-                        request_tags=_background_response_spend_tags(processor.data),
+                        request_tags=_background_response_spend_tags(request_data),
                         persist_attribution=True,
                     )
 
@@ -730,7 +748,7 @@ async def cursor_chat_completions(
         user_temperature,
         version,
     )
-    from litellm.types.llms.openai import ResponsesAPIResponse
+    from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
     from litellm.types.utils import ModelResponse
 
     raw_body: Final = await read_request_body(request=request)
@@ -761,7 +779,9 @@ async def cursor_chat_completions(
 
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
 
-    def cursor_data_generator(response, user_api_key_dict, request_data, request=None):
+    def cursor_data_generator(
+        response: object, user_api_key_dict: UserAPIKeyAuth, request_data, request: Request | None = None
+    ):
         """
         Custom generator that transforms Responses API streaming chunks to chat completion chunks.
 
@@ -830,6 +850,7 @@ async def cursor_chat_completions(
             general_settings=general_settings,
             proxy_config=proxy_config,
             select_data_generator=cursor_data_generator,
+            read_stream_on_after_disconnect=False,
             model=None,
             user_model=user_model,
             user_temperature=user_temperature,
@@ -842,9 +863,17 @@ async def cursor_chat_completions(
         # Transform non-streaming Responses API response to chat completions format
         if isinstance(response, ResponsesAPIResponse):
             logging_obj: Final = _DECODED_JSON.validate_python(processor.data.get("litellm_logging_obj"))
+            hidden_params: Final = response.hidden_params
+            chat_source: Final = (
+                response.model_copy(
+                    update={"usage": response.usage.model_copy(update={"cost": hidden_params[UPSTREAM_USAGE_COST]})}
+                )
+                if isinstance(response.usage, ResponseAPIUsage) and UPSTREAM_USAGE_COST in hidden_params
+                else response
+            )
             transformed_response: Final = responses_api_bridge.transformation_handler.transform_response(
                 model=processor.data.get("model", ""),
-                raw_response=response,
+                raw_response=chat_source,
                 model_response=ModelResponse(),
                 logging_obj=logging_obj,
                 request_data=processor.data,
@@ -1222,6 +1251,19 @@ def _without_managed_background_marker(request_data: Mapping[str, object]) -> Ma
     }
 
 
+def _with_requested_background_options(
+    response: ResponsesAPIResponse, data: Mapping[str, object]
+) -> ResponsesAPIResponse:
+    """The response as it is stored for billing. The provider does not report the completion window back, and it
+    picks the rate the finished response is billed at. Only the window is kept, so nothing else the client put in
+    `background_options` can stop the row from being stored."""
+    background_options: Final = requested_background_options(data)
+    completion_window: Final = background_options.get("completion_window") if background_options else None
+    if not isinstance(completion_window, str):
+        return response
+    return response.model_copy(update={"background_options": {"completion_window": completion_window}})
+
+
 def _streamed_background_data_generator(
     select_data_generator: Callable[..., AsyncIterator[str | bytes]],
     proxy_logging_obj: "ProxyLogging",
@@ -1236,11 +1278,16 @@ def _streamed_background_data_generator(
     managed_files_hook: Final = _managed_files_hook(proxy_logging_obj)
     if managed_files_hook is None:
         return chunks
-    track_untracked: Final = partial(
-        managed_files_hook.track_untracked_background_response,
-        user_api_key_dict=user_api_key_dict,
-        request_tags=_background_response_spend_tags(request_data),
-    )
+    request_tags: Final = _background_response_spend_tags(request_data)
+
+    async def track_untracked(response_id: str, completed: ResponsesAPIResponse) -> bool:
+        return await managed_files_hook.track_untracked_background_response(
+            response_id,
+            _with_requested_background_options(completed, request_data),
+            user_api_key_dict=user_api_key_dict,
+            request_tags=request_tags,
+        )
+
     return _bill_streamed_background_response(
         response, chunks, partial(_bill_finished_stream, track_untracked=track_untracked)
     )
@@ -1603,6 +1650,7 @@ class _TokenCountPayload(TypedDict):
     messages: ReadOnly[tuple[Mapping[str, object], ...]]
     tools: ReadOnly[object]
     tool_choice: ReadOnly[object]
+    response_format: ReadOnly[object]
 
 
 class _TokenCounter(Protocol):
@@ -1806,6 +1854,14 @@ def _missing_responses_param_response(param: str, body_call_id: str | None) -> J
     )
 
 
+def _responses_text_format_as_response_format(request_params: Mapping[str, object]) -> object:
+    from litellm.responses.litellm_completion_transformation.transformation import (
+        LiteLLMCompletionResponsesConfig,
+    )
+
+    return LiteLLMCompletionResponsesConfig.transform_text_format_to_response_format(request_params.get("text"))
+
+
 def _responses_input_as_token_count_messages(
     input_value: str | ResponseInputParam,
     request_params: Mapping[str, object],
@@ -1898,7 +1954,9 @@ async def _responses_input_tokens(
     general_settings: Mapping[str, object],
 ) -> JSONResponse | _ResponsesInputTokensResult:
     body_call_id: Final = error_body_call_id(general_settings, litellm_call_id)
-    data: Final = await read_request_body(request=request)
+    request_data: Final[Mapping[str, JsonValue]] = await read_request_body(request=request)
+    data: Final = {**request_data}
+    apply_best_effort_alias(data)
     model_name: Final = data.get("model")
     input_value: Final = data.get("input")
     if not isinstance(model_name, str) or not model_name:
@@ -1932,12 +1990,14 @@ async def _responses_input_tokens(
             model_name,
         )
 
+    request_fields: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
     try:
         payload: Final[_TokenCountPayload] = {
             "model": model_name,
             "messages": _responses_input_as_token_count_messages(input_value=input_value, request_params=data),
             "tools": token_fields.get("tools"),
             "tool_choice": token_fields.get("tool_choice"),
+            "response_format": _responses_text_format_as_response_format(request_fields),
         }
         token_request: Final = TokenCountRequest.model_validate(payload)
     except ValidationError as e:
@@ -1951,6 +2011,14 @@ async def _responses_input_tokens(
             litellm_call_id,
             model_name,
         )
+    except litellm.BadRequestError as e:
+        return rejected_token_count(
+            _responses_invalid_request_response(
+                message=str(e.message), param=e.param, code=None, body_call_id=body_call_id
+            ),
+            litellm_call_id,
+            model_name,
+        )
     except Exception as e:
         return rejected_token_count(
             _responses_invalid_request_response(
@@ -1960,7 +2028,6 @@ async def _responses_input_tokens(
             model_name,
         )
 
-    request_fields: Final = _PROXY_SERVER_REQUEST_ADAPTER.validate_python(data)
     left_out_fields: Final = counted_fields.keys() | client_pricing_fields_stripped_for(user_api_key_dict)
     try:
         responses_request: Final = await _with_managed_file_id_mapping(
@@ -2139,6 +2206,16 @@ def _resolve_responses_ws_session_limit_seconds() -> float:
         return default
 
 
+_RESPONSES_WS_FIRST_FRAME_TYPES: Final = frozenset(
+    {
+        "response.create",
+        "content_part_buffer.create",
+        "content_part_buffer.append",
+        "content_part_buffer.delete",
+    }
+)
+
+
 async def _read_ws_model_from_first_frame(
     websocket: WebSocket,
     query_model: str | None = None,
@@ -2166,10 +2243,13 @@ async def _read_ws_model_from_first_frame(
         await websocket.close(code=1008, reason="Invalid JSON in first message")
         return None
 
-    if first_event is None or first_event.get("type") != "response.create":
+    first_type: Final = first_event.get("type") if first_event is not None else None
+    if not isinstance(first_type, str) or first_type not in _RESPONSES_WS_FIRST_FRAME_TYPES:
         await websocket.send_text(
             responses_ws_error_frame(
-                400, "invalid_request_error", "First message must be a response.create JSON object."
+                400,
+                "invalid_request_error",
+                "First message must be a response.create or content_part_buffer JSON object.",
             )
         )
         await websocket.close(code=1008, reason="Invalid first message")
@@ -2202,12 +2282,33 @@ def _extract_model_from_first_ws_event(first_event: object) -> str | None:
     return (nested.get("model") if isinstance(nested, dict) else None) or first_event.get("model")
 
 
+def _is_response_create(first_message: str) -> bool:
+    first_event: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(first_message)))
+    return first_event is not None and first_event.get("type") == "response.create"
+
+
+async def _release_admission_budget_hold(user_api_key_dict: UserAPIKeyAuth) -> None:
+    """A socket that opens with a buffer event starts no turn, so nothing would settle the budget its admission
+    reserved until it closes. Every turn it runs later charges its cost directly, like the turns after the first."""
+    from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
+
+    await release_or_invalidate_budget_reservation(user_api_key_dict.budget_reservation)
+    user_api_key_dict.budget_reservation = None  # rebind-ok: the released hold must not reach the turn's metadata
+
+
+def _none_unless(*kinds: type[object]) -> BeforeValidator:
+    def keep(value: object) -> object:
+        return value if isinstance(value, kinds) else None
+
+    return BeforeValidator(keep)
+
+
 class _ResponseCreateRoutingHints(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
-    input: str | Sequence[object] | None = None
-    previous_response_id: str | None = None
-    response: "_ResponseCreateRoutingHints | None" = None
+    input: Annotated[str | Sequence[object] | None, _none_unless(Sequence)] = None
+    previous_response_id: Annotated[str | None, _none_unless(str)] = None
+    response: Annotated["_ResponseCreateRoutingHints | None", _none_unless(Mapping)] = None
 
 
 def _routing_hints_from_first_ws_frame(first_message: str) -> Mapping[str, object]:
@@ -2217,6 +2318,7 @@ def _routing_hints_from_first_ws_frame(first_message: str) -> Mapping[str, objec
         return EMPTY_MAPPING
     nested: Final = frame.response or frame
     hints: Final = {
+        "generate": False if is_warmup_response_create(first_message) else None,
         "input": frame.input if nested.input is None else nested.input,
         "previous_response_id": (
             frame.previous_response_id if nested.previous_response_id is None else nested.previous_response_id
@@ -2250,7 +2352,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
         user_custom_auth,
     )
 
-    request_data: Final = {"model": model}
+    request_data: Final[dict[str, object]] = {"model": model}
     route: Final = request.scope.get("path") or "/v1/responses"
     if master_key is None and not (
         general_settings.get("enable_jwt_auth", False)
@@ -2290,13 +2392,9 @@ _UNTRUSTED_TURN_FIELDS: Final = frozenset(
     (*_UNTRUSTED_ROOT_CONTROL_FIELDS, "standard_callback_dynamic_params", "litellm_params")
 )
 _SOCKET_ATTRIBUTION_METADATA_FIELDS: Final = (
-    "agent_id",
-    "actor_agent_id",
-    "target_agent_id",
-    "billing_agent_id",
-    "agent_execution_mode",
-    "verified_human_user_id",
+    *AGENT_ATTRIBUTION_METADATA_KEYS,
     "session_id",
+    SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
 )
@@ -2358,6 +2456,16 @@ async def _refuse_s3_media_this_proxy_bars(data: Mapping[str, object], user_api_
     )
 
 
+async def _refuse_vector_stores_the_key_may_not_use(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    await refuse_response_vector_stores_the_key_may_not_use(
+        data, user_api_key_dict, proxy_logging_obj.get_proxy_hook("managed_files")
+    )
+
+
 def _responses_ws_frame_guard(
     admitted: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
@@ -2367,6 +2475,9 @@ def _responses_ws_frame_guard(
     team_object: Callable[[UserAPIKeyAuth], Awaitable[LiteLLM_TeamTable | None]] = _key_team_object,
     refuse_s3_media: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_s3_media_this_proxy_bars
+    ),
+    refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
+        _refuse_vector_stores_the_key_may_not_use
     ),
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
@@ -2442,6 +2553,7 @@ def _responses_ws_frame_guard(
         try:
             _reject_guarded_field_beside_nested_response(frame_obj, nested)
             await refuse_s3_media({**frame_obj, **body, "model": model}, user_api_key_dict)
+            await refuse_vector_stores({**frame_obj, **body, "model": model}, user_api_key_dict)
             await _check_frame_may_modify_guardrails(selection_sources, user_api_key_dict, team_object)
             frame_data: Final = {
                 **turn_data,
@@ -2734,8 +2846,9 @@ async def _bill_rejected_frame(
     exception: Exception,
     frame_data: dict[str, object],  # mutable-ok: the spend logger stamps the failure row on the request dict
 ) -> None:
-    """Only the spend logger sees a rejected frame; the other failure hooks (the rate limiter's slot release,
-    alerting) belong to the live connection, which stays open. Billing never replaces the guardrail's own error."""
+    """Only the spend logger sees a rejected frame; the other failure hooks (the rate limiter's release of the
+    connection's slot and TPM reservation, alerting) belong to the live connection, which stays open. Billing never
+    replaces the guardrail's own error."""
     for callback in litellm.callbacks:
         if isinstance(callback, ProxyDBLogger):
             try:
@@ -2838,6 +2951,7 @@ async def _responses_websocket_session(
         "method": "POST",
         "path": "/v1/responses",
         "headers": headers_list,
+        "client": websocket.scope.get("client"),
     }
     request: Final = Request(scope=scope)
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
@@ -2859,6 +2973,8 @@ async def _responses_websocket_session(
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
             )
+        if not _is_response_create(first_message):
+            await _release_admission_budget_hold(user_api_key_dict)
         (
             data,
             litellm_logging_obj,
@@ -2878,12 +2994,14 @@ async def _responses_websocket_session(
             skip_guardrails=True,
         )
     except RateLimitError as e:
+        await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
         verbose_proxy_logger.info("Responses WebSocket refused at open by a rate limit: %s", e)
         with contextlib.suppress(WebSocketDisconnect, RuntimeError, OSError):
             await websocket.send_text(turn_refusal_frame(e))
         await websocket.close(code=1008, reason="Rate limit exceeded")
         return
     except Exception as e:
+        await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
         verbose_proxy_logger.exception("Responses WebSocket pre-call error")
         try:
             open_status: Final = error_status_code(e, 500)
@@ -2895,7 +3013,10 @@ async def _responses_websocket_session(
         await websocket.close(code=1008, reason="Pre-call error")
         return
 
+    proxy_logging_obj.leave_responses_websocket_reservation_to_close()
     refused_turns: Final = _RefusedTurns()
+    unfinished_turn: Final = asyncio.Event()
+    relay_crashed: Final = asyncio.Event()
     routed_data: Final = dict(
         data,
         **_socket_trace_id(data),
@@ -2903,6 +3024,7 @@ async def _responses_websocket_session(
         responses_ws_frame_guard=_responses_ws_frame_guard(
             data, user_api_key_dict, proxy_logging_obj, refused_turns.add
         ),
+        responses_ws_on_unfinished_turn=unfinished_turn.set,
         **_routing_hints_from_first_ws_frame(first_message),
     )
 
@@ -2932,6 +3054,7 @@ async def _responses_websocket_session(
                 _ = bill_socket_failure(refused_turns.first)
             raise
         except Exception as e:
+            relay_crashed.set()
             crash_row: Final = bill_socket_failure(e)
             with contextlib.suppress(Exception):
                 await websocket.send_text(_responses_ws_failure_frame(e))
@@ -2946,10 +3069,20 @@ async def _responses_websocket_session(
         return bill_socket_failure(outcome) if isinstance(outcome, Exception) else None
 
     # Phase 2: route to upstream provider
-    try:
-        failure_row: Final = await relay_and_bill_failure()
-    finally:
-        await proxy_logging_obj.arelease_responses_websocket_slot(user_api_key_dict)
+    with collect_socket_logging() as socket_logging:
+        try:
+            failure_row: Final = await relay_and_bill_failure()
+        finally:
+            _ = release_in_background(socket_logging.give_back_unclaimed())
+            await proxy_logging_obj.arelease_responses_websocket_slot(
+                user_api_key_dict,
+                "turn_unfinished"
+                if unfinished_turn.is_set()
+                else "relay_failed"
+                if relay_crashed.is_set()
+                else "turns_finished",
+                socket_logging.finished,
+            )
     if failure_row is not None:
         with contextlib.suppress(Exception):
             await asyncio.shield(failure_row)

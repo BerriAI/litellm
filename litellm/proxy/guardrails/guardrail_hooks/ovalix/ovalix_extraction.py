@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlparse
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.llms.base_llm.guardrail_translation.utils import message_speech_styles
 
 _TOOL_NAME_MAX_LENGTH: Final = 100
 _DEFAULT_TOOL_RESULT_NAME: Final = "tool_result"
@@ -383,6 +384,7 @@ def _message_text_origins(structured_messages: Sequence[object] | None) -> Itera
         if isinstance(content, str):
             yield content, from_tool_result
         else:
+            yield from ((style, from_tool_result) for _, style in message_speech_styles(message))
             yield from ((text, from_tool_result) for text in _block_texts(content))
 
 

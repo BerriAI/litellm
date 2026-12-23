@@ -4,19 +4,25 @@ import random
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from pydantic import BaseModel
 import respx
 from fastapi.testclient import TestClient
 
 from unittest.mock import AsyncMock
 
-from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching import caching_handler
+from litellm.caching import in_memory_cache as in_memory_cache_module
+from litellm.caching.caching import Cache
+from litellm.types.caching import LiteLLMCacheType
+from litellm.caching.base_cache import BaseCache
+from litellm.caching.in_memory_cache import DEFAULT_MAX_SIZE_IN_MEMORY, InMemoryCache
 
 
 class _SlowInt(int):
@@ -115,6 +121,150 @@ def test_in_memory_cache_max_size_per_item():
     result = in_memory_cache.check_value_size("a" * 100000000)
 
     assert result is False
+
+
+def _response_cache(monkeypatch: pytest.MonkeyPatch, max_size_per_item: int) -> BaseCache:
+    monkeypatch.setattr(in_memory_cache_module, "MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB", max_size_per_item)
+    return Cache(type=LiteLLMCacheType.LOCAL).cache
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda payload: {"timestamp": 0.0, "response": payload},
+        lambda payload: [payload],
+        lambda payload: {("key", "key-hash"): (payload,)},
+        lambda payload: {payload},
+        lambda payload: {"response": _Reply(content=payload)},
+        lambda payload: payload,
+        lambda payload: {"response": _Opaque(payload)},
+    ],
+    ids=["dict", "list", "non_json_keys", "set", "nested_model", "string", "plain_object"],
+)
+def test_response_cache_max_size_per_item_counts_what_a_value_holds(
+    monkeypatch: pytest.MonkeyPatch, wrap: Callable[[str], object]
+) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=8)
+    within_limit: Final = wrap("\u754c" * 2000)
+
+    response_cache.set_cache(key="oversized", value=wrap("\u754c" * 5000))
+    response_cache.set_cache(key="within_limit", value=within_limit)
+
+    assert response_cache.get_cache(key="oversized") is None
+    assert response_cache.get_cache(key="within_limit") == within_limit
+
+
+def test_response_cache_oversized_write_does_not_evict_existing_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=1)
+    kept_keys: Final = [f"kept-{index}" for index in range(DEFAULT_MAX_SIZE_IN_MEMORY)]
+    for key in kept_keys:
+        response_cache.set_cache(key=key, value={"response": "ok"})
+
+    response_cache.set_cache(key="oversized", value={"response": "a" * 5000})
+
+    assert all(response_cache.get_cache(key=key) == {"response": "ok"} for key in kept_keys)
+    assert response_cache.get_cache(key="oversized") is None
+
+
+def test_response_cache_oversized_overwrite_drops_the_earlier_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=1)
+    response_cache.set_cache(key="reply", value={"response": "ok"})
+
+    response_cache.set_cache(key="reply", value={"response": "a" * 5000})
+
+    assert response_cache.get_cache(key="reply") is None
+
+
+def test_response_cache_counts_every_model_in_a_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=8)
+
+    response_cache.set_cache(key="replies", value=[_Reply(content="a" * 500) for _ in range(100)])
+
+    assert response_cache.get_cache(key="replies") is None
+
+
+def test_response_cache_measures_a_deeply_nested_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=1024)
+    reply: Final[dict[str, object]] = {"content": "ok"}
+    innermost = reply  # rebind-ok: advances through the nested reply while building the test input
+    for _ in range(5000):
+        nested: dict[str, object] = {"content": "ok"}
+        innermost["next"] = nested
+        innermost = nested  # rebind-ok: advances through the nested reply while building the test input
+
+    response_cache.set_cache(key="reply", value=reply)
+
+    assert response_cache.get_cache(key="reply") is reply
+
+
+def test_response_cache_measures_a_value_shared_many_times_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=1)
+    shared: Final = {"content": "a" * 100}
+    reply: Final = {"choices": [shared] * 1000}
+
+    response_cache.set_cache(key="reply", value=reply)
+
+    assert response_cache.get_cache(key="reply") == reply
+
+
+def test_response_cache_keeps_a_large_response_under_a_raised_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=4096)
+    large: Final = {"timestamp": 0.0, "response": "a" * 1024 * 2048}
+
+    response_cache.set_cache(key="large", value=large)
+
+    assert response_cache.get_cache(key="large") == large
+
+
+def test_redis_response_cache_in_memory_tier_does_not_keep_an_oversized_response() -> None:
+    in_memory_tier: Final = caching_handler.in_memory_cache_obj
+    oversized_kb: Final = in_memory_tier.max_size_per_item + 100
+
+    in_memory_tier.set_cache(key="oversized-response", value={"timestamp": 0.0, "response": "a" * 1024 * oversized_kb})
+
+    assert in_memory_tier.get_cache(key="oversized-response") is None
+
+
+def test_response_cache_counts_a_quote_heavy_reply_at_its_real_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=8)
+    reply: Final = {"timestamp": 0.0, "response": json.dumps({"content": '"' * 3500})}
+
+    response_cache.set_cache(key="reply", value=reply)
+
+    assert response_cache.get_cache(key="reply") == reply
+
+
+def test_in_memory_cache_outside_the_response_cache_keeps_the_old_value_on_a_rejected_overwrite() -> None:
+    in_memory_cache: Final = InMemoryCache(max_size_per_item=1)
+    in_memory_cache.set_cache(key="key", value="old")
+
+    in_memory_cache.set_cache(key="key", value="a" * 1024 * 1100)
+
+    assert in_memory_cache.get_cache(key="key") == "old"
+
+
+class _Opaque:
+    def __init__(self, payload: str) -> None:
+        self.payload: Final = payload
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Opaque) and other.payload == self.payload
+
+    def __hash__(self) -> int:
+        return hash(self.payload)
+
+
+class _Reply(BaseModel, frozen=True):
+    content: str
+
+
+def test_in_memory_cache_still_holds_a_large_container_outside_the_response_cache() -> None:
+    in_memory_cache: Final = InMemoryCache(max_size_per_item=1)
+    team: Final = {"members": ["a" * 5000]}
+
+    in_memory_cache.set_cache(key="team", value=team)
+
+    assert in_memory_cache.get_cache(key="team") == team
 
 
 def test_in_memory_cache_ttl():
@@ -392,3 +542,109 @@ async def test_async_increment_pipeline_keeps_each_key_for_its_own_ttl() -> None
 
     assert cache.get_cache("minute") is None
     assert cache.get_cache("day") == 1
+
+
+@pytest.mark.parametrize(("ttl", "error"), [("abc", ValueError), ([1], TypeError)])
+@pytest.mark.parametrize("replace_live_entry", [False, True])
+def test_set_cache_with_unusable_ttl_still_raises_after_storing_the_value(
+    ttl: object, error: type[Exception], replace_live_entry: bool
+) -> None:
+    now: Final = {"t": 1_000.0}
+    cache: Final = InMemoryCache(clock=lambda: now["t"])
+    if replace_live_entry:
+        cache.set_cache("entry", "first", ttl=60)
+
+    with pytest.raises(error):
+        cache.set_cache("entry", "second", ttl=ttl, replace_ttl=replace_live_entry)
+
+    now["t"] += 59
+    assert cache.get_cache("entry") == "second"
+    now["t"] += 2
+    assert cache.get_cache("entry") == (None if replace_live_entry else "second")
+
+
+@pytest.mark.parametrize("ttls", [(1e30,), (100, 200)])
+def test_repeated_ttl_replacement_behind_an_earlier_entry_keeps_heap_bounded(ttls: tuple[float, ...]) -> None:
+    cache: Final = InMemoryCache(max_size_in_memory=10, clock=lambda: 1_000_000.0)
+    cache.set_cache("expires_first", "pin", ttl=5)
+
+    for i in range(1_000):
+        cache.set_cache("hot_key", f"value_{i}", ttl=ttls[i % len(ttls)], replace_ttl=True)
+
+    assert cache.get_cache("expires_first") == "pin"
+    assert cache.get_cache("hot_key") == "value_999"
+    assert len(cache.expiration_heap) <= 2 * cache.max_size_in_memory + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", ["increment_cache", "async_increment", "async_set_cache_sadd", "set_cache"])
+async def test_counter_writes_keep_the_live_window_expiry(write: str) -> None:
+    now: Final = {"t": 1_000.0}
+    cache: Final = InMemoryCache(clock=lambda: now["t"])
+
+    async def write_once() -> None:
+        if write == "increment_cache":
+            cache.increment_cache("window", 1, ttl=60)
+        elif write == "async_increment":
+            await cache.async_increment("window", 1, ttl=60)
+        elif write == "async_set_cache_sadd":
+            await cache.async_set_cache_sadd("window", [now["t"]], ttl=60)
+        else:
+            cache.set_cache("window", now["t"], ttl=60)
+
+    await write_once()
+    now["t"] += 30
+    await write_once()
+    now["t"] += 29
+    assert cache.get_cache("window") is not None
+    now["t"] += 2
+    assert cache.get_cache("window") is None
+
+
+@pytest.mark.asyncio
+async def test_async_get_ttl_reports_seconds_left_until_the_key_expires() -> None:
+    now: Final = {"t": 1_797_000_000.0}
+    cache: Final = InMemoryCache(clock=lambda: now["t"])
+    cache.set_cache("window", 1, ttl=60)
+    cache.set_cache("gone", 1, ttl=10)
+
+    now["t"] += 15
+
+    assert await cache.async_get_ttl("window") == 45
+    assert await cache.async_get_ttl("gone") is None
+    assert await cache.async_get_ttl("never_set") is None
+
+
+@pytest.mark.parametrize("ttl", [60, "NaN"])
+def test_rewriting_a_key_in_a_full_cache_keeps_the_other_entries(ttl: float | str) -> None:
+    cache: Final = InMemoryCache(max_size_in_memory=2, clock=lambda: 1_000.0)
+    cache.set_cache("rewritten", 1, ttl=ttl)
+    cache.set_cache("bystander", "kept", ttl=ttl)
+
+    cache.set_cache("rewritten", 99, ttl=ttl)
+    assert cache.increment_cache("rewritten", 1, ttl=ttl) == 100
+
+    assert cache.get_cache("bystander") == "kept"
+
+    cache.set_cache("new", "added", ttl=600)
+    assert len(cache.cache_dict) == 2
+    assert cache.get_cache("new") == "added"
+
+
+@pytest.mark.parametrize(
+    ("rewritten_key", "expected_keys"),
+    [("expires_first", {"expires_first", "expires_last"}), ("expires_last", {"expires_second", "expires_last"})],
+)
+def test_rewriting_a_key_after_the_cache_was_shrunk_stays_within_the_new_size(
+    rewritten_key: str, expected_keys: set[str]
+) -> None:
+    cache: Final = InMemoryCache(max_size_in_memory=3, clock=lambda: 1_000.0)
+    cache.set_cache("expires_first", "a", ttl=10)
+    cache.set_cache("expires_second", "b", ttl=20)
+    cache.set_cache("expires_last", "c", ttl=30)
+    cache.max_size_in_memory = 2
+
+    cache.set_cache(rewritten_key, "rewritten", ttl=60)
+
+    assert set(cache.cache_dict) == expected_keys
+    assert cache.get_cache(rewritten_key) == "rewritten"

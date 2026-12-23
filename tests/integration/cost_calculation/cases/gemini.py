@@ -1722,6 +1722,7 @@ GEMINI_GEMINI_3_8_FLASH_CACHE_READ: Final = CostTrackingTestCase(
                 "totalTokenCount": 13308,
                 "cachedContentTokenCount": 12288,
                 "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 12928}],
+                "cacheTokensDetails": [{"modality": "TEXT", "tokenCount": 12288}],
                 "serviceTier": "standard",
             },
             "modelVersion": "gemini-3.8-flash",
@@ -2687,7 +2688,7 @@ GEMINI_EMBEDDINGS_002: Final = CostTrackingTestCase(
             "usageMetadata": {"promptTokenCount": 7, "totalTokenCount": 7},
         },
     ),
-    expected=ExactExpected(spend=3.24e-06, input_cost=3.24e-06, output_cost=0.0, prompt_tokens=3, completion_tokens=0),
+    expected=ExactExpected(spend=7.56e-06, input_cost=7.56e-06, output_cost=0.0, prompt_tokens=7, completion_tokens=0),
 )
 
 

@@ -62,29 +62,42 @@ class BlobType(TypedDict, total=False):
     data: Required[str]
 
 
+class GeminiFileInspectionMetadata(TypedDict, total=False):
+    document_metadata: ReadOnly[Mapping[str, object]]
+    spreadsheet_metadata: ReadOnly[Mapping[str, object]]
+    audio_metadata: ReadOnly[Mapping[str, object]]
+    media_resolution: ReadOnly[Mapping[str, str]]
+
+
 class VideoMetadataType(TypedDict, total=False):
     fps: ReadOnly[float]
     startOffset: ReadOnly[str]
     endOffset: ReadOnly[str]
+    contentLayers: ReadOnly[Sequence[str]]
 
 
-class FunctionResponsePartType(TypedDict, total=False):
+class FunctionResponsePartType(GeminiFileInspectionMetadata, total=False):
     inline_data: BlobType
     file_data: FileDataType
-    media_resolution: ReadOnly[Literal["low", "medium", "high"]]
     video_metadata: ReadOnly[VideoMetadataType]
 
 
-class PartType(TypedDict, total=False):
+class SpeechMetadataType(TypedDict, total=False):
+    style: ReadOnly[str]
+    speaker: ReadOnly[str]
+
+
+class PartType(GeminiFileInspectionMetadata, total=False):
     text: str
+    speechMetadata: ReadOnly[SpeechMetadataType]
     inline_data: BlobType
     file_data: FileDataType
     function_call: FunctionCall
     function_response: FunctionResponse
     thought: bool
     thoughtSignature: str
-    media_resolution: Literal["low", "medium", "high"]
     video_metadata: ReadOnly[VideoMetadataType]
+    media_processing: ReadOnly[str]
 
 
 class HttpxFunctionCall(TypedDict, total=False):
@@ -193,7 +206,7 @@ class Retrieval(TypedDict):
 
 
 class FunctionCallingConfig(TypedDict, total=False):
-    mode: Literal["ANY", "AUTO", "NONE"]
+    mode: ReadOnly[Literal["ANY", "AUTO", "NONE", "VALIDATED"]]
     allowed_function_names: list[str]
 
 
@@ -234,14 +247,14 @@ class SafetSettingsConfig(TypedDict, total=False):
 class GeminiThinkingConfig(TypedDict, total=False):
     includeThoughts: bool
     thinkingBudget: int
-    thinkingLevel: ReadOnly[Literal["minimal", "low", "medium", "high", "xhigh"]]
+    thinkingLevel: ReadOnly[Literal["minimal", "low", "medium", "high", "xhigh", "max"]]
 
 
 GeminiResponseModalities = Literal["TEXT", "IMAGE", "AUDIO", "VIDEO"]
 
 GeminiImageAspectRatio = Literal["1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9"]
 
-GeminiImageSize = Literal["1K", "2K", "4K"]
+GeminiImageSize = Literal["1K", "2K", "4K", "8K"]
 
 
 class GeminiImageConfig(TypedDict, total=False):
@@ -270,6 +283,11 @@ class SpeechConfig(TypedDict, total=False):
     voiceConfig: VoiceConfig
     multiSpeakerVoiceConfig: ReadOnly[MultiSpeakerVoiceConfig]
     languageCode: str
+
+
+class TranslationConfig(TypedDict, total=False):
+    targetLanguageCode: ReadOnly[str]
+    echoTargetLanguage: ReadOnly[bool]
 
 
 class GenerationConfig(TypedDict, total=False):
@@ -669,6 +687,7 @@ class VertexAIBatchEmbeddingsRequestBody(TypedDict, total=False):
 
 class VertexAIBatchEmbeddingsResponseObject(TypedDict):
     embeddings: list[ContentEmbeddings]
+    usageMetadata: NotRequired[ReadOnly[object]]
 
 
 class GeminiEmbedContentRequestBody(TypedDict, total=False):
@@ -760,6 +779,17 @@ class VertexAIBatchPredictionJob(TypedDict):
     labels: NotRequired[ReadOnly[Mapping[str, str]]]
 
 
+class VertexRpcStatus(TypedDict, total=False):
+    code: ReadOnly[int]
+    message: ReadOnly[str]
+
+
+class VertexCompletionStats(TypedDict, total=False):
+    successfulCount: ReadOnly[int | str]
+    failedCount: ReadOnly[int | str]
+    incompleteCount: ReadOnly[int | str]
+
+
 class VertexBatchPredictionResponse(TypedDict, total=False):
     name: str
     displayName: str
@@ -769,8 +799,12 @@ class VertexBatchPredictionResponse(TypedDict, total=False):
     outputInfo: OutputInfo
     state: str
     createTime: str
+    startTime: ReadOnly[str]
+    endTime: ReadOnly[str]
     updateTime: str
     modelVersionId: str
+    completionStats: ReadOnly[VertexCompletionStats]
+    error: ReadOnly[VertexRpcStatus]
 
 
 class VertexVideoImage(TypedDict, total=False):

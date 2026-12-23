@@ -1,22 +1,20 @@
 import asyncio
 import json
 from collections.abc import Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, asynccontextmanager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Optional, cast
-from unittest.mock import _Call, AsyncMock, MagicMock, PropertyMock, call, patch
+from typing import Final, cast
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, _Call, call, patch
 
 import httpx
-import litellm
-from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_error, statement_timeout_reads
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from litellm._uuid import uuid
+import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.azure.ptu_capacity import AZURE_PTU_CAPACITY
 from litellm.proxy._types import (
@@ -54,14 +52,13 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     _LOCK_DELETED_TEAM_MEMBERS_SQL,
     _STRIP_DELETED_TEAMS_FROM_USERS_SQL,
     DeletedTeams,
-    _enrich_team_list_with_caller_membership,
-    _TeamListCallerIdentity,
-    GetTeamMemberPermissionsResponse,
     UpdateTeamMemberPermissionsRequest,
     _build_team_list_where_conditions,
+    _enrich_team_list_with_caller_membership,
     _get_org_admin_org_ids,
     _persist_deleted_team_records,
     _save_deleted_team_records,
+    _TeamListCallerIdentity,
     _transform_teams_to_deleted_records,
     _update_model_table,
     _validate_and_populate_member_user_info,
@@ -72,9 +69,9 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     delete_validated_teams,
     list_available_teams,
     new_team,
+    raise_on_invalid_team_logging_shape,
     reset_team_member_budget_fn,
     reset_team_member_spend_fn,
-    router,
     team_member_add_duplication_check,
     team_member_delete,
     team_member_update,
@@ -89,6 +86,9 @@ from litellm.proxy.management_helpers.team_member_permission_checks import (
     TeamMemberPermissionChecks,
 )
 from litellm.proxy.proxy_server import app
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.router import Router
 from litellm.types.proxy.management_endpoints.team_endpoints import (
     BulkTeamMemberAddRequest,
@@ -99,19 +99,18 @@ from litellm.types.proxy.management_endpoints.team_endpoints import (
 )
 from litellm.types.utils import StandardAuditLogPayload
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_error, statement_timeout_reads
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
     JWTMappingRow,
 )
-from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
-from litellm.redis.stores.auth_cache import AuthObject
-from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
-from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore
 from tests.unit.proxy.rust_auth_stores import (
     FakeOrganizationStore,
     FakeTeamStore,
+    RustAuthStores,
+    install_rust_auth_stores,
 )
+from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 
 # Setup TestClient
 client = TestClient(app)
@@ -178,6 +177,10 @@ def _wire_team_create_tx(prisma_client):
     async def _tx():
         yield SimpleNamespace(
             litellm_teamtable=prisma_client.db.litellm_teamtable,
+            litellm_objectpermissiontable=prisma_client.db.litellm_objectpermissiontable,
+            litellm_mcpservertable=prisma_client.db.litellm_mcpservertable,
+            litellm_budgettable=prisma_client.db.litellm_budgettable,
+            litellm_modeltable=prisma_client.db.litellm_modeltable,
             query_raw=AsyncMock(return_value=[]),
         )
 
@@ -1016,8 +1019,6 @@ async def test_team_update_object_permissions_existing_permission(monkeypatch):
     """
     from unittest.mock import AsyncMock, MagicMock
 
-    import pytest
-
     from litellm.proxy._types import LiteLLM_ObjectPermissionBase, LiteLLM_TeamTable
     from litellm.proxy.management_endpoints.team_endpoints import (
         handle_update_object_permission,
@@ -1088,8 +1089,6 @@ async def test_team_update_object_permissions_no_existing_permission(monkeypatch
     """
     from unittest.mock import AsyncMock, MagicMock
 
-    import pytest
-
     from litellm.proxy._types import LiteLLM_ObjectPermissionBase, LiteLLM_TeamTable
     from litellm.proxy.management_endpoints.team_endpoints import (
         handle_update_object_permission,
@@ -1147,8 +1146,6 @@ async def test_team_update_object_permissions_missing_permission_record(monkeypa
     a new entry is created in the LiteLLM_ObjectPermissionTable with the new permissions.
     """
     from unittest.mock import AsyncMock, MagicMock
-
-    import pytest
 
     from litellm.proxy._types import LiteLLM_ObjectPermissionBase, LiteLLM_TeamTable
     from litellm.proxy.management_endpoints.team_endpoints import (
@@ -1426,7 +1423,7 @@ def test_add_new_models_to_team():
 
 
 def _make_team_member_add_request(
-    member_user_id: Optional[str] = "regular-user",
+    member_user_id: str | None = "regular-user",
     role: str = "user",
     team_id: str = "test-team-123",
 ):
@@ -2351,7 +2348,6 @@ def test_add_new_models_to_team_with_existing_models():
     """
     Test add_new_models_to_team function with existing models
     """
-    from litellm.proxy._types import SpecialModelNames
     from litellm.proxy.management_endpoints.team_endpoints import add_new_models_to_team
 
     team_obj = MagicMock(spec=LiteLLM_TeamTable)
@@ -2747,12 +2743,12 @@ async def test_team_write_404s_when_row_vanishes_before_update(endpoint_name):
     from fastapi import Request
 
     from litellm.proxy._types import (
+        BlockTeamRequest,
         LitellmUserRoles,
         TeamModelAddRequest,
         TeamModelDeleteRequest,
         UserAPIKeyAuth,
     )
-    from litellm.proxy._types import BlockTeamRequest
     from litellm.proxy.management_endpoints.team_endpoints import (
         block_team,
         team_model_add,
@@ -3224,6 +3220,45 @@ async def test_upsert_team_member_budget_table_existing_budget():
         assert "team_member_budget" not in result
         assert "team_member_budget_duration" not in result
         assert "team_member_rpm_limit" not in result
+
+
+@pytest.mark.asyncio
+async def test_upsert_team_member_budget_table_creates_a_budget_when_the_linked_one_is_gone():
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints.team_endpoints import (
+        TeamMemberBudgetHandler,
+    )
+
+    team_table = MagicMock(spec=LiteLLM_TeamTable)
+    team_table.metadata = {"team_member_budget_id": "deleted_budget"}
+    team_table.team_alias = None
+    team_table.budget_duration = None
+    created_budget = MagicMock()
+    created_budget.budget_id = "replacement_budget"
+
+    with (
+        patch(
+            "litellm.proxy.management_endpoints.budget_management_endpoints.update_budget",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.budget_management_endpoints.new_budget",
+            new_callable=AsyncMock,
+            return_value=created_budget,
+        ) as mock_new_budget,
+    ):
+        result = await TeamMemberBudgetHandler.upsert_team_member_budget_table(
+            team_table=team_table,
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test_user_id"),
+            updated_kv={"team_id": "test_team_id", "team_member_budget": 20.0},
+            team_member_budget=20.0,
+        )
+
+    assert mock_new_budget.call_args.kwargs["budget_obj"].max_budget == 20.0
+    assert result == {"team_id": "test_team_id", "metadata": {"team_member_budget_id": "replacement_budget"}}
 
 
 @pytest.mark.asyncio
@@ -3725,7 +3760,6 @@ async def test_bulk_team_member_add_success():
     from litellm.proxy._types import (
         LiteLLM_TeamMembership,
         LiteLLM_UserTable,
-        TeamAddMemberResponse,
     )
     from litellm.proxy.management_endpoints.team_endpoints import bulk_team_member_add
 
@@ -3884,7 +3918,7 @@ async def test_bulk_team_member_add_all_users_flag():
     """
     Test bulk_team_member_add with all_users flag set to True
     """
-    from litellm.proxy._types import LiteLLM_UserTable, TeamAddMemberResponse
+    from litellm.proxy._types import TeamAddMemberResponse
     from litellm.proxy.management_endpoints.team_endpoints import bulk_team_member_add
 
     bulk_request = BulkTeamMemberAddRequest(
@@ -4590,9 +4624,7 @@ def _team_where_matches(team, where) -> bool:
             if not isinstance(cond, dict):
                 if value != cond:
                     return False
-            elif "in" in cond and value not in cond["in"]:
-                return False
-            elif "contains" in cond and cond["contains"].lower() not in (value or "").lower():
+            elif "in" in cond and value not in cond["in"] or "contains" in cond and cond["contains"].lower() not in (value or "").lower():
                 return False
     return True
 
@@ -4763,10 +4795,18 @@ async def test_list_team_v1_org_admin_own_query_keeps_memberships_in_other_orgs(
     async def find_many(where=None, **kwargs):
         if where is None:
             return all_teams
+        if "team_id" in where:
+            return [t for t in all_teams if t.team_id in where["team_id"]["in"]]
         return [t for t in all_teams if t.organization_id in where["organization_id"]["in"]]
+
+    async def team_ids_with_member(_sql: str, member_id: str) -> list[dict[str, str]]:
+        return [
+            {"team_id": t.team_id} for t in all_teams if any(m["user_id"] == member_id for m in t.members_with_roles)
+        ]
 
     prisma_client = MagicMock()
     prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=find_many)
+    prisma_client.db.query_raw = AsyncMock(side_effect=team_ids_with_member)
 
     async def list_teams(user_id):
         teams = await _authorize_and_filter_teams(
@@ -5102,7 +5142,6 @@ async def test_list_team_v2_search_composes_with_user_id_filter():
     the resulting where clause should AND `team_id IN <user's teams>` with
     the search OR clause, so users still only see their own teams.
     """
-    from datetime import datetime
     from unittest.mock import AsyncMock, Mock, patch
 
     from fastapi import Request
@@ -6612,6 +6651,42 @@ async def test_new_team_max_budget_exceeds_user_max_budget():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("license_data", "expected_counts", "expected_code", "expected_message"),
+    [
+        (None, 0, "400", "already exists"),
+        ({}, 0, "400", "already exists"),
+        ({"max_users": 1}, 0, "400", "already exists"),
+        ({"max_teams": 10_000}, 1, "400", "already exists"),
+        ({"max_teams": 9_999}, 1, "403", "License is over limit"),
+    ],
+)
+async def test_new_team_counts_teams_only_when_the_license_sets_a_team_limit(
+    license_data: dict[str, int] | None, expected_counts: int, expected_code: str, expected_message: str
+) -> None:
+    from litellm.proxy.auth.litellm_license import LicenseCheck
+
+    license_check: Final = LicenseCheck()
+    license_check.airgapped_license_data = license_data
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
+        patch("litellm.proxy.proxy_server._license_check", license_check),
+    ):
+        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=10_000)
+        mock_prisma.get_data = AsyncMock(return_value=MagicMock())
+
+        with pytest.raises(ProxyException) as rejected:
+            await new_team(
+                data=NewTeamRequest(team_id="taken-team-id"),
+                http_request=MagicMock(spec=Request),
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            )
+
+        assert (rejected.value.code, expected_message in str(rejected.value.message)) == (expected_code, True)
+        assert mock_prisma.db.litellm_teamtable.count.await_count == expected_counts
+
+
+@pytest.mark.asyncio
 async def test_new_team_max_budget_within_user_limit():
     """
     Test that /team/new succeeds when max_budget is within user's user_max_budget.
@@ -7259,7 +7334,6 @@ async def test_new_team_org_scoped_models_not_in_org_models():
     from fastapi import Request
 
     from litellm.proxy._types import (
-        LiteLLM_BudgetTable,
         NewTeamRequest,
         ProxyException,
         UserAPIKeyAuth,
@@ -9362,7 +9436,6 @@ async def test_update_team_guardrails_with_org_id(
 
 
 def test_transform_teams_to_deleted_records():
-    from datetime import datetime, timezone
 
     user_api_key_dict = UserAPIKeyAuth(
         user_id="user-123",
@@ -12121,10 +12194,8 @@ async def test_list_team_v1_batches_key_queries():
     from fastapi import Request
 
     from litellm.proxy._types import (
-        LiteLLM_TeamMembership,
         LiteLLM_TeamTable,
         LitellmUserRoles,
-        TeamListResponseObject,
         UserAPIKeyAuth,
     )
     from litellm.proxy.management_endpoints.team_endpoints import list_team
@@ -12350,6 +12421,55 @@ async def test_update_team_clears_explicitly_null_member_model_budget_and_evicts
         call(key="team_member_default_budget:member-budget-1"),
         call(key="team_member_default_budget:member-budget-1"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_update_team_alias_rename_evicts_the_old_alias(disable_audit_logging_for_mocked_team):
+    from fastapi import Request
+
+    from litellm.proxy._types import UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+    from litellm.redis.stores.auth_cache import AuthObject
+    from tests.unit.redis.stores.auth_cache_double import shared_cache
+
+    existing: Final = _existing_team_with_model_caps({})
+    existing.team_alias = "old-alias"
+    existing.metadata = {}
+    existing.members_with_roles = []
+    existing.model_dump.return_value.update({"team_alias": "old-alias", "metadata": {}, "members_with_roles": []})
+    updated: Final = _existing_team_with_model_caps({})
+    updated.team_alias = "new-alias"
+    updated.metadata = {}
+    updated.model_dump.return_value.update({"team_alias": "new-alias", "metadata": {}, "members_with_roles": []})
+    updated.litellm_model_table = None
+    cache, _fake = shared_cache()
+    old_alias: Final = AuthObject.team_alias("old-alias")
+    await cache.async_set_cache(key=old_alias, value=LiteLLM_TeamTable(team_id="standalone-team-123"))
+    prisma: Final = MagicMock()
+    prisma.tx.return_value.__aenter__.return_value = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    prisma.db.litellm_customermembertable.find_many = AsyncMock(return_value=[])
+    prisma.db.litellm_customerteamtable.find_many = AsyncMock(return_value=[])
+    prisma.db.litellm_customerorganizationtable.find_many = AsyncMock(return_value=[])
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing)
+        prisma.db.litellm_teamtable.find_first = AsyncMock(return_value=None)
+        prisma.jsonify_team_object = lambda db_data: db_data
+        prisma.db.litellm_teamtable.update = AsyncMock(return_value=updated)
+
+        await update_team(
+            data=UpdateTeamRequest(team_id="standalone-team-123", team_alias="new-alias"),
+            http_request=MagicMock(spec=Request),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+        )
+
+    assert cache.get_cache(old_alias) is None
 
 
 @pytest.mark.asyncio
@@ -13246,7 +13366,6 @@ async def test_update_team_blocks_non_admin_passthrough_routes(mock_db_client):
 
 
 def test_check_disable_global_guardrails_caller_permission_team():
-    from litellm.proxy._types import NewTeamRequest
     from litellm.proxy.management_endpoints.common_utils import (
         check_disable_global_guardrails_caller_permission,
     )
@@ -13317,6 +13436,96 @@ async def test_update_team_blocks_non_admin_disable_global_guardrails(mock_db_cl
             )
     assert str(exc.value.code) == "403"
     assert "disable_global_guardrails" in str(exc.value.message)
+
+
+def _wire_org_admin_dashboard_save(stack: ExitStack, stored: Mapping[str, object]) -> MagicMock:
+    prisma: Final = _wire_update_team(stack, dict(stored))
+    prisma.db.litellm_teamtable.find_unique.return_value.model_dump.return_value = {
+        "team_id": "test_team_id",
+        "team_alias": "test_team",
+        "metadata": dict(stored),
+        "organization_id": "org-1",
+        "members_with_roles": [],
+    }
+    stack.enter_context(_org_admins(("team-admin", "org-1")))
+    return prisma
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "sent", "refused"),
+    [
+        pytest.param({"disable_global_guardrails": True}, ["pii-mask"], True, id="kill-switch-with-new-opt-out"),
+        pytest.param(
+            {"disable_global_guardrails": True, "opted_out_global_guardrails": ["pii-mask"]},
+            ["pii-mask", "toxicity"],
+            True,
+            id="kill-switch-with-added-opt-out",
+        ),
+        pytest.param(
+            {"disable_global_guardrails": True, "opted_out_global_guardrails": ["pii-mask"]},
+            ["pii-mask"],
+            False,
+            id="kill-switch-with-unchanged-opt-out",
+        ),
+    ],
+)
+async def test_org_admin_dashboard_save_of_a_kill_switched_team_enforces_opt_outs(
+    stored: Mapping[str, object], sent: Sequence[str], refused: bool
+) -> None:
+    from litellm.proxy._types import ProxyException, UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+
+    with ExitStack() as stack:
+        prisma: Final = _wire_org_admin_dashboard_save(stack, stored)
+        call: Final = update_team(
+            data=UpdateTeamRequest(
+                team_id="test_team_id",
+                team_alias="renamed",
+                metadata={
+                    "guardrails": [],
+                    "disable_global_guardrails": True,
+                    "opted_out_global_guardrails": list(sent),
+                },
+            ),
+            http_request=_update_request_stub(),
+            user_api_key_dict=_TEAM_ADMIN_CALLER,
+        )
+        if refused:
+            with pytest.raises((HTTPException, ProxyException)) as exc:
+                await call
+            prisma.db.litellm_teamtable.update.assert_not_awaited()
+            assert "Only proxy admins can set `opted_out_global_guardrails` on a team." in str(
+                exc.value.detail if isinstance(exc.value, HTTPException) else exc.value.message
+            )
+            return
+        await call
+
+    prisma.db.litellm_teamtable.update.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_org_admin_cannot_add_an_opt_out_to_a_team_without_a_stored_kill_switch() -> None:
+    from litellm.proxy._types import ProxyException, UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+
+    with ExitStack() as stack:
+        prisma: Final = _wire_org_admin_dashboard_save(stack, {})
+        with pytest.raises((HTTPException, ProxyException)) as exc:
+            await update_team(
+                data=UpdateTeamRequest(
+                    team_id="test_team_id",
+                    team_alias="renamed",
+                    metadata={"disable_global_guardrails": False, "opted_out_global_guardrails": ["pii-mask"]},
+                ),
+                http_request=_update_request_stub(),
+                user_api_key_dict=_TEAM_ADMIN_CALLER,
+            )
+
+    prisma.db.litellm_teamtable.update.assert_not_awaited()
+    assert "Only proxy admins can set `opted_out_global_guardrails` on a team." in str(
+        exc.value.detail if isinstance(exc.value, HTTPException) else exc.value.message
+    )
 
 
 @pytest.mark.asyncio
@@ -16565,6 +16774,105 @@ async def test_new_team_batch_enqueued_token_limit_rejected_for_non_admin():
     assert "on a team" in str(exc.value.message)
 
 
+_TEAM_ALLOCATION: Final = "model_batch_enqueued_token_limit"
+
+
+def _wire_pooled_team_update(stack: ExitStack, stored_allocation: dict[str, int] | None) -> MagicMock:
+    from litellm import Router
+
+    prisma: Final = _wire_update_team(stack, {} if stored_allocation is None else {_TEAM_ALLOCATION: stored_allocation})
+    stack.enter_context(
+        patch(
+            "litellm.proxy.proxy_server.llm_router",
+            Router(
+                model_list=[
+                    {
+                        "model_name": "gpt-5.5",
+                        "litellm_params": {"model": "openai/gpt-5.5", "api_key": "sk-fake"},
+                        "model_info": {"id": "pooled-gpt-5.5", "batch_enqueued_token_limit": 2000},
+                    }
+                ]
+            ),
+        )
+    )
+    prisma.writer_db.query_raw = AsyncMock(
+        return_value=[{"allocations": json.dumps({"gpt-5.5": 1000})}, {"allocations": json.dumps({"gpt-5.5": 500})}]
+    )
+    return prisma
+
+
+async def _update_team_allocation(allocation: object) -> None:
+    from unittest.mock import Mock
+
+    from fastapi import Request
+
+    from litellm.proxy._types import UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+
+    await update_team(
+        data=UpdateTeamRequest(team_id="test_team_id", metadata={_TEAM_ALLOCATION: allocation}),
+        http_request=Mock(spec=Request),
+        user_api_key_dict=UserAPIKeyAuth(
+            user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-proxy-admin", user_id="admin"
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_update_team_refuses_an_allocation_that_would_overcommit_the_models_pool(
+    disable_audit_logging_for_mocked_team: None,
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_pooled_team_update(stack, None)
+        with pytest.raises(ProxyException) as exc:
+            await _update_team_allocation({"gpt-5.5": 1000})
+
+    assert str(exc.value.code) == "400"
+    assert str(exc.value.message).startswith(
+        "Team allocations in model_batch_enqueued_token_limit for model gpt-5.5 would add up to 2500 enqueued tokens"
+    )
+    assert "pool of 2000" in str(exc.value.message)
+    assert prisma.writer_db.query_raw.await_args.args[1:] == (_TEAM_ALLOCATION, "test_team_id")
+    assert not prisma.db.litellm_teamtable.update.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_allocation", "requested_allocation"),
+    [(None, {"gpt-5.5": 500}), ({"gpt-5.5": 1000}, {"gpt-5.5": 800})],
+    ids=["fills the pool exactly", "lowers an already overcommitted allocation"],
+)
+async def test_update_team_saves_an_allocation_the_models_pool_allows(
+    disable_audit_logging_for_mocked_team: None,
+    stored_allocation: dict[str, int] | None,
+    requested_allocation: dict[str, int],
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_pooled_team_update(stack, stored_allocation)
+        await _update_team_allocation(requested_allocation)
+
+    assert prisma.db.litellm_teamtable.update.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "allocation",
+    [{"gpt-5.5": 0}, {"gpt-5.5": "lots"}, [1000], 1000],
+    ids=["zero", "non-numeric", "a list", "a scalar"],
+)
+async def test_update_team_refuses_an_allocation_map_it_cannot_enforce(
+    disable_audit_logging_for_mocked_team: None, allocation: object
+) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_pooled_team_update(stack, None)
+        with pytest.raises(ProxyException) as exc:
+            await _update_team_allocation(allocation)
+
+    assert str(exc.value.code) == "400"
+    assert "model_batch_enqueued_token_limit must map each model name to a positive integer" in str(exc.value.message)
+    assert not prisma.db.litellm_teamtable.update.called
+
+
 def _wire_new_team_prisma(mock_db_client):
     mock_db_client.jsonify_team_object = lambda db_data: db_data
     mock_db_client.get_data = AsyncMock(return_value=None)
@@ -16724,7 +17032,6 @@ class _FakeMirrorDb:
         self._access_groups = access_groups
         self._teams = teams
         self._plain_lists = plain_lists
-        self.transactions = []
 
     def _team_ids(self, group_id):
         stored = self._access_groups[group_id]
@@ -16733,39 +17040,41 @@ class _FakeMirrorDb:
     async def _query_raw(self, sql, *args):
         assert self._open, "mirror statement ran outside a transaction"
         if "pg_advisory_xact_lock" in sql:
-            self.transactions[-1].append("lock")
             return [{"locked": False}]
         if "LiteLLM_TeamTable" in sql:
-            self.transactions[-1].append("read")
             team_id = args[0]
             if team_id not in self._teams:
                 return []
             return [{"access_group_ids": list(self._teams[team_id])}]
 
+        if "FOR UPDATE" in sql:
+            (changed_groups,) = args
+            return [{"access_group_id": group_id} for group_id in changed_groups]
+
         team_id, desired = args
         if sql.lstrip().startswith("SELECT"):
-            self.transactions[-1].append("affected")
             affected = [g for g in self._access_groups if g in desired or team_id in self._team_ids(g)]
-            return [{"access_group_id": group_id} for group_id in affected]
+            return [
+                {"access_group_id": group_id, "attached": team_id in self._team_ids(group_id)}
+                for group_id in affected
+            ]
 
         if "array_append" in sql:
-            self.transactions[-1].append("attach")
             changed = [
                 g for g in desired if g in self._access_groups and team_id not in self._team_ids(g)
             ]
             for group_id in changed:
                 self._team_ids(group_id).append(team_id)
         else:
-            self.transactions[-1].append("detach")
             changed = [
-                g for g in self._access_groups if team_id in self._team_ids(g) and g not in desired
+                g for g in desired if team_id in self._team_ids(g)
             ]
             for group_id in changed:
                 self._team_ids(group_id).remove(team_id)
         return [{"access_group_id": group_id} for group_id in changed]
 
     async def _create_team(self, data, include=None):
-        self.transactions[-1].append("create")
+        assert self._open, "team creation ran outside a transaction"
         team_id = data["team_id"]
         self._teams[team_id] = list(data.get("access_group_ids") or ())
         return SimpleNamespace(
@@ -16779,7 +17088,6 @@ class _FakeMirrorDb:
 
         class _Tx:
             async def __aenter__(self):
-                outer.transactions.append([])
                 outer._open = True
                 return SimpleNamespace(
                     query_raw=outer._query_raw,
@@ -16788,7 +17096,6 @@ class _FakeMirrorDb:
 
             async def __aexit__(self, *_exc_info):
                 outer._open = False
-                return None
 
         return _Tx()
 
@@ -16851,9 +17158,9 @@ async def test_update_team_syncs_access_group_assigned_team_ids_in_both_directio
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_team_sync.invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_team_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
-        ) as invalidate_cache,
+        ) as invalidate_caches,
     ):
         prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing_team)
         prisma.db.litellm_teamtable.update = AsyncMock(return_value=updated_team)
@@ -16871,8 +17178,7 @@ async def test_update_team_syncs_access_group_assigned_team_ids_in_both_directio
     assert access_groups["ag-keep"]["assigned_team_ids"] == ["team-a"]
     assert access_groups["ag-other-team"]["assigned_team_ids"] == ["team-b"]
 
-    assert fake_db.transactions == [["lock", "read", "affected", "attach", "detach"]]
-    assert {call.args[0] for call in invalidate_cache.call_args_list} == {"ag-drop", "ag-keep", "ag-add"}
+    assert sorted(invalidate_caches.await_args.args[0]) == ["ag-add", "ag-drop", "ag-keep"]
 
     async def _get_access_object(*, access_group_id, **_kwargs):
         stored = access_groups[access_group_id]
@@ -16932,28 +17238,24 @@ async def test_sync_reads_the_committed_team_row_rather_than_the_callers_snapsho
     prisma_client = SimpleNamespace(db=SimpleNamespace(tx=fake_db.tx))
 
     with patch(
-        "litellm.proxy.management_helpers.access_group_team_sync.invalidate_access_group_cache",
+        "litellm.proxy.management_helpers.access_group_team_sync.invalidate_access_group_caches",
         new_callable=AsyncMock,
         side_effect=[ConnectionError("redis unreachable"), None, None],
-    ) as invalidate_cache:
+    ) as invalidate_caches:
         with pytest.raises(ConnectionError):
             await sync_team_access_group_membership(prisma_client=prisma_client, team_id="team-a")
         assert access_groups == {"ag-1": ["team-b"], "ag-2": ["team-a"], "ag-3": ["team-a"]}
-        assert {call.args[0] for call in invalidate_cache.call_args_list} == {"ag-1", "ag-2", "ag-3"}
+        assert sorted(invalidate_caches.await_args.args[0]) == ["ag-1", "ag-2", "ag-3"]
 
-        invalidate_cache.reset_mock()
-        invalidate_cache.side_effect = None
         await sync_team_access_group_membership(prisma_client=prisma_client, team_id="team-a")
         assert access_groups == {"ag-1": ["team-b"], "ag-2": ["team-a"], "ag-3": ["team-a"]}
-        assert {call.args[0] for call in invalidate_cache.call_args_list} == {"ag-2", "ag-3"}
+        assert sorted(invalidate_caches.await_args.args[0]) == ["ag-2", "ag-3"]
 
-        invalidate_cache.reset_mock()
         del teams["team-a"]
         await sync_team_access_group_membership(prisma_client=prisma_client, team_id="team-a")
         assert access_groups == {"ag-1": ["team-b"], "ag-2": [], "ag-3": []}
-        assert {call.args[0] for call in invalidate_cache.call_args_list} == {"ag-2", "ag-3"}
+        assert sorted(invalidate_caches.await_args.args[0]) == ["ag-2", "ag-3"]
 
-    assert fake_db.transactions == [["lock", "read", "affected", "attach", "detach"]] * 3
 
 
 @pytest.mark.asyncio
@@ -16983,9 +17285,9 @@ async def test_new_team_and_delete_team_both_drive_the_mirror(
         patch("litellm.proxy.proxy_server.proxy_logging_obj"),
         patch("litellm.proxy.management_endpoints.team_endpoints._add_team_members_to_team", new_callable=AsyncMock),
         patch(
-            "litellm.proxy.management_helpers.access_group_team_sync.invalidate_access_group_cache",
+            "litellm.proxy.management_endpoints.team_endpoints.invalidate_access_group_caches",
             new_callable=AsyncMock,
-        ) as invalidate_cache,
+        ) as invalidate_caches,
     ):
         prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
         prisma.db.litellm_teamtable.count = AsyncMock(return_value=0)
@@ -17000,8 +17302,7 @@ async def test_new_team_and_delete_team_both_drive_the_mirror(
         )
 
     assert access_groups == {"ag-1": ["team-new"], "ag-2": []}
-    assert fake_db.transactions == [["create", "lock", "read", "affected", "attach", "detach"]]
-    assert {call.args[0] for call in invalidate_cache.call_args_list} == {"ag-1"}
+    assert list(invalidate_caches.await_args.args[0]) == ["ag-1"]
 
     team_row = LiteLLM_TeamTable(team_id="team-gone", models=[], access_group_ids=["ag-1"])
 
@@ -18990,6 +19291,66 @@ async def test_update_team_team_admin_cannot_change_a_proxy_controlled_metadata_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "written"),
+    (
+        ({"region": "us"}, {"region": "us", "lens_enabled": False}),
+        (None, {"lens_enabled": False}),
+        ({"region": "us", "lens_enabled": True}, None),
+    ),
+    ids=("leaves-the-switch-out", "null-metadata", "flips-the-switch"),
+)
+async def test_update_team_team_admin_keeps_the_stored_lens_switch_it_leaves_out_and_cannot_flip_it(
+    requested: dict[str, object] | None,
+    written: dict[str, object] | None,
+    monkeypatch: pytest.MonkeyPatch,
+    disable_audit_logging_for_mocked_team,
+) -> None:
+    from litellm.integrations.lens.collection import CollectionSettings, CollectionState
+    from litellm.proxy import proxy_server
+    from tests.unit.integrations.lens.collection_store import CollectionStore
+
+    saved: Final = CollectionSettings(mode="everyone")
+    managed: Final = CollectionState(CollectionStore(saved), lambda: None)
+    managed.apply(saved)
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection", managed, raising=False)
+
+    async def update() -> object:
+        return await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", metadata=requested),
+            http_request=_update_request_stub(),
+            user_api_key_dict=_TEAM_ADMIN_CALLER,
+        )
+
+    with ExitStack() as stack:
+        prisma = _wire_update_team(stack, {"region": "eu", "lens_enabled": False})
+        stack.enter_context(_team_admin_may_edit("metadata"))
+        if written is None:
+            with pytest.raises(ProxyException) as exc:
+                await update()
+            assert str(exc.value.code) == "403" and "'lens_enabled'" in str(exc.value.message)
+            assert not prisma.db.litellm_teamtable.update.called
+            return
+        await update()
+
+    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == written
+
+
+@pytest.mark.asyncio
+async def test_team_admin_cannot_update_a_team_with_invalid_semantic_cache_metadata() -> None:
+    with ExitStack() as stack:
+        _wire_update_team(stack, {})
+        stack.enter_context(_team_admin_may_edit("metadata"))
+        with pytest.raises(ProxyException, match=r"metadata\.cache_params") as exc:
+            await update_team(
+                data=UpdateTeamRequest(team_id="test_team_id", metadata={"cache_params": {"ttl": -1}}),
+                http_request=_update_request_stub(),
+                user_api_key_dict=_TEAM_ADMIN_CALLER,
+            )
+    assert str(exc.value.code) == "400"
+
+
+@pytest.mark.asyncio
 async def test_update_team_team_admin_metadata_still_goes_through_the_configured_validator():
     import contextlib
 
@@ -19091,7 +19452,9 @@ async def test_team_window_write_preserves_initialization_unless_a_reset_committ
     reset_drift: bool, guarded: bool,
 ) -> None:
     from litellm.proxy.management_endpoints.team_endpoints import (
-        _MaxBudgetGuard, _set_budget_reset_at, _write_team_update,
+        _MaxBudgetGuard,
+        _set_budget_reset_at,
+        _write_team_update,
     )
 
     original: Final = {"budget_duration": "1d", "max_budget": 10.0, "reset_at": "2030-01-02T00:00:00+00:00"}
@@ -20269,6 +20632,7 @@ async def test_team_duration_edits_use_the_writers_current_schedule(
     stored_duration: str, stored_reset: str, expected: str,
 ) -> None:
     import time_machine
+
     from litellm.proxy.management_endpoints.team_endpoints import _write_team_update
     from litellm.proxy.utils import PrismaClient
 
@@ -20306,3 +20670,187 @@ def test_stored_team_windows_load_without_request_validation():
         team_id="team-1", budget_limits=[{"budget_duration": "1d", "max_budget": -1.0}, {"budget_duration": "1d", "max_budget": 2.0}]
     )
     assert [window.max_budget for window in team.budget_limits or ()] == [-1.0, 2.0]
+
+
+@pytest.mark.parametrize("value", ["not json", '{"a":1}', "null", "[null]", [1], {"bad": 1}])
+def test_team_logging_shape_rejects_non_object_lists(value: object) -> None:
+    with pytest.raises(HTTPException) as error:
+        raise_on_invalid_team_logging_shape({"logging": value})
+    assert error.value.status_code == 400
+    assert "metadata.logging must be a list of objects" in str(error.value.detail)
+
+
+@pytest.mark.parametrize("value", [None, "", {}, [], "[]", [{"callback_name": "newrelic", "callback_vars": {}}]])
+def test_team_logging_shape_preserves_empty_and_previously_accepted_object_configs(value: object) -> None:
+    assert raise_on_invalid_team_logging_shape({"logging": value}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_type", [NewTeamRequest, UpdateTeamRequest])
+@pytest.mark.parametrize(
+    ("org_models", "team_models", "should_allow"),
+    [
+        (["group-X"], ["model-A"], True),
+        (["group-X"], ["group-X"], True),
+        (["group-X"], ["model-B"], False),
+        (["group-X"], ["group-Y"], False),
+        (["group-X"], ["all-proxy-models"], False),
+        (["model-A"], ["group-X"], False),
+        (["openai/*"], ["openai/gpt-4o-mini"], True),
+        (["openai/*"], ["openai/*"], True),
+        (["openai/*"], ["openai/|*"], False),
+        (["openai/*"], ["openai/gpt-*"], False),
+        (["foo[bar*"], ["foo[bar*"], True),
+        (["foo[bar*"], ["model-A"], False),
+    ],
+    ids=[
+        "concrete-model-in-org-access-group",
+        "org-access-group-itself",
+        "concrete-model-outside-org-access-group",
+        "other-access-group-rejected",
+        "all-proxy-models-rejected-under-restricted-org",
+        "group-rejected-when-org-only-lists-concrete-model",
+        "wildcard-org-model-allows-matching-model",
+        "exact-wildcard-org-model-allowed",
+        "crafted-regex-wildcard-rejected",
+        "sub-wildcard-not-exact-in-org-rejected",
+        "exact-match-with-unbalanced-regex-bracket-allowed",
+        "non-matching-model-under-unbalanced-regex-bracket-rejected",
+    ],
+)
+async def test_check_org_team_limits_expands_org_access_groups(
+    request_type: type[NewTeamRequest] | type[UpdateTeamRequest],
+    org_models: list[str],
+    team_models: list[str],
+    should_allow: bool,
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+    from litellm.router import Router
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model-A",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"},
+                "model_info": {"access_groups": ["group-X"]},
+            },
+            {
+                "model_name": "model-B",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"},
+                "model_info": {"access_groups": ["group-Y"]},
+            },
+        ]
+    )
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-access-group-test",
+        budget_id="budget-access-group-test",
+        models=org_models,
+        created_by="admin",
+        updated_by="admin",
+    )
+    request_data: Final = (
+        NewTeamRequest(team_alias="team-1", organization_id=org_table.organization_id, models=team_models)
+        if request_type is NewTeamRequest
+        else UpdateTeamRequest(team_id="team-1", models=team_models)
+    )
+    if should_allow:
+        await _check_org_team_limits(
+            org_table=org_table,
+            data=request_data,
+            prisma_client=MagicMock(),
+            llm_router=router,
+        )
+    else:
+        with pytest.raises(HTTPException) as exc_info:
+            await _check_org_team_limits(
+                org_table=org_table,
+                data=request_data,
+                prisma_client=MagicMock(),
+                llm_router=router,
+            )
+        assert exc_info.value.status_code == 400
+        assert team_models[0] in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_team_update_is_refused_when_another_team_took_the_org_throughput_first() -> None:
+    """The org guarantees 1000 TPM. team-1 asks for 690 while team-2 stood at 300, which fits, but team-2's
+    raise to 400 committed before team-1's write. The write must see 400 and refuse, not store 1090."""
+    from litellm.proxy.management_endpoints.team_endpoints import _OrgAllocation, _write_team_update
+
+    tx: Final = MagicMock()
+    tx.query_raw = AsyncMock(return_value=[{"locked": 1}])
+    tx.litellm_teamtable.find_many = AsyncMock(
+        return_value=[
+            LiteLLM_TeamTable(team_id="team-1", organization_id="org-1", tpm_limit=600),
+            LiteLLM_TeamTable(team_id="team-2", organization_id="org-1", tpm_limit=400),
+        ]
+    )
+    tx.litellm_teamtable.update = AsyncMock()
+    tx_cm: Final = MagicMock()
+    tx_cm.__aenter__ = AsyncMock(return_value=tx)
+    tx_cm.__aexit__ = AsyncMock(return_value=False)
+    prisma_client: Final = MagicMock()
+    prisma_client.tx = MagicMock(return_value=tx_cm)
+    prisma_client.db.litellm_teamtable.update = AsyncMock()
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-1",
+        budget_id="budget-1",
+        models=[],
+        created_by="admin",
+        updated_by="admin",
+        litellm_budget_table=LiteLLM_BudgetTable(tpm_limit=1000),
+    )
+    request_data: Final = UpdateTeamRequest(
+        team_id="team-1", tpm_limit=690, metadata={"tpm_limit_type": "guaranteed_throughput"}
+    )
+
+    with pytest.raises(HTTPException, match=r"Allocated TPM limit=400 .* greater than organization TPM limit=1000"):
+        await _write_team_update(
+            prisma_client,
+            "team-1",
+            {"tpm_limit": 690},
+            None,
+            None,
+            _OrgAllocation(org_table=org_table, data=request_data),
+        )
+
+    tx.litellm_teamtable.update.assert_not_awaited()
+    prisma_client.db.litellm_teamtable.update.assert_not_awaited()
+    lock_sql, lock_key = tx.query_raw.await_args.args
+    assert "pg_advisory_xact_lock" in lock_sql and lock_key == "org-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_data", "should_allow"),
+    [
+        (UpdateTeamRequest(team_id="team-1", tpm_limit=700, metadata={"tpm_limit_type": "guaranteed_throughput"}), True),
+        (UpdateTeamRequest(team_id="team-1", tpm_limit=701, metadata={"tpm_limit_type": "guaranteed_throughput"}), False),
+        (NewTeamRequest(team_id="team-3", tpm_limit=101, metadata={"tpm_limit_type": "guaranteed_throughput"}), False),
+    ],
+    ids=["update fills what the other team leaves", "update takes more than is left", "new team counts every team"],
+)
+async def test_org_throughput_check_counts_the_updated_team_once(
+    request_data: NewTeamRequest | UpdateTeamRequest, should_allow: bool
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_teamtable.find_many = AsyncMock(
+        return_value=[
+            LiteLLM_TeamTable(team_id="team-1", organization_id="org-1", tpm_limit=600),
+            LiteLLM_TeamTable(team_id="team-2", organization_id="org-1", tpm_limit=300),
+        ]
+    )
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-1",
+        budget_id="budget-1",
+        models=[],
+        created_by="admin",
+        updated_by="admin",
+        litellm_budget_table=LiteLLM_BudgetTable(tpm_limit=1000),
+    )
+
+    with nullcontext() if should_allow else pytest.raises(HTTPException, match="greater than organization TPM limit"):
+        await _check_org_team_limits(org_table=org_table, data=request_data, prisma_client=prisma_client)

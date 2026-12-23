@@ -8,7 +8,7 @@ use futures_util::{TryStreamExt, stream::BoxStream};
 
 use crate::{
     machine::{CallMachine, ChannelInterceptors, HostServices, MachineFault, StreamSender},
-    protocol::{DetachedDrain, Protocol},
+    protocol::{DetachedDrain, Offered, Protocol},
 };
 
 static DETACHED_DRAINS: AtomicUsize = AtomicUsize::new(0);
@@ -68,6 +68,7 @@ pub enum HostedCompletion<Response> {
     Complete(Response),
     StreamEnded,
     Detached,
+    HandedOver,
 }
 
 impl<Response> From<Response> for HostedCompletion<Response> {
@@ -107,7 +108,11 @@ where
         Box::pin(async move {
             match execute(request, host.services, host.interceptors, host.observers).await? {
                 CallOutput::Complete(response) => Ok(HostedCompletion::Complete(response)),
-                CallOutput::Stream { head, mut chunks } => {
+                CallOutput::Stream { head, chunks } => {
+                    let (head, mut chunks) = match host.stream.offer(head, chunks).await? {
+                        Offered::Taken => return Ok(HostedCompletion::HandedOver),
+                        Offered::Declined(head, chunks) => (head, chunks),
+                    };
                     let drain = P::detached_drain(&head);
                     if host.stream.open_stream(head).await?.is_break() {
                         return Ok(HostedCompletion::Detached);

@@ -215,7 +215,7 @@ async fn a_settled_op_waits_for_someone_else_to_flush_and_sends_nothing_itself(
     let counter = tokio::spawn(
         batch
             .add(commands::incr_by_float("counter", Amount::Int(4), MINUTE))
-            .settled(),
+            .await_reply(),
     );
 
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -244,7 +244,10 @@ async fn a_settled_op_whose_flush_was_cancelled_resolves_as_transport() {
     server.thaw().await.unwrap();
 
     assert!(cancelled.is_err());
-    assert!(matches!(counter.settled().await, Err(Error::Transport(_))));
+    assert!(matches!(
+        counter.await_reply().await,
+        Err(Error::Transport(_))
+    ));
 }
 
 #[rstest]

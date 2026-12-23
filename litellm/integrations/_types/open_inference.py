@@ -430,3 +430,5 @@ class ErrorAttributes:
     The LLM provider where the error occurred (e.g., 'openai', 'anthropic', 'azure').
     Corresponds to StandardLoggingPayloadErrorInformation.llm_provider
     """
+
+    ERROR_PROVIDER_SPECIFIC_FIELDS = "error.provider_specific_fields"
