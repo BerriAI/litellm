@@ -10,7 +10,7 @@ import { Team } from "@/components/key_team_helpers/key_list";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { fetchTeams } from "@/app/(dashboard)/networking";
 import { createQueryKeys } from "@/app/(dashboard)/hooks/common/queryKeysFactory";
-import { apiClient, teamInfoCall } from "@/components/networking";
+import { apiClient, teamInfoCall, teamListCall as legacyTeamListCall } from "@/components/networking";
 import type { components } from "@/lib/http/schema";
 import { getProxyBaseUrl, getGlobalLitellmHeaderName, deriveErrorMessage, handleError } from "@/components/networking";
 import { teamListScopeUserId } from "@/utils/roles";
@@ -128,6 +128,15 @@ export const useTeams = (queryOptions: { enabled?: boolean } = {}): UseQueryResu
     enabled: Boolean(accessToken) && queryOptions.enabled !== false,
   };
   return useQuery<Team[]>(teamsQueryOptions);
+};
+
+export const useMyTeams = (queryOptions: { enabled?: boolean } = {}): UseQueryResult<Team[]> => {
+  const { accessToken, userId } = useAuthorized();
+  return useQuery<Team[]>({
+    queryKey: teamKeys.list({ filters: { scope: "mine", userID: userId ?? "" } }),
+    queryFn: async () => await legacyTeamListCall(accessToken!, null, userId),
+    enabled: Boolean(accessToken && userId) && queryOptions.enabled !== false,
+  });
 };
 
 const ALL_TEAMS_PAGE_SIZE = 100;

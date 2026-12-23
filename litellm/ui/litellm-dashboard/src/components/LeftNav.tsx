@@ -1,7 +1,7 @@
 import { SidebarBrand } from "@/components/shared/SidebarBrand";
 import { GatewayLensNavigation } from "@/components/lens/GatewayLensNavigation";
 import { canViewProjectsPage, projectReaderRoles } from "@/app/(dashboard)/hooks/projects/projectAccess";
-import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
+import { useMyTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { useLogout } from "@/app/(dashboard)/hooks/useLogout";
@@ -631,7 +631,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
   const labelOf = (item: MenuItem) =>
     typeof item.label === "string" || item.label == null ? term(labelText(item)) : item.label;
   const isOrgAdmin = useIsOrgAdmin();
-  const { data: teams } = useTeams({ enabled: !controlPlane || controlPlane.selected !== null });
+  const { data: teams } = useMyTeams({ enabled: !controlPlane || controlPlane.selected !== null });
   const logout = useLogout(accessToken);
   const { state, isMobile, setOpen, setOpenMobile } = useSidebar();
   const collapsed = state === "collapsed" && !isMobile;
