@@ -466,16 +466,14 @@ def _upsert_params(
     )
 
 
-def _upsert(
-    transaction: WindowSpendTransaction, seed_base: float, now: datetime
-) -> tuple[LiteralString, tuple[object, ...]]:
-    """The statement and its values. A worker that left ``off`` lets the statement pick the table from the stored
-    state, so the choice is made in the flush transaction."""
+def _upsert(transaction: WindowSpendTransaction, seed_base: float, now: datetime, applied: bool) -> tuple[object, ...]:
+    """The values of the statement that suits what this worker follows. One that left ``off`` uses the statement
+    that picks the table from the stored state, so the choice is made in the flush transaction."""
     params: Final = _upsert_params(transaction, seed_base, now)
-    if not windows_may_be_applied():
-        return _UPSERT_WINDOW_SPEND_SQL, params
+    if not applied:
+        return params
     reset_at: Final = transaction.get("reset_at")
-    return ADD_WINDOW_SPEND_SQL, (
+    return (
         *params[:3],
         params[3].replace(tzinfo=params[3].tzinfo or timezone.utc).isoformat(),
         *params[4:6],
@@ -575,16 +573,13 @@ async def commit_window_spend_updates(
         )
 
 
-def _returning(statement: LiteralString) -> LiteralString:
-    return statement + " RETURNING entity_type, entity_id, window_duration, window_start, spend"
-
-
 async def _write_windows(
     database: _UpsertTransaction,
     items: tuple[tuple[WindowSpendTransaction, float], ...],
     now: datetime,
     capture: bool,
 ) -> tuple[CommittedWindowSpend, ...]:
+    applied: Final = windows_may_be_applied()
     if capture:
         return tuple(
             chain.from_iterable(
@@ -592,22 +587,23 @@ async def _write_windows(
                     _with_charged_reset(
                         _COMMITTED_WINDOWS.validate_python(
                             await database.query_raw(
-                                _returning(upsert[0]),
-                                *upsert[1],
+                                (ADD_WINDOW_SPEND_SQL if applied else _UPSERT_WINDOW_SPEND_SQL)
+                                + " RETURNING entity_type, entity_id, window_duration, window_start, spend",
+                                *_upsert(transaction, seed_base, now, applied),
                             )
                         ),
                         transaction,
                     )
-                    for transaction, upsert in [
-                        (transaction, _upsert(transaction, seed_base, now)) for transaction, seed_base in items
-                    ]
+                    for transaction, seed_base in items
                 ]
             )
         )
     async with database.batch_() as batcher:
         for transaction, seed_base in items:
-            statement, params = _upsert(transaction, seed_base, now)
-            batcher.execute_raw(statement, *params)
+            batcher.execute_raw(
+                ADD_WINDOW_SPEND_SQL if applied else _UPSERT_WINDOW_SPEND_SQL,
+                *_upsert(transaction, seed_base, now, applied),
+            )
     return ()
 
 

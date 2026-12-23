@@ -60,6 +60,14 @@ from litellm.proxy._types import (
     ToolDiscoveryQueueItem,
 )
 from litellm.proxy.applied_budgets.entities import (
+    APP,
+    APP_CUSTOMER_MEMBER,
+    APP_CUSTOMER_ORG,
+    APP_GROUP,
+    APP_GROUP_CUSTOMER_ORG,
+    CUSTOMER_MEMBER,
+    CUSTOMER_ORG,
+    CUSTOMER_TEAM,
     KEY,
     MODEL_ACCESS_GROUP,
     ORGANIZATION,
@@ -487,6 +495,23 @@ class _CustomerHierarchyLevel:
     id_column: str
     customer_column: str | None = None
 
+    @property
+    def applied(self) -> EntitySpec:
+        return _CUSTOMER_SPEND_SPECS[self.table]
+
+
+_CUSTOMER_SPEND_SPECS: Final[Mapping[str, EntitySpec]] = MappingProxyType(
+    {
+        "LiteLLM_CustomerOrganizationTable": CUSTOMER_ORG,
+        "LiteLLM_CustomerTeamTable": CUSTOMER_TEAM,
+        "LiteLLM_CustomerMemberTable": CUSTOMER_MEMBER,
+        "LiteLLM_AppGroupTable": APP_GROUP,
+        "LiteLLM_AppGroupCustomerOrgTable": APP_GROUP_CUSTOMER_ORG,
+        "LiteLLM_AppTable": APP,
+        "LiteLLM_AppCustomerOrgTable": APP_CUSTOMER_ORG,
+        "LiteLLM_AppCustomerMemberTable": APP_CUSTOMER_MEMBER,
+    }
+)
 
 _CUSTOMER_HIERARCHY_LEVELS: Final = (
     # Customer deletes lock the hierarchy before cascading to app and app-group associations.
@@ -3202,7 +3227,16 @@ class DBSpendUpdateWriter:
                 _spend_update_tx(prisma_client, level.table, outer_transaction=outer_transaction) as tx,
                 tx.batch_() as batcher,
             ):
-                for entity_id, response_cost in sorted(transactions.items()):
+                if flush_decides_destination():
+                    add_linked_spend(
+                        batcher,
+                        level.applied,
+                        [
+                            (tuple(_customer_spend_where(level, entity_id).values()), cost)
+                            for entity_id, cost in transactions.items()
+                        ],
+                    )
+                for entity_id, response_cost in () if flush_decides_destination() else sorted(transactions.items()):
                     level.batch_table(batcher).update_many(
                         where=_customer_spend_where(level, entity_id),
                         data={"spend": {"increment": response_cost}},

@@ -165,13 +165,22 @@ def _own_or_linked(spec: EntitySpec, limits: OwnOrLinked) -> tuple[LiteralString
     )
 
 
+def _link(limits: LinkedBudget) -> LiteralString:
+    if limits.override is None or limits.override_expires_at is None:
+        return f"e.{limits.column}"
+    return (
+        f"CASE WHEN e.{limits.override} IS NOT NULL AND (e.{limits.override_expires_at} IS NULL"
+        f" OR e.{limits.override_expires_at} > {_NOW}) THEN e.{limits.override} ELSE e.{limits.column} END"
+    )
+
+
 def _limit_steps(spec: EntitySpec) -> tuple[LiteralString, LiteralString, LiteralString]:
     """The rows read, the applied budgets written, and the applied budgets removed, for the kind of limits a type
     has."""
     if isinstance(spec.limits, OwnOrLinked):
         return _own_or_linked(spec, spec.limits)
     if isinstance(spec.limits, LinkedBudget):
-        return _entities(spec, f"e.{spec.limits.column} AS linked_budget_id"), _linked_steps(spec), _LINKED_REMOVED
+        return _entities(spec, f"{_link(spec.limits)} AS linked_budget_id"), _linked_steps(spec), _LINKED_REMOVED
     return _own_limits(spec, spec.limits)
 
 
@@ -193,13 +202,22 @@ def return_due_spend(spec: EntitySpec) -> LiteralString:
     """Puts the period spend of entities whose shared budget is due back on their rows, so the reset that follows
     closes the period there with the rules it already has. A cost that lands after this starts the next period."""
     kind: Final = spec.entity_type
+    template: Final = spec.limits.column if isinstance(spec.limits, LinkedBudget) and spec.limits.override else None
+    due: Final[LiteralString] = "b.budget_reset_at <= $1::timestamp" + (
+        f""" OR EXISTS (
+            SELECT 1 FROM {spec.table} AS e JOIN "LiteLLM_BudgetTable" AS clock ON clock.budget_id = e.{template}
+            WHERE {_is_entity(spec, "e", "a.entity_id")} AND clock.budget_reset_at <= $1::timestamp
+        )"""
+        if template is not None
+        else ""
+    )
     return f"""
 WITH due AS (
     SELECT a.id, a.entity_id, a.spend
     FROM "LiteLLM_AppliedBudget" AS a
     JOIN "LiteLLM_BudgetTable" AS b ON b.budget_id = a.budget_id
     WHERE a.entity_type = '{kind}' AND a.id = 'legacy-link:{kind}:' || a.entity_id AND a.spend <> 0
-        AND b.budget_reset_at <= $1::timestamp
+        AND ({due})
     ORDER BY a.id
     FOR UPDATE OF a
 ), returned AS (

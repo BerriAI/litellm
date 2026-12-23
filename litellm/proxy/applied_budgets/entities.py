@@ -17,6 +17,14 @@ EntityType: TypeAlias = Literal[
     "model_access_group",
     "end_user",
     "agent",
+    "customer_org",
+    "customer_team",
+    "customer_member",
+    "app",
+    "app_customer_org",
+    "app_customer_member",
+    "app_group",
+    "app_group_customer_org",
 ]
 
 MOVE_KEY_BUDGETS_SQL: Final[LiteralString] = """
@@ -58,9 +66,13 @@ class OwnLimits:
 
 @dataclass(frozen=True, slots=True)
 class LinkedBudget:
-    """The entity row points at a shared budget rule, which the applied budget points at too."""
+    """The entity row points at a shared budget rule, which the applied budget points at too. A row with an
+    ``override`` column points at that rule instead until ``override_expires_at`` passes, so a raised limit is the
+    only one checked while it lasts, and the spend stays on the one applied budget when the link moves."""
 
     column: LiteralString
+    override: LiteralString | None = None
+    override_expires_at: LiteralString | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +274,81 @@ AGENT: Final = EntitySpec(
 
 # The entity types the job carries, in the order it carries them. A type joins once its load, edit, spend, and
 # reset paths all follow the stored state.
+CUSTOMER_ORG: Final = EntitySpec(
+    entity_type="customer_org",
+    table='"LiteLLM_CustomerOrganizationTable"',
+    keys=("customer_org_id",),
+    entity_id="{a}.customer_org_id",
+    limits=LinkedBudget("budget_id"),
+    has_total_spend=False,
+)
+
+CUSTOMER_TEAM: Final = EntitySpec(
+    entity_type="customer_team",
+    table='"LiteLLM_CustomerTeamTable"',
+    keys=("customer_team_id",),
+    entity_id="{a}.customer_team_id",
+    limits=LinkedBudget("budget_id", override="budget_override_id", override_expires_at="budget_override_expires_at"),
+    has_total_spend=False,
+)
+
+CUSTOMER_MEMBER: Final = EntitySpec(
+    entity_type="customer_member",
+    table='"LiteLLM_CustomerMemberTable"',
+    keys=("customer_member_id",),
+    entity_id="{a}.customer_member_id",
+    limits=LinkedBudget("budget_id", override="budget_override_id", override_expires_at="budget_override_expires_at"),
+    has_total_spend=False,
+)
+
+APP: Final = EntitySpec(
+    entity_type="app",
+    table='"LiteLLM_AppTable"',
+    keys=("app_id",),
+    entity_id="{a}.app_id",
+    limits=LinkedBudget("budget_id"),
+    has_total_spend=False,
+)
+
+APP_CUSTOMER_ORG: Final = EntitySpec(
+    entity_type="app_customer_org",
+    table='"LiteLLM_AppCustomerOrgTable"',
+    keys=("app_id", "customer_org_id"),
+    entity_id="length({a}.app_id) || ':' || {a}.app_id || ':' || {a}.customer_org_id",
+    limits=LinkedBudget("budget_id", override="budget_override_id", override_expires_at="budget_override_expires_at"),
+    has_total_spend=False,
+    compound=("app_id", "customer_org_id"),
+)
+
+APP_CUSTOMER_MEMBER: Final = EntitySpec(
+    entity_type="app_customer_member",
+    table='"LiteLLM_AppCustomerMemberTable"',
+    keys=("app_id", "customer_member_id"),
+    entity_id="length({a}.app_id) || ':' || {a}.app_id || ':' || {a}.customer_member_id",
+    limits=LinkedBudget("budget_id", override="budget_override_id", override_expires_at="budget_override_expires_at"),
+    has_total_spend=False,
+    compound=("app_id", "customer_member_id"),
+)
+
+APP_GROUP: Final = EntitySpec(
+    entity_type="app_group",
+    table='"LiteLLM_AppGroupTable"',
+    keys=("app_group_id",),
+    entity_id="{a}.app_group_id",
+    limits=LinkedBudget("budget_id"),
+    has_total_spend=False,
+)
+
+APP_GROUP_CUSTOMER_ORG: Final = EntitySpec(
+    entity_type="app_group_customer_org",
+    table='"LiteLLM_AppGroupCustomerOrgTable"',
+    keys=("app_group_id", "customer_org_id"),
+    entity_id="length({a}.app_group_id) || ':' || {a}.app_group_id || ':' || {a}.customer_org_id",
+    limits=LinkedBudget("budget_id"),
+    has_total_spend=False,
+    compound=("app_group_id", "customer_org_id"),
+)
+
 MIGRATED: Final[tuple[EntitySpec, ...]] = (
     KEY,
     USER,
@@ -274,6 +361,14 @@ MIGRATED: Final[tuple[EntitySpec, ...]] = (
     MODEL_ACCESS_GROUP,
     END_USER,
     AGENT,
+    CUSTOMER_ORG,
+    CUSTOMER_TEAM,
+    CUSTOMER_MEMBER,
+    APP,
+    APP_CUSTOMER_ORG,
+    APP_CUSTOMER_MEMBER,
+    APP_GROUP,
+    APP_GROUP_CUSTOMER_ORG,
 )
 LINKED: Final[tuple[EntitySpec, ...]] = tuple(
     spec for spec in MIGRATED if isinstance(spec.limits, (LinkedBudget, OwnOrLinked))

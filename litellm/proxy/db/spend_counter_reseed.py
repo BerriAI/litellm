@@ -31,6 +31,7 @@ from litellm.proxy._types import Litellm_EntityType
 from litellm.proxy.applied_budgets.entities import (
     END_USER,
     KEY,
+    MIGRATED,
     ORGANIZATION,
     PROJECT,
     TEAM,
@@ -143,6 +144,9 @@ def _applied_counter(counter_key: str) -> tuple[EntitySpec, tuple[str, ...], str
     )
 
 
+_CUSTOMER_SPECS: Final[Mapping[str, EntitySpec]] = MappingProxyType(
+    {spec.entity_type: spec for spec in MIGRATED if spec.entity_type.startswith(("customer_", "app"))}
+)
 _CUSTOMER_OVERRIDE_INCLUDE: Final = MappingProxyType({"budget": True, "budget_override": True})
 _CUSTOMER_COUNTER: Final = re.compile(
     r"spend:(customer_org|customer_team|customer_member|app|app_customer_org|app_customer_member|app_group|app_group_customer_org):(.+):"
@@ -257,7 +261,26 @@ class SpendCounterReseed:
         customer: Final = _CUSTOMER_COUNTER.fullmatch(counter_key)
         if customer is not None and not _customer_counter_period_matches(row, customer.group(3)):
             return None
+        if customer is not None and flush_decides_destination():
+            return await SpendCounterReseed._customer_spend_on_both_sides(
+                prisma_client, (customer.group(1), customer.group(2))
+            )
         return float(getattr(row, "spend", 0.0) or 0.0)
+
+    @staticmethod
+    async def _customer_spend_on_both_sides(prisma_client: "PrismaClient", counter: tuple[str, str]) -> float | None:
+        family, entity_id = counter
+        spec: Final = _CUSTOMER_SPECS[family]
+        first, _, second = entity_id.partition(":")
+        keys: Final = (entity_id,) if spec.compound is None else (first, second)
+        try:
+            both_sides: Final = await bounded_db_lookup(
+                entity_period_spend(prisma_client.db, spec, (keys,)), name="spend_counter"
+            )
+        except Exception:  # noqa: BLE001  # a failed read falls back to the caller's source, like the row read
+            verbose_proxy_logger.exception("SpendCounterReseed.from_db: failed for %s %s", family, entity_id)
+            return None
+        return both_sides.get(entity_id if spec.compound is None else compound_entity_id(first, second))
 
     @staticmethod
     async def _group_counter_row(prisma_client: "PrismaClient", family: str, entity_id: str) -> object | None:

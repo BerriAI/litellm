@@ -14,8 +14,12 @@ from typing_extensions import LiteralString
 
 from litellm.proxy.applied_budgets.entities import (
     AGENT,
+    APP_CUSTOMER_ORG,
+    CUSTOMER_MEMBER,
+    CUSTOMER_ORG,
     END_USER,
     KEY,
+    MIGRATED,
     MODEL_ACCESS_GROUP,
     MOVE_KEY_BUDGETS_SQL,
     ORGANIZATION,
@@ -52,8 +56,8 @@ from litellm.proxy.applied_budgets.statements import (
     return_due_spend,
     return_spend,
 )
-from litellm.proxy.applied_budgets.windows import ADD_WINDOW_SPEND_SQL, APPLIED_WINDOW_SPEND_SQL
 from litellm.proxy.applied_budgets.store import follow_state, load_state, reported_state, save_state
+from litellm.proxy.applied_budgets.windows import ADD_WINDOW_SPEND_SQL, APPLIED_WINDOW_SPEND_SQL
 from litellm.repositories.unit_of_work import UserSpendResetWrites
 
 OWN_BUDGET: Final = """
@@ -431,7 +435,8 @@ async def _worker_reports(database: Database, worker_id: str, report: str | None
 
 async def _run_phase(database: Database) -> None:
     await _worker_reports(database, "job-worker", reported_state(await load_state(database)))
-    assert await run_migration(database) == "phase_done"
+    results: Final = [await run_migration(database) for _ in MIGRATED]
+    assert next(result for result in results if result != "moved") == "phase_done"
 
 
 async def test_the_full_cycle_keeps_every_cost_exactly_once(database: Database) -> None:
@@ -1158,4 +1163,91 @@ async def test_a_budget_window_keeps_every_cost_once_through_the_full_cycle(data
         [{"spend": 3.0}],
         [{"side": "legacy", "duration": "1d", "spend": 3.5}, {"side": "legacy", "duration": "7d", "spend": 0.0}],
         [{"side": "applied", "duration": "1d", "spend": 0.25}, {"side": "applied", "duration": "7d", "spend": 0.0}],
+    )
+
+
+CUSTOMER_MONEY: Final[LiteralString] = """
+SELECT 'member' AS row, m.spend AS legacy, a.spend AS applied, a.budget_id
+FROM "LiteLLM_CustomerMemberTable" AS m
+LEFT JOIN "LiteLLM_AppliedBudget" AS a ON a.entity_type = 'customer_member' AND a.entity_id = m.customer_member_id
+UNION ALL
+SELECT 'app org', o.spend, a.spend, a.budget_id
+FROM "LiteLLM_AppCustomerOrgTable" AS o
+LEFT JOIN "LiteLLM_AppliedBudget" AS a
+    ON a.entity_type = 'app_customer_org' AND a.entity_id = '5:app-1:org-1'
+UNION ALL
+SELECT 'org', o.spend, a.spend, a.budget_id
+FROM "LiteLLM_CustomerOrganizationTable" AS o
+LEFT JOIN "LiteLLM_AppliedBudget" AS a ON a.entity_type = 'customer_org' AND a.entity_id = o.customer_org_id
+ORDER BY 1
+"""
+
+
+async def _charge_customers(database: Database, cost: float) -> None:
+    flush: Final = Flush(database, [])
+    add_linked_spend(flush, CUSTOMER_MEMBER, [(("member-1",), cost)])
+    add_linked_spend(flush, APP_CUSTOMER_ORG, [(("app-1", "org-1"), cost)])
+    add_linked_spend(flush, CUSTOMER_ORG, [(("org-1",), cost)])
+    for statement in flush.waiting:
+        _ = await statement
+
+
+async def test_customer_and_app_rows_charge_one_applied_budget_that_follows_an_override_while_it_lasts(
+    database: Database,
+) -> None:
+    _ = await database.connection.execute('DELETE FROM "LiteLLM_ProxyWorkerHeartbeat"')
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, created_by, updated_by, updated_at)
+           VALUES ('base', 10, 't', 't', NOW()), ('raised', 50, 't', 't', NOW())"""
+    )
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_CustomerOrganizationTable" (customer_org_id, spend, created_by, updated_by)
+           VALUES ('org-1', 2, 't', 't')"""
+    )
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_CustomerMemberTable"
+               (customer_member_id, parent_org_id, spend, budget_id, budget_override_id, budget_override_expires_at,
+                created_by, updated_by)
+           VALUES ('member-1', 'org-1', 3, 'base', 'raised', NOW() + INTERVAL '1 day', 't', 't')"""
+    )
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_AppTable" (app_id, alias, created_by, updated_by) VALUES ('app-1', 'a', 't', 't')"""
+    )
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_AppCustomerOrgTable" (app_id, customer_org_id, spend, budget_id)
+           VALUES ('app-1', 'org-1', 4, 'base')"""
+    )
+
+    await _switch(database, "on")
+    await _run_phase(database)
+    await _run_phase(database)
+    await _charge_customers(database, 0.5)
+    moved: Final = await database.rows(CUSTOMER_MONEY)
+    _ = await database.connection.execute(
+        """UPDATE "LiteLLM_CustomerMemberTable" SET budget_override_expires_at = NOW() - INTERVAL '1 hour'"""
+    )
+    await _charge_customers(database, 0.5)
+    expired: Final = await database.rows(CUSTOMER_MONEY)
+    both_sides: Final = await entity_period_spend(database, APP_CUSTOMER_ORG, [("app-1", "org-1")])
+    await _switch(database, "rolled_back")
+    await _charge_customers(database, 0.5)
+    await _run_phase(database)
+
+    assert (moved, expired, both_sides, await database.rows(CUSTOMER_MONEY)) == (
+        [
+            {"row": "app org", "legacy": 0.0, "applied": 4.5, "budget_id": "base"},
+            {"row": "member", "legacy": 0.0, "applied": 3.5, "budget_id": "raised"},
+            {"row": "org", "legacy": 2.5, "applied": None, "budget_id": None},
+        ],
+        [
+            {"row": "app org", "legacy": 0.0, "applied": 5.0, "budget_id": "base"},
+            {"row": "member", "legacy": 0.0, "applied": 4.0, "budget_id": "base"},
+            {"row": "org", "legacy": 3.0, "applied": None, "budget_id": None},
+        ],
+        {"5:app-1:org-1": 5.0},
+        [
+            {"row": "app org", "legacy": 5.5, "applied": 0.0, "budget_id": "base"},
+            {"row": "member", "legacy": 4.5, "applied": 0.0, "budget_id": "base"},
+            {"row": "org", "legacy": 3.5, "applied": None, "budget_id": None},
+        ],
     )
