@@ -245,14 +245,15 @@ RUN export PYTHONDONTWRITEBYTECODE=1 && \
     chmod -R a+rX /opt/prisma
 
 # An upgrade downloads only the layers whose bytes changed, so the venv ships as three: wheels over 10 MB, which rarely
-# change, the other wheels, and what every release changes. Fixed mtimes keep a rebuilt layer identical when its files are.
+# change, the other wheels, and what every release or build changes. Fixed mtimes, here and on
+# the parent directories in runtime-venv, keep a rebuilt layer identical when its files are.
 FROM builder AS venv-layers
 RUN mkdir -p /layers/release/bin /layers/release/lib/python3.13/site-packages /layers/stable/lib/python3.13/site-packages && \
     cd /app/.venv/lib/python3.13/site-packages && \
-    mv litellm* prisma /layers/release/lib/python3.13/site-packages/ && \
+    mv litellm* prisma ml_dtypes* /layers/release/lib/python3.13/site-packages/ && \
     { [ ! -e /app/.venv/bin/litellm-gateway ] || mv /app/.venv/bin/litellm-gateway /layers/release/bin/; } && \
     du -sk -- * | awk '$1 > 10000 {print $2}' | xargs mv -t /layers/stable/lib/python3.13/site-packages/ && \
-    find /app/.venv /layers/stable /opt/prisma -exec touch -h -d 2000-01-01 {} +
+    find /app/.venv /layers/stable /opt/prisma -exec touch -h -d @946684800 {} +
 
 FROM $LITELLM_BUILD_IMAGE AS liteadmin-builder
 COPY --from=uvbin /uv /usr/local/bin/uv
@@ -262,8 +263,7 @@ ADD --checksum=sha256:4fb1847e28e2be30ba76dac94f02c4903291326516a0f4ba772f6ffb8b
 RUN mkdir /tmp/liteadmin && tar xzf /tmp/liteadmin.tar.gz --strip-components=1 -C /tmp/liteadmin && \
     uv venv /opt/liteadmin --python python3.13 && \
     uv pip install --python /opt/liteadmin/bin/python --require-hashes -r /tmp/liteadmin/requirements.txt && \
-    uv pip install --python /opt/liteadmin/bin/python --no-deps /tmp/liteadmin && \
-    find /opt/liteadmin -exec touch -h -d 2000-01-01 {} +
+    uv pip install --python /opt/liteadmin/bin/python --no-deps /tmp/liteadmin
 
 # Runtime stage
 FROM $LITELLM_RUNTIME_IMAGE AS runtime-os-standard
@@ -318,9 +318,11 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     PRISMA_ENGINES_CHECKSUM_IGNORE_MISSING=1 \
     PRISMA_OFFLINE_MODE=true
 
-RUN mkdir -p /app/.cache /app/litellm/proxy /app/ui/docker-entrypoint.d /var/run/litellm /var/lib/litellm && \
+RUN mkdir -p /app/.cache /app/.venv /app/litellm/proxy /app/ui/docker-entrypoint.d /var/run/litellm /var/lib/litellm && \
+    mkdir -p /opt/liteadmin /opt/prisma && \
     chown -R 65532:0 /app /var/run/litellm /var/lib/litellm && \
-    chmod 0775 /app/.cache /var/run/litellm /var/lib/litellm
+    chmod 0775 /app/.cache /var/run/litellm /var/lib/litellm && \
+    touch -d @946684800 /app /opt
 
 COPY --chown=65532:0 --from=venv-layers /layers/stable /app/.venv
 COPY --chown=65532:0 --from=venv-layers /app/.venv /app/.venv
