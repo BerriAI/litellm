@@ -3461,10 +3461,11 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
     @pytest.mark.parametrize("as_blocks", [True, False])
+    @pytest.mark.parametrize("counter", ["1234567", "12345678"])
     async def test_billing_header_with_a_long_counter_is_kept_first_and_out_of_the_scan(
-        self, counter_field: str, as_blocks: bool
+        self, counter_field: str, as_blocks: bool, counter: str
     ):
-        long_counter_header: Final = f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}=1234567;"
+        long_counter_header: Final = f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={counter};"
         guardrail: Final = MockCompactingGuardrail(
             replacement_messages=[
                 {"role": "system", "content": "short rules"},
@@ -3484,10 +3485,32 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
 
         assert guardrail.inputs is not None
-        assert not any("1234567" in text for text in guardrail.inputs["texts"])
+        assert not any(counter in text for text in guardrail.inputs["texts"])
         assert data["system"] == [
             {"type": "text", "text": long_counter_header},
             {"type": "text", "text": "short rules"},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("counter_field", ["cc_prompt_index", "cc_turn_index"])
+    async def test_billing_header_counter_of_nine_digits_is_scanned(self, counter_field: str):
+        nine_digits: Final = "123456789"
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={nine_digits};"},
+                {"type": "text", "text": "Be concise."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=nine_digits)
+        )
+
+        assert data["system"] == [
+            {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}=[BLOCKED];"},
+            {"type": "text", "text": "Be concise."},
         ]
 
     @pytest.mark.asyncio
