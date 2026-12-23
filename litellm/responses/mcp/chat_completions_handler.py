@@ -241,7 +241,7 @@ async def acompletion_with_mcp(
                 self,
                 stream_wrapper: CustomStreamWrapper,
                 messages: list[object],
-                tool_server_map,
+                tool_server_map: Mapping[str, str],
                 user_api_key_auth: "UserAPIKeyAuth | None",
                 mcp_auth_header: str | None,
                 mcp_server_auth_headers: dict[str, dict[str, str]] | None,
@@ -510,6 +510,7 @@ async def acompletion_with_mcp(
                         LiteLLM_Proxy_MCP_Handler.extract_tool_calls_from_chat_response(response=complete_response),
                         kwargs.get("tool_choice"),
                         gateway,
+                        self.tool_server_map,
                     )
 
                     if self.tool_calls:
@@ -695,6 +696,7 @@ async def acompletion_with_mcp(
         LiteLLM_Proxy_MCP_Handler.extract_tool_calls_from_chat_response(response=initial_response),
         kwargs.get("tool_choice"),
         gateway,
+        tool_server_map,
     )
 
     if not tool_calls:

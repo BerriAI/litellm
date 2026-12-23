@@ -603,6 +603,7 @@ async def aresponses_api_with_mcp(
                 LiteLLM_Proxy_MCP_Handler.extract_tool_calls_from_response(response=response),
                 tool_choice_in_effect,
                 gateway,
+                tool_server_map,
             )
 
             if tool_calls:
