@@ -1326,6 +1326,20 @@ def _holds_defs(nodes: Iterable[object]) -> bool:
     return False
 
 
+def _reaches_any(nodes: Iterable[object], targets: Iterable[object]) -> bool:
+    target_ids: Final = frozenset(map(id, filter(lambda value: isinstance(value, (dict, list)), targets)))
+    pending: Final[list[object]] = list(nodes) if target_ids else []  # mutable-ok: an explicit stack
+    while pending:
+        node = pending.pop()
+        if id(node) in target_ids:
+            return True
+        if isinstance(node, list):
+            pending.extend(cast("list[object]", node))  # cast-ok: a JSON array
+        elif isinstance(node, dict):
+            pending.extend(cast("Mapping[str, object]", node).values())  # cast-ok: a JSON object
+    return False
+
+
 def _alias_resolving(defs: Mapping[str, object], ref: str) -> str | None:
     resolved: Final = _resolve_in_scope((defs,), ref)
     return None if resolved is None or _alias_ref(resolved[1]) is None else resolved[0]
@@ -1381,7 +1395,7 @@ def inlined_defs_bytes_at_least(
         keeps_ref,
         cap,
         estimate_bytes=estimate_bytes,
-        defs_outside_schema=not local_defs,
+        defs_outside_schema=not local_defs and not _reaches_any((schema,), defs.values()),
     )
     return 0 if inlined is None else inlined
 

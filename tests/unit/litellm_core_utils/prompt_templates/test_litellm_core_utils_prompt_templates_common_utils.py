@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_any_messages_to_chat_completion_str_messages_conversion,
     handle_messages_with_content_list_to_str_conversion,
     hoist_images_from_tool_messages,
+    inline_refs_outside_root_defs,
     merge_consecutive_system_messages,
     strip_litellm_internal_message_fields,
     strip_litellm_response_only_fields,
@@ -1623,6 +1624,19 @@ def test_unpack_defs_counts_numbers_as_sent_only_for_a_caller_that_asks(keep_ref
     )
 
     assert unpacked["properties"]["field9"] == {"type": "integer", "enum": list(range(100, 200))}
+
+
+def test_inline_refs_outside_root_defs_accepts_definitions_refs_into_defs_copying_exactly_the_budget() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"tree": {"type": "array", "items": {"$ref": "#/definitions/Branch"}}},
+        "$defs": {"Branch": {"type": "array", "items": {"$ref": "#/definitions/Leaf"}}, "Leaf": {"type": "string"}},
+    }
+    _, copied_bytes = inline_refs_outside_root_defs(copy.deepcopy(schema), 1_000_000)
+
+    inlined, _ = inline_refs_outside_root_defs(schema, copied_bytes)
+
+    assert inlined["properties"] == {"tree": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}}
 
 
 def _levels_doubling_down_to_a_string(depth: int) -> dict[str, object]:
