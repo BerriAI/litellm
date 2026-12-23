@@ -2704,7 +2704,8 @@ async def test_non_string_safety_identifier_is_dropped_from_the_wire_under_drop_
     }
 
 
-_OPENAI_SAFETY_IDENTIFIER_LIMIT: Final = 128  # OpenAI's /v1/decisions answers 400 string_above_max_length past this (checked 2026-12-23)
+# OpenAI's /v1/decisions answers 400 string_above_max_length past this length (checked 2026-12-23)
+_OPENAI_SAFETY_IDENTIFIER_LIMIT: Final = 128
 
 
 @pytest.mark.asyncio
@@ -2748,44 +2749,23 @@ async def test_a_safety_identifier_longer_than_openai_takes_is_dropped_only_unde
     )
 
 
-_GATEWAY_SAFETY_IDENTIFIER_LIMIT: Final = 64  # Vercel AI Gateway safety identifiers docs, updated 2026-11-08: "at most 64 characters"
-_SAFETY_IDENTIFIER_HOPS: Final = (
-    ("litellm_proxy/luna-only", "https://proxy.example/v1/decisions", _OPENAI_SAFETY_IDENTIFIER_LIMIT),
-    (
-        "vercel_ai_gateway/openai/gpt-6-luna-decisions",
-        "https://ai-gateway.vercel.sh/v1/decisions",
-        _GATEWAY_SAFETY_IDENTIFIER_LIMIT,
-    ),
-)
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("model", "url", "limit"), _SAFETY_IDENTIFIER_HOPS, ids=("litellm_proxy", "vercel_ai_gateway"))
 @pytest.mark.parametrize(
     ("extra", "drop_params", "sent"),
     ((0, True, True), (1, True, False), (1, False, True)),
     ids=("at_the_limit", "past_the_limit_under_drop_params", "past_the_limit_strict"),
 )
-async def test_a_safety_identifier_past_the_limit_of_the_service_it_goes_to_is_dropped_only_under_drop_params(
-    model: str,
-    url: str,
-    limit: int,
-    extra: int,
-    drop_params: bool,
-    sent: bool,
-    respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_a_litellm_proxy_hop_drops_a_safety_identifier_past_openais_limit_only_under_drop_params(
+    extra: int, drop_params: bool, sent: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setenv("LITELLM_PROXY_API_BASE", "https://proxy.example/v1")
     monkeypatch.setenv("LITELLM_PROXY_API_KEY", "proxy-key")
-    monkeypatch.delenv("VERCEL_AI_GATEWAY_API_BASE", raising=False)
-    monkeypatch.setenv("VERCEL_AI_GATEWAY_API_KEY", "gateway-key")
-    route: Final = respx_mock.post(url).respond(json=_OPENAI_PREDICATE_RESPONSE)
-    safety_identifier: Final = "u" * (limit + extra)
+    route: Final = respx_mock.post("https://proxy.example/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+    safety_identifier: Final = "u" * (_OPENAI_SAFETY_IDENTIFIER_LIMIT + extra)
 
     await litellm.adecisions(
-        model=model,
+        model="litellm_proxy/luna-only",
         input="review",
         questions=_PREDICATE_QUESTIONS,
         safety_identifier=safety_identifier,
@@ -2796,6 +2776,29 @@ async def test_a_safety_identifier_past_the_limit_of_the_service_it_goes_to_is_d
     assert json.loads(respx_mock.calls[0].request.content).get("safety_identifier") == (
         safety_identifier if sent else None
     )
+
+
+@pytest.mark.asyncio
+async def test_a_vercel_ai_gateway_deployment_gets_a_safety_identifier_of_any_length_under_drop_params(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("VERCEL_AI_GATEWAY_API_BASE", raising=False)
+    monkeypatch.setenv("VERCEL_AI_GATEWAY_API_KEY", "gateway-key")
+    route: Final = respx_mock.post("https://ai-gateway.vercel.sh/v1/decisions").respond(
+        json=_OPENAI_PREDICATE_RESPONSE
+    )
+    # Vercel AI Gateway's /v1/decisions answers 200 for a 172-character safety_identifier (checked 2026-12-23)
+    safety_identifier: Final = "u" * 172
+
+    await litellm.adecisions(
+        model="vercel_ai_gateway/openai/gpt-6-luna-decisions",
+        input="review",
+        questions=_PREDICATE_QUESTIONS,
+        safety_identifier=safety_identifier,
+        drop_params=True,
+    )
+
+    assert json.loads(route.calls.last.request.content)["safety_identifier"] == safety_identifier
 
 
 _MALFORMED_EXTRA_HEADERS: Final[tuple[object, ...]] = ("X-Foo: bar", 7, ["X-Foo: bar"], [["X-Foo", "bar"]])

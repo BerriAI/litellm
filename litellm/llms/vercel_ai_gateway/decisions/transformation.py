@@ -117,7 +117,7 @@ def _gateway_usage(usage: DecisionsIRUsage, metadata: Mapping[str, object]) -> D
 class VercelAIGatewayDecisionsConfig(OpenAIDecisionsConfig):
     """get_llm_provider already resolves the gateway's base and key, so never fall back to OpenAI credentials."""
 
-    safety_identifier_max_length = 64
+    safety_identifier_max_length = None
     inlines_remote_images = True
     supports_prompt_cache = False
     supports_developer_and_system_messages = False
