@@ -7,7 +7,10 @@ SELECT t.team_id,
        t.metadata AS "metadata: RawJson",
        t.max_budget,
        t.soft_budget,
-       t.spend,
+       t.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.entity_type = 'team' AND a.entity_id = t.team_id AND a.budget_id = 'applied-own:team:' || t.team_id
+       ), 0) AS "spend!",
        COALESCE(t.models, '{}') AS "models!",
        t.max_parallel_requests,
        t.tpm_limit,

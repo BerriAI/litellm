@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT tm.user_id,\n       tm.team_id,\n       tm.budget_id,\n       tm.spend,\n       tm.rollover_credit,\n       tm.total_spend,\n       to_jsonb(b) AS \"litellm_budget_table?: Json<Budget>\"\nFROM \"LiteLLM_TeamMembership\" AS tm\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = tm.budget_id\nWHERE tm.user_id = $1 AND tm.team_id = $2\n",
+  "query": "SELECT tm.user_id,\n       tm.team_id,\n       tm.budget_id,\n       tm.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.id = 'legacy-link:team_member:' || length(tm.user_id) || ':' || tm.user_id || ':' || tm.team_id\n       ), 0) AS \"spend!\",\n       tm.rollover_credit,\n       tm.total_spend,\n       to_jsonb(b) AS \"litellm_budget_table?: Json<Budget>\"\nFROM \"LiteLLM_TeamMembership\" AS tm\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = tm.budget_id\nWHERE tm.user_id = $1 AND tm.team_id = $2\n",
   "describe": {
     "columns": [
       {
@@ -38,14 +38,9 @@
       },
       {
         "ordinal": 3,
-        "name": "spend",
+        "name": "spend!",
         "type_info": "Float8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_TeamMembership\"",
-            "name": "spend"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 4,
@@ -86,11 +81,11 @@
       false,
       false,
       true,
-      false,
+      null,
       true,
       false,
       null
     ]
   },
-  "hash": "39011042073cf075591a91e0d069f59685702de216c14dd8fe00930c57837144"
+  "hash": "a933cf077ee668411977b3cb831a08cceddf2743ea8638e87bafe00136de6000"
 }

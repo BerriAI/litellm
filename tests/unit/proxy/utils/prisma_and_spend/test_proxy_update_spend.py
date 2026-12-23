@@ -72,7 +72,7 @@ async def test_update_end_user_spend_upserts_each_end_user(
     assert pinned == {
         "upsert_count": 2,
         "ordered_ids": ["u_a", "u_b"],
-        "first_create_keys": sorted(["user_id", "spend", "blocked"]),
+        "first_create_keys": sorted(["user_id", "spend", "total_spend", "blocked"]),
         "first_create_user_id": "u_a",
         "first_create_spend": 0.5,
     }

@@ -56,7 +56,7 @@ from typing import (
 
 import anyio
 import httpx
-from typing_extensions import Never, ReadOnly, TypedDict, Unpack
+from typing_extensions import LiteralString, Never, ReadOnly, TypedDict, Unpack
 
 from litellm import _custom_logger_compatible_callbacks_literal
 from litellm.constants import (
@@ -98,6 +98,9 @@ from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsPayload,
 )
+from litellm.proxy.applied_budgets.entities import END_USER
+from litellm.proxy.applied_budgets.limits import apply_user_limits, delete_applied_budgets
+from litellm.proxy.applied_budgets.spend import add_linked_spend, flush_decides_destination
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -486,6 +489,15 @@ class _EndUserBatchTable(Protocol):
 class _EndUserSpendBatch(Protocol):
     @property
     def litellm_endusertable(self) -> _EndUserBatchTable: ...
+
+    def execute_raw(self, query: LiteralString, *args: object) -> None: ...
+
+
+_END_USER_ROWS_SQL: Final = """
+INSERT INTO "LiteLLM_EndUserTable" (user_id, blocked)
+SELECT end_user_id, FALSE FROM unnest($1::text[]) AS end_user_id ORDER BY end_user_id
+ON CONFLICT (user_id) DO NOTHING
+"""
 
 
 class _BatchUpdateTable(Protocol):
@@ -8348,6 +8360,7 @@ class PrismaClient:
                             },
                         )
                     raise e
+                _ = await apply_user_limits(self.db, (new_user_row.user_id,))
                 verbose_proxy_logger.info("Data Inserted into User Table")
                 return new_user_row
             elif table_name == "team":
@@ -8496,6 +8509,7 @@ class PrismaClient:
                         "update": {**update_key_values},  # just update user-specified values, if it already exists
                     },
                 )
+                _ = await apply_user_limits(self.db, (user_id,))
                 verbose_proxy_logger.info(
                     "\033[91m" + f"DB User Table - update succeeded {update_user_row}" + "\033[0m"
                 )
@@ -8576,6 +8590,10 @@ class PrismaClient:
                         },
                     )
                 await batcher.commit()
+                user_ids: Final[tuple[str, ...]] = tuple(
+                    map(str, map(attrgetter("user_id"), data_list))  # pyright: ignore[reportUnknownArgumentType]  # data_list is an untyped list
+                )
+                _ = await apply_user_limits(self.db, user_ids)
                 verbose_proxy_logger.info("\033[91m" + "DB User Table Batch update succeeded" + "\033[0m")
             elif (
                 table_name is not None
@@ -8714,6 +8732,7 @@ class PrismaClient:
                 async with self.tx() as transaction:
                     _ = await transaction.query_raw(_LOCK_TEAMS_BY_ID_SQL, team_id_list)
                     _ = await transaction.litellm_teamtable.delete_many(where={"team_id": {"in": team_id_list}})
+                    await delete_applied_budgets(transaction, "team", team_id_list)
                 return {"deleted_teams": team_id_list}
             elif table_name == "key" and team_id_list is not None and isinstance(team_id_list, list):
                 # admin only endpoint -> `/team/delete`
@@ -10446,8 +10465,17 @@ class ProxyUpdateSpend:
                 ):
                     batcher: _EndUserSpendBatch
                     async with transaction.batch_() as batcher:
+                        if flush_decides_destination():
+                            batcher.execute_raw(_END_USER_ROWS_SQL, sorted(end_user_list_transactions))
+                            add_linked_spend(
+                                batcher,
+                                END_USER,
+                                [((end_user_id,), cost) for end_user_id, cost in end_user_list_transactions.items()],
+                            )
                         # Sort by end_user_id for consistent lock ordering across pods to prevent deadlocks.
-                        for end_user_id, response_cost in sorted(end_user_list_transactions.items()):
+                        for end_user_id, response_cost in (
+                            () if flush_decides_destination() else sorted(end_user_list_transactions.items())
+                        ):
                             if litellm.max_end_user_budget is not None:
                                 pass
                             batcher.litellm_endusertable.upsert(
@@ -10456,9 +10484,13 @@ class ProxyUpdateSpend:
                                     "create": {
                                         "user_id": end_user_id,
                                         "spend": response_cost,
+                                        "total_spend": response_cost,
                                         "blocked": False,
                                     },
-                                    "update": {"spend": {"increment": response_cost}},
+                                    "update": {
+                                        "spend": {"increment": response_cost},
+                                        "total_spend": {"increment": response_cost},
+                                    },
                                 },
                             )
 

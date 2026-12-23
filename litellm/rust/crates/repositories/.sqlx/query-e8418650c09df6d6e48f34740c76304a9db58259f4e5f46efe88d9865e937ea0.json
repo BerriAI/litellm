@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT e.user_id,\n       e.alias,\n       e.spend,\n       e.allowed_model_region,\n       e.default_model,\n       COALESCE(e.models, '{}') AS \"models!\",\n       e.budget_id,\n       to_jsonb(b) AS \"litellm_budget_table?: Json<Budget>\",\n       e.object_permission_id,\n       to_jsonb(p) AS \"object_permission?: Json<ObjectPermission>\",\n       e.blocked\nFROM \"LiteLLM_EndUserTable\" AS e\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = e.budget_id\nLEFT JOIN \"LiteLLM_ObjectPermissionTable\" AS p ON p.object_permission_id = e.object_permission_id\nWHERE e.user_id = $1\n",
+  "query": "SELECT e.user_id,\n       e.alias,\n       e.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.id = 'legacy-link:end_user:' || e.user_id\n       ), 0) AS \"spend!\",\n       e.allowed_model_region,\n       e.default_model,\n       COALESCE(e.models, '{}') AS \"models!\",\n       e.budget_id,\n       to_jsonb(b) AS \"litellm_budget_table?: Json<Budget>\",\n       e.object_permission_id,\n       to_jsonb(p) AS \"object_permission?: Json<ObjectPermission>\",\n       e.blocked\nFROM \"LiteLLM_EndUserTable\" AS e\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = e.budget_id\nLEFT JOIN \"LiteLLM_ObjectPermissionTable\" AS p ON p.object_permission_id = e.object_permission_id\nWHERE e.user_id = $1\n",
   "describe": {
     "columns": [
       {
@@ -27,14 +27,9 @@
       },
       {
         "ordinal": 2,
-        "name": "spend",
+        "name": "spend!",
         "type_info": "Float8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_EndUserTable\"",
-            "name": "spend"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 3,
@@ -118,7 +113,7 @@
     "nullable": [
       false,
       true,
-      false,
+      null,
       true,
       true,
       null,
@@ -129,5 +124,5 @@
       false
     ]
   },
-  "hash": "6343afd17b3c19e15e96c15818f5b7ee2cfaa64fe7c35020a6843fef3dd2276f"
+  "hash": "e8418650c09df6d6e48f34740c76304a9db58259f4e5f46efe88d9865e937ea0"
 }

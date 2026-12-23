@@ -2,7 +2,10 @@ SELECT t.tag_name AS "tag_name!",
        t.description,
        COALESCE(t.models, '{}') AS "models!",
        t.model_info AS "model_info: RawJson",
-       t.spend AS "spend!",
+       t.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.id = 'legacy-link:tag:' || t.tag_name
+       ), 0) AS "spend!",
        t.budget_id,
        t.created_at AS "created_at!",
        t.created_by,

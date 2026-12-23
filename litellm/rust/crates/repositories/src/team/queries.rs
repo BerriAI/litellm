@@ -319,7 +319,7 @@ mod tests {
         r#"udget":null,"max_parallel_requests":null,"members":[],"members_with_roles":[],"metadata":{},"mod"#,
         r#"el_id":null,"model_max_budget":{},"model_spend":{},"models":[],"object_permission_id":null,"orga"#,
         r#"nization_id":null,"policies":[],"router_settings":{},"rpm_limit":null,"soft_budget":null,"spend""#,
-        r#":0,"team_alias":null,"team_id":"py-bare","team_member_permissions":[],"tpd_limit":null,"tpm_limi"#,
+        r#":0,"team_alias":null,"team_id":"py-bare","team_member_permissions":[],"total_spend":0,"tpd_limit":null,"tpm_limi"#,
         r#"t":null}"#,
     );
     const PYTHON_DEFAULTS_TEAM: &str = concat!(
@@ -329,7 +329,7 @@ mod tests {
         r#"s":[],"metadata":{},"model_id":null,"model_max_budget":{},"model_spend":{},"models":[],"object_p"#,
         r#"ermission_id":null,"organization_id":"org","policies":[],"router_settings":{},"rpm_limit":10,"so"#,
         r#"ft_budget":null,"spend":0,"team_alias":null,"team_id":"py-defaults","team_member_permissions":[""#,
-        r#"/key/generate"],"tpd_limit":null,"tpm_limit":100}"#,
+        r#"/key/generate"],"total_spend":0,"tpd_limit":null,"tpm_limit":100}"#,
     );
     const PYTHON_ACCESS_GROUPS: &str =
         r#"[["stale", []], ["unrelated", ["other"]], ["wanted", ["py-defaults"]]]"#;

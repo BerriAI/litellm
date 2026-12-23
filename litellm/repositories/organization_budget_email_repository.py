@@ -41,7 +41,12 @@ class ReservedCrossing(BudgetCrossing):
 
 
 _CHARGED: Final = """
-SELECT org.organization_id, org.spend, org.metadata->'max_budget_alert_emails' AS recipients,
+SELECT org.organization_id,
+       org.spend + COALESCE((
+           SELECT applied.spend FROM "LiteLLM_AppliedBudget" applied
+           WHERE applied.id = 'legacy-link:organization:' || org.organization_id
+       ), 0) AS spend,
+       org.metadata->'max_budget_alert_emails' AS recipients,
        budget.max_budget, budget.budget_reset_at
 FROM "LiteLLM_OrganizationTable" org
 JOIN "LiteLLM_BudgetTable" budget ON budget.budget_id = org.budget_id

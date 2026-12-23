@@ -22,7 +22,17 @@ from datetime import datetime, timezone
 from math import isfinite, ulp
 from typing import Final, Literal, Protocol, TypeAlias, runtime_checkable
 
+from typing_extensions import LiteralString
+
 from litellm.repositories.prisma_protocols import BatchTable, PrismaBatch
+
+
+def _applied_budgets_take_spend() -> bool:
+    from litellm.proxy.applied_budgets.spend import (  # noqa: PLC0415  # keeps the proxy out of SDK imports
+        flush_decides_destination,
+    )
+
+    return flush_decides_destination()
 
 
 def _spend_reset_data(budget_reset_at: datetime | None, spend_decrement: float) -> Mapping[str, object]:
@@ -35,6 +45,8 @@ _SPEND_RESET_SET: Final = (
     " THEN 0 ELSE GREATEST(spend - $3::text::double precision, 0) END, budget_reset_at = $2::timestamp,"
     " updated_at = (NOW() AT TIME ZONE 'UTC')"
 )
+# A row written before total_spend existed holds its history only in spend, so a reset raises total_spend first.
+_LIFETIME_SPEND_RESET_SET: Final = _SPEND_RESET_SET + ", total_spend = GREATEST(total_spend, spend)"
 _SPEND_RESET_WHERE: Final = (
     " AND budget_reset_at IS NOT DISTINCT FROM $4::timestamp"
     # IS NOT DISTINCT FROM matches a row with no max_budget, which the tolerance compare cannot (NULL <= x is NULL)
@@ -46,17 +58,56 @@ _KEY_SPEND_RESET_SQL: Final = (
     'UPDATE "LiteLLM_VerificationToken"' + _SPEND_RESET_SET + " WHERE token = $1" + _SPEND_RESET_WHERE
 )
 _USER_SPEND_RESET_SQL: Final = (
-    'UPDATE "LiteLLM_UserTable"' + _SPEND_RESET_SET + " WHERE user_id = $1" + _SPEND_RESET_WHERE
+    'UPDATE "LiteLLM_UserTable"' + _LIFETIME_SPEND_RESET_SET + " WHERE user_id = $1" + _SPEND_RESET_WHERE
 )
 _USER_CREDIT_RESET_SQL: Final = (
     'UPDATE "LiteLLM_UserTable"'
-    + _SPEND_RESET_SET
+    + _LIFETIME_SPEND_RESET_SET
     + ", rollover_credit = CASE WHEN budget_duration IS NOT NULL AND max_budget > 0"
     " AND rollover_max_budget > max_budget AND rollover_max_budget < 'Infinity'::double precision THEN"
     " LEAST(rollover_max_budget - max_budget, GREATEST(0, max_budget"
     " + LEAST(rollover_max_budget - max_budget, GREATEST(0, COALESCE(rollover_credit, 0))) - $9::text::double precision))"
     " ELSE NULL END WHERE user_id = $1" + _SPEND_RESET_WHERE
 )
+
+
+# Runs before the user row's own reset in the same batch. The user row gives up as much of the closed period's spend
+# as it holds and the applied budget gives up the rest, so a cost that lands on either side meanwhile is kept.
+def _applied_spend_reset_sql(kind: LiteralString, table: LiteralString, key: LiteralString) -> LiteralString:
+    return (
+        f'WITH legacy AS (SELECT {key} AS entity_id, spend FROM "{table}" WHERE {key} = $1'
+        " AND $2::timestamp IS NOT NULL"
+        + _SPEND_RESET_WHERE
+        + f""" FOR UPDATE
+), closed AS (
+    SELECT entity_id, $3::text::double precision - LEAST($3::text::double precision, spend) AS spend FROM legacy
+)
+UPDATE "LiteLLM_AppliedBudget" AS a
+SET spend = CASE WHEN ABS(a.spend - closed.spend) <= $5::text::double precision
+    THEN 0 ELSE GREATEST(a.spend - closed.spend, 0) END
+FROM closed
+WHERE a.entity_type = '{kind}' AND a.entity_id = closed.entity_id
+    AND a.budget_id = 'applied-own:{kind}:' || closed.entity_id
+"""
+    )
+
+
+_USER_APPLIED_SPEND_RESET_SQL: Final = _applied_spend_reset_sql("user", "LiteLLM_UserTable", "user_id")
+_TEAM_APPLIED_SPEND_RESET_SQL: Final = _applied_spend_reset_sql("team", "LiteLLM_TeamTable", "team_id")
+_USER_APPLIED_RESET_MIRROR_SQL: Final = """
+UPDATE "LiteLLM_AppliedBudget" AS a
+SET budget_reset_at = u.budget_reset_at, rollover_credit = u.rollover_credit
+FROM "LiteLLM_UserTable" AS u
+WHERE u.user_id = $1 AND a.entity_type = 'user' AND a.entity_id = u.user_id
+    AND a.budget_id = 'applied-own:user:' || u.user_id
+"""
+_TEAM_APPLIED_RESET_MIRROR_SQL: Final = """
+UPDATE "LiteLLM_AppliedBudget" AS a
+SET budget_reset_at = t.budget_reset_at
+FROM "LiteLLM_TeamTable" AS t
+WHERE t.team_id = $1 AND a.entity_type = 'team' AND a.entity_id = t.team_id
+    AND a.budget_id = 'applied-own:team:' || t.team_id
+"""
 _MEMBER_CREDIT_WINDOW_RESET_SQL: Final = """
 WITH budget AS (
     UPDATE "LiteLLM_BudgetTable"
@@ -80,7 +131,7 @@ FROM budget
 WHERE member.budget_id = budget.budget_id
 """
 _TEAM_SPEND_RESET_SQL: Final = (
-    'UPDATE "LiteLLM_TeamTable"' + _SPEND_RESET_SET + " WHERE team_id = $1" + _SPEND_RESET_WHERE
+    'UPDATE "LiteLLM_TeamTable"' + _LIFETIME_SPEND_RESET_SET + " WHERE team_id = $1" + _SPEND_RESET_WHERE
 )
 
 
@@ -174,6 +225,15 @@ class UserSpendResetWrites:
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
     ) -> None:
+        self._queue_applied_spend_reset(
+            user_id,
+            budget_reset_at,
+            spend_decrement,
+            expected_reset_at,
+            spend_after_reset,
+            expected_max_budget,
+            expected_budget_duration,
+        )
         self.batch.execute_raw(
             _USER_CREDIT_RESET_SQL,
             user_id,
@@ -184,6 +244,34 @@ class UserSpendResetWrites:
             *_budget_config_guard(expected_max_budget, expected_budget_duration),
             repr(closed_spend),
         )
+        self._queue_applied_mirror(user_id)
+
+    def _queue_applied_spend_reset(
+        self,
+        user_id: str,
+        budget_reset_at: datetime | None,
+        spend_decrement: float,
+        expected_reset_at: datetime | None,
+        spend_after_reset: float,
+        expected_max_budget: float | None,
+        expected_budget_duration: str | None,
+    ) -> None:
+        if _applied_budgets_take_spend():
+            _ = _queue_guarded_spend_reset(
+                self.batch,
+                _USER_APPLIED_SPEND_RESET_SQL,
+                user_id,
+                budget_reset_at,
+                spend_decrement,
+                expected_reset_at,
+                spend_after_reset,
+                expected_max_budget,
+                expected_budget_duration,
+            )
+
+    def _queue_applied_mirror(self, user_id: str) -> None:
+        if _applied_budgets_take_spend():
+            self.batch.execute_raw(_USER_APPLIED_RESET_MIRROR_SQL, user_id)
 
     def queue_spend_reset(
         self,
@@ -196,6 +284,15 @@ class UserSpendResetWrites:
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
     ) -> None:
+        self._queue_applied_spend_reset(
+            user_id,
+            budget_reset_at,
+            spend_decrement,
+            expected_reset_at,
+            spend_after_reset,
+            expected_max_budget,
+            expected_budget_duration,
+        )
         if _queue_guarded_spend_reset(
             self.batch,
             _USER_SPEND_RESET_SQL,
@@ -207,6 +304,7 @@ class UserSpendResetWrites:
             expected_max_budget,
             expected_budget_duration,
         ):
+            self._queue_applied_mirror(user_id)
             return
         self.table.update_many(
             where={
@@ -216,6 +314,7 @@ class UserSpendResetWrites:
             },
             data=_spend_reset_data(budget_reset_at, spend_decrement),
         )
+        self._queue_applied_mirror(user_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +333,19 @@ class TeamSpendResetWrites:
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
     ) -> None:
+        takes_spend: Final = _applied_budgets_take_spend()
+        if takes_spend:
+            _ = _queue_guarded_spend_reset(
+                self.batch,
+                _TEAM_APPLIED_SPEND_RESET_SQL,
+                team_id,
+                budget_reset_at,
+                spend_decrement,
+                expected_reset_at,
+                spend_after_reset,
+                expected_max_budget,
+                expected_budget_duration,
+            )
         if _queue_guarded_spend_reset(
             self.batch,
             _TEAM_SPEND_RESET_SQL,
@@ -245,6 +357,8 @@ class TeamSpendResetWrites:
             expected_max_budget,
             expected_budget_duration,
         ):
+            if takes_spend:
+                self.batch.execute_raw(_TEAM_APPLIED_RESET_MIRROR_SQL, team_id)
             return
         self.table.update_many(
             where={
@@ -254,6 +368,8 @@ class TeamSpendResetWrites:
             },
             data=_spend_reset_data(budget_reset_at, spend_decrement),
         )
+        if takes_spend:
+            self.batch.execute_raw(_TEAM_APPLIED_RESET_MIRROR_SQL, team_id)
 
 
 @runtime_checkable
@@ -323,6 +439,47 @@ UPDATE "LiteLLM_TeamMembership"
 SET total_spend = spend
 WHERE budget_id = ANY($1::text[]) AND spend > total_spend
 """
+
+
+_ORG_TOTAL_SPEND_REPAIR_SQL: Final = (
+    'UPDATE "LiteLLM_OrganizationTable" SET total_spend = spend '
+    "WHERE budget_id = ANY($1::text[]) AND spend > total_spend"
+)
+_PROJECT_TOTAL_SPEND_REPAIR_SQL: Final = (
+    'UPDATE "LiteLLM_ProjectTable" SET total_spend = spend WHERE budget_id = ANY($1::text[]) AND spend > total_spend'
+)
+_TAG_TOTAL_SPEND_REPAIR_SQL: Final = (
+    'UPDATE "LiteLLM_TagTable" SET total_spend = spend WHERE budget_id = ANY($1::text[]) AND spend > total_spend'
+)
+_ACCESS_GROUP_TOTAL_SPEND_REPAIR_SQL: Final = (
+    'UPDATE "LiteLLM_ModelAccessGroupBudgetTable" SET total_spend = spend '
+    "WHERE budget_id = ANY($1::text[]) AND spend > total_spend"
+)
+_END_USER_TOTAL_SPEND_REPAIR_SQL: Final = (
+    'UPDATE "LiteLLM_EndUserTable" SET total_spend = spend WHERE user_id = ANY($1::text[]) AND spend > total_spend'
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LifetimeSpendWrites:
+    """Raises total_spend to spend for rows about to be reset, on the reset's own batch."""
+
+    batch: PrismaBatch
+
+    def queue_linked_repair(self, budget_ids: Sequence[str]) -> None:
+        self.batch.execute_raw(_ORG_TOTAL_SPEND_REPAIR_SQL, list(budget_ids))
+        self.batch.execute_raw(_PROJECT_TOTAL_SPEND_REPAIR_SQL, list(budget_ids))
+        self.batch.execute_raw(_TAG_TOTAL_SPEND_REPAIR_SQL, list(budget_ids))
+        self.batch.execute_raw(_ACCESS_GROUP_TOTAL_SPEND_REPAIR_SQL, list(budget_ids))
+
+    def queue_end_user_repair(self, user_ids: Sequence[str]) -> None:
+        self.batch.execute_raw(_END_USER_TOTAL_SPEND_REPAIR_SQL, list(user_ids))
+
+
+@dataclass(frozen=True, slots=True)
+class EndUserSpendResetUnitOfWork:
+    resets: WindowedSpendResetWrites
+    lifetime: LifetimeSpendWrites
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,6 +594,7 @@ class BudgetCascadeUnitOfWork:
     """
 
     row_locks: BudgetLinkedRowLocks
+    lifetime: LifetimeSpendWrites
     team_memberships: TeamMembershipSpendResetWrites
     keys: LinkedSpendResetWrites
     organizations: LinkedSpendResetWrites
@@ -465,6 +623,7 @@ async def budget_cascade_unit_of_work(
     batch = new_batch()
     yield BudgetCascadeUnitOfWork(
         row_locks=BudgetLinkedRowLocks(batch=batch),
+        lifetime=LifetimeSpendWrites(batch=batch),
         team_memberships=TeamMembershipSpendResetWrites(
             resets=LinkedSpendResetWrites(table=batch.litellm_teammembership), batch=batch
         ),
@@ -500,9 +659,11 @@ async def customer_spend_reset_unit_of_work(
 @asynccontextmanager
 async def enduser_spend_reset_unit_of_work(
     new_batch: Callable[[], PrismaBatch],
-) -> AsyncGenerator[WindowedSpendResetWrites, None]:
+) -> AsyncGenerator[EndUserSpendResetUnitOfWork, None]:
     """One page of end-user spend resets, committed on its own so a statement
     never grows with the end-user population."""
     batch: Final = new_batch()
-    yield WindowedSpendResetWrites(table=batch.litellm_endusertable)
+    yield EndUserSpendResetUnitOfWork(
+        resets=WindowedSpendResetWrites(table=batch.litellm_endusertable), lifetime=LifetimeSpendWrites(batch=batch)
+    )
     await batch.commit()

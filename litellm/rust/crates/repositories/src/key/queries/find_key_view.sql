@@ -49,7 +49,10 @@ SELECT v.token,
        v.last_rotation_at,
        v.key_rotation_at,
        v.budget_limits AS "budget_limits: RawJson",
-       t.spend AS "team_spend?",
+       t.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.entity_type = 'team' AND a.entity_id = t.team_id AND a.budget_id = 'applied-own:team:' || t.team_id
+       ), 0) AS "team_spend?",
        t.max_budget AS team_max_budget,
        t.soft_budget AS team_soft_budget,
        t.model_max_budget AS "team_model_max_budget?: RawJson",
@@ -69,7 +72,10 @@ SELECT v.token,
          LIMIT 1) AS "team_member?: RawJson",
        t.object_permission_id AS team_object_permission_id,
        p.project_alias AS "project_alias?",
-       tm.spend AS "team_member_spend?",
+       tm.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.id = 'legacy-link:team_member:' || length(tm.user_id) || ':' || tm.user_id || ':' || tm.team_id
+       ), 0) AS "team_member_spend?",
        b_tm.tpm_limit AS team_member_tpm_limit,
        b_tm.rpm_limit AS team_member_rpm_limit,
        m.aliases AS "team_model_aliases?: RawJson",

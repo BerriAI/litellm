@@ -49,6 +49,8 @@ from litellm.proxy._types import (
     LiteLLM_UserTable,
     LiteLLM_VerificationToken,
 )
+from litellm.proxy.applied_budgets.entities import TEAM
+from litellm.proxy.applied_budgets.spend import entity_period_spend, return_spend_of_due_budgets, user_period_spend
 from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions
 from litellm.proxy.common_utils.timezone_utils import (
     BudgetResetSettings,
@@ -1481,9 +1483,10 @@ class ResetBudgetJob:
     async def _commit_enduser_page(self, tiers: Mapping[str, str], cascade: _BudgetCascade) -> None:
         async with (
             db_span("reset_budget_endusers", "LiteLLM_EndUserTable"),
-            enduser_spend_reset_unit_of_work(self._new_batch) as writes,
+            enduser_spend_reset_unit_of_work(self._new_batch) as uow,
         ):
-            _queue_enduser_page_resets(writes, tiers, cascade)
+            uow.lifetime.queue_end_user_repair(tuple(tiers))
+            _queue_enduser_page_resets(uow.resets, tiers, cascade)
 
     async def _commit_budget_cascade(self, cascade: _BudgetCascade) -> None:
         """Zero the gated spend and advance ``budget_reset_at`` in one transaction.
@@ -1507,6 +1510,7 @@ class ResetBudgetJob:
             budget_cascade_unit_of_work(self._new_batch) as uow,
         ):
             uow.row_locks.queue_row_locks(cascade.budget_ids)
+            uow.lifetime.queue_linked_repair(cascade.budget_ids)
             _queue_budget_linked_resets(uow.organizations, cascade, extra=_SPENT_ROWS_WHERE)
             uow.team_memberships.queue_total_spend_repair(cascade.budget_ids)
             _queue_budget_linked_resets(
@@ -1606,6 +1610,7 @@ class ResetBudgetJob:
 
     async def _reset_budget_for_litellm_budget_table_chunk(self) -> _ChunkOutcome:
         start_time: Final = time.time()
+        await return_spend_of_due_budgets(self.prisma_client.db, datetime.now(timezone.utc).replace(tzinfo=None))
         outcome: Final = await self._reset_expired_budget_cascade()
         end_time: Final = time.time()
 
@@ -1913,12 +1918,24 @@ class ResetBudgetJob:
             updated_users: Final[list[_RowReset[_UserResetRow]]] = []
             failed_users: Final[list[Mapping[str, object]]] = []
             if users_to_reset is not None and len(users_to_reset) > 0:
+                reset_user_ids: Final = tuple(
+                    user_id for user in users_to_reset if isinstance(user_id := getattr(user, "user_id", None), str)
+                )
+                period_spend: Final = await self._with_db_retry(
+                    lambda: user_period_spend(self.prisma_client.db, reset_user_ids),
+                    reason="reset_budget_read_users_failure",
+                )
                 for user in users_to_reset:
                     try:
-                        reset_user = (
+                        legacy_user = (
                             LiteLLM_UserTable.model_validate(user.model_dump())
                             if _needs_rollover_row_conversion(user)
                             else user
+                        )
+                        reset_user = (
+                            legacy_user.model_copy(update={"spend": period_spend[user.user_id]})
+                            if user.user_id in period_spend
+                            else legacy_user
                         )
                         pre_reset_spend, expected_reset_at = (
                             float(reset_user.spend or 0.0),
@@ -2042,14 +2059,26 @@ class ResetBudgetJob:
             updated_teams: Final[list[_RowReset[_TeamResetRow]]] = []
             failed_teams: Final[list[Mapping[str, object]]] = []
             if teams_to_reset is not None and len(teams_to_reset) > 0:
+                reset_team_keys: Final = tuple(
+                    (team_id,) for team in teams_to_reset if isinstance(team_id := getattr(team, "team_id", None), str)
+                )
+                team_period_spend: Final = await self._with_db_retry(
+                    lambda: entity_period_spend(self.prisma_client.db, TEAM, reset_team_keys),
+                    reason="reset_budget_read_teams_failure",
+                )
                 for team in teams_to_reset:
                     try:
+                        reset_team = (
+                            team.model_copy(update={"spend": team_period_spend[team.team_id]})
+                            if team.team_id in team_period_spend
+                            else team
+                        )
                         pre_reset_spend, expected_reset_at = (
-                            float(team.spend or 0.0),
-                            team.budget_reset_at,
+                            float(reset_team.spend or 0.0),
+                            reset_team.budget_reset_at,
                         )
                         updated_team = await ResetBudgetJob._reset_budget_for_team(
-                            team=team,
+                            team=reset_team,
                             current_time=now,
                             reset_settings=self.reset_settings,
                         )

@@ -5,7 +5,10 @@ SELECT p.project_id,
        p.budget_id,
        p.metadata AS "metadata: RawJson",
        COALESCE(p.models, '{}') AS "models!",
-       p.spend,
+       p.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.id = 'legacy-link:project:' || p.project_id
+       ), 0) AS "spend!",
        p.model_spend AS "model_spend: RawJson",
        p.model_rpm_limit AS "model_rpm_limit: RawJson",
        p.model_tpm_limit AS "model_tpm_limit: RawJson",

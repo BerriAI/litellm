@@ -139,7 +139,7 @@ class _UserDb(Protocol):
 
 
 class _UserTransaction(_UserDb, Protocol):
-    async def execute_raw(self, query: str) -> int: ...
+    async def execute_raw(self, query: str, *args: object) -> int: ...
 
     async def query_raw(self, query: str, *args: object) -> object: ...
 
@@ -392,9 +392,15 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
                 return existing
             if await _count_billable_users(transaction.litellm_usertable) >= 5:
                 return None
-            return await transaction.litellm_usertable.upsert(
+            created: Final = await transaction.litellm_usertable.upsert(
                 where={"user_id": data["user_id"]}, data={"create": dict(data), "update": {}}
             )
+            from litellm.proxy.applied_budgets.limits import (  # noqa: PLC0415  # keeps the proxy out of SDK imports
+                apply_user_limits,
+            )
+
+            _ = await apply_user_limits(transaction, (created.user_id,))
+            return created
 
     async def create_user(
         self,

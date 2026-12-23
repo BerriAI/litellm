@@ -35,6 +35,8 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy._types import *
+from litellm.proxy.applied_budgets.limits import apply_user_limits
+from litellm.proxy.applied_budgets.spend import flush_decides_destination, user_period_spend
 from litellm.proxy.auth.auth_checks import (
     escape_ilike,
     evict_budget_windows_absent_marker,
@@ -1781,6 +1783,7 @@ async def _write_user_update(
             where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
         )
         if uncapped is not None:
+            _ = await apply_user_limits(prisma_client.db, (user_id,))
             return {"user_id": user_id, "data": uncapped}
     async with prisma_client.tx() as transaction:
         lock_tx: Final = cast("BudgetLimitsTransaction", transaction)  # cast-ok: Prisma implements raw queries
@@ -1797,6 +1800,7 @@ async def _write_user_update(
         row: Final = await user_tx_db(transaction).upsert(
             where={"user_id": user_id}, data={"create": rebased, "update": rebased}
         )
+        _ = await apply_user_limits(transaction, (user_id,))
     return {"user_id": user_id, "data": row}
 
 
@@ -2469,6 +2473,7 @@ async def bulk_user_update(
                         data={"budget_limits": windows_json},
                         atomicity="caller_transaction",
                     )
+                _ = await apply_user_limits(transaction, tuple(user.user_id for user in locked_users))
 
             for start in range(0, len(locked_users), _USER_CACHE_INVALIDATION_BATCH_SIZE):
                 await asyncio.gather(
@@ -2885,13 +2890,22 @@ async def get_users(
         _validate_sort_params(sort_by, sort_order) if sort_by is not None and isinstance(sort_by, str) else None
     )
 
-    from litellm.proxy.management_helpers.user_list_sorting import sorted_user_ids
+    from litellm.proxy.management_helpers.user_list_sorting import ComputedSort, sorted_user_ids
 
-    computed_sort: Final = sort_by in ("status", "key_count")
+    computed_sort_by: Final[ComputedSort | None] = (
+        "status"
+        if sort_by == "status"
+        else "key_count"
+        if sort_by == "key_count"
+        else "spend"
+        if sort_by == "spend" and flush_decides_destination()
+        else None
+    )
+    computed_sort: Final = computed_sort_by is not None
     sorted_ids: Final = (
         await sorted_user_ids(
             prisma_client,
-            sort_by="status" if sort_by == "status" else "key_count",
+            sort_by=computed_sort_by,
             descending=sort_order.lower() == "desc",
             skip=skip,
             take=page_size,
@@ -2903,7 +2917,7 @@ async def get_users(
             organization_ids=organization_ids,
             search=search,
         )
-        if computed_sort
+        if computed_sort_by is not None
         else ()
     )
     page_users: Final = await UserRepository(prisma_client).table.find_many(
@@ -2929,8 +2943,10 @@ async def get_users(
 
     # Prepare response
     user_list: list[LiteLLM_UserTableWithKeyCount] = []
+    period_spend: Final = await user_period_spend(prisma_client.db, [user.user_id for user in users])
     for user in users:
         user_dump = user.model_dump()
+        user_dump["spend"] = period_spend.get(user.user_id, user.spend)
         user_dump["metadata"] = _redact_scim_enterprise_metadata(user_dump.get("metadata"))
         user_list.append(
             LiteLLM_UserTableWithKeyCount.model_validate(

@@ -198,6 +198,7 @@ def _make_team(team_id: str, *, admin_user_ids: List[str]) -> Any:
         created_at=now,
         updated_at=now,
         spend=0.0,
+        total_spend=0.0,
         model_spend="{}",
         model_max_budget="{}",
         admins=[],

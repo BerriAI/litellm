@@ -905,7 +905,7 @@ mod tests {
     );
 
     const PYTHON_CAPPED_MEMBER_BUDGET: &str = concat!(
-        r#"{"allowed_models":["claude"],"budget_duration":null,"budget_limits":null,"#,
+        r#"{"allowed_models":["claude"],"budget_duration":null,"budget_fallbacks":null,"budget_limits":null,"#,
         r#""budget_reset_at":null,"budget_reset_count":0,"cap_policy":null,"#,
         r#""created_by":"default_user_id","max_budget":3,"max_parallel_requests":null,"#,
         r#""model_max_budget":null,"model_rpm_limit":null,"model_tpm_limit":null,"name":null,"#,

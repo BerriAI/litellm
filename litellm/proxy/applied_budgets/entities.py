@@ -1,0 +1,184 @@
+"""How an entity is named on an applied budget: its type, and its table's primary key."""
+
+from dataclasses import dataclass
+from typing import Final, Literal, TypeAlias
+
+from typing_extensions import LiteralString
+
+EntityType: TypeAlias = Literal[
+    "key",
+    "user",
+    "team",
+    "team_member",
+    "organization",
+    "organization_member",
+    "project",
+    "tag",
+    "model_access_group",
+    "end_user",
+    "agent",
+]
+
+MOVE_KEY_BUDGETS_SQL: Final[LiteralString] = """
+UPDATE "LiteLLM_AppliedBudget" SET entity_id = $2 WHERE entity_type = 'key' AND entity_id = $1
+"""
+
+
+def compound_entity_id(first: str, second: str) -> str:
+    """The id of an entity whose primary key has two columns. The length keeps ids that contain a separator
+    apart, and SQL builds the same text with ``length(a) || ':' || a || ':' || b``."""
+    return f"{len(first)}:{first}:{second}"
+
+
+@dataclass(frozen=True, slots=True)
+class OwnLimits:
+    """The entity row holds its own limits, which are copied to a budget rule only that entity uses."""
+
+    rule_columns: tuple[LiteralString, ...]
+    progress_columns: tuple[LiteralString, ...]
+    limited: LiteralString
+
+
+@dataclass(frozen=True, slots=True)
+class LinkedBudget:
+    """The entity row points at a shared budget rule, which the applied budget points at too."""
+
+    column: LiteralString
+
+
+@dataclass(frozen=True, slots=True)
+class EntitySpec:
+    """``entity_id`` and ``limited`` are SQL over the entity row, with ``{a}`` standing for its alias."""
+
+    entity_type: EntityType
+    table: LiteralString
+    keys: tuple[LiteralString, ...]
+    entity_id: LiteralString
+    limits: OwnLimits | LinkedBudget
+    has_total_spend: bool = True
+    total_spend_starts_at_spend: bool = False
+    compound: tuple[LiteralString, LiteralString] | None = None
+
+
+USER: Final = EntitySpec(
+    entity_type="user",
+    table='"LiteLLM_UserTable"',
+    keys=("user_id",),
+    entity_id="{a}.user_id",
+    limits=OwnLimits(
+        rule_columns=(
+            "max_budget",
+            "rollover_max_budget",
+            "budget_duration",
+            "tpm_limit",
+            "rpm_limit",
+            "max_parallel_requests",
+            "model_max_budget",
+        ),
+        progress_columns=("budget_reset_at", "rollover_credit"),
+        limited=(
+            "{a}.max_budget IS NOT NULL OR {a}.budget_duration IS NOT NULL OR {a}.tpm_limit IS NOT NULL"
+            " OR {a}.rpm_limit IS NOT NULL OR {a}.max_parallel_requests IS NOT NULL"
+            " OR COALESCE({a}.model_max_budget, '{{}}') <> '{{}}'"
+        ),
+    ),
+)
+
+TEAM: Final = EntitySpec(
+    entity_type="team",
+    table='"LiteLLM_TeamTable"',
+    keys=("team_id",),
+    entity_id="{a}.team_id",
+    limits=OwnLimits(
+        rule_columns=(
+            "max_budget",
+            "soft_budget",
+            "budget_duration",
+            "tpm_limit",
+            "rpm_limit",
+            "tpd_limit",
+            "max_parallel_requests",
+            "model_max_budget",
+        ),
+        progress_columns=("budget_reset_at",),
+        limited=(
+            "{a}.max_budget IS NOT NULL OR {a}.soft_budget IS NOT NULL OR {a}.budget_duration IS NOT NULL"
+            " OR {a}.tpm_limit IS NOT NULL OR {a}.rpm_limit IS NOT NULL OR {a}.tpd_limit IS NOT NULL"
+            " OR {a}.max_parallel_requests IS NOT NULL OR COALESCE({a}.model_max_budget, '{{}}') <> '{{}}'"
+        ),
+    ),
+)
+
+TAG: Final = EntitySpec(
+    entity_type="tag",
+    table='"LiteLLM_TagTable"',
+    keys=("tag_name",),
+    entity_id="{a}.tag_name",
+    limits=LinkedBudget("budget_id"),
+)
+
+TEAM_MEMBER: Final = EntitySpec(
+    entity_type="team_member",
+    table='"LiteLLM_TeamMembership"',
+    keys=("team_id", "user_id"),
+    entity_id="length({a}.user_id) || ':' || {a}.user_id || ':' || {a}.team_id",
+    limits=LinkedBudget("budget_id"),
+    total_spend_starts_at_spend=True,
+    compound=("user_id", "team_id"),
+)
+
+ORGANIZATION: Final = EntitySpec(
+    entity_type="organization",
+    table='"LiteLLM_OrganizationTable"',
+    keys=("organization_id",),
+    entity_id="{a}.organization_id",
+    limits=LinkedBudget("budget_id"),
+)
+
+ORGANIZATION_MEMBER: Final = EntitySpec(
+    entity_type="organization_member",
+    table='"LiteLLM_OrganizationMembership"',
+    keys=("organization_id", "user_id"),
+    entity_id="length({a}.user_id) || ':' || {a}.user_id || ':' || {a}.organization_id",
+    limits=LinkedBudget("budget_id"),
+    compound=("user_id", "organization_id"),
+)
+
+PROJECT: Final = EntitySpec(
+    entity_type="project",
+    table='"LiteLLM_ProjectTable"',
+    keys=("project_id",),
+    entity_id="{a}.project_id",
+    limits=LinkedBudget("budget_id"),
+)
+
+MODEL_ACCESS_GROUP: Final = EntitySpec(
+    entity_type="model_access_group",
+    table='"LiteLLM_ModelAccessGroupBudgetTable"',
+    keys=("access_group_name",),
+    entity_id="{a}.access_group_name",
+    limits=LinkedBudget("budget_id"),
+)
+
+END_USER: Final = EntitySpec(
+    entity_type="end_user",
+    table='"LiteLLM_EndUserTable"',
+    keys=("user_id",),
+    entity_id="{a}.user_id",
+    limits=LinkedBudget("budget_id"),
+)
+
+# The entity types the job carries, in the order it carries them. A type joins once its load, edit, spend, and
+# reset paths all follow the stored state.
+MIGRATED: Final[tuple[EntitySpec, ...]] = (
+    USER,
+    TEAM,
+    TEAM_MEMBER,
+    ORGANIZATION,
+    ORGANIZATION_MEMBER,
+    PROJECT,
+    TAG,
+    MODEL_ACCESS_GROUP,
+    END_USER,
+)
+LINKED: Final[tuple[EntitySpec, ...]] = tuple(spec for spec in MIGRATED if isinstance(spec.limits, LinkedBudget))

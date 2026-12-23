@@ -42,6 +42,7 @@ model LiteLLM_BudgetTable {
   model_rpm_limit Json?
   budget_duration String?
   budget_limits Json?
+  budget_fallbacks Json?
   cap_policy String?
   budget_reset_at DateTime?
   budget_reset_count Int @default(0)
@@ -381,6 +382,7 @@ model LiteLLM_OrganizationTable {
     metadata  Json  @default("{}")
     models     String[]
     spend      Float    @default(0.0)
+    total_spend Float   @default(0.0)
     model_spend      Json @default("{}")
     object_permission_id String?
     created_at    DateTime               @default(now()) @map("created_at")
@@ -420,6 +422,7 @@ model LiteLLM_TeamTable {
     max_budget Float?
     soft_budget Float?
     spend      Float    @default(0.0)
+    total_spend Float   @default(0.0)
     models     String[]
     max_parallel_requests Int?
     tpm_limit     BigInt?
@@ -461,6 +464,7 @@ model LiteLLM_ProjectTable {
   metadata             Json     @default("{}")
   models               String[]
   spend                Float    @default(0.0)
+  total_spend          Float    @default(0.0)
   model_spend          Json     @default("{}")
   model_rpm_limit      Json     @default("{}")
   model_tpm_limit      Json     @default("{}")
@@ -547,6 +551,7 @@ model LiteLLM_UserTable {
     user_role  String?
 		max_budget Float?
     spend      Float    @default(0.0)
+    total_spend Float   @default(0.0)
     user_email    String?
     models     String[]
     metadata  Json  @default("{}")
@@ -950,6 +955,7 @@ model LiteLLM_EndUserTable {
   user_id String @id
   alias    String? // admin-facing alias
   spend      Float    @default(0.0)
+  total_spend Float   @default(0.0)
   spend_reset_window String?
   allowed_model_region String? // require all user requests to use models in this specific region
   default_model String? // use along with 'allowed_model_region'. if no available model in region, default to this model.
@@ -967,6 +973,7 @@ model LiteLLM_EndUserTable {
 model LiteLLM_ModelAccessGroupBudgetTable {
   access_group_name String @id
   spend Float @default(0.0)
+  total_spend Float @default(0.0)
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable? @relation(fields: [budget_id], references: [budget_id])
   created_at DateTime @default(now()) @map("created_at")
@@ -982,6 +989,7 @@ model LiteLLM_TagTable {
   models String[]
   model_info Json? // maps model_id to model_name
   spend Float @default(0.0)
+  total_spend Float @default(0.0)
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable? @relation(fields: [budget_id], references: [budget_id])
   created_at DateTime @default(now()) @map("created_at")
@@ -1055,6 +1063,36 @@ model LiteLLM_BudgetWindowSpend {
   @@id([entity_type, entity_id, window_duration])
 }
 
+model LiteLLM_AppliedBudget {
+  id                         String    @id @default(uuid())
+  entity_type                String
+  entity_id                  String
+  budget_id                  String
+  spend                      Float     @default(0.0)
+  budget_reset_at            DateTime?
+  temp_budget_increase       Float?
+  temp_budget_expiry         DateTime?
+  rollover_credit            Float?
+  soft_budget_cooldown       Boolean   @default(false)
+  is_out_of_sync_with_legacy Boolean   @default(false)
+  unrecorded_total_spend     Float     @default(0.0)
+  created_at                 DateTime  @default(now())
+  updated_at                 DateTime  @default(now()) @updatedAt
+
+  @@unique([entity_type, entity_id, budget_id])
+  @@index([budget_id])
+  @@index([budget_reset_at])
+}
+
+model LiteLLM_AppliedBudgetMigration {
+  id         String   @id @default("applied_budgets")
+  mode       String   @default("off")
+  phase      String   @default("done")
+  cursor     String?
+  run        Int      @default(0)
+  updated_at DateTime @default(now()) @updatedAt
+}
+
 // View spend, model, api_key per request
 model LiteLLM_ErrorLogs {
   request_id          String   @id @default(uuid())
@@ -1097,6 +1135,7 @@ model LiteLLM_OrganizationMembership {
   organization_id String
   user_role       String?
   spend           Float?    @default(0.0)
+  total_spend     Float     @default(0.0)
   budget_id       String?
   created_at      DateTime?               @default(now()) @map("created_at")
   updated_at      DateTime?               @default(now()) @updatedAt @map("updated_at")
@@ -1484,6 +1523,7 @@ model LiteLLM_ProxyWorkerHeartbeat {
   last_heartbeat_at DateTime @default(now())
   newest_migration              String?
   newest_migration_stable_since DateTime?
+  applied_budgets_state         String?
 }
 
 // Destructive migrations that have run on this database. A destructive migration is a SQL file

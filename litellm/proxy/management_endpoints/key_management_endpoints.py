@@ -80,6 +80,7 @@ from litellm.models.credentials import CredentialItem
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.proxy._types import *
 from litellm.proxy._types import Litellm_EntityType, LiteLLM_VerificationToken, hash_token
+from litellm.proxy.applied_budgets.entities import MOVE_KEY_BUDGETS_SQL
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     _delete_cache_key_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     can_team_access_model,
@@ -7559,6 +7560,7 @@ async def _execute_virtual_key_regeneration(
         )
         if updated_token is None:
             raise HTTPException(status_code=404, detail={"error": "Key not found. It may have just been rotated."})
+        await tx.execute_raw(MOVE_KEY_BUDGETS_SQL, hashed_api_key, new_token_hash)
         await persist_deleted_verification_tokens(
             keys=[
                 key_in_db.model_copy(update={"key_id": aliasless_key_id}) if aliasless_key_id is not None else key_in_db

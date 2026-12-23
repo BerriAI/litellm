@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT g.access_group_name AS \"access_group_name!\",\n       g.spend AS \"spend!\",\n       b.max_budget,\n       b.soft_budget,\n       b.budget_limits AS \"budget_limits?: RawJson\",\n       b.budget_id AS \"budget_id?\"\nFROM \"LiteLLM_ModelAccessGroupBudgetTable\" AS g\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON g.budget_id = b.budget_id\nWHERE g.access_group_name = ANY($1)\n",
+  "query": "SELECT g.access_group_name AS \"access_group_name!\",\n       g.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.id = 'legacy-link:model_access_group:' || g.access_group_name\n       ), 0) AS \"spend!\",\n       b.max_budget,\n       b.soft_budget,\n       b.budget_limits AS \"budget_limits?: RawJson\",\n       b.budget_id AS \"budget_id?\"\nFROM \"LiteLLM_ModelAccessGroupBudgetTable\" AS g\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON g.budget_id = b.budget_id\nWHERE g.access_group_name = ANY($1)\n",
   "describe": {
     "columns": [
       {
@@ -18,12 +18,7 @@
         "ordinal": 1,
         "name": "spend!",
         "type_info": "Float8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_ModelAccessGroupBudgetTable\"",
-            "name": "spend"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 2,
@@ -77,12 +72,12 @@
     },
     "nullable": [
       true,
-      true,
+      null,
       true,
       true,
       true,
       false
     ]
   },
-  "hash": "a966f673a13d37b6e24d2609f0caf776b52e1cbadc65ff15ca36a26382abf98b"
+  "hash": "7f7ff9598c0d6630448522e6843ec3a0800116452b50764a87b6c042bc54ecfb"
 }

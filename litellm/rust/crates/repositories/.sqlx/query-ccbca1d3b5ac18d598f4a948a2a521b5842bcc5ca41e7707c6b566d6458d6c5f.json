@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT p.project_id,\n       p.project_alias,\n       p.description,\n       p.team_id,\n       p.budget_id,\n       p.metadata AS \"metadata: RawJson\",\n       COALESCE(p.models, '{}') AS \"models!\",\n       p.spend,\n       p.model_spend AS \"model_spend: RawJson\",\n       p.model_rpm_limit AS \"model_rpm_limit: RawJson\",\n       p.model_tpm_limit AS \"model_tpm_limit: RawJson\",\n       p.blocked,\n       p.object_permission_id,\n       p.created_at,\n       p.created_by,\n       p.updated_at,\n       p.updated_by,\n       to_jsonb(b) AS \"litellm_budget_table?: Json<Budget>\"\nFROM \"LiteLLM_ProjectTable\" AS p\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = p.budget_id\nWHERE p.project_id = $1\n",
+  "query": "SELECT p.project_id,\n       p.project_alias,\n       p.description,\n       p.team_id,\n       p.budget_id,\n       p.metadata AS \"metadata: RawJson\",\n       COALESCE(p.models, '{}') AS \"models!\",\n       p.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.id = 'legacy-link:project:' || p.project_id\n       ), 0) AS \"spend!\",\n       p.model_spend AS \"model_spend: RawJson\",\n       p.model_rpm_limit AS \"model_rpm_limit: RawJson\",\n       p.model_tpm_limit AS \"model_tpm_limit: RawJson\",\n       p.blocked,\n       p.object_permission_id,\n       p.created_at,\n       p.created_by,\n       p.updated_at,\n       p.updated_by,\n       to_jsonb(b) AS \"litellm_budget_table?: Json<Budget>\"\nFROM \"LiteLLM_ProjectTable\" AS p\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = p.budget_id\nWHERE p.project_id = $1\n",
   "describe": {
     "columns": [
       {
@@ -77,14 +77,9 @@
       },
       {
         "ordinal": 7,
-        "name": "spend",
+        "name": "spend!",
         "type_info": "Float8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_ProjectTable\"",
-            "name": "spend"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 8,
@@ -205,7 +200,7 @@
       true,
       false,
       null,
-      false,
+      null,
       false,
       false,
       false,
@@ -218,5 +213,5 @@
       null
     ]
   },
-  "hash": "20959a65ecc60275c31cc1201e8e78e34a4fcf94b4183150ea3d1635299770ae"
+  "hash": "ccbca1d3b5ac18d598f4a948a2a521b5842bcc5ca41e7707c6b566d6458d6c5f"
 }

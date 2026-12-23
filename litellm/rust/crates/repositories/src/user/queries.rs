@@ -343,6 +343,94 @@ mod tests {
         result.map(|_| ())
     }
 
+    async fn apply_budget(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: &str,
+        state: Option<(&str, &str)>,
+        out_of_sync: bool,
+    ) -> Result<(), sqlx::Error> {
+        let budget_id = format!("applied-own:user:{user_id}");
+        insert_budget(tx, &budget_id).await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture inserts are outside the compile-checked query set"
+        )]
+        sqlx::query(
+            r#"
+            WITH legacy AS (
+                UPDATE "LiteLLM_UserTable" SET max_budget = 2.0, tpm_limit = 20, spend = 0.5 WHERE user_id = $1
+            ), state AS (
+                INSERT INTO "LiteLLM_AppliedBudgetMigration" (id, mode, phase, updated_at)
+                SELECT 'applied_budgets', $3, $4, NOW() WHERE $3 IS NOT NULL
+                ON CONFLICT (id) DO UPDATE SET mode = EXCLUDED.mode, phase = EXCLUDED.phase
+            )
+            INSERT INTO "LiteLLM_AppliedBudget"
+                (id, entity_type, entity_id, budget_id, spend, is_out_of_sync_with_legacy, updated_at)
+            VALUES ($1, 'user', $1, $2, 0.25, $5, NOW())
+            "#,
+        )
+        .bind(user_id)
+        .bind(budget_id)
+        .bind(state.map(|(mode, _)| mode))
+        .bind(state.map(|(_, phase)| phase))
+        .bind(out_of_sync)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+    }
+
+    #[rstest]
+    #[case::no_state_row(None, false, Some(2.0), Some(20), 0.5)]
+    #[case::off(Some(("off", "done")), false, Some(2.0), Some(20), 0.5)]
+    #[case::copying_limits(Some(("on", "copying_limits")), false, Some(2.0), Some(20), 0.5)]
+    #[case::moving_spend(Some(("on", "moving_spend")), false, Some(10.5), Some(1000), 0.75)]
+    #[case::on(Some(("on", "done")), false, Some(10.5), Some(1000), 0.75)]
+    #[case::copying_back_in_sync(Some(("rolled_back", "copying_back")), false, Some(2.0), Some(20), 0.75)]
+    #[case::copying_back_out_of_sync(Some(("rolled_back", "copying_back")), true, Some(10.5), Some(1000), 0.75)]
+    #[case::rolled_back(Some(("rolled_back", "done")), true, Some(2.0), Some(20), 0.5)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn user_limits_and_spend_follow_the_applied_budget_state(
+        #[case] state: Option<(&str, &str)>,
+        #[case] out_of_sync: bool,
+        #[case] max_budget: Option<f64>,
+        #[case] tpm_limit: Option<i64>,
+        #[case] spend: f64,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_user(
+            &mut tx,
+            "user-repository-applied",
+            Some("applied@example.com"),
+            None,
+        )
+        .await?;
+        apply_budget(&mut tx, "user-repository-applied", state, out_of_sync).await?;
+
+        let by_id = super::find_user(&mut *tx, Some("user-repository-applied"), None)
+            .await?
+            .ok_or("user row missing")?;
+        let by_email = super::find_user_by_email(&mut *tx, "applied@example.com", false)
+            .await?
+            .ok_or("user row missing")?;
+        let with_role = super::set_user_role(&mut *tx, "user-repository-applied", "proxy_admin")
+            .await?
+            .ok_or("user row missing")?;
+
+        let expected = (max_budget, tpm_limit, spend);
+        assert_eq!(
+            [&by_id, &by_email, &with_role].map(|user| (
+                user.max_budget,
+                user.tpm_limit,
+                user.spend
+            )),
+            [expected, expected, expected]
+        );
+        Ok(())
+    }
+
     fn user_ids(found: Option<super::User>) -> Option<String> {
         found.map(|user| user.user_id)
     }
@@ -1136,6 +1224,84 @@ mod tests {
             columns.remove("updated_at");
         }
         Ok(row)
+    }
+
+    #[rstest]
+    #[case::off("off", "done", None)]
+    #[case::copying_limits("on", "copying_limits", Some(12.5))]
+    #[case::moving_spend("on", "moving_spend", Some(12.5))]
+    #[case::on("on", "done", Some(12.5))]
+    #[case::copying_back("rolled_back", "copying_back", None)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn insert_applies_the_default_budget_while_applied_budgets_take_limit_writes(
+        #[case] mode: &str,
+        #[case] phase: &str,
+        #[case] applied_max_budget: Option<f64>,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_rows_the_defaults_point_at(&mut tx).await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture inserts are outside the compile-checked query set"
+        )]
+        sqlx::query(
+            r#"
+            INSERT INTO "LiteLLM_AppliedBudgetMigration" (id, mode, phase, updated_at)
+            VALUES ('applied_budgets', $1, $2, NOW())
+            ON CONFLICT (id) DO UPDATE SET mode = EXCLUDED.mode, phase = EXCLUDED.phase
+            "#,
+        )
+        .bind(mode)
+        .bind(phase)
+        .execute(&mut *tx)
+        .await?;
+        let sign_in = sign_in("new", Some("sso-new"), Some("New@Example.com"), None, false);
+
+        let inserted = insert_once(
+            &mut OneTransaction(&mut tx),
+            &sign_in,
+            &configured_defaults()?,
+        )
+        .await?;
+
+        let Inserted::Created(user) = inserted else {
+            return Err(format!("expected a created user, got {inserted:?}").into());
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture reads are outside the compile-checked query set"
+        )]
+        let applied: Option<(Option<f64>, f64, bool)> = sqlx::query_as(
+            r#"
+            SELECT b.max_budget, a.spend, a.budget_reset_at < b.budget_reset_at
+            FROM "LiteLLM_AppliedBudget" AS a
+            JOIN "LiteLLM_BudgetTable" AS b USING (budget_id)
+            WHERE a.entity_type = 'user' AND a.entity_id = 'new'
+            "#,
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let found = super::find_user(&mut *tx, Some("new"), None)
+            .await?
+            .ok_or("user row missing")?;
+        assert_eq!(
+            (
+                applied,
+                user.max_budget,
+                found.max_budget,
+                found.budget_reset_at
+            ),
+            (
+                applied_max_budget.map(|max_budget| (Some(max_budget), 0.0, true)),
+                Some(12.5),
+                Some(12.5),
+                user.budget_reset_at
+            )
+        );
+        Ok(())
     }
 
     #[rstest]

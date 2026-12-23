@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT u.user_id,\n       u.user_alias,\n       u.team_id,\n       u.sso_user_id,\n       u.organization_id,\n       u.object_permission_id,\n       u.password_reset_required,\n       u.last_breach_check_at,\n       COALESCE(u.teams, '{}') AS \"teams!\",\n       u.user_role,\n       u.max_budget,\n       u.rollover_max_budget,\n       u.rollover_credit,\n       u.budget_limits AS \"budget_limits: RawJson\",\n       u.spend,\n       u.user_email,\n       COALESCE(u.models, '{}') AS \"models!\",\n       u.metadata AS \"metadata: RawJson\",\n       u.max_parallel_requests,\n       u.tpm_limit,\n       u.rpm_limit,\n       u.budget_duration,\n       u.budget_reset_at,\n       COALESCE(u.allowed_cache_controls, '{}') AS \"allowed_cache_controls!\",\n       COALESCE(u.policies, '{}') AS \"policies!\",\n       u.model_spend AS \"model_spend: RawJson\",\n       u.model_max_budget AS \"model_max_budget: RawJson\",\n       u.created_at,\n       u.updated_at,\n       COALESCE(\n           (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.organization_id)\n            FROM \"LiteLLM_OrganizationMembership\" AS m\n            WHERE m.user_id = u.user_id),\n           '[]'\n       ) AS \"organization_memberships!: Json<Vec<OrganizationMembership>>\"\nFROM \"LiteLLM_UserTable\" AS u\nWHERE u.user_id = $1\n  AND u.user_email IS NOT NULL\n  AND ($3::bool OR NOT EXISTS (\n      SELECT 1\n      FROM \"LiteLLM_UserTable\"\n      WHERE lower(user_email) = lower($2)\n        AND user_id <> $1\n  ))\n",
+  "query": "SELECT u.user_id,\n       u.user_alias,\n       u.team_id,\n       u.sso_user_id,\n       u.organization_id,\n       u.object_permission_id,\n       u.password_reset_required,\n       u.last_breach_check_at,\n       COALESCE(u.teams, '{}') AS \"teams!\",\n       u.user_role,\n       CASE WHEN limits.applied THEN b.max_budget ELSE u.max_budget END AS max_budget,\n       CASE WHEN limits.applied THEN b.rollover_max_budget ELSE u.rollover_max_budget END AS rollover_max_budget,\n       CASE WHEN limits.applied THEN a.rollover_credit ELSE u.rollover_credit END AS rollover_credit,\n       u.budget_limits AS \"budget_limits: RawJson\",\n       u.spend + COALESCE(a.spend, 0) AS \"spend!\",\n       u.user_email,\n       COALESCE(u.models, '{}') AS \"models!\",\n       u.metadata AS \"metadata: RawJson\",\n       CASE WHEN limits.applied THEN b.max_parallel_requests ELSE u.max_parallel_requests END AS max_parallel_requests,\n       CASE WHEN limits.applied THEN b.tpm_limit ELSE u.tpm_limit END AS tpm_limit,\n       CASE WHEN limits.applied THEN b.rpm_limit ELSE u.rpm_limit END AS rpm_limit,\n       CASE WHEN limits.applied THEN b.budget_duration ELSE u.budget_duration END AS budget_duration,\n       CASE WHEN limits.applied THEN a.budget_reset_at ELSE u.budget_reset_at END AS budget_reset_at,\n       COALESCE(u.allowed_cache_controls, '{}') AS \"allowed_cache_controls!\",\n       COALESCE(u.policies, '{}') AS \"policies!\",\n       u.model_spend AS \"model_spend: RawJson\",\n       CASE WHEN limits.applied THEN COALESCE(b.model_max_budget, '{}') ELSE u.model_max_budget END AS \"model_max_budget!: RawJson\",\n       u.created_at,\n       u.updated_at,\n       COALESCE(\n           (SELECT jsonb_agg(to_jsonb(m) || jsonb_build_object('spend', m.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.id = 'legacy-link:organization_member:' || length(m.user_id) || ':' || m.user_id || ':' || m.organization_id\n       ), 0))\n                             ORDER BY m.organization_id)\n            FROM \"LiteLLM_OrganizationMembership\" AS m\n            WHERE m.user_id = u.user_id),\n           '[]'\n       ) AS \"organization_memberships!: Json<Vec<OrganizationMembership>>\"\nFROM \"LiteLLM_UserTable\" AS u\nCROSS JOIN LATERAL (\n    SELECT COALESCE(\n        (SELECT mode || ':' || phase FROM \"LiteLLM_AppliedBudgetMigration\" WHERE id = 'applied_budgets'),\n        'off:done'\n    ) AS at\n) AS state\nLEFT JOIN \"LiteLLM_AppliedBudget\" AS a\n    ON state.at IN ('on:moving_spend', 'on:done', 'rolled_back:copying_back')\n   AND a.entity_type = 'user'\n   AND a.entity_id = u.user_id\n   AND a.budget_id = 'applied-own:user:' || u.user_id\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = a.budget_id\nCROSS JOIN LATERAL (\n    SELECT state.at IN ('on:moving_spend', 'on:done')\n        OR COALESCE(a.is_out_of_sync_with_legacy, FALSE) AS applied\n) AS limits\nWHERE u.user_id = $1\n  AND u.user_email IS NOT NULL\n  AND ($3::bool OR NOT EXISTS (\n      SELECT 1\n      FROM \"LiteLLM_UserTable\"\n      WHERE lower(user_email) = lower($2)\n        AND user_id <> $1\n  ))\n",
   "describe": {
     "columns": [
       {
@@ -112,34 +112,19 @@
         "ordinal": 10,
         "name": "max_budget",
         "type_info": "Float8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_UserTable\"",
-            "name": "max_budget"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 11,
         "name": "rollover_max_budget",
         "type_info": "Float8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_UserTable\"",
-            "name": "rollover_max_budget"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 12,
         "name": "rollover_credit",
         "type_info": "Float8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_UserTable\"",
-            "name": "rollover_credit"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 13,
@@ -154,14 +139,9 @@
       },
       {
         "ordinal": 14,
-        "name": "spend",
+        "name": "spend!",
         "type_info": "Float8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_UserTable\"",
-            "name": "spend"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 15,
@@ -195,56 +175,31 @@
         "ordinal": 18,
         "name": "max_parallel_requests",
         "type_info": "Int4",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_UserTable\"",
-            "name": "max_parallel_requests"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 19,
         "name": "tpm_limit",
         "type_info": "Int8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_UserTable\"",
-            "name": "tpm_limit"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 20,
         "name": "rpm_limit",
         "type_info": "Int8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_UserTable\"",
-            "name": "rpm_limit"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 21,
         "name": "budget_duration",
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_UserTable\"",
-            "name": "budget_duration"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 22,
         "name": "budget_reset_at",
         "type_info": "Timestamp",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_UserTable\"",
-            "name": "budget_reset_at"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 23,
@@ -271,14 +226,9 @@
       },
       {
         "ordinal": 26,
-        "name": "model_max_budget: RawJson",
+        "name": "model_max_budget!: RawJson",
         "type_info": "Jsonb",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_UserTable\"",
-            "name": "model_max_budget"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 27,
@@ -327,27 +277,27 @@
       true,
       null,
       true,
+      null,
+      null,
+      null,
       true,
-      true,
-      true,
-      true,
-      false,
+      null,
       true,
       null,
       false,
-      true,
-      true,
-      true,
-      true,
-      true,
+      null,
+      null,
+      null,
+      null,
+      null,
       null,
       null,
       false,
-      false,
+      null,
       true,
       true,
       null
     ]
   },
-  "hash": "a2131562cf52e9f554b52f98f053acc9e71e3caa37f0d51d2f6d005f2b476875"
+  "hash": "2eb18af20e7cf45501c17e4d7768cfaf6fd35b7c339f78638c940b0edca7b064"
 }

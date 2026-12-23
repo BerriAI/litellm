@@ -9469,6 +9469,7 @@ class _ResetDb:
     def __init__(self) -> None:
         self.litellm_verificationtoken: Final = _ResetTableRows()
         self.litellm_teamtable: Final = _ResetTableRows()
+        self.reset_all_teams: Final = AsyncMock(return_value=1)
 
     async def query_raw(self, sql_query: str, after_id: str, limit: int) -> list[dict[str, str]]:
         rows: Final = ["hashed"] if "VerificationToken" in sql_query else ["t1"]
@@ -9479,6 +9480,7 @@ class _ResetTransaction:
     def __init__(self, db: _ResetDb) -> None:
         self.litellm_verificationtoken: Final = db.litellm_verificationtoken
         self.litellm_teamtable: Final = db.litellm_teamtable
+        self.execute_raw: Final = db.reset_all_teams
 
     async def query_raw(self, sql_query: str) -> list[dict[str, str]]:
         return []
@@ -9574,7 +9576,7 @@ async def test_global_spend_reset_still_succeeds_when_listing_the_counters_fails
     response: Final = await global_spend_reset()
 
     assert response["status"] == "success"
-    db.litellm_teamtable.update_many.assert_awaited_once()
+    db.reset_all_teams.assert_awaited_once()
 
 
 def test_spend_calculate_rejection_body_is_openai_shaped(client):
