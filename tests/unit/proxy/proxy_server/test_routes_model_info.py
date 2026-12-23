@@ -1811,6 +1811,45 @@ def test_v1_model_info_unrestricted_admin_key_still_lists_team_byok_rows(
 
 
 @pytest.mark.parametrize(
+    ("params", "expected_team_ids"),
+    [({}, ["team-61135"]), ({"include_team_models": "false"}, None), ({"include_team_models": "true"}, ["team-61135"])],
+    ids=["omitted-keeps-team-fields", "explicit-false-skips-team-fields", "explicit-true-keeps-team-fields"],
+)
+def test_v1_model_info_include_team_models_false_skips_team_expansion(
+    client, auth_as, mock_prisma, monkeypatch, params, expected_team_ids
+):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "model-61135",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-unused"},
+                "model_info": {"id": "deployment-61135"},
+            }
+        ]
+    )
+    team_row: Final = MagicMock()
+    team_row.model_dump.return_value = {"team_id": "team-61135", "models": [], "access_group_ids": []}
+    mock_prisma.db.litellm_teamtable.find_many.return_value = [team_row]
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.get_model_list())
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", mock_prisma)
+
+    with auth_as():
+        response: Final = client.get("/v1/model/info", params=params)
+
+    assert response.status_code == 200, response.text
+    model_info: Final = response.json()["data"][0]["model_info"]
+    if expected_team_ids is None:
+        assert "access_via_team_ids" not in model_info
+        assert "direct_access" not in model_info
+        mock_prisma.db.litellm_teamtable.find_many.assert_not_awaited()
+    else:
+        assert model_info["access_via_team_ids"] == expected_team_ids
+        assert model_info["direct_access"] is True
+
+
+@pytest.mark.parametrize(
     ("key_models", "expected_names"),
     [([], ["model-direct"]), (["model-direct", "model-other"], ["model-direct"])],
     ids=["no-key-list", "own-key-list"],

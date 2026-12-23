@@ -20378,8 +20378,12 @@ async def model_info_v1(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     litellm_model_id: str | None = None,
     include_team_models: bool | None = fastapi.Query(
-        False,
-        description="When true, filter to deployments the caller can use via direct access or team membership.",
+        None,
+        description=(
+            "When true, filter to deployments the caller can use via direct access or team membership. "
+            "When false, skip populating team access fields. Omit to keep the team access fields "
+            "without filtering."
+        ),
     ),
     teamId: str | None = fastapi.Query(
         None,
@@ -20396,6 +20400,8 @@ async def model_info_v1(
         - When litellm_model_id is passed, it will return the info for that specific model
         - When litellm_model_id is not passed, it will return the info for all models
         - include_team_models: When true, filter to deployments the caller can use (same as /v2/model/info).
+          When false, skip populating `access_via_team_ids` and `direct_access`, so listing deployments
+          does not pay for the team-model expansion. Omit it to keep those fields without filtering.
         - teamId: Filter to models accessible by the given team.
         - healthy_only: When true, hide models whose backing deployments are all marked
           unhealthy by background health checks, matching `/v1/models?healthy_only=true`.
@@ -20408,7 +20414,8 @@ async def model_info_v1(
           presentation-only: a hidden model can still be called directly.
 
     Each model in the list response includes `model_info.access_via_team_ids` and
-    `model_info.direct_access` when the proxy database is connected.
+    `model_info.direct_access` when the proxy database is connected, unless
+    `include_team_models=false` is passed.
 
     Returns:
         A JSON response whose `data` list holds one entry per model.
@@ -20437,7 +20444,7 @@ async def model_info_v1(
 
     # Unit tests call this handler directly; FastAPI normally resolves Query defaults.
     if not isinstance(include_team_models, bool):
-        include_team_models = False
+        include_team_models = None
     if not isinstance(teamId, str):
         teamId = None
 
@@ -20512,12 +20519,13 @@ async def model_info_v1(
             partial(_get_proxy_model_info, caller_aliases=await request_caller_aliases(user_api_key_dict)),
         )
         if prisma_client is not None:
-            single_model_list = await _populate_team_access_on_models(
-                user_api_key_dict=user_api_key_dict,
-                prisma_client=prisma_client,
-                llm_router=llm_router,
-                all_models=single_model_list,
-            )
+            if include_team_models is not False:
+                single_model_list = await _populate_team_access_on_models(
+                    user_api_key_dict=user_api_key_dict,
+                    prisma_client=prisma_client,
+                    llm_router=llm_router,
+                    all_models=single_model_list,
+                )
             if include_team_models:
                 single_model_list = _filter_models_to_user_accessible(single_model_list)
             if teamId is not None and teamId.strip():
@@ -20575,7 +20583,7 @@ async def model_info_v1(
         if not _byok_row_outside_caller_teams(model.get("model_info") or {}, allowed_team_ids)
     ]
 
-    if prisma_client is not None:
+    if prisma_client is not None and include_team_models is not False:
         all_models = await _populate_team_access_on_models(
             user_api_key_dict=user_api_key_dict,
             prisma_client=prisma_client,
