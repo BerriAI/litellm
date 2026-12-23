@@ -378,7 +378,9 @@ async fn resolve_jwt_principal<H: AuthHost>(
     };
     let team = bind_team_member(host, team, user_id.as_deref()).await?;
     let grants = match (provisioned, &user, grant_team.as_ref().or(team.as_ref())) {
-        (Some(_), Some(user), Some(team)) if !team.members.contains(&user.user_id) => {
+        (Some(_), Some(user), Some(team))
+            if !team.members.contains(&user.user_id) && policy.team_grants_route(&target) =>
+        {
             grants.with(Grant::AddTeamMember {
                 user_id: user.user_id.clone(),
                 team_id: team.team_id.clone(),
@@ -2214,6 +2216,30 @@ mod tests {
         let identity = authorize_with(&host, request(route), &settings, None).await;
 
         assert_eq!(team_id_of(&identity), Ok(Some("t1")));
+    }
+
+    #[rstest]
+    #[case::chat(CHAT, true)]
+    #[case::fine_tuning_job_read_by_provider_id(FINE_TUNING_JOB_BY_PROVIDER_ID, false)]
+    #[tokio::test]
+    async fn a_user_joins_the_selected_team_only_on_a_route_the_team_routes_grant(
+        #[case] route: &'static str,
+        #[case] joins: bool,
+    ) {
+        let host = ScriptedHost {
+            teams: HashMap::from([("t1", team("t1"))]),
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(json!({"sub": "u1", "groups": ["t1"]}))
+        };
+        let settings = settings(JwtAuthSettings {
+            team_ids_jwt_field: Some("groups".into()),
+            ..config()
+        });
+
+        let identity = authorize_with(&host, request(route), &settings, PROVISIONED).await;
+
+        assert_eq!(team_id_of(&identity), Ok(Some("t1")));
+        assert_eq!(calls(&host).contains(&"add_member u1 t1".to_owned()), joins);
     }
 
     #[rstest]

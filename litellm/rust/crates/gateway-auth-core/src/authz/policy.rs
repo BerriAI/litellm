@@ -78,4 +78,10 @@ impl<'a> RoutePolicy<'a> {
             },
         }
     }
+
+    /// Whether a team route grants this target, which adding the caller to the selected team
+    /// needs. A fine-tuning job read by the provider's id picks a team and is granted by none.
+    pub(crate) fn team_grants_route(&self, target: &Target<'_>) -> bool {
+        target.auth_enforced_pass_through || self.jwt.team_routes().permits(target.route)
+    }
 }
