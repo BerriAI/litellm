@@ -5,11 +5,10 @@ Source: litellm/llms/chatgpt/responses/transformation.py
 """
 
 import base64
-import functools
 import json
 from collections.abc import Generator
 from pathlib import Path
-from typing import Final, cast
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -764,34 +763,37 @@ def chatgpt_token_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _completed_codex_upstream(output_text: str, incomplete_reason: str | None = None) -> MagicMock:
     status: Final = "completed" if incomplete_reason is None else "incomplete"
-    completed: Final = {
-        "type": f"response.{status}",
-        "response": {
-            "id": "resp_1",
-            "object": "response",
-            "created_at": 1,
-            "status": status,
-            "incomplete_details": None if incomplete_reason is None else {"reason": incomplete_reason},
-            "model": "gpt-5.5",
-            "output": [
-                {
-                    "type": "message",
-                    "id": "msg_1",
-                    "status": "completed",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": output_text, "annotations": []}],
-                }
-            ],
-            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
-        },
-    }
-    return MagicMock(
-        side_effect=lambda _request: httpx.Response(
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        completed: Final = {
+            "type": f"response.{status}",
+            "response": {
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 1,
+                "status": status,
+                "incomplete_details": None if incomplete_reason is None else {"reason": incomplete_reason},
+                "instructions": json.loads(request.content)["instructions"],
+                "model": "gpt-5.5",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": output_text, "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            },
+        }
+        return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
             content=f"event: response.{status}\ndata: {json.dumps(completed)}\n\n".encode(),
         )
-    )
+
+    return MagicMock(side_effect=respond)
 
 
 @pytest.mark.usefixtures("chatgpt_token_dir")
@@ -873,17 +875,17 @@ class _ForwardedRequest(TypedDict):
 _FORWARDED_REQUEST: Final = TypeAdapter(_ForwardedRequest)
 
 
+_CITY_QUESTION: Final = "Paris is the capital of France. Return the city and country."
+
+
 def _send_responses_with_instructions(
-    instructions: str,
-    text_format: dict[str, object],
-    user_content: str | list[dict[str, str]] = "Paris is the capital of France. Return the city and country.",
-    earlier_turns: tuple[dict[str, object], ...] = (),
+    instructions: str, text_format: dict[str, object], user_content: str = _CITY_QUESTION
 ) -> _ForwardedRequest:
     upstream: Final = _completed_codex_upstream('{"city": "Paris", "country": "France"}')
     litellm.responses(
         model="chatgpt/gpt-6.1-sol",
         instructions=instructions,
-        input=[*earlier_turns, {"role": "user", "content": user_content}],
+        input=[{"role": "user", "content": user_content}],
         text={"format": text_format},
         client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
     )
@@ -892,109 +894,68 @@ def _send_responses_with_instructions(
 
 @pytest.mark.usefixtures("chatgpt_token_dir")
 @pytest.mark.parametrize(
-    ("instructions", "earlier_turns"),
+    ("instructions", "user_content", "moved"),
     [
-        (_JSON_INSTRUCTION, ()),
-        (f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}", ()),
-        (
-            _JSON_INSTRUCTION,
-            (
-                {"role": "user", "content": "I will ask you about a city."},
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "Sure, I will answer as a json object."}],
-                },
-            ),
-        ),
-        (
-            _JSON_INSTRUCTION,
-            (
-                {"type": "function_call", "call_id": "call_city", "name": "lookup_city", "arguments": "{}"},
-                {"type": "function_call_output", "call_id": "call_city", "output": "Answer as json."},
-            ),
-        ),
+        (_JSON_INSTRUCTION, _CITY_QUESTION, _JSON_INSTRUCTION),
+        (f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}", _CITY_QUESTION, _JSON_INSTRUCTION),
+        (_JSON_INSTRUCTION, f"{_CITY_QUESTION} Answer as JSON.", _JSON_INSTRUCTION),
+        ("Answer in French.", f"{_CITY_QUESTION} Answer as JSON.", "Answer in French."),
     ],
-    ids=["caller_only", "with_codex_base", "only_assistant_output_text_says_json", "only_tool_output_says_json"],
+    ids=["caller_only", "with_codex_base", "input_also_says_json", "instructions_lack_json"],
 )
-def test_json_object_instructions_are_copied_into_a_leading_input_message(
-    instructions: str, earlier_turns: tuple[dict[str, object], ...]
-) -> None:
-    forwarded: Final = _send_responses_with_instructions(
-        instructions, {"type": "json_object"}, earlier_turns=earlier_turns
-    )
-
-    assert forwarded["input"][0] == {"role": "developer", "content": _JSON_INSTRUCTION}
-    assert forwarded["instructions"] == f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}"
-
-
-@pytest.mark.usefixtures("chatgpt_token_dir")
-@pytest.mark.parametrize(
-    ("instructions", "user_content"),
-    [
-        (_JSON_INSTRUCTION, "Paris is the capital of France. Return the city and country as JSON."),
-        (_JSON_INSTRUCTION, [{"type": "input_text", "text": "Paris is the capital of France. Answer as JSON."}]),
-        ("Answer in French.", "Paris is the capital of France. Return the city and country."),
-    ],
-    ids=["input_says_json", "input_part_says_json", "instructions_lack_json"],
-)
-def test_json_object_instructions_get_no_input_copy_when_the_input_already_says_json_or_they_do_not(
-    instructions: str, user_content: str | list[dict[str, str]]
+def test_json_object_instructions_reach_the_codex_backend_as_a_leading_input_message(
+    instructions: str, user_content: str, moved: str
 ) -> None:
     forwarded: Final = _send_responses_with_instructions(instructions, {"type": "json_object"}, user_content)
 
-    assert forwarded["instructions"] == f"{get_chatgpt_default_instructions()}\n\n{instructions}"
-    assert forwarded["input"] == [{"role": "user", "content": user_content}]
+    assert forwarded["input"] == [
+        {"role": "developer", "content": moved},
+        {"role": "user", "content": user_content},
+    ]
+    assert forwarded["instructions"] == get_chatgpt_default_instructions()
 
 
 @pytest.mark.usefixtures("chatgpt_token_dir")
 @pytest.mark.parametrize(
-    ("role", "forwarded_role"),
-    [("developer", "developer"), ("system", "developer"), ("assistant", "assistant")],
+    ("instructions", "text_format", "forwarded_instructions"),
+    [
+        (
+            _JSON_INSTRUCTION,
+            {"type": "json_schema", "name": "city", "schema": _CITY_SCHEMA, "strict": True},
+            f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}",
+        ),
+        (_JSON_INSTRUCTION, {"type": "text"}, f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}"),
+        (get_chatgpt_default_instructions(), {"type": "json_object"}, get_chatgpt_default_instructions()),
+    ],
+    ids=["json_schema", "text", "json_object_with_only_the_codex_base"],
 )
-def test_json_in_an_earlier_plain_text_turn_keeps_caller_instructions_in_place(
-    role: str, forwarded_role: str
+def test_instructions_stay_in_the_codex_instructions_without_caller_text_to_move(
+    instructions: str, text_format: dict[str, object], forwarded_instructions: str
 ) -> None:
-    user_content: Final = "Paris is the capital of France. Return the city and country."
-    forwarded: Final = _send_responses_with_instructions(
-        _JSON_INSTRUCTION,
-        {"type": "json_object"},
-        user_content,
-        earlier_turns=({"role": role, "content": "Answer as JSON."},),
-    )
+    forwarded: Final = _send_responses_with_instructions(instructions, text_format)
 
-    assert forwarded["instructions"] == f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}"
-    assert forwarded["input"] == [
-        {"role": forwarded_role, "content": "Answer as JSON."},
-        {"role": "user", "content": user_content},
-    ]
+    assert forwarded["instructions"] == forwarded_instructions
+    assert forwarded["input"] == [{"role": "user", "content": _CITY_QUESTION}]
 
 
 @pytest.mark.usefixtures("chatgpt_token_dir")
-def test_json_object_request_with_deeply_nested_user_content_still_reaches_the_codex_backend() -> None:
-    nested_part: Final = functools.reduce(lambda inner, _: [inner], range(990), cast(object, "Paris"))
-    upstream: Final = _completed_codex_upstream('{"city": "Paris", "country": "France"}')
-    litellm.responses(
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+def test_json_object_reply_shows_the_callers_instructions_after_they_move_into_input(stream: bool) -> None:
+    response: Final = litellm.responses(
         model="chatgpt/gpt-6.1-sol",
         instructions=_JSON_INSTRUCTION,
-        input=[{"role": "user", "content": [nested_part]}],
+        input=_CITY_QUESTION,
         text={"format": {"type": "json_object"}},
-        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
+        stream=stream,
+        client=HTTPHandler(
+            client=httpx.Client(transport=httpx.MockTransport(_completed_codex_upstream('{"city": "Paris"}')))
+        ),
     )
-    forwarded: Final = _FORWARDED_REQUEST.validate_python(json.loads(upstream.call_args.args[0].content))
-
-    assert forwarded["input"][0] == {"role": "developer", "content": _JSON_INSTRUCTION}
-    assert forwarded["input"][1] == {"role": "user", "content": [nested_part]}
-
-
-@pytest.mark.usefixtures("chatgpt_token_dir")
-def test_json_schema_instructions_stay_in_the_codex_instructions() -> None:
-    forwarded: Final = _send_responses_with_instructions(
-        _JSON_INSTRUCTION, {"type": "json_schema", "name": "city", "schema": _CITY_SCHEMA, "strict": True}
+    replies: Final = (
+        [event.response for event in response if event.type == "response.completed"] if stream else [response]
     )
 
-    assert forwarded["instructions"] == f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}"
-    assert all(item.get("role") != "developer" for item in forwarded["input"])
+    assert [reply.instructions for reply in replies] == [f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}"]
 
 
 @pytest.mark.usefixtures("chatgpt_token_dir")

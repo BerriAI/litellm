@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, cast
 
 import httpx
@@ -25,6 +25,7 @@ from litellm.types.llms.openai import (
     ResponseInputParam,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
+    ResponsesAPIStreamingResponse,
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
@@ -72,39 +73,45 @@ def _system_item_as_developer(item: ResponseInputItemParam) -> ResponseInputItem
     )
 
 
-def _as_items(value: object) -> Sequence[object]:
-    return cast("list[object]", value) if isinstance(value, list) else (value,)  # cast-ok: isinstance checked the list
-
-
-def _text_mentions_json(part: object) -> bool:
-    match part:
-        case {"type": "output_text"}:
-            return False
-        case (str() as text) | {"text": str() as text}:
-            return "json" in text.lower()
-        case _:
-            return False
-
-
-def _turn_mentions_json(turn: object) -> bool:
-    match turn:
-        case {"role": str(), "content": object() as content}:
-            return any(map(_text_mentions_json, _as_items(content)))
-        case _:
-            return False
-
-
-def _json_object_instructions_missing_from_input(request: object, base_instructions: str) -> str | None:
+def _json_object_caller_instructions(request: object, base_instructions: str) -> str | None:
     match request:
-        case {
-            "text": {"format": {"type": "json_object"}},
-            "instructions": str() as instructions,
-            "input": object() as turns,
-        } if not any(map(_turn_mentions_json, _as_items(turns))):
-            caller_instructions: Final = instructions.replace(base_instructions, "").strip()
-            return caller_instructions if _text_mentions_json(caller_instructions) else None
+        case {"text": {"format": {"type": "json_object"}}, "instructions": str() as instructions}:
+            return instructions.replace(base_instructions, "").strip() or None
         case _:
             return None
+
+
+def _instructions_with_base(base_instructions: str, instructions: str) -> str:
+    return instructions if base_instructions in instructions else f"{base_instructions}\n\n{instructions}"
+
+
+def _caller_instructions(logging_obj: "LiteLLMLoggingObj") -> str | None:
+    optional_params: Final[object] = logging_obj.model_call_details.get("optional_params")
+    match optional_params:
+        case {"instructions": str() as instructions} if instructions:
+            return instructions
+        case _:
+            return None
+
+
+def _reply_instructions(echoed: object, caller_instructions: str | None) -> object:
+    base_instructions: Final = get_chatgpt_default_instructions()
+    if caller_instructions is None or echoed != base_instructions:
+        return echoed
+    return _instructions_with_base(base_instructions, caller_instructions)
+
+
+def _event_with_caller_instructions(
+    event: Mapping[str, object], caller_instructions: str | None
+) -> Mapping[str, object]:
+    response: Final = event.get("response")
+    if not isinstance(response, Mapping):
+        return event
+    fields: Final = _OBJECT_DICT.validate_python(response)
+    return {
+        **event,
+        "response": {**fields, "instructions": _reply_instructions(fields.get("instructions"), caller_instructions)},
+    }
 
 
 class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
@@ -173,13 +180,15 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
         base_instructions: Final = get_chatgpt_default_instructions()
         existing_instructions: Final = request.get("instructions")
         untyped_request: Final = cast(object, request)  # cast-ok: base returns untyped dict
-        json_instructions: Final = _json_object_instructions_missing_from_input(untyped_request, base_instructions)
+        json_instructions: Final = _json_object_caller_instructions(untyped_request, base_instructions)
         if json_instructions is not None:
             request["input"] = [{"role": "developer", "content": json_instructions}, *request["input"]]
-        if not existing_instructions:
             request["instructions"] = base_instructions
-        elif base_instructions not in existing_instructions:
-            request["instructions"] = f"{base_instructions}\n\n{existing_instructions}"
+        elif existing_instructions:
+            if base_instructions not in existing_instructions:
+                request["instructions"] = f"{base_instructions}\n\n{existing_instructions}"
+        else:
+            request["instructions"] = base_instructions
         request["store"] = False
         request["stream"] = True
         include: Final = list(request.get("include") or [])
@@ -220,6 +229,29 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
         }
 
     def transform_response_api_response(
+        self,
+        model: str,
+        raw_response: httpx.Response,
+        logging_obj: "LiteLLMLoggingObj",
+    ) -> ResponsesAPIResponse:
+        response: Final = self._transform_codex_response(model, raw_response, logging_obj)
+        return response.model_copy(
+            update={"instructions": _reply_instructions(response.instructions, _caller_instructions(logging_obj))}
+        )
+
+    def transform_streaming_response(
+        self,
+        model: str,
+        parsed_chunk: Mapping[str, object],
+        logging_obj: "LiteLLMLoggingObj",
+    ) -> ResponsesAPIStreamingResponse:
+        return super().transform_streaming_response(  # pyright: ignore[reportUnknownMemberType]  # parent types parsed_chunk as a bare dict
+            model=model,
+            parsed_chunk=dict(_event_with_caller_instructions(parsed_chunk, _caller_instructions(logging_obj))),
+            logging_obj=logging_obj,
+        )
+
+    def _transform_codex_response(
         self,
         model: str,
         raw_response: httpx.Response,
