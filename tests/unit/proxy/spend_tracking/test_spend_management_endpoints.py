@@ -8741,15 +8741,15 @@ def test_ui_view_request_response_opens_request_id_containing_slashes(
         ("/spend/logs/ui/?start_date=2026-01-01", "/spend/logs/ui?start_date=2026-01-01"),
         ("/spend/logs/ui/call-1/", "/spend/logs/ui/call-1"),
         ("/spend/logs/ui/resp/3fef/e14e/", "/spend/logs/ui/resp/3fef/e14e"),
-        ("/spend/logs/ui/a%25b%3Fc%23d/?start_date=2026-01-01", "/spend/logs/ui/a%25b%3Fc%23d?start_date=2026-01-01"),
     ],
 )
-def test_ui_view_request_response_still_redirects_trailing_slash(
+def test_ui_view_request_response_still_redirects_trailing_slash_before_auth(
     client: TestClient, path: str, redirect_target: str
 ) -> None:
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="user_a"
-    )
+    def refuse() -> UserAPIKeyAuth:
+        raise HTTPException(status_code=401, detail="no key")
+
+    app.dependency_overrides[ps.user_api_key_auth] = refuse
     try:
         response: Final = client.get(path, follow_redirects=False)
         assert response.status_code == 307

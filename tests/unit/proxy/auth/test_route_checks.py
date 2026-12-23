@@ -2759,7 +2759,6 @@ def test_logs_drawer_detail_route_in_every_route_group(route_group_name):
     allowed_routes = getattr(LiteLLMRoutes, route_group_name).value
     assert RouteChecks.check_route_access(route="/spend/logs/ui/req-34099", allowed_routes=allowed_routes)
     assert RouteChecks.check_route_access(route="/spend/logs/ui/resp/3fef/e14e", allowed_routes=allowed_routes)
-    assert RouteChecks.check_route_access(route="/spend/logs/ui/", allowed_routes=allowed_routes)
 
 
 def test_logs_drawer_detail_route_allowed_for_scoped_virtual_key():

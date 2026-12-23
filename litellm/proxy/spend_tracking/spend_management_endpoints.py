@@ -21,13 +21,13 @@ from typing import (
     TypeVar,
     cast,  # noqa: TID251  # custom-logger and cold-storage payloads are untyped JSON
 )
-from urllib.parse import quote
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.responses import RedirectResponse
+from fastapi.routing import APIRoute
 from pydantic import TypeAdapter
-from starlette.datastructures import URL
+from starlette.routing import Match
+from starlette.types import Scope
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
@@ -3435,20 +3435,22 @@ def _parse_spend_log_ui_date(value: str | None) -> datetime | None:
         ) from error
 
 
+class _NoTrailingSlashRoute(APIRoute):
+    """Leaves a URL ending in a slash unmatched, so the router still redirects it to the URL without one."""
+
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        if scope["type"] == "http" and scope["path"].endswith("/"):
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
 @router.get(
     "/spend/logs/ui/{request_id}",
     tags=["Budget & Spend Tracking"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
 )
-@router.get(
-    "/spend/logs/ui/{request_id:path}",
-    tags=["Budget & Spend Tracking"],
-    dependencies=[Depends(user_api_key_auth)],
-    include_in_schema=False,
-)
 async def ui_view_request_response_for_request_id(
-    request: Request,
     request_id: str,
     log_team_lookup: LogTeamLookupDependency,
     start_date: str | None = fastapi.Query(
@@ -3468,10 +3470,6 @@ async def ui_view_request_response_for_request_id(
     - if so, it will return the request and response payload
     """
     from litellm.proxy.proxy_server import prisma_client
-
-    if request_id == "" or request_id.endswith("/"):
-        target: Final = URL(path=quote(request.scope["path"].rstrip("/")), query=request.scope["query_string"].decode())
-        return RedirectResponse(url=str(target))
 
     window: Final = _SpendLogWindow(start=_parse_spend_log_ui_date(start_date), end=_parse_spend_log_ui_date(end_date))
     caller_is_admin: Final = is_admin_view_safe(user_api_key_dict=user_api_key_dict)
@@ -3535,6 +3533,17 @@ async def ui_view_request_response_for_request_id(
 
     resolved: Final = await _resolve_request_response_payload(spend_log_row, cold_storage_handler=ColdStorageHandler())
     return resolved._asdict()
+
+
+router.add_api_route(
+    "/spend/logs/ui/{request_id:path}",
+    ui_view_request_response_for_request_id,
+    methods=["GET"],
+    tags=["Budget & Spend Tracking"],
+    dependencies=[Depends(user_api_key_auth)],
+    include_in_schema=False,
+    route_class_override=_NoTrailingSlashRoute,
+)
 
 
 @router.get(
