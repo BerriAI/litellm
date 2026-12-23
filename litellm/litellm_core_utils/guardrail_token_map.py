@@ -122,14 +122,14 @@ class GuardrailTokenMaps:
     def open_slot(self, guardrail_name: str | None) -> None:
         self._maps = MappingProxyType({guardrail_name: None, **self._maps})
 
-    def park(self, guardrail_name: str | None, returned: object) -> str | None:
-        """Keep a returned token_map for this guardrail's reply, or say why the request has to be refused."""
+    def merged(self, guardrail_name: str | None, returned: object) -> TokenMap | str:
+        """What to ``keep`` for this guardrail after it returned a token_map, or why the request has to be refused."""
         try:
             values: Final = _VALUES.validate_python(returned)
         except ValidationError:
             return INVALID_TOKEN_MAP
         if guardrail_name not in self._maps:
-            return UNRESTORABLE_TOKEN_MAP if values else None
+            return UNRESTORABLE_TOKEN_MAP if values else _DROPPED
         parked: Final = tuple(token_map for token_map in self._maps.values() if token_map is not None)
         known: Final = token_map_of(dict(chain.from_iterable(token_map.values.items() for token_map in parked)))
         added: Final = {placeholder: restored_text(value, known).text for placeholder, value in values.items()}
@@ -141,8 +141,11 @@ class GuardrailTokenMaps:
         others: Final = tuple(held for name, held in self._maps.items() if held is not None and name != guardrail_name)
         if any(_overlaps(kept.in_text, other.values) or _overlaps(other.in_text, kept.values) for other in others):
             return CONFLICTING_TOKEN_MAP
-        self._maps = MappingProxyType({**self._maps, guardrail_name: kept})
-        return None
+        return kept
+
+    def keep(self, guardrail_name: str | None, token_map: TokenMap) -> None:
+        if guardrail_name in self._maps:
+            self._maps = MappingProxyType({**self._maps, guardrail_name: token_map})
 
     def parked(self, guardrail_name: str | None) -> TokenMap | None:
         return self._maps.get(guardrail_name)

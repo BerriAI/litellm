@@ -3416,6 +3416,45 @@ class TestTokenMap:
             await _masked_request(guardrail, _request_log())
 
     @pytest.mark.asyncio
+    async def test_an_answer_that_cannot_be_applied_leaves_the_reply_to_the_guardrail(self) -> None:
+        received: Final[SimpleQueue[str]] = SimpleQueue()
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            input_type: Final = json.loads(request.content)["input_type"]
+            received.put(input_type)
+            unusable: Final = {
+                "action": "GUARDRAIL_INTERVENED",
+                "texts": [f"My email is {PLACEHOLDER}"],
+                "tool_calls": [{"function": "not a function"}],
+                "token_map": {PLACEHOLDER: EMAIL},
+            }
+            checked: Final = {"action": "GUARDRAIL_INTERVENED", "texts": ["checked"]}
+            return httpx.Response(200, json=unusable if input_type == "request" else checked, request=request)
+
+        guardrail: Final = GenericGuardrailAPI(
+            api_base="https://pii.test.guardrail.com",
+            guardrail_name="pii",
+            fail_on_error=False,
+            async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+        )
+        log: Final = _request_log()
+        log.guardrail_token_maps.open_slot("pii")
+
+        sent_on: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [f"My email is {EMAIL}"], "tool_calls": [_lookup_call("{}")]},
+            request_data={},
+            input_type="request",
+            logging_obj=log,
+        )
+        reply: Final = await guardrail.apply_guardrail(
+            inputs={"texts": ["a reply"]}, request_data={}, input_type="response", logging_obj=log
+        )
+
+        assert sent_on["texts"] == [f"My email is {EMAIL}"]
+        assert reply["texts"] == ["checked"]
+        assert [received.get_nowait() for _ in range(received.qsize())] == ["request", "response"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("fail_on_error", [True, False])
     async def test_a_blocked_answer_blocks_even_when_its_token_map_is_malformed(self, fail_on_error: bool) -> None:
         guardrail: Final = _pii_guardrail(

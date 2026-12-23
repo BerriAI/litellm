@@ -27,7 +27,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
-from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
+from litellm.litellm_core_utils.guardrail_token_map import token_map_of, token_maps_of
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
 from litellm.llms import discover_guardrail_translation_mappings, load_guardrail_translation_mappings
@@ -3735,7 +3735,7 @@ def _restoring_request(
     )
     log: Final = _request_log()
     log.guardrail_token_maps.open_slot("pii")
-    assert log.guardrail_token_maps.park("pii", values) is None
+    log.guardrail_token_maps.keep("pii", token_map_of(values))
     return guardrail, log, _chat_request(guardrail, log, **fields)
 
 
@@ -3763,12 +3763,9 @@ def _tool_call_chunk(
 
 
 def _streamed_tool_call_arguments(out: list[object]) -> str:
-    return "".join(
-        tool_call.function.arguments or ""
-        for item in out
-        for choice in getattr(item, "choices", None) or []
-        for tool_call in choice.delta.tool_calls or []
-    )
+    choices: Final = itertools.chain.from_iterable(getattr(item, "choices", None) or [] for item in out)
+    tool_calls: Final = itertools.chain.from_iterable(choice.delta.tool_calls or [] for choice in choices)
+    return "".join(tool_call.function.arguments or "" for tool_call in tool_calls)
 
 
 @contextlib.contextmanager
@@ -3997,7 +3994,18 @@ class TestTokenMapReplies:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         _, log, _ = _restoring_request({PLACEHOLDER: EMAIL})
-        later: Final = _pii_guardrail(SimpleQueue(), returns_token_map=False, guardrail_name="later")
+
+        def echo(request: httpx.Request) -> httpx.Response:
+            texts: Final = json.loads(request.content)["texts"]
+            return httpx.Response(200, json={"action": "GUARDRAIL_INTERVENED", "texts": texts}, request=request)
+
+        later: Final = GenericGuardrailAPI(
+            api_base="https://later.test.guardrail.com",
+            guardrail_name="later",
+            event_hook="post_call",
+            default_on=True,
+            async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(echo)),
+        )
         restored: Final = Message(role="assistant", content=f"Hello {EMAIL}")
 
         with _debug_logs(caplog):
@@ -4008,7 +4016,7 @@ class TestTokenMapReplies:
             )
 
         logged: Final = "\n".join(record.getMessage() for record in caplog.records)
-        assert "Processing choice" in logged
+        assert "Processing choice" in logged and "Generic Guardrail API response" in logged
         assert EMAIL not in logged
 
     @pytest.mark.asyncio
@@ -4087,10 +4095,9 @@ class TestTokenMapReplies:
             ],
         )
 
+        choices: Final = tuple(itertools.chain.from_iterable(item.choices for item in out))
         texts: Final = {
-            index: "".join(
-                choice.delta.content or "" for item in out for choice in item.choices if choice.index == index
-            )
+            index: "".join(choice.delta.content or "" for choice in choices if choice.index == index)
             for index in (0, 1)
         }
         assert texts == {0: f"first {EMAIL}", 1: f"second {EMAIL}"}
@@ -4121,15 +4128,12 @@ class TestTokenMapReplies:
 
         out: Final = await _served_stream(request, chunks)
 
-        calls: Final = [
-            tool_call for item in out for choice in item.choices for tool_call in choice.delta.tool_calls or []
-        ]
+        choices: Final = tuple(itertools.chain.from_iterable(item.choices for item in out))
+        calls: Final = tuple(itertools.chain.from_iterable(choice.delta.tool_calls or [] for choice in choices))
         assert json.loads(_streamed_tool_call_arguments(out)) == {"name": QUOTED_NAME}
         assert (calls[0].id, calls[0].function.name) == ("call_1", "lookup_profile")
         assert "".join(_delta_text(item) for item in out) == "Looking that up."
-        assert [choice.finish_reason for item in out for choice in item.choices if choice.finish_reason] == [
-            "tool_calls"
-        ]
+        assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["tool_calls"]
         assert _streamed_tool_call_arguments(chunks) == '{"name": "<EMAIL_k7f>"}'
 
     @pytest.mark.asyncio
@@ -4148,13 +4152,20 @@ class TestTokenMapReplies:
             ],
         )
 
-        fragments: Final = [
-            ((choice.index, tool_call.index), tool_call.function.arguments or "")
-            for item in out
-            for choice in item.choices
-            for tool_call in choice.delta.tool_calls or []
-        ]
-        calls: Final = {key: "".join(text for at, text in fragments if at == key) for key, _ in fragments}
+        choices: Final = itertools.chain.from_iterable(item.choices for item in out)
+        fragments: Final = tuple(
+            itertools.chain.from_iterable(
+                ((choice.index, tool_call) for tool_call in choice.delta.tool_calls or []) for choice in choices
+            )
+        )
+        calls: Final = {
+            (choice, tool_call.index): "".join(
+                other.function.arguments or ""
+                for other_choice, other in fragments
+                if (other_choice, other.index) == (choice, tool_call.index)
+            )
+            for choice, tool_call in fragments
+        }
         assert calls == {(0, 0): '["Ann"]', (0, 1): '["Bob"]', (1, 0): '["Cy"]'}
 
     @pytest.mark.asyncio

@@ -24,7 +24,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
-from litellm.litellm_core_utils.guardrail_token_map import TokenMap, restored_text, token_maps_of
+from litellm.litellm_core_utils.guardrail_token_map import TokenMap, loggable_reply, restored_text, token_maps_of
 from litellm.litellm_core_utils.url_utils import (
     BlockedAddressError,
     SSRFError,
@@ -767,7 +767,11 @@ class GenericGuardrailAPI(CustomGuardrail):
             response.raise_for_status()
             response_json: Final = _DECODED_JSON.validate_python(response.json())
 
-            verbose_proxy_logger.debug("Generic Guardrail API response: %s", _without_token_map(response_json))
+            answer: Final = _without_token_map(response_json)
+            verbose_proxy_logger.debug(
+                "Generic Guardrail API response: %s",
+                answer if input_type == "request" else loggable_reply(logging_obj, answer),
+            )
 
             guardrail_response: Final = _guardrail_response_from_json(response_json)
 
@@ -783,12 +787,16 @@ class GenericGuardrailAPI(CustomGuardrail):
                     blocked_content=True,
                 )
 
-            if input_type == "request" and guardrail_response.token_map is not None:
-                refusal: Final = token_maps_of(logging_obj).park(self.guardrail_name, guardrail_response.token_map)
-                if refusal is not None:
-                    raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message=refusal)
+            token_maps: Final = token_maps_of(logging_obj)
+            token_map: Final = (
+                token_maps.merged(self.guardrail_name, guardrail_response.token_map)
+                if input_type == "request" and guardrail_response.token_map is not None
+                else None
+            )
+            if isinstance(token_map, str):
+                raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message=token_map)
 
-            return self._build_guardrail_return_inputs(
+            return_inputs: Final = self._build_guardrail_return_inputs(
                 texts=texts,
                 images=images,
                 tools=tools,
@@ -797,6 +805,9 @@ class GenericGuardrailAPI(CustomGuardrail):
                 sent_tool_calls=_SENT_TOOL_CALLS.validate_python(guardrail_request_body.get("tool_calls")),
                 guardrail_response=guardrail_response,
             )
+            if token_map is not None:
+                token_maps.keep(self.guardrail_name, token_map)
+            return return_inputs
 
         except GuardrailRaisedException:
             raise

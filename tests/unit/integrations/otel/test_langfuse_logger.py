@@ -35,6 +35,7 @@ from litellm.integrations.otel.plumbing import context as otel_context  # noqa: 
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.context import set_request_root_span  # noqa: E402
 from litellm.litellm_core_utils import litellm_logging  # noqa: E402
+from litellm.litellm_core_utils.guardrail_token_map import token_map_of  # noqa: E402
 from litellm.litellm_core_utils.litellm_logging import Logging, _maybe_construct_otel_v2  # noqa: E402
 from litellm.proxy._types import UserAPIKeyAuth  # noqa: E402
 from litellm.proxy.utils import ProxyLogging  # noqa: E402
@@ -590,7 +591,7 @@ def test_a_reply_restored_from_a_token_map_keeps_the_real_value_off_the_root_obs
     data: Final = _chat_data({})
     token_maps: Final = data["litellm_logging_obj"].guardrail_token_maps
     token_maps.open_slot("pii")
-    assert token_maps.park("pii", {"<EMAIL_1>": "jane.doe@example.com"}) is None
+    token_maps.keep("pii", token_map_of({"<EMAIL_1>": "jane.doe@example.com"}))
     token_maps.drop("pii")
 
     if stream:

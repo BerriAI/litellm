@@ -33,6 +33,14 @@ def _open_for(*guardrail_names: str) -> GuardrailTokenMaps:
     return token_maps
 
 
+def _park(token_maps: GuardrailTokenMaps, guardrail_name: str, returned: object) -> str | None:
+    merged: Final = token_maps.merged(guardrail_name, returned)
+    if isinstance(merged, str):
+        return merged
+    token_maps.keep(guardrail_name, merged)
+    return None
+
+
 def _values(token_maps: GuardrailTokenMaps, guardrail_name: str) -> dict[str, str] | None:
     parked: Final = token_maps.parked(guardrail_name)
     return None if parked is None else dict(parked.values)
@@ -112,7 +120,7 @@ def test_an_empty_map_changes_nothing() -> None:
 
 def test_printing_token_maps_shows_neither_their_placeholders_nor_their_values() -> None:
     request: Final = _Request(_open_for("pii"))
-    assert request.guardrail_token_maps.park("pii", {"<EMAIL_1>": EMAIL}) is None
+    assert _park(request.guardrail_token_maps, "pii", {"<EMAIL_1>": EMAIL}) is None
     printed: Final = f"{request!r} {request.guardrail_token_maps} {request.guardrail_token_maps.parked('pii')!r}"
     assert EMAIL not in printed and "<EMAIL_1>" not in printed
 
@@ -120,7 +128,7 @@ def test_printing_token_maps_shows_neither_their_placeholders_nor_their_values()
 @pytest.mark.parametrize("returned", [{}, {"<EMAIL_1>": EMAIL}])
 def test_a_well_formed_token_map_is_kept(returned: dict[str, str]) -> None:
     token_maps: Final = _open_for("pii")
-    assert token_maps.park("pii", returned) is None
+    assert _park(token_maps, "pii", returned) is None
     assert _values(token_maps, "pii") == returned
     assert token_maps.restores_reply()
 
@@ -139,20 +147,33 @@ def test_a_well_formed_token_map_is_kept(returned: dict[str, str]) -> None:
 )
 def test_a_malformed_token_map_is_refused_and_not_kept(returned: object) -> None:
     token_maps: Final = _open_for("pii")
-    assert token_maps.park("pii", returned) == INVALID_TOKEN_MAP
+    assert _park(token_maps, "pii", returned) == INVALID_TOKEN_MAP
     assert token_maps.parked("pii") is None
+
+
+def test_a_token_map_restores_nothing_until_it_is_kept() -> None:
+    token_maps: Final = _open_for("pii")
+    assert not isinstance(token_maps.merged("pii", {"<EMAIL_1>": EMAIL}), str)
+    assert token_maps.parked("pii") is None
+    assert not token_maps.restores_reply()
+
+
+def test_a_token_map_is_not_kept_for_a_guardrail_without_a_slot() -> None:
+    token_maps: Final = _open_for("pii")
+    token_maps.keep("other", token_map_of({"<EMAIL_1>": EMAIL}))
+    assert token_maps.parked("other") is None
 
 
 def test_the_limit_covers_every_answer_of_one_request() -> None:
     token_maps: Final = _open_for("pii")
-    assert token_maps.park("pii", {f"<V_{number}>": "v" for number in range(MAX_TOKEN_MAP_ENTRIES)}) is None
-    assert token_maps.park("pii", {"<ONE_MORE>": "v"}) == INVALID_TOKEN_MAP
+    assert _park(token_maps, "pii", {f"<V_{number}>": "v" for number in range(MAX_TOKEN_MAP_ENTRIES)}) is None
+    assert _park(token_maps, "pii", {"<ONE_MORE>": "v"}) == INVALID_TOKEN_MAP
 
 
 def test_a_token_map_with_values_is_refused_for_a_request_that_has_no_slot_and_an_empty_one_is_ignored() -> None:
     token_maps: Final = GuardrailTokenMaps()
-    assert token_maps.park("pii", {"<EMAIL_1>": EMAIL}) == UNRESTORABLE_TOKEN_MAP
-    assert token_maps.park("pii", {}) is None
+    assert _park(token_maps, "pii", {"<EMAIL_1>": EMAIL}) == UNRESTORABLE_TOKEN_MAP
+    assert _park(token_maps, "pii", {}) is None
     assert token_maps.parked("pii") is None
     assert not token_maps.restores_reply()
 
@@ -165,9 +186,9 @@ def test_an_open_slot_alone_does_not_mark_the_reply_as_restored() -> None:
 
 def test_answers_for_one_request_add_up_and_opening_the_slot_again_erases_nothing() -> None:
     token_maps: Final = _open_for("pii")
-    assert token_maps.park("pii", {"<EMAIL_1>": EMAIL}) is None
-    assert token_maps.park("pii", {"<NAME_1>": "Jane", "<EMAIL_1>": EMAIL}) is None
-    assert token_maps.park("pii", {}) is None
+    assert _park(token_maps, "pii", {"<EMAIL_1>": EMAIL}) is None
+    assert _park(token_maps, "pii", {"<NAME_1>": "Jane", "<EMAIL_1>": EMAIL}) is None
+    assert _park(token_maps, "pii", {}) is None
     token_maps.open_slot("pii")
     assert _values(token_maps, "pii") == {"<EMAIL_1>": EMAIL, "<NAME_1>": "Jane"}
 
@@ -175,39 +196,39 @@ def test_answers_for_one_request_add_up_and_opening_the_slot_again_erases_nothin
 @pytest.mark.parametrize("second_guardrail", ["emails", "contacts"], ids=["same_guardrail", "another_guardrail"])
 def test_a_placeholder_that_would_stand_for_two_values_is_refused(second_guardrail: str) -> None:
     token_maps: Final = _open_for("emails", "contacts")
-    assert token_maps.park("emails", {"<EMAIL_1>": EMAIL}) is None
-    assert token_maps.park(second_guardrail, {"<EMAIL_1>": "raj.patel@example.org"}) == CONFLICTING_TOKEN_MAP
+    assert _park(token_maps, "emails", {"<EMAIL_1>": EMAIL}) is None
+    assert _park(token_maps, second_guardrail, {"<EMAIL_1>": "raj.patel@example.org"}) == CONFLICTING_TOKEN_MAP
     assert _values(token_maps, "emails") == {"<EMAIL_1>": EMAIL}
 
 
 @pytest.mark.parametrize(("first", "second"), [("PHONE_1", "PHONE_10"), ("PHONE_10", "PHONE_1")])
 def test_a_placeholder_inside_another_guardrails_placeholder_is_refused(first: str, second: str) -> None:
     token_maps: Final = _open_for("mobile", "office")
-    assert token_maps.park("mobile", {first: "555-0001"}) is None
-    assert token_maps.park("office", {second: "555-0010"}) == CONFLICTING_TOKEN_MAP
+    assert _park(token_maps, "mobile", {first: "555-0001"}) is None
+    assert _park(token_maps, "office", {second: "555-0010"}) == CONFLICTING_TOKEN_MAP
     assert token_maps.parked("office") is None
 
 
 def test_two_guardrails_may_return_the_same_placeholders_and_one_may_use_overlapping_ones() -> None:
     token_maps: Final = _open_for("mobile", "office")
     phones: Final = {"PHONE_1": "555-0001", "PHONE_10": "555-0010"}
-    assert token_maps.park("mobile", phones) is None
-    assert token_maps.park("office", phones) is None
+    assert _park(token_maps, "mobile", phones) is None
+    assert _park(token_maps, "office", phones) is None
 
 
 def test_a_value_that_holds_an_earlier_guardrails_placeholder_is_kept_restored() -> None:
     token_maps: Final = _open_for("emails", "contacts")
-    assert token_maps.park("emails", {"<EMAIL_1>": EMAIL}) is None
-    assert token_maps.park("contacts", {"<CONTACT_1>": "Jane Doe, <EMAIL_1>"}) is None
+    assert _park(token_maps, "emails", {"<EMAIL_1>": EMAIL}) is None
+    assert _park(token_maps, "contacts", {"<CONTACT_1>": "Jane Doe, <EMAIL_1>"}) is None
     assert _values(token_maps, "contacts") == {"<CONTACT_1>": f"Jane Doe, {EMAIL}"}
 
 
 def test_no_refusal_repeats_what_the_token_map_held() -> None:
     token_maps: Final = _open_for("pii")
     refusals: Final = (
-        GuardrailTokenMaps().park("pii", {"<EMAIL_1>": EMAIL}),
-        token_maps.park("pii", {"<EMAIL_1>": 4111111111111111, "<EMAIL_2>": EMAIL}),
-        token_maps.park("pii", {"<EMAIL_1>": EMAIL}) or token_maps.park("pii", {"<EMAIL_1>": "raj@example.org"}),
+        _park(GuardrailTokenMaps(), "pii", {"<EMAIL_1>": EMAIL}),
+        _park(token_maps, "pii", {"<EMAIL_1>": 4111111111111111, "<EMAIL_2>": EMAIL}),
+        _park(token_maps, "pii", {"<EMAIL_1>": EMAIL}) or _park(token_maps, "pii", {"<EMAIL_1>": "raj@example.org"}),
     )
     assert all(refusals)
     said: Final = " ".join(map(str, refusals))
@@ -216,8 +237,8 @@ def test_no_refusal_repeats_what_the_token_map_held() -> None:
 
 def test_each_guardrail_drops_its_own_map() -> None:
     token_maps: Final = _open_for("emails", "names")
-    assert token_maps.park("emails", {"<EMAIL_1>": EMAIL}) is None
-    assert token_maps.park("names", {"<NAME_1>": "Jane"}) is None
+    assert _park(token_maps, "emails", {"<EMAIL_1>": EMAIL}) is None
+    assert _park(token_maps, "names", {"<NAME_1>": "Jane"}) is None
 
     token_maps.drop("emails")
 
@@ -227,7 +248,7 @@ def test_each_guardrail_drops_its_own_map() -> None:
 
 def test_dropping_every_map_keeps_no_value_and_leaves_the_request_marked_as_restored() -> None:
     token_maps: Final = _open_for("emails", "unused")
-    assert token_maps.park("emails", {"<EMAIL_1>": EMAIL}) is None
+    assert _park(token_maps, "emails", {"<EMAIL_1>": EMAIL}) is None
 
     token_maps.drop()
 
@@ -238,7 +259,7 @@ def test_dropping_every_map_keeps_no_value_and_leaves_the_request_marked_as_rest
 
 def test_dropping_the_maps_also_drops_them_from_a_copy_of_the_request() -> None:
     request: Final = _Request(_open_for("pii"))
-    assert request.guardrail_token_maps.park("pii", {"<EMAIL_1>": EMAIL}) is None
+    assert _park(request.guardrail_token_maps, "pii", {"<EMAIL_1>": EMAIL}) is None
     copied: Final = copy.deepcopy(request)
 
     request.guardrail_token_maps.drop()
@@ -249,4 +270,4 @@ def test_dropping_the_maps_also_drops_them_from_a_copy_of_the_request() -> None:
 @pytest.mark.parametrize("carrier", [None, object(), MappingProxyType({"guardrail_token_maps": "x"})])
 def test_a_request_without_a_logging_object_has_no_slot(carrier: object) -> None:
     token_maps_of(carrier).open_slot("pii")
-    assert token_maps_of(carrier).park("pii", {"<EMAIL_1>": EMAIL}) == UNRESTORABLE_TOKEN_MAP
+    assert _park(token_maps_of(carrier), "pii", {"<EMAIL_1>": EMAIL}) == UNRESTORABLE_TOKEN_MAP

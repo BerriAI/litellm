@@ -12,6 +12,7 @@ from starlette.datastructures import State
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.guardrail_token_map import token_map_of
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.utils import get_docs_url, get_openapi_url
 from litellm.types.guardrails import GuardrailEventHooks
@@ -3868,7 +3869,7 @@ async def test_the_log_takes_the_served_stream_text_unless_the_reply_was_restore
     )
     logging_obj.guardrail_token_maps.open_slot("pii")
     if restored_from_a_token_map:
-        logging_obj.guardrail_token_maps.park("pii", {"<EMAIL_k7f>": "jane.doe@example.com"})
+        logging_obj.guardrail_token_maps.keep("pii", token_map_of({"<EMAIL_k7f>": "jane.doe@example.com"}))
     served: Final = [
         ModelResponseStream(
             choices=[StreamingChoices(index=0, delta=Delta(content="Your email is jane.doe@example.com"))]
