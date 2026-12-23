@@ -23,7 +23,8 @@ ASKS: Final = {
         authorization_url token_url registration_url oauth2_flow token_exchange_endpoint audience subject_token_type
         token_exchange_profile allow_all_keys available_on_public_internet delegate_auth_to_upstream
         oauth_passthrough dcr_bridge per_server_oauth_discovery oauth_identity_binding forward_client_meta is_byok
-        byok_description byok_api_key_help_url source_url timeout events preserve_explicit_oauth_settings""".split(),
+        byok_description byok_api_key_help_url source_url timeout events preserve_explicit_oauth_settings
+        additional_auth""".split(),
         "admin",
     ),
 }

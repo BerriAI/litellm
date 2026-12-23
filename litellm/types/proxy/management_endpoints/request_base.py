@@ -1,11 +1,24 @@
-from collections.abc import Sequence
-from typing import Any  # noqa: TID251  # metadata and models stay Any so existing callers keep type-checking
+from collections.abc import Mapping, Sequence
+from typing import (
+    Annotated,
+    Any,  # noqa: TID251  # metadata and models stay Any so existing callers keep type-checking
+    Final,
+)
 
-from pydantic import ConfigDict, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.budget import BudgetLimitList
 from litellm.types.mcp import MCPToolSearchEmbeddingModel, MCPToolSearchRanking
+from litellm.types.proxy.management_endpoints.auth_field_switch import auth_profile_admin_enabled
 from litellm.types.utils import LiteLLMPydanticObjectBase
 
 
@@ -30,8 +43,46 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
     @classmethod
     def reject_unsupported_profile_grants(cls, value: object) -> object:
         if cls is LiteLLM_ObjectPermissionBase and (as_str_mapping(value) or {}).get("mcp_auth_profiles") is not None:
-            raise ValueError("mcp_auth_profiles can only be set when creating a key")
+            raise ValueError(
+                "mcp_auth_profiles can only be set on keys, teams and agents"
+                if auth_profile_admin_enabled()
+                else "mcp_auth_profiles can only be set when creating a key"
+            )
         return value
+
+
+class NewKeyPermission(LiteLLM_ObjectPermissionBase):
+    # ``exclude`` keeps the map out of ordinary permission writes.
+
+    model_config = ConfigDict(frozen=True)
+
+    mcp_auth_profiles: Mapping[str, str] | None = Field(
+        default=None,
+        max_length=256,
+        exclude=True,
+        description="Proxy admins can map a listed MCP server ID to a configured profile or default. Omit to inherit.",
+    )
+
+
+_SHORT_MAP: Final[TypeAdapter[Mapping[str, str] | None]] = TypeAdapter(
+    Mapping[
+        Annotated[str, StringConstraints(strict=True, max_length=256)],
+        Annotated[str, StringConstraints(strict=True, max_length=64)],
+    ]
+    | None
+)
+
+
+def parse_account_permission(value: object) -> object:
+    """While the switch is on, keep a sent account map on the request. The refusal never repeats the value."""
+    sent: Final = as_str_mapping(value)
+    if not auth_profile_admin_enabled() or sent is None or "mcp_auth_profiles" not in sent:
+        return value
+    try:
+        _SHORT_MAP.validate_python(sent["mcp_auth_profiles"])
+    except ValidationError:
+        raise ValueError("mcp_auth_profiles must map MCP server ids to account ids, both short strings") from None
+    return NewKeyPermission.model_validate(value)
 
 
 class GenerateRequestBase(LiteLLMPydanticObjectBase):

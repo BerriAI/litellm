@@ -34,6 +34,7 @@ from litellm.proxy._types import (  # key request types; user request types; tea
     DeleteUserRequest,
     KeyRequest,
     LiteLLM_BudgetTable,
+    LiteLLM_MCPServerTable,
     LiteLLM_TeamMembership,
     LiteLLM_UserTable,
     ManagementEndpointLoggingPayload,
@@ -878,13 +879,18 @@ class _ObjectItems(Protocol):
     def __iter__(self) -> Iterator[object]: ...
 
 
+# MCP server answers gained these fields, so a server's span leaves them out.
+_SERVER_SPAN_HIDDEN: Final = _CREDENTIAL_FIELDS | {"additional_auth", "broken_assignments"}
+
+
 def _without_credential_fields(value: object, depth: int = 0) -> object:
     plain: Final[object] = dict(value) if isinstance(value, BaseModel) else value
     mapping: Final = _object_mapping(plain)
     within_bound: Final = depth < DEFAULT_MAX_RECURSE_DEPTH
+    hidden: Final = _SERVER_SPAN_HIDDEN if isinstance(value, LiteLLM_MCPServerTable) else _CREDENTIAL_FIELDS
     if mapping is not None:
         return (
-            {k: _without_credential_fields(v, depth + 1) for k, v in mapping.items() if k not in _CREDENTIAL_FIELDS}
+            {k: _without_credential_fields(v, depth + 1) for k, v in mapping.items() if k not in hidden}
             if within_bound
             else None
         )
@@ -960,7 +966,8 @@ async def _emit_management_endpoint_otel_span(
     if log_payload and exception is None and result is not None:
         try:
             raw: Final = _response_fields(result)
-            top_level: Final = {k: v for k, v in raw.items() if k not in _CREDENTIAL_FIELDS}
+            hidden: Final = _SERVER_SPAN_HIDDEN if isinstance(result, LiteLLM_MCPServerTable) else _CREDENTIAL_FIELDS
+            top_level: Final = {k: v for k, v in raw.items() if k not in hidden}
             _redact_env_var_values(top_level)
             _response = {k: _without_credential_fields(v) for k, v in top_level.items()}
         except Exception:
