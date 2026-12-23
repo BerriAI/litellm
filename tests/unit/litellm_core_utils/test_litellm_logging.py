@@ -6466,6 +6466,7 @@ async def _log_through_a_logging_only_guardrail(
     guardrail: CustomLogger,
     reply: str = _REPLY_WITH_PHONE,
     served_reply: str | None = None,
+    prompt_content: object = _PROMPT_WITH_PHONE,
 ) -> tuple[_LoggedSuccess, ModelResponse]:
     from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
 
@@ -6486,7 +6487,7 @@ async def _log_through_a_logging_only_guardrail(
     client_response: Final = _chat_reply(reply)
     logging_obj: Final = LitellmLogging(
         model="gpt-4o",
-        messages=[{"role": "user", "content": _PROMPT_WITH_PHONE}],
+        messages=[{"role": "user", "content": prompt_content}],
         stream=stream,
         call_type="acompletion" if is_async else "completion",
         start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
@@ -6529,6 +6530,26 @@ async def test_a_logging_only_guardrail_that_masks_the_call_masks_the_standard_l
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("strip", [False, True])
+async def test_a_logging_only_guardrail_that_masks_a_prompt_logs_its_image_only_without_strip_base64_files_from_logs(
+    is_async: bool, strip: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    text: Final = {"type": "text", "text": _PROMPT_WITH_PHONE}
+    image: Final = {"type": "image_url", "image_url": {"url": "https://example.com/scan.png"}}
+
+    logged, _ = await _log_through_a_logging_only_guardrail(
+        is_async, False, _phone_masking_guardrail(masks=True), prompt_content=[text, image]
+    )
+
+    masked_text: Final = {"type": "text", "text": _phone_masked(_PROMPT_WITH_PHONE)}
+    assert logged.standard_logging_object["messages"] == [
+        {"role": "user", "content": [masked_text] if strip else [masked_text, image]}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 async def test_a_logging_only_guardrail_that_masks_nothing_leaves_the_standard_logging_payload_as_built(
     is_async: bool, stream: bool
@@ -6556,6 +6577,24 @@ async def test_a_logging_only_guardrail_masks_the_reply_a_post_call_guardrail_al
 
     assert _reply_text(logged.standard_logging_object["response"]) == _phone_masked(served_reply)
     assert _reply_text(client_response) == raw_reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_logging_only_guardrail_with_nothing_left_to_mask_logs_the_reply_a_post_call_guardrail_masked(
+    is_async: bool, stream: bool
+) -> None:
+    served_reply: Final = _phone_masked(_REPLY_WITH_PHONE)
+
+    logged, client_response = await _log_through_a_phone_masking_guardrail(
+        is_async, stream, masks=True, reply=_REPLY_WITH_PHONE, served_reply=served_reply
+    )
+
+    assert _reply_text(logged.response_obj) == served_reply
+    assert logged.streamed_reply_texts == ((served_reply,) if stream else ())
+    assert _reply_text(logged.standard_logging_object["response"]) == served_reply
+    assert _reply_text(client_response) == _REPLY_WITH_PHONE
 
 
 @pytest.mark.asyncio

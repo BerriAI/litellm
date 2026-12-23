@@ -1223,6 +1223,7 @@ def _logged_content(details: Mapping[str, object], reply: object) -> _LoggedCont
 @dataclass(frozen=True, slots=True)
 class _GuardrailHookInput:
     unhooked_result: object
+    served_text_differs: bool
     prompt_fields_fingerprint: bytes | None
     content: _LoggedContent | None
 
@@ -1245,7 +1246,7 @@ def _guardrail_masked_logged_messages(run: _GuardrailHookRun) -> bool:
 
 def _guardrail_masked_reply(run: _GuardrailHookRun) -> bool:
     content: Final = run.hook_input.content
-    return content is not None and content_leaves(run.result) != content.reply
+    return content is not None and (run.hook_input.served_text_differs or content_leaves(run.result) != content.reply)
 
 
 def _loggable_messages(messages: object) -> _LoggableMessages | ValidationError:
@@ -3124,6 +3125,7 @@ class Logging(LiteLLMLoggingBaseClass):
             result=hook_input,
             hook_input=_GuardrailHookInput(
                 unhooked_result=result,
+                served_text_differs=hook_input is not result,
                 prompt_fields_fingerprint=logged_content_fingerprint(details, result),
                 content=_logged_content(details, hook_input) if rewrites_content else None,
             ),
@@ -3206,7 +3208,7 @@ class Logging(LiteLLMLoggingBaseClass):
         loggable: Final = _loggable_messages(with_system_prompt)
         if isinstance(loggable, ValidationError):
             return {"messages": with_system_prompt}
-        return self._logged_truncated_messages(truncate_base64_in_messages(loggable))
+        return self._logged_truncated_messages(logged_request_messages(truncate_base64_in_messages(loggable)))
 
     async def _async_logged_messages(self, details: Mapping[str, object]) -> Mapping[str, object]:
         with_system_prompt: Final = StandardLoggingPayloadSetup.append_system_prompt_messages(
@@ -3215,7 +3217,9 @@ class Logging(LiteLLMLoggingBaseClass):
         loggable: Final = _loggable_messages(with_system_prompt)
         if isinstance(loggable, ValidationError):
             return {"messages": with_system_prompt}
-        return self._logged_truncated_messages(await truncate_base64_in_messages_async(loggable))
+        return self._logged_truncated_messages(
+            logged_request_messages(await truncate_base64_in_messages_async(loggable))
+        )
 
     def _logged_truncated_messages(self, logged: _LoggableMessages) -> Mapping[str, object]:
         self.truncated_messages_for_logging = logged
