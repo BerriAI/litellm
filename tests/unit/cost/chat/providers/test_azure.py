@@ -2,11 +2,15 @@
 Test Azure OpenAI cost calculator — service_tier pricing.
 """
 
+from typing import Final
+
 import pytest
 
 import litellm
 from litellm.cost.chat.providers.azure import cost_per_token
-from litellm.types.utils import Usage
+from litellm.cost.entry import response_cost_calculator
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
+from litellm.types.utils import ModelResponse, Usage
 
 
 # Register a test model with tier-specific pricing
@@ -73,3 +77,55 @@ class TestAzureServiceTierCostCalculation:
 
         assert abs(none_prompt - standard_prompt) < 1e-10
         assert abs(none_completion - standard_completion) < 1e-10
+
+
+def _azure_flex_request_cost(deployment: str, served_model: str, call_type: str, prompt_tokens: int) -> float:
+    if call_type == "aresponses":
+        response = ResponsesAPIResponse(
+            id="resp_test",
+            created_at=1700000000,
+            output=[],
+            model=deployment,
+            service_tier="flex",
+            usage=ResponseAPIUsage(input_tokens=prompt_tokens, output_tokens=100, total_tokens=prompt_tokens + 100),
+        )
+        response._hidden_params = {"headers": {"x-ms-served-model": served_model}}
+    else:
+        response = ModelResponse(
+            model=served_model,
+            service_tier="flex",
+            usage=Usage(prompt_tokens=prompt_tokens, completion_tokens=100, total_tokens=prompt_tokens + 100),
+        )
+    return response_cost_calculator(
+        response_object=response,
+        model=f"azure/{deployment}",
+        custom_llm_provider="azure",
+        call_type=call_type,
+        optional_params={"service_tier": "flex"},
+    )
+
+
+@pytest.mark.parametrize("prompt_tokens", [1000, 300000])
+@pytest.mark.parametrize("call_type", ["acompletion", "aresponses"])
+@pytest.mark.parametrize(
+    ("deployment", "served_model"),
+    [
+        ("gpt-6-astra", "gpt-6-astra-2026-09-03"),
+        ("gpt-6.2-astra", "gpt-6.2-astra-2026-11-17"),
+        ("gpt-6.2-sol", "gpt-6.2-sol-2026-11-17"),
+    ],
+)
+def test_azure_flex_request_is_charged_the_flex_rate_of_its_deployment_row(
+    deployment: str, served_model: str, call_type: str, prompt_tokens: int
+):
+    row: Final = litellm.model_cost[f"azure/{deployment}"]
+    long_context: Final = "_above_272k_tokens" if prompt_tokens > 272000 else ""
+    input_rate: Final = row[f"input_cost_per_token{long_context}_flex"]
+    output_rate: Final = row[f"output_cost_per_token{long_context}_flex"]
+
+    cost: Final = _azure_flex_request_cost(deployment, served_model, call_type, prompt_tokens)
+
+    assert input_rate < row[f"input_cost_per_token{long_context}"], f"{deployment} flex input rate is not a discount"
+    assert cost == pytest.approx(prompt_tokens * input_rate + 100 * output_rate), (
+        f"{deployment} {call_type} flex request with {prompt_tokens} prompt tokens was not charged the flex rate"
+    )
