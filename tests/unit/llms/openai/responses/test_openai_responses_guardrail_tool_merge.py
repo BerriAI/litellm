@@ -580,12 +580,31 @@ def test_top_level_custom_tool_stays_custom_when_the_guardrail_edits_its_descrip
     assert list(merged) == [original[0], {**custom, "description": "Run a SHELL command"}, original[2]]
 
 
-def test_top_level_custom_tool_never_gains_function_only_fields_from_a_guardrail_edit() -> None:
+@pytest.mark.parametrize(
+    "schema_edit",
+    ({"strict": True}, {"parameters": {"type": "object", "properties": {"content": {"type": "string", "maxLength": 10}}}}),
+    ids=("strict", "parameters"),
+)
+def test_a_guardrail_edit_to_a_custom_tools_generated_schema_still_reaches_the_provider(
+    schema_edit: Mapping[str, object],
+) -> None:
     custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", "format": _GRAMMAR}
     groups: Final = _groups([custom])
     edited: Final = copy.deepcopy(_flat(groups))
-    edited[0]["function"]["strict"] = True
-    edited[0]["function"]["parameters"]["properties"]["content"]["maxLength"] = 10
+    edited[0]["function"].update(schema_edit)
+
+    merged: Final = merge_guardrailed_tools([custom], groups, edited)
+
+    assert merged[0]["type"] == "function"
+    assert schema_edit.items() <= merged[0].items()
+
+
+def test_fields_the_provider_does_not_know_are_not_copied_from_the_guardrail_onto_a_custom_tool() -> None:
+    custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", "format": _GRAMMAR}
+    groups: Final = _groups([custom])
+    edited: Final = copy.deepcopy(_flat(groups))
+    edited[0]["guardrail_note"] = "checked"
+    edited[0]["function"]["guardrail_note"] = "checked"
 
     merged: Final = merge_guardrailed_tools([custom], groups, edited)
 
