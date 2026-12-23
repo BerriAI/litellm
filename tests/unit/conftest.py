@@ -2,6 +2,7 @@ import asyncio
 import base64
 import concurrent.futures
 import importlib
+import itertools
 import logging
 import os
 import shutil
@@ -151,6 +152,7 @@ run_in_utc()
 import litellm  # noqa: E402  # litellm reads LITELLM_LOCAL_MODEL_COST_MAP at import
 import litellm._redis  # noqa: E402  # same import-time dependency; _flush_client_caches clears its state
 from litellm._logging import ALL_LOGGERS  # noqa: E402  # same import-time dependency
+from litellm._logging_facilities import FACILITY_LOGGERS  # noqa: E402  # same import-time dependency
 from litellm.anthropic_beta_headers_manager import (
     reload_beta_headers_config,  # noqa: E402  # same import-time dependency
 )
@@ -194,6 +196,10 @@ from litellm.router_utils.global_callback_holders import (  # noqa: E402  # same
 )
 
 LOOPBACK_HOSTS: Final = ["127.0.0.1", "::1", "localhost"]
+ISOLATED_LOGGERS: Final = (
+    *ALL_LOGGERS,
+    *(logging.getLogger(name) for name in itertools.chain.from_iterable(FACILITY_LOGGERS.values())),
+)
 AMBIENT_AZURE_CREDENTIAL_ENV_VARS: Final = (
     "AZURE_AD_TOKEN",
     "AZURE_TENANT_ID",
@@ -505,7 +511,7 @@ def isolate_litellm_globals() -> Iterator[None]:
     }
     original_loggers: Final = {
         logger: (logger.level, logger.disabled, logger.propagate, list(logger.handlers), list(logger.filters))
-        for logger in ALL_LOGGERS
+        for logger in ISOLATED_LOGGERS
     }
     original_tool_policy_registry: Final = tool_registry_writer_module._tool_policy_registry
     _flush_client_caches()
