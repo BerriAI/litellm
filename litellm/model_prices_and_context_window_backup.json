@@ -25586,25 +25586,31 @@
     "qwencloud/qwen-image-2.0": {
         "litellm_provider": "qwencloud",
         "mode": "image_generation",
+        "output_cost_per_image": 0.035,
         "source": "https://www.qwencloud.com/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwencloud/qwen-image-2.0-pro": {
         "litellm_provider": "qwencloud",
         "mode": "image_generation",
+        "output_cost_per_image": 0.075,
         "source": "https://www.qwencloud.com/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwencloud/qwen-image-3.0": {
         "litellm_provider": "qwencloud",
         "mode": "image_generation",
+        "output_cost_per_image": 0.03,
         "source": "https://www.qwencloud.com/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwencloud/qwen-image-3.0-pro": {
@@ -25612,7 +25618,8 @@
         "mode": "image_generation",
         "source": "https://www.qwencloud.com/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwencloud/wan3.0-video": {
@@ -27617,25 +27624,31 @@
     "qwen_ai_platform/qwen-image-2.0": {
         "litellm_provider": "qwen_ai_platform",
         "mode": "image_generation",
+        "output_cost_per_image": 0.028671,
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwen_ai_platform/qwen-image-2.0-pro": {
         "litellm_provider": "qwen_ai_platform",
         "mode": "image_generation",
+        "output_cost_per_image": 0.071676,
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwen_ai_platform/qwen-image-3.0": {
         "litellm_provider": "qwen_ai_platform",
         "mode": "image_generation",
+        "output_cost_per_image": 0.024754,
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwen_ai_platform/qwen-image-3.0-pro": {
@@ -27643,7 +27656,8 @@
         "mode": "image_generation",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwen_ai_platform/wan3.0-video": {
