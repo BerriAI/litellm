@@ -13019,8 +13019,15 @@ async def codex_catalog_rows_for_key(user_api_key_dict: UserAPIKeyAuth) -> tuple
         await request_caller_aliases(user_api_key_dict),
         await _listing_hidden_names(None),
     )
+    team_id: Final = user_api_key_dict.team_id
+    descriptions: Final = configured_descriptions(
+        listing.labels,
+        llm_router,
+        team_id=team_id,
+        include_all_teams=team_id is None and user_api_key_has_admin_view(user_api_key_dict),
+    )
     return await asyncio.to_thread(
-        codex_catalog_rows, listing.rows, listing.entries, llm_router, user_api_key_dict.team_id, listing.labels
+        codex_catalog_rows, listing.rows, listing.entries, llm_router, team_id, listing.labels, descriptions
     )
 
 

@@ -123,6 +123,7 @@ class CodexStockModel(LiteLLMBaseModel):
 
     slug: str
     display_name: str
+    description: str | None = None
     priority: int
     visibility: str
     supported_in_api: bool = True

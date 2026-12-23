@@ -1144,6 +1144,35 @@ class TestCodexModelSync:
             [_STOCK_FAST_TIER],
         )
 
+    def test_a_configured_description_takes_the_one_the_proxy_serves_this_key(self, tmp_path):
+        names = ("mystery", "gpt-5.5", "plain")
+        self._sync(
+            self._listing(*(self._row(name) for name in names)),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("mystery", "anthropic/claude-opus-4-7", description="Configured"),
+                self._deployment("gpt-5.5", "openai/gpt-5.5", description="Configured"),
+                self._deployment("plain"),
+            ),
+            served=_FakeResponse(
+                200,
+                {
+                    "models": [
+                        {"slug": name, "display_name": name, "description": f"Served {name}", "priority": 0}
+                        | {"visibility": "list"}
+                        for name in names
+                    ]
+                },
+            ),
+        )
+
+        entries = self._entries(tmp_path)
+        assert {name: entries[name]["description"] for name in names} == {
+            "mystery": "Served mystery",
+            "gpt-5.5": "Served gpt-5.5",
+            "plain": None,
+        }
+
     def test_a_team_copy_of_a_shared_name_leaves_the_shared_name_on_the_installed_codex_values(self, tmp_path):
         self._sync(
             self._listing(self._row("gpt-5.5")),
@@ -1246,7 +1275,7 @@ class TestCodexModelSync:
                 _FakeResponse(500),
                 None,
                 [
-                    "litellm: Codex keeps its own display names and service tiers: "
+                    "litellm: Codex keeps its own display names, descriptions and service tiers: "
                     "http://localhost:4000/v1/models?client_version=0.165.0 served no Codex catalog"
                 ],
             ),
@@ -1254,7 +1283,10 @@ class TestCodexModelSync:
                 {"display_name": "Configured"},
                 None,
                 _FakeRun(version=None),
-                ["litellm: Codex keeps its own display names and service tiers: `codex --version` printed no version"],
+                [
+                    "litellm: Codex keeps its own display names, descriptions and service tiers: "
+                    "`codex --version` printed no version"
+                ],
             ),
         ],
         ids=["nothing_configured", "served_catalog_fails", "codex_version_unreadable"],

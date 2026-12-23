@@ -346,6 +346,21 @@ def test_native_catalog_offers_the_declared_reasoning_efforts_the_requesting_cod
     assert [level["effort"] for level in added["supported_reasoning_levels"]] == expected_efforts
 
 
+def test_native_catalog_shows_the_configured_description_of_an_added_litellm_model(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    described: Final = {**_open_weights("open-weights"), "model_info": {"description": "Fast default for code review"}}
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[described, _open_weights("undescribed")]))
+    respx_mock.get(f"{_BASE}/models").respond(json=_UPSTREAM_CATALOG, headers={"etag": '"upstream-v1"'})
+    response: Final = client.get("/backend-api/codex/models?client_version=0.166.0", headers=_HEADERS)
+    assert response.status_code == 200
+    added: Final = response.json()["models"][len(_UPSTREAM_CATALOG["models"]) :]
+    assert {model["slug"]: model["description"] for model in added} == {
+        "open-weights": "Fast default for code review",
+        "undescribed": None,
+    }
+
+
 @pytest.mark.parametrize(
     ("query", "cut"),
     [
