@@ -5,16 +5,16 @@ import pytest
 from pydantic import BaseModel
 
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import NativeDatabase
+from litellm.rust_bridge._rust import RustDatabase
 
 
 class _Repository:
-    def __init__(self, database: NativeDatabase) -> None:
+    def __init__(self, database: RustDatabase) -> None:
         self.database = database
 
 
-def _database() -> NativeDatabase:
-    return cast(NativeDatabase, object())
+def _database() -> RustDatabase:
+    return cast(RustDatabase, object())
 
 
 @pytest.fixture(autouse=True)

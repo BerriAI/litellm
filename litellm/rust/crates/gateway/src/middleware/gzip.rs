@@ -22,7 +22,7 @@ pub(crate) fn is_gzip_accepted(headers: &HeaderMap) -> bool {
 }
 
 /// `text` gzipped at the default level.
-pub(crate) fn gzipped(text: &[u8]) -> std::io::Result<Vec<u8>> {
+pub(crate) fn gzip_bytes(text: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(text)?;
     encoder.finish()
@@ -61,7 +61,7 @@ mod tests {
     #[rstest]
     fn gzipped_text_decodes_back() {
         let mut text = String::new();
-        GzDecoder::new(gzipped(b"metrics").unwrap().as_slice())
+        GzDecoder::new(gzip_bytes(b"metrics").unwrap().as_slice())
             .read_to_string(&mut text)
             .unwrap();
         assert_eq!(text, "metrics");

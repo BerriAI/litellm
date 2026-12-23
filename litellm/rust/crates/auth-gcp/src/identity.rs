@@ -47,7 +47,7 @@ impl GcpAuth {
     }
 
     pub async fn access_token(&self, source: CredentialSource) -> Result<SecretValue, Error> {
-        self.load_provider(source).await?.token().await
+        self.load_provider(source).await?.fetch_token().await
     }
 
     pub(crate) async fn load_provider(
@@ -78,7 +78,7 @@ impl GcpAuth {
         key: &CredentialCacheKey,
         source: &dyn GcpTokenSource,
     ) -> Result<SecretValue, Error> {
-        let token = source.token().await;
+        let token = source.fetch_token().await;
         if token.as_ref().is_err_and(|error| {
             !litellm_error::find::<CredentialsError>(error)
                 .is_some_and(CredentialsError::is_transient)
@@ -90,8 +90,8 @@ impl GcpAuth {
 }
 
 pub trait GcpTokenSource: Send + Sync {
-    fn project_id(&self) -> GcpAuthFuture<'_, String>;
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue>;
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String>;
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue>;
 }
 
 pub trait GcpProviderLoader: Send + Sync {
@@ -103,7 +103,7 @@ pub type GcpAuthFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + 
 pub(crate) struct ServiceAccountTokenSource(pub(crate) Arc<dyn TokenProvider>);
 
 impl GcpTokenSource for ServiceAccountTokenSource {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async move {
             self.0
                 .project_id()
@@ -113,7 +113,7 @@ impl GcpTokenSource for ServiceAccountTokenSource {
         })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
         Box::pin(async move {
             self.0
                 .token(&[CLOUD_PLATFORM_SCOPE])
@@ -130,7 +130,7 @@ pub(crate) struct SdkTokenSource {
 }
 
 impl GcpTokenSource for SdkTokenSource {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async move {
             self.project_id
                 .clone()
@@ -140,7 +140,7 @@ impl GcpTokenSource for SdkTokenSource {
         })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
         Box::pin(async move {
             self.credentials
                 .access_token()
@@ -156,7 +156,7 @@ impl GcpTokenSource for SdkTokenSource {
 struct HeaderTokenSource(Credentials);
 
 impl GcpTokenSource for HeaderTokenSource {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async {
             Err(Error::CredentialAcquisition(ErrorDetail::Unresolved {
                 subject: "GCP resource project",
@@ -164,7 +164,7 @@ impl GcpTokenSource for HeaderTokenSource {
         })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
         Box::pin(async {
             let CacheableResource::New { data, .. } = self
                 .0
@@ -447,7 +447,7 @@ pub(crate) enum CredentialCacheKey {
 
 impl CredentialCacheKey {
     /// Trusted credentials text, keyed by the version of the file it names when it names one.
-    pub(crate) fn versioned(configured: &str) -> Self {
+    pub(crate) fn for_credentials(configured: &str) -> Self {
         match FileVersion::of(configured) {
             Some(version) => Self::KeyFile {
                 path: configured.to_owned(),
@@ -564,16 +564,16 @@ mod tests {
         let provider = NativeProviderLoader.load(source).await.unwrap();
 
         assert!(matches!(
-            provider.project_id().await,
+            provider.fetch_project_id().await,
             Err(Error::CredentialAcquisition(ErrorDetail::Unresolved {
                 subject: "GCP resource project"
             }))
         ));
-        let original = provider.token().await.unwrap();
+        let original = provider.fetch_token().await.unwrap();
         tokio::time::pause();
         tokio::time::advance(std::time::Duration::from_secs(3601)).await;
         tokio::time::resume();
-        let refreshed = provider.token().await.unwrap();
+        let refreshed = provider.fetch_token().await.unwrap();
         assert_ne!(original, refreshed);
         assert_eq!(requests.load(Ordering::SeqCst), expected_requests);
         server.abort();
@@ -677,10 +677,10 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), "{}").unwrap();
         let path = file.path().to_str().unwrap();
-        let before = CredentialCacheKey::versioned(path);
+        let before = CredentialCacheKey::for_credentials(path);
         std::fs::write(file.path(), r#"{"rotated": true}"#).unwrap();
         assert!(matches!(before, CredentialCacheKey::KeyFile { .. }));
-        assert_ne!(before, CredentialCacheKey::versioned(path));
+        assert_ne!(before, CredentialCacheKey::for_credentials(path));
     }
 
     #[rstest::rstest]
@@ -691,12 +691,12 @@ mod tests {
         file.as_file()
             .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
             .unwrap();
-        let before = CredentialCacheKey::versioned(path);
+        let before = CredentialCacheKey::for_credentials(path);
         file.as_file()
             .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_060))
             .unwrap();
         assert!(matches!(before, CredentialCacheKey::KeyFile { .. }));
-        assert_ne!(before, CredentialCacheKey::versioned(path));
+        assert_ne!(before, CredentialCacheKey::for_credentials(path));
     }
 
     #[rstest::rstest]
@@ -715,7 +715,7 @@ mod tests {
     #[rstest::rstest]
     fn credentials_text_that_names_no_file_is_keyed_by_its_text() {
         assert_eq!(
-            CredentialCacheKey::versioned(r#"{"type":"service_account"}"#),
+            CredentialCacheKey::for_credentials(r#"{"type":"service_account"}"#),
             CredentialCacheKey::Trusted(sha256(r#"{"type":"service_account"}"#))
         );
     }
@@ -723,11 +723,11 @@ mod tests {
     struct Refusing(bool);
 
     impl GcpTokenSource for Refusing {
-        fn project_id(&self) -> GcpAuthFuture<'_, String> {
+        fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
             Box::pin(async { Err(unresolved_token()) })
         }
 
-        fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+        fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
             Box::pin(async {
                 Err(auth_acquisition_error(CredentialsError::from_msg(
                     self.0, "refused",

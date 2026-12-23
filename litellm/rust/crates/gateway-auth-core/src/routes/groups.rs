@@ -1,8 +1,13 @@
 use std::{collections::HashMap, sync::Arc};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use strum::VariantArray;
 
-use super::{MissingRouteGroup, table::RouteGroup, template::Template};
+use super::{
+    MissingRouteGroup,
+    table::{FINE_TUNING_JOB_ROUTES, MANAGED_ID_PREFIX, RouteGroup},
+    template::Template,
+};
 
 #[derive(Debug)]
 pub(super) struct Entries {
@@ -18,10 +23,42 @@ impl Entries {
     }
 
     fn matches_compiled(&self, route: &str) -> bool {
-        self.templates
+        let gemini_v1_action = is_gemini_v1_action(route);
+        self.routes
             .iter()
-            .any(|template| template.matches_compiled(route))
+            .zip(&self.templates)
+            .filter(|(entry, _)| !gemini_v1_action || reaches_gemini_v1_action(route, entry))
+            .any(|(_, template)| template.matches_compiled(route))
     }
+}
+
+const V1_ROOT: &str = "/v1/";
+const GEMINI_V1_ACTIONS: [&str; 3] = [":countTokens", ":generateContent", ":streamGenerateContent"];
+
+/// `GEMINI_V1_ACTION_ROUTE`: google-genai's default `/v1/models/{model}:<action>` inference path.
+fn is_gemini_v1_action(route: &str) -> bool {
+    route
+        .strip_suffix('\n')
+        .unwrap_or(route)
+        .strip_prefix("/v1/models/")
+        .and_then(|rest| {
+            GEMINI_V1_ACTIONS
+                .iter()
+                .find_map(|action| rest.strip_suffix(action))
+        })
+        .is_some_and(|model| !model.contains('\n'))
+}
+
+/// `grants_reaching_route`: a grant narrower than `/v1/*` (`/v1/models`, `/v1/models/{model_id}`,
+/// `/v1/model*`) only shares the Gemini v1 prefix, so Gemini inference needs its own route or
+/// template, or a grant of all of `/v1`.
+fn reaches_gemini_v1_action(route: &str, allowed: &str) -> bool {
+    allowed == route
+        || is_gemini_v1_action(allowed)
+        || allowed
+            .trim_end_matches('*')
+            .strip_prefix(V1_ROOT)
+            .is_none_or(str::is_empty)
 }
 
 /// `LiteLLMRoutes` by member name, which the host hands in with its settings.
@@ -41,12 +78,18 @@ impl<'a> RouteAllowlist<'a> {
         self.groups.is_route_allowed(route, self.entries)
     }
 
+    /// Whether a team may act for the route. This picks the team a request is limited and billed
+    /// as and grants no route, so a group still lists a fine-tuning job read by the provider's id.
+    pub fn lists_for_team(&self, route: &str) -> bool {
+        self.groups.lists_route(route, self.entries)
+    }
+
     pub fn entries(&self) -> &'a [String] {
         self.entries
     }
 
     /// `get_actual_routes`
-    pub fn expanded(&self) -> Vec<String> {
+    pub fn actual_routes(&self) -> Vec<String> {
         self.groups.actual_routes(self.entries)
     }
 
@@ -116,13 +159,25 @@ impl RouteGroups {
 
     /// `_allowed_routes_check` over an operator's list: each entry is a `LiteLLMRoutes` group name
     /// whose templates match as starlette `compile_path` compiles them,
-    /// an exact route, or a prefix ending in `*`.
+    /// an exact route, or a prefix ending in `*`. A group never grants a fine-tuning job read by
+    /// the provider's own id, which the proxy would fetch with its own credentials.
     pub fn is_route_allowed<S: AsRef<str>>(&self, route: &str, allowed_routes: &[S]) -> bool {
+        let group_grants = !is_raw_provider_fine_tuning_job_route(route);
+        allowed_routes
+            .iter()
+            .any(|allowed| match self.0.get(allowed.as_ref()) {
+                Some(entries) => group_grants && entries.matches_compiled(route),
+                None => grants_route(route, allowed.as_ref()),
+            })
+    }
+
+    /// [`Self::is_route_allowed`] with every route a group lists, read by provider id or not.
+    fn lists_route<S: AsRef<str>>(&self, route: &str, allowed_routes: &[S]) -> bool {
         allowed_routes
             .iter()
             .any(|allowed| match self.0.get(allowed.as_ref()) {
                 Some(entries) => entries.matches_compiled(route),
-                None => matches_wildcard(route, allowed.as_ref()),
+                None => grants_route(route, allowed.as_ref()),
             })
     }
 
@@ -143,6 +198,27 @@ impl RouteGroups {
             })
             .collect()
     }
+}
+
+/// `route_matches_wildcard_pattern` over `grants_reaching_route`: an exact route or a prefix ending
+/// in `*`, never a grant that only shares a Gemini v1 action's prefix.
+pub(crate) fn grants_route(route: &str, allowed: &str) -> bool {
+    (!is_gemini_v1_action(route) || reaches_gemini_v1_action(route, allowed))
+        && matches_wildcard(route, allowed)
+}
+
+/// `RouteChecks.is_raw_provider_fine_tuning_job_route`: a read of one fine-tuning job whose id is
+/// not one the proxy issued, which is base64 of UTF-8 text starting with [`MANAGED_ID_PREFIX`].
+pub fn is_raw_provider_fine_tuning_job_route(route: &str) -> bool {
+    if !FINE_TUNING_JOB_ROUTES.matches(route) {
+        return false;
+    }
+    let id = route.rsplit('/').next().unwrap_or_default();
+    !URL_SAFE_NO_PAD
+        .decode(id.trim_end_matches('='))
+        .ok()
+        .and_then(|decoded| String::from_utf8(decoded).ok())
+        .is_some_and(|decoded| decoded.starts_with(MANAGED_ID_PREFIX))
 }
 
 /// `route_matches_wildcard_pattern`: a trailing `*` matches by prefix, anything else exactly.
@@ -191,8 +267,127 @@ mod tests {
         "/v1beta/models/a\nb:generateContent",
         false
     )]
+    #[case::gemini_v1_template(
+        "google_routes",
+        "/v1/models/gemini-2.5-flash:generateContent",
+        true
+    )]
+    #[case::gemini_v1_exact(
+        "/v1/models/gemini-2.5-flash:generateContent",
+        "/v1/models/gemini-2.5-flash:generateContent",
+        true
+    )]
+    #[case::model_id_template_is_not_gemini_v1(
+        "internal_user_routes",
+        "/v1/models/gemini-2.5-flash:generateContent",
+        false
+    )]
+    #[case::model_id_template_still_retrieves("internal_user_routes", "/v1/models/gpt-4o", true)]
+    #[case::model_list_wildcard_is_not_gemini_v1(
+        "/v1/models*",
+        "/v1/models/gemini-2.5-flash:countTokens",
+        false
+    )]
+    #[case::model_list_wildcard_is_not_gemini_v1_before_a_final_newline(
+        "/v1/models*",
+        "/v1/models/gemini-2.5-flash:generateContent\n",
+        false
+    )]
+    #[case::model_id_template_is_not_gemini_v1_before_a_final_newline(
+        "internal_user_routes",
+        "/v1/models/gemini-2.5-flash:generateContent\n",
+        false
+    )]
+    #[case::gemini_v1_template_before_a_final_newline(
+        "google_routes",
+        "/v1/models/gemini-2.5-flash:generateContent\n",
+        true
+    )]
+    #[case::model_wildcard_is_not_gemini_v1(
+        "/v1/models/gemini-2.5-flash*",
+        "/v1/models/gemini-2.5-flash:generateContent",
+        false
+    )]
+    #[case::model_list_wildcard_still_retrieves("/v1/models*", "/v1/models/gpt-4o", true)]
+    #[case::shorter_model_wildcard_is_not_gemini_v1(
+        "/v1/model*",
+        "/v1/models/gemini-2.5-flash:generateContent",
+        false
+    )]
+    #[case::shortest_model_wildcard_is_not_gemini_v1(
+        "/v1/m*",
+        "/v1/models/gemini-2.5-flash:streamGenerateContent",
+        false
+    )]
+    #[case::shorter_model_wildcard_still_retrieves("/v1/model*", "/v1/models/gpt-4o", true)]
+    #[case::v1_prefix_wildcard_reaches_gemini_v1(
+        "/v1*",
+        "/v1/models/gemini-2.5-flash:generateContent",
+        true
+    )]
+    #[case::v1_wildcard_reaches_gemini_v1(
+        "/v1/*",
+        "/v1/models/gemini-2.5-flash:streamGenerateContent",
+        true
+    )]
     fn allowed_routes(#[case] allowed: &str, #[case] route: &str, #[case] expected: bool) {
         assert_eq!(route_groups().is_route_allowed(route, &[allowed]), expected);
+    }
+
+    #[rstest]
+    #[case::raw_id("openai_routes", "/v1/fine_tuning/jobs/ftjob-abc123", false)]
+    #[case::raw_id_unversioned("openai_routes", "/fine_tuning/jobs/ftjob-abc123", false)]
+    #[case::managed_id(
+        "openai_routes",
+        "/v1/fine_tuning/jobs/bGl0ZWxsbV9wcm94eTtqb2I7MQ",
+        true
+    )]
+    #[case::padded_managed_id(
+        "openai_routes",
+        "/v1/fine_tuning/jobs/bGl0ZWxsbV9wcm94eTtqb2I7MQ==",
+        true
+    )]
+    #[case::base64_of_other_text("openai_routes", "/v1/fine_tuning/jobs/b3RoZXI", false)]
+    #[case::managed_prefix_then_invalid_utf8(
+        "openai_routes",
+        "/v1/fine_tuning/jobs/bGl0ZWxsbV9wcm94eTtqb2I7__4",
+        false
+    )]
+    #[case::list("openai_routes", "/v1/fine_tuning/jobs", true)]
+    #[case::cancel("openai_routes", "/v1/fine_tuning/jobs/ftjob-abc123/cancel", true)]
+    #[case::raw_id_named_exactly(
+        "/v1/fine_tuning/jobs/ftjob-abc123",
+        "/v1/fine_tuning/jobs/ftjob-abc123",
+        true
+    )]
+    #[case::raw_id_under_a_wildcard("/v1/fine_tuning/*", "/v1/fine_tuning/jobs/ftjob-abc123", true)]
+    fn groups_never_grant_a_fine_tuning_job_by_provider_id(
+        #[case] allowed: &str,
+        #[case] route: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(route_groups().is_route_allowed(route, &[allowed]), expected);
+    }
+
+    #[rstest]
+    #[case::raw_id("openai_routes", "/v1/fine_tuning/jobs/ftjob-abc123", true)]
+    #[case::managed_id(
+        "openai_routes",
+        "/v1/fine_tuning/jobs/bGl0ZWxsbV9wcm94eTtqb2I7MQ",
+        true
+    )]
+    #[case::route_outside_the_group("openai_routes", "/key/generate", false)]
+    #[case::raw_id_under_a_wildcard("/v1/fine_tuning/*", "/v1/fine_tuning/jobs/ftjob-abc123", true)]
+    fn a_group_lists_a_fine_tuning_job_by_provider_id_for_team_selection(
+        #[case] allowed: &str,
+        #[case] route: &str,
+        #[case] expected: bool,
+    ) {
+        let entries = [allowed.to_owned()];
+        assert_eq!(
+            route_groups().allowlist(&entries).lists_for_team(route),
+            expected
+        );
     }
 
     #[test]

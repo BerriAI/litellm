@@ -43,7 +43,7 @@ impl From<litellm_python_compat::number::ConversionError> for CapacityError {
 }
 
 impl CapacityError {
-    pub fn raised(&self) -> Option<&Raised> {
+    pub fn as_raised(&self) -> Option<&Raised> {
         match self {
             Self::Raised(raised) => Some(raised),
             _ => None,
@@ -53,7 +53,7 @@ impl CapacityError {
     pub fn is_http(&self) -> bool {
         matches!(self, Self::Unverifiable)
             || self
-                .raised()
+                .as_raised()
                 .is_some_and(|raised| raised.kind == RaisedKind::Http)
     }
 
@@ -69,7 +69,7 @@ impl CapacityError {
     }
 
     pub fn is_registry_unavailable(&self) -> bool {
-        self.raised()
+        self.as_raised()
             .is_some_and(|raised| raised.kind == RaisedKind::RegistryUnavailable)
     }
 }

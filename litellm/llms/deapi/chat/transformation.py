@@ -9,6 +9,7 @@ Docs: https://docs.deapi.ai
 """
 
 from collections.abc import Mapping
+from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # the message TypedDicts have no reasoning_details key
 
@@ -18,7 +19,7 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, set_response_cost_in_hidden_params
 from litellm.litellm_core_utils.prompt_templates.common_utils import strip_litellm_response_only_fields
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues
@@ -160,3 +161,11 @@ class DeapiChatConfig(OpenAIGPTConfig):
             raise DeapiException(status_code=response.status_code, message=response.text, headers=response.headers)
         catalog: Final = _DeapiModelCatalog.model_validate(response.json())
         return [f"deapi/{model.id}" for model in catalog.data]
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_base=self.get_api_base(target.api_base),
+            api_key=self.get_api_key(target.api_key or litellm.api_key),
+            headers=target.headers or litellm.headers,
+        )

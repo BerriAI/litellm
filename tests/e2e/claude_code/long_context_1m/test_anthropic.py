@@ -70,8 +70,8 @@ from claude_code.cli_driver import (
 # Haiku is excluded from this row. See module docstring for the
 # per-cell-aggregator rationale.
 ANTHROPIC_MODELS: Sequence[str] = (
-    "claude-sonnet-5-5",
-    "claude-opus-5-5",
+    "claude-sonnet-5-6",
+    "claude-opus-5-6",
     "claude-fable-5-2",
 )
 
@@ -154,7 +154,6 @@ def _build_long_prompt(target_tokens: int = TARGET_INPUT_TOKENS) -> str:
     return preamble + "".join(pad_lines) + closing
 
 
-@pytest.mark.skip(reason="stage red: 1M long_context not green on stage Anthropic path yet (200k sonnet / model alias)")
 @pytest.mark.covers("llm.messages.anthropic.long_context_1m.nonstream.works")
 @meta(
     Subject(

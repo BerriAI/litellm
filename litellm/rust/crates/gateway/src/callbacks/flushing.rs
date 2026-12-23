@@ -27,7 +27,7 @@ pub trait BatchedSink: Send + Sync + 'static {
     fn flush(&self) -> BoxFuture<'_, ()>;
 
     /// How much is still queued, which a flush that fails leaves as it was.
-    fn queued(&self) -> usize;
+    fn queue_len(&self) -> usize;
 
     fn callback(self: Arc<Self>) -> Arc<dyn ErasedCallback>;
 }
@@ -79,7 +79,7 @@ impl Default for FlushSupervisor {
 
 impl FlushSupervisor {
     /// The sink a config still holds under `key`.
-    pub fn held(&self, key: &SinkKey) -> Option<Arc<Held>> {
+    pub fn find_held(&self, key: &SinkKey) -> Option<Arc<Held>> {
         self.0
             .state
             .lock()
@@ -114,7 +114,7 @@ impl FlushSupervisor {
     /// Waits for the tasks calls spawned, as a served call's success log, so each has queued what
     /// it logs, then drains every sink. Gives up at `deadline`, on all of it together.
     pub async fn close(&self, deadline: Instant) {
-        if tokio::time::timeout_at(deadline, litellm_call_scope::settled())
+        if tokio::time::timeout_at(deadline, litellm_call_scope::wait_until_settled())
             .await
             .is_err()
         {
@@ -146,13 +146,13 @@ async fn flush(
         tokio::select! {
             () = tokio::time::sleep(batching.every) => sink.flush().await,
             _ = &mut retired => break,
-            () = closed(&mut closing) => break,
+            () = wait_until_closed(&mut closing) => break,
         }
     }
     let drained = async {
         loop {
             sink.flush().await;
-            if sink.queued() == 0 {
+            if sink.queue_len() == 0 {
                 return;
             }
             tokio::time::sleep(batching.every.min(RETRY_EVERY)).await;
@@ -163,13 +163,13 @@ async fn flush(
         .is_err()
     {
         tracing::error!(
-            queued = sink.queued(),
+            queued = sink.queue_len(),
             "a batched callback was not drained in time, so what it still queued is dropped"
         );
     }
 }
 
-async fn closed(closing: &mut watch::Receiver<bool>) {
+async fn wait_until_closed(closing: &mut watch::Receiver<bool>) {
     drop(closing.wait_for(|closing| *closing).await);
 }
 
@@ -196,7 +196,7 @@ mod tests {
         fn holding(queued: usize, failing: usize) -> Arc<Self> {
             Arc::new(Self {
                 manifest: Manifest {
-                    selection: Selection::named("sink"),
+                    selection: Selection::with_name("sink"),
                     subscriptions: Vec::new(),
                     has_request_state: false,
                 },
@@ -237,7 +237,7 @@ mod tests {
             })
         }
 
-        fn queued(&self) -> usize {
+        fn queue_len(&self) -> usize {
             self.queued.load(Ordering::SeqCst)
         }
 
@@ -274,12 +274,12 @@ mod tests {
         let sink = Sink::holding(3, 0);
         let first = flushes.hold(key("a"), sink.clone(), batching);
 
-        let second = flushes.held(&key("a")).unwrap();
+        let second = flushes.find_held(&key("a")).unwrap();
         drop(first);
         tokio::time::sleep(Duration::from_secs(60)).await;
 
-        assert!(flushes.held(&key("b")).is_none());
-        assert_eq!(sink.queued(), 3);
+        assert!(flushes.find_held(&key("b")).is_none());
+        assert_eq!(sink.queue_len(), 3);
         drop(second);
     }
 
@@ -299,7 +299,7 @@ mod tests {
         drop(flushes.hold(key("a"), sink.clone(), batching));
         tokio::time::sleep(batching.drain_within + Duration::from_secs(1)).await;
 
-        assert_eq!(sink.queued(), left);
+        assert_eq!(sink.queue_len(), left);
     }
 
     #[rstest]
@@ -320,7 +320,7 @@ mod tests {
 
         flushes.close(soon()).await;
 
-        assert_eq!((logged.load(Ordering::SeqCst), sink.queued()), (1, 0));
+        assert_eq!((logged.load(Ordering::SeqCst), sink.queue_len()), (1, 0));
         logging.await.unwrap();
     }
 

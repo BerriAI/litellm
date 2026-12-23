@@ -225,9 +225,9 @@ impl Parser<'_> {
 
     fn primary(&mut self) -> Result<Term, Error> {
         match self.peek() {
-            Some(b'(') => self.parenthesized(),
+            Some(b'(') => self.parse_parenthesized(),
             Some(b'[') => self.list(),
-            Some(b'{') => self.braced(),
+            Some(b'{') => self.parse_braced(),
             Some(b'0'..=b'9') => self.number(),
             Some(b'.') if matches!(self.peek_at(1), Some(b'0'..=b'9')) => self.number(),
             Some(b'\'' | b'"') => self.strings(),
@@ -273,7 +273,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parenthesized(&mut self) -> Result<Term, Error> {
+    fn parse_parenthesized(&mut self) -> Result<Term, Error> {
         self.open()?;
         self.skip_trivia(true);
         if self.peek() == Some(b')') {
@@ -300,7 +300,7 @@ impl Parser<'_> {
         Ok(Term::other(Value::List(values)))
     }
 
-    fn braced(&mut self) -> Result<Term, Error> {
+    fn parse_braced(&mut self) -> Result<Term, Error> {
         self.open()?;
         self.skip_trivia(true);
         if self.peek() == Some(b'}') {

@@ -1,6 +1,6 @@
 //! Whether an MCP server the proxy stores forwards a caller's header upstream through its
 //! `extra_headers`, which Python's `upstream_credential_headers` then drops from every logged copy
-//! of a request's headers. The native app logs those headers as sent, so `admit` leaves a callback
+//! of a request's headers. The Rust app logs those headers as sent, so `admit` leaves a callback
 //! that reads `HostFact::McpHeaderNames` to Python while one does. It is read at boot and again on
 //! `reload_mcp_servers_job`'s interval. A read that fails counts as forwarding, and so does a
 //! database the gateway cannot read at all.
@@ -62,7 +62,7 @@ impl McpServers {
 
     /// As though the last read found `forwards_headers`, with nothing read again.
     #[cfg(test)]
-    pub(crate) fn found(forwards_headers: bool) -> Self {
+    pub(crate) fn with_forwards_headers(forwards_headers: bool) -> Self {
         Self {
             forwards_headers: Arc::new(AtomicBool::new(forwards_headers)),
             refresh: None,

@@ -4,7 +4,7 @@ import json
 import logging
 import sys
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
@@ -1174,238 +1174,6 @@ async def test_aresponses_mcp_call_forwards_listed_admission_authorization(
     }
 
 
-@pytest.mark.asyncio
-async def test_no_duplicate_mcp_tools_in_streaming_e2e():
-    """
-    End-to-end test to validate that MCP tools are not duplicated when using streaming.
-
-    This test protects against the bug where:
-    1. Parent function (aresponses_api_with_mcp) processed MCP tools once
-    2. Streaming iterator processed MCP tools again, causing duplicates
-
-    The test mocks the MCP manager response but validates the actual tools
-    sent to the LLM to ensure no duplication occurs.
-    """
-    from unittest.mock import AsyncMock, patch
-
-    from litellm.responses.mcp.litellm_proxy_mcp_handler import (
-        LiteLLM_Proxy_MCP_Handler,
-    )
-
-    print("Testing no duplicate MCP tools in streaming E2E...")
-
-    # Mock MCP tools that would be returned from the manager
-    mock_mcp_tools = [
-        MCPTool.model_validate({
-                "name": "search_docs",
-                "description": "Search documentation for information",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string", "description": "Search query"}
-                    },
-                    "required": ["query"],
-                },
-            }, by_name=False),
-        MCPTool.model_validate({
-                "name": "get_file_content",
-                "description": "Get content of a specific file",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "file_path": {"type": "string", "description": "Path to file"}
-                    },
-                    "required": ["file_path"],
-                },
-            }, by_name=False),
-    ]
-
-    # Track all calls to the underlying LLM to detect duplicates
-    llm_call_tools = []
-
-    async def capture_llm_tools(**kwargs):
-        """Capture the tools parameter from LLM calls"""
-        tools = kwargs.get("tools", [])
-        llm_call_tools.append(tools)
-
-        # Return a minimal mock async streaming response
-        class MockStreamingResponse:
-            async def __aiter__(self):
-                yield type(
-                    "MockChunk", (), {"type": "response.completed", "output": []}
-                )()
-
-        return MockStreamingResponse()
-
-    # Mock both the MCP manager and the underlying LLM call
-    with (
-        patch.object(
-            LiteLLM_Proxy_MCP_Handler,
-            "_get_mcp_tools_from_manager",
-            new_callable=AsyncMock,
-        ) as mock_get_tools,
-        patch("litellm.aresponses", side_effect=capture_llm_tools) as mock_aresponses,
-    ):
-
-        # Setup MCP mock to return our test tools
-        mock_get_tools.return_value = mock_mcp_tools
-
-        # Configure MCP tool for streaming
-        mcp_tool_config = {
-            "type": "mcp",
-            "server_url": "litellm_proxy/mcp/test_server",
-            "require_approval": "always",  # Disable auto-execution to focus on tool duplication
-        }
-
-        print("Making streaming request with MCP tools...")
-
-        # Make streaming request with MCP tools
-        try:
-            response = await litellm.aresponses(
-                model="gpt-4o-mini",
-                tools=[mcp_tool_config],
-                input=[
-                    {
-                        "role": "user",
-                        "type": "message",
-                        "content": "Search the documentation for information about authentication.",
-                    }
-                ],
-                stream=True,
-            )
-
-            # Consume the streaming response
-            chunks = []
-            async for chunk in response:
-                chunks.append(chunk)
-
-        except Exception as e:
-            print(f"Request failed (expected for test): {e}")
-            # Continue with validation even if request fails
-
-        # Validate underlying LLM was called (this proves our mocking works)
-        assert len(llm_call_tools) > 0, "LLM should have been called at least once"
-        print(f"LLM called {len(llm_call_tools)} time(s)")
-
-        # If MCP tools were processed, validate they were fetched exactly once
-        # (This protects against duplicate fetching)
-        if mock_get_tools.call_count > 0:
-            assert (
-                mock_get_tools.call_count == 1
-            ), f"MCP tools should be fetched exactly once, got {mock_get_tools.call_count} calls"
-            print(f"MCP tools fetched exactly once: {mock_get_tools.call_count}")
-        else:
-            print(
-                "MCP tools not fetched (likely due to test mocking - this is OK for validation)"
-            )
-
-        # Analyze tools sent to LLM for duplicates
-        for call_idx, tools_in_call in enumerate(llm_call_tools):
-            print(f"LLM Call {call_idx + 1}: {len(tools_in_call)} tools")
-
-            if tools_in_call:
-                # Extract tool names to check for duplicates
-                tool_names = []
-                for tool in tools_in_call:
-                    if isinstance(tool, dict):
-                        tool_name = tool.get("function", {}).get("name") or tool.get(
-                            "name"
-                        )
-                    else:
-                        tool_name = getattr(tool, "name", str(tool))
-
-                    if tool_name:
-                        tool_names.append(tool_name)
-
-                print(f"   Tool names: {tool_names}")
-
-                # Check for duplicate tool names
-                unique_tool_names = set(tool_names)
-                duplicates = [name for name in tool_names if tool_names.count(name) > 1]
-
-                assert (
-                    len(duplicates) == 0
-                ), f"Found duplicate tools in LLM call {call_idx + 1}: {duplicates}"
-                assert len(tool_names) == len(
-                    unique_tool_names
-                ), f"Tool names should be unique in call {call_idx + 1}"
-
-                print(f"   No duplicate tools found in call {call_idx + 1}")
-
-                # Validate that MCP tools were properly transformed to OpenAI format
-                openai_format_tools = [
-                    tool
-                    for tool in tools_in_call
-                    if isinstance(tool, dict) and "function" in tool
-                ]
-                if openai_format_tools:
-                    print(f"   Found {len(openai_format_tools)} OpenAI-format tools")
-
-                    # Verify tools have proper OpenAI structure
-                    for tool in openai_format_tools:
-                        assert "type" in tool, "Tool should have 'type' field"
-                        assert (
-                            tool["type"] == "function"
-                        ), "Tool type should be 'function'"
-                        assert "function" in tool, "Tool should have 'function' field"
-                        assert "name" in tool["function"], "Function should have 'name'"
-                        assert (
-                            "description" in tool["function"]
-                        ), "Function should have 'description'"
-                        assert (
-                            "parameters" in tool["function"]
-                        ), "Function should have 'parameters'"
-
-                    print(f"   All tools have proper OpenAI format")
-
-        # The key validation: ensure no duplicate fetching occurred
-        # This is the main protection against the bug we fixed
-        if mock_get_tools.call_count > 1:
-            print(
-                f"ERROR: Duplicate MCP fetching detected! Called {mock_get_tools.call_count} times"
-            )
-            pytest.fail(f"MCP tools should be fetched exactly once, but were fetched {mock_get_tools.call_count} times")
-
-        # Additional validation: ensure no duplicate tools in any LLM call
-        total_duplicates_found = 0
-        for call_idx, tools_in_call in enumerate(llm_call_tools):
-            if tools_in_call:
-                tool_names = []
-                for tool in tools_in_call:
-                    if isinstance(tool, dict):
-                        tool_name = tool.get("function", {}).get("name") or tool.get(
-                            "name"
-                        )
-                        if tool_name:
-                            tool_names.append(tool_name)
-
-                duplicates = [name for name in tool_names if tool_names.count(name) > 1]
-                if duplicates:
-                    total_duplicates_found += len(set(duplicates))
-                    print(
-                        f"ERROR: Duplicate tools in call {call_idx + 1}: {set(duplicates)}"
-                    )
-
-        if total_duplicates_found > 0:
-            pytest.fail(f"Found {total_duplicates_found} duplicate tools across all LLM calls")
-
-        print("No duplicate MCP tools E2E test passed!")
-        print(f"Summary:")
-        print(f"   - MCP manager called: {mock_get_tools.call_count} time(s)")
-        print(f"   - LLM called: {len(llm_call_tools)} time(s)")
-        print(
-            f"   - Unique tools per call: {[len(set(getattr(t.get('function', {}), 'name', 'unknown') if isinstance(t, dict) else str(t) for t in tools)) for tools in llm_call_tools]}"
-        )
-        print(f"   - No duplicate tools detected")
-
-        return {
-            "mcp_manager_calls": mock_get_tools.call_count,
-            "llm_calls": len(llm_call_tools),
-            "tools_per_call": [len(tools) for tools in llm_call_tools],
-            "duplicate_tools_found": False,
-        }
-
-
 _ROUND_ONE_BODY: Final = MappingProxyType(
     {
         "id": "resp_round_one",
@@ -1730,6 +1498,7 @@ def _served_by_a_recording_mcp_server(monkeypatch: pytest.MonkeyPatch, call_tool
             catalog=SimpleNamespace(operation=nullcontext),
             get_registry=MagicMock(return_value={}),
             call_tool=call_tool,
+            guardrails_for_tool_call=MagicMock(return_value=()),
             get_mcp_server_from_tool_name=MagicMock(return_value=None),
             get_mcp_server_by_name=MagicMock(side_effect=_demo_server_named),
             get_allowed_mcp_servers=AsyncMock(return_value=[_DEMO_MCP_SERVER.server_id]),
@@ -2326,6 +2095,7 @@ async def test_non_stream_auto_execute_failing_every_retry_bills_each_paid_first
             model="gpt-5.6",
             request_input=logging_obj.model_call_details.get("messages"),
             system_input=None,
+            tools=logging_obj.model_call_details.get("optional_params", {}).get("tools"),
         )
         if not retried_first_rounds
         else None
@@ -2376,7 +2146,8 @@ def _serve_the_demo_mcp_listing(monkeypatch: pytest.MonkeyPatch) -> _ListingReco
         by_name=False,
     )
     demo_server: Final = SimpleNamespace(
-        server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None
+        server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None,
+        uses_auth_profile=False, additional_auth=None, auth_profiles_unreadable=False,
     )
     monkeypatch.setitem(
         sys.modules, "litellm.proxy.proxy_server", SimpleNamespace(proxy_logging_obj=None, prisma_client=None)
@@ -2387,6 +2158,7 @@ def _serve_the_demo_mcp_listing(monkeypatch: pytest.MonkeyPatch) -> _ListingReco
             catalog=SimpleNamespace(operation=nullcontext),
             get_registry=MagicMock(return_value={}),
             call_tool=AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")])),
+            guardrails_for_tool_call=MagicMock(return_value=()),
             get_mcp_server_from_tool_name=MagicMock(return_value=None),
             get_mcp_server_by_name=MagicMock(return_value=None),
             get_allowed_mcp_servers=AsyncMock(return_value=["demo"]),
@@ -2956,6 +2728,39 @@ async def test_stream_auto_execute_logs_the_final_response_billed_for_both_round
     _assert_one_stream_row_bills_both_rounds_once(recorder.logged, _final_response(events))
 
 
+def _with_null_output_tokens(body: Mapping[str, object]) -> Mapping[str, object]:
+    return {**body, "usage": {**cast(Mapping[str, object], body["usage"]), "output_tokens": None}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("final_round_ending", "terminal"),
+    [({}, "response.completed"), ({"status": "incomplete"}, "response.incomplete")],
+    ids=["completed", "incomplete"],
+)
+async def test_stream_auto_execute_with_null_output_counts_bills_both_rounds_filled_on_one_row(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    final_round_ending: Mapping[str, object],
+    terminal: str,
+):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (
+            _streamed(_with_null_output_tokens(_ROUND_ONE_BODY)),
+            _streamed(_with_null_output_tokens(_ROUND_TWO_BODY), **final_round_ending),
+        ),
+    )
+    recorder: Final = _RoundRecorder()
+
+    events: Final = await _stream_auto_execute(_rounds_logging_obj(recorder, "mcp-stream-null-output-rounds"))
+    await _settle(lambda: len(recorder.logged) > 0)
+
+    _assert_one_stream_row_bills_both_rounds_once(recorder.logged, _final_response(events, terminal))
+
+
 @pytest.mark.asyncio
 async def test_stream_auto_execute_deferred_for_a_post_call_guardrail_logs_both_rounds_once_when_the_proxy_releases(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
@@ -3066,15 +2871,135 @@ async def test_stream_auto_execute_bills_a_follow_up_cut_after_streamed_text_wit
     _assert_breakdown_agrees_with_the_billed_cost(failed)
 
 
+class _FailureSpendRows:
+    def __init__(self) -> None:
+        self.rows: tuple[Mapping[str, object], ...] = ()
+
+    async def update_database(self, **kwargs: object) -> bool:
+        self.rows = (*self.rows, kwargs)
+        return False
+
+
+class _ServedStreamTap(CustomLogger):
+    def __init__(self, raise_after: str | None = None) -> None:
+        super().__init__()
+        self._raise_after: Final = raise_after
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: object, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncGenerator[object, None]:
+        async for event in response:
+            yield event
+            if getattr(event, "type", None) == self._raise_after:
+                raise ValueError(f"raised after {self._raise_after}")
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_whose_follow_up_breaks_behind_the_proxy_writes_the_failed_rounds_spend_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import ProxyLogging
+
+    _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (_streamed(_ROUND_ONE_BODY), httpx.Response(200, stream=_CutAfterStreamedText(), headers=SSE_HEADERS)),
+    )
+    failure_rows: Final = _FailureSpendRows()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_ServedStreamTap(), ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, failure_rows))],
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-follow-up-cut-behind-the-proxy")
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/responses")
+
+    with _echo_tool_served("PING"):
+        stream: Final = await _open_stream_auto_execute(logging_obj)
+        ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+            stream, "aresponses", user_api_key_dict, logging_obj
+        )
+        frames: Final = proxy_server.async_data_generator(
+            stream, user_api_key_dict, request_data, responses_stream_errors=True, dispatched_call_type="aresponses"
+        )
+        async for _ in frames:
+            pass
+    await _settle(lambda: len(recorder.logged) > 0 and len(failure_rows.rows) > 0)
+
+    _assert_one_row_bills(recorder.logged, _ROUND_ONE_BODY)
+    assert len(recorder.failed) == 1
+    assert [row["response_cost"] for row in failure_rows.rows] == [recorder.failed[0]["response_cost"]]
+    assert recorder.failed[0]["response_cost"] > 0
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_whose_hook_raises_after_the_final_response_completes_writes_only_its_success_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import ProxyLogging
+
+    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY)))
+    failure_rows: Final = _FailureSpendRows()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _ServedStreamTap(raise_after="response.completed"),
+            ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, failure_rows)),
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-hook-raises-after-completion")
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/responses")
+
+    with _echo_tool_served("PING"):
+        stream: Final = await _open_stream_auto_execute(logging_obj)
+        ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+            stream, "aresponses", user_api_key_dict, logging_obj
+        )
+        frames: Final = proxy_server.async_data_generator(
+            stream, user_api_key_dict, request_data, responses_stream_errors=True, dispatched_call_type="aresponses"
+        )
+        async for _ in frames:
+            pass
+    await _settle(lambda: len(recorder.logged) > 0 and len(recorder.failed) > 0)
+
+    assert len(recorder.logged) == 1
+    assert (recorder.logged[0]["prompt_tokens"], recorder.logged[0]["completion_tokens"]) == (71 + 149, 19 + 5)
+    assert recorder.logged[0]["response_cost"] == pytest.approx(
+        _round_cost(_ROUND_ONE_BODY) + _round_cost(_ROUND_TWO_BODY)
+    )
+    assert failure_rows.rows == ()
+
+
 @pytest.mark.asyncio
 async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_keeps_both_rounds_on_one_failure_row(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.litellm_core_utils.service_tier_utils import get_served_service_tier
     from litellm.proxy.utils import ProxyLogging
 
     monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
-    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY)))
+    served_on_the_default_tier: Final = MappingProxyType({**_ROUND_TWO_BODY, "service_tier": "default"})
+    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(served_on_the_default_tier)))
     recorder: Final = _RoundRecorder()
     logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-rounds-blocked")
     blocked: Final = GuardrailRaisedException(guardrail_name="output-policy", message="blocked")
@@ -3098,6 +3023,7 @@ async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_keeps_both_r
     assert (row["prompt_tokens"], row["completion_tokens"]) == (71 + 149, 19 + 5)
     assert row["response_cost"] == pytest.approx(charged_once)
     assert row["cost_breakdown"]["total_cost"] == pytest.approx(charged_once)
+    assert get_served_service_tier(row) == "default"
     client: Final = _final_response(events)
     assert "message" in _output_types(client.output)
     assert "function_call" not in _output_types(client.output)

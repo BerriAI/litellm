@@ -1,6 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from openai.types.responses import ResponseFunctionWebSearch
 from typing_extensions import ReadOnly
 from typing_extensions import TypedDict as ExtraItemsTypedDict
 
@@ -15,7 +16,10 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 from litellm.responses.litellm_completion_transformation.streaming_iterator import LiteLLMCompletionStreamingIterator
 from litellm.responses.mcp.request_context import MCPRequestContext
 from litellm.responses.mcp.stream_round_billing import StreamedRoundBilling
-from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
+from litellm.responses.streaming_iterator import (
+    BaseResponsesAPIStreamingIterator,
+    partial_responses_incomplete_event_on_disconnect,
+)
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
@@ -29,6 +33,8 @@ from litellm.types.llms.openai import (
     MCPListToolsCompletedEvent,
     MCPListToolsFailedEvent,
     MCPListToolsInProgressEvent,
+    ResponseAPIUsage,
+    ResponseIncompleteEvent,
     ResponseInputParam,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
@@ -485,6 +491,17 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         if isinstance(round_billing, StreamedRoundBilling):
             round_billing.release_abandoned()
 
+    def record_relayed_reasoning(self, reasoning: str) -> None:
+        if isinstance(self.base_iterator, BaseResponsesAPIStreamingIterator):
+            self.base_iterator.record_relayed_reasoning(reasoning)
+
+    def record_relayed_web_search_call(self, call: ResponseFunctionWebSearch) -> None:
+        if isinstance(self.base_iterator, BaseResponsesAPIStreamingIterator):
+            self.base_iterator.record_relayed_web_search_call(call)
+
+    def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
+        return partial_responses_incomplete_event_on_disconnect(self.base_iterator)
+
     def _bill_rounds_on_one_row(self) -> StreamedRoundBilling | None:
         if not self.should_auto_execute:
             return None
@@ -499,6 +516,18 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             return
         if isinstance(self.base_iterator, BaseResponsesAPIStreamingIterator):
             self.base_iterator._restore_provider_response_headers(logged_event)
+
+    def usage_with_missing_counts_filled(self, usage: object) -> ResponseAPIUsage | None:
+        base: Final = self.base_iterator
+        return (
+            base.usage_with_missing_counts_filled(usage)
+            if isinstance(base, BaseResponsesAPIStreamingIterator)
+            else None
+        )
+
+    def _with_billed_usage(self, response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        filled: Final = self.usage_with_missing_counts_filled(response.usage)
+        return response if filled is None else response.model_copy(update={"usage": filled})
 
     def _round_billed_early(self) -> bool:
         return self._bridged_round_billed is not None and self._bridged_round_billed is self.base_iterator
@@ -722,7 +751,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             if self._round_billing is not None and not self._round_billed_early():
                 self._round_billing.complete_round(
                     chunk,
-                    response_obj,
+                    self._with_billed_usage(response_obj),
                     (*self._composed_output, *_output_items(response_obj)),
                     self._restore_round_headers,
                 )
@@ -757,7 +786,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             return chunk
         if not self._round_billed_early():
             self._round_billing.complete_round(
-                chunk, response_obj, _output_items(response_obj), self._restore_round_headers
+                chunk, self._with_billed_usage(response_obj), _output_items(response_obj), self._restore_round_headers
             )
         client_response: Final = self._round_billing.charge_final_round(
             chunk, response_obj, self._restore_round_headers
@@ -928,6 +957,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                 litellm_trace_id=self.litellm_trace_id,
                 request_tags=LiteLLM_Proxy_MCP_Handler.get_parent_request_tags(self.original_request_params),
                 guardrail_context=MCPRequestContext.resolve_guardrail_context(self.original_request_params),
+                request_logging_obj=self.original_request_params.get("litellm_logging_obj"),
             )
 
             # Create completion events and output_item.done events for tool execution

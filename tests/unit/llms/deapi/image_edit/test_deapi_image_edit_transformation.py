@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 import litellm
-from litellm.cost_calculator import get_response_cost_from_hidden_params
+from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.llms.deapi.image_edit.transformation import DeapiImageEditConfig
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager

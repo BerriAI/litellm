@@ -45,6 +45,9 @@ pub struct RouterRequest {
     /// The caller's `models` plus `team_models` (`user_api_key_auth`), which narrow a caller
     /// allowed only through access groups to those groups' deployments.
     pub allowed_models: Vec<String>,
+    /// The key's own `models`, which decide that narrowing when they restrict the key and reach
+    /// the model, so a team's wider list does not reopen another access group's deployments.
+    pub key_models: Vec<String>,
     /// For a proxy admin, the model the request names (`model`, else the metadata
     /// `model_group`), which keeps one team's deployments listed under it (`filter_team_based_models`).
     pub admin_model: Option<String>,
@@ -61,7 +64,7 @@ pub struct RouterRequest {
     /// filters keep it (`_narrow_to_video_deployment`).
     pub pinned_deployment_id: Option<String>,
     /// A per-request `routing_strategy` override, as Python normalizes it.
-    pub routing_strategy: Option<String>,
+    pub routing_strategy: Option<RoutingStrategy>,
     /// Whether tag routing may apply to this request (router, request or model setting), so the
     /// host's tag stage runs.
     pub filter_tags: bool,
@@ -102,7 +105,7 @@ pub struct RouterRequest {
     /// the input (`deployments_admitting_embedding_batch`).
     pub embedding_batch: bool,
     /// `f"{provider}/{model}"` for a lookup that cannot ask the host
-    /// (`_core_get_routable_deployments`); a pick asks [`RouterHost::provider_request`].
+    /// (`_core_get_routable_deployments`); a pick asks [`RouterHost::infer_provider_request`].
     pub wildcard_request: Option<String>,
     /// The request carries an image (`_request_carries_image`), so deployments that declare no
     /// vision are skipped while any other remains.
@@ -119,6 +122,10 @@ pub struct RouterRequest {
     /// requested name, inside the level's retries and fallbacks, with no outcome recorded for a
     /// deployment (`_ageneric_api_call_with_fallbacks_helper`).
     pub passthrough_on_no_deployment: bool,
+    /// With `passthrough_on_no_deployment`, a callback filter's refusal is the level's failure
+    /// instead of a pick that failed: the group has deployments, so the caller gets the filter's
+    /// error (`allm_passthrough_route`).
+    pub keep_callback_filter_refusal: bool,
     /// The endpoint's attempt stamps no `failed_deployment_id` on its error (file and batch
     /// creation, whose result belongs to the deployment that served it), so weighted failover
     /// never runs for it.
@@ -199,7 +206,7 @@ pub enum BuildPath {
 
 /// What the build asks the host about one deployment.
 #[derive(Clone, Debug)]
-pub struct BuildAsk<'a> {
+pub struct DeploymentBuildCall<'a> {
     pub path: BuildPath,
     /// The entry's position in the list the build was given.
     pub index: usize,
@@ -328,6 +335,9 @@ pub struct Served<R> {
     pub response: R,
     /// Prompt plus completion tokens, counted against the deployment's per-minute usage.
     pub total_tokens: u64,
+    /// The prompt tokens of `total_tokens` read from the provider's cache, which a deployment's
+    /// `tpm_counts_cached_tokens` may leave out of its per-minute usage.
+    pub cached_tokens: u64,
     /// A response the provider blocked, which the router may raise to fall back.
     pub blocked: Option<Blocked>,
     /// A stream the host reports the outcome of when it ends ([`crate::Router::report_success`],
@@ -347,6 +357,7 @@ impl<R> Served<R> {
         Self {
             response,
             total_tokens,
+            cached_tokens: 0,
             blocked: None,
             deferred: false,
             tracks_usage: None,
@@ -610,8 +621,9 @@ pub enum RouterEvent {
     },
     /// The order fallback chain of the level at `level` served nothing, so the level raises from
     /// `async_function_with_fallbacks_common_utils`' order path, with no outcome message: what the
-    /// chain's last hop raised when `last_hop`, else its own error (a context window error, or a
-    /// chain no hop of which ran). Weighted failover raising what it does not catch
+    /// chain's last hop raised when `last_hop`, else its own error (a context window error, a
+    /// refusal with its own status raised while picking when no tier reached a deployment and the
+    /// last one had none to try, or a chain no hop of which ran). Weighted failover raising what it does not catch
     /// (`_maybe_run_weighted_failover`) ends the level the same way.
     OrderChainFailed {
         level: u32,
@@ -720,20 +732,20 @@ pub trait RouterHost: Send + Sync {
         candidates: Vec<Arc<Deployment>>,
     ) -> impl Future<Output = Result<Vec<Arc<Deployment>>, Error>> + Send;
 
-    /// Pre-routing before a pick resolves `ask.name`: the model group to resolve instead, a
+    /// Pre-routing before a pick resolves `pre_route.name`: the model group to resolve instead, a
     /// custom strategy's deployment to serve, or `None` to resolve the name itself. Asked only
     /// for picks that pre-route (`pre_routes`).
     fn pre_route(
         &self,
-        ask: &PreRoute<'_>,
+        pre_route: &PreRoute<'_>,
     ) -> impl Future<Output = Result<Option<PreRouted>, Error>> + Send {
-        let _ = ask;
+        let _ = pre_route;
         async { Ok(None) }
     }
 
     /// Run the routing plugins for `ctx.name` when `run` (the async pick's pre-routing hook), and
     /// report the candidate models they left on the request, if any.
-    fn routing_plugin_models(
+    fn run_routing_plugins(
         &self,
         ctx: &RoutingContext<'_>,
         run: bool,
@@ -745,7 +757,7 @@ pub trait RouterHost: Send + Sync {
     /// The facts the `enable_pre_call_checks` filter decides by (token count, context windows,
     /// param support), for `candidates` and the deployments in `ctx.pool`. A host without them
     /// reports no input, so nothing is checked.
-    fn pre_call_facts(
+    fn find_pre_call_facts(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: &[Arc<Deployment>],
@@ -757,7 +769,7 @@ pub trait RouterHost: Send + Sync {
     /// `f"{provider}/{model}"` for `ctx.name`, which `PatternMatchRouter.get_pattern` tries when
     /// no pattern matches the name itself: only the host can infer a provider. `None` from a
     /// host that infers none.
-    fn provider_request(
+    fn infer_provider_request(
         &self,
         ctx: &RoutingContext<'_>,
     ) -> impl Future<Output = Result<Option<String>, Error>> + Send {
@@ -768,13 +780,14 @@ pub trait RouterHost: Send + Sync {
     /// `async_callback_filter_deployments`: the host's routing callbacks narrow `candidates` in
     /// turn, and may name one deployment they prefer, which the pick takes only when the filters
     /// after the callbacks keep it. A filter that raises fails the try with [`Error::Attempt`],
-    /// which the call retries and falls back from like any attempt failure. A host without
-    /// filters keeps every candidate and prefers none.
-    fn callback_filters(
+    /// which the call retries and falls back from like any attempt failure, and which a
+    /// `keep_callback_filter_refusal` request raises instead of handing the name to the host. A
+    /// host without filters keeps every candidate and prefers none.
+    fn filter_deployments_by_callbacks(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: Vec<Arc<Deployment>>,
-    ) -> impl Future<Output = Result<CallbackFiltered, Error>> + Send {
+    ) -> impl Future<Output = Result<CallbackFiltered, AttemptError>> + Send {
         let _ = ctx;
         async {
             Ok(CallbackFiltered {
@@ -826,7 +839,7 @@ pub trait RegistryHost: Send + Sync {
     /// The values of `refs`, one per ref, in order: what the deployment build substitutes for
     /// each `os.environ/` reference it found in entry `index`. Asked once per deployment, as the
     /// build reaches it. A host without secrets leaves every reference as written.
-    fn secrets(
+    fn resolve_secrets(
         &self,
         index: usize,
         refs: &[SecretRef],
@@ -839,35 +852,41 @@ pub trait RegistryHost: Send + Sync {
     /// Check one deployment before it is added, and answer the entry as the host normalized it,
     /// a skip (the deployment is left out), or [`Built::Invalid`] (it failed and the router
     /// ignores invalid deployments). A host without checks accepts the entry as given.
-    fn validate(&self, ask: &BuildAsk<'_>) -> impl Future<Output = Result<Built, Error>> + Send {
-        let built = Built::Entry(ask.entry.clone());
+    fn validate(
+        &self,
+        call: &DeploymentBuildCall<'_>,
+    ) -> impl Future<Output = Result<Built, Error>> + Send {
+        let built = Built::Entry(call.entry.clone());
         async { Ok(built) }
     }
 
     /// The provider that serves one validated deployment (`get_llm_provider`), `None` for one
     /// served without a provider (a prompt-management model), or [`Provided::Invalid`]. A host
     /// without provider resolution answers `None`, so [`Deployment::provider`] reads the model.
-    fn provider(&self, ask: &BuildAsk<'_>) -> impl Future<Output = Result<Provided, Error>> + Send {
-        let _ = ask;
+    fn resolve_provider(
+        &self,
+        call: &DeploymentBuildCall<'_>,
+    ) -> impl Future<Output = Result<Provided, Error>> + Send {
+        let _ = call;
         async { Ok(Provided::Provider(None)) }
     }
 
     /// Run the host's side effects for an accepted deployment and answer the entry as the
     /// registry stores it. A host without side effects stores the entry it validated.
-    fn added(
+    fn add_deployment(
         &self,
-        ask: &BuildAsk<'_>,
+        call: &DeploymentBuildCall<'_>,
         provider: Option<&str>,
     ) -> impl Future<Output = Result<Built, Error>> + Send {
         let _ = provider;
-        let built = Built::Entry(ask.entry.clone());
+        let built = Built::Entry(call.entry.clone());
         async { Ok(built) }
     }
 
     // TODO: one named method per lookup
     /// Answer one model-info lookup ([`ModelInfoLookup`]). A host without a cost map answers
     /// `None` to everything, so no deployment has model info.
-    fn model_info(
+    fn find_model_info(
         &self,
         lookup: &ModelInfoLookup,
     ) -> impl Future<Output = Result<Value, Error>> + Send {

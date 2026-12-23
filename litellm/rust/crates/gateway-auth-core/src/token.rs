@@ -42,7 +42,7 @@ impl Token {
         KeyHash(hex::encode(digest(&SHA256, self.expose().as_bytes())))
     }
 
-    pub(crate) fn masked(&self) -> String {
+    pub(crate) fn mask(&self) -> String {
         let chars: Vec<char> = self.expose().chars().collect();
         if chars.len() <= 8 {
             return "****".to_owned();
@@ -100,7 +100,7 @@ pub(crate) enum Shown<'a> {
 
 impl Shown<'_> {
     /// `abbreviate_api_key`
-    pub(crate) fn abbreviated(self, min_custom_key_length: usize) -> String {
+    pub(crate) fn abbreviate_api_key(self, min_custom_key_length: usize) -> String {
         let text = match self {
             Self::Presented(token) => token.expose(),
             Self::Stored(hash) => hash.as_str(),
@@ -170,7 +170,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(
-            Shown::Presented(&Token::new(token)).abbreviated(min_custom_key_length),
+            Shown::Presented(&Token::new(token)).abbreviate_api_key(min_custom_key_length),
             expected
         );
     }

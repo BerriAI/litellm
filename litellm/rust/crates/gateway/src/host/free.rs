@@ -10,7 +10,7 @@
 //! group is paid. An unknown name, or a group whose rates are missing, is paid.
 //!
 //! `_has_explicit_positive_cost` is covered by the widened rates, except for its per-query price,
-//! which only a `parallel_ai` deployment bills and which no native route serves.
+//! which only a `parallel_ai` deployment bills and which no Rust route serves.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -49,7 +49,7 @@ impl FreeModels {
         let priced = future::join_all(deployments.iter().map(async |deployment| {
             (
                 deployment.model_name.clone(),
-                priced(deployment, merged_info(catalog, deployment).await),
+                deployment_rates(deployment, merged_info(catalog, deployment).await),
             )
         }))
         .await;
@@ -89,7 +89,7 @@ impl FreeModels {
 
 /// A rate as the deployment's cost map row under its id holds it: its `litellm_params` over its
 /// `model_info` over the cost map's row for its model.
-fn priced(deployment: &Arc<Deployment>, merged: Option<Map<String, Value>>) -> Priced {
+fn deployment_rates(deployment: &Arc<Deployment>, merged: Option<Map<String, Value>>) -> Priced {
     let declared = |rate: &str| {
         deployment
             .raw_params
@@ -135,7 +135,7 @@ impl FreeModels {
     /// The free groups of the router `config` describes, over [`test_prices::catalog`].
     pub(crate) async fn of(config: &str) -> Self {
         let config = litellm_config::Config::from_yaml(config).unwrap();
-        let router = crate::boot::unhosted(&config);
+        let router = crate::boot::router_without_host(&config);
         Self::read(&test_prices::catalog(), &router.registry()).await
     }
 }

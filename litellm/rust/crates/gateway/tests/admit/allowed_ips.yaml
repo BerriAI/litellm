@@ -1,5 +1,5 @@
-# The proxy's IP allowlist. A listed address is served natively, and an unlisted one is taken as
-# sent and refused by the native app with the proxy's 403. With `use_x_forwarded_for` off, Python
+# The proxy's IP allowlist. A listed address is served in Rust, and an unlisted one is taken as
+# sent and refused by the Rust app with the proxy's 403. With `use_x_forwarded_for` off, Python
 # checks the address its server resolved from `x-forwarded-for` when the peer is a proxy the
 # operator trusts, which the gateway is not told, so a request that sends the header goes to Python.
 config:

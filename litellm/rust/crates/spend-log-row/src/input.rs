@@ -20,11 +20,11 @@ use crate::RowError;
 use crate::py::{NONE, get, get_or_none, is_true, non_blank_str, to_str};
 use crate::stamps::CALLER_SESSION_ID_METADATA_KEY;
 
-fn required<'a>(value: &'a Value, key: &'static str) -> Result<&'a Value, RowError> {
+fn require_key<'a>(value: &'a Value, key: &'static str) -> Result<&'a Value, RowError> {
     get(value, key).ok_or(RowError::Input(key))
 }
 
-fn owned(value: &Value, key: &str) -> Value {
+fn get_owned(value: &Value, key: &str) -> Value {
     get_or_none(value, key).clone()
 }
 
@@ -32,10 +32,10 @@ fn flag(value: &Value, key: &str) -> bool {
     matches!(get_or_none(value, key), Value::Bool(true))
 }
 
-/// A scalar read as text: `None` is absent, a string is itself, anything else is `str(value)`.
+/// A scalar read as text: containers and `None` are absent.
 pub(crate) fn text_of(value: &Value) -> Option<String> {
     match value {
-        Value::None => None,
+        Value::None | Value::Tuple(_) | Value::List(_) | Value::Dict(_) | Value::Set(_) => None,
         Value::Str(text) => Some(text.clone()),
         other => Some(to_str(other)),
     }
@@ -172,7 +172,7 @@ pub(crate) struct Kwargs {
     pub(crate) custom_llm_provider: Option<String>,
     /// `kwargs.get("response_cost", 0)`: `None` when the kwarg is `None` or not a number.
     pub(crate) response_cost: Option<f64>,
-    pub(crate) agent_id: Option<String>,
+    pub(crate) agent_id: Value,
     pub(crate) litellm_call_id: Option<String>,
     pub(crate) litellm_trace_id: Option<String>,
     /// Sent only when prompts are stored.
@@ -194,11 +194,11 @@ impl Kwargs {
                 None => Some(0.0),
                 Some(cost) => number_of(cost),
             },
-            agent_id: text_field(value, "agent_id"),
+            agent_id: get_owned(value, "agent_id"),
             litellm_call_id: text_field(value, "litellm_call_id"),
             litellm_trace_id: text_field(value, "litellm_trace_id"),
-            realtime_tools: owned(value, "realtime_tools"),
-            realtime_tool_calls: owned(value, "realtime_tool_calls"),
+            realtime_tools: get_owned(value, "realtime_tools"),
+            realtime_tool_calls: get_owned(value, "realtime_tool_calls"),
             response_headers: mapping(get_or_none(value, "response_headers")),
             turn_off_message_logging: match get_or_none(value, "turn_off_message_logging") {
                 Value::Bool(flag) => Some(*flag),
@@ -221,8 +221,8 @@ impl LoggingPayload {
     fn parse(value: &Value) -> Self {
         Self {
             fields: value.clone(),
-            metadata: owned(value, "metadata"),
-            hidden_params: owned(value, "hidden_params"),
+            metadata: get_owned(value, "metadata"),
+            hidden_params: get_owned(value, "hidden_params"),
         }
     }
 
@@ -242,7 +242,7 @@ impl LoggingPayload {
     }
 
     /// `payload.get("hidden_params", {}).get(field)`.
-    pub(crate) fn hidden(&self, field: &str) -> &Value {
+    pub(crate) fn hidden_param(&self, field: &str) -> &Value {
         get(&self.hidden_params, field).unwrap_or(&NONE)
     }
 }
@@ -277,7 +277,7 @@ pub(crate) struct RowAuthFacts {
     /// `model_group` and `deployment` when they are strs.
     pub(crate) model_group: Option<String>,
     pub(crate) deployment: Option<String>,
-    /// `str()` of `agent_id` unless it is `None`.
+    /// Scalar `agent_id`, if present.
     pub(crate) agent_id: Option<String>,
     /// `status == "failure"`.
     pub(crate) failed: bool,
@@ -411,8 +411,8 @@ impl RowInput {
                 Value::Str(session) => session.clone(),
                 _ => return Err(RowError::Input("fallback_session_id")),
             },
-            start_time: Timestamp::parse(required(value, "start_time")?, "start_time")?,
-            end_time: Timestamp::parse(required(value, "end_time")?, "end_time")?,
+            start_time: Timestamp::parse(require_key(value, "start_time")?, "start_time")?,
+            end_time: Timestamp::parse(require_key(value, "end_time")?, "end_time")?,
             completion_start_time: match get_or_none(value, "completion_start_time") {
                 Value::None => None,
                 found => Some(Timestamp::parse(found, "completion_start_time")?),
@@ -433,8 +433,8 @@ impl RowInput {
                 Value::Str(call_type) => Some(call_type.clone()),
                 _ => None,
             },
-            snapshotless_cost_breakdown: owned(value, "snapshotless_cost_breakdown"),
-            subscription_usage: owned(value, "subscription_usage"),
+            snapshotless_cost_breakdown: get_owned(value, "snapshotless_cost_breakdown"),
+            subscription_usage: get_owned(value, "subscription_usage"),
         })
     }
 }

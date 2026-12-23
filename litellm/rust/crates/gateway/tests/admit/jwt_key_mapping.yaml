@@ -1,5 +1,5 @@
 # With `virtual_key_claim_field` set, a JWT whose claim the database maps to a virtual key is that
-# key from then on: it reaches the models the key lists, and a key the native app does not serve
+# key from then on: it reaches the models the key lists, and a key the Rust app does not serve
 # sends it to Python. A JWT no key is mapped to is served as itself, which no key's list limits.
 enterprise: true
 
@@ -59,4 +59,4 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: needs_python

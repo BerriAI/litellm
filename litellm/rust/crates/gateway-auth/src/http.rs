@@ -40,12 +40,14 @@ impl CredentialExtractor for BearerOrXApiKey {
         single(parts, header)
             .and_then(token)
             .map(Credential::Token)
-            .ok_or(Error::InvalidApiKey)
+            .ok_or(Error::InvalidApiKey(None))
     }
 
     fn reject(&self, parts: &Parts, error: Error) -> Error {
         match error {
-            Error::InvalidToken if key_header(parts).is_some() => Error::InvalidApiKey,
+            Error::InvalidToken(raised) if key_header(parts).is_some() => {
+                Error::InvalidApiKey(raised)
+            }
             error => error,
         }
     }
@@ -76,7 +78,7 @@ fn bearer(parts: &Parts) -> Result<SecretValue, Error> {
     single(parts, AUTHORIZATION)
         .and_then(|value| value.strip_prefix("Bearer "))
         .and_then(token)
-        .ok_or(Error::InvalidToken)
+        .ok_or(Error::InvalidToken(None))
 }
 
 fn single(parts: &Parts, name: impl AsHeaderName) -> Option<&str> {
@@ -93,10 +95,8 @@ fn token(value: &str) -> Option<SecretValue> {
         .map(SecretValue::new)
 }
 
-/// A caller the server already authenticated for this request with the same [`Auth`] the route
-/// layer holds, which [`authenticate`] takes instead of reading the credential again. Only server
-/// code can put it on a request, since clients never set extensions.
-pub struct Preauthenticated<R: Rows>(pub Authenticated<R>);
+/// The authentication decision the server already made for this request. Only server code can set it.
+pub struct Preauthenticated<R: Rows>(pub Result<Authenticated<R>, Error>);
 
 impl<R: Rows> Clone for Preauthenticated<R> {
     fn clone(&self) -> Self {
@@ -113,7 +113,7 @@ pub async fn authenticate<R: Rows>(
 ) -> Result<Response, Error> {
     let (mut parts, body) = request.into_parts();
     let caller = match parts.extensions.remove::<Preauthenticated<R>>() {
-        Some(Preauthenticated(caller)) => caller,
+        Some(Preauthenticated(result)) => result?,
         None => auth.authenticate_parts(&parts, Model::Unread).await?,
     };
     parts.extensions.insert(caller);
@@ -158,7 +158,7 @@ impl<R: Rows, S: Send + Sync> FromRequestParts<S> for Authenticated<R> {
 
 /// The bearer token of `parts`, or no token at all. The authenticator answers that too, so a
 /// server with no master key says so before it calls a token missing.
-fn presented(parts: &Parts) -> Credential {
+fn extract_credential(parts: &Parts) -> Credential {
     bearer(parts).map_or(Credential::Transport, Credential::Token)
 }
 
@@ -169,16 +169,16 @@ impl<R: Rows> FromRequestParts<Auth<R>> for RequireMasterKey {
 
     async fn from_request_parts(parts: &mut Parts, state: &Auth<R>) -> Result<Self, Error> {
         let caller = state
-            .authenticate_credential(&presented(parts), parts, Model::Unread)
+            .authenticate_credential(&extract_credential(parts), parts, Model::Unread)
             .await?;
         match caller.credential {
             auth_core::Credential::MasterKey => {
                 parts.extensions.insert(caller);
                 Ok(Self)
             }
-            auth_core::Credential::Key { .. } | auth_core::Credential::Jwt { .. } => {
-                Err(Error::InvalidToken)
-            }
+            auth_core::Credential::DatabaseUnavailable
+            | auth_core::Credential::Key { .. }
+            | auth_core::Credential::Jwt { .. } => Err(Error::InvalidToken(None)),
         }
     }
 }
@@ -242,7 +242,7 @@ mod tests {
     ) {
         assert!(matches!(
             BearerOrXApiKey.extract(&parts(headers)),
-            Err(Error::InvalidApiKey)
+            Err(Error::InvalidApiKey(_))
         ));
     }
 
@@ -255,7 +255,7 @@ mod tests {
         #[case] headers: &[(&str, &str)],
         #[case] api_key: bool,
     ) {
-        let error = BearerOrXApiKey.reject(&parts(headers), Error::InvalidToken);
-        assert_eq!(matches!(error, Error::InvalidApiKey), api_key);
+        let error = BearerOrXApiKey.reject(&parts(headers), Error::InvalidToken(None));
+        assert_eq!(matches!(error, Error::InvalidApiKey(_)), api_key);
     }
 }

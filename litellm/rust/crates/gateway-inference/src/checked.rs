@@ -131,7 +131,7 @@ async fn check<H: Host>(
     };
     let credentials = gateway
         .host
-        .credentials(&needs.credentials)
+        .find_credentials(&needs.credentials)
         .await
         .map_err(Error::Credentials)?;
     body::check(&request, &reachable, &credentials, names, policy).map_err(Error::BodyRejected)

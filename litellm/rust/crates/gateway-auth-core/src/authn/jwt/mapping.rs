@@ -139,14 +139,17 @@ fn ttl(settings: &JwtSettings) -> Duration {
     Duration::from_secs_f64(settings.config.virtual_key_mapping_cache_ttl.max(0.0))
 }
 
-async fn key<H: AuthHost>(host: &H, hash: &KeyHash) -> Result<Resolved<KeyRow<H>>, Error> {
+async fn find_mapped_key<H: AuthHost>(
+    host: &H,
+    hash: &KeyHash,
+) -> Result<Resolved<KeyRow<H>>, Error> {
     Ok(host
         .key_by_hash(hash)
         .await?
         .map_or(Resolved::Unmapped, Resolved::Key))
 }
 
-async fn cache(
+async fn cache_mapping(
     host: &impl AuthHost,
     claim: MappedClaim<'_>,
     mapping: &CachedMapping,
@@ -170,7 +173,7 @@ async fn lookup_hash(
     );
     if let Some(hash) = host.key_mapping_hash(field, value, issuer).await? {
         let mapping = CachedMapping::Key(hash.clone());
-        cache(host, pending.claim(), &mapping, settings).await?;
+        cache_mapping(host, pending.claim(), &mapping, settings).await?;
         return Ok(Some(hash));
     }
     if issuer.is_none() {
@@ -190,7 +193,7 @@ async fn lookup_hash(
     let global = host.key_mapping_hash(field, value, None).await?;
     if let Some(hash) = &global {
         let mapping = CachedMapping::Key(hash.clone());
-        cache(host, global_claim, &mapping, settings).await?;
+        cache_mapping(host, global_claim, &mapping, settings).await?;
     }
     Ok(global)
 }
@@ -203,7 +206,7 @@ enum Unregistered {
     Fallback,
 }
 
-fn unregistered(behavior: Behavior, has_db: bool) -> Unregistered {
+fn unregistered_action(behavior: Behavior, has_db: bool) -> Unregistered {
     match behavior {
         Behavior::Reject => Unregistered::Reject,
         Behavior::AutoRegister | Behavior::LinkOnly if !has_db => Unregistered::NeedsDb,
@@ -256,7 +259,7 @@ pub(crate) async fn resolve<H: AuthHost>(
         }
         Some(CachedMapping::ProxyAdmin) | None => {}
         Some(CachedMapping::NoMapping) => {
-            return match unregistered(behavior, settings.has_db) {
+            return match unregistered_action(behavior, settings.has_db) {
                 Unregistered::Reject => Err(no_mapping().into()),
                 Unregistered::NeedsDb => Err(needs_db.into()),
                 Unregistered::Pending => {
@@ -266,7 +269,7 @@ pub(crate) async fn resolve<H: AuthHost>(
                 Unregistered::Fallback => Ok(Resolved::Unmapped),
             };
         }
-        Some(CachedMapping::Key(hash)) => return key(host, &hash).await,
+        Some(CachedMapping::Key(hash)) => return find_mapped_key(host, &hash).await,
     }
 
     let hash = match settings.has_db {
@@ -274,17 +277,17 @@ pub(crate) async fn resolve<H: AuthHost>(
         false => None,
     };
     if let Some(hash) = hash {
-        return key(host, &hash).await;
+        return find_mapped_key(host, &hash).await;
     }
-    match unregistered(behavior, settings.has_db) {
+    match unregistered_action(behavior, settings.has_db) {
         Unregistered::Reject => {
-            cache(host, pending.claim(), &CachedMapping::NoMapping, settings).await?;
+            cache_mapping(host, pending.claim(), &CachedMapping::NoMapping, settings).await?;
             Err(no_mapping().into())
         }
         Unregistered::NeedsDb => Err(needs_db.into()),
         Unregistered::Pending => Ok(Resolved::Pending(pending)),
         Unregistered::Fallback => {
-            cache(host, pending.claim(), &CachedMapping::NoMapping, settings).await?;
+            cache_mapping(host, pending.claim(), &CachedMapping::NoMapping, settings).await?;
             Ok(Resolved::Unmapped)
         }
     }
@@ -318,7 +321,7 @@ impl Registration {
     }
 }
 
-pub(crate) async fn registration<H: AuthHost>(
+pub(crate) async fn plan_registration<H: AuthHost>(
     host: &H,
     pending: &Pending,
     identity: &JwtIdentity<H::Rows>,
@@ -353,7 +356,7 @@ pub(crate) async fn registration<H: AuthHost>(
 
 /// The key a written registration maps to, cached under its claim, and whether it was minted.
 /// `None` when the mapped key does not load.
-pub(crate) async fn registered<H: AuthHost>(
+pub(crate) async fn load_registered_key<H: AuthHost>(
     host: &H,
     registration: &Registration,
     write: KeyMappingWrite,
@@ -369,7 +372,7 @@ pub(crate) async fn registered<H: AuthHost>(
         }
     };
     let mapping = CachedMapping::Key(hash.clone());
-    cache(host, registration.pending.claim(), &mapping, settings).await?;
+    cache_mapping(host, registration.pending.claim(), &mapping, settings).await?;
     Ok(host
         .key_by_hash(&hash)
         .await?
@@ -382,7 +385,7 @@ pub(crate) async fn remember_proxy_admin(
     pending: &Pending,
     settings: &JwtSettings,
 ) -> Result<(), Error> {
-    cache(host, pending.claim(), &CachedMapping::ProxyAdmin, settings).await
+    cache_mapping(host, pending.claim(), &CachedMapping::ProxyAdmin, settings).await
 }
 
 /// The mapped key's `end_user_id` and the owner's email it backfills from the claims.
@@ -405,7 +408,11 @@ async fn mapped_outcome<H: AuthHost>(
                     upsert: false,
                     email_verified: claims::email_verified(claims),
                 };
-                let user = host.user(&lookup).await.ok().and_then(UserRead::found);
+                let user = host
+                    .find_user(&lookup)
+                    .await
+                    .ok()
+                    .and_then(UserRead::into_user);
                 user.and_then(|user| user.user_email)
             }
             _ => None,
@@ -440,7 +447,7 @@ pub(crate) async fn mapped_key<H: AuthHost>(
     }
     if !claims.0.is_empty()
         && host
-            .managed_agent(&Value::Object(claims.0.clone()))
+            .resolve_managed_agent(&Value::Object(claims.0.clone()))
             .await?
             .is_some()
     {
@@ -462,6 +469,7 @@ mod tests {
     use litellm_config::{JwtAuthSettings, JwtIssuerConfig};
     use rstest::rstest;
     use serde_json::json;
+    use spiffe::TrustDomain;
 
     use super::*;
     use crate::{
@@ -478,16 +486,17 @@ mod tests {
         identity: &JwtIdentity<Labels>,
         settings: &JwtSettings,
     ) -> Result<Option<(MappedKey<String>, bool)>, Error> {
-        let registration = registration(host, pending, identity, settings).await?;
+        let registration = plan_registration(host, pending, identity, settings).await?;
         let grants = Grants::default().with(Grant::CreateKeyMapping(registration.clone()));
         let applied = commit::apply(host, grants).await?;
         match applied.key_mapping {
-            Some(write) => registered(host, &registration, write, settings).await,
+            Some(write) => load_registered_key(host, &registration, write, settings).await,
             None => Ok(None),
         }
     }
 
     const FIELD: &str = "client_id";
+    const WORKLOAD: &str = "spiffe://poc.example/agents/research-bot";
 
     fn identity() -> JwtIdentity<Labels> {
         JwtIdentity {
@@ -721,6 +730,57 @@ mod tests {
                 "key_by_hash global",
             ]
         );
+    }
+
+    #[rstest]
+    #[case::no_mapping(json!({"sub": WORKLOAD}), Err(JwtDenial::NoMapping { claim_field: "sub".to_owned(), claim_value: WORKLOAD.to_owned() }.into()))]
+    #[case::global_claim_field_does_not_pick_the_key(
+        json!({"sub": WORKLOAD, "client_id": "app"}),
+        Err(JwtDenial::NoMapping { claim_field: "sub".to_owned(), claim_value: WORKLOAD.to_owned() }.into())
+    )]
+    #[case::mapped(json!({"sub": "spiffe://poc.example/mapped"}), Ok(Resolved::Key(mapped("h1"))))]
+    #[tokio::test]
+    async fn a_spiffe_issuer_admits_only_mapped_workloads_by_default(
+        #[case] token_claims: Value,
+        #[case] expected: Result<Resolved<String>, Error>,
+        #[values(None, Some(FIELD))] global_field: Option<&str>,
+    ) {
+        let host = ScriptedHost {
+            mappings: HashMap::from([
+                (
+                    "sub=spiffe://poc.example/mapped spire".to_owned(),
+                    "h1".to_owned(),
+                ),
+                ("client_id=app spire".to_owned(), "h1".to_owned()),
+            ]),
+            keys: HashMap::from([("h1", mapped("h1"))]),
+            ..ScriptedHost::default()
+        };
+        let settings = JwtSettings {
+            config: JwtAuthSettings {
+                virtual_key_claim_field: global_field.map(Into::into),
+                issuers: Some(Box::new([JwtIssuerConfig {
+                    issuer: "spire".to_owned(),
+                    spiffe_trust_domain: Some(TrustDomain::new("poc.example").unwrap()),
+                    ..JwtIssuerConfig::default()
+                }])),
+                ..JwtAuthSettings::default()
+            },
+            has_db: true,
+            ..JwtSettings::default()
+        };
+        let Value::Object(token_claims) = token_claims else {
+            unreachable!()
+        };
+        let claims = Claims(
+            token_claims
+                .into_iter()
+                .chain([("_litellm_jwt_issuer".to_owned(), json!("spire"))])
+                .collect(),
+        );
+
+        assert!(settings.config.is_virtual_key_mapping_configured());
+        assert_eq!(resolve(&host, &claims, &settings).await, expected);
     }
 
     fn registering(behavior: Behavior) -> Pending {

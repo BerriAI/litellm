@@ -1,4 +1,4 @@
-# Python alerts on a key's budget when alerting is configured, which the native app does not, so
+# Python alerts on a key's budget when alerting is configured, which the Rust app does not, so
 # a config that sets it goes to Python whatever the key holds.
 config:
   model_list:

@@ -3,7 +3,7 @@
 //! compile here until it is copied onto the record, read for nothing or declined. A column that
 //! holds a structure no record field has a type for yet is declined here, naming the field, and
 //! [`unserved`], [`unserved_user`], [`unserved_membership`], [`unserved_org`] and
-//! [`unserved_project`] name the first copied column the native app does not serve yet.
+//! [`unserved_project`] name the first copied column the Rust app does not serve yet.
 
 use litellm_gateway_auth_core::{
     AffiliationRead,
@@ -132,11 +132,11 @@ pub(super) fn team(team: &TeamEntry) -> Result<Team<TeamRecord>, &'static str> {
     })
 }
 
-/// The first column of `team` that holds something nothing in the native app reads yet, which
+/// The first column of `team` that holds something nothing in the Rust app reads yet, which
 /// sends its caller to Python. The record is taken apart by name, so a column added to it does
-/// not compile here until it is named as read or listed. Whoever makes the native app honor a
+/// not compile here until it is named as read or listed. Whoever makes the Rust app honor a
 /// column takes it off the list in the same change.
-pub(crate) fn unserved(team: &TeamRecord) -> Option<&'static str> {
+pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
     let TeamRecord {
         team_id: _,
         team_alias: _,
@@ -185,7 +185,7 @@ pub(crate) fn unserved(team: &TeamRecord) -> Option<&'static str> {
     ]
 }
 
-/// The user's record, or the first field it holds that the native gateway cannot handle yet.
+/// The user's record, or the first field it holds that the Rust gateway cannot handle yet.
 pub(super) fn user(user: &UserEntry) -> Result<User<UserRecord>, &'static str> {
     let UserEntry {
         user_id,
@@ -281,7 +281,7 @@ fn scim_deactivated(metadata: Option<&Bag>) -> Option<bool> {
     }
 }
 
-/// The first column of `user` that holds something nothing in the native app reads yet, which
+/// The first column of `user` that holds something nothing in the Rust app reads yet, which
 /// sends its caller to Python, as [`unserved`] names a team's. The user's email, role and teams
 /// say who it is, and the auth core reads them from the user a JWT names, so they are not listed.
 pub(crate) fn unserved_user(user: &UserRecord) -> Option<&'static str> {
@@ -382,7 +382,7 @@ pub(super) fn membership(
     })
 }
 
-/// The first column of `membership` that holds something nothing in the native app reads yet,
+/// The first column of `membership` that holds something nothing in the Rust app reads yet,
 /// which sends its caller to Python, taken apart by name as [`unserved`] takes a team.
 pub(crate) fn unserved_membership(membership: &MembershipRecord) -> Option<&'static str> {
     let MembershipRecord {
@@ -533,7 +533,7 @@ fn budget_row(entry: &BudgetEntry, spend: f64) -> Result<BudgetRow, &'static str
     })
 }
 
-/// The first column of `org` that holds something nothing in the native app reads yet, which
+/// The first column of `org` that holds something nothing in the Rust app reads yet, which
 /// sends its caller to Python, taken apart by name as [`unserved`] takes a team.
 pub(crate) fn unserved_org(org: &OrgRecord) -> Option<&'static str> {
     let OrgRecord {
@@ -614,7 +614,7 @@ pub(super) fn project(project: &ProjectEntry) -> Result<ProjectRecord, &'static 
     })
 }
 
-/// The first column of `project` that holds something nothing in the native app reads yet, which
+/// The first column of `project` that holds something nothing in the Rust app reads yet, which
 /// sends its caller to Python, taken apart by name as [`unserved`] takes a team.
 pub(crate) fn unserved_project(project: &ProjectRecord) -> Option<&'static str> {
     let ProjectRecord {
@@ -708,7 +708,10 @@ mod tests {
         let team = team(&cached(r#"{"team_id": "squad", "organization_id": "org"}"#)).unwrap();
 
         assert_eq!(
-            (team.row.organization_id.as_deref(), unserved(&team.row)),
+            (
+                team.row.organization_id.as_deref(),
+                unserved_team(&team.row)
+            ),
             (Some("org"), Some("organization_id"))
         );
     }

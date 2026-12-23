@@ -27,6 +27,7 @@ from litellm.caching.caching import DualCache
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.caching.redis_cache import _redis_circuit_breaker_guard
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.hooks.max_budget_per_session_limiter import (
     PROXY_MaxBudgetPerSessionHandler,
 )
@@ -472,10 +473,8 @@ async def test_a_failure_the_provider_billed_uses_up_the_session_budget():
     handler = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
     session_metadata: Final = {"session_id": "session-refused-stream", "agent_id": "agent-budget-123"}
 
-    with patch(
-        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
-    ) as mock_registry:
-        mock_registry.get_agent_by_id.return_value = _make_mock_agent(max_budget_per_session=1.0)
+    global_agent_registry.register_agent(_make_mock_agent(max_budget_per_session=1.0))
+    try:
         await handler.async_log_failure_event(
             {"call_type": "anthropic_messages", "response_cost": 1.5, "litellm_params": {"metadata": session_metadata}},
             None,
@@ -489,6 +488,8 @@ async def test_a_failure_the_provider_billed_uses_up_the_session_budget():
                 data={"metadata": {"session_id": "session-refused-stream"}},
                 call_type="",
             )
+    finally:
+        global_agent_registry.deregister_agent(agent_name="budget-agent")
 
     assert exc_info.value.status_code == 429
 
@@ -558,12 +559,12 @@ class _OpenBreakerRedis:
         from litellm._service_logger import ServiceLogging
         from litellm.caching.redis_cache import RedisHealth
         from litellm.redis.store_settings import RedisBreakerSettings
-        from litellm.rust_bridge._native import NativeRedisBreaker
+        from litellm.rust_bridge._rust import RedisBreaker
 
-        breaker: Final = NativeRedisBreaker(
+        breaker: Final = RedisBreaker(
             RedisBreakerSettings(failure_threshold=1, recovery_timeout=60.0, timeout_min_duration=5.0)
         )
-        breaker.failed(False)
+        breaker.record_failure(False)
         self._health = RedisHealth(breaker, ServiceLogging())
 
     @_redis_circuit_breaker_guard

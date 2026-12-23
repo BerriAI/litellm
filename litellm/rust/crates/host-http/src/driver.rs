@@ -12,7 +12,7 @@ use litellm_host::{
     machine::MachineFault,
     protocol::{ChunkStream, Protocol},
 };
-use litellm_host_native::{Boundary, Driver, services::HostCallHandler};
+use litellm_host_rust::{Boundary, Driver, services::HostCallHandler};
 
 use crate::{Error, ResponseEncoder, StreamEncoder};
 

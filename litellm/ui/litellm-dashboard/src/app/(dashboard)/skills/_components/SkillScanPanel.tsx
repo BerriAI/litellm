@@ -85,7 +85,7 @@ export default function SkillScanPanel({ id, accessToken, queryScope, pending }:
   );
 }
 
-function ScanReport({ report }: { report: components["schemas"]["SkillScanReport"] }) {
+export function ScanReport({ report }: { report: components["schemas"]["SkillScanReport"] }) {
   const { t } = useTranslation();
   return (
     <>

@@ -1,6 +1,7 @@
 import copy
 import json
 import logging
+import time
 from collections.abc import Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Final, cast
@@ -20,9 +21,14 @@ from litellm.llms.azure_ai.responses.transformation import AzureAIResponsesAPICo
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.bedrock.responses.transformation import BedrockOpenAIResponsesConfig
 from litellm.llms.bedrock_mantle.responses.transformation import BedrockMantleResponsesAPIConfig
+from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
+from litellm.llms.databricks.responses.transformation import DatabricksResponsesAPIConfig
+from litellm.llms.fireworks_ai.responses.transformation import FireworksAIResponsesAPIConfig
 from litellm.llms.hosted_vllm.responses.transformation import HostedVLLMResponsesAPIConfig
 from litellm.llms.litellm_proxy.responses.transformation import LiteLLMProxyResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.llms.openrouter.responses.transformation import OpenRouterResponsesAPIConfig
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -40,7 +46,6 @@ from litellm.types.llms.openai import (
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import Choices, Message, ModelResponse
 from tests.unit.proxy.conftest import httpx_transport
-import time
 
 _ARTIFACT_FIELD_PATTERN: Final = r'^(?!__.*__$)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}"\\./[\]]{1,200}$'
 
@@ -1413,6 +1418,54 @@ class TestOpenAIResponsesAPIConfig:
         assert all(item.get("type") != "reasoning" for item in request["input"])
 
     @pytest.mark.parametrize(
+        ("config", "model", "keeps_bridge_reasoning", "as_json"),
+        [
+            pytest.param(OpenAIResponsesAPIConfig(), "gpt-6.2-sol", False, True, id="openai"),
+            pytest.param(OpenAIResponsesAPIConfig(), "gpt-6.2-sol", False, False, id="openai-pydantic-items"),
+            pytest.param(AzureOpenAIResponsesAPIConfig(), "gpt-6.2-sol", False, True, id="azure"),
+            pytest.param(AzureAIResponsesAPIConfig(), "gpt-6.2-sol", True, True, id="azure_ai"),
+            pytest.param(OpenRouterResponsesAPIConfig(), "openai/gpt-6.2-sol", True, True, id="openrouter"),
+            pytest.param(XAIResponsesAPIConfig(), "grok-5", True, True, id="xai"),
+            pytest.param(ChatGPTResponsesAPIConfig(), "gpt-6.2-sol", True, True, id="chatgpt"),
+            pytest.param(DatabricksResponsesAPIConfig(), "databricks-gpt-6", True, True, id="databricks"),
+            pytest.param(HostedVLLMResponsesAPIConfig(), "qwen3-coder", True, True, id="hosted_vllm"),
+            pytest.param(FireworksAIResponsesAPIConfig(), "kimi-k3", True, True, id="fireworks_ai"),
+            pytest.param(LiteLLMProxyResponsesAPIConfig(), "team-fast", True, True, id="litellm_proxy"),
+        ],
+    )
+    def test_every_native_route_drops_gemini_web_searches_and_only_openai_hosts_drop_bridge_reasoning(
+        self, config: OpenAIResponsesAPIConfig, model: str, keeps_bridge_reasoning: bool, as_json: bool
+    ) -> None:
+        gemini_searches: Final = gemini_web_search_calls("resp_1", ["persimmon tree"])
+        bridge_reasoning: Final = [
+            item.model_dump() for item in self._claude_turn_bridged_to_responses_output() if item.type == "reasoning"
+        ]
+        native_search: Final = {
+            "id": "ws_08d3a89dbb92277a006abf04f4266087d0b4eedacd7848f306",
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {"type": "search", "query": "fig tree"},
+        }
+        history: Final = [
+            {"role": "user", "content": "Find a fruit tree"},
+            *(search.model_dump() if as_json else search for search in gemini_searches),
+            *bridge_reasoning,
+            native_search,
+            {"role": "user", "content": "Thanks"},
+        ]
+
+        request: Final = config.transform_responses_api_request(
+            model=model,
+            input=history,
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        kept_reasoning_ids: Final = [item["id"] for item in bridge_reasoning] if keeps_bridge_reasoning else []
+        assert [item.get("id") for item in request["input"]] == [None, *kept_reasoning_ids, native_search["id"], None]
+
+    @pytest.mark.parametrize(
         ("reasoning_item", "expected"),
         [
             (
@@ -1892,45 +1945,6 @@ class TestTransformListInputItemsRequest:
         )
         assert url == "https://api.openai.com/v1/responses/resp_123/input_items"
         assert params == {"limit": 20, "order": "desc"}
-
-    @patch("litellm.list_input_items")
-    def test_mock_litellm_list_input_items_integration(self, mock_list_input_items):
-        """Test integration with litellm.list_input_items function"""
-        # Setup mock response
-        mock_response = {
-            "object": "list",
-            "data": [
-                {
-                    "id": "input_item_123",
-                    "object": "input_item",
-                    "type": "message",
-                    "role": "user",
-                    "content": "Test message",
-                }
-            ],
-            "has_more": False,
-            "first_id": "input_item_123",
-            "last_id": "input_item_123",
-        }
-        mock_list_input_items.return_value = mock_response
-
-        # Execute
-        result = mock_list_input_items(
-            response_id="resp_test123",
-            after="cursor_after",
-            limit=10,
-            custom_llm_provider="openai",
-        )
-
-        # Assert
-        mock_list_input_items.assert_called_once_with(
-            response_id="resp_test123",
-            after="cursor_after",
-            limit=10,
-            custom_llm_provider="openai",
-        )
-        assert result["object"] == "list"
-        assert len(result["data"]) == 1
 
     def test_parameter_validation_edge_cases(self):
         """Test edge cases for parameter validation"""
@@ -3477,6 +3491,50 @@ class TestReasoningFollowsModelSupport:
             drop_params=True,
         )
         assert "reasoning" not in mapped
+
+    @pytest.mark.parametrize(
+        "deployments",
+        [
+            (("my-custom-reasoning-model", {}),),
+            (("my-custom-reasoning-model", {"model_info": {"max_input_tokens": 200000}}),),
+            (("first-alias", {}), ("second-alias", {})),
+        ],
+    )
+    def test_a_router_deployment_of_an_unlisted_model_keeps_reasoning(
+        self, local_model_cost_map, monkeypatch, deployments
+    ):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        model: Final = "my-custom-reasoning-model"
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": model_name,
+                    "litellm_params": {"model": f"openai/{model}", "api_key": "x", "api_base": "http://127.0.0.1:9"},
+                    **fields,
+                }
+                for model_name, fields in deployments
+            ]
+        )
+        mapped = OpenAIResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"reasoning": {"effort": "medium"}},
+            model=model,
+            drop_params=False,
+        )
+        assert mapped["reasoning"] == {"effort": "medium"}
+
+    def test_a_router_deployment_of_a_listed_non_reasoning_model_still_refuses_reasoning(
+        self, local_model_cost_map, monkeypatch
+    ):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        litellm.Router(
+            model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o", "api_key": "x"}}]
+        )
+        with pytest.raises(litellm.UnsupportedParamsError):
+            OpenAIResponsesAPIConfig().map_openai_params(
+                response_api_optional_params={"reasoning": {"effort": "medium"}},
+                model="gpt-4o",
+                drop_params=False,
+            )
 
     def test_azure_deployments_keep_reasoning_even_on_a_non_reasoning_model_name(self, local_model_cost_map):
         mapped = AzureOpenAIResponsesAPIConfig().map_openai_params(
@@ -5149,6 +5207,7 @@ def test_compact_request_drops_params_compact_rejects_under_drop_params(
             "truncation": "auto",
             "max_output_tokens": 100,
             "background_options": {"completion_window": "2h"},
+            "storage_routing": {"routing_key": "tenant-a"},
             "tool_choice": "auto",
             "reasoning": {"effort": "low"},
             "include": ["reasoning.encrypted_content"],

@@ -79,7 +79,10 @@ async fn pages_features_and_extra_options_map_to_the_analyze_call() {
 #[case::bad_top_level_pages_under_extra_body_pages(json!({"pages": "abc", "extra_body": {"pages": "2"}}), Error::Pages(PagesFault::Range))]
 #[case::extra_body_bad_query_fields(
     json!({"extra_body": {"queryFields": 5}}),
-    Error::RequestField { path: "extra_body.queryFields".into(), cause: None }
+    Error::UnsupportedParam {
+        param: "extra_body.queryFields".into(),
+        reason: "expected a list of non-empty field names",
+    }
 )]
 #[tokio::test]
 async fn invalid_pages_features_and_format_are_rejected_before_sending(
@@ -109,6 +112,43 @@ async fn invalid_pages_features_and_format_are_rejected_before_sending(
     );
     assert_eq!(error.http_status_code(), Some(400));
     assert_eq!(error.to_string(), expected.to_string());
+}
+
+#[rstest]
+#[case::negative_page(
+    json!({"pages": [-1], "features": ["languages"], "drop_params": true}),
+    [None, Some("languages")]
+)]
+#[case::injected_pages(
+    json!({"pages": "1&&features=bad", "features": "languages", "drop_params": true}),
+    [None, Some("languages")]
+)]
+#[case::numeric_features(json!({"pages": [0], "features": [1], "drop_params": true}), [Some("1"), None])]
+#[case::injected_features(
+    json!({"pages": [0], "features": "languages&pages=9", "drop_params": true}),
+    [Some("1"), None]
+)]
+#[tokio::test]
+async fn drop_params_sends_the_call_without_only_the_invalid_pages_or_features(
+    #[case] options: Value,
+    #[case] expected: [Option<&str>; 2],
+) {
+    let upstream = upstream([json_response(json!({
+        "status": "succeeded",
+        "analyzeResult": {"pages": [{"pageNumber": 1, "lines": [{"content": "hello"}]}]}
+    }))])
+    .await;
+
+    perform(read_request(&upstream.uri(), options))
+        .await
+        .unwrap();
+
+    let sent = only_request(&upstream).await;
+    assert_eq!(
+        ["pages", "features"].map(|name| sent.query(name)),
+        expected.map(|value| value.map(String::from))
+    );
+    assert_eq!(sent.query("drop_params"), None);
 }
 
 #[rstest]
@@ -626,7 +666,7 @@ async fn polling_does_not_follow_redirects() {
         .unwrap_err();
 
     assert_eq!(
-        error.upstream_response().map(|(status, ..)| status),
+        error.upstream_response().map(|response| response.status),
         Some(302),
         "{error}"
     );

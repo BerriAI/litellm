@@ -1,5 +1,5 @@
 # Python tags every call with its user agent unless `disable_add_user_agent_to_request_tags` is
-# on. The native app always does, so a config that sets it goes to Python.
+# on. The Rust app always does, so a config that sets it goes to Python.
 config:
   model_list:
     - model_name: claude

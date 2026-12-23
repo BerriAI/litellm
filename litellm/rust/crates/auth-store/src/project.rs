@@ -26,7 +26,7 @@ impl ProjectDatabase {
     /// The project `project_id`, or `None` when no row has that id. The object permission the
     /// project points at is not read, and `last_refreshed_at` is unset, since the host that caches
     /// the project stamps it.
-    pub async fn project(&self, project_id: &str) -> Result<Option<ProjectEntry>, Error> {
+    pub async fn find_project(&self, project_id: &str) -> Result<Option<ProjectEntry>, Error> {
         self.projects
             .find_with_budget(project_id)
             .await?

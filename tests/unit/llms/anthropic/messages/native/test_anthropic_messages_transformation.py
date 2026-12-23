@@ -8,12 +8,15 @@ from unittest.mock import patch
 import httpx
 import pytest
 import respx
+from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.experimental_pass_through.transformation import (
+    VertexAIPartnerModelsAnthropicMessagesConfig,
+)
 from pydantic import JsonValue
 
 import litellm
 from litellm import anthropic_beta_headers_manager
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.anthropic.common_utils import DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING
+from litellm.llms.anthropic.common_utils import DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING, AnthropicError
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
@@ -26,9 +29,6 @@ from litellm.llms.deepseek.messages.transformation import DeepSeekAnthropicMessa
 from litellm.llms.minimax.messages.transformation import MinimaxMessagesConfig
 from litellm.llms.openai_like.messages.transformation import OpenAILikeAnthropicMessagesConfig
 from litellm.llms.tencent.messages.transformation import TencentAnthropicMessagesConfig
-from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.experimental_pass_through.transformation import (
-    VertexAIPartnerModelsAnthropicMessagesConfig,
-)
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES, AnthropicFinishReason
 from litellm.types.router import GenericLiteLLMParams
 from tests.unit.llms.anthropic.test_anthropic_wif import write_token_file
@@ -852,13 +852,32 @@ def test_an_advisor_block_with_a_list_id_is_dropped_only_under_drop_params(
     [
         ("claude-sonnet-5", {"type": "disabled"}),
         ("claude-haiku-4-5", None),
-        ("claude-sonnet-5-5", None),
+        ("claude-sonnet-5-5", {"type": "between_tools"}),
     ],
 )
-def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None) -> None:
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_none_disables_only_optional_default_thinking(
+    model: str, expected: dict[str, str] | None, drop_params: bool
+) -> None:
     params: Final[dict[str, object]] = {"reasoning_effort": "none", "output_config": {"effort": "high"}}
-    AnthropicMessagesConfig._translate_reasoning_effort_to_anthropic(model, params, 1024, "anthropic")
+    AnthropicMessagesConfig()._translate_reasoning_effort_to_anthropic(model, params, 1024, "anthropic", drop_params)
     assert params == ({"thinking": expected} if expected is not None else {})
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_always_on_none_requires_drop_params(drop_params: bool) -> None:
+    params: Final[dict[str, object]] = {"reasoning_effort": "none"}
+    if not drop_params:
+        with pytest.raises(AnthropicError, match=r"cannot disable thinking.*drop_params") as error:
+            AnthropicMessagesConfig()._translate_reasoning_effort_to_anthropic(
+                "claude-fable-5-1", params, 1024, "anthropic", drop_params
+            )
+        assert error.value.status_code == 400
+        return
+    AnthropicMessagesConfig()._translate_reasoning_effort_to_anthropic(
+        "claude-fable-5-1", params, 1024, "anthropic", drop_params
+    )
+    assert params == {}
 
 
 _SAMPLING_PARAMS: Final[dict[str, object]] = {"temperature": 1, "top_p": 0.9, "top_k": 40}
@@ -1008,3 +1027,177 @@ def test_an_anthropic_base_from_the_environment_keeps_the_anthropic_version_2026
     )
 
     assert request.keys().isdisjoint(_SAMPLING_PARAMS)
+
+
+ADVISOR_ROUTER_MODELS: Final = (
+    {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+    {"model_name": "bare-opus", "litellm_params": {"model": "claude-opus-4-8"}},
+    {"model_name": "wild/*", "litellm_params": {"model": "anthropic/*"}},
+    {"model_name": "bedrock-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
+    {"model_name": "mixed-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
+    {"model_name": "mixed-opus", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+    {"model_name": "bare-mixed-opus", "litellm_params": {"model": "gpt-4o"}},
+    {"model_name": "bare-mixed-opus", "litellm_params": {"model": "claude-opus-4-8"}},
+    {"model_name": "bare-gpt", "litellm_params": {"model": "gpt-4o"}},
+)
+
+
+@pytest.mark.parametrize(
+    ("advisor_model", "sent_model"),
+    [
+        ("code/claude-opus-4-8", "claude-opus-4-8"),
+        ("opus-alias", "claude-opus-4-8"),
+        ("bare-opus", "claude-opus-4-8"),
+        ("wild/claude-opus-4-8", "claude-opus-4-8"),
+        ("mixed-opus", "claude-opus-4-8"),
+        ("bare-mixed-opus", "claude-opus-4-8"),
+        ("bare-gpt", "bare-gpt"),
+        ("bedrock-opus", "bedrock-opus"),
+        ("claude-opus-4-8", "claude-opus-4-8"),
+        ("claude-not-in-the-router", "claude-not-in-the-router"),
+    ],
+)
+def test_an_advisor_tool_reaches_anthropic_with_the_model_its_proxy_model_group_serves(
+    monkeypatch: pytest.MonkeyPatch, advisor_model: str, sent_model: str
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(model_list=list(ADVISOR_ROUTER_MODELS), model_group_alias={"opus-alias": "code/claude-opus-4-8"}),
+    )
+    lookup_tool: Final = {"name": "lookup_record", "input_schema": {"type": "object", "properties": {}}}
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model, "max_uses": 2}
+
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "tools": [lookup_tool, advisor_tool]},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert request["tools"] == [lookup_tool, {**advisor_tool, "model": sent_model}]
+    assert advisor_tool["model"] == advisor_model, "the caller's tool must not be rewritten in place"
+
+
+def test_an_advisor_tool_keeps_its_model_when_no_proxy_router_is_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": "code/claude-opus-4-8"}
+
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "tools": [advisor_tool]},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert request["tools"] == [advisor_tool]
+
+
+TEAM_ADVISOR_ROUTER_MODELS: Final = (
+    {"model_name": "shared-advisor", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+    {
+        "model_name": "model_name_team-a_1",
+        "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+        "model_info": {"team_id": "team-a", "team_public_model_name": "team-advisor"},
+    },
+    {
+        "model_name": "model_name_team-b_1",
+        "litellm_params": {"model": "anthropic/claude-opus-4-6"},
+        "model_info": {"team_id": "team-b", "team_public_model_name": "team-advisor"},
+    },
+    {
+        "model_name": "model_name_team-a_2",
+        "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+        "model_info": {"team_id": "team-a", "team_public_model_name": "shared-advisor"},
+    },
+    {
+        "model_name": "model_name_team-b_2",
+        "litellm_params": {"model": "anthropic/*"},
+        "model_info": {"team_id": "team-b", "team_public_model_name": "team-wild/*"},
+    },
+    {"model_name": "both-wild/*", "litellm_params": {"model": "anthropic/*"}},
+    {
+        "model_name": "model_name_team-b_3",
+        "litellm_params": {"model": "anthropic/claude-opus-4-6"},
+        "model_info": {"team_id": "team-b", "team_public_model_name": "both-wild/*"},
+    },
+)
+
+
+@pytest.mark.parametrize("metadata_bucket", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(
+    ("team_id", "advisor_model", "sent_model"),
+    [
+        ("team-a", "team-advisor", "claude-opus-4-7"),
+        ("team-b", "team-advisor", "claude-opus-4-6"),
+        ("team-c", "team-advisor", "team-advisor"),
+        (None, "team-advisor", "team-advisor"),
+        ("team-a", "shared-advisor", "claude-opus-4-7"),
+        ("team-a", "shared-alias", "claude-opus-4-7"),
+        ("team-b", "shared-advisor", "claude-opus-4-8"),
+        (None, "shared-advisor", "claude-opus-4-8"),
+        ("team-b", "team-wild/claude-opus-4-8", "claude-opus-4-8"),
+        ("team-a", "team-wild/claude-opus-4-8", "team-wild/claude-opus-4-8"),
+        ("team-b", "both-wild/claude-opus-4-8", "claude-opus-4-6"),
+        ("team-a", "both-wild/claude-opus-4-8", "claude-opus-4-8"),
+        (None, "both-wild/claude-opus-4-8", "claude-opus-4-8"),
+        (None, "advisor-group", "claude-opus-4-8"),
+        ("team-a", "advisor-group", "claude-opus-4-8"),
+        ("team-a", "advisor-group-alias", "claude-opus-4-8"),
+    ],
+)
+def test_an_advisor_tool_reaches_anthropic_with_the_model_the_callers_team_serves_under_that_name(
+    monkeypatch: pytest.MonkeyPatch, metadata_bucket: str, team_id: str | None, advisor_model: str, sent_model: str
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=list(TEAM_ADVISOR_ROUTER_MODELS),
+            model_group_alias={"shared-alias": "shared-advisor", "advisor-group-alias": "advisor-group"},
+            routing_groups=[
+                {"group_name": "advisor-group", "models": ["shared-advisor"], "routing_strategy": "simple-shuffle"}
+            ],
+        ),
+    )
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model}
+
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "tools": [advisor_tool]},
+        litellm_params=GenericLiteLLMParams(**{metadata_bucket: {"user_api_key_team_id": team_id}}),
+        headers={},
+    )
+
+    assert request["tools"] == [{**advisor_tool, "model": sent_model}]
+
+
+def test_an_admin_without_a_team_keeps_an_advisor_name_that_several_teams_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=list(TEAM_ADVISOR_ROUTER_MODELS)))
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": "team-advisor"}
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    request: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "tools": [advisor_tool]},
+        litellm_params=GenericLiteLLMParams(metadata={"user_api_key_auth": admin}),
+        headers={},
+    )
+
+    assert request["tools"] == [advisor_tool]

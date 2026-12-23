@@ -82,9 +82,10 @@ impl SpendCounter {
             }
             Self::Key { token, window } => windowed("key", token, window),
             Self::Team { team_id, window } => windowed("team", team_id, window),
-            Self::TeamMember { user_id, team_id } => {
-                format!("spend:team_member:{user_id}:{team_id}")
-            }
+            Self::TeamMember { user_id, team_id } => format!(
+                "spend:team_member:{user_id}:{}",
+                team_id.replace('%', "%25").replace(':', "%3A")
+            ),
             Self::CustomerWindow {
                 scope,
                 entity_id,
@@ -113,7 +114,7 @@ impl SpendCounter {
 
     /// The charges-only twin of a key, team, user, org or end user lifetime counter; `None` for any
     /// other counter, which has no twin.
-    pub fn committed(self) -> Option<Self> {
+    pub fn committed_twin(self) -> Option<Self> {
         matches!(
             self,
             Self::Key { window: None, .. }
@@ -144,7 +145,7 @@ impl SpendCounter {
         if let Some(twin) = rest.strip_prefix("committed:") {
             return Self::parse(&format!("spend:{twin}"))
                 .ok()
-                .and_then(Self::committed)
+                .and_then(Self::committed_twin)
                 .ok_or_else(invalid);
         }
         let (scope, id) = rest.split_once(':').ok_or_else(invalid)?;
@@ -187,7 +188,7 @@ impl SpendCounter {
                 let (user_id, team_id) = id.rsplit_once(':').ok_or_else(invalid)?;
                 Self::TeamMember {
                     user_id: user_id.to_owned(),
-                    team_id: team_id.to_owned(),
+                    team_id: team_id.replace("%3A", ":").replace("%25", "%"),
                 }
             }
             "user" => Self::User(id.to_owned()),
@@ -259,11 +260,29 @@ mod tests {
         #[case] key: &str,
         #[case] twin: Option<&str>,
     ) {
-        let committed = SpendCounter::parse(key).unwrap().committed();
+        let committed = SpendCounter::parse(key).unwrap().committed_twin();
         assert_eq!(committed.as_ref().map(SpendCounter::key).as_deref(), twin);
         if let Some(twin) = twin {
             assert_eq!(SpendCounter::parse(twin).ok(), committed);
         }
+    }
+
+    #[rstest]
+    #[case::plain("user@example.com", "team", "spend:team_member:user@example.com:team")]
+    #[case::colon_team("u", "idp:group", "spend:team_member:u:idp%3Agroup")]
+    #[case::colon_user("idp:user", "team", "spend:team_member:idp:user:team")]
+    #[case::percent_team("u", "a%3Ab", "spend:team_member:u:a%253Ab")]
+    fn team_member_keys_round_trip_ids_with_colons(
+        #[case] user_id: &str,
+        #[case] team_id: &str,
+        #[case] key: &str,
+    ) {
+        let counter = SpendCounter::TeamMember {
+            user_id: user_id.to_owned(),
+            team_id: team_id.to_owned(),
+        };
+        assert_eq!(counter.key(), key);
+        assert_eq!(SpendCounter::parse(key).unwrap(), counter);
     }
 
     #[rstest]

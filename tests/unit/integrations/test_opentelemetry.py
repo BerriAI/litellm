@@ -3,18 +3,22 @@ import concurrent.futures
 import contextlib
 import gc
 import json
+import logging
 import os
 import sys
 import threading
 import time
 import unittest
 import weakref
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 # Adds the grandparent directory to sys.path to allow importing project modules
@@ -23,9 +27,14 @@ from opentelemetry._logs import LogRecord
 from opentelemetry._logs.severity import SeverityNumber
 from opentelemetry.sdk._logs import ReadableLogRecord
 from opentelemetry.sdk._logs import LoggerProvider as OTLoggerProvider
-from opentelemetry.sdk._logs.export import InMemoryLogExporter, LogRecordExportResult, SimpleLogRecordProcessor
+from opentelemetry.sdk._logs.export import (
+    InMemoryLogExporter,
+    InMemoryLogRecordExporter,
+    LogRecordExportResult,
+    SimpleLogRecordProcessor,
+)
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader, MetricsData
+from opentelemetry.sdk.metrics.export import DataPointT, HistogramDataPoint, InMemoryMetricReader, MetricsData
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExportResult
@@ -37,6 +46,7 @@ import requests
 
 from tests.unit.integrations.conftest import TlsSink, write_self_signed_cert
 import litellm
+from litellm._logging import verbose_logger
 from litellm.integrations import opentelemetry as otel_module
 from litellm.integrations.arize.arize_phoenix import ArizePhoenixLogger
 from litellm.integrations.opentelemetry import (
@@ -50,7 +60,7 @@ from litellm.integrations.opentelemetry import (
     RAW_REQUEST_SPAN_NAME,
     _normalize_team_metadata_keys,
 )
-from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation
+from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation, MetricBuckets
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ManagementEndpointLoggingPayload, ProxyException, SpanAttributes
@@ -71,10 +81,17 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRPageDimensions, OCRResponse, OCRUsageInfo
+from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
+from litellm.types.agents import LiteLLMSendMessageResponse
+from litellm.types.decisions import OpenAIChoiceAnswer, OpenAIDecisionResponse, OpenAIDecisionUsage
+from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
+    Choices,
     Delta,
     Function,
+    ModelResponse,
     ModelResponseStream,
     Message,
     StreamingChoices,
@@ -693,6 +710,62 @@ def test_v1_malformed_routing_metadata_preserves_inference_attributes(decision: 
     (finished,) = exporter.get_finished_spans()
     assert finished.attributes["gen_ai.request.model"] == "answer"
     assert not any(key.startswith("litellm.routing.") for key in finished.attributes)
+
+
+def _a2a_span_attributes(call_type: str, response_obj: object) -> Mapping[str, object]:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "a2a_agent/echo",
+                "call_type": call_type,
+                "messages": "default-message-value",
+                "standard_logging_object": {"id": "a2a-call", "call_type": call_type, "metadata": {}},
+            },
+            response_obj,
+        )
+    (finished,) = exporter.get_finished_spans()
+    return finished.attributes or {}
+
+
+_FAILED_A2A_RESULT: Final = {"kind": "task", "id": "task-1", "status": {"state": "failed"}}
+
+
+def test_v1_a2a_send_message_span_reports_failed_task_state() -> None:
+    response: Final = LiteLLMSendMessageResponse.from_dict({"id": "1", "jsonrpc": "2.0", "result": _FAILED_A2A_RESULT})
+
+    attributes: Final = _a2a_span_attributes("asend_message", response)
+
+    assert attributes["a2a.task.state"] == "failed"
+    assert attributes[SpanAttributes.GEN_AI_OPERATION_NAME.value] == "asend_message"
+    assert SpanAttributes.GEN_AI_INPUT_MESSAGES.value not in attributes
+
+
+def test_v1_a2a_streaming_span_reports_failed_task_state() -> None:
+    final_event: Final = {"kind": "status-update", "taskId": "task-1", "status": {"state": "failed"}, "final": True}
+
+    attributes: Final = _a2a_span_attributes(
+        "asend_message_streaming", {"id": "1", "jsonrpc": "2.0", "usage": {}, "result": final_event}
+    )
+
+    assert attributes["a2a.task.state"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("call_type", "result"),
+    [
+        ("asend_message", {"kind": "message", "role": "agent", "parts": []}),
+        ("acompletion", _FAILED_A2A_RESULT),
+    ],
+)
+def test_v1_span_omits_a2a_task_state_without_an_a2a_task(call_type: str, result: Mapping[str, object]) -> None:
+    attributes: Final = _a2a_span_attributes(call_type, {"id": "1", "result": result})
+
+    assert "a2a.task.state" not in attributes
 
 
 class TestOpenTelemetryCostBreakdown(unittest.TestCase):
@@ -2155,6 +2228,16 @@ class TestOpenTelemetry(unittest.TestCase):
             )
         self.assertTrue(
             found_dp, "expected gen_ai.request.model attribute on a data point"
+        )
+        self.assertEqual(
+            {tuple(dp.explicit_bounds) for dp in duration_metric.data.data_points},
+            {MetricBuckets.OPERATION_DURATION},
+            "a one second call must not share the SDK default (0, 5] bucket with every faster call",
+        )
+        token_metric = self.wait_for_metric(metric_reader, "gen_ai.client.token.usage")
+        self.assertEqual(
+            {tuple(dp.explicit_bounds) for dp in token_metric.data.data_points},
+            {MetricBuckets.TOKEN_USAGE},
         )
 
         # ─── no events when only metrics enabled ─────────────────────────────────
@@ -3656,6 +3739,72 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
         self.assertEqual(parsed[0]["parts"][0]["type"], "text")
         self.assertEqual(parsed[0]["parts"][0]["content"], "Hello back!")
         self.assertEqual(parsed[0]["finish_reason"], "stop")
+
+    def test_output_messages_record_tool_calls_of_a_model_response_as_parts(self):
+        otel: Final = OpenTelemetry()
+        mock_span: Final = MagicMock()
+        kwargs: Final = {
+            "model": "gpt-4",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "optional_params": {},
+            "litellm_params": {"custom_llm_provider": "openai"},
+            "standard_logging_object": {"id": "test-id", "call_type": "completion", "metadata": {}},
+        }
+        response_obj: Final = litellm.ModelResponse(
+            id="test-response-id",
+            model="gpt-4",
+            choices=[
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": '{"q": "weather"}'},
+                            }
+                        ],
+                    },
+                }
+            ],
+        )
+
+        otel.set_attributes(span=mock_span, kwargs=kwargs, response_obj=response_obj)
+
+        output_messages: Final = [
+            json.loads(call[0][1])
+            for call in mock_span.set_attribute.call_args_list
+            if call[0][0] == "gen_ai.output.messages"
+        ]
+        self.assertEqual(
+            output_messages,
+            [
+                [
+                    {
+                        "role": "assistant",
+                        "parts": [{"type": "tool_call", "id": "call_1", "name": "lookup", "arguments": {"q": "weather"}}],
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            ],
+        )
+
+    def test_input_messages_record_assistant_tool_calls_after_the_text_part(self):
+        tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "not json"}}
+
+        transformed: Final = OpenTelemetry()._transform_messages_to_otel_semantic_conventions(
+            [{"role": "assistant", "content": "Checking.", "tool_calls": [tool_call]}]
+        )
+
+        self.assertEqual(
+            transformed[0]["parts"],
+            [
+                {"type": "text", "content": "Checking."},
+                {"type": "tool_call", "id": "call_1", "name": "lookup", "arguments": "not json"},
+            ],
+        )
 
     def test_usage_tokens_use_new_naming_convention(self):
         """
@@ -6550,7 +6699,14 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
             response_obj = json.load(f)
         return kwargs, response_obj
 
-    def _record(self, attributes):
+    def _record(
+        self,
+        attributes,
+        requester_metadata: dict[str, object] | None = None,
+        response_cost: float | None = None,
+        call_type: str | None = None,
+        price_is_known: bool | None = None,
+    ):
         """Run a real success hook with metrics enabled and return the reader."""
         metric_reader = InMemoryMetricReader()
         meter_provider = MeterProvider(metric_readers=[metric_reader])
@@ -6566,13 +6722,49 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
         otel.tracer = tracer_provider.get_tracer(__name__)
 
         kwargs, response_obj = self._load_fixtures()
+        if requester_metadata is not None:
+            kwargs["standard_logging_object"]["metadata"]["requester_metadata"] = requester_metadata
+        if response_cost is not None:
+            kwargs["response_cost"] = response_cost
+        if call_type is not None:
+            kwargs["call_type"] = call_type
+        if price_is_known is not None:
+            kwargs["response_price_is_known"] = price_is_known
         start = datetime.utcnow()
         end = start + timedelta(seconds=1)
         otel._handle_success(kwargs, response_obj, start, end)
         return metric_reader
 
-    def _keysets(self, reader, metric_name):
-        """Attribute-key sets, one per recorded data point of `metric_name`."""
+    @staticmethod
+    def _cost_points(reader: InMemoryMetricReader) -> list[DataPointT]:
+        return [
+            dp
+            for rm in reader.get_metrics_data().resource_metrics
+            for sm in rm.scope_metrics
+            for m in sm.metrics
+            if m.name == "gen_ai.usage.cost"
+            for dp in m.data.data_points
+        ]
+
+    def test_zero_cost_is_recorded_on_the_cost_histogram(self):
+        cost_points = self._cost_points(self._record(None, response_cost=0.0))
+
+        self.assertEqual(len(cost_points), 1)
+        self.assertEqual(cost_points[0].count, 1)
+        self.assertEqual(cost_points[0].sum, 0)
+
+    def test_zero_cost_of_a_read_charged_elsewhere_is_not_recorded(self):
+        reader = self._record(None, response_cost=0.0, call_type="aget_responses")
+
+        self.assertEqual(self._cost_points(reader), [])
+
+    def test_zero_cost_of_a_call_whose_price_is_unknown_is_not_recorded(self):
+        reader = self._record(None, response_cost=0.0, price_is_known=False)
+
+        self.assertEqual(self._cost_points(reader), [])
+
+    def _attributes(self, reader, metric_name):
+        """Attribute dicts, one per recorded data point of `metric_name`."""
         deadline = time.time() + self.POLL_TIMEOUT
         while time.time() < deadline:
             data = reader.get_metrics_data()
@@ -6581,12 +6773,14 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
                     for sm in rm.scope_metrics:
                         for m in sm.metrics:
                             if m.name == metric_name:
-                                return [
-                                    set(dp.attributes.keys())
-                                    for dp in m.data.data_points
-                                ]
+                                return [dict(dp.attributes) for dp in m.data.data_points]
             time.sleep(self.POLL_INTERVAL)
         return None
+
+    def _keysets(self, reader, metric_name):
+        """Attribute-key sets, one per recorded data point of `metric_name`."""
+        attributes: Final = self._attributes(reader, metric_name)
+        return None if attributes is None else [set(attrs) for attrs in attributes]
 
     def test_exclude_list_strips_high_cardinality_keys_across_metrics(self):
         """The bug: high-cardinality metadata/hidden_params explode metric
@@ -6626,6 +6820,61 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
         self.assertTrue(token_keysets, "token-usage metric was not recorded")
         for keys in token_keysets:
             self.assertEqual(keys - {"gen_ai.token.type"}, allowed)
+
+    def test_include_list_deep_metadata_path_emits_only_that_value(self):
+        """A metadata.<field>.<path> entry stamps the scalar at that path as its own
+        attribute, so a bounded value inside requester_metadata can be kept on
+        metrics without the per-request blob around it. Containers and missing
+        paths are skipped rather than serialized."""
+        include: Final = [
+            "gen_ai.request.model",
+            "metadata.requester_metadata.component",
+            "metadata.requester_metadata.context.platform",
+            "metadata.requester_metadata.context",
+            "metadata.requester_metadata.missing",
+        ]
+        reader: Final = self._record(
+            OTELMetricAttributeFilter(include_list=include),
+            requester_metadata={
+                "component": "gateway",
+                "context": {"platform": "aws", "traceparent": "00-abc-def-01"},
+                "traceparent": "00-abc-def-01",
+            },
+        )
+
+        duration_attributes: Final = self._attributes(reader, self.DURATION_METRIC)
+        self.assertTrue(duration_attributes, "duration metric was not recorded")
+        for attrs in duration_attributes:
+            self.assertEqual(
+                {k: v for k, v in attrs.items() if k != self.RETAINED_LOW_CARDINALITY_KEY},
+                {
+                    "metadata.requester_metadata.component": "gateway",
+                    "metadata.requester_metadata.context.platform": "aws",
+                },
+            )
+            self.assertIn(self.RETAINED_LOW_CARDINALITY_KEY, attrs)
+
+    def test_deep_metadata_path_rejected_in_exclude_list(self):
+        with self.assertRaises(ValueError):
+            OpenTelemetry(
+                config=OpenTelemetryConfig(
+                    exporter="console",
+                    attributes=OTELMetricAttributeFilter(
+                        exclude_list=["metadata.requester_metadata.traceparent"]
+                    ),
+                )
+            )
+
+    def test_deep_path_under_unknown_metadata_field_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            OpenTelemetry(
+                config=OpenTelemetryConfig(
+                    exporter="console",
+                    attributes=OTELMetricAttributeFilter(
+                        include_list=["metadata.does_not_exist.component"]
+                    ),
+                )
+            )
 
     def test_no_filter_preserves_high_cardinality_keys(self):
         """Backward compatibility: with no attributes config, every
@@ -6754,6 +7003,13 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
                     ),
                 )
             )
+
+    def test_non_string_attribute_name_reports_unknown_name(self):
+        for list_key in ("include_list", "exclude_list"):
+            for bad_name in (123, None):
+                with self.subTest(list_key=list_key, bad_name=bad_name):
+                    with self.assertRaisesRegex(ValueError, r"unknown attribute name\(s\)"):
+                        OpenTelemetry(attributes={list_key: [bad_name]})
 
     def test_dict_attributes_kwarg_path_validates(self):
         """The YAML/kwargs entry point (a plain dict) flows through
@@ -7432,6 +7688,85 @@ class TestOpenTelemetryNonInferenceUsage(unittest.TestCase):
         self.assertEqual(
             self._time_per_output_token_calls("aget_responses", response_obj=self.BACKGROUND_RESPONSE_OBJ), 1
         )
+
+
+def _histogram_points(reader: InMemoryMetricReader, name: str) -> tuple[HistogramDataPoint, ...]:
+    data: Final = reader.get_metrics_data()
+    assert data is not None
+    scopes: Final = chain.from_iterable(resource.scope_metrics for resource in data.resource_metrics)
+    metrics: Final = chain.from_iterable(scope.metrics for scope in scopes)
+    points: Final = chain.from_iterable(metric.data.data_points for metric in metrics if metric.name == name)
+    return tuple(point for point in points if isinstance(point, HistogramDataPoint))
+
+
+@patch.dict(os.environ, {"LITELLM_OTEL_INTEGRATION_ENABLE_METRICS": "true"})
+def test_every_histogram_gets_the_bucket_boundaries_for_its_own_unit() -> None:
+    metric_reader: Final = InMemoryMetricReader()
+    otel: Final = OpenTelemetry(meter_provider=MeterProvider(metric_readers=[metric_reader]))
+    expected: Final = {
+        "gen_ai.client.operation.duration": MetricBuckets.OPERATION_DURATION,
+        "gen_ai.client.token.usage": MetricBuckets.TOKEN_USAGE,
+        "gen_ai.usage.cost": MetricBuckets.TOKEN_COST,
+        "gen_ai.server.time_to_first_token": MetricBuckets.TIME_TO_FIRST_TOKEN,
+        "gen_ai.server.time_per_output_token": MetricBuckets.TIME_PER_OUTPUT_TOKEN,
+        "gen_ai.client.response.duration": MetricBuckets.RESPONSE_DURATION,
+    }
+
+    for histogram in (
+        otel._operation_duration_histogram,
+        otel._token_usage_histogram,
+        otel._cost_histogram,
+        otel._time_to_first_token_histogram,
+        otel._time_per_output_token_histogram,
+        otel._response_duration_histogram,
+    ):
+        assert histogram is not None
+        histogram.record(1)
+
+    assert {
+        name: {tuple(point.explicit_bounds) for point in _histogram_points(metric_reader, name)} for name in expected
+    } == {name: {boundaries} for name, boundaries in expected.items()}
+
+
+@patch.dict(os.environ, {"LITELLM_OTEL_INTEGRATION_ENABLE_METRICS": "true"})
+def test_decision_usage_reaches_the_span_and_the_token_metrics() -> None:
+    span_exporter: Final = InMemorySpanExporter()
+    tracer_provider: Final = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    metric_reader: Final = InMemoryMetricReader()
+    otel: Final = OpenTelemetry(
+        tracer_provider=tracer_provider, meter_provider=MeterProvider(metric_readers=[metric_reader])
+    )
+    start: Final = datetime.now(timezone.utc)
+
+    otel._handle_success(
+        {
+            "model": "decision-model",
+            "call_type": "adecisions",
+            "litellm_params": {"custom_llm_provider": "openai", "metadata": {}},
+            "standard_logging_object": {"id": "decision-call", "call_type": "adecisions", "metadata": {}},
+        },
+        OpenAIDecisionResponse(
+            model="decision-model",
+            answers=(OpenAIChoiceAnswer(name="intent", choice="refund", probabilities=()),),
+            usage=OpenAIDecisionUsage(input_tokens=11, output_tokens=2, total_tokens=13),
+        ),
+        start,
+        start + timedelta(seconds=1),
+    )
+
+    span_attributes: Final = chain.from_iterable(
+        (span.attributes or {}).items() for span in span_exporter.get_finished_spans()
+    )
+    span_usage: Final = {key: value for key, value in span_attributes if key.startswith("gen_ai.usage.")}
+    assert span_usage == {
+        "gen_ai.usage.input_tokens": 11,
+        "gen_ai.usage.output_tokens": 2,
+        "gen_ai.usage.total_tokens": 13,
+    }
+    token_points: Final = _histogram_points(metric_reader, "gen_ai.client.token.usage")
+    assert {point.attributes["gen_ai.token.type"]: point.sum for point in token_points} == {"input": 11, "output": 2}
+    assert len(_histogram_points(metric_reader, "gen_ai.server.time_per_output_token")) == 1
 
 
 def _raw_response_span_attributes(original_response: str) -> dict[str, object]:
@@ -8442,3 +8777,431 @@ def test_successful_span_reports_provider_usage_without_failure_usage_flags(
     assert response_obj["usage"]["prompt_tokens"] in input_tokens
     assert not any(USAGE_PROVIDER_STATUS_ATTRIBUTE in attrs for attrs in span_attributes)
     assert not any(ESTIMATED_INPUT_TOKENS_ATTRIBUTE in attrs for attrs in span_attributes)
+
+
+_CHART_QUESTION: Final = {"type": "text", "text": "What does this chart show?"}
+_CHART_IMAGE: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+_CHART_TOOL_NOTE: Final = {"type": "text", "text": "Rendered the chart."}
+_CHART_TOOL_IMAGE: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+_MESSAGES_WITH_ATTACHMENTS: Final = [
+    {
+        "role": "user",
+        "content": [
+            _CHART_QUESTION,
+            _CHART_IMAGE,
+            {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE, _CHART_TOOL_IMAGE]},
+        ],
+    }
+]
+_MESSAGES_WITHOUT_ATTACHMENTS: Final = [
+    {
+        "role": "user",
+        "content": [
+            _CHART_QUESTION,
+            {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE]},
+        ],
+    }
+]
+_STRIP_SETTING_CASES: Final = pytest.mark.parametrize(
+    ("strip", "exported_messages"),
+    [(True, _MESSAGES_WITHOUT_ATTACHMENTS), (False, _MESSAGES_WITH_ATTACHMENTS)],
+    ids=["strip_on", "strip_off"],
+)
+
+
+def _semantic_log_records(config: OpenTelemetryConfig) -> tuple[ReadableLogRecord, ...]:
+    log_exporter: Final = InMemoryLogExporter()
+    logger_provider: Final = OTLoggerProvider()
+    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    otel: Final = OpenTelemetry(config=config, tracer_provider=TracerProvider(), logger_provider=logger_provider)
+    span: Final = otel.tracer.start_span("inference")
+    otel._emit_semantic_logs(
+        {"messages": _MESSAGES_WITH_ATTACHMENTS, "litellm_params": {"custom_llm_provider": "anthropic"}},
+        {"choices": []},
+        span,
+    )
+    span.end()
+    return tuple(log_exporter.get_finished_logs())
+
+
+@_STRIP_SETTING_CASES
+def test_v1_gen_ai_input_messages_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "claude-opus-5-5",
+                "messages": _MESSAGES_WITH_ATTACHMENTS,
+                "standard_logging_object": {"id": "chart-call", "call_type": "acompletion", "metadata": {}},
+            },
+            {"model": "claude-opus-5-5", "choices": [], "usage": {}},
+        )
+
+    (finished,) = exporter.get_finished_spans()
+    assert json.loads(finished.attributes[SpanAttributes.GEN_AI_INPUT_MESSAGES.value]) == [
+        {"role": "user", "parts": exported_messages[0]["content"]}
+    ]
+
+
+@_STRIP_SETTING_CASES
+def test_prompt_events_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    monkeypatch.delenv("OTEL_SEMCONV_STABILITY_OPT_IN", raising=False)
+
+    records: Final = _semantic_log_records(OpenTelemetryConfig(exporter="console", enable_events=True))
+
+    assert [
+        record.log_record.body
+        for record in records
+        if (record.log_record.attributes or {}).get("event_name") == "gen_ai.content.prompt"
+    ] == exported_messages
+
+
+@_STRIP_SETTING_CASES
+def test_semconv_inference_event_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+
+    (record,) = _semantic_log_records(
+        OpenTelemetryConfig(
+            exporter="console",
+            enable_events=True,
+            semconv_stability_opt_in={OTELSemconvCategory.GEN_AI_LATEST_EXPERIMENTAL},
+        )
+    )
+
+    assert json.loads(str((record.log_record.attributes or {})["gen_ai.input.messages"])) == [
+        {"role": "user", "parts": exported_messages[0]["content"]}
+    ]
+
+
+@pytest.mark.parametrize("strip", [True, False])
+def test_raw_request_span_leaves_out_the_provider_body_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    contents: Final = [{"role": "user", "parts": [{"inline_data": {"mime_type": "image/png", "data": "QUJD"}}]}]
+
+    with provider.get_tracer(__name__).start_as_current_span("raw_gen_ai_request") as span:
+        OpenTelemetry(tracer_provider=provider).set_raw_request_attributes(
+            span,
+            {
+                "litellm_params": {"custom_llm_provider": "gemini"},
+                "additional_args": {"complete_input_dict": {"contents": contents}},
+                "original_response": '{"responseId": "r1"}',
+            },
+            None,
+        )
+
+    (raw,) = exporter.get_finished_spans()
+    assert set(raw.attributes or {}) == {"llm.gemini.responseId"} | (set() if strip else {"llm.gemini.contents"})
+
+
+class _ErrorLogRecorder(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.messages: tuple[str, ...] = ()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages = (*self.messages, record.getMessage())
+
+
+def _speech_result() -> HttpxBinaryResponseContent[httpx.Response]:
+    return HttpxBinaryResponseContent(
+        httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"audio"),
+        usage=Usage(prompt_tokens=12, completion_tokens=0, total_tokens=12),
+    )
+
+
+def _ocr_result() -> OCRResponse:
+    return OCRResponse(
+        pages=[OCRPage(index=0, markdown="page", dimensions=OCRPageDimensions(dpi=72, height=10, width=10))],
+        model="mistral-ocr-latest",
+        usage_info=OCRUsageInfo(pages_processed=1, doc_size_bytes=10),
+    )
+
+
+def _search_result() -> SearchResponse:
+    return SearchResponse(results=[SearchResult(title="title", url="https://search.example/a", snippet="snippet")])
+
+
+def _agent_message_result() -> LiteLLMSendMessageResponse:
+    return LiteLLMSendMessageResponse(
+        id="agent-message", result={"parts": [{"kind": "text", "text": "hello"}]}, usage={"total_tokens": 7}
+    )
+
+
+_RESULTS_WITHOUT_DICT_ACCESS: Final = (
+    pytest.param("speech", _speech_result, "speech", id="speech"),
+    pytest.param("ocr", _ocr_result, "ocr", id="ocr"),
+    pytest.param("search", _search_result, "search", id="search"),
+    pytest.param("send_message", _agent_message_result, "agent-message", id="agent_message"),
+)
+
+_BUILDERS_WITHOUT_DICT_ACCESS: Final = tuple(
+    pytest.param(*result.values[:2], id=result.id) for result in _RESULTS_WITHOUT_DICT_ACCESS
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _LoggedSignals:
+    spans: tuple[ReadableSpan, ...]
+    metrics: InMemoryMetricReader
+    events: tuple[Mapping[str, object], ...]
+    event_bodies: tuple[object, ...]
+    errors: tuple[str, ...]
+
+
+async def _otel_signals_for(
+    call_type: str,
+    served: object,
+    *,
+    sync: bool,
+    semconv: frozenset[OTELSemconvCategory] = frozenset(),
+    capture_message_content: str | None = None,
+    duration: timedelta = timedelta(),
+    first_token_after: timedelta | None = None,
+) -> _LoggedSignals:
+    span_exporter: Final = InMemorySpanExporter()
+    tracer_provider: Final = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    metric_reader: Final = InMemoryMetricReader()
+    log_exporter: Final = InMemoryLogRecordExporter()
+    logger_provider: Final = OTLoggerProvider()
+    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+    with patch.dict(os.environ, {"OTEL_SEMCONV_STABILITY_OPT_IN": ""}):
+        otel: Final = OpenTelemetry(
+            config=OpenTelemetryConfig(
+                exporter="console",
+                enable_metrics=True,
+                enable_events=True,
+                semconv_stability_opt_in=set(semconv),
+                capture_message_content=capture_message_content,
+            ),
+            tracer_provider=tracer_provider,
+            meter_provider=MeterProvider(metric_readers=[metric_reader]),
+            logger_provider=logger_provider,
+        )
+    logging_obj: Final = LitellmLogging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type=call_type,
+        start_time=_FIXED_START,
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_success_callbacks=[otel] if sync else None,
+        dynamic_async_success_callbacks=None if sync else [otel],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    if first_token_after is not None:
+        logging_obj.update_completion_start_time(_FIXED_START + first_token_after)
+    errors: Final = _ErrorLogRecorder()
+    verbose_logger.addHandler(errors)
+    try:
+        if sync:
+            logging_obj.success_handler(result=served, start_time=_FIXED_START, end_time=_FIXED_START + duration)
+        else:
+            await logging_obj.async_success_handler(
+                result=served, start_time=_FIXED_START, end_time=_FIXED_START + duration
+            )
+    finally:
+        verbose_logger.removeHandler(errors)
+    return _LoggedSignals(
+        spans=tuple(span_exporter.get_finished_spans()),
+        metrics=metric_reader,
+        events=tuple(dict(record.log_record.attributes or {}) for record in log_exporter.get_finished_logs()),
+        event_bodies=tuple(record.log_record.body for record in log_exporter.get_finished_logs()),
+        errors=errors.messages,
+    )
+
+
+def _histogram_points(reader: InMemoryMetricReader, name: str) -> tuple[object, ...]:
+    data: Final = reader.get_metrics_data()
+    assert data is not None
+    scopes: Final = chain.from_iterable(resource.scope_metrics for resource in data.resource_metrics)
+    metrics: Final = chain.from_iterable(scope.metrics for scope in scopes)
+    return tuple(chain.from_iterable(metric.data.data_points for metric in metrics if metric.name == name))
+
+
+def _token_usage_by_type(reader: InMemoryMetricReader) -> Mapping[object, object]:
+    return {
+        getattr(point, "attributes", {}).get("gen_ai.token.type"): getattr(point, "sum", None)
+        for point in _histogram_points(reader, "gen_ai.client.token.usage")
+    }
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served", "response_id"), _RESULTS_WITHOUT_DICT_ACCESS)
+async def test_otel_records_the_call_id_response_id_and_operation_of_a_result_without_dict_access(
+    call_type: str, build_served: Callable[[], object], response_id: str, sync: bool
+) -> None:
+    logged: Final = await _otel_signals_for(call_type, build_served(), sync=sync)
+
+    (request_span,) = (span for span in logged.spans if span.name == LITELLM_REQUEST_SPAN_NAME)
+    attributes: Final = request_span.attributes or {}
+    assert attributes.get("litellm.call_id") == call_type
+    assert attributes.get("gen_ai.response.id") == response_id
+    assert attributes.get("gen_ai.operation.name") == call_type
+    assert logged.errors == ()
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+async def test_otel_records_the_model_an_ocr_result_names() -> None:
+    served: Final = _ocr_result()
+
+    logged: Final = await _otel_signals_for("ocr", served, sync=False)
+
+    (request_span,) = (span for span in logged.spans if span.name == LITELLM_REQUEST_SPAN_NAME)
+    assert (request_span.attributes or {}).get("gen_ai.response.model") == served.model
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "build_served", "token_counts"),
+    [
+        pytest.param("speech", _speech_result, {"input": 12, "output": 0}, id="speech"),
+        pytest.param("send_message", _agent_message_result, {"input": 0, "output": 0}, id="agent_message"),
+    ],
+)
+async def test_otel_token_usage_metric_reads_the_usage_of_a_result_without_dict_access(
+    call_type: str, build_served: Callable[[], object], token_counts: Mapping[str, int]
+) -> None:
+    logged: Final = await _otel_signals_for(call_type, build_served(), sync=False)
+
+    assert _token_usage_by_type(logged.metrics) == token_counts
+    assert logged.errors == ()
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("semconv", "event_names"),
+    [
+        pytest.param(frozenset(), ("gen_ai.content.prompt",), id="legacy"),
+        pytest.param(
+            frozenset({OTELSemconvCategory.GEN_AI_LATEST_EXPERIMENTAL}),
+            ("gen_ai.client.inference.operation.details",),
+            id="latest_semconv",
+        ),
+    ],
+)
+@pytest.mark.parametrize(("call_type", "build_served"), _BUILDERS_WITHOUT_DICT_ACCESS)
+async def test_otel_events_for_a_result_without_dict_access_log_the_request_without_an_error(
+    call_type: str,
+    build_served: Callable[[], object],
+    semconv: frozenset[OTELSemconvCategory],
+    event_names: tuple[str, ...],
+) -> None:
+    logged: Final = await _otel_signals_for(call_type, build_served(), sync=False, semconv=semconv)
+
+    assert tuple(event.get("event_name") for event in logged.events) == event_names
+    assert logged.errors == ()
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+async def test_otel_records_no_time_per_output_token_for_a_speech_result_without_output_tokens() -> None:
+    logged: Final = await _otel_signals_for(
+        "speech",
+        _speech_result(),
+        sync=False,
+        duration=timedelta(seconds=1),
+        first_token_after=timedelta(milliseconds=500),
+    )
+
+    assert _histogram_points(logged.metrics, "gen_ai.server.time_per_output_token") == ()
+    assert logged.errors == ()
+
+
+def _chat_result() -> ModelResponse:
+    return ModelResponse(
+        id="chatcmpl-events",
+        model="gpt-5.6",
+        choices=[
+            Choices(index=0, finish_reason="stop", message=Message(role="assistant", content="hello")),
+            Choices(index=1, finish_reason="length", message=Message(role="assistant", content=None)),
+        ],
+        usage=Usage(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+    )
+
+
+def _chat_result_dict_without_roles() -> Mapping[str, object]:
+    return {
+        "id": "chatcmpl-events",
+        "model": "gpt-5.6",
+        "choices": [
+            {"index": 0, "finish_reason": "stop", "message": {"content": "hello"}},
+            {"index": 1, "finish_reason": "length", "message": {}},
+        ],
+    }
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build_served",
+    [pytest.param(_chat_result, id="model_response"), pytest.param(_chat_result_dict_without_roles, id="dict")],
+)
+@pytest.mark.parametrize(
+    ("capture", "attribute_content", "body_content"),
+    [
+        pytest.param("SPAN_AND_EVENT", {"message.content": "hello"}, {"content": "hello"}, id="content_captured"),
+        pytest.param("NO_CONTENT", {}, {}, id="content_left_out"),
+    ],
+)
+async def test_otel_legacy_completion_events_describe_each_choice_of_a_chat_result(
+    build_served: Callable[[], object],
+    capture: str,
+    attribute_content: Mapping[str, str],
+    body_content: Mapping[str, str],
+) -> None:
+    logged: Final = await _otel_signals_for(
+        "acompletion", build_served(), sync=False, capture_message_content=capture
+    )
+
+    completions: Final = tuple(
+        (attributes, body)
+        for attributes, body in zip(logged.events, logged.event_bodies, strict=True)
+        if attributes.get("event_name") == "gen_ai.content.completion"
+    )
+    assert completions == (
+        (
+            {
+                "event_name": "gen_ai.content.completion",
+                "gen_ai.system": "openai",
+                "index": 0,
+                "finish_reason": "stop",
+                **attribute_content,
+            },
+            {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", **body_content}},
+        ),
+        (
+            {"event_name": "gen_ai.content.completion", "gen_ai.system": "openai", "index": 1, "finish_reason": "length"},
+            {"index": 1, "finish_reason": "length", "message": {"role": "assistant"}},
+        ),
+    )
+    assert logged.errors == ()
