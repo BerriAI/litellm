@@ -290,12 +290,25 @@ class OptionalChecks:
         if self.optional_callbacks is None:
             self.optional_callbacks = []
         self.optional_callbacks.append(callback)
+        self._sync_affinity_settings()
+
+    def _existing_affinity(self) -> DeploymentAffinityCheck | None:
+        return next((cb for cb in self.optional_callbacks or () if isinstance(cb, DeploymentAffinityCheck)), None)
+
+    def _sync_affinity_settings(self) -> None:
+        existing: Final = self._existing_affinity()
+        if existing is None:
+            return
+        existing.ttl_seconds = self.deployment_affinity_ttl_seconds  # pyright: ignore[reportAttributeAccessIssue]  # the argument as passed
+        existing.session_affinity_repin_on_failover = self.session_affinity_repin_on_failover  # pyright: ignore[reportAttributeAccessIssue]  # same
+        existing.session_pin_admits = self._session_pin_admits
+        if self.model_group_affinity_config:
+            existing.model_group_affinity_config = self.model_group_affinity_config
 
     def ensure_deployment_affinity_callback(self) -> None:
         """``_ensure_deployment_affinity_callback``: the affinity check with every global flag off."""
-        if any(isinstance(cb, DeploymentAffinityCheck) for cb in self.optional_callbacks or ()):
-            return
-        self._own(self._affinity_check(False, False, False))
+        if self._existing_affinity() is None:
+            self._own(self._affinity_check(False, False, False))
 
     def _add_affinity(self, checks: Sequence[object]) -> None:
         user_key: Final = "deployment_affinity" in checks
@@ -303,28 +316,18 @@ class OptionalChecks:
         session_id: Final = "session_affinity" in checks
         if not (user_key or responses_api or session_id):
             return
-        if self.optional_callbacks is None:
-            self.optional_callbacks = []
-        existing: Final = next(
-            (cb for cb in self.optional_callbacks if isinstance(cb, DeploymentAffinityCheck)),
-            None,
-        )
+        existing: Final = self._existing_affinity()
         if existing is None:
             self._own(self._affinity_check(user_key, responses_api, session_id))
             return
         existing.enable_user_key_affinity = existing.enable_user_key_affinity or user_key
         existing.enable_responses_api_affinity = existing.enable_responses_api_affinity or responses_api
         existing.enable_session_id_affinity = existing.enable_session_id_affinity or session_id
-        existing.ttl_seconds = self.deployment_affinity_ttl_seconds  # pyright: ignore[reportAttributeAccessIssue]  # the argument as passed
-        if self.model_group_affinity_config:
-            existing.model_group_affinity_config = self.model_group_affinity_config
+        self._sync_affinity_settings()
 
     def _add_encrypted_content_affinity(self, enable_global_affinity: bool) -> None:
         """``_add_encrypted_content_affinity_check``."""
-        if not (
-            enable_global_affinity
-            or EncryptedContentAffinityCheck.has_model_group_affinity_enabled(self.model_group_affinity_config)
-        ):
+        if not (enable_global_affinity or self._model_group_affinity_needs_encrypted_content()):
             return
         if self.optional_callbacks is None:
             self.optional_callbacks = []
@@ -389,9 +392,40 @@ class OptionalChecks:
         listed: Final[tuple[object, ...]] = tuple(checks) if isinstance(checks, list | tuple) else ()  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # names as given
         requested: Final = frozenset(listed)
         for name, callback_cls in _RUNTIME_TOGGLEABLE.items():
-            if name not in requested:
-                self._remove_of_type(callback_cls)
+            if name in requested:
+                continue
+            if (
+                callback_cls is EncryptedContentAffinityCheck
+                and self._model_group_affinity_needs_encrypted_content()
+                and not self._another_live_router_owns(callback_cls)
+            ):
+                self._turn_off_global_encrypted_content_affinity()
+                continue
+            self._remove_of_type(callback_cls)
         self.add(listed)
+
+    def _model_group_affinity_needs_encrypted_content(self) -> bool:
+        return EncryptedContentAffinityCheck.has_model_group_affinity_enabled(self.model_group_affinity_config)
+
+    def _turn_off_global_encrypted_content_affinity(self) -> None:
+        owned: Final = tuple(
+            cb for cb in self.optional_callbacks or () if isinstance(cb, EncryptedContentAffinityCheck)
+        )
+        for callback in owned:
+            callback.enable_global_affinity = False
+        for listed in tuple(_callbacks(self._host)):
+            if type(listed) is EncryptedContentAffinityCheck and not any(listed is cb for cb in owned):
+                self._host.callbacks.remove_callback_from_all_lists(listed)
+        if not self._outcome_callbacks_listed:
+            return
+        for callback in owned:
+            self._host.callbacks.add_litellm_callback(callback)
+
+    def _another_live_router_owns(self, callback_cls: type[CustomLogger]) -> bool:
+        others: Final = tuple(
+            owner for owner in live_check_owners if id(owner) != id(self._owner) and _router_alive(owner)
+        )
+        return any(any(type(cb) is callback_cls for cb in (owner.optional_callbacks or ())) for owner in others)
 
     def _remove_of_type(self, callback_cls: type[CustomLogger]) -> None:
         """``_remove_optional_callbacks_of_type``: kept on the host while any other live router of
@@ -399,15 +433,11 @@ class OptionalChecks:
         if self.optional_callbacks is None or not any(type(cb) is callback_cls for cb in self.optional_callbacks):
             return
         self.optional_callbacks = [cb for cb in self.optional_callbacks if type(cb) is not callback_cls]
-        others: Final = tuple(
-            owner for owner in live_check_owners if id(owner) != id(self._owner) and _router_alive(owner)
-        )
-        if any(any(type(cb) is callback_cls for cb in (owner.optional_callbacks or ())) for owner in others):
+        if self._another_live_router_owns(callback_cls):
             return
-        callbacks: Final = _callbacks(self._host)
-        for cb in tuple(callbacks):
+        for cb in tuple(_callbacks(self._host)):
             if type(cb) is callback_cls:
-                self._host.callbacks.remove_callback_from_list_by_object(callbacks, cb, require_self=False)  # pyright: ignore[reportUnknownMemberType]  # the manager's untyped helper
+                self._host.callbacks.remove_callback_from_all_lists(cb)
 
     # -- budgets --------------------------------------------------------------------------------
 

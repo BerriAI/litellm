@@ -71,7 +71,7 @@ async def _forward(
     audit: AuditLog,
 ) -> Response:
     method: Final = _METHOD.validate_python(request.method)
-    decision: Final = decide(path)
+    decision: Final = decide(method, path)
     if isinstance(decision, Denied):
         audit.record(
             principal.subject,

@@ -85,14 +85,14 @@ describe("settled-day totals", () => {
     ["2026-03-02", 50, 40],
     ["2026-03-03", 30, 5],
   ]);
-  const azure = report([
+  const anthropic = report([
     ["2026-03-01", 10, 10],
     ["2026-03-03", 20, 0],
   ]);
   const outcomes = [
     { provider: "openai" as const, report: openai },
     { provider: "bedrock" as const },
-    { provider: "azure" as const, report: azure },
+    { provider: "anthropic" as const, report: anthropic },
   ];
 
   it("counts the last settled day as today minus the settle days", () => {
@@ -101,7 +101,7 @@ describe("settled-day totals", () => {
 
   it("leaves days after the last settled day out of a provider's totals", () => {
     expect(finalTotals(openai, "2026-03-02")).toMatchObject({ tracked: 140, billed: 140, rate: 1 });
-    expect(finalTotals(azure, "2026-02-28")).toMatchObject({ billed: 0, rate: null });
+    expect(finalTotals(anthropic, "2026-02-28")).toMatchObject({ billed: 0, rate: null });
   });
 
   it("sums the connected providers and skips the ones without a report", () => {
@@ -124,9 +124,9 @@ describe("settled-day totals", () => {
 
   it("builds one chart row per day with no difference for unsettled days", () => {
     expect(dailyChartRows(outcomes, "2026-03-02")).toEqual([
-      { date: "2026-03-01", pending: false, openai: 90, azure: 10, billed: 110, difference: 10 },
+      { date: "2026-03-01", pending: false, openai: 90, anthropic: 10, billed: 110, difference: 10 },
       { date: "2026-03-02", pending: false, openai: 50, billed: 40, difference: -10 },
-      { date: "2026-03-03", pending: true, openai: 30, azure: 20, billed: 5, difference: null },
+      { date: "2026-03-03", pending: true, openai: 30, anthropic: 20, billed: 5, difference: null },
     ]);
   });
 });

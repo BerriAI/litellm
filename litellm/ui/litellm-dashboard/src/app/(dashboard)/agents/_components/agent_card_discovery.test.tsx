@@ -4,6 +4,12 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "@/../tests/test-utils";
 import AgentCardDiscovery from "./agent_card_discovery";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+
+vi.mock("@/contexts/ControlPlaneContext", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/contexts/ControlPlaneContext")>()),
+  useControlPlane: vi.fn(() => null),
+}));
 
 vi.mock("@/components/networking", async () => {
   const actual = await vi.importActual<any>("@/components/networking");
@@ -48,7 +54,23 @@ describe("AgentCardDiscovery", () => {
   });
 
   afterEach(() => {
+    vi.mocked(useControlPlane).mockReturnValue(null);
     vi.useRealTimers();
+  });
+
+  it("explains why agent discovery is unavailable and skips automatic discovery in control-plane mode", async () => {
+    vi.mocked(useControlPlane).mockReturnValue({} as NonNullable<ReturnType<typeof useControlPlane>>);
+    renderWithProviders(
+      <AgentCardDiscovery
+        accessToken="tok"
+        onApply={vi.fn()}
+        discoveryRequest={{ url: "https://upstream.example.com", discovery_mode: "well_known_fallback" }}
+      />,
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(screen.getByText("Agent card discovery is unavailable through the control plane.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /discover/i })).not.toBeInTheDocument();
+    expect(mockDiscover).not.toHaveBeenCalled();
   });
 
   it("renders the URL input and a Re-discover button after manual entry", async () => {

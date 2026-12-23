@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Final, Literal, Optional, TypedDict, TypeVar, 
 import yaml
 from fastapi import HTTPException
 from pydantic import TypeAdapter
+from typing_extensions import ReadOnly
 
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
@@ -123,6 +124,7 @@ _logging_only_scan_would_reject: Final[contextvars.ContextVar[bool]] = contextva
 class ConditionalCategoryConfig(TypedDict):
     identifier_words: Sequence[str]
     block_words: Sequence[str]
+    match_whole_words: ReadOnly[bool]
     action: ContentFilterAction
     severity: str
 
@@ -319,6 +321,13 @@ class CategoryFileData(TypedDict, total=False):
     inherit_from: str
     additional_block_words: Sequence[str]
     phrase_patterns: Sequence[str]
+    match_whole_words: ReadOnly[bool]
+
+
+def _contains_whole_phrase(phrase: str, text: str) -> bool:
+    leading_boundary: Final = r"\b" if re.match(r"\w", phrase) else ""
+    trailing_boundary: Final = r"\b" if re.search(r"\w$", phrase) else ""
+    return re.search(leading_boundary + re.escape(phrase) + trailing_boundary, text) is not None
 
 
 # Helper data structure for category-based detection
@@ -337,6 +346,7 @@ class CategoryConfig:
         inherit_from: str | None = None,
         additional_block_words: Sequence[str] | None = None,
         phrase_patterns: Sequence[str] | None = None,
+        match_whole_words: bool = False,
     ):
         self.category_name = category_name
         self.description = description
@@ -347,6 +357,7 @@ class CategoryConfig:
         self.identifier_words = [w.lower() for w in identifier_words] if identifier_words else []
         self.always_block_keywords = always_block_keywords or []
         self.inherit_from = inherit_from
+        self.match_whole_words = match_whole_words
         self.additional_block_words = [w.lower() for w in additional_block_words] if additional_block_words else []
         # Phrase patterns: regex patterns for catching paraphrases
         self.phrase_patterns: list[tuple[str, Pattern[str]]] = []
@@ -782,6 +793,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             self.conditional_categories[category_name] = {
                 "identifier_words": category_config_obj.identifier_words,
                 "block_words": block_words,
+                "match_whole_words": category_config_obj.match_whole_words,
                 "action": category_action,
                 "severity": "high",  # Combinations are always high severity
             }
@@ -838,6 +850,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             inherit_from=data.get("inherit_from"),
             additional_block_words=data.get("additional_block_words"),
             phrase_patterns=data.get("phrase_patterns"),
+            match_whole_words=data.get("match_whole_words", False),
         )
 
     @staticmethod
@@ -912,8 +925,11 @@ class ContentFilterGuardrail(CustomGuardrail):
             elif pattern_config.pattern_type == "regex":
                 if not pattern_config.pattern:
                     raise ValueError("pattern is required for regex patterns")
-                compiled = re.compile(pattern_config.pattern, re.IGNORECASE)
                 pattern_name = pattern_config.name or "custom_regex"
+                try:
+                    compiled = re.compile(pattern_config.pattern, re.IGNORECASE)
+                except re.error as e:
+                    raise re.error(f"Invalid regex for pattern '{pattern_name}': {e.msg}", e.pattern, e.pos) from e
             else:
                 raise ValueError(f"Unknown pattern_type: {pattern_config.pattern_type}")
 
@@ -1135,6 +1151,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         for category_name, config in self.conditional_categories.items():
             identifier_words = config["identifier_words"]
             block_words = config["block_words"]
+            match_whole_words = config["match_whole_words"]
             action = config["action"]
             severity = config["severity"]
 
@@ -1161,7 +1178,11 @@ class ContentFilterGuardrail(CustomGuardrail):
                 # Check if sentence contains ANY identifier word
                 identifier_found = None
                 for identifier in identifier_words:
-                    if identifier in sentence_lower:
+                    if (
+                        _contains_whole_phrase(identifier, sentence_lower)
+                        if match_whole_words
+                        else identifier in sentence_lower
+                    ):
                         identifier_found = identifier
                         break
 
