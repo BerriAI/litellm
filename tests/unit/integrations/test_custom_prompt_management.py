@@ -9,6 +9,7 @@ import pytest
 
 import litellm
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.prompts.init_prompts import PromptSpec
@@ -159,19 +160,19 @@ class _UpstreamModelPromptManagement(CustomPromptManagement):
         self,
         model: str,
         messages: List[AllMessageValues],
-        non_default_params: dict,
+        non_default_params: dict[str, object],
         prompt_id: Optional[str],
-        prompt_variables: Optional[dict],
+        prompt_variables: Optional[dict[str, object]],
         dynamic_callback_params: StandardCallbackDynamicParams,
         litellm_logging_obj: object,
         prompt_spec: Optional[PromptSpec] = None,
-        tools: Optional[List[dict]] = None,
+        tools: Optional[List[dict[str, object]]] = None,
         prompt_label: Optional[str] = None,
         prompt_version: Optional[int] = None,
         ignore_prompt_manager_model: Optional[bool] = False,
         ignore_prompt_manager_optional_params: Optional[bool] = False,
-    ) -> Tuple[str, List[AllMessageValues], dict]:
-        callers_extra_body: Final = non_default_params.get("extra_body") or {}
+    ) -> Tuple[str, List[AllMessageValues], dict[str, object]]:
+        callers_extra_body: Final = as_str_mapping(non_default_params.get("extra_body")) or {}
         return model, messages, {**non_default_params, "extra_body": {**callers_extra_body, "model": "gpt-6-luna"}}
 
 
@@ -180,19 +181,21 @@ class _InPlaceUpstreamModelPromptManagement(CustomPromptManagement):
         self,
         model: str,
         messages: List[AllMessageValues],
-        non_default_params: dict,
+        non_default_params: dict[str, object],
         prompt_id: Optional[str],
-        prompt_variables: Optional[dict],
+        prompt_variables: Optional[dict[str, object]],
         dynamic_callback_params: StandardCallbackDynamicParams,
         litellm_logging_obj: object,
         prompt_spec: Optional[PromptSpec] = None,
-        tools: Optional[List[dict]] = None,
+        tools: Optional[List[dict[str, object]]] = None,
         prompt_label: Optional[str] = None,
         prompt_version: Optional[int] = None,
         ignore_prompt_manager_model: Optional[bool] = False,
         ignore_prompt_manager_optional_params: Optional[bool] = False,
-    ) -> Tuple[str, List[AllMessageValues], dict]:
-        non_default_params.setdefault("extra_body", {})["model"] = "gpt-6-luna"
+    ) -> Tuple[str, List[AllMessageValues], dict[str, object]]:
+        extra_body: Final = non_default_params.setdefault("extra_body", {})
+        assert isinstance(extra_body, dict)
+        extra_body["model"] = "gpt-6-luna"
         return model, messages, non_default_params
 
 
