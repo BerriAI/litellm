@@ -166,6 +166,7 @@ export function MCPServerPermissions({
           {mergedItems.map((item, index) => {
             const toolsForServer = item.type === "server" ? getToolPermissionsFor(item.value) : undefined;
             const hasToolRestrictions = toolsForServer && toolsForServer.length > 0;
+            const deniesAllTools = toolsForServer !== undefined && toolsForServer.length === 0;
             const isExpanded = expandedServers.has(item.value);
 
             return (
@@ -197,6 +198,12 @@ export function MCPServerPermissions({
                       </div>
                     )}
                   </div>
+
+                  {deniesAllTools && (
+                    <span className="text-xs font-medium text-destructive shrink-0 whitespace-nowrap">
+                      {t("permissions.mcpServerPermissions.noToolsAllowed")}
+                    </span>
+                  )}
 
                   {hasToolRestrictions && (
                     <div className="flex items-center gap-1 shrink-0 whitespace-nowrap">

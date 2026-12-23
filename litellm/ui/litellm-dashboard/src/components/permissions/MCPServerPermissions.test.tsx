@@ -157,6 +157,26 @@ describe("MCPServerPermissions", () => {
     expect(screen.queryByText(/tool/)).not.toBeInTheDocument();
   });
 
+  it("shows an explicit empty tool list as all denied, unlike an unrestricted server", async () => {
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+      { server_id: mockServerId1, server_name: mockServerName1, alias: mockServerName1 },
+      { server_id: mockServerId2, server_name: mockServerName2, alias: mockServerName2 },
+    ]);
+
+    render(
+      <MCPServerPermissions
+        mcpServers={[mockServerId1, mockServerId2]}
+        mcpAccessGroups={[]}
+        mcpToolPermissions={{ [mockServerId1]: [] }}
+        accessToken={mockAccessToken}
+      />,
+    );
+
+    expect(await screen.findByText(/DW_MCP/)).toBeInTheDocument();
+    expect(screen.getByText("0 tools (all denied)")).toBeInTheDocument();
+    expect(screen.getAllByText("0 tools (all denied)")).toHaveLength(1);
+  });
+
   it("should display access groups correctly", async () => {
     /**
      * Tests that access groups are displayed with the correct styling

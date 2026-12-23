@@ -286,6 +286,7 @@ const MCPToolPermissions: React.FC<MCPToolPermissionsProps> = ({
         // The backend adds a toolset's tools to whatever this map allows, so these stay on however
         // the boxes are ticked. Locking them is what keeps the matrix an honest picture of the grant.
         const toolsetTools = entry.toolsetTools ?? [];
+        const hasLoadedTools = !error && tools.length > 0;
 
         return (
           <div key={serverId} className={`border rounded-lg bg-muted ${inherited ? "border-dashed" : ""}`}>
@@ -341,7 +342,7 @@ const MCPToolPermissions: React.FC<MCPToolPermissionsProps> = ({
                     </label>
                   </RadioGroup>
                 )}
-                {!disabled && (
+                {!disabled && hasLoadedTools && (
                   <>
                     <button
                       type="button"
