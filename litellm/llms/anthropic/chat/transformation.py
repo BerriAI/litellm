@@ -86,6 +86,7 @@ from litellm.llms.base_llm.base_utils import (
     ResponseFormatSchema,
     answer_json_text,
     decoded_answer_object,
+    optional_str,
     response_format_answer_json,
     response_format_schema,
     split_response_format_answer,
@@ -161,6 +162,7 @@ from ..common_utils import (
     STOP_REASON_FIELDS,
     AnthropicError,
     AnthropicModelInfo,
+    chat_target_keeps_unsigned_thinking,
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
@@ -472,10 +474,39 @@ def _replays_thinking(messages: Sequence[object]) -> bool:
     return any(message_field(block, "type") in ("thinking", "redacted_thinking") for block in blocks)
 
 
-def _thinking_param_lacks_replayed_blocks(thinking: object, messages: Sequence[AllMessageValues]) -> bool:
-    if not litellm.modify_params or not thinking_param_needs_replayed_thinking_blocks(thinking):
+def _replays_tool_use(messages: Sequence[object]) -> bool:
+    blocks: Final = chain.from_iterable(parts_of(message_field(message, "content")) for message in messages)
+    return any(message_field(block, "type") == "tool_use" for block in blocks)
+
+
+def _may_drop_thinking_param(thinking: object) -> bool:
+    return litellm.modify_params and thinking_param_needs_replayed_thinking_blocks(thinking)
+
+
+def anthropic_thinking_lacks_replayed_blocks(thinking: object, messages: Sequence[object]) -> bool:
+    return _may_drop_thinking_param(thinking) and _replays_tool_use(messages) and not _replays_thinking(messages)
+
+
+def _thinking_param_lacks_replayed_blocks(
+    thinking: object,
+    messages: Sequence[AllMessageValues],
+    *,
+    drop_params: bool = False,
+    keeps_unsigned_thinking: bool = False,
+) -> bool:
+    if not _may_drop_thinking_param(thinking):
         return False
+    from litellm.litellm_core_utils.prompt_templates.factory import has_replayable_thinking_block
+
     turns: Final = list(messages)
+    if any(
+        turn["role"] == "assistant"
+        and has_replayable_thinking_block(
+            turn, drop_params=drop_params, keeps_unsigned_thinking=keeps_unsigned_thinking
+        )
+        for turn in turns
+    ):
+        return False
     return last_assistant_with_tool_calls_has_no_thinking_blocks(
         turns
     ) and not any_assistant_message_has_thinking_blocks(turns)
@@ -2970,14 +3001,20 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             anthropic_messages_pt,
             awaits_code_execution_result,
             replayed_container_id,
+            with_reasoning_content_as_thinking_block,
         )
         from litellm.llms.anthropic.messages.native.utils import renames_tool_use_ids_up_front
 
         drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
-        api_base: Final = litellm_params.get("api_base") or litellm.api_base
-        rewrites_tool_use_ids: Final = renames_tool_use_ids_up_front(
-            model, self._resolved_provider, api_base if isinstance(api_base, str) else None
+        deployment_params: Final = _REQUEST_PARAMS_ADAPTER.validate_python(litellm_params)
+        api_base: Final = optional_str(deployment_params.get("api_base")) or optional_str(litellm.api_base)
+        keeps_unsigned_thinking: Final = chat_target_keeps_unsigned_thinking(
+            self._resolved_provider,
+            model,
+            optional_str(deployment_params.get("base_model")),
+            api_base,
         )
+        rewrites_tool_use_ids: Final = renames_tool_use_ids_up_front(model, self._resolved_provider, api_base)
         translated_messages: Final = (
             list(
                 AnthropicCacheControlHook.prompt_cache_breakpoints_as_capped_cache_control(
@@ -2999,8 +3036,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             if drop_params
             else translated_messages
         )
+        replayed_messages: Final = (
+            [with_reasoning_content_as_thinking_block(message, drop_params=drop_params) for message in capped_messages]
+            if keeps_unsigned_thinking
+            else capped_messages
+        )
 
-        if "tools" not in optional_params and has_tool_call_blocks(capped_messages):
+        if "tools" not in optional_params and has_tool_call_blocks(replayed_messages):
             optional_params["tools"], _ = self._map_tools(add_dummy_tool(custom_llm_provider="anthropic"))
 
         # Drop thinking param if thinking is enabled but thinking_blocks are missing
@@ -3012,7 +3054,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         # Related issue: https://github.com/BerriAI/litellm/issues/18926
         def drop_thinking_without_replayed_blocks(turns: Sequence[AllMessageValues]) -> None:
             thinking: Final = cast(object, optional_params.get("thinking"))  # cast-ok: optional_params is untyped
-            if _thinking_param_lacks_replayed_blocks(thinking, turns):
+            if _thinking_param_lacks_replayed_blocks(
+                thinking,
+                turns,
+                drop_params=drop_params,
+                keeps_unsigned_thinking=keeps_unsigned_thinking,
+            ):
                 mapped_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared signature
                     MutableMapping[str, object], optional_params
                 )
@@ -3023,7 +3070,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     "has no thinking_blocks. The model won't use extended thinking for this turn."
                 )
 
-        drop_thinking_without_replayed_blocks(capped_messages)
+        drop_thinking_without_replayed_blocks(replayed_messages)
 
         AnthropicConfig._maybe_drop_speed_param(
             model=model,
@@ -3068,9 +3115,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             optional_params=optional_params,
         )
         request_messages: Final = (
-            self._rewrite_tool_names_in_messages(capped_messages, _name_forward_map)
+            self._rewrite_tool_names_in_messages(replayed_messages, _name_forward_map)
             if _name_forward_map
-            else capped_messages
+            else replayed_messages
         )
         if _name_reverse_map and isinstance(litellm_params, dict):
             litellm_params[ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY] = _name_reverse_map
@@ -3104,6 +3151,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     llm_provider=self._resolved_provider,
                     drop_params=drop_params,
                     rewrites_tool_use_ids=rewrites_tool_use_ids,
+                    keeps_unsigned_thinking=keeps_unsigned_thinking,
                 ),
                 conversation,
                 messages,
