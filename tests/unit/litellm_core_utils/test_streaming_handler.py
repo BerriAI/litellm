@@ -13780,3 +13780,80 @@ async def test_a_bridged_chat_follow_up_round_that_fails_drops_the_fixed_margin_
 
     (logged_prompt, logged_completion, logged_cost), = recorder.billed
     assert row == pytest.approx((logged_prompt, logged_completion, logged_cost - fixed_margin))
+
+
+_KEEPALIVE_CHUNKS_BEFORE_THE_FIRST_TOKEN: Final = 2
+
+
+def _first_token_stream(first_token: dict[str, object]) -> list[ModelResponseStream]:
+    keepalive: Final[dict[str, object]] = {"reasoning_content": "", "content": ""}
+    return [
+        *(_stream_chunk(keepalive) for _ in range(_KEEPALIVE_CHUNKS_BEFORE_THE_FIRST_TOKEN)),
+        _stream_chunk(first_token),
+        _stream_chunk({}, finish_reason="stop"),
+    ]
+
+
+def _anthropic_stream_wrapper(logging_obj: Logging, completion_stream: object) -> CustomStreamWrapper:
+    return CustomStreamWrapper(
+        completion_stream=completion_stream,
+        model="claude-opus-5-6",
+        custom_llm_provider="anthropic",
+        logging_obj=logging_obj,
+    )
+
+
+@pytest.mark.parametrize(
+    "first_token",
+    [
+        pytest.param({"reasoning_content": "Summary."}, id="reasoning text"),
+        pytest.param({"content": "42"}, id="answer text"),
+        pytest.param(
+            {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "f", "arguments": ""}}]},
+            id="tool call",
+        ),
+    ],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_time_to_first_token_is_recorded_at_the_first_token_and_not_at_an_empty_reasoning_keepalive(
+    logging_obj: Logging, first_token: dict[str, object], sync_mode: bool
+) -> None:
+    chunks: Final = _first_token_stream(first_token)
+    received_at: Final[list[datetime.datetime]] = []
+    if sync_mode:
+        for _ in _anthropic_stream_wrapper(logging_obj, iter(chunks)):
+            received_at.append(datetime.datetime.now())
+    else:
+
+        async def upstream() -> AsyncIterator[ModelResponseStream]:
+            for chunk in chunks:
+                yield chunk
+
+        async for _ in _anthropic_stream_wrapper(logging_obj, upstream()):
+            received_at.append(datetime.datetime.now())
+
+    last_keepalive_received_at: Final = received_at[_KEEPALIVE_CHUNKS_BEFORE_THE_FIRST_TOKEN - 1]
+    first_token_received_at: Final = received_at[_KEEPALIVE_CHUNKS_BEFORE_THE_FIRST_TOKEN]
+    assert logging_obj.completion_start_time is not None
+    assert last_keepalive_received_at <= logging_obj.completion_start_time <= first_token_received_at, (
+        f"first token time {logging_obj.completion_start_time} is outside the window between the last keepalive "
+        f"({last_keepalive_received_at}) and the first token ({first_token_received_at})"
+    )
+
+
+def test_time_to_first_token_is_still_recorded_at_the_role_chunk_that_opens_a_stream(logging_obj: Logging) -> None:
+    wrapper: Final = _anthropic_stream_wrapper(
+        logging_obj,
+        iter(
+            [
+                _stream_chunk({"role": "assistant", "content": ""}),
+                _stream_chunk({"content": "42"}),
+                _stream_chunk({}, finish_reason="stop"),
+            ]
+        ),
+    )
+    received_at: Final = [datetime.datetime.now() for _ in wrapper]
+
+    assert logging_obj.completion_start_time is not None
+    assert logging_obj.completion_start_time <= received_at[0]

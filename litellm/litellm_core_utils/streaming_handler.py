@@ -124,6 +124,26 @@ def _has_no_parts(chunk: object) -> bool:
     return isinstance(parts, Sized) and len(parts) == 0
 
 
+_TOKEN_DELTA_FIELDS: Final = (
+    "content",
+    "tool_calls",
+    "function_call",
+    "audio",
+    "images",
+    "thinking_blocks",
+    "reasoning_items",
+)
+
+
+def _is_empty_reasoning_keepalive(chunk: ModelResponseStream) -> bool:
+    return bool(chunk.choices) and all(
+        choice.finish_reason is None
+        and getattr(choice.delta, "reasoning_content", None) == ""
+        and not any(getattr(choice.delta, field, None) for field in _TOKEN_DELTA_FIELDS)
+        for choice in chunk.choices
+    )
+
+
 async def _read_upstream_chunk(iterator: AsyncIterator[object]) -> object:
     try:
         return await iterator.__anext__()
@@ -727,6 +747,7 @@ class CustomStreamWrapper:
         self._usage_recorded_before_this_stream: object = logging_obj.model_call_details.get("combined_usage_object")
         self.completion_stream = completion_stream
         self.sent_first_chunk = False
+        self._first_token_time_recorded = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
         self._attributes_before_first_choice: tuple[tuple[str, object], ...] = ()
@@ -3015,8 +3036,9 @@ class CustomStreamWrapper:
 
                     if response is None:
                         continue
-                    if self.logging_obj.completion_start_time is None:
+                    if not self._first_token_time_recorded and not _is_empty_reasoning_keepalive(response):
                         self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+                        self._first_token_time_recorded = True
                     ## LOGGING
                     if not litellm.disable_streaming_logging:
                         executor.submit(
@@ -3230,8 +3252,9 @@ class CustomStreamWrapper:
                     if processed_chunk is None:
                         continue
 
-                    if self.logging_obj.completion_start_time is None:
+                    if not self._first_token_time_recorded and not _is_empty_reasoning_keepalive(processed_chunk):
                         self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+                        self._first_token_time_recorded = True
 
                     if processed_chunk.choices:
                         choice = processed_chunk.choices[0]
