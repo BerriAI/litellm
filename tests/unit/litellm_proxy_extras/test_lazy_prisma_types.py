@@ -60,3 +60,13 @@ def test_file_without_model_sections_runs_whole(tmp_path: Path) -> None:
     module: Final = _loaded(tmp_path, 'Shared = "shared"\nOther = Shared + " other"\n')
 
     assert vars(module)["Other"] == "shared other"
+
+
+def test_failed_model_section_load_is_retried_on_the_next_lookup(tmp_path: Path) -> None:
+    module: Final = _loaded(tmp_path, 'Shared = "shared"\n# LiteLLM_UserTable types\nraise RuntimeError("disk hiccup")\n')
+
+    with pytest.raises(RuntimeError, match="disk hiccup"):
+        _ = module.UserWhereInput
+    (tmp_path / "types.py").write_text(_GENERATED, encoding="utf-8")
+
+    assert module.UserWhereInput == "shared user"

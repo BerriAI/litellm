@@ -43,7 +43,11 @@ class _LazyPrismaTypesLoader(SourceFileLoader):
             with lock:
                 if not rest_started.is_set():
                     rest_started.set()
-                    run_whole_file(module)
+                    try:
+                        run_whole_file(module)
+                    except BaseException:
+                        rest_started.clear()
+                        raise
                 try:
                     value: Final[object] = namespace[name]
                 except KeyError:
