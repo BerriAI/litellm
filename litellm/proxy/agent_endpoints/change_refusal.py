@@ -26,6 +26,7 @@ RefusalCode: TypeAlias = Literal[
     "config_too_large",
     "history_key_unavailable",
     "access_unavailable",
+    "approval_unavailable",
     "membership_unavailable",
     "store_unavailable",
 ]
@@ -43,6 +44,7 @@ _STATUS: Final[Mapping[RefusalCode, int]] = MappingProxyType(
         "forbidden": 403,
         "not_found": 404,
         "already_decided": 409,
+        "approval_unavailable": 409,
         "invalid_source": 409,
         "name_conflict": 409,
         "retry_transaction": 409,
@@ -92,3 +94,4 @@ class Refused:
 
 # Also the answer for what the caller may not see, so it has to be one value.
 NOT_FOUND: Final = Refused("not_found", "Not Found")
+ALREADY_DECIDED: Final = Refused("already_decided", "This proposal has already been decided. Reload it.")

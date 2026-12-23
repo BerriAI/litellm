@@ -12895,6 +12895,57 @@ def test_drop_params_keeps_openai_sdk_transcription_params_out_of_a_deepgram_req
     assert dict(route.calls.last.request.url.params) == {"model": "nova-3", "punctuate": "true"}
 
 
+def _upstream_form_field_names(request: httpx.Request) -> frozenset[str]:
+    return frozenset(name.decode() for name in re.findall(rb'form-data; name="([^"]+)"', request.content))
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [("hosted_vllm/whisper", "https://vllm.internal/v1"), ("groq/whisper-large-v3", "https://groq.internal/v1")],
+)
+def test_openai_compatible_transcription_keeps_deployment_credentials_out_of_the_upstream_form(
+    respx_mock: respx.MockRouter, model: str, api_base: str
+) -> None:
+    route: Final = respx_mock.post(f"{api_base}/audio/transcriptions").respond(200, json={"text": "hi"})
+
+    litellm.transcription(
+        model=model,
+        file=("sample.wav", b"audio"),
+        api_base=api_base,
+        api_key="fake-key",
+        aws_secret_access_key="deployment-aws-secret",
+        aws_session_token="deployment-aws-session",
+        vertex_credentials="deployment-vertex-credentials",
+        hf_model_name="deployment-hf-model",
+        vad_filter="true",
+    )
+
+    assert _upstream_form_field_names(route.calls.last.request) == {"file", "model", "vad_filter"}
+
+
+@respx.mock
+def test_deepgram_transcription_keeps_deployment_credentials_out_of_the_upstream_url() -> None:
+    route: Final = respx.post(url__startswith="https://api.deepgram.com/v1/listen").mock(
+        return_value=httpx.Response(
+            200,
+            json={"metadata": {"duration": 1.0}, "results": {"channels": [{"alternatives": [{"transcript": "hi"}]}]}},
+        )
+    )
+
+    litellm.transcription(
+        model="deepgram/nova-3",
+        file=("sample.wav", b"audio"),
+        api_key="dg-test",
+        aws_secret_access_key="deployment-aws-secret",
+        aws_session_token="deployment-aws-session",
+        vertex_credentials="deployment-vertex-credentials",
+        hf_model_name="deployment-hf-model",
+        punctuate=True,
+    )
+
+    assert dict(route.calls.last.request.url.params) == {"model": "nova-3", "punctuate": "true"}
+
+
 @pytest.mark.parametrize(
     ("model", "optional_params", "expected_response_format"),
     [

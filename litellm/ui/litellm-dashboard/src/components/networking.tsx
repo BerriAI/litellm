@@ -140,6 +140,7 @@ import type {
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
 import { controlPlaneProxyOrigin, proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import {
+  ApiError,
   createApiClient,
   deriveErrorMessage,
   extractProxyErrorMessage,
@@ -160,6 +161,7 @@ import type {
 } from "./UsagePage/dailyActivityApi";
 import { fetchDailyActivityPages } from "./UsagePage/dailyActivityApi";
 import { resolveApiBase } from "@/lib/http/resolveApiBase";
+import { oauthClientMissingError } from "@/components/mcp_tools/types";
 import {
   registerAuthHeaderNameGetter,
   registerAuthTokenGetter,
@@ -4662,6 +4664,24 @@ export const importMCPServers = async (accessToken: string, payload: Record<stri
   }
 };
 
+export const installMCPServers = async (
+  accessToken: string,
+  payload: { servers: string[]; access_groups: string[]; allow_all_keys: boolean },
+): Promise<components["schemas"]["MCPConnectorImportResponse"] | null> => {
+  try {
+    return await apiClient.post(`/v1/mcp/server/install`, { accessToken, body: payload });
+  } catch (error) {
+    if (error instanceof ApiError && [400, 401, 403, 422].includes(error.status)) {
+      return {
+        imported: [],
+        skipped: [],
+        errors: payload.servers.map((name) => ({ name, error: error.message })),
+      };
+    }
+    return null;
+  }
+};
+
 export const updateMCPServer = async (accessToken: string, formValues: Record<string, any>) => {
   try {
     return await apiClient.put(`/v1/mcp/server`, { accessToken, body: formValues });
@@ -6491,6 +6511,8 @@ export const registerMcpOAuthClient = async (
 
   const data = await response.json();
   if (!response.ok) {
+    const clientMissing = oauthClientMissingError(data);
+    if (clientMissing) throw clientMissing;
     const errorMessage = deriveErrorMessage(data) || data?.detail || "Failed to register OAuth client";
     throw new Error(errorMessage);
   }

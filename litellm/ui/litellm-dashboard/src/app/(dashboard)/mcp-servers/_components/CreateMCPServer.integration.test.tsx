@@ -2025,10 +2025,11 @@ describe("CreateMCPServer", () => {
         transport: "http",
         url: "https://mcp.example.com",
         auth_type: "oauth2",
+        upstream_resource: "auto",
         oauth_client: {
           vendor: "zoom",
           setup_url: "https://vendor.example.com",
-          scopes: [],
+          scopes: ["read"],
           token_endpoint_auth_method: "client_secret_basic",
         },
       };
@@ -2041,10 +2042,13 @@ describe("CreateMCPServer", () => {
       await userEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
       await waitFor(() => expect(networking.createMCPServer).toHaveBeenCalledOnce());
       const [, payload] = vi.mocked(networking.createMCPServer).mock.calls[0];
-      expect(payload.credentials).toMatchObject({
+      const saved = {
         client_id: "app",
+        upstream_resource: "auto",
         token_endpoint_auth_method: "client_secret_basic",
-      });
+        scopes: ["read"],
+      };
+      expect(payload.credentials).toMatchObject(saved);
     });
 
     it("should populate form fields from discovery data", async () => {
