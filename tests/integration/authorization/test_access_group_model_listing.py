@@ -390,8 +390,10 @@ def test_access_group_revocation_reaches_a_warmed_peer_before_the_cache_ttl(
         assert _observed(upstream) == []
 
 
-def test_raw_key_in_assigned_key_ids_grants_the_same_access_as_the_hashed_key(gateway: Gateway) -> None:
-    pytest.skip("BUG: raw assigned key does not populate access_group_ids for its hashed database key")
+@pytest.mark.parametrize("route_prefix", ("/v1/access_group", "/v1/unified_access_group"))
+def test_raw_key_in_assigned_key_ids_grants_the_same_access_as_the_hashed_key(
+    gateway: Gateway, route_prefix: str
+) -> None:
     with (
         gateway.scenario() as scenario,
         httpx.Client(base_url=gateway.upstream_url, timeout=5, trust_env=False) as upstream,
@@ -405,7 +407,7 @@ def test_raw_key_in_assigned_key_ids_grants_the_same_access_as_the_hashed_key(ga
 
         created: Final = gateway.request(
             "POST",
-            "/v1/access_group",
+            route_prefix,
             {
                 "access_group_name": f"integration-{uuid.uuid4().hex}",
                 "access_model_names": [model],
@@ -413,9 +415,133 @@ def test_raw_key_in_assigned_key_ids_grants_the_same_access_as_the_hashed_key(ga
             },
         )
         assert created.status_code == 201, created.text
-        access_group_id: Final = string_value(created.json()["access_group_id"])
-        scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{access_group_id}")
+        created_body: Final = created.json()
+        access_group_id: Final = string_value(created_body["access_group_id"])
+        scenario.cleanups.callback(gateway.request, "DELETE", f"{route_prefix}/{access_group_id}")
+        assert created_body["assigned_key_ids"] == [hashed_key]
+        assert _group_row(access_group_id) == [{"assigned_team_ids": [], "assigned_key_ids": [hashed_key]}]
         assert _key_groups(hashed_key) == [{"access_group_ids": [access_group_id]}]
         text: Final = f"granted {uuid.uuid4().hex}"
         _assert_served(_chat(gateway, model, key, text))
         assert _observed(upstream) == [_observation(text)]
+
+
+@pytest.mark.parametrize("route_prefix", ("/v1/access_group", "/v1/unified_access_group"))
+def test_access_group_create_rejects_unknown_assigned_key_ids(gateway: Gateway, route_prefix: str) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        valid_key: Final = scenario.key(models=["no-default-models"])
+        hashed_valid_key: Final = sha256(valid_key.encode()).hexdigest()
+        unknown_id: Final = f"nonexistent-key-{uuid.uuid4().hex}"
+        unknown_raw: Final = "-".join(("sk", "nonexistent", uuid.uuid4().hex))
+        hashed_unknown_raw: Final = sha256(unknown_raw.encode()).hexdigest()
+
+        group_name_plain: Final = f"integration-{uuid.uuid4().hex}"
+        rejected_plain: Final = gateway.request(
+            "POST",
+            route_prefix,
+            {
+                "access_group_name": group_name_plain,
+                "access_model_names": [model],
+                "assigned_key_ids": [hashed_valid_key, unknown_id],
+            },
+        )
+        assert rejected_plain.status_code == 400, rejected_plain.text
+        assert rejected_plain.json()["detail"] == f"Unknown key ids: {unknown_id}"
+        assert (
+            read_rows(
+                'SELECT access_group_id FROM "LiteLLM_AccessGroupTable" WHERE access_group_name=%s',
+                (group_name_plain,),
+            )
+            == []
+        )
+        assert _key_groups(hashed_valid_key) == [{"access_group_ids": []}]
+
+        group_name_raw: Final = f"integration-{uuid.uuid4().hex}"
+        rejected_raw: Final = gateway.request(
+            "POST",
+            route_prefix,
+            {
+                "access_group_name": group_name_raw,
+                "access_model_names": [model],
+                "assigned_key_ids": [unknown_raw],
+            },
+        )
+        assert rejected_raw.status_code == 400, rejected_raw.text
+        assert unknown_raw not in rejected_raw.text
+        assert rejected_raw.json()["detail"] == f"Unknown key ids: {hashed_unknown_raw}"
+        assert (
+            read_rows(
+                'SELECT access_group_id FROM "LiteLLM_AccessGroupTable" WHERE access_group_name=%s',
+                (group_name_raw,),
+            )
+            == []
+        )
+
+
+@pytest.mark.parametrize("route_prefix", ("/v1/access_group", "/v1/unified_access_group"))
+def test_access_group_update_hashes_raw_key_and_rejects_unknown_assigned_key_ids(
+    gateway: Gateway, route_prefix: str
+) -> None:
+    with (
+        gateway.scenario() as scenario,
+        httpx.Client(base_url=gateway.upstream_url, timeout=5, trust_env=False) as upstream,
+    ):
+        model: Final = scenario.model()
+        key: Final = scenario.key(models=["no-default-models"])
+        hashed_key: Final = sha256(key.encode()).hexdigest()
+        unknown_id: Final = f"nonexistent-key-{uuid.uuid4().hex}"
+        _reset_observations(upstream)
+
+        created: Final = gateway.request(
+            "POST",
+            route_prefix,
+            {
+                "access_group_name": f"integration-{uuid.uuid4().hex}",
+                "access_model_names": [model],
+            },
+        )
+        assert created.status_code == 201, created.text
+        access_group_id: Final = string_value(created.json()["access_group_id"])
+        scenario.cleanups.callback(gateway.request, "DELETE", f"{route_prefix}/{access_group_id}")
+
+        missing_group: Final = gateway.request(
+            "PUT",
+            f"{route_prefix}/nonexistent-ag-{uuid.uuid4().hex}",
+            {"assigned_key_ids": [unknown_id]},
+        )
+        assert missing_group.status_code == 404, missing_group.text
+
+        rejected_update: Final = gateway.request(
+            "PUT",
+            f"{route_prefix}/{access_group_id}",
+            {"assigned_key_ids": [hashed_key, unknown_id]},
+        )
+        assert rejected_update.status_code == 400, rejected_update.text
+        assert rejected_update.json()["detail"] == f"Unknown key ids: {unknown_id}"
+        assert _group_row(access_group_id) == [{"assigned_team_ids": [], "assigned_key_ids": []}]
+        assert _key_groups(hashed_key) == [{"access_group_ids": []}]
+
+        granted_update: Final = gateway.request(
+            "PUT",
+            f"{route_prefix}/{access_group_id}",
+            {"assigned_key_ids": [key, hashed_key]},
+        )
+        assert granted_update.status_code == 200, granted_update.text
+        assert granted_update.json()["assigned_key_ids"] == [hashed_key]
+        assert _group_row(access_group_id) == [{"assigned_team_ids": [], "assigned_key_ids": [hashed_key]}]
+        assert _key_groups(hashed_key) == [{"access_group_ids": [access_group_id]}]
+        text: Final = f"updated grant {uuid.uuid4().hex}"
+        _assert_served(_chat(gateway, model, key, text))
+        assert _observed(upstream) == [_observation(text)]
+        _reset_observations(upstream)
+
+        revoked_update: Final = gateway.request(
+            "PUT",
+            f"{route_prefix}/{access_group_id}",
+            {"assigned_key_ids": []},
+        )
+        assert revoked_update.status_code == 200, revoked_update.text
+        assert _key_groups(hashed_key) == [{"access_group_ids": []}]
+        _assert_denied(_chat(gateway, model, key, "revoked"), model, "key_model_access_denied")
+        assert _observed(upstream) == []
