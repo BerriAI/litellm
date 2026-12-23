@@ -1,5 +1,4 @@
 import asyncio
-import json
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
@@ -75,8 +74,9 @@ _ENDPOINT_TOKEN: Final = "<end>"
 _FINALIZED_TOKEN: Final = "<fin>"
 _STARTED_STREAM_CHANGE: Final = "Soniox realtime can't change the session once the stream has started"
 _SONIOX_CONTEXT: Final = TypeAdapter(SonioxContext)
-# Soniox caps context at 8,000 tokens, "about 10,000 characters": https://soniox.com/docs/stt/concepts/context
-_MAX_CONTEXT_CHARACTERS: Final = 10_000
+# Soniox caps context at 8,000 tokens (https://soniox.com/docs/stt/concepts/context) and counts about one token
+# per character in dense scripts such as Chinese, so 8,000 characters stays under the cap for any language
+_MAX_CONTEXT_CHARACTERS: Final = 8_000
 _SESSION_OPTION_KEYS: Final = frozenset(
     ("prompt", "context", "enable_speaker_diarization", "enable_language_identification")
 )
@@ -237,12 +237,37 @@ def _merged_context(
     }
 
 
-def _session_context(configured: JsonValue | None, session: Mapping[str, JsonValue]) -> Mapping[str, JsonValue] | None:
+def _item_characters(item: JsonValue) -> int:
+    if isinstance(item, str):
+        return len(item)
+    if isinstance(item, dict):
+        return sum(len(value) for value in item.values() if isinstance(value, str))
+    return 0
+
+
+def _section_characters(section: JsonValue) -> int:
+    if isinstance(section, list):
+        return sum(_item_characters(item) for item in section)
+    return _item_characters(section)
+
+
+def _text_characters(context: Mapping[str, JsonValue]) -> int:
+    return sum(_section_characters(section) for section in context.values())
+
+
+def _session_context(
+    configured: JsonValue | None, session: Mapping[str, JsonValue], drop_params: bool
+) -> Mapping[str, JsonValue] | None:
     if not session:
         return None
     merged: Final = _merged_context(configured, session)
-    if len(json.dumps(merged, ensure_ascii=False)) <= _MAX_CONTEXT_CHARACTERS:
+    if _text_characters(merged) <= _MAX_CONTEXT_CHARACTERS:
         return merged
+    if not drop_params:
+        raise SonioxProtocolError(
+            f"Soniox realtime context, joined with the deployment's, passes Soniox's limit of about "
+            f"{_MAX_CONTEXT_CHARACTERS} characters"
+        )
     verbose_logger.warning(
         "Soniox realtime: dropping the session's context, since with the deployment's it passes %s characters",
         _MAX_CONTEXT_CHARACTERS,
@@ -292,10 +317,12 @@ def _updated_session(started: SonioxSessionOptions, later: SonioxSessionOptions)
     )
 
 
-def _session_overrides(session: SonioxSessionOptions, configured: SonioxRealtimeOptions) -> _SessionOverrides:
+def _session_overrides(
+    session: SonioxSessionOptions, configured: SonioxRealtimeOptions, drop_params: bool
+) -> _SessionOverrides:
     session_context: Final = _merged_context(session.prompt, session.context)
     return _SessionOverrides(
-        context=_session_context(configured.context, session_context),
+        context=_session_context(configured.context, session_context, drop_params),
         enable_speaker_diarization=session.enable_speaker_diarization,
         enable_language_identification=session.enable_language_identification,
     )
@@ -318,7 +345,7 @@ def _start_request(
     return SonioxStartRequest.model_validate(
         {
             **configured_options,
-            **_session_overrides(session, options).start_fields(),
+            **_session_overrides(session, options, drop_params).start_fields(),
             "language_hints": _language_hints(
                 None if update is None else update.language, options.language_hints, options.language_hints_strict
             ),
@@ -739,7 +766,7 @@ class SonioxRealtimeConfig(BaseRealtimeConfig):
         if _changes_started_stream(update, started, self._drop_params):
             raise SonioxProtocolError(_STARTED_STREAM_CHANGE)
         session: Final = _updated_session(self._started_session, _session_options(update, self._drop_params))
-        if not _session_overrides(session, self._options).changes(started):
+        if not _session_overrides(session, self._options, self._drop_params).changes(started):
             return ()
         if not self._drop_params:
             raise SonioxProtocolError(_STARTED_STREAM_CHANGE)

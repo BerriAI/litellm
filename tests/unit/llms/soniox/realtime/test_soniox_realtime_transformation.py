@@ -231,13 +231,27 @@ def test_session_transcription_settings_cannot_change_once_the_stream_has_starte
         config.transform_realtime_request(_session_update({"transcription": {"prompt": "another briefing"}}), MODEL)
 
 
-@pytest.mark.parametrize(
+_TOO_LONG_FOR_SONIOX: Final = pytest.mark.parametrize(
     ("deployment_context", "prompt"),
-    [(None, "p" * 60_000), ({"terms": ["Gaza"], "text": "d" * 9_000}, "p" * 3_000)],
-    ids=["prompt_alone_too_long", "prompt_plus_deployment_text_too_long"],
+    [(None, "p" * 60_000), (None, "中" * 9_500), ({"terms": ["Gaza"], "text": "d" * 7_000}, "p" * 3_000)],
+    ids=["prompt_alone_too_long", "dense_script_prompt_too_long", "prompt_plus_deployment_text_too_long"],
 )
-def test_a_session_context_too_long_for_soniox_is_dropped_and_the_session_still_starts(deployment_context, prompt):
+
+
+@_TOO_LONG_FOR_SONIOX
+def test_a_session_context_too_long_for_soniox_is_refused_before_the_stream_starts(deployment_context, prompt):
     config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
+
+    with pytest.raises(SonioxProtocolError, match="limit of about"):
+        config.transform_realtime_request(
+            _session_update({"transcription": {"prompt": prompt, "enable_speaker_diarization": True}}), MODEL
+        )
+    assert _start_request(config.transform_realtime_request(_append(), MODEL)).get("context") == deployment_context
+
+
+@_TOO_LONG_FOR_SONIOX
+def test_drop_params_drops_a_session_context_too_long_for_soniox_and_keeps_the_rest(deployment_context, prompt):
+    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context), drop_params=True)
 
     frames = config.transform_realtime_request(
         _session_update({"transcription": {"prompt": prompt, "enable_speaker_diarization": True}}), MODEL
@@ -246,6 +260,15 @@ def test_a_session_context_too_long_for_soniox_is_dropped_and_the_session_still_
     start = _start_request(frames)
     assert start.get("context") == deployment_context
     assert start["enable_speaker_diarization"] is True
+
+
+def test_the_context_limit_counts_text_characters_not_the_json_around_them():
+    terms = [f"term{index:04d}" for index in range(900)]
+    config = SonioxRealtimeConfig()
+
+    frames = config.transform_realtime_request(_session_update({"transcription": {"context": {"terms": terms}}}), MODEL)
+
+    assert _start_request(frames)["context"] == {"terms": terms}
 
 
 def test_a_deployment_context_past_the_limit_is_still_sent_when_the_session_adds_none():
