@@ -16,6 +16,7 @@ from pydantic import ConfigDict
 
 from litellm.constants import ROUTING_REQUEST_TAGS_METADATA_KEY
 from litellm.exceptions import BudgetExceededError, ContextWindowExceededError
+from litellm.router_strategy.tag_based_routing import mandatory_routing_tags
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -100,9 +101,10 @@ def router_embedder(
     *,
     check_model: Callable[[str], Awaitable[None]] | None = None,
 ) -> Embedder:
-    """Run embedding pre-call hooks and route within the caller's allowed region.
+    """Run embedding pre-call hooks and route within the caller's allowed region and mandatory tag rules.
 
-    The caller's tags attribute spend but never pick the deployment, since the admin chose the embedding model."""
+    Plain tags attribute spend but never pick the deployment, since the admin chose the embedding model."""
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
     async def embed(texts: Sequence[str]) -> Sequence[Vector]:
         if check_model is not None:
@@ -110,7 +112,10 @@ def router_embedder(
         request: Final = {
             "model": embedding_model,
             "input": list(texts),
-            "metadata": embedding_spend_metadata(user_api_key_dict),
+            "metadata": {
+                **embedding_spend_metadata(user_api_key_dict),
+                "inherited_tags": LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict),
+            },
         }
         processed: Final = _EmbeddingRequest.model_validate(
             await proxy_logging_obj.pre_call_hook(
@@ -124,7 +129,12 @@ def router_embedder(
         response: Final = await router.aembedding(
             model=processed.model,
             input=list(processed.input),
-            metadata={**processed.metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: ()},
+            metadata={
+                **processed.metadata,
+                ROUTING_REQUEST_TAGS_METADATA_KEY: mandatory_routing_tags(
+                    processed.metadata, router.settings().tag_routing_prefix or ""
+                ),
+            },
             **routing,
         )
         return tuple(item.embedding for item in _EmbeddingData.model_validate(response.model_dump()).data)

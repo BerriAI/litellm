@@ -236,37 +236,84 @@ class RequestTagRecorder(CustomLogger):
         self.request_tags.append(kwargs["standard_logging_object"]["request_tags"])
 
 
-@pytest.mark.parametrize("policy_tag", ("prod", "&region:eu", "!internal"))
-@pytest.mark.parametrize("owner", ("metadata", "team_metadata", "project_metadata"))
-@pytest.mark.asyncio
-async def test_policy_tags_are_logged_without_blocking_internal_embeddings(
-    monkeypatch: pytest.MonkeyPatch, owner: str, policy_tag: str
-) -> None:
-    recorder: Final = RequestTagRecorder()
-    monkeypatch.setattr(litellm, "callbacks", [recorder])
-    router: Final = Router(
+def embedding_router(
+    deployments: Mapping[str, tuple[float, Sequence[str]]],
+    *,
+    tag_routing_prefix: str = "",
+    allow_fail_open: bool = False,
+) -> Router:
+    return Router(
         model_list=[
             {
                 "model_name": "embed",
                 "litellm_params": {
                     "model": "openai/text-embedding-3-small",
                     "api_key": "placeholder",
-                    "mock_response": [0.25, 0.5],
-                    "tags": ["internal"],
+                    "mock_response": [value],
+                    "tags": list(tags),
                 },
+                "model_info": {"id": name, "allow_fail_open": allow_fail_open},
             }
+            for name, (value, tags) in deployments.items()
         ],
         enable_tag_filtering=True,
+        tag_routing_prefix=tag_routing_prefix,
         num_retries=0,
     )
-    caller: Final = UserAPIKeyAuth.model_validate({owner: {"tags": [policy_tag]}})
 
-    vectors: Final = await router_embedder(router, "embed", caller, ProxyLogging(user_api_key_cache=DualCache()))(
-        ("note",)
-    )
+
+async def embed_note(router: Router, caller: UserAPIKeyAuth) -> Sequence[Vector]:
+    return await router_embedder(router, "embed", caller, ProxyLogging(user_api_key_cache=DualCache()))(("note",))
+
+
+@pytest.mark.parametrize("owner", ("metadata", "team_metadata", "project_metadata"))
+@pytest.mark.asyncio
+async def test_plain_policy_tags_are_logged_without_blocking_internal_embeddings(
+    monkeypatch: pytest.MonkeyPatch, owner: str
+) -> None:
+    recorder: Final = RequestTagRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    router: Final = embedding_router({"internal": (0.5, ("internal",))})
+
+    vectors: Final = await embed_note(router, UserAPIKeyAuth.model_validate({owner: {"tags": ["prod"]}}))
     await asyncio.sleep(0)
     await GLOBAL_LOGGING_WORKER.flush()
 
-    assert vectors == ((0.25, 0.5),)
+    assert vectors == ((0.5,),)
     assert len(recorder.request_tags) == 1
-    assert policy_tag in recorder.request_tags[0]
+    assert "prod" in recorder.request_tags[0]
+
+
+@pytest.mark.parametrize("owner", ("metadata", "team_metadata", "project_metadata"))
+@pytest.mark.parametrize(
+    ("policy_tags", "prefix"),
+    (
+        (("&region:eu",), ""),
+        (("!region:us",), ""),
+        (("prod", "&region:eu"), ""),
+        (("&region:eu",), "route:"),
+        (("route:&region:eu",), "route:"),
+    ),
+)
+@pytest.mark.asyncio
+async def test_mandatory_policy_tags_pick_the_internal_embedding_deployment(
+    owner: str, policy_tags: Sequence[str], prefix: str
+) -> None:
+    router: Final = embedding_router(
+        {"us": (0.1, ("default", "region:us")), "eu": (0.2, ("default", "region:eu"))}, tag_routing_prefix=prefix
+    )
+    caller: Final = UserAPIKeyAuth.model_validate({owner: {"tags": list(policy_tags)}})
+
+    assert {await embed_note(router, caller) for _ in range(12)} == {((0.2,),)}
+
+
+@pytest.mark.parametrize("allow_fail_open", (False, True))
+@pytest.mark.parametrize("policy_tag", ("&region:eu", "!region:us"))
+@pytest.mark.asyncio
+async def test_internal_embeddings_refuse_when_no_deployment_meets_a_mandatory_policy_tag(
+    policy_tag: str, allow_fail_open: bool
+) -> None:
+    router: Final = embedding_router({"us": (0.1, ("default", "region:us"))}, allow_fail_open=allow_fail_open)
+
+    with pytest.raises(ValueError, match="tags configuration"):
+        await embed_note(router, UserAPIKeyAuth(metadata={"tags": [policy_tag]}))
