@@ -50,12 +50,18 @@ def credential_label(authorization: str | None) -> str:
 
 class ProfileUpstream:
     def __init__(
-        self, unauthorized_calls: int = 0, *, only_accepts: str | None = None, times_out: bool = False
+        self,
+        unauthorized_calls: int = 0,
+        *,
+        only_accepts: str | None = None,
+        times_out: bool = False,
+        fails_with: int | None = None,
     ) -> None:
         self.requests: Final[list[tuple[str, str | None]]] = []  # mutable-ok: the fake records what it was sent
         self._unauthorized_calls = unauthorized_calls
         self._only_accepts: Final = only_accepts
         self._times_out: Final = times_out
+        self._fails_with: Final = fails_with
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
         if request.method != "POST":
@@ -65,6 +71,9 @@ class ProfileUpstream:
         if self._times_out:
             self.requests.append((payload["method"], authorization))
             raise httpx2.ReadTimeout("the upstream did not answer", request=request)
+        if self._fails_with is not None:
+            self.requests.append((payload["method"], authorization))
+            return httpx2.Response(self._fails_with)
         if self._only_accepts is not None and authorization != self._only_accepts:
             return httpx2.Response(401)
         self.requests.append((payload["method"], authorization))
