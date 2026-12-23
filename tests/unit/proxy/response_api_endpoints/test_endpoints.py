@@ -6172,6 +6172,122 @@ def test_cursor_chat_completions_input_body_answers_with_the_upstream_usage_cost
     assert billed.usage.cost == 0.25
 
 
+_CURSOR_UPSTREAM: Final = "https://openrouter.example/api/v1"
+
+
+class _ProviderStreamThatGeneratesUntilClosed(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed: Final = asyncio.Event()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        created: Final = {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {
+                "id": "gen-cursor-cut",
+                "object": "response",
+                "created_at": 1700000000,
+                "model": "deepseek/deepseek-r1-0528",
+                "status": "in_progress",
+                "output": [],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+        }
+        delta: Final = {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": "msg_cursor_cut",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "Once upon a time",
+        }
+        for event in (created, delta):
+            yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+        await self.closed.wait()
+
+    async def aclose(self) -> None:
+        self.closed.set()
+
+
+async def _hang_up_after_the_first_chunk(path: str, body: Mapping[str, object]) -> None:
+    hung_up: Final = asyncio.Event()
+    request_messages: Final = iter([{"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}])
+
+    async def receive() -> Mapping[str, object]:
+        next_message: Final = next(request_messages, None)
+        if next_message is not None:
+            return next_message
+        await hung_up.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Mapping[str, object]) -> None:
+        if message["type"] == "http.response.body" and b"data:" in cast(bytes, message.get("body", b"")):
+            hung_up.set()
+
+    await app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json"), (b"authorization", b"Bearer sk-test-cursor")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("testserver", 80),
+        },
+        receive,
+        send,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_cursor_stream_the_client_hangs_up_on_closes_the_provider_stream_at_the_hang_up(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setattr(
+        ps,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "r1-0528-openrouter",
+                    "litellm_params": {
+                        "model": "openrouter/deepseek/deepseek-r1-0528",
+                        "api_base": _CURSOR_UPSTREAM,
+                        "api_key": "fixture-key",
+                    },
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _auth_override)
+    provider_stream: Final = _ProviderStreamThatGeneratesUntilClosed()
+    with respx.mock(assert_all_called=True) as transport:
+        transport.post(_CURSOR_UPSTREAM + "/responses").mock(
+            return_value=httpx.Response(200, stream=provider_stream, headers={"content-type": "text/event-stream"})
+        )
+        await _hang_up_after_the_first_chunk(
+            "/cursor/chat/completions",
+            {"model": "r1-0528-openrouter", "input": [{"role": "user", "content": "tell me a story"}], "stream": True},
+        )
+
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(provider_stream.closed.wait(), timeout=5)
+
+    assert provider_stream.closed.is_set(), "the provider keeps generating while its stream stays open"
+
+
 def test_cursor_models_route_delegates_to_model_list():
     """Clients pointed at <proxy>/cursor as an OpenAI-compatible base URL resolve and
     verify keys via GET {base}/models (the OpenAI SDK contract). Without a dedicated

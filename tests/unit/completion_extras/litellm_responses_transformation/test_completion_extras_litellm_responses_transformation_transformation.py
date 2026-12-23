@@ -3003,6 +3003,87 @@ class _ThreadRecordingEstimator:
         )
 
 
+class _ProviderStreamThatSendsItsWholeAnswerAtOnce(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        created: Final = {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {
+                "id": "resp_cut",
+                "object": "response",
+                "created_at": 1700000000,
+                "model": "gpt-4o-mini",
+                "status": "in_progress",
+                "output": [],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+        }
+        deltas: Final = tuple(
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": sequence_number,
+                "item_id": "msg_cut",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": f"word {sequence_number} ",
+            }
+            for sequence_number in range(1, 50)
+        )
+        for event in (created, *deltas):
+            yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_closing_a_bridged_chat_stream_mid_answer_closes_the_provider_stream_it_relays() -> None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "tell me a story"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="bridged-chat-cut",
+        function_id="bridged-chat-cut",
+    )
+    provider_stream: Final = _ProviderStreamThatSendsItsWholeAnswerAtOnce()
+    chat_stream: Final = CustomStreamWrapper(
+        completion_stream=OpenAiResponsesToChatCompletionStreamIterator(
+            streaming_response=ResponsesAPIStreamingIterator(
+                response=httpx.Response(200, stream=provider_stream),
+                model="gpt-4o-mini",
+                responses_api_provider_config=OpenAIResponsesAPIConfig(),
+                logging_obj=logging_obj,
+                request_data={"model": "gpt-4o-mini", "input": "tell me a story"},
+                custom_llm_provider="openai",
+            ),
+            sync_stream=False,
+        ),
+        model="gpt-4o-mini",
+        custom_llm_provider="openai",
+        logging_obj=logging_obj,
+    )
+
+    first_chunk: Final = await chat_stream.__anext__()
+    await chat_stream.aclose()
+
+    assert first_chunk.choices[0].delta.content == "word 1 "
+    assert provider_stream.closed is True
+
+
 async def _relayed(stream: AsyncIterator[object]) -> AsyncIterator[object]:
     async for event in stream:
         yield event
