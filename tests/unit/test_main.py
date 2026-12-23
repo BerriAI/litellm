@@ -17533,6 +17533,48 @@ def test_xinference_without_its_own_base_or_key_still_follows_the_openai_base_wi
     assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer stub-xinference-key"]]
 
 
+@pytest.mark.parametrize("key_source", ["api_key", "litellm.api_key", "XINFERENCE_API_KEY"])
+@pytest.mark.parametrize(
+    "call_xinference",
+    [
+        lambda **kwargs: litellm.completion(
+            model="xinference/some-model", messages=[{"role": "user", "content": "ping"}], **kwargs
+        ),
+        lambda **kwargs: litellm.text_completion(model="xinference/some-model", prompt="ping", **kwargs),
+        lambda **kwargs: litellm.speech(model="xinference/some-model", input="ping", voice="alloy", **kwargs),
+        lambda **kwargs: litellm.transcription(
+            model="xinference/some-model", file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav"), **kwargs
+        ),
+    ],
+    ids=["chat", "text-completion", "speech", "transcription"],
+)
+def test_xinference_key_from_any_source_never_follows_the_openai_base(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    call_xinference: Callable[..., object],
+    key_source: str,
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://shared-gateway.internal/v1")
+    if key_source == "litellm.api_key":
+        monkeypatch.setattr(litellm, "api_key", "xinference-only-value")
+    elif key_source == "XINFERENCE_API_KEY":
+        monkeypatch.setenv("XINFERENCE_API_KEY", "xinference-only-value")
+    openai_base_route: Final = respx_mock.route(host="shared-gateway.internal").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+    xinference_route: Final = respx_mock.route(host="127.0.0.1").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    call_xinference(**({"api_key": "xinference-only-value"} if key_source == "api_key" else {}))
+
+    assert openai_base_route.call_count == 0
+    assert [call.request.headers.get_list("authorization") for call in xinference_route.calls] == [
+        ["Bearer xinference-only-value"]
+    ]
+
+
 def test_two_spellings_of_the_caller_authorization_header_both_reach_a_provider_without_a_key(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
