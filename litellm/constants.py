@@ -1026,6 +1026,7 @@ LITELLM_CHAT_PROVIDERS: Final = [
     "qwen_ai_platform",
     "modelscope",
     "moonshot",
+    "omnirouter",
     "publicai",
     "v0",
     "heroku",
@@ -1235,6 +1236,7 @@ openai_compatible_endpoints: Final[list[str]] = [
     "https://dashscope.aliyuncs.com/compatible-mode/v1",
     "https://api-inference.modelscope.cn/v1",
     "https://api.moonshot.ai/v1",
+    "https://omnirouter.omniailabg.com/v1",
     "https://api.publicai.co/v1",
     "https://api.aiand.com/v1",
     "https://api.synthetic.new/openai/v1",
@@ -1314,6 +1316,7 @@ openai_compatible_providers: Final[list[str]] = [
     "aiand",  # ai& - JSON-configured provider
     "synthetic",  # Synthetic - JSON-configured provider
     "tensormesh",  # Tensormesh - JSON-configured provider
+    "omnirouter",  # OmniRouter - Chat Completions
     "apertis",  # Apertis - JSON-configured provider
     "nano-gpt",  # Nano-GPT - JSON-configured provider
     "poe",  # Poe - JSON-configured provider
