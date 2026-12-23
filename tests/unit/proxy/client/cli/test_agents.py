@@ -738,19 +738,57 @@ class TestOpencodeModelSync:
         models = json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["litellm"]["models"]
         assert set(models) == {"chat", "resp"}
 
-    def test_existing_config_content_is_left_alone(self):
-        calls = []
+    @pytest.mark.parametrize(
+        "inherited",
+        [
+            {},
+            {"skills": {"paths": ["/opt/skills"]}, "compaction": {"background": False}},
+            {"provider": {"mine": {"name": "Mine", "models": {"a": {"name": "a"}}}}, "model": "mine/a"},
+            {"providers": {"mine": {"name": "Mine", "models": {"a": {"name": "a"}}}}},
+        ],
+    )
+    def test_existing_config_content_keeps_its_settings_and_gains_the_provider(self, inherited):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, alone = self._sync(listing)
+        _, merged = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": json.dumps(inherited)})
 
-        def fake_get(*a, **k):
-            calls.append(a)
-            return _FakeResponse(200, self._listing())
+        generated = json.loads(alone["OPENCODE_CONFIG_CONTENT"])["provider"]["litellm"]
+        assert json.loads(merged["OPENCODE_CONFIG_CONTENT"]) == {
+            **inherited,
+            "provider": {**inherited.get("provider", {}), "litellm": generated},
+        }
 
-        result = opencode_model_sync_env(
-            {"OPENCODE_CONFIG_CONTENT": "{}"}, "http://localhost:4000", "sk-key", get=fake_get
-        )
+    def test_non_ascii_file_reference_reaches_opencode_unescaped(self):
+        reference = "{file:/home/zoë/clé.txt}"
+        inherited = json.dumps({"model": reference}, ensure_ascii=False)
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": inherited})
+        assert reference in env["OPENCODE_CONFIG_CONTENT"]
+
+    @pytest.mark.parametrize("blank", ["", "  "])
+    def test_blank_config_content_counts_as_unset(self, blank):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, unset = self._sync(listing)
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": blank})
+        assert env == unset
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            '{"provider": {"litellm": {"name": "secret-value"}}}',
+            '{"providers": {"litellm": {"name": "secret-value"}}}',
+            '{"model": "secret-value",}',
+            '["secret-value"]',
+            '{"provider": "secret-value"}',
+            '{"providers": ["secret-value"]}',
+        ],
+    )
+    def test_config_content_that_cannot_take_the_provider_is_left_alone(self, content):
+        captured, result = self._sync(self._listing(), base_env={"OPENCODE_CONFIG_CONTENT": content})
         assert isinstance(result, ModelSyncSkipped)
         assert "OPENCODE_CONFIG_CONTENT" in result.reason
-        assert calls == []
+        assert "secret-value" not in result.reason
+        assert captured == {}
 
     def test_unreachable_proxy_is_reported_not_raised(self):
         def boom(*a, **k):
