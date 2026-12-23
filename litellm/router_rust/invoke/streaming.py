@@ -2450,14 +2450,19 @@ async def _anthropic_yield_recovered(
             await aclose_if_supported(recovered)
 
 
+def _provider_stream(source: object) -> object:
+    if isinstance(source, FallbackAwareAnthropicMessagesStream):
+        return _provider_stream(source._source_iterator)  # pyright: ignore[reportPrivateUsage]  # the stream it wraps
+    return source
+
+
 def _raise_a_held_error_frame(frame: bytes, source: object, model: str) -> None:
     from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
     from litellm.llms.anthropic.messages.native.streaming_iterator import parse_anthropic_error_event
 
     error_event: Final = parse_anthropic_error_event(frame)
     if error_event is not None:
-        provider_stream: Final = getattr(source, "_source_iterator", source)
-        raise _bridged_stream_failure(provider_stream) or anthropic_error_frame_exception(*error_event, model)
+        raise _bridged_stream_failure(_provider_stream(source)) or anthropic_error_frame_exception(*error_event, model)
 
 
 async def _anthropic_fallback_attempt(

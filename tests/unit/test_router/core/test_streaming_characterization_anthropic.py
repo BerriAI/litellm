@@ -858,6 +858,19 @@ async def test_the_provider_error_behind_a_bridged_error_frame_surfaces_when_the
     assert host.deployments_called() == ["a", "b"]
 
 
+async def test_the_provider_error_surfaces_when_the_second_context_window_fallback_writes_the_bridged_error_frame(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, error_frame(), stream_failure=context_window("b")))
+    host.answer("openai/c", anthropic_stream(RETRY_MESSAGE_START, error_frame(), stream_failure=context_window("c")))
+    core = make_core(model_list=[*GROUPS_AB, deployment("c", "c")], context_window_fallbacks=[{"a": ["b"]}, {"b": ["c"]}], num_retries=0)
+    stream = await open_stream(core)
+    with pytest.raises(litellm.ContextWindowExceededError, match="too long"):
+        await anext(aiter(stream))
+    assert host.deployments_called()[:3] == ["a", "b", "c"]
+
+
 async def test_the_fallback_message_start_still_reaches_the_client_when_an_error_frame_fallback_fails_before_content(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
