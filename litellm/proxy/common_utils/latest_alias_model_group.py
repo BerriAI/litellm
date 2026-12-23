@@ -1,4 +1,5 @@
 import itertools
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
@@ -108,6 +109,9 @@ def _cost_map_model(model: str, provider: str | None) -> str | None:
 _REGION_SEGMENTS: Final = frozenset({"us", "eu", "apac", "au", "jp", "ca", "in", "global", "us-gov"})
 
 
+_VERSION_SEPARATOR: Final = re.compile(r"(?<=\d)[.p-](?=\d)")
+
+
 def _model_segments(identity: str) -> tuple[str, ...]:
     segments: Final = tuple(
         segment
@@ -116,7 +120,8 @@ def _model_segments(identity: str) -> tuple[str, ...]:
     )
     if not segments:
         return ()
-    return (*segments[:-1], DATED_SNAPSHOT_SUFFIX.sub("", segments[-1].split("@", 1)[0]))
+    undated: Final = (*segments[:-1], DATED_SNAPSHOT_SUFFIX.sub("", segments[-1].split("@", 1)[0]))
+    return tuple(_VERSION_SEPARATOR.sub(".", segment) for segment in undated)
 
 
 def _shared_tail(first: tuple[str, ...], second: tuple[str, ...]) -> int:
@@ -178,10 +183,8 @@ def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, t
     other models through the router's ``model_group_alias``, a routing group, or the deployments named after it, the
     caller's team model included. Limits are checked before the router picks a deployment, so a mapping with any
     deployment that serves the versioned model counts every call against it. A deployment serves the versioned
-    model when its ``base_model`` or model resolves through the cost map to the same model id, read path segment by
-    path segment from the end without region segments, case, a version tag or a dated snapshot suffix, the shorter id
-    matching the end of the longer and its model segment allowed a host prefix, a host's own latest alias row
-    included, and when the cost map cannot identify it
+    model when the cost map cannot identify it, or when its ``base_model`` or model names the same model on any host
+    (``_names_the_model``), a host's own latest alias row included
     """
     expanded: Final = expand_model_latest_alias(model)
     if llm_router is None or len(expanded) == 1:

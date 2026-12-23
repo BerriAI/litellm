@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -1142,3 +1143,15 @@ def test_a_latest_name_served_by_another_spelling_of_its_path_style_model_counts
     )
     router: Final = litellm.Router(model_list=[{"model_name": alias, "litellm_params": {"model": served, "api_key": "k"}}])
     assert latest_alias_counted_models(alias, router, None) == (alias, versioned)
+
+
+@pytest.mark.parametrize("separator", [".", "p"])
+def test_a_latest_name_served_under_another_version_spelling_counts_against_its_cost_map_model(separator: str) -> None:
+    stem: Final = VERSIONED.split("/", 1)[1]
+    respelled: Final = f"openrouter/anthropic/{re.sub(r'(?<=[0-9])-(?=[0-9])', separator, stem)}"
+    assert respelled != f"openrouter/anthropic/{stem}"
+    litellm.register_model(
+        {respelled: {"litellm_provider": "openrouter", "mode": "chat", "input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}}
+    )
+    router: Final = litellm.Router(model_list=[{"model_name": ALIAS, "litellm_params": {"model": respelled, "api_key": "k"}}])
+    assert latest_alias_counted_models(ALIAS, router, None) == (ALIAS, VERSIONED)
