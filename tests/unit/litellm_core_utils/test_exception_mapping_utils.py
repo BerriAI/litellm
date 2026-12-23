@@ -3161,6 +3161,7 @@ def _call_openai_api_sync(
             input="Hello world!",
             client=client,
             num_retries=0,
+            max_retries=0,
         )
     if call_type == "chat_completion":
         return litellm.completion(
@@ -3202,6 +3203,7 @@ async def _call_openai_api_async(
             input="Hello world!",
             client=client,
             num_retries=0,
+            max_retries=0,
         )
     if call_type == "chat_completion":
         return await litellm.acompletion(

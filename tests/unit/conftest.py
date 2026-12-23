@@ -168,6 +168,7 @@ from litellm.litellm_core_utils.prompt_templates import (
 from litellm.litellm_core_utils.prompt_templates import (  # noqa: E402  # same import-time dependency
     image_handling as image_handling_module,
 )
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM  # noqa: E402  # same import-time dependency
 from litellm.llms.custom_httpx.async_client_cleanup import (  # noqa: E402  # same import-time dependency
     close_litellm_async_clients,
 )
@@ -334,13 +335,12 @@ def _close_handler_if_needed(handler: object) -> None:
 
 def _reset_aws_auth_caches() -> None:
     modules: Final = tuple(importlib.import_module(name) for name in MODULES_WITH_AWS_AUTH_HANDLERS)
-    flushes: Final = (
-        getattr(getattr(getattr(module, attr_name), "iam_cache", None), "flush_cache", None)
-        for module in modules
-        for attr_name in dir(module)
+    handlers: Final = (
+        value for module in modules for value in tuple(vars(module).values()) if isinstance(value, BaseAWSLLM)
     )
-    for flush in filter(callable, flushes):
-        flush()
+    caches: Final = {id(handler.iam_cache): handler.iam_cache for handler in handlers}
+    for cache in (BaseAWSLLM._shared_iam_cache, *caches.values()):
+        cache.flush_cache()
     boto3.DEFAULT_SESSION = None
 
 
@@ -479,7 +479,8 @@ def isolate_litellm_globals() -> Iterator[None]:
     routers_holding_global_callbacks.clear()
     routers_holding_global_callbacks.update(original_callback_holders)
     for logger, (level, disabled, propagate, handlers, filters) in original_loggers.items():
-        logger.setLevel(level)
+        if logger.level != level:
+            logger.setLevel(level)
         logger.disabled = disabled
         logger.propagate = propagate
         logger.handlers = handlers
@@ -507,7 +508,7 @@ def isolate_router_model_cost_state() -> Iterator[None]:
 
 def _provider_model_sets() -> tuple[set[str], ...]:
     module_globals: Final = tuple(vars(litellm).items())
-    return tuple(models for name, models in module_globals if name.endswith("_models") and isinstance(models, set))
+    return tuple(models for name, models in module_globals if isinstance(models, set) and name.endswith("_models"))
 
 
 @pytest.fixture(autouse=True)
