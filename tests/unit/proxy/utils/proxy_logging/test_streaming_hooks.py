@@ -1164,7 +1164,7 @@ class _CountingProxyLogging(ProxyLogging):
         )
 
 
-_KEY: Final = UserAPIKeyAuth(api_key="sk-test-1234", user_id="test-user", team_id="test-team")
+_KEY: Final = UserAPIKeyAuth(api_key="hashed-test-key", user_id="test-user", team_id="test-team")
 
 
 async def _words() -> AsyncIterator[object]:
