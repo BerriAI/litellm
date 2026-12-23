@@ -4639,6 +4639,12 @@ class TestStructuredMessagesWriteBack:
                 "action": {"type": "find_in_page", "pattern": "memo"},
             },
             {"type": "web_search_call", "action": {"type": "other"}},
+            {
+                "id": None,
+                "type": "web_search_call",
+                "status": "completed",
+                "action": {"type": "search", "query": "memo"},
+            },
         ),
         ids=(
             "complete",
@@ -4647,6 +4653,7 @@ class TestStructuredMessagesWriteBack:
             "search-with-only-queries",
             "find-without-url",
             "other-action",
+            "null-id",
         ),
     )
     async def test_web_search_call_item_preserved_verbatim(self, web_search_item: dict[str, object]):

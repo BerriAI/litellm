@@ -6536,13 +6536,56 @@ class TestHostedWebSearchReplay:
         assert error.value.param == "input[2].id"
 
     @pytest.mark.parametrize(
+        ("with_nulls", "left_out"),
+        (
+            ({"id": None, "status": "completed"}, {"status": "completed"}),
+            ({"id": "ws_1", "status": None}, {"id": "ws_1"}),
+            ({"id": "ws_1", "action": None}, {"id": "ws_1"}),
+            (
+                {"action": {"type": "search", "query": None, "queries": ["litellm release"]}},
+                {"action": {"type": "search", "queries": ["litellm release"]}},
+            ),
+            (
+                {"action": {"type": "find_in_page", "url": None, "pattern": "Released"}},
+                {"action": {"type": "find_in_page", "pattern": "Released"}},
+            ),
+        ),
+        ids=("null-id", "null-status", "null-action", "null-query", "null-find-url"),
+    )
+    def test_replays_a_null_field_the_same_as_a_left_out_one(
+        self, with_nulls: Mapping[str, object], left_out: Mapping[str, object]
+    ) -> None:
+        replays: Final = [
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[{"role": "user", "content": "Search"}, {"type": "web_search_call", **fields}],
+                responses_api_request={},
+            )[1]
+            for fields in (with_nulls, left_out)
+        ]
+
+        assert replays[0] == replays[1]
+
+    def test_replays_a_search_source_of_a_type_other_than_url(self) -> None:
+        item: Final = {
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {"type": "search", "query": "weather", "sources": [{"type": "api", "name": "oai-weather"}]},
+        }
+
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[{"role": "user", "content": "Search"}, item], responses_api_request={}
+        )
+
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert json.loads(content.removeprefix("Hosted web search: ")) == item
+
+    @pytest.mark.parametrize(
         "fields",
         (
             {"id": 42, "status": "completed"},
-            {"id": "ws_invalid", "status": "completed", "action": None},
             {"id": "ws_invalid", "status": "completed", "action": 42},
             {"id": "ws_invalid", "status": "completed", "action": {"type": "invalid"}},
-            {"id": None},
             {"status": 42},
             {"action": {"type": "search", "query": 42}},
             {"action": {"type": "search", "queries": "litellm"}},
@@ -6551,10 +6594,8 @@ class TestHostedWebSearchReplay:
         ),
         ids=(
             "invalid-id",
-            "null-action",
             "invalid-action-type",
             "unknown-action",
-            "null-id",
             "non-string-status-without-id",
             "non-string-query-without-id",
             "string-queries-without-id",

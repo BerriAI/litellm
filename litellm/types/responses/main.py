@@ -197,11 +197,17 @@ def with_hosted_web_tool_arguments(action: Action, arguments: str) -> Action:
             return action
 
 
+class _ReplayedSearchSource(TypedDict):
+    type: ReadOnly[str]
+    url: NotRequired[ReadOnly[str | None]]
+    name: NotRequired[ReadOnly[str | None]]
+
+
 class _ReplayedSearchAction(TypedDict):
     type: ReadOnly[Literal["search"]]
-    query: NotRequired[ReadOnly[str]]
+    query: NotRequired[ReadOnly[str | None]]
     queries: NotRequired[ReadOnly[tuple[str, ...] | None]]
-    sources: NotRequired[ReadOnly[tuple[ActionSearchSource, ...] | None]]
+    sources: NotRequired[ReadOnly[tuple[_ReplayedSearchSource, ...] | None]]
 
 
 class _ReplayedOpenPageAction(TypedDict):
@@ -211,8 +217,8 @@ class _ReplayedOpenPageAction(TypedDict):
 
 class _ReplayedFindAction(TypedDict):
     type: ReadOnly[Literal["find_in_page"]]
-    url: NotRequired[ReadOnly[str]]
-    pattern: NotRequired[ReadOnly[str]]
+    url: NotRequired[ReadOnly[str | None]]
+    pattern: NotRequired[ReadOnly[str | None]]
 
 
 class _ReplayedOtherAction(TypedDict):
@@ -221,14 +227,15 @@ class _ReplayedOtherAction(TypedDict):
 
 class _ReplayedWebSearchCall(TypedDict):
     type: ReadOnly[Literal["web_search_call"]]
-    id: NotRequired[ReadOnly[str]]
-    status: NotRequired[ReadOnly[str]]
+    id: NotRequired[ReadOnly[str | None]]
+    status: NotRequired[ReadOnly[str | None]]
     action: NotRequired[
         ReadOnly[
             Annotated[
                 _ReplayedSearchAction | _ReplayedOpenPageAction | _ReplayedFindAction | _ReplayedOtherAction,
                 Field(discriminator="type"),
             ]
+            | None
         ]
     ]
 
