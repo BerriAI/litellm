@@ -11,7 +11,7 @@
 //! caller's candidate order
 
 use crate::metered::{self, Billed, Charge};
-use crate::price::{InputUnit, Meter, OutputUnit};
+use crate::price::{ImageSize, InputUnit, Meter, OutputUnit, Resolution};
 use crate::priced::Quantity;
 use crate::query::{Header, Kind, PriceSource, Provider, TokenUsage, TokensQuery};
 use crate::receipt::{PriceOutcome, Unpriced};
@@ -44,6 +44,82 @@ pub struct ImageQuery {
     /// The token usage the response reports, for a provider that bills image tokens
     #[cfg_attr(feature = "serde", serde(default))]
     pub tokens: Option<ImageTokens>,
+    /// RunwayML's `WIDTH:HEIGHT` ratio, the one the request names or else the one the response rendered
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub ratio: Option<Box<str>>,
+    /// The `size` the request names, which RunwayML maps to a ratio when the call gives none
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub requested_size: Option<Box<str>>,
+    /// Each returned image that carries a URL or data, for a provider that prices every image by its own size
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub returned: Vec<ReturnedImage>,
+}
+
+/// What Volcengine's calculator reads off one returned image
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct ReturnedImage {
+    /// `WIDTHxHEIGHT` as the provider reports it
+    pub size: Option<Box<str>>,
+    /// The image is a layer above the base, `z_index > 0`
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub layer: bool,
+}
+
+const RUNWAYML_MAX_720P_SHORT_SIDE: u64 = 720;
+const VOLCENGINE_LOW_TIER_MAX_PIXELS: f64 = 1536.0 * 1536.0 * 1.05 * 1.05;
+const VOLCENGINE_MID_TIER_MAX_PIXELS: f64 = 2048.0 * 2048.0 * 1.05 * 1.05;
+
+/// Two decimal numbers around `separator`, as `str.isdigit` and `int` read them
+fn pair(text: &str, separator: char) -> Option<(u64, u64)> {
+    let (first, second) = text.split_once(separator)?;
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    (digits(first) && digits(second))
+        .then(|| Some((first.parse().ok()?, second.parse().ok()?)))
+        .flatten()
+}
+
+/// `runwayml.py` `_resolution_tier` over the ratio the calculator settles on
+fn runwayml_tier(query: &ImageQuery) -> Option<Resolution> {
+    let short_side = match (&query.ratio, &query.requested_size) {
+        (Some(ratio), _) => pair(ratio, ':').map(|(width, height)| width.min(height))?,
+        (None, Some(size)) if size.as_ref() == "1024x1024" => 1024,
+        // `RUNWAYML_IMAGE_SIZE_TO_RATIO` maps every other size to a ratio whose short side is 1080
+        (None, Some(_)) => 1080,
+        (None, None) => return None,
+    };
+    Resolution::new(match short_side <= RUNWAYML_MAX_720P_SHORT_SIDE {
+        true => "720p",
+        false => "1080p",
+    })
+}
+
+/// `volcengine.py` `_price_lookups`: the meters one returned image reads, first listed wins
+fn volcengine_meters(image: &ReturnedImage, layer_decomposition: bool) -> Vec<Meter> {
+    let pixels = image
+        .size
+        .as_deref()
+        .and_then(|size| pair(size, 'x'))
+        .map(|(width, height)| width.saturating_mul(height) as f64);
+    let tiers: &[&str] = match pixels {
+        None => &[],
+        Some(pixels) if pixels <= VOLCENGINE_LOW_TIER_MAX_PIXELS => &["1K"],
+        Some(pixels) if pixels <= VOLCENGINE_MID_TIER_MAX_PIXELS => &["2K"],
+        Some(_) => &["4K", "2K"],
+    };
+    let sizes = || tiers.iter().filter_map(|tier| ImageSize::new(tier));
+    let entry = |layer| move |size| Meter::Output(OutputUnit::EntryImage { size, layer });
+    sizes()
+        .filter(|_| layer_decomposition)
+        .map(entry(true))
+        .chain(sizes().flat_map(|size| {
+            [
+                entry(false)(size.clone()),
+                Meter::Output(OutputUnit::Image(Some(size))),
+            ]
+        }))
+        .chain([OUTPUT_IMAGE])
+        .collect()
 }
 
 /// `shared/image_token_cost.py` `calculate_image_response_cost_from_usage`: the usage of an image response, with
@@ -68,6 +144,10 @@ enum Rule {
     TokensOrReturnedImages,
     ReturnedImages,
     ReturnedAndInputImages,
+    /// RunwayML: every returned image at its resolution tier's price, else at the per-image price
+    ResolutionTier,
+    /// Volcengine: every returned image at its own size tier's price, plus the input images beyond the free ones
+    SizeTierPerImage,
 }
 
 fn rule(header: &Header) -> Rule {
@@ -80,6 +160,8 @@ fn rule(header: &Header) -> Rule {
             "aiml" | "cometapi" | "recraft" => Rule::ReturnedImages,
             "dashscope" => Rule::ReturnedAndInputImages,
             "tencent" => Rule::TokensOrReturnedImages,
+            "runwayml" => Rule::ResolutionTier,
+            "volcengine" => Rule::SizeTierPerImage,
             _ => Rule::FirstListedUnit,
         },
         _ => Rule::FirstListedUnit,
@@ -115,13 +197,52 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
             );
         }
     }
-    metered::price(source, &query.header, Kind::Image, |_, quote| {
+    if matches!(rule, Rule::ResolutionTier | Rule::SizeTierPerImage)
+        && query.header.source != PriceSource::Catalog
+    {
+        return Unpriced::NotPorted(Kind::Image).into();
+    }
+    metered::price_row(source, &query.header, Kind::Image, |facts, _, quote| {
         let returned = Charge::completion(OUTPUT_IMAGE, Quantity::Count(query.returned_images));
         let lists_output = quote.rate(&OUTPUT_IMAGE).is_some();
         match rule {
             Rule::FirstListedUnit => {}
             Rule::ReturnedImages | Rule::TokensOrReturnedImages => {
                 return Billed::Charges(lists_output.then_some(returned).into_iter().collect());
+            }
+            Rule::ResolutionTier => {
+                let meter = runwayml_tier(query)
+                    .map(|tier| Meter::Output(OutputUnit::ImageAt(tier)))
+                    .filter(|meter| quote.rate(meter).is_some())
+                    .or(lists_output.then_some(OUTPUT_IMAGE));
+                return Billed::Charges(
+                    meter
+                        .map(|meter| {
+                            Charge::completion(meter, Quantity::Count(query.returned_images))
+                        })
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            Rule::SizeTierPerImage => {
+                let layer_decomposition = query.returned.iter().any(|image| image.layer);
+                let outputs = query.returned.iter().filter_map(|image| {
+                    volcengine_meters(image, layer_decomposition)
+                        .into_iter()
+                        .find(|meter| quote.rate(meter).is_some())
+                        .map(|meter| Charge::completion(meter, Quantity::Count(1)))
+                });
+                let inputs = quote.rate(&INPUT_IMAGE).is_some().then(|| {
+                    Charge::prompt(
+                        INPUT_IMAGE,
+                        Quantity::Count(
+                            query
+                                .billable_input_images
+                                .saturating_sub(facts.free_input_images),
+                        ),
+                    )
+                });
+                return Billed::Summed(outputs.chain(inputs).collect());
             }
             Rule::ReturnedAndInputImages if !lists_output => return Billed::NextCandidate,
             Rule::ReturnedAndInputImages => {
@@ -189,6 +310,9 @@ mod tests {
             returned_images: 0,
             billable_input_images: 0,
             tokens: None,
+            ratio: None,
+            requested_size: None,
+            returned: Vec::new(),
         }
     }
 
@@ -203,6 +327,9 @@ mod tests {
             returned_images,
             billable_input_images,
             tokens: None,
+            ratio: None,
+            requested_size: None,
+            returned: Vec::new(),
         }
     }
 

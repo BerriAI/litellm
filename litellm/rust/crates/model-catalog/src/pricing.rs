@@ -87,6 +87,15 @@ pub(crate) fn row_facts(fields: &Fields) -> RowFacts {
         max_output_tokens: count("max_output_tokens"),
         provider_entry: provider_entry(fields.get("provider_specific_entry")),
         declared: declared_price_keys(fields),
+        free_input_images: fields
+            .get("provider_specific_entry")
+            .and_then(|entry| {
+                entry
+                    .get("volcengine_image")?
+                    .get("free_input_images")?
+                    .as_u64()
+            })
+            .unwrap_or(0),
     }
 }
 

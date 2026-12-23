@@ -2709,6 +2709,687 @@
    "expected": {
     "total": 0.0
    }
+  },
+  {
+   "kind": "image",
+   "name": "runwayml_720p_ratio",
+   "row_key": "runwayml/gen4_image",
+   "row": {
+    "litellm_provider": "runwayml",
+    "mode": "image_generation",
+    "input_cost_per_image": 0.05,
+    "output_cost_per_image": 0.05,
+    "provider_specific_entry": {
+     "runwayml_image": {
+      "output_cost_per_image_720p": 0.05,
+      "output_cost_per_image_1080p": 0.08
+     }
+    },
+    "source": "https://docs.dev.runwayml.com/guides/pricing/",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "metadata": {
+     "comment": "5 credits per 720p image or 8 credits per 1080p image @ $0.01 per credit. provider_specific_entry.runwayml_image carries the rate for each resolution, and the base field stays at the 720p rate that released versions, which read only that field, already bill"
+    }
+   },
+   "provider": "runwayml",
+   "returned_images": 2,
+   "ratio": "1280:720",
+   "expected": {
+    "total": 0.1
+   }
+  },
+  {
+   "kind": "image",
+   "name": "runwayml_1080p_ratio",
+   "row_key": "runwayml/gen4_image",
+   "row": {
+    "litellm_provider": "runwayml",
+    "mode": "image_generation",
+    "input_cost_per_image": 0.05,
+    "output_cost_per_image": 0.05,
+    "provider_specific_entry": {
+     "runwayml_image": {
+      "output_cost_per_image_720p": 0.05,
+      "output_cost_per_image_1080p": 0.08
+     }
+    },
+    "source": "https://docs.dev.runwayml.com/guides/pricing/",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "metadata": {
+     "comment": "5 credits per 720p image or 8 credits per 1080p image @ $0.01 per credit. provider_specific_entry.runwayml_image carries the rate for each resolution, and the base field stays at the 720p rate that released versions, which read only that field, already bill"
+    }
+   },
+   "provider": "runwayml",
+   "returned_images": 2,
+   "ratio": "1920:1080",
+   "expected": {
+    "total": 0.16
+   }
+  },
+  {
+   "kind": "image",
+   "name": "runwayml_square_size",
+   "row_key": "runwayml/gen4_image",
+   "row": {
+    "litellm_provider": "runwayml",
+    "mode": "image_generation",
+    "input_cost_per_image": 0.05,
+    "output_cost_per_image": 0.05,
+    "provider_specific_entry": {
+     "runwayml_image": {
+      "output_cost_per_image_720p": 0.05,
+      "output_cost_per_image_1080p": 0.08
+     }
+    },
+    "source": "https://docs.dev.runwayml.com/guides/pricing/",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "metadata": {
+     "comment": "5 credits per 720p image or 8 credits per 1080p image @ $0.01 per credit. provider_specific_entry.runwayml_image carries the rate for each resolution, and the base field stays at the 720p rate that released versions, which read only that field, already bill"
+    }
+   },
+   "provider": "runwayml",
+   "returned_images": 3,
+   "size": "1024x1024",
+   "expected": {
+    "total": 0.24
+   }
+  },
+  {
+   "kind": "image",
+   "name": "runwayml_unknown_size",
+   "row_key": "runwayml/gen4_image",
+   "row": {
+    "litellm_provider": "runwayml",
+    "mode": "image_generation",
+    "input_cost_per_image": 0.05,
+    "output_cost_per_image": 0.05,
+    "provider_specific_entry": {
+     "runwayml_image": {
+      "output_cost_per_image_720p": 0.05,
+      "output_cost_per_image_1080p": 0.08
+     }
+    },
+    "source": "https://docs.dev.runwayml.com/guides/pricing/",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "metadata": {
+     "comment": "5 credits per 720p image or 8 credits per 1080p image @ $0.01 per credit. provider_specific_entry.runwayml_image carries the rate for each resolution, and the base field stays at the 720p rate that released versions, which read only that field, already bill"
+    }
+   },
+   "provider": "runwayml",
+   "returned_images": 3,
+   "size": "512x512",
+   "expected": {
+    "total": 0.24
+   }
+  },
+  {
+   "kind": "image",
+   "name": "runwayml_unreadable_ratio",
+   "row_key": "runwayml/gen4_image",
+   "row": {
+    "litellm_provider": "runwayml",
+    "mode": "image_generation",
+    "input_cost_per_image": 0.05,
+    "output_cost_per_image": 0.05,
+    "provider_specific_entry": {
+     "runwayml_image": {
+      "output_cost_per_image_720p": 0.05,
+      "output_cost_per_image_1080p": 0.08
+     }
+    },
+    "source": "https://docs.dev.runwayml.com/guides/pricing/",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "metadata": {
+     "comment": "5 credits per 720p image or 8 credits per 1080p image @ $0.01 per credit. provider_specific_entry.runwayml_image carries the rate for each resolution, and the base field stays at the 720p rate that released versions, which read only that field, already bill"
+    }
+   },
+   "provider": "runwayml",
+   "returned_images": 3,
+   "ratio": "wide",
+   "expected": {
+    "total": 0.15000000000000002
+   }
+  },
+  {
+   "kind": "image",
+   "name": "runwayml_no_ratio",
+   "row_key": "runwayml/gen4_image",
+   "row": {
+    "litellm_provider": "runwayml",
+    "mode": "image_generation",
+    "input_cost_per_image": 0.05,
+    "output_cost_per_image": 0.05,
+    "provider_specific_entry": {
+     "runwayml_image": {
+      "output_cost_per_image_720p": 0.05,
+      "output_cost_per_image_1080p": 0.08
+     }
+    },
+    "source": "https://docs.dev.runwayml.com/guides/pricing/",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "metadata": {
+     "comment": "5 credits per 720p image or 8 credits per 1080p image @ $0.01 per credit. provider_specific_entry.runwayml_image carries the rate for each resolution, and the base field stays at the 720p rate that released versions, which read only that field, already bill"
+    }
+   },
+   "provider": "runwayml",
+   "returned_images": 3,
+   "expected": {
+    "total": 0.15000000000000002
+   }
+  },
+  {
+   "kind": "image",
+   "name": "runwayml_row_without_tiers",
+   "row_key": "runwayml/seedream5_lite",
+   "row": {
+    "litellm_provider": "runwayml",
+    "metadata": {
+     "comment": "4 credits per image (any resolution) @ $0.01 per credit = $0.04 per image"
+    },
+    "mode": "image_generation",
+    "output_cost_per_image": 0.04,
+    "source": "https://docs.dev.runwayml.com/guides/pricing/",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ]
+   },
+   "provider": "runwayml",
+   "returned_images": 3,
+   "ratio": "1920:1080",
+   "expected": {
+    "total": 0.12
+   }
+  },
+  {
+   "kind": "image",
+   "name": "volcengine_1k_and_2k_images",
+   "row_key": "volcengine/doubao-seedream-5-0-pro-260628",
+   "row": {
+    "litellm_provider": "volcengine",
+    "mode": "image_generation",
+    "source": "https://www.volcengine.com/docs/82379/1544106",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ],
+    "output_cost_per_image": 0.085714286,
+    "output_cost_per_image_1K": 0.042857143,
+    "output_cost_per_image_2K": 0.085714286,
+    "input_cost_per_image": 0.002857143,
+    "provider_specific_entry": {
+     "volcengine_image": {
+      "layer_output_cost_per_image_1K": 0.021428571,
+      "layer_output_cost_per_image_2K": 0.042857143,
+      "free_input_images": 1
+     }
+    },
+    "metadata": {
+     "comment": "List 0.30 CNY per single-image output at P <= 2.61M pixels and 0.60 above, 0.15 and 0.30 for layer decomposition outputs, first input image free and 0.02 CNY per additional input image, converted at 7.0 CNY/USD (price page fetched 2026-11-24). Base field is the 2K single-image tier; provider_specific_entry.volcengine_image carries the layer rates and the free first input image."
+    }
+   },
+   "provider": "volcengine",
+   "returned": [
+    {
+     "size": "1024x1024"
+    },
+    {
+     "size": "2048x2048"
+    },
+    {
+     "size": "1600x1600"
+    }
+   ],
+   "expected": {
+    "total": 0.171428572
+   }
+  },
+  {
+   "kind": "image",
+   "name": "volcengine_4k_falls_back_to_2k",
+   "row_key": "volcengine/doubao-seedream-5-0-pro-260628",
+   "row": {
+    "litellm_provider": "volcengine",
+    "mode": "image_generation",
+    "source": "https://www.volcengine.com/docs/82379/1544106",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ],
+    "output_cost_per_image": 0.085714286,
+    "output_cost_per_image_1K": 0.042857143,
+    "output_cost_per_image_2K": 0.085714286,
+    "input_cost_per_image": 0.002857143,
+    "provider_specific_entry": {
+     "volcengine_image": {
+      "layer_output_cost_per_image_1K": 0.021428571,
+      "layer_output_cost_per_image_2K": 0.042857143,
+      "free_input_images": 1
+     }
+    },
+    "metadata": {
+     "comment": "List 0.30 CNY per single-image output at P <= 2.61M pixels and 0.60 above, 0.15 and 0.30 for layer decomposition outputs, first input image free and 0.02 CNY per additional input image, converted at 7.0 CNY/USD (price page fetched 2026-11-24). Base field is the 2K single-image tier; provider_specific_entry.volcengine_image carries the layer rates and the free first input image."
+    }
+   },
+   "provider": "volcengine",
+   "returned": [
+    {
+     "size": "4096x4096"
+    }
+   ],
+   "expected": {
+    "total": 0.085714286
+   }
+  },
+  {
+   "kind": "image",
+   "name": "volcengine_4k_entry_price",
+   "row_key": "volcengine/dola-seedream-5-5-261028",
+   "row": {
+    "litellm_provider": "volcengine",
+    "mode": "image_generation",
+    "source": "https://docs.byteplus.com/en/docs/ModelArk/1544106",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ],
+    "output_cost_per_image": 0.035,
+    "output_cost_per_image_1K": 0.02,
+    "output_cost_per_image_2K": 0.035,
+    "input_cost_per_image": 0.008,
+    "provider_specific_entry": {
+     "volcengine_image": {
+      "output_cost_per_image_4K": 0.079
+     }
+    },
+    "metadata": {
+     "comment": "BytePlus ModelArk list price in USD (price page fetched 2026-12-16): $0.008 per input image and $0.020 per output image at P <= 1536^2 x 1.05^2 (2,601,123.84) pixels, $0.035 up to 2048^2 x 1.05^2 (4,624,220.16), and $0.079 above that up to 2880^2. Base field is the 2K tier. Layer decomposition outputs bill at the same per-image rate."
+    }
+   },
+   "provider": "volcengine",
+   "returned": [
+    {
+     "size": "4096x4096"
+    },
+    {
+     "size": "1024x1024"
+    }
+   ],
+   "expected": {
+    "total": 0.099
+   }
+  },
+  {
+   "kind": "image",
+   "name": "volcengine_no_size",
+   "row_key": "volcengine/doubao-seedream-5-0-pro-260628",
+   "row": {
+    "litellm_provider": "volcengine",
+    "mode": "image_generation",
+    "source": "https://www.volcengine.com/docs/82379/1544106",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ],
+    "output_cost_per_image": 0.085714286,
+    "output_cost_per_image_1K": 0.042857143,
+    "output_cost_per_image_2K": 0.085714286,
+    "input_cost_per_image": 0.002857143,
+    "provider_specific_entry": {
+     "volcengine_image": {
+      "layer_output_cost_per_image_1K": 0.021428571,
+      "layer_output_cost_per_image_2K": 0.042857143,
+      "free_input_images": 1
+     }
+    },
+    "metadata": {
+     "comment": "List 0.30 CNY per single-image output at P <= 2.61M pixels and 0.60 above, 0.15 and 0.30 for layer decomposition outputs, first input image free and 0.02 CNY per additional input image, converted at 7.0 CNY/USD (price page fetched 2026-11-24). Base field is the 2K single-image tier; provider_specific_entry.volcengine_image carries the layer rates and the free first input image."
+    }
+   },
+   "provider": "volcengine",
+   "returned": [
+    {},
+    {
+     "size": "big"
+    }
+   ],
+   "expected": {
+    "total": 0.171428572
+   }
+  },
+  {
+   "kind": "image",
+   "name": "volcengine_layers",
+   "row_key": "volcengine/doubao-seedream-5-0-pro-260628",
+   "row": {
+    "litellm_provider": "volcengine",
+    "mode": "image_generation",
+    "source": "https://www.volcengine.com/docs/82379/1544106",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ],
+    "output_cost_per_image": 0.085714286,
+    "output_cost_per_image_1K": 0.042857143,
+    "output_cost_per_image_2K": 0.085714286,
+    "input_cost_per_image": 0.002857143,
+    "provider_specific_entry": {
+     "volcengine_image": {
+      "layer_output_cost_per_image_1K": 0.021428571,
+      "layer_output_cost_per_image_2K": 0.042857143,
+      "free_input_images": 1
+     }
+    },
+    "metadata": {
+     "comment": "List 0.30 CNY per single-image output at P <= 2.61M pixels and 0.60 above, 0.15 and 0.30 for layer decomposition outputs, first input image free and 0.02 CNY per additional input image, converted at 7.0 CNY/USD (price page fetched 2026-11-24). Base field is the 2K single-image tier; provider_specific_entry.volcengine_image carries the layer rates and the free first input image."
+    }
+   },
+   "provider": "volcengine",
+   "returned": [
+    {
+     "size": "1024x1024"
+    },
+    {
+     "size": "1024x1024",
+     "layer": true
+    },
+    {
+     "size": "2048x2048",
+     "layer": true
+    }
+   ],
+   "expected": {
+    "total": 0.085714285
+   }
+  },
+  {
+   "kind": "image",
+   "name": "volcengine_layers_without_layer_prices",
+   "row_key": "volcengine/dola-seedream-5-5-261028",
+   "row": {
+    "litellm_provider": "volcengine",
+    "mode": "image_generation",
+    "source": "https://docs.byteplus.com/en/docs/ModelArk/1544106",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ],
+    "output_cost_per_image": 0.035,
+    "output_cost_per_image_1K": 0.02,
+    "output_cost_per_image_2K": 0.035,
+    "input_cost_per_image": 0.008,
+    "provider_specific_entry": {
+     "volcengine_image": {
+      "output_cost_per_image_4K": 0.079
+     }
+    },
+    "metadata": {
+     "comment": "BytePlus ModelArk list price in USD (price page fetched 2026-12-16): $0.008 per input image and $0.020 per output image at P <= 1536^2 x 1.05^2 (2,601,123.84) pixels, $0.035 up to 2048^2 x 1.05^2 (4,624,220.16), and $0.079 above that up to 2880^2. Base field is the 2K tier. Layer decomposition outputs bill at the same per-image rate."
+    }
+   },
+   "provider": "volcengine",
+   "returned": [
+    {
+     "size": "1024x1024"
+    },
+    {
+     "size": "1024x1024",
+     "layer": true
+    }
+   ],
+   "expected": {
+    "total": 0.04
+   }
+  },
+  {
+   "kind": "image",
+   "name": "volcengine_input_images_beyond_the_free_one",
+   "row_key": "volcengine/doubao-seedream-5-0-pro-260628",
+   "row": {
+    "litellm_provider": "volcengine",
+    "mode": "image_generation",
+    "source": "https://www.volcengine.com/docs/82379/1544106",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ],
+    "output_cost_per_image": 0.085714286,
+    "output_cost_per_image_1K": 0.042857143,
+    "output_cost_per_image_2K": 0.085714286,
+    "input_cost_per_image": 0.002857143,
+    "provider_specific_entry": {
+     "volcengine_image": {
+      "layer_output_cost_per_image_1K": 0.021428571,
+      "layer_output_cost_per_image_2K": 0.042857143,
+      "free_input_images": 1
+     }
+    },
+    "metadata": {
+     "comment": "List 0.30 CNY per single-image output at P <= 2.61M pixels and 0.60 above, 0.15 and 0.30 for layer decomposition outputs, first input image free and 0.02 CNY per additional input image, converted at 7.0 CNY/USD (price page fetched 2026-11-24). Base field is the 2K single-image tier; provider_specific_entry.volcengine_image carries the layer rates and the free first input image."
+    }
+   },
+   "provider": "volcengine",
+   "returned": [
+    {
+     "size": "1024x1024"
+    }
+   ],
+   "billable_input_images": 4,
+   "expected": {
+    "total": 0.051428572
+   }
+  },
+  {
+   "kind": "image",
+   "name": "volcengine_only_the_free_input_image",
+   "row_key": "volcengine/doubao-seedream-5-0-pro-260628",
+   "row": {
+    "litellm_provider": "volcengine",
+    "mode": "image_generation",
+    "source": "https://www.volcengine.com/docs/82379/1544106",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ],
+    "output_cost_per_image": 0.085714286,
+    "output_cost_per_image_1K": 0.042857143,
+    "output_cost_per_image_2K": 0.085714286,
+    "input_cost_per_image": 0.002857143,
+    "provider_specific_entry": {
+     "volcengine_image": {
+      "layer_output_cost_per_image_1K": 0.021428571,
+      "layer_output_cost_per_image_2K": 0.042857143,
+      "free_input_images": 1
+     }
+    },
+    "metadata": {
+     "comment": "List 0.30 CNY per single-image output at P <= 2.61M pixels and 0.60 above, 0.15 and 0.30 for layer decomposition outputs, first input image free and 0.02 CNY per additional input image, converted at 7.0 CNY/USD (price page fetched 2026-11-24). Base field is the 2K single-image tier; provider_specific_entry.volcengine_image carries the layer rates and the free first input image."
+    }
+   },
+   "provider": "volcengine",
+   "returned": [
+    {
+     "size": "1024x1024"
+    }
+   ],
+   "billable_input_images": 1,
+   "expected": {
+    "total": 0.042857143
+   }
+  },
+  {
+   "kind": "image",
+   "name": "volcengine_input_images_without_free_ones",
+   "row_key": "volcengine/dola-seedream-5-5-261028",
+   "row": {
+    "litellm_provider": "volcengine",
+    "mode": "image_generation",
+    "source": "https://docs.byteplus.com/en/docs/ModelArk/1544106",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ],
+    "output_cost_per_image": 0.035,
+    "output_cost_per_image_1K": 0.02,
+    "output_cost_per_image_2K": 0.035,
+    "input_cost_per_image": 0.008,
+    "provider_specific_entry": {
+     "volcengine_image": {
+      "output_cost_per_image_4K": 0.079
+     }
+    },
+    "metadata": {
+     "comment": "BytePlus ModelArk list price in USD (price page fetched 2026-12-16): $0.008 per input image and $0.020 per output image at P <= 1536^2 x 1.05^2 (2,601,123.84) pixels, $0.035 up to 2048^2 x 1.05^2 (4,624,220.16), and $0.079 above that up to 2880^2. Base field is the 2K tier. Layer decomposition outputs bill at the same per-image rate."
+    }
+   },
+   "provider": "volcengine",
+   "returned": [
+    {
+     "size": "1024x1024"
+    }
+   ],
+   "billable_input_images": 3,
+   "expected": {
+    "total": 0.044
+   }
+  },
+  {
+   "kind": "image",
+   "name": "volcengine_row_without_tiers",
+   "row_key": "volcengine/doubao-seedream-4-0-260415",
+   "row": {
+    "litellm_provider": "volcengine",
+    "mode": "image_generation",
+    "source": "https://www.volcengine.com/docs/82379/1544106",
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ],
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ],
+    "output_cost_per_image": 0.028571429,
+    "metadata": {
+     "comment": "List 0.20 CNY per output image with input images free, converted at 7.0 CNY/USD like the other volcengine entries (price page fetched 2026-11-24)."
+    }
+   },
+   "provider": "volcengine",
+   "returned": [
+    {
+     "size": "4096x4096"
+    },
+    {}
+   ],
+   "billable_input_images": 2,
+   "expected": {
+    "total": 0.057142858
+   }
   }
  ]
 }

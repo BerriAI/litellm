@@ -317,9 +317,53 @@ pub(crate) fn fixture_row(row: &serde_json::Value) -> TestRow {
                     },
                 )
             });
+    let image_tiers = fields.iter().filter_map(|(key, rate)| {
+        let size = crate::price::ImageSize::new(key.strip_prefix("output_cost_per_image_")?)?;
+        Some((
+            Meter::Output(OutputUnit::Image(Some(size))),
+            ServiceTier::Standard,
+            BASE,
+            rate.as_f64()?,
+        ))
+    });
+    let nested = |provider: &'static str| {
+        fields
+            .get("provider_specific_entry")
+            .and_then(|entry| entry.get(provider)?.as_object())
+            .into_iter()
+            .flatten()
+    };
+    let runwayml_tiers = nested("runwayml_image").filter_map(|(key, rate)| {
+        let tier = crate::price::Resolution::new(key.strip_prefix("output_cost_per_image_")?)?;
+        Some((
+            Meter::Output(OutputUnit::ImageAt(tier)),
+            ServiceTier::Standard,
+            BASE,
+            rate.as_f64()?,
+        ))
+    });
+    let volcengine_tiers = nested("volcengine_image").filter_map(|(key, rate)| {
+        let (layer, size) = match key.strip_prefix("layer_output_cost_per_image_") {
+            Some(size) => (true, size),
+            None => (false, key.strip_prefix("output_cost_per_image_")?),
+        };
+        let size = crate::price::ImageSize::new(size)?;
+        Some((
+            Meter::Output(OutputUnit::EntryImage { size, layer }),
+            ServiceTier::Standard,
+            BASE,
+            rate.as_f64()?,
+        ))
+    });
+    let free_input_images = nested("volcengine_image")
+        .find_map(|(key, count)| (key == "free_input_images").then(|| count.as_u64())?)
+        .unwrap_or(0);
     let listed: Vec<(Meter, ServiceTier, Band, f64)> = listed
         .into_iter()
         .chain(clips)
+        .chain(image_tiers)
+        .chain(runwayml_tiers)
+        .chain(volcengine_tiers)
         .chain(written_tiers.into_iter().flatten().filter_map(result_tiers))
         .chain(guardrail_units)
         .collect();
@@ -402,6 +446,7 @@ pub(crate) fn fixture_row(row: &serde_json::Value) -> TestRow {
             },
             max_input_tokens: rate("max_input_tokens").map(|tokens| tokens as u64),
             max_output_tokens: rate("max_output_tokens").map(|tokens| tokens as u64),
+            free_input_images,
             ..RowFacts::default()
         },
     }

@@ -47,6 +47,14 @@ pub enum OutputUnit {
     ReasoningToken,
     Character,
     Image(Option<ImageSize>),
+    /// One image at a resolution tier, `provider_specific_entry.runwayml_image.output_cost_per_image_720p`
+    ImageAt(Resolution),
+    /// One image of a size tier listed under `provider_specific_entry.volcengine_image`, where `layer` is the
+    /// `layer_output_cost_per_image_<size>` price of a layer decomposition
+    EntryImage {
+        size: ImageSize,
+        layer: bool,
+    },
     Pixel,
     Second(Option<Resolution>),
     VideoSecond,

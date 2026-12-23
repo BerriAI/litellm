@@ -158,6 +158,17 @@ mod parity {
                 images: case["n"].as_u64(),
                 returned_images: case["returned_images"].as_u64().unwrap_or(0),
                 billable_input_images: case["billable_input_images"].as_u64().unwrap_or(0),
+                ratio: case["ratio"].as_str().map(Into::into),
+                requested_size: case["size"].as_str().map(Into::into),
+                returned: case["returned"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|image| crate::image::ReturnedImage {
+                        size: image["size"].as_str().map(Into::into),
+                        layer: image["layer"] == true,
+                    })
+                    .collect(),
                 tokens: case.get("usage").map(|usage| {
                     let tokens = |key: &str| usage[key].as_u64().unwrap_or(0);
                     crate::image::ImageTokens {
@@ -455,6 +466,35 @@ mod parity {
         "image",
         "tencent_zero_usage_bills_each_image"
     )]
+    #[case::image_runwayml_720p_ratio("image", "runwayml_720p_ratio")]
+    #[case::image_runwayml_1080p_ratio("image", "runwayml_1080p_ratio")]
+    #[case::image_runwayml_square_size("image", "runwayml_square_size")]
+    #[case::image_runwayml_unknown_size("image", "runwayml_unknown_size")]
+    #[case::image_runwayml_unreadable_ratio("image", "runwayml_unreadable_ratio")]
+    #[case::image_runwayml_no_ratio("image", "runwayml_no_ratio")]
+    #[case::image_runwayml_row_without_tiers("image", "runwayml_row_without_tiers")]
+    #[case::image_volcengine_1k_and_2k_images("image", "volcengine_1k_and_2k_images")]
+    #[case::image_volcengine_4k_falls_back_to_2k("image", "volcengine_4k_falls_back_to_2k")]
+    #[case::image_volcengine_4k_entry_price("image", "volcengine_4k_entry_price")]
+    #[case::image_volcengine_no_size("image", "volcengine_no_size")]
+    #[case::image_volcengine_layers("image", "volcengine_layers")]
+    #[case::image_volcengine_layers_without_layer_prices(
+        "image",
+        "volcengine_layers_without_layer_prices"
+    )]
+    #[case::image_volcengine_input_images_beyond_the_free_one(
+        "image",
+        "volcengine_input_images_beyond_the_free_one"
+    )]
+    #[case::image_volcengine_only_the_free_input_image(
+        "image",
+        "volcengine_only_the_free_input_image"
+    )]
+    #[case::image_volcengine_input_images_without_free_ones(
+        "image",
+        "volcengine_input_images_without_free_ones"
+    )]
+    #[case::image_volcengine_row_without_tiers("image", "volcengine_row_without_tiers")]
     #[case::session_closed_live_voice_session("session", "closed_live_voice_session")]
     #[case::session_reported_seconds_of_an_open_session(
         "session",

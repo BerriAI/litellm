@@ -71,6 +71,8 @@ pub struct RowFacts {
     /// How Python's `float()` read `provider_specific_entry` for the speed and geo uplifts
     pub provider_entry: ProviderEntry,
     pub declared: Declared,
+    /// `provider_specific_entry.volcengine_image.free_input_images`, the input images a call is not billed for
+    pub free_input_images: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

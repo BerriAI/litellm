@@ -12,7 +12,7 @@ use crate::priced::{Line, Quantity, Side};
 use crate::query::{AdjustmentPolicy, Basis, Candidate, Header, Kind, PriceSource};
 use crate::quote::{Quote, Rate};
 use crate::receipt::{Breakdown, PriceOutcome, Receipt, Unpriced};
-use crate::row::{LoweredRow, RowRef, RowSource};
+use crate::row::{LoweredRow, RowFacts, RowRef, RowSource};
 
 /// One meter the call used, how much of it, and which half of Python's `(prompt, completion)` pair it bills on
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +84,16 @@ pub(crate) fn price<S: RowSource>(
     kind: Kind,
     bill: impl Fn(&Prices, &Quote<'_>) -> Billed,
 ) -> PriceOutcome {
+    price_row(source, header, kind, |_, prices, quote| bill(prices, quote))
+}
+
+/// `price` for a rule that also reads the row's facts
+pub(crate) fn price_row<S: RowSource>(
+    source: &S,
+    header: &Header,
+    kind: Kind,
+    bill: impl Fn(&RowFacts, &Prices, &Quote<'_>) -> Billed,
+) -> PriceOutcome {
     if header.reported.is_some() {
         return Unpriced::NotPorted(kind).into();
     }
@@ -91,7 +101,7 @@ pub(crate) fn price<S: RowSource>(
         let call = call_of(&header.basis);
         let quote = row.prices().flat().quote(&call, 0);
         let prices = row.prices().flat();
-        match bill(prices, &quote) {
+        match bill(row.facts(), prices, &quote) {
             Billed::NextCandidate => None,
             Billed::NotPorted => Some(Unpriced::NotPorted(kind).into()),
             Billed::Charges(charges) => Some(

@@ -6,8 +6,8 @@ use litellm_cost::call::{CompletionWindow, InferenceGeo, Speed};
 use litellm_cost::money::{Multiplier, UnitPrice};
 use litellm_cost::price::{
     Adjustments, Band, BandEdge, Billing, CacheReadFallback, CacheReadMode, CacheTtl,
-    GuardrailUnit, InputUnit, Meter, OffPeak, OffPeakRates, OutputUnit, Price, Prices, Residency,
-    Resolution, SearchContextSize, TextUnit, TierScope, TokenKind, Uplift, WallClock,
+    GuardrailUnit, ImageSize, InputUnit, Meter, OffPeak, OffPeakRates, OutputUnit, Price, Prices,
+    Residency, Resolution, SearchContextSize, TextUnit, TierScope, TokenKind, Uplift, WallClock,
     WebSearchUnit, When,
 };
 use litellm_cost::schedule::{Schedule, Window};
@@ -187,7 +187,8 @@ fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, 
         .chain(tiered)
         .chain(search_context_prices(wire))
         .chain(guardrail_prices(wire))
-        .chain(video_clip_prices(wire));
+        .chain(video_clip_prices(wire))
+        .chain(provider_image_prices(wire));
     let rates = dedupe(sourced, &mut problems);
     let off_peak = wire
         .off_peak
@@ -650,6 +651,40 @@ fn video_clip_prices(wire: &EntryWire) -> impl Iterator<Item = Sourced> + '_ {
         })
 }
 
+/// The image prices `provider_specific_entry` nests under `runwayml_image` and `volcengine_image`, which only those
+/// providers' image calculators read. A key neither calculator can ask for is left out
+fn provider_image_prices(wire: &EntryWire) -> impl Iterator<Item = Sourced> + '_ {
+    let entry = wire.attributes.provider_specific_entry.iter().flatten();
+    entry
+        .filter_map(|(provider, prices)| Some((provider, prices.as_object()?)))
+        .flat_map(|(provider, prices)| prices.iter().map(move |(key, rate)| (provider, key, rate)))
+        .filter_map(|(provider, key, rate)| {
+            let unit = match provider.as_str() {
+                "runwayml_image" => OutputUnit::ImageAt(Resolution::new(
+                    key.strip_prefix("output_cost_per_image_")?,
+                )?),
+                "volcengine_image" => {
+                    let (layer, size) = match key.strip_prefix("layer_output_cost_per_image_") {
+                        Some(size) => (true, size),
+                        None => (false, key.strip_prefix("output_cost_per_image_")?),
+                    };
+                    OutputUnit::EntryImage {
+                        size: ImageSize::new(size)?,
+                        layer,
+                    }
+                }
+                _ => return None,
+            };
+            let parent = pointer_child(&pointer_for_key("provider_specific_entry"), provider);
+            Some(Sourced {
+                price: Price::online(Meter::Output(unit), When::default()),
+                rate: UnitPrice::new(rate.as_f64()?)?,
+                source: format!("provider_specific_entry.{provider}.{key}"),
+                path: pointer_child(&parent, key),
+            })
+        })
+}
+
 fn off_peak(block: &OffPeakBlock, runtime: bool, problems: &mut Vec<Error>) -> Option<OffPeak> {
     let rates = off_peak_rates(&block.prices, problems);
     let reasoning_by_tier = match &block.registered_reasoning_by_tier {
@@ -830,6 +865,26 @@ mod tests {
         json!({"output_cost_per_video_clip": {"5s": {"720p": 1e-6}}}),
         online(
             Meter::Output(OutputUnit::VideoClip { seconds: 5, resolution: Resolution::new("720p").unwrap() }),
+            ServiceTier::Standard,
+            Band::Base
+        )
+    )]
+    #[case::runwayml_image_tier(
+        json!({"provider_specific_entry": {"runwayml_image": {"output_cost_per_image_720p": 1e-6}}}),
+        online(Meter::Output(OutputUnit::ImageAt(Resolution::new("720p").unwrap())), ServiceTier::Standard, Band::Base)
+    )]
+    #[case::volcengine_image_tier(
+        json!({"provider_specific_entry": {"volcengine_image": {"output_cost_per_image_4K": 1e-6}}}),
+        online(
+            Meter::Output(OutputUnit::EntryImage { size: ImageSize::new("4K").unwrap(), layer: false }),
+            ServiceTier::Standard,
+            Band::Base
+        )
+    )]
+    #[case::volcengine_layer_image_tier(
+        json!({"provider_specific_entry": {"volcengine_image": {"layer_output_cost_per_image_1K": 1e-6}}}),
+        online(
+            Meter::Output(OutputUnit::EntryImage { size: ImageSize::new("1K").unwrap(), layer: true }),
             ServiceTier::Standard,
             Band::Base
         )
