@@ -83,7 +83,11 @@ export const editableGroups = (managesEverything: boolean, permissions: Permissi
         ),
       );
 
-export const mcpPageAccess = (role: string | null, permissions: Permissions, isViewOnly = false) => {
+export const mcpPageAccess = (
+  role: string | null,
+  permissions: Permissions,
+  { isViewOnly = false, rolesEnabled = false } = {},
+) => {
   const sessionRole = role ?? "";
   const userRole = isViewOnly && isProxyAdminRole(sessionRole) ? "Admin Viewer" : sessionRole;
   const isAdmin = isAdminRole(userRole);
@@ -93,7 +97,7 @@ export const mcpPageAccess = (role: string | null, permissions: Permissions, isV
     isFullAdmin,
     canViewLiveConnections: isProxyAdminTierRole(userRole),
     canReadServers: isAdmin || hasPermission(permissions, "mcp.server.read"),
-    canAddServer: isFullAdmin || hasPermission(permissions, "mcp.server.create"),
+    canAddServer: rolesEnabled ? isFullAdmin || hasPermission(permissions, "mcp.server.create") : isAdmin,
     canReadSubmissions: isAdmin || hasPermission(permissions, "mcp.submission.read"),
     canDecideSubmissions: isFullAdmin || hasPermission(permissions, "mcp.submission.decide"),
     canWriteToolsets: isProxyAdminRole(userRole) || hasPermission(permissions, "mcp.toolset.write"),

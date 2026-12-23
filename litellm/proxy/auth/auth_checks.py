@@ -3773,6 +3773,13 @@ class TeamNotFoundError(HTTPException):
         super().__init__(status_code=404, detail=detail)
 
 
+class ObjectPermissionNotFoundError(HTTPException):
+    """The object permission row is provably absent, as opposed to merely unreadable."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=403, detail="Referenced object permission does not exist")
+
+
 class AccessGroupNotFoundError(HTTPException):
     """The access group row is provably absent, as opposed to merely unreadable. ``get_access_object``
     reports every failure as a 404, so a group that was never created and a database that would not
@@ -4791,7 +4798,7 @@ async def get_object_permission(
 
         if _perm_obj is None:
             if use_writer:
-                raise HTTPException(status_code=403, detail="Referenced object permission does not exist")
+                raise ObjectPermissionNotFoundError()
             return None
         payload: Final = _dump_keeping_grant_read(_perm_obj)
         ttl: Final = get_management_object_ttl(user_api_key_cache)

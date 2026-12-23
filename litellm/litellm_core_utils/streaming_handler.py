@@ -124,6 +124,28 @@ def _has_no_parts(chunk: object) -> bool:
     return isinstance(parts, Sized) and len(parts) == 0
 
 
+_TOKEN_DELTA_FIELDS: Final = (
+    "content",
+    "tool_calls",
+    "function_call",
+    "audio",
+    "images",
+    "thinking_blocks",
+    "reasoning_items",
+)
+
+
+def _carries_no_token(chunk: ModelResponseStream) -> bool:
+    return bool(chunk.choices) and all(
+        choice.finish_reason is None and not any(getattr(choice.delta, field, None) for field in _TOKEN_DELTA_FIELDS)
+        for choice in chunk.choices
+    )
+
+
+def _has_only_empty_reasoning(chunk: ModelResponseStream) -> bool:
+    return all(getattr(choice.delta, "reasoning_content", None) == "" for choice in chunk.choices)
+
+
 async def _read_upstream_chunk(iterator: AsyncIterator[object]) -> object:
     try:
         return await iterator.__anext__()
@@ -248,6 +270,7 @@ def _keep_single_upstream_choice_extras(
 
 
 _NO_UPSTREAM_CHOICE_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+_PROVIDER_SPECIFIC_FIELDS: Final = TypeAdapter(dict[str, object])
 _CLOSING_CHOICE_INDEX: Final = 0
 _CLOSING_ONLY_FINISH_FIELDS: Final = frozenset(STREAM_FINISH_CHOICE_FIELDS) - frozenset(VLLM_FINISH_CHOICE_FIELDS)
 _NO_CHOICE_FIELDS_BY_INDEX: Final[Mapping[int, Mapping[str, object]]] = MappingProxyType({})
@@ -399,6 +422,16 @@ def _non_null_upstream_choice_fields(upstream_chunk: object, fields: Sequence[st
     return MappingProxyType(
         {field: upstream_extras[field] for field in fields if upstream_extras.get(field) is not None}
     )
+
+
+def _provider_specific_fields_sent(choice: StreamingChoices) -> Mapping[str, object] | None:
+    sent: Final[object] = getattr(choice, "provider_specific_fields", None)
+    if not sent:
+        return {}
+    try:
+        return _PROVIDER_SPECIFIC_FIELDS.validate_python(sent)
+    except ValidationError:
+        return None
 
 
 def _apply_choice_fields(choice: StreamingChoices, fields: Mapping[str, object]) -> None:
@@ -727,6 +760,8 @@ class CustomStreamWrapper:
         self._usage_recorded_before_this_stream: object = logging_obj.model_call_details.get("combined_usage_object")
         self.completion_stream = completion_stream
         self.sent_first_chunk = False
+        self._first_token_time_recorded = False
+        self._merged_away_empty_reasoning = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
         self._attributes_before_first_choice: tuple[tuple[str, object], ...] = ()
@@ -1914,6 +1949,7 @@ class CustomStreamWrapper:
         if self.merge_reasoning_content_in_choices is not True:
             return
         delta: Final = model_response.choices[0].delta
+        self._merged_away_empty_reasoning = _has_only_empty_reasoning(model_response)
         reasoning_content: Final = getattr(delta, "reasoning_content", None) or ""
         content: Final = delta.content or ""
         ends_thinking: Final = bool(content or delta.tool_calls or delta.function_call)
@@ -1928,6 +1964,9 @@ class CustomStreamWrapper:
         self.sent_first_thinking_block = True
         self.sent_last_thinking_block = bool(closing)
         self._emitted_disqualifying_content = self._emitted_disqualifying_content or bool(reasoning_content)
+
+    def _is_empty_reasoning_keepalive(self, chunk: ModelResponseStream) -> bool:
+        return _carries_no_token(chunk) and (self._merged_away_empty_reasoning or _has_only_empty_reasoning(chunk))
 
     def _close_open_think_block(self) -> str | None:
         if not self.sent_first_thinking_block or self.sent_last_thinking_block:
@@ -2801,13 +2840,20 @@ class CustomStreamWrapper:
             or self.received_finish_reasons.get(model_response.choices[0].index)
             or self.intermittent_finish_reason
         )
+        sent_finish_reason: Final = _finish_reason or "stop"
+        mapped_finish_reason: Final = (
+            sent_finish_reason if self._is_registered_custom_provider() else map_finish_reason(sent_finish_reason)
+        )
         model_response.choices[0].finish_reason = self._normalize_tool_call_finish_reason(
-            _finish_reason or "stop"
-            if self._is_registered_custom_provider()
-            else map_finish_reason(_finish_reason or "stop"),
-            model_response.choices[0].index,
+            mapped_finish_reason, model_response.choices[0].index
         )
         self._apply_finish_choice_fields(model_response.choices[0])
+        sent_provider_fields: Final = _provider_specific_fields_sent(model_response.choices[0])
+        if sent_finish_reason != mapped_finish_reason and sent_provider_fields is not None:
+            _apply_choice_fields(
+                model_response.choices[0],
+                {"provider_specific_fields": {**sent_provider_fields, "native_finish_reason": sent_finish_reason}},
+            )
         close_tag: Final = self._close_open_think_block()
         if close_tag is not None:
             model_response.choices[0].delta.content = close_tag
@@ -3015,8 +3061,9 @@ class CustomStreamWrapper:
 
                     if response is None:
                         continue
-                    if self.logging_obj.completion_start_time is None:
+                    if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(response):
                         self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+                        self._first_token_time_recorded = True
                     ## LOGGING
                     if not litellm.disable_streaming_logging:
                         executor.submit(
@@ -3230,8 +3277,9 @@ class CustomStreamWrapper:
                     if processed_chunk is None:
                         continue
 
-                    if self.logging_obj.completion_start_time is None:
+                    if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(processed_chunk):
                         self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+                        self._first_token_time_recorded = True
 
                     if processed_chunk.choices:
                         choice = processed_chunk.choices[0]
