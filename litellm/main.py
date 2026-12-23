@@ -6333,7 +6333,9 @@ def embedding(
                 raise no_embedding_key_error
 
             if headers:
-                optional_params["extra_headers"] = with_canonical_authorization(custom_llm_provider, api_key, headers)
+                optional_params["extra_headers"] = (
+                    headers if api_key else with_canonical_authorization(custom_llm_provider, None, headers)
+                )
 
             requested_encoding_format: Final = (
                 encoding_format

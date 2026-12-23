@@ -17543,6 +17543,25 @@ def test_caller_authorization_header_replaces_the_openai_key_for_another_provide
     assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
 
 
+def test_lowercase_caller_authorization_header_still_replaces_the_own_key_of_a_json_provider(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("PUBLICAI_API_KEY", "publicai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model="publicai/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+        extra_headers={"authorization": "Bearer caller-value"},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
 def test_text_completion_keeps_sending_the_provider_key_next_to_a_lowercase_caller_authorization_header(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):

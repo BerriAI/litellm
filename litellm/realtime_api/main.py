@@ -81,6 +81,7 @@ from ..llms.openai.realtime.handler import (
 )
 from ..llms.openai.workload_identity import openai_static_api_key, resolve_openai_bearer_token_async
 from ..llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
+from ..llms.openai_like.json_loader import JSONProviderRegistry
 from ..llms.soniox.realtime.transformation import SonioxRealtimeOptions, soniox_realtime_health_check
 from ..llms.vertex_ai.audio_transcription.realtime_transformation import is_vertex_speech_to_text_model
 from ..llms.vertex_ai.common_utils import VertexAIError
@@ -357,9 +358,9 @@ async def _realtime_http_bearer_token(
 
 def _caller_extra_headers(custom_llm_provider: str, kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
     extra_headers: Final = as_str_mapping(kwargs.get("extra_headers"))
-    return (
-        None if extra_headers is None else with_canonical_authorization(custom_llm_provider, None, dict(extra_headers))
-    )
+    if extra_headers is None or not JSONProviderRegistry.exists(custom_llm_provider):
+        return extra_headers
+    return with_canonical_authorization(custom_llm_provider, None, dict(extra_headers))
 
 
 async def _get_realtime_http_extra_headers(
