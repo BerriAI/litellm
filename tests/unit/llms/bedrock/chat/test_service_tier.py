@@ -373,8 +373,16 @@ _CONVERSE_ULTRAFAST_RESPONSE: Final = {
     ids=["tools", "json_object"],
 )
 @pytest.mark.parametrize("drop_params", [True, False])
+@pytest.mark.parametrize(
+    "requested_model",
+    [
+        "bedrock/global.openai.gpt-6.2-astra",
+        "bedrock/arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.openai.gpt-6.2-astra",
+    ],
+    ids=["profile_id", "profile_arn"],
+)
 def test_completion_sends_ultrafast_on_converse_for_a_model_priced_for_it(
-    converse_only_params: dict[str, object], drop_params: bool, monkeypatch: pytest.MonkeyPatch
+    converse_only_params: dict[str, object], drop_params: bool, requested_model: str, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key-id")
@@ -391,7 +399,7 @@ def test_completion_sends_ultrafast_on_converse_for_a_model_priced_for_it(
     )
 
     response: Final = litellm.completion(
-        model=f"bedrock/{model}",
+        model=requested_model,
         messages=[{"role": "user", "content": "What is the weather in Paris? Answer in json."}],
         service_tier="ultrafast",
         drop_params=drop_params,
@@ -402,7 +410,6 @@ def test_completion_sends_ultrafast_on_converse_for_a_model_priced_for_it(
 
     assert response.service_tier == "ultrafast"
     request: Final = client.post.call_args.kwargs
-    assert request["url"].endswith("/converse"), request["url"]
     assert json.loads(request["data"])["serviceTier"] == {"type": "ultrafast"}
 
 

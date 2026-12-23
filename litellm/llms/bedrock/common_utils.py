@@ -1784,7 +1784,7 @@ def bedrock_service_tier_name(requested_tier: str) -> str:
 def bedrock_service_tiers_for_model(model: str) -> tuple[str, ...]:
     priced_ultrafast: Final = any(
         entry is not None and entry.get("input_cost_per_token_ultrafast") is not None
-        for entry in _bedrock_price_map_entries(model)
+        for entry in _bedrock_inference_profile_entries(model)
     )
     return (*BEDROCK_SERVICE_TIERS, "ultrafast") if priced_ultrafast else BEDROCK_SERVICE_TIERS
 
