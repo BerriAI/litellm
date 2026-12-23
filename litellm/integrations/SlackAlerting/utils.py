@@ -27,14 +27,20 @@ _WEBHOOK_LIST: Final = TypeAdapter(tuple[object, ...])
 
 def _resolved_webhook(alert_type: str, webhook: object) -> str:
     if not isinstance(webhook, str):
-        verbose_proxy_logger.error("Ignoring a %s Slack webhook that is not text", alert_type)
+        verbose_proxy_logger.error(
+            "Ignoring a %s Slack webhook in general_settings.alert_to_webhook_url that is not text", alert_type
+        )
         return ""
     if "os.environ/" not in webhook:
         return webhook
     env_value: Final = get_secret(secret_name=webhook)
     if isinstance(env_value, str):
         return env_value
-    verbose_proxy_logger.error("Ignoring the %s Slack webhook %s, which is not set", alert_type, webhook)
+    verbose_proxy_logger.error(
+        "Ignoring the %s Slack webhook %s in general_settings.alert_to_webhook_url, which is not set",
+        alert_type,
+        webhook,
+    )
     return ""
 
 
