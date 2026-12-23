@@ -2599,13 +2599,14 @@ class LiteLLMCompletionResponsesConfig:
             a text message, then reasoning, then the message with the tool calls.
             Every thinking block of such a turn is replayed, as the tool calls need.
             """
-            turn: Final = tuple(takewhile(lambda later: _role(later) == "assistant", messages[index + 1 :]))
-            return (
-                not _tool_calls(messages[index])
-                and bool(turn)
-                and _calls_only_client_tools(turn[-1])
-                and _thinking_blocks(turn[0]) is not None
+            following: Final = messages[index + 1] if index + 1 < len(messages) else None
+            if _tool_calls(messages[index]) or _role(following) != "assistant" or _thinking_blocks(following) is None:
+                return False
+            turn_end: Final = next(
+                (later for later in range(index + 1, len(messages)) if _role(messages[later]) != "assistant"),
+                len(messages),
             )
+            return _calls_only_client_tools(messages[turn_end - 1])
 
         for index, msg in enumerate(messages):
             if (
