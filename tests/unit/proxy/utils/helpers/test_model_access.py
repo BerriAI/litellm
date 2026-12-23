@@ -1131,6 +1131,35 @@ async def test_team_tag_lists_a_router_alias_of_a_team_model_only_to_its_own_tea
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", ["team1-openai/*", "model_name_team-1_wildcard"])
+async def test_team_tag_lists_no_router_alias_of_a_team_wildcard_model(model_name: str) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": "openai/*"},
+                "model_info": {
+                    "access_groups": ["my-tag"],
+                    "team_id": "team-1",
+                    **({} if model_name == "team1-openai/*" else {"team_public_model_name": "team1-openai/*"}),
+                },
+            }
+        ],
+        model_group_alias={"team1-wild-alias": "team1-openai/*"},
+    )
+
+    result: Final = await _models_listed_for_a_team_key_granted_my_tag(
+        router,
+        UserAPIKeyAuth(
+            api_key=hash_token("test-key"), user_id="user-1", team_id="team-1", models=[], team_models=["my-tag"]
+        ),
+    )
+
+    assert result
+    assert "team1-wild-alias" not in result
+
+
+@pytest.mark.asyncio
 async def test_a_router_alias_that_is_neither_a_name_nor_an_item_leaves_the_model_list_working() -> None:
     router: Final = Router(
         model_list=[{"model_name": "shared", "litellm_params": {"model": "openai/shared", "mock_response": "pong"}}],

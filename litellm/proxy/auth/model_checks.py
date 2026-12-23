@@ -301,7 +301,7 @@ def _alias_targets(registry: RouterRegistry, names: frozenset[str]) -> Mapping[s
         {
             alias: target
             for alias in registry.aliases()
-            if alias in names and (target := registry.resolve(alias, kind="alias")) is not None
+            if alias in names and (target := registry.resolve(alias, kind="alias")) is not None and "*" not in target
         }
     )
 
@@ -317,6 +317,7 @@ def _public_name_alias_targets(registry: RouterRegistry, public_names: AbstractS
             for alias, item in registry.aliases().items()
             if _is_listed_alias(item)
             and (target := registry.resolve(alias, kind="alias")) is not None
+            and "*" not in target
             and target in public_names
         }
     )
