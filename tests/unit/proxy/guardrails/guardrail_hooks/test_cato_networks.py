@@ -2411,6 +2411,36 @@ async def test_post_call_success_hook_redacts_responses_api_function_call_argume
 
 
 @pytest.mark.asyncio
+async def test_post_call_success_hook_redacts_responses_api_custom_tool_call_input() -> None:
+    guard: Final = _make_guardrail()
+    anonymize_response: Final = _make_response(
+        {
+            "analysis_result": {"policy_drill_down": {"PII": {}}},
+            "required_action": {"action_type": "anonymize_action", "policy_name": "PII"},
+            "redacted_chat": {
+                "all_redacted_messages": [
+                    {"role": "user", "content": "email my doctor"},
+                    {"role": "assistant", "content": "mail [NAME_1]"},
+                ]
+            },
+        }
+    )
+    call: Final = {"type": "custom_tool_call", "id": "ctc-1", "call_id": "call-1", "name": "exec", "input": "mail Brian"}
+    with patch(
+        "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post",
+        new_callable=AsyncMock,
+        return_value=anonymize_response,
+    ) as mock_post:
+        result: Final = await guard.async_post_call_success_hook(
+            data={"messages": [{"role": "user", "content": "email my doctor"}]},
+            response=_make_responses_api_response([call]),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+    assert mock_post.call_args.kwargs["json"]["messages"][-1] == {"role": "assistant", "content": "mail Brian"}
+    assert result.model_dump()["output"][0]["input"] == "mail [NAME_1]"
+
+
+@pytest.mark.asyncio
 async def test_post_call_success_hook_redacts_claude_hosted_web_fetch_url():
     from openai.types.responses import ResponseFunctionWebSearch
     from openai.types.responses.response_function_web_search import ActionOpenPage
