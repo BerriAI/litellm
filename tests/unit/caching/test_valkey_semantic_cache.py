@@ -3,6 +3,7 @@ import os
 import struct
 import sys
 from types import ModuleType, SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -333,10 +334,10 @@ async def test_async_set_and_get_roundtrip():
 
 
 def _serve_embeddings_from_router(monkeypatch, model_name: str) -> MagicMock:
-    router = route_entry_points_to_stubs(MagicMock())
+    router: Final = route_entry_points_to_stubs(MagicMock())
     router.get_configured_token_limits.return_value = (None, None)
     router.aembedding = AsyncMock(return_value={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
-    proxy_server = ModuleType("litellm.proxy.proxy_server")
+    proxy_server: Final = ModuleType("litellm.proxy.proxy_server")
     proxy_server.llm_router = router
     proxy_server.llm_model_list = [{"model_name": model_name}]
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy_server)
@@ -359,7 +360,7 @@ def _responses_request_kwargs() -> dict[str, object]:
 
 
 def _assert_charged_to_proxy_stamped_key(router: MagicMock) -> None:
-    md = router.aembedding.call_args.kwargs["metadata"]
+    md: Final = router.aembedding.call_args.kwargs["metadata"]
     assert md["user_api_key_hash"] == "hashed-key-a"
     assert md["user_api_key"] == "hashed-key-a"
     assert md["user_api_key_team_id"] == "team-a"
@@ -370,8 +371,8 @@ def _assert_charged_to_proxy_stamped_key(router: MagicMock) -> None:
 async def test_async_set_cache_charges_the_embedding_to_the_proxy_stamped_key(monkeypatch):
     async_client = AsyncMock()
     async_client.ft = _async_ft(0.05)
-    cache = _make_cache(async_client=async_client, embedding_model="sem-embed")
-    router = _serve_embeddings_from_router(monkeypatch, "sem-embed")
+    cache: Final = _make_cache(async_client=async_client, embedding_model="sem-embed")
+    router: Final = _serve_embeddings_from_router(monkeypatch, "sem-embed")
 
     await cache.async_set_cache(key="cache-key", value={"content": "Paris"}, **_responses_request_kwargs())
 
@@ -383,10 +384,10 @@ async def test_async_set_cache_charges_the_embedding_to_the_proxy_stamped_key(mo
 async def test_async_get_cache_charges_the_embedding_to_the_proxy_stamped_key(monkeypatch):
     async_client = AsyncMock()
     async_client.ft = _async_ft(0.05)
-    cache = _make_cache(async_client=async_client, embedding_model="sem-embed")
-    router = _serve_embeddings_from_router(monkeypatch, "sem-embed")
+    cache: Final = _make_cache(async_client=async_client, embedding_model="sem-embed")
+    router: Final = _serve_embeddings_from_router(monkeypatch, "sem-embed")
 
-    result = await cache.async_get_cache(key="cache-key", **_responses_request_kwargs())
+    result: Final = await cache.async_get_cache(key="cache-key", **_responses_request_kwargs())
 
     assert result == {"content": "Paris"}
     _assert_charged_to_proxy_stamped_key(router)

@@ -978,7 +978,7 @@ async def _log_semantic_cache_embedding(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "failure"])
 async def test_a_semantic_cache_embedding_inside_a_request_keeps_that_requests_parallel_slot(outcome: str):
-    api_key: Final = hash_token("sk-semantic-cache-embedding")
+    api_key: Final = hash_token("test-key-semantic-cache-embedding")
     handler: Final = PROXY_MaxParallelRequestsHandler(
         internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
     )
@@ -1024,7 +1024,7 @@ async def test_a_request_whose_metadata_names_the_cache_embedding_flag_still_cou
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "failure"])
 async def test_a_semantic_cache_embedding_logged_in_an_uncounted_minute_takes_no_parallel_slot(outcome: str):
-    api_key: Final = hash_token("sk-semantic-cache-embedding-new-minute")
+    api_key: Final = hash_token("test-key-semantic-cache-embedding-new-minute")
     handler: Final = PROXY_MaxParallelRequestsHandler(
         internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
     )
@@ -1057,7 +1057,7 @@ class _SlowWriteCache(DualCache):
 
 @pytest.mark.asyncio
 async def test_a_slow_semantic_cache_embedding_log_does_not_take_back_a_slot_its_request_released():
-    api_key: Final = hash_token("sk-slow-embedding-log")
+    api_key: Final = hash_token("test-key-slow-embedding-log")
     cache: Final = _SlowWriteCache()
     handler: Final = PROXY_MaxParallelRequestsHandler(
         internal_usage_cache=InternalUsageCache(cache), clock=_frozen_clock

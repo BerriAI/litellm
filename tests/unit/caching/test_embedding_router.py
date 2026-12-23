@@ -43,7 +43,7 @@ HTTP_ROUTE_IDS: Final = [path for path, _ in HTTP_ROUTE_BODIES]
 
 
 def _proxy_request(path: str) -> MagicMock:
-    request = MagicMock(spec=Request)
+    request: Final = MagicMock(spec=Request)
     request.url = MagicMock()
     request.url.path = path
     request.url.__str__.return_value = f"http://localhost{path}"
@@ -119,8 +119,8 @@ def test_resolve_skips_entries_missing_model_name():
 
 
 def test_build_metadata_forwards_sdk_metadata_without_a_proxy_stamp():
-    metadata = {"user_api_key": "sk-x", "user_api_key_team_id": "team-1", "trace_id": "t-1"}
-    md = build_router_embedding_metadata({"model": "m", "metadata": metadata})
+    metadata: Final = {"user_api_key": "sk-x", "user_api_key_team_id": "team-1", "trace_id": "t-1"}
+    md: Final = build_router_embedding_metadata({"model": "m", "metadata": metadata})
     assert md == {
         "user_api_key": "sk-x",
         "user_api_key_team_id": "team-1",
@@ -136,7 +136,7 @@ def test_build_metadata_forwards_sdk_metadata_without_a_proxy_stamp():
 async def test_build_metadata_charges_the_authenticated_key_whatever_the_caller_metadata_says(
     path: str, body: Mapping[str, object]
 ):
-    request_kwargs = await _proxied_request_kwargs(
+    request_kwargs: Final = await _proxied_request_kwargs(
         path, {**body, "metadata": dict(FORGED_METADATA), "litellm_metadata": dict(FORGED_METADATA)}
     )
 
@@ -147,19 +147,19 @@ async def test_build_metadata_charges_the_authenticated_key_whatever_the_caller_
 async def test_build_metadata_charges_the_connection_key_on_a_responses_websocket_turn(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    connection_kwargs = await _proxied_request_kwargs("/v1/responses", {"model": "m", "input": "hi"})
-    aresponses = AsyncMock(side_effect=lambda **kwargs: _no_events())
+    connection_kwargs: Final = await _proxied_request_kwargs("/v1/responses", {"model": "m", "input": "hi"})
+    aresponses: Final = AsyncMock(side_effect=lambda **kwargs: _no_events())
     monkeypatch.setattr(litellm, "aresponses", aresponses)
-    websocket = MagicMock()
+    websocket: Final = MagicMock()
     websocket.send_text = AsyncMock()
     websocket.receive_text = AsyncMock(side_effect=ConnectionError("client left"))
-    frame = {
+    frame: Final = {
         "type": "response.create",
         "input": "hi",
         "metadata": dict(FORGED_METADATA),
         "litellm_metadata": dict(FORGED_METADATA),
     }
-    handler = ManagedResponsesWebSocketHandler(
+    handler: Final = ManagedResponsesWebSocketHandler(
         websocket=websocket,
         model="openai/gpt-5.4-mini",
         logging_obj=Logging(
@@ -178,15 +178,15 @@ async def test_build_metadata_charges_the_connection_key_on_a_responses_websocke
 
     assert await handler.run() is None
 
-    turn_kwargs = aresponses.await_args.kwargs
+    turn_kwargs: Final = aresponses.await_args.kwargs
     assert turn_kwargs["metadata"] == FORGED_METADATA
     _assert_charged_to_authenticated_key(build_router_embedding_metadata(turn_kwargs))
 
 
 @pytest.mark.asyncio
 async def test_build_metadata_ignores_an_unstamped_litellm_metadata_on_a_chat_request():
-    request_kwargs = await _proxied_request_kwargs(*HTTP_ROUTE_BODIES[0])
-    planted = {**request_kwargs, "litellm_metadata": dict(FORGED_METADATA)}
+    request_kwargs: Final = await _proxied_request_kwargs(*HTTP_ROUTE_BODIES[0])
+    planted: Final = {**request_kwargs, "litellm_metadata": dict(FORGED_METADATA)}
 
     _assert_charged_to_authenticated_key(build_router_embedding_metadata(planted))
 
@@ -194,24 +194,24 @@ async def test_build_metadata_ignores_an_unstamped_litellm_metadata_on_a_chat_re
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
 async def test_build_metadata_leaves_the_parent_call_reservations_to_the_parent(path: str, body: Mapping[str, object]):
-    reservation = {"reserved_cost": 1.0}
-    request_kwargs = await _proxied_request_kwargs(path, body, budget_reservation=dict(reservation))
-    stamped_bucket = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
+    reservation: Final = {"reserved_cost": 1.0}
+    request_kwargs: Final = await _proxied_request_kwargs(path, body, budget_reservation=dict(reservation))
+    stamped_bucket: Final = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
     request_kwargs[stamped_bucket] = {
         **request_kwargs[stamped_bucket],
         **{key: f"parent-{key}" for key in IO_TOKEN_RESERVATION_KEYS},
         SOCKET_TURN_TPM_RESERVATION_ID_KEY: "tpm-turn",
         SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY: "capacity-turn",
     }
-    before = copy.deepcopy(request_kwargs)
+    before: Final = copy.deepcopy(request_kwargs)
 
-    md = build_router_embedding_metadata(request_kwargs)
+    md: Final = build_router_embedding_metadata(request_kwargs)
 
     _assert_charged_to_authenticated_key(md)
     assert md["user_api_key_auth"].team_id == "team-a"
     assert budget_reservation_from_metadata(md) is None
     assert not md.keys() & IO_TOKEN_RESERVATION_KEYS
-    embedding_call = {"litellm_params": {"metadata": md}}
+    embedding_call: Final = {"litellm_params": {"metadata": md}}
     assert socket_turn_reservation_id(embedding_call, SOCKET_TURN_TPM_RESERVATION_ID_KEY) is None
     assert socket_turn_reservation_id(embedding_call, SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY) is None
     assert request_kwargs == before
@@ -221,9 +221,9 @@ async def test_build_metadata_leaves_the_parent_call_reservations_to_the_parent(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
 async def test_build_metadata_leaves_the_parent_deployment_to_the_parent(path: str, body: Mapping[str, object]):
-    request_kwargs = await _proxied_request_kwargs(path, body)
-    stamped_bucket = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
-    parent_deployment = {
+    request_kwargs: Final = await _proxied_request_kwargs(path, body)
+    stamped_bucket: Final = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
+    parent_deployment: Final = {
         "model_group": "chat-model",
         "deployment": "openai/chat-model",
         "model_info": {"id": "chat-deployment", "base_model": "chat-base-model"},
@@ -232,7 +232,7 @@ async def test_build_metadata_leaves_the_parent_deployment_to_the_parent(path: s
     }
     request_kwargs[stamped_bucket] = {**request_kwargs[stamped_bucket], **parent_deployment}
 
-    md = build_router_embedding_metadata(request_kwargs)
+    md: Final = build_router_embedding_metadata(request_kwargs)
 
     _assert_charged_to_authenticated_key(md)
     assert get_base_model_from_metadata({"litellm_params": {"metadata": md}}) is None
@@ -245,8 +245,8 @@ async def test_build_metadata_leaves_the_parent_deployment_to_the_parent(path: s
 async def test_build_metadata_gives_the_embedding_its_own_logging_records_in_the_parent_trace(
     path: str, body: Mapping[str, object]
 ):
-    stamped_bucket = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
-    parent_record_ids = {
+    stamped_bucket: Final = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
+    parent_record_ids: Final = {
         "generation_id": "parent-generation",
         "id": "parent-run",
         "run_id": "parent-run",
@@ -256,10 +256,10 @@ async def test_build_metadata_gives_the_embedding_its_own_logging_records_in_the
         "step_id": "parent-step",
         "gcs_log_id": "parent-log",
     }
-    trace_ids = {"trace_id": "shared-trace", "existing_trace_id": "shared-trace", "parent_observation_id": "root"}
-    request_kwargs = await _proxied_request_kwargs(path, {**body, stamped_bucket: {**parent_record_ids, **trace_ids}})
+    trace_ids: Final = {"trace_id": "shared-trace", "existing_trace_id": "shared-trace", "parent_observation_id": "root"}
+    request_kwargs: Final = await _proxied_request_kwargs(path, {**body, stamped_bucket: {**parent_record_ids, **trace_ids}})
 
-    md = build_router_embedding_metadata(request_kwargs)
+    md: Final = build_router_embedding_metadata(request_kwargs)
 
     _assert_charged_to_authenticated_key(md)
     assert not md.keys() & parent_record_ids.keys()
@@ -272,17 +272,17 @@ async def test_build_metadata_gives_the_embedding_its_own_logging_records_in_the
 async def test_build_metadata_gives_langsmith_an_embedding_run_its_batch_ingest_accepts(
     path: str, body: Mapping[str, object]
 ):
-    stamped_bucket = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
-    distributed_trace = {
+    stamped_bucket: Final = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
+    distributed_trace: Final = {
         "run_id": "child-run",
         "parent_run_id": "root-run",
         "trace_id": "root-run",
         "dotted_order": "20261222T000000000000Zroot-run.20261222T000001000000Zchild-run",
     }
-    request_kwargs = await _proxied_request_kwargs(path, {**body, stamped_bucket: distributed_trace})
-    logger = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
+    request_kwargs: Final = await _proxied_request_kwargs(path, {**body, stamped_bucket: distributed_trace})
+    logger: Final = LangsmithLogger(langsmith_api_key="test-key", langsmith_project="test-project")
     try:
-        run = logger._prepare_log_data(
+        run: Final = logger._prepare_log_data(
             kwargs={
                 "litellm_params": {"metadata": dict(build_router_embedding_metadata(request_kwargs))},
                 "standard_logging_object": {
@@ -310,7 +310,7 @@ async def test_build_metadata_gives_langsmith_an_embedding_run_its_batch_ingest_
             logger._flush_task.cancel()
             await asyncio.gather(logger._flush_task, return_exceptions=True)
 
-    segments = run["dotted_order"].split(".")
+    segments: Final = run["dotted_order"].split(".")
     assert segments[-1].endswith(run["id"])
     assert run["id"] != "child-run"
     if run.get("parent_run_id") is None:
@@ -323,8 +323,8 @@ async def test_build_metadata_gives_langsmith_an_embedding_run_its_batch_ingest_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
 async def test_build_metadata_leaves_the_parent_guardrail_charge_to_the_parent(path: str, body: Mapping[str, object]):
-    request_kwargs = await _proxied_request_kwargs(path, body)
-    stamped_bucket = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
+    request_kwargs: Final = await _proxied_request_kwargs(path, body)
+    stamped_bucket: Final = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
     request_kwargs[stamped_bucket] = {
         **request_kwargs[stamped_bucket],
         "standard_logging_guardrail_information": [
@@ -335,7 +335,7 @@ async def test_build_metadata_leaves_the_parent_guardrail_charge_to_the_parent(p
     embedding_cost: Final = 1.4e-07
     now: Final = datetime.datetime.now()
 
-    payload = get_standard_logging_object_payload(
+    payload: Final = get_standard_logging_object_payload(
         kwargs={
             "litellm_call_id": "cache-embedding-call",
             "model": "text-embedding-3-small",

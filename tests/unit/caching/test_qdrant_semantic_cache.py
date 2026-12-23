@@ -1,10 +1,12 @@
 import sys
 import types
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from litellm.constants import SEMANTIC_CACHE_EMBEDDING_MARKER
+from tests.unit.caching.openai_embedding_double import EmbeddingCallMetadata
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
 
@@ -902,14 +904,14 @@ async def test_qdrant_async_set_cache_charges_the_embedding_to_the_proxy_stamped
     from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
     from litellm.proxy._types import UserAPIKeyAuth
 
-    cache = QdrantSemanticCache.__new__(QdrantSemanticCache)
+    cache: Final = QdrantSemanticCache.__new__(QdrantSemanticCache)
     cache.embedding_model = "sem-embed"
     cache.qdrant_api_base = "http://test.qdrant.local"
     cache.collection_name = "test_collection"
     cache.headers = {"Content-Type": "application/json", "api-key": "test_key"}
     cache.async_client = AsyncMock()
 
-    router = route_entry_points_to_stubs(MagicMock())
+    router: Final = route_entry_points_to_stubs(MagicMock())
     router.get_configured_token_limits.return_value = (None, None)
     router.aembedding = AsyncMock(return_value={"data": [{"embedding": [0.1, 0.2]}]})
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", _router_proxy_module(router, "sem-embed"))
@@ -927,7 +929,7 @@ async def test_qdrant_async_set_cache_charges_the_embedding_to_the_proxy_stamped
         },
     )
 
-    md = router.aembedding.call_args.kwargs["metadata"]
+    md: Final = router.aembedding.call_args.kwargs["metadata"]
     assert md["user_api_key_hash"] == "hashed-key-a"
     assert md["user_api_key"] == "hashed-key-a"
     assert md["user_api_key_team_id"] == "team-a"
@@ -937,11 +939,13 @@ async def test_qdrant_async_set_cache_charges_the_embedding_to_the_proxy_stamped
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_qdrant_set_cache_charges_a_direct_embedding_to_the_proxy_stamped_key(monkeypatch, use_async: bool):
+async def test_qdrant_set_cache_charges_a_direct_embedding_to_the_proxy_stamped_key(
+    monkeypatch, openai_embedding_calls: EmbeddingCallMetadata, use_async: bool
+):
     from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
     from litellm.proxy._types import UserAPIKeyAuth
 
-    cache = QdrantSemanticCache.__new__(QdrantSemanticCache)
+    cache: Final = QdrantSemanticCache.__new__(QdrantSemanticCache)
     cache.embedding_model = "text-embedding-3-small"
     cache.qdrant_api_base = "http://test.qdrant.local"
     cache.collection_name = "test_collection"
@@ -950,12 +954,11 @@ async def test_qdrant_set_cache_charges_a_direct_embedding_to_the_proxy_stamped_
     cache.sync_client.put.return_value = MagicMock(status_code=200)
     cache.async_client = AsyncMock()
 
-    fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
+    fake_proxy: Final = types.ModuleType("litellm.proxy.proxy_server")
     fake_proxy.llm_router = None
     fake_proxy.llm_model_list = None
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_proxy)
-    embedding = {"data": [{"embedding": [0.1, 0.1, 0.1]}]}
-    request_kwargs = {
+    request_kwargs: Final = {
         "key": "test_key",
         "value": {"content": "Paris"},
         "messages": [{"role": "user", "content": "What is the capital of France?"}],
@@ -968,16 +971,13 @@ async def test_qdrant_set_cache_charges_a_direct_embedding_to_the_proxy_stamped_
         },
     }
 
-    with (
-        patch("litellm.embedding", return_value=embedding) as direct_embed,
-        patch("litellm.aembedding", AsyncMock(return_value=embedding)) as direct_aembed,
-    ):
-        if use_async:
-            await cache.async_set_cache(**request_kwargs)
-        else:
-            cache.set_cache(**request_kwargs)
+    if use_async:
+        await cache.async_set_cache(**request_kwargs)
+    else:
+        cache.set_cache(**request_kwargs)
 
-    md = (direct_aembed if use_async else direct_embed).call_args.kwargs["metadata"]
+    assert len(openai_embedding_calls.calls) == 1
+    md: Final = openai_embedding_calls.calls[0]
     assert md["user_api_key"] == "hashed-key-a"
     assert md["user_api_key_team_id"] == "team-a"
     assert "hashed-key-b" not in md.values()

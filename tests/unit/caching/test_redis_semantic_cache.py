@@ -11,6 +11,7 @@ import pytest
 
 from litellm.constants import SEMANTIC_CACHE_EMBEDDING_MARKER, SEMANTIC_CACHE_POLICY_KEY
 from litellm.types.semantic_cache import SemanticCacheParams, SemanticCachePolicy
+from tests.unit.caching.openai_embedding_double import EmbeddingCallMetadata
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
 
@@ -1080,7 +1081,7 @@ def test_redis_get_embedding_routes_through_router(monkeypatch):
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_proxy)
 
     with patch("litellm.embedding") as direct_embed:
-        vec = cache._get_embedding("hello", {"metadata": {"user_api_key": "sk-x"}})
+        vec: Final = cache._get_embedding("hello", {"metadata": {"user_api_key": "sk-x"}})
 
     assert vec == [0.5, 0.6]
     router.embedding.assert_called_once()
@@ -1376,12 +1377,12 @@ async def test_redis_async_get_cache_charges_the_embedding_to_the_proxy_stamped_
     with _fake_redisvl_modules(MagicMock(), MagicMock()):
         from litellm.caching.redis_semantic_cache import RedisSemanticCache
 
-        cache = RedisSemanticCache(
+        cache: Final = RedisSemanticCache(
             redis_url="redis://localhost:6379", similarity_threshold=0.8, embedding_model="sem-embed"
         )
         cache.llmcache.acheck = AsyncMock(return_value=[])
 
-        router = route_entry_points_to_stubs(MagicMock())
+        router: Final = route_entry_points_to_stubs(MagicMock())
         router.get_configured_token_limits.return_value = (None, None)
         router.aembedding = AsyncMock(return_value={"data": [{"embedding": [0.1, 0.2]}]})
         _proxy_with_router(monkeypatch, router, "sem-embed")
@@ -1389,7 +1390,7 @@ async def test_redis_async_get_cache_charges_the_embedding_to_the_proxy_stamped_
         with patch.object(cache, "_get_cache_key_filter_expression", return_value="cache-key-filter"):
             assert await cache.async_get_cache(key="test_key", **request_kwargs) is None
 
-    md = router.aembedding.call_args.kwargs["metadata"]
+    md: Final = router.aembedding.call_args.kwargs["metadata"]
     assert md["user_api_key_hash"] == "hashed-key-a"
     assert md["user_api_key"] == "hashed-key-a"
     assert md["user_api_key_team_id"] == "team-a"
@@ -1411,15 +1412,16 @@ def _proxy_with_router(monkeypatch: pytest.MonkeyPatch, router: MagicMock, model
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_redis_get_cache_charges_a_direct_embedding_to_the_proxy_stamped_key(monkeypatch, use_async: bool):
+async def test_redis_get_cache_charges_a_direct_embedding_to_the_proxy_stamped_key(
+    monkeypatch, openai_embedding_calls: EmbeddingCallMetadata, use_async: bool
+):
     import types
 
-    fake_proxy = types.ModuleType("litellm.proxy.proxy_server")
+    fake_proxy: Final = types.ModuleType("litellm.proxy.proxy_server")
     fake_proxy.llm_router = None
     fake_proxy.llm_model_list = None
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_proxy)
-    embedding = {"data": [{"embedding": [0.1, 0.2]}]}
-    request_kwargs = {
+    request_kwargs: Final = {
         "messages": [{"role": "user", "content": "What is the capital of France?"}],
         "metadata": {"user_api_key": "hashed-key-b", "user_api_key_team_id": "team-b"},
         "litellm_metadata": _proxy_stamp(),
@@ -1428,25 +1430,22 @@ async def test_redis_get_cache_charges_a_direct_embedding_to_the_proxy_stamped_k
     with _fake_redisvl_modules(MagicMock(), MagicMock()):
         from litellm.caching.redis_semantic_cache import RedisSemanticCache
 
-        cache = RedisSemanticCache(
+        cache: Final = RedisSemanticCache(
             redis_url="redis://localhost:6379", similarity_threshold=0.8, embedding_model="text-embedding-3-small"
         )
         cache.llmcache.check = MagicMock(return_value=[])
         cache.llmcache.acheck = AsyncMock(return_value=[])
 
-        with (
-            patch("litellm.embedding", return_value=embedding) as direct_embed,
-            patch("litellm.aembedding", AsyncMock(return_value=embedding)) as direct_aembed,
-            patch.object(cache, "_get_cache_key_filter_expression", return_value="cache-key-filter"),
-        ):
-            result = (
+        with patch.object(cache, "_get_cache_key_filter_expression", return_value="cache-key-filter"):
+            result: Final = (
                 await cache.async_get_cache(key="test_key", **request_kwargs)
                 if use_async
                 else cache.get_cache(key="test_key", **request_kwargs)
             )
 
     assert result is None
-    md = (direct_aembed if use_async else direct_embed).call_args.kwargs["metadata"]
+    assert len(openai_embedding_calls.calls) == 1
+    md: Final = openai_embedding_calls.calls[0]
     assert md["user_api_key"] == "hashed-key-a"
     assert md["user_api_key_team_id"] == "team-a"
     assert "hashed-key-b" not in md.values()
