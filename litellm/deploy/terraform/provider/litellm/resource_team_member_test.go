@@ -169,6 +169,15 @@ func newTeamMemberBudgetServer(t *testing.T, alreadyMember, denyUpdate bool) (*h
 	isMember := alreadyMember
 	budgets := map[string]interface{}{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == endpointTeamInfo {
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"team_info": map[string]interface{}{"members_with_roles": []map[string]interface{}{{"user_id": "user-1", "role": "user"}}},
+				"team_memberships": []map[string]interface{}{
+					{"user_id": "user-1", "litellm_budget_table": map[string]interface{}{"max_budget": budgets["user-1"]}},
+				},
+			})
+			return
+		}
 		var payload map[string]interface{}
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Errorf("decoding %s payload: %v", r.URL.Path, err)
@@ -261,85 +270,6 @@ func TestTeamMemberCreateSetsConfiguredBudget(t *testing.T) {
 	}
 }
 
-func teamMemberUpdateData(t *testing.T, priorBudget, maxBudget *float64) *schema.ResourceData {
-	t.Helper()
-	res := resourceLiteLLMTeamMember()
-	base := map[string]interface{}{"team_id": "team-1", "user_id": "user-1", "user_email": "user@example.com", "role": "user"}
-	prior := schema.TestResourceDataRaw(t, res.Schema, base)
-	if priorBudget != nil {
-		prior.Set("max_budget_in_team", *priorBudget)
-	}
-	prior.SetId("team-1:user-1")
-	config := map[string]interface{}{"team_id": "team-1", "user_id": "user-1", "user_email": "renamed@example.com", "role": "user"}
-	rawBudget := cty.NullVal(cty.Number)
-	if maxBudget != nil {
-		config["max_budget_in_team"] = *maxBudget
-		rawBudget = cty.NumberFloatVal(*maxBudget)
-	}
-	diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(config), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	diff.RawConfig = cty.ObjectVal(map[string]cty.Value{"max_budget_in_team": rawBudget})
-	d, err := schema.InternalMap(res.Schema).Data(prior.State(), diff)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return d
-}
-
-func TestTeamMemberUpdateKeepsUnsetBudgetUnset(t *testing.T) {
-	two, five, zero := 2.0, 5.0, 0.0
-	for _, tc := range []struct {
-		name        string
-		priorBudget *float64
-		maxBudget   *float64
-		want        *float64
-	}{
-		{"budget never set", nil, nil, nil},
-		{"budget unchanged", &two, &two, &two},
-		{"budget changed", &two, &five, &five},
-		{"budget set to zero", &two, &zero, &zero},
-		{"budget removed", &two, nil, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			budgets := map[string]interface{}{}
-			if tc.priorBudget != nil {
-				budgets["user-1"] = *tc.priorBudget
-			}
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var payload map[string]interface{}
-				json.NewDecoder(r.Body).Decode(&payload)
-				if budget, sent := payload["max_budget_in_team"]; sent {
-					if budget == nil {
-						delete(budgets, "user-1")
-					} else {
-						budgets["user-1"] = budget
-					}
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.Write([]byte(`{}`))
-			}))
-			defer srv.Close()
-
-			if err := resourceLiteLLMTeamMemberUpdate(teamMemberUpdateData(t, tc.priorBudget, tc.maxBudget), NewClient(srv.URL, "test-key", true)); err != nil {
-				t.Fatalf("update failed: %v", err)
-			}
-
-			got, set := budgets["user-1"]
-			if tc.want == nil {
-				if set {
-					t.Fatalf("budget = %v, want none", got)
-				}
-				return
-			}
-			if !set || got != *tc.want {
-				t.Fatalf("budget = %v (set=%v), want %v", got, set, *tc.want)
-			}
-		})
-	}
-}
-
 func TestTeamMemberCreateLeavesNoStateWhenBudgetFails(t *testing.T) {
 	two := 2.0
 	srv, _ := newTeamMemberBudgetServer(t, true, true)
@@ -350,4 +280,349 @@ func TestTeamMemberCreateLeavesNoStateWhenBudgetFails(t *testing.T) {
 	if d.Id() != "" {
 		t.Fatalf("id %q is set, so Terraform taints the existing member and deletes it on the next apply", d.Id())
 	}
+}
+
+func newTeamInfoServer(t *testing.T, teamID string, status int, body string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != endpointTeamInfo || r.URL.Query().Get("team_id") != teamID {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		w.Write([]byte(body))
+	}))
+}
+
+func readTeamMember(t *testing.T, status int, body string) (*schema.ResourceData, error) {
+	t.Helper()
+	return readTeamMemberWithBudget(t, status, body, 25.0)
+}
+
+func readTeamMemberWithBudget(t *testing.T, status int, body string, budget float64) (*schema.ResourceData, error) {
+	t.Helper()
+	srv := newTeamInfoServer(t, "team 1", status, body)
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMTeamMember().Schema, map[string]interface{}{
+		"team_id":            "team 1",
+		"user_id":            "user-1",
+		"user_email":         "user@example.com",
+		"role":               "user",
+		"max_budget_in_team": budget,
+	})
+	d.SetId("team 1:user-1")
+	return d, resourceLiteLLMTeamMemberRead(d, NewClient(srv.URL, "test-key", true))
+}
+
+func TestTeamMemberReadRefreshesMemberFromTeamInfo(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		wantRole   string
+		wantEmail  string
+		wantBudget float64
+	}{
+		{
+			"role, email, and budget changed on the proxy",
+			`{"team_info":{"members_with_roles":[
+				{"user_id":"user-2","user_email":"user@example.com","role":"user"},
+				{"user_id":"user-1","user_email":"new@example.com","role":"admin"}
+			]},"team_memberships":[
+				{"user_id":"user-2","litellm_budget_table":{"max_budget":99}},
+				{"user_id":"user-1","litellm_budget_table":{"max_budget":7.5}}
+			]}`,
+			"admin", "new@example.com", 7.5,
+		},
+		{
+			"budget row removed and email not stored on the roster",
+			`{"team_info":{"members_with_roles":[{"user_id":"user-1","user_email":null,"role":"user"}]},
+			"team_memberships":[{"user_id":"user-1","litellm_budget_table":null}]}`,
+			"user", "user@example.com", 0,
+		},
+		{
+			"budget cleared on the budget row",
+			`{"team_info":{"members_with_roles":[{"user_id":"user-1","user_email":"user@example.com","role":"user"}]},
+			"team_memberships":[{"user_id":"user-1","litellm_budget_table":{"max_budget":null}}]}`,
+			"user", "user@example.com", 0,
+		},
+		{
+			"no membership row",
+			`{"team_info":{"members_with_roles":[{"user_id":"user-1","user_email":"user@example.com","role":"user"}]},"team_memberships":[]}`,
+			"user", "user@example.com", 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := readTeamMember(t, http.StatusOK, tc.body)
+			if err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			if d.Id() != "team 1:user-1" {
+				t.Fatalf("resource ID = %q, want the member kept in state", d.Id())
+			}
+			if got := d.Get("role"); got != tc.wantRole {
+				t.Errorf("role = %v, want %v", got, tc.wantRole)
+			}
+			if got := d.Get("user_email"); got != tc.wantEmail {
+				t.Errorf("user_email = %v, want %v", got, tc.wantEmail)
+			}
+			if got := d.Get("max_budget_in_team"); got != tc.wantBudget {
+				t.Errorf("max_budget_in_team = %v, want %v", got, tc.wantBudget)
+			}
+		})
+	}
+}
+
+func TestTeamMemberReadRemovesMissingMemberFromState(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"member removed from the team", http.StatusOK, `{"team_info":{"members_with_roles":[{"user_id":"user-2","user_email":"user@example.com","role":"user"}]},"team_memberships":[]}`},
+		{"team deleted", http.StatusNotFound, `{"detail":{"error":"Team not found, passed team id: team 1."}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := readTeamMember(t, tc.status, tc.body)
+			if err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			if d.Id() != "" {
+				t.Fatalf("resource ID = %q, want the member removed from state", d.Id())
+			}
+		})
+	}
+}
+
+func TestTeamMemberReadKeepsStateWhenTeamInfoFails(t *testing.T) {
+	d, err := readTeamMember(t, http.StatusInternalServerError, `{"detail":{"error":"boom"}}`)
+	if err == nil {
+		t.Fatal("read should fail when /team/info fails")
+	}
+	if d.Id() != "team 1:user-1" {
+		t.Fatalf("resource ID = %q after a failed read, want the member kept in state", d.Id())
+	}
+}
+
+func TestTeamMemberReadLeavesUnconfiguredBudgetUnset(t *testing.T) {
+	d, err := readTeamMemberWithBudget(t, http.StatusOK, `{"team_info":{"members_with_roles":[
+		{"user_id":"user-1","user_email":"user@example.com","role":"user"}
+	]},"team_memberships":[{"user_id":"user-1","litellm_budget_table":{"max_budget":50}}]}`, 0)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if got, ok := d.GetOk("max_budget_in_team"); ok {
+		t.Fatalf("max_budget_in_team after read = %v, want it left unset because the configuration omits it", got)
+	}
+}
+
+func readTeamMemberFromState(t *testing.T, body string, attributes map[string]string) *schema.ResourceData {
+	t.Helper()
+	srv := newTeamInfoServer(t, "team 1", http.StatusOK, body)
+	defer srv.Close()
+
+	state := map[string]string{"team_id": "team 1", "user_id": "user-1", "user_email": "user@example.com", "role": "user"}
+	for k, v := range attributes {
+		state[k] = v
+	}
+	d := resourceLiteLLMTeamMember().Data(&terraform.InstanceState{ID: "team 1:user-1", Attributes: state})
+	if err := resourceLiteLLMTeamMemberRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	return d
+}
+
+func teamInfoWithBudget(budget string) string {
+	return `{"team_info":{"members_with_roles":[
+		{"user_id":"user-1","user_email":"user@example.com","role":"user"}
+	]},"team_memberships":[{"user_id":"user-1","litellm_budget_table":{"max_budget":` + budget + `}}]}`
+}
+
+func TestTeamMemberReadRefreshesAnExplicitZeroBudget(t *testing.T) {
+	d := readTeamMemberFromState(t, teamInfoWithBudget("5"), map[string]string{
+		"max_budget_in_team": "0", memberBudgetConfiguredAttr: "true",
+	})
+	if got := d.Get("max_budget_in_team"); got != 5.0 {
+		t.Fatalf("max_budget_in_team after read = %v, want the proxy budget of 5 because the configuration sets an explicit 0", got)
+	}
+}
+
+func TestTeamMemberReadLeavesABudgetRemovedFromConfigAlone(t *testing.T) {
+	d := readTeamMemberFromState(t, teamInfoWithBudget("33"), map[string]string{
+		"max_budget_in_team": "0", memberBudgetConfiguredAttr: "false",
+	})
+	if got := d.Get("max_budget_in_team"); got != 0.0 {
+		t.Fatalf("max_budget_in_team after read = %v, want 0 because the configuration no longer sets a budget", got)
+	}
+}
+
+func TestTeamMemberReadFlagsABudgetClearedOnTheProxy(t *testing.T) {
+	for _, stateBudget := range []string{"0", "10"} {
+		t.Run("configured budget "+stateBudget, func(t *testing.T) {
+			d := readTeamMemberFromState(t, teamInfoWithBudget("null"), map[string]string{
+				"max_budget_in_team": stateBudget, memberBudgetConfiguredAttr: "true",
+			})
+			if got := d.Get("max_budget_in_team"); got != 0.0 {
+				t.Errorf("max_budget_in_team after read = %v, want 0", got)
+			}
+			if d.Get(memberBudgetConfiguredAttr).(bool) {
+				t.Errorf("%s stayed true, want false so the next plan sets the cleared budget again", memberBudgetConfiguredAttr)
+			}
+		})
+	}
+}
+
+type teamMemberRequest struct {
+	path    string
+	payload map[string]interface{}
+}
+
+func newTeamMemberRecordingClient(t *testing.T) (*Client, *[]teamMemberRequest) {
+	t.Helper()
+	var requests []teamMemberRequest
+	type storedMember struct {
+		role   string
+		budget interface{}
+	}
+	roster := map[string]*storedMember{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == endpointTeamInfo {
+			members := []map[string]interface{}{}
+			memberships := []map[string]interface{}{}
+			for userID, member := range roster {
+				members = append(members, map[string]interface{}{"user_id": userID, "role": member.role})
+				memberships = append(memberships, map[string]interface{}{
+					"user_id":              userID,
+					"litellm_budget_table": map[string]interface{}{"max_budget": member.budget},
+				})
+			}
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"team_info":        map[string]interface{}{"members_with_roles": members},
+				"team_memberships": memberships,
+			})
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var payload map[string]interface{}
+		json.Unmarshal(raw, &payload)
+		requests = append(requests, teamMemberRequest{path: r.URL.Path, payload: payload})
+		targets, _ := payload["member"].([]interface{})
+		if targets == nil {
+			targets = []interface{}{payload}
+		}
+		for _, target := range targets {
+			fields := target.(map[string]interface{})
+			userID, _ := fields["user_id"].(string)
+			if r.URL.Path == "/team/member_delete" {
+				delete(roster, userID)
+				continue
+			}
+			if roster[userID] == nil {
+				roster[userID] = &storedMember{}
+			}
+			if role, ok := fields["role"].(string); ok {
+				roster[userID].role = role
+			}
+			if budget, ok := payload["max_budget_in_team"]; ok {
+				roster[userID].budget = budget
+			}
+		}
+		if r.URL.Path == "/team/member_add" {
+			json.NewEncoder(w).Encode(map[string]interface{}{"updated_team_memberships": targets})
+			return
+		}
+		w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	return NewClient(srv.URL, "test-key", true), &requests
+}
+
+// planAndApplyTeamMember runs the plan and apply a real terraform apply does, with
+// the raw config attached, so a null max_budget_in_team and an explicit 0 differ
+func planAndApplyTeamMember(t *testing.T, res *schema.Resource, client *Client, prior *terraform.InstanceState, config map[string]interface{}) *terraform.InstanceState {
+	t.Helper()
+	overrides := map[string]cty.Value{}
+	if budget, ok := config["max_budget_in_team"]; ok {
+		overrides["max_budget_in_team"] = cty.NumberFloatVal(budget.(float64))
+	}
+	rawConfig := teamRawConfigWithNulls(res, overrides)
+	if prior == nil {
+		prior = &terraform.InstanceState{}
+	}
+	prior.RawConfig = rawConfig
+	diff, err := res.Diff(context.Background(), prior, terraform.NewResourceConfigRaw(config), client)
+	if err != nil {
+		t.Fatalf("plan failed: %v", err)
+	}
+	if diff == nil {
+		return prior
+	}
+	diff.RawConfig = rawConfig
+	state, diags := res.Apply(context.Background(), prior, diff, client)
+	if diags.HasError() {
+		t.Fatalf("apply failed: %v", diags)
+	}
+	return state
+}
+
+func lastTeamMemberPayload(t *testing.T, requests *[]teamMemberRequest, wantPath string) map[string]interface{} {
+	t.Helper()
+	if len(*requests) == 0 {
+		t.Fatalf("no request sent, want one to %s", wantPath)
+	}
+	last := (*requests)[len(*requests)-1]
+	if last.path != wantPath {
+		t.Fatalf("last request went to %s, want %s", last.path, wantPath)
+	}
+	*requests = nil
+	return last.payload
+}
+
+func assertMemberBudget(t *testing.T, step string, payload map[string]interface{}, wantPresent bool, want interface{}) {
+	t.Helper()
+	got, present := payload["max_budget_in_team"]
+	if present != wantPresent || got != want {
+		t.Fatalf("%s: max_budget_in_team = %v (present=%v), want %v (present=%v)", step, got, present, want, wantPresent)
+	}
+}
+
+func TestTeamMemberSendsBudgetOnlyAsConfigured(t *testing.T) {
+	res := resourceLiteLLMTeamMember()
+	client, requests := newTeamMemberRecordingClient(t)
+	config := func(role string, budget ...float64) map[string]interface{} {
+		c := map[string]interface{}{
+			"team_id":    "team-1",
+			"user_id":    "user-1",
+			"user_email": "user@example.com",
+			"role":       role,
+		}
+		if len(budget) == 1 {
+			c["max_budget_in_team"] = budget[0]
+		}
+		return c
+	}
+
+	state := planAndApplyTeamMember(t, res, client, nil, config("user"))
+	assertMemberBudget(t, "create without a budget", lastTeamMemberPayload(t, requests, "/team/member_add"), false, nil)
+
+	state = planAndApplyTeamMember(t, res, client, state, config("admin"))
+	assertMemberBudget(t, "role change without a budget", lastTeamMemberPayload(t, requests, "/team/member_update"), false, nil)
+
+	state = planAndApplyTeamMember(t, res, client, state, config("admin", 0))
+	assertMemberBudget(t, "explicit zero added", lastTeamMemberPayload(t, requests, "/team/member_update"), true, float64(0))
+
+	state = planAndApplyTeamMember(t, res, client, state, config("admin"))
+	assertMemberBudget(t, "explicit zero removed", lastTeamMemberPayload(t, requests, "/team/member_update"), true, nil)
+
+	state = planAndApplyTeamMember(t, res, client, state, config("admin", 25))
+	assertMemberBudget(t, "budget added", lastTeamMemberPayload(t, requests, "/team/member_update"), true, float64(25))
+
+	planAndApplyTeamMember(t, res, client, state, config("admin"))
+	assertMemberBudget(t, "budget removed", lastTeamMemberPayload(t, requests, "/team/member_update"), true, nil)
+
+	planAndApplyTeamMember(t, res, client, nil, config("user", 0))
+	assertMemberBudget(t, "create with an explicit zero", lastTeamMemberPayload(t, requests, "/team/member_add"), true, float64(0))
 }

@@ -97,15 +97,7 @@ def _probe(network: str, container: str, path: str) -> "subprocess.CompletedProc
     )
 
 
-def test_ui_serves_as_arbitrary_uid_read_only(ui_container: tuple[str, str]) -> None:
-    """nginx boots and serves as an arbitrary uid with a read-only root fs.
-
-    On the pre-fix config nginx exits during startup with
-    ``mkdir() "/var/cache/nginx/client_temp" failed (13: Permission denied)``
-    and the running-check below fails; it never reaches the probes.
-    """
-    network, container = ui_container
-
+def _wait_for_healthz(network: str, container: str) -> None:
     deadline = time.time() + STARTUP_TIMEOUT_SECONDS
     healthz = None
     while time.time() < deadline:
@@ -124,6 +116,17 @@ def test_ui_serves_as_arbitrary_uid_read_only(ui_container: tuple[str, str]) -> 
         f"/healthz never answered 200 within {STARTUP_TIMEOUT_SECONDS}s as uid "
         f"{ARBITRARY_UID}.\n{_container_logs(container)}"
     )
+
+
+def test_ui_serves_as_arbitrary_uid_read_only(ui_container: tuple[str, str]) -> None:
+    """nginx boots and serves as an arbitrary uid with a read-only root fs.
+
+    On the pre-fix config nginx exits during startup with
+    ``mkdir() "/var/cache/nginx/client_temp" failed (13: Permission denied)``
+    and the running-check below fails; it never reaches the probes.
+    """
+    network, container = ui_container
+    _wait_for_healthz(network, container)
 
     for path in ("/", "/ui", "/ui/login"):
         page = _probe(network, container, path)
@@ -149,3 +152,21 @@ def test_ui_serves_as_arbitrary_uid_read_only(ui_container: tuple[str, str]) -> 
     for path in ("/ui/login/__next.missing.txt", "/ui/missing.txt", "/missing.txt"):
         missing: Final = _probe(network, container, path)
         assert missing.stdout.strip() == "404", f"GET {path} must not fall back to HTML, got {missing.stdout!r}"
+
+
+def test_ui_responses_do_not_disclose_nginx_version(ui_container: tuple[str, str]) -> None:
+    network, container = ui_container
+    _wait_for_healthz(network, container)
+
+    version_output: Final = _docker("exec", container, "nginx", "-v")
+    nginx_version: Final = (version_output.stdout + version_output.stderr).strip().rsplit("/", 1)[-1]
+    assert nginx_version[:1].isdigit(), f"could not read the nginx version from {version_output!r}"
+
+    for path in ("/ui/login", "/ui/missing.txt", "/not-a-ui-route"):
+        response = _docker(
+            "run", "--rm", "--network", network, CURL_IMAGE,
+            "--silent", "--show-error", "--max-time", "10", "--include",
+            f"http://{container}:{UI_PORT}{path}",
+        ).stdout
+        assert "server: nginx" in response.lower(), f"GET {path} was not answered by nginx.\n{response[:500]}"
+        assert nginx_version not in response, f"GET {path} discloses nginx {nginx_version}.\n{response[:500]}"
