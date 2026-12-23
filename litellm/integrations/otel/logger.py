@@ -35,7 +35,6 @@ from litellm.integrations.otel.emitter import (
     SpanEmitter,
     record_exception_without_prompt_text,
     stamp_error,
-    without_prompt_text,
 )
 from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.model.baggage import promoted_baggage
@@ -65,6 +64,7 @@ from litellm.integrations.otel.model.payloads import (
     SpanError,
     is_mcp_list_tools,
     is_mcp_tool_call,
+    without_prompt_text,
 )
 from litellm.integrations.otel.model.semconv import Error
 from litellm.integrations.otel.model.spans import SpanRole, span_role_for_service

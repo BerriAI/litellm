@@ -32,11 +32,11 @@ from litellm.integrations.opentelemetry_utils.gen_ai_semconv import (
     OTELSemconvCategory,
     parse_semconv_opt_in,
 )
-from litellm.integrations.otel.emitter import exception_event_without_prompt_text, without_prompt_text
 from litellm.integrations.otel.mappers.utils import MessageToolCall, drop_none
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.db_endpoint import db_span_attributes
 from litellm.integrations.otel.model.metadata import flatten_metadata
+from litellm.integrations.otel.model.payloads import exception_event_without_prompt_text, without_prompt_text
 from litellm.integrations.otel.model.semconv import LiteLLM, Metric, MetricBuckets
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.histograms import create_histogram

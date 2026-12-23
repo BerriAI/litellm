@@ -1,6 +1,5 @@
 """The span engine: dedup, start, run the mapper chain, set status, end."""
 
-import traceback
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
@@ -12,7 +11,6 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import Link, Span, Tracer
 from opentelemetry.trace.status import Status, StatusCode
 
-from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.mappers.base import AttributeMapper, AttrValue, SpanData
 from litellm.integrations.otel.mappers.langfuse import (
@@ -29,6 +27,8 @@ from litellm.integrations.otel.model.payloads import (
     MCPToolCallSpanData,
     ServiceSpanData,
     SpanError,
+    exception_event_without_prompt_text,
+    without_prompt_text,
 )
 from litellm.integrations.otel.model.semconv import Error, ExceptionEvent, LiteLLMError
 from litellm.integrations.otel.model.spans import (
@@ -48,7 +48,6 @@ from litellm.integrations.otel.plumbing.context import (
 )
 from litellm.integrations.otel.plumbing.events import GenAIEventRecorder
 from litellm.integrations.otel.plumbing.providers import span_limits, to_otel_span_kind
-from litellm.litellm_core_utils.provider_error_fields import redact_prompt_leaks_in_error_string
 
 # Roles emit() knows how to name and emit. PROXY_REQUEST and the management
 # routes are SERVER spans owned by the mounted FastAPI instrumentor, so they
@@ -162,19 +161,6 @@ def stamp_error(
             {ExceptionEvent.TYPE: error_type, ExceptionEvent.MESSAGE: message},
         )
     return error_type, message
-
-
-def without_prompt_text(text: str) -> str:
-    return redact_prompt_leaks_in_error_string(text, REDACTED_BY_LITELLM)
-
-
-def exception_event_without_prompt_text(exception: BaseException) -> Mapping[str, str]:
-    return MappingProxyType(
-        {
-            ExceptionEvent.MESSAGE: without_prompt_text(str(exception)),
-            ExceptionEvent.STACKTRACE: without_prompt_text("".join(traceback.format_exception(exception))),
-        }
-    )
 
 
 def record_exception_without_prompt_text(span: Span, exception: BaseException) -> None:

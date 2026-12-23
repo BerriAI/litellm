@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -22,6 +23,7 @@ from litellm.integrations.otel.model.metadata import (
     exported_request_metadata,
 )
 from litellm.integrations.otel.model.semconv import (
+    ExceptionEvent,
     GenAIOperation,
     GenAIOutputType,
     MCPMethod,
@@ -40,7 +42,10 @@ from litellm.integrations.otel.model.utils import (
 )
 from litellm.integrations.otel.routing import RoutingAttributeValue, routing_decision_attributes
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_object_list, iter_items, json_contains, require_get
-from litellm.litellm_core_utils.provider_error_fields import redact_prompt_fields_from_provider_error
+from litellm.litellm_core_utils.provider_error_fields import (
+    redact_prompt_fields_from_provider_error,
+    redact_prompt_leaks_in_error_string,
+)
 from litellm.types.llms.anthropic import claude_hosted_web_tool_call
 from litellm.types.logged_response import (
     LoggedChatResponse,
@@ -1073,6 +1078,19 @@ def _responses_finish_reason(response: Mapping[str, object], has_tool_calls: boo
     details: Final = as_str_mapping(response.get("incomplete_details"))
     reason: Final = details.get("reason") if details is not None else None
     return "content_filter" if reason == "content_filter" else "length"
+
+
+def without_prompt_text(text: str) -> str:
+    return redact_prompt_leaks_in_error_string(text, REDACTED_BY_LITELLM)
+
+
+def exception_event_without_prompt_text(exception: BaseException) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            ExceptionEvent.MESSAGE: without_prompt_text(str(exception)),
+            ExceptionEvent.STACKTRACE: without_prompt_text("".join(traceback.format_exception(exception))),
+        }
+    )
 
 
 def _parse_error(payload: StandardLoggingPayload, *, capture_content: bool = False) -> SpanError | None:
