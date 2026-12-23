@@ -2367,6 +2367,56 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/budget/applied/migration": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Applied Budgets Migration
+         * @description Whether budgets are read from applied budgets, and what the migration job is doing. Proxy admins only.
+         */
+        get: operations["applied_budgets_migration_budget_applied_migration_get"];
+        put?: never;
+        /**
+         * Set Applied Budgets Migration
+         * @description Turns applied budgets on, rolls them back, or turns them off after a finished rollback. Proxy admins only.
+         *
+         *     The switch is stored at once and a background job does the copying, which `phase` reports until it is `done`.
+         */
+        post: operations["set_applied_budgets_migration_budget_applied_migration_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/budget/applied/overlapping_keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Applied Budgets Overlapping Keys
+         * @description Keys that hold a limit of their own and also name a shared budget. Proxy admins only.
+         *
+         *     With applied budgets on, each of these keys is charged on a budget only it uses, which holds the key's own
+         *     values and the shared budget's values for the fields the key leaves empty. `token` is the hashed key.
+         *     `next_after` is null on the last page.
+         */
+        get: operations["applied_budgets_overlapping_keys_budget_applied_overlapping_keys_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/budget/delete": {
         parameters: {
             query?: never;
@@ -2422,7 +2472,11 @@ export interface paths {
         };
         /**
          * List Budget
-         * @description List all the created budgets in proxy db. Used on Admin UI.
+         * @description List the created budgets in proxy db. Used on Admin UI.
+         *
+         *     Without `page` the response is the list of every budget. With `page` it is an object with `budgets`, `total`,
+         *     `page`, and `page_size`, ordered by `budget_id`. Rules that applied budgets keep for one entity's own limits are
+         *     never listed.
          */
         get: operations["list_budget_budget_list_get"];
         put?: never;
@@ -29924,6 +29978,31 @@ export interface components {
          * @enum {string}
          */
         AppResourceType: "team" | "project" | "virtual_key";
+        /** AppliedBudgetsMigration */
+        AppliedBudgetsMigration: {
+            /** Live Workers */
+            live_workers: number;
+            /**
+             * Phase
+             * @enum {string}
+             */
+            phase: "copying_limits" | "moving_spend" | "copying_back" | "done";
+            /**
+             * Use Applied Budgets
+             * @enum {string}
+             */
+            use_applied_budgets: "off" | "on" | "rolled_back";
+            /** Workers Not Caught Up */
+            workers_not_caught_up: number;
+        };
+        /** AppliedBudgetsMigrationRequest */
+        AppliedBudgetsMigrationRequest: {
+            /**
+             * Use Applied Budgets
+             * @enum {string}
+             */
+            use_applied_budgets: "off" | "on" | "rolled_back";
+        };
         /** ApplyGuardrailRequest */
         ApplyGuardrailRequest: {
             /** Entities */
@@ -46945,6 +47024,22 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** OverlappingKey */
+        OverlappingKey: {
+            /** Budget Id */
+            budget_id: string;
+            /** Key Alias */
+            key_alias: string | null;
+            /** Token */
+            token: string;
+        };
+        /** OverlappingKeys */
+        OverlappingKeys: {
+            /** Keys */
+            keys: components["schemas"]["OverlappingKey"][];
+            /** Next After */
+            next_after: string | null;
+        };
         /**
          * PageLinks
          * @description Hypermedia for a paginated list. No `first`/`last`: without a total count the last page is unknown.
@@ -63830,6 +63925,93 @@ export interface operations {
             };
         };
     };
+    applied_budgets_migration_budget_applied_migration_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppliedBudgetsMigration"];
+                };
+            };
+        };
+    };
+    set_applied_budgets_migration_budget_applied_migration_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppliedBudgetsMigrationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppliedBudgetsMigration"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    applied_budgets_overlapping_keys_budget_applied_overlapping_keys_get: {
+        parameters: {
+            query?: {
+                /** @description The `next_after` of the previous page. Leave empty for the first. */
+                after?: string;
+                /** @description The most keys to return. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverlappingKeys"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     delete_budget_budget_delete_post: {
         parameters: {
             query?: never;
@@ -63898,7 +64080,11 @@ export interface operations {
     };
     list_budget_budget_list_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Page to return. Without it every budget is returned as a list. */
+                page?: number | null;
+                page_size?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -63912,6 +64098,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

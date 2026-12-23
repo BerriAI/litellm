@@ -5,7 +5,7 @@ import pytest
 from pydantic import JsonValue, TypeAdapter
 
 from tests.integration._support.client import Gateway, object_value
-from tests.integration._support.database import read_rows
+from tests.integration._support.database import read_rows, write_rows
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
@@ -76,3 +76,30 @@ def test_budget_rejects_a_negative_per_model_limit(gateway: Gateway, field: str)
     response: Final = gateway.request("POST", "/budget/new", {"budget_id": budget_id, field: {"gpt-4o": -1}})
     assert response.status_code == 422, response.text
     assert read_rows('SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id = %s', (budget_id,)) == []
+
+
+def test_budget_list_pages_shared_budgets_and_never_lists_the_rules_one_entity_owns(gateway: Gateway) -> None:
+    run: Final = uuid.uuid4().hex
+    shared: Final = [f"integration-{run}-{at}" for at in range(3)]
+    owned: Final = [f"applied-own:key:{run}", f"applied-window:user:{run}:1d"]
+    with gateway.scenario() as scenario:
+        for budget_id in (*shared, *owned):
+            write_rows(
+                """INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, created_by, updated_by, updated_at)
+                   VALUES (%s, 1, 'integration', 'integration', NOW())""",
+                (budget_id,),
+            )
+            scenario.cleanups.callback(
+                write_rows, 'DELETE FROM "LiteLLM_BudgetTable" WHERE budget_id = %s', (budget_id,)
+            )
+
+        complete: Final = gateway.request("GET", "/budget/list", None)
+        paged: Final = gateway.request("GET", "/budget/list?page=1&page_size=500", None)
+
+        assert complete.status_code == 200, complete.text
+        assert paged.status_code == 200, paged.text
+        listed: Final = [row["budget_id"] for row in complete.json()]
+        page: Final = paged.json()
+        assert sorted(budget_id for budget_id in listed if run in budget_id) == shared, listed
+        assert [row["budget_id"] for row in page["budgets"] if run in row["budget_id"]] == shared, page
+        assert (page["total"], page["page"], page["page_size"]) == (len(listed), 1, 500), page

@@ -15,6 +15,7 @@ All /budget management endpoints
 import math
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -23,7 +24,7 @@ from typing import (
     cast,  # noqa: TID251  # generated Prisma transactions need a structural protocol boundary
 )
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._internal_context import service_target
@@ -568,15 +569,31 @@ async def budget_settings(
     return return_val
 
 
+_SHARED_RULES: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "NOT": [
+            {"budget_id": {"startswith": "applied-own:"}},
+            {"budget_id": {"startswith": "applied-window:"}},
+        ]
+    }
+)
+
+
 @router.get(
     "/budget/list",
     tags=["budget management"],
     dependencies=[Depends(user_api_key_auth)],
 )
 async def list_budget(
+    page: int | None = Query(None, ge=1, description="Page to return. Without it every budget is returned as a list."),
+    page_size: int = Query(50, ge=1, le=500),
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
-    """List all the created budgets in proxy db. Used on Admin UI."""
+    """List the created budgets in proxy db. Used on Admin UI.
+
+    Without `page` the response is the list of every budget. With `page` it is an object with `budgets`, `total`,
+    `page`, and `page_size`, ordered by `budget_id`. Rules that applied budgets keep for one entity's own limits are
+    never listed."""
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -591,9 +608,18 @@ async def list_budget(
             detail={"error": f"{CommonProxyErrors.not_allowed_access.value}, your role={user_api_key_dict.user_role}"},
         )
 
-    response: Final = await BudgetRepository(prisma_client).table.find_many()
-
-    return tuple(_budget_response(row) for row in response)
+    table: Final = BudgetRepository(prisma_client).table
+    if page is None:
+        return tuple(_budget_response(row) for row in await table.find_many(where=dict(_SHARED_RULES)))
+    rows: Final = await table.find_many(
+        where=dict(_SHARED_RULES), order={"budget_id": "asc"}, skip=(page - 1) * page_size, take=page_size
+    )
+    return {
+        "budgets": tuple(_budget_response(row) for row in rows),
+        "total": await table.count(where=dict(_SHARED_RULES)),
+        "page": page,
+        "page_size": page_size,
+    }
 
 
 @router.post(
