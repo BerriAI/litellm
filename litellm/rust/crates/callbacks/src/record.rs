@@ -325,7 +325,10 @@ pub struct Cost {
 #[serde(default, deny_unknown_fields)]
 pub struct SpendLogId {
     pub rejected: Option<Vec<String>>,
+    /// The row's `request_id`: the proxy's own id for the row, or a job's id for its cost row.
     pub id: Option<String>,
+    /// The id the provider gave its response, stored beside the row's `request_id`.
+    pub provider_response_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

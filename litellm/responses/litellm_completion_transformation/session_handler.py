@@ -379,7 +379,9 @@ def _stored_previous_response_ids(spend_log: Mapping[str, object]) -> tuple[str,
 def _path_through_referenced_rows(
     referenced_rows: Sequence[Mapping[str, object]], request_ids: Sequence[str]
 ) -> tuple[str, ...] | None:
-    """The request ids to replay, root first, ending at the referenced response, or None without a stored path."""
+    """The response ids to replay, root first, ending at the referenced response, or None without a stored path. A
+    path names each replayed turn by its row's ``request_id``, which no other row shares. A turn whose lookup missed
+    is named by the id its response carried, which is the row's ``provider_response_id``."""
     stored_path: Final = next(
         (path for path in map(_stored_previous_response_ids, referenced_rows) if path is not None), None
     )
@@ -388,9 +390,34 @@ def _path_through_referenced_rows(
     return tuple(dict.fromkeys((*stored_path, *request_ids)))
 
 
+def _owner(spend_log: Mapping[str, object]) -> tuple[object, ...]:
+    """Who a row belongs to, as replay scopes it: its user and team, and its key when it has neither."""
+    user: Final = spend_log.get("user") or None
+    team: Final = spend_log.get("team_id") or None
+    return (user, team, None if user or team else spend_log.get("api_key"))
+
+
+def _referenced_row(referenced_rows: Sequence[Mapping[str, object]]) -> Mapping[str, object] | None:
+    """The one row a response id stands for. A provider can give the same id to several responses, so the newest row
+    carrying it is the one replayed, and none is when the rows belong to different owners: the id alone cannot say
+    whose conversation to replay."""
+    if len(frozenset(map(_owner, referenced_rows))) != 1:
+        return None
+    return max(referenced_rows, key=lambda row: str(row.get("endTime") or ""))
+
+
+def _ids_naming(spend_log: Mapping[str, object]) -> tuple[object, ...]:
+    """The ids a response id can name a row by: its ``request_id`` (a row logged before the provider's id had a
+    column of its own) and its ``provider_response_id``."""
+    return (spend_log.get("request_id"), spend_log.get("provider_response_id"))
+
+
 def _in_path_order(spend_logs: Sequence[Mapping[str, object]], path: Sequence[str]) -> Sequence[Mapping[str, object]]:
     position: Final[Mapping[object, int]] = {request_id: index for index, request_id in enumerate(path)}
-    return sorted(spend_logs, key=lambda spend_log: position.get(spend_log.get("request_id"), len(path)))
+    return sorted(
+        spend_logs,
+        key=lambda spend_log: min((position.get(row_id, len(path)) for row_id in _ids_naming(spend_log)), default=0),
+    )
 
 
 def _turns_through_referenced_response(
@@ -400,7 +427,7 @@ def _turns_through_referenced_response(
         (
             index + 1
             for index in range(len(spend_logs) - 1, -1, -1)
-            if spend_logs[index].get("request_id") in referenced_request_ids
+            if any(row_id in referenced_request_ids for row_id in _ids_naming(spend_log=spend_logs[index]))
         ),
         len(spend_logs),
     )
@@ -633,7 +660,7 @@ _REQUEST_IDS_ADAPTER: Final = TypeAdapter(list[str])
 _REFERENCED_ROWS_QUERY: Final = """
     SELECT *
     FROM "LiteLLM_SpendLogs"
-    WHERE request_id = ANY($1::text[]);
+    WHERE request_id = ANY($1::text[]) OR provider_response_id = ANY($1::text[]);
 """
 
 _SAME_OWNER_AS_REFERENCED: Final = """
@@ -685,7 +712,9 @@ _SESSION_QUERY: Final = _OWNER_SCOPED_QUERY.format(
 )
 
 _PATH_QUERY: Final = _OWNER_SCOPED_QUERY.format(
-    same_owner=_SAME_OWNER_AS_REFERENCED.format(same_conversation="logs.request_id = ANY($2::text[])")
+    same_owner=_SAME_OWNER_AS_REFERENCED.format(
+        same_conversation="(logs.request_id = ANY($2::text[]) OR logs.provider_response_id = ANY($2::text[]))"
+    )
 )
 
 _SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
@@ -696,10 +725,46 @@ _SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
 )
 
 
-async def _spend_logs_along(
-    read_spend_logs: _ReadSpendLogs, request_ids: Sequence[str], path: tuple[str, ...]
+def _end_time(spend_log: Mapping[str, object]) -> str:
+    return str(spend_log.get("endTime") or "")
+
+
+def _rows_the_path_names(
+    spend_logs: Sequence[Mapping[str, object]], path: Sequence[str], continued_by: Mapping[str, object]
 ) -> Sequence[Mapping[str, object]]:
-    return _in_path_order(await read_spend_logs(_PATH_QUERY, list(request_ids), list(path)), path)
+    """One row per id in the path. An id that is a row's ``request_id`` names that row alone, so a path stored before
+    the provider's id had a column of its own never picks up a later row whose provider repeated the id. Any other id
+    is a provider's, and names the newest row carrying it, other than the turn continuing the path, that ended no later
+    than that turn."""
+    by_request_id: Final = {spend_log.get("request_id"): spend_log for spend_log in spend_logs}
+    latest_end: Final = _end_time(continued_by)
+    carrying_provider_id: Final = [
+        spend_log
+        for spend_log in spend_logs
+        if _end_time(spend_log) <= latest_end and spend_log.get("request_id") != continued_by.get("request_id")
+    ]
+    named: Final = (
+        by_request_id.get(row_id)
+        or max(
+            (spend_log for spend_log in carrying_provider_id if spend_log.get("provider_response_id") == row_id),
+            key=_end_time,
+            default=None,
+        )
+        for row_id in path
+    )
+    return list({id(spend_log): spend_log for spend_log in named if spend_log is not None}.values())
+
+
+async def _spend_logs_along(
+    read_spend_logs: _ReadSpendLogs,
+    request_ids: Sequence[object],
+    path: tuple[str, ...],
+    continued_by: Mapping[str, object],
+) -> Sequence[Mapping[str, object]]:
+    return _in_path_order(
+        _rows_the_path_names(await read_spend_logs(_PATH_QUERY, list(request_ids), list(path)), path, continued_by),
+        path,
+    )
 
 
 async def _with_session_turns_before(
@@ -712,7 +777,7 @@ async def _with_session_turns_before(
 
 async def _with_turns_before_missed_lookups(
     read_spend_logs: _ReadSpendLogs,
-    request_ids: Sequence[str],
+    request_ids: Sequence[object],
     path: tuple[str, ...],
     spend_logs: Sequence[Mapping[str, object]],
     depth: int = 0,
@@ -729,7 +794,7 @@ async def _with_turns_before_missed_lookups(
             read_spend_logs,
             request_ids,
             (*unread_path, *path),
-            (*await _spend_logs_along(read_spend_logs, request_ids, unread_path), *spend_logs),
+            (*await _spend_logs_along(read_spend_logs, request_ids, unread_path, spend_logs[0]), *spend_logs),
             depth + 1,
         )
     if first_turns_path is not None:
@@ -1147,8 +1212,12 @@ class ResponsesSessionHandler:
         siblings and the turns sent after the referenced response. A row written before paths were
         stored falls back to its whole session:
 
-        SELECT session_id, api_key, "user", team_id FROM spend_logs WHERE request_id = previous_response_id, then
-        SELECT * FROM spend_logs with that session_id and the same owner
+        SELECT * FROM spend_logs
+        WHERE request_id = previous_response_id OR provider_response_id = previous_response_id, then
+        SELECT * FROM spend_logs with that row's session_id and the same owner
+
+        A provider can give one id to several responses. The newest row carrying the id is the one replayed, and
+        nothing is replayed when the rows belong to different owners, since the id alone cannot say whose turns to send.
 
         Only rows with the referenced response's owner are returned: the same user and team, and for a key with
         neither, the same key. The session id can be caller supplied, so matching on it alone would mix owners. A
@@ -1185,13 +1254,21 @@ class ResponsesSessionHandler:
             referenced_rows = await read_spend_logs(_REFERENCED_ROWS_QUERY, request_ids)
             if not referenced_rows:
                 continue
-            path = _path_through_referenced_rows(referenced_rows, request_ids)
+            referenced_row = _referenced_row(referenced_rows)
+            if referenced_row is None:
+                verbose_proxy_logger.debug("response id %s names rows of more than one owner", response_id)
+                return []
+            row_keys = [referenced_row.get("request_id")]
+            path = _path_through_referenced_rows([referenced_row], [str(key) for key in row_keys])
             spend_logs = (
                 await _with_turns_before_missed_lookups(
-                    read_spend_logs, request_ids, path, await _spend_logs_along(read_spend_logs, request_ids, path)
+                    read_spend_logs,
+                    row_keys,
+                    path,
+                    await _spend_logs_along(read_spend_logs, row_keys, path, referenced_row),
                 )
                 if path is not None
-                else await read_spend_logs(_SESSION_QUERY, request_ids)
+                else await read_spend_logs(_SESSION_QUERY, row_keys)
             )
             verbose_proxy_logger.debug(
                 "Found the following spend logs for previous response id %s: %s",

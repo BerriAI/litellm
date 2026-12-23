@@ -15,6 +15,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm._uuid import uuid
 from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
@@ -28,6 +29,7 @@ from litellm.constants import (
     LITTELM_CLI_SERVICE_ACCOUNT_NAME,
     LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
     MAX_STRING_LENGTH_COMPACTION_SUMMARY_IN_DB,
+    NON_INFERENCE_CALL_TYPES,
     REDACTED_BY_LITELM_STRING,
     ROUTE_CALL_TYPE_METADATA_KEY,
 )
@@ -431,31 +433,78 @@ def _cost_row_request_id_suffix(call_type: str, metadata: Mapping[str, object], 
     return ""
 
 
-def get_spend_logs_id(
-    call_type: str,
-    response_obj: Mapping[str, object],
-    kwargs: Mapping[str, object],
-    metadata: Mapping[str, object] = EMPTY_MAPPING,
+def _job_cost_row_id(
+    call_type: str, kwargs: Mapping[str, object], metadata: Mapping[str, object], response_id: str
 ) -> str | None:
+    """The id a job's cost row is stored under so the job is charged once, None for a row that is not one."""
+    response_cost: Final = charged_poll_cost(kwargs)
+    charged_video: Final = charged_video_id(call_type, kwargs, response_id, response_cost)
+    if charged_video is not None:
+        return f"{charged_video}{VIDEO_COST_REQUEST_ID_SUFFIX}"
+    call_id: Final = kwargs.get("litellm_call_id")
+    if pays_only_its_guardrail(call_type, kwargs, response_cost) and isinstance(call_id, str) and call_id:
+        return f"{call_id}{JOB_POLL_GUARDRAIL_COST_REQUEST_ID_SUFFIX}"
+    suffix: Final = _cost_row_request_id_suffix(call_type, metadata, kwargs)
+    return f"{response_id}{suffix}" if suffix else None
+
+
+def _response_or_call_id(response_obj: Mapping[str, object], kwargs: Mapping[str, object]) -> str | None:
     standard_logging_payload = kwargs.get("standard_logging_object")
     candidate_ids: Final = (
         response_obj.get("id"),
         standard_logging_payload.get("id") if isinstance(standard_logging_payload, dict) else None,
         kwargs.get("litellm_call_id"),
     )
-    resolved_id: Final = next(
-        (candidate for candidate in candidate_ids if isinstance(candidate, str) and candidate), None
-    )
+    return next((candidate for candidate in candidate_ids if isinstance(candidate, str) and candidate), None)
+
+
+def get_spend_logs_id(
+    call_type: str,
+    response_obj: Mapping[str, object],
+    kwargs: Mapping[str, object],
+    metadata: Mapping[str, object] = EMPTY_MAPPING,
+) -> str | None:
+    """A job's cost row keeps the job's id, and every other row gets an id of its own, so a provider or client that
+    repeats an id never makes two requests share one row."""
+    resolved_id: Final = _response_or_call_id(response_obj, kwargs)
     if resolved_id is None:
         return None
-    response_cost: Final = charged_poll_cost(kwargs)
-    charged_video: Final = charged_video_id(call_type, kwargs, resolved_id, response_cost)
-    if charged_video is not None:
-        return f"{charged_video}{VIDEO_COST_REQUEST_ID_SUFFIX}"
-    call_id: Final = kwargs.get("litellm_call_id")
-    if pays_only_its_guardrail(call_type, kwargs, response_cost) and isinstance(call_id, str) and call_id:
-        return f"{call_id}{JOB_POLL_GUARDRAIL_COST_REQUEST_ID_SUFFIX}"
-    return f"{resolved_id}{_cost_row_request_id_suffix(call_type, metadata, kwargs)}"
+    return _job_cost_row_id(call_type, kwargs, metadata, resolved_id) or str(uuid.uuid4())
+
+
+def get_provider_response_id(
+    call_type: str,
+    response_obj: Mapping[str, object],
+    kwargs: Mapping[str, object],
+    metadata: Mapping[str, object] = EMPTY_MAPPING,
+) -> str | None:
+    """The id the provider gave its response. None for a job's cost row (its ``request_id`` carries the job id), for
+    a request the provider gave no id, for a billed retry attempt (it failed, so it has no response), and for a read
+    or cancel of a response another row already logged, so a lookup by the response's id finds the row that created
+    it."""
+    resolved_id: Final = _response_or_call_id(response_obj, kwargs)
+    response_id: Final = response_obj.get("id")
+    names_the_response: Final = (isinstance(response_id, str) and bool(response_id)) or resolved_id != kwargs.get(
+        "litellm_call_id"
+    )
+    if resolved_id is None or not names_the_response:
+        return None
+    if call_type in NON_INFERENCE_CALL_TYPES or "parent_request_id" in kwargs:
+        return None
+    return None if _job_cost_row_id(call_type, kwargs, metadata, resolved_id) is not None else resolved_id
+
+
+def get_spend_log_ids(
+    call_type: str,
+    response_obj: Mapping[str, object],
+    kwargs: Mapping[str, object],
+    metadata: Mapping[str, object] = EMPTY_MAPPING,
+) -> tuple[str | None, str | None]:
+    """A row's ``request_id`` and its ``provider_response_id``."""
+    return (
+        get_spend_logs_id(call_type, response_obj, kwargs, metadata),
+        get_provider_response_id(call_type, response_obj, kwargs, metadata),
+    )
 
 
 _MISSING_ATTRIBUTE: Final = object()
@@ -764,8 +813,6 @@ def _get_session_id_for_spend_log(  # pyright: ignore[reportUnusedFunction]  # s
             return str(session_id)
         params: Final = as_str_mapping(kwargs.get("litellm_params")) or MappingProxyType({})
         return _caller_session_for_spend_log(kwargs, metadata=None) if inherits_parent_session(params) else None
-
-    from litellm._uuid import uuid
 
     if batch_trace_session_id is not None:
         return batch_trace_session_id

@@ -12573,9 +12573,7 @@ async def test_passthrough_guardrail_block_response_names_the_call_id_of_its_spe
     )
     assert isinstance(run.failure.original_exception, ModifyResponseException)
     assert run.response is not None
-    assert run.response.headers["x-litellm-call-id"] == get_spend_logs_id(
-        CallTypes.pass_through.value, {}, run.failure.request_data
-    )
+    assert run.response.headers["x-litellm-call-id"] == run.failure.request_data["litellm_call_id"]
 
 
 @pytest.mark.asyncio

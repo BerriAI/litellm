@@ -498,7 +498,8 @@
     "rejected": [
       "member"
     ],
-    "id": "text"
+    "id": "text",
+    "provider_response_id": "text"
   },
   "billed_retry_attempts": [
     {
@@ -510,7 +511,8 @@
         "rejected": [
           "member"
         ],
-        "id": "text"
+        "id": "text",
+        "provider_response_id": "text"
       },
       "litellm_call_id": "text",
       "parent_request_id": "text",

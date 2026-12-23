@@ -151,7 +151,7 @@ async def test_ollama_stream_ids_match_usage_and_spend_logs(
             start_time=datetime(2025, 1, 1),
             end_time=datetime(2025, 1, 1),
         )
-        assert logged["request_id"] == assembled.id
+        assert logged["provider_response_id"] == assembled.id
         if fingerprint == "fp_ollama":
             assert assembled.id != "chatcmpl-0"
             assert received[0].provider_specific_fields == {"original_response_id": "chatcmpl-0"}

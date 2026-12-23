@@ -99,13 +99,19 @@ def _satisfies(row: "_Row", column: str, condition) -> bool:
 
 
 class _FakeSpendLogs:
-    """The spend log table, holding only the request ids of the rows written so far."""
+    """The spend log table, holding only the ids that name the rows written so far: the ``request_id`` of a row
+    logged before the provider's id had a column of its own, and the ``provider_response_id`` of one logged since."""
 
-    def __init__(self, request_ids: tuple[str, ...] = ()):
+    def __init__(self, request_ids: tuple[str, ...] = (), provider_response_ids: tuple[str, ...] = ()):
         self.request_ids = request_ids
+        self.provider_response_ids = provider_response_ids
 
-    async def find_unique(self, *, where):
-        return where["request_id"] if where["request_id"] in self.request_ids else None
+    async def find_first(self, *, where):
+        by_request_id, by_provider_response_id = where["OR"]
+        if by_request_id["request_id"] in self.request_ids:
+            return by_request_id["request_id"]
+        named = by_provider_response_id["provider_response_id"]
+        return named if named in self.provider_response_ids else None
 
 
 def _store(

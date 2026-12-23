@@ -295,6 +295,7 @@ mod tests {
             agent_id: None,
             proxy_server_request: Some(text(json!({}))),
             litellm_call_id: None,
+            provider_response_id: None,
             created_at: at("2026-11-02 12:00:02"),
             updated_at: at("2026-11-02 12:00:02"),
         }

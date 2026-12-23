@@ -6487,7 +6487,7 @@ async def test_anthropic_agentic_follow_up_keeps_the_first_rounds_spend_row_on_i
     from datetime import datetime, timezone
 
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_provider_response_id
 
     request_messages: Final = [{"role": "user", "content": "search"}]
     first_round: Final = Logging(
@@ -6525,7 +6525,9 @@ async def test_anthropic_agentic_follow_up_keeps_the_first_rounds_spend_row_on_i
     assert isinstance(served, dict)
     assert served["id"] == "msg_follow_up"
     first_round_row: Final = first_round._anthropic_messages_logged_response(result=served).model_dump()
-    first_round_id: Final = get_spend_logs_id("anthropic_messages", first_round_row, {"litellm_call_id": "first-round"})
+    first_round_id: Final = get_provider_response_id(
+        "anthropic_messages", first_round_row, {"litellm_call_id": "first-round"}
+    )
     assert first_round_id == "msg_first_round"
 
 
@@ -7642,7 +7644,13 @@ async def _search_through(transport: httpx.MockTransport, is_async: bool) -> obj
     ("api_base", "configured_header", "explicit_header", "expected_header", "expected_session"),
     [
         ("https://opencode.ai/inference/go/anthropic", None, None, "x-opencode-session", "conversation-123"),
-        ("https://opencode.ai/inference/go/anthropic", None, "caller-override", "x-opencode-session", "caller-override"),
+        (
+            "https://opencode.ai/inference/go/anthropic",
+            None,
+            "caller-override",
+            "x-opencode-session",
+            "caller-override",
+        ),
         ("https://other.example", None, None, "x-opencode-session", None),
         ("https://other.example", "x-session-affinity", None, "x-session-affinity", "conversation-123"),
         ("https://other.example", "anthropic-beta", None, "anthropic-beta", None),

@@ -71,6 +71,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     configured_spend_logs_metadata_fields,
     get_logging_payload,
     get_logging_payload_async,
+    get_provider_response_id,
     get_spend_logs_id,
     is_master_key,
     redact_logged_api_key,
@@ -2055,7 +2056,7 @@ async def test_token_redaction_thread_and_inline_payloads_match(
     payload: Final = await get_logging_payload_async(kwargs, response, now, now, run_in_thread=run_in_thread)
     expected: Final = get_logging_payload(deepcopy(original), response, now, now)
 
-    assert payload == expected
+    assert {**payload, "request_id": None} == {**expected, "request_id": None}
     assert redact is not True or kwargs == original
     assert (len(worker_threads) == 1) is (redact is True)
     assert all(thread_id != loop_thread for thread_id in worker_threads)
@@ -3060,7 +3061,8 @@ def test_get_logging_payload_populates_litellm_call_id_alongside_provider_reques
         end_time=datetime.datetime.now(timezone.utc),
     )
 
-    assert payload["request_id"] == "chatcmpl-provider-id"
+    assert payload["provider_response_id"] == "chatcmpl-provider-id"
+    assert payload["request_id"] not in ("chatcmpl-provider-id", call_id)
     assert payload["litellm_call_id"] == call_id
 
 
@@ -5547,7 +5549,8 @@ def test_get_logging_payload_sets_litellm_call_id_for_correlation():
     payload = get_logging_payload(kwargs=kwargs, response_obj=response_obj, start_time=now, end_time=now)
     metadata = json.loads(payload["metadata"])
 
-    assert payload["request_id"] == provider_response_id
+    assert payload["provider_response_id"] == provider_response_id
+    assert payload["request_id"] != provider_response_id
     assert metadata["litellm_call_id"] == trace_call_id
     assert metadata["litellm_call_id"] != payload["request_id"]
 
@@ -5594,7 +5597,9 @@ def test_get_logging_payload_litellm_call_id_when_response_has_no_id():
     payload = get_logging_payload(kwargs=kwargs, response_obj=response_obj, start_time=now, end_time=now)
 
     assert json.loads(payload["metadata"])["litellm_call_id"] == trace_call_id
-    assert payload["request_id"] == trace_call_id
+    assert payload["litellm_call_id"] == trace_call_id
+    assert payload["provider_response_id"] is None
+    assert payload["request_id"] != trace_call_id
 
 
 def test_get_logging_payload_cache_hit_keeps_raw_litellm_call_id():
@@ -5651,8 +5656,9 @@ def test_get_logging_payload_gives_a_response_served_from_the_cache_a_unique_req
         end_time=now,
     )
 
-    assert payload["request_id"].startswith("chatcmpl-cached-src_cache_hit") is cached
-    assert (payload["request_id"] == "chatcmpl-cached-src") is not cached
+    assert ("_cache_hit" in payload["request_id"]) is cached
+    assert "chatcmpl-cached-src" not in payload["request_id"]
+    assert payload["provider_response_id"] == "chatcmpl-cached-src"
 
 
 class TestSpendLogKeyRedaction:
@@ -6131,8 +6137,7 @@ def test_get_spend_logs_id_stays_unique_when_the_response_is_a_redaction_placeho
     first = get_spend_logs_id(call_type, dict(REDACTED_RESPONSE_PLACEHOLDER), {"litellm_call_id": "call-id-1"})
     second = get_spend_logs_id(call_type, dict(REDACTED_RESPONSE_PLACEHOLDER), {"litellm_call_id": "call-id-2"})
 
-    assert first == f"call-id-1{suffix}"
-    assert second == f"call-id-2{suffix}"
+    assert call_type != "aretrieve_batch" or (first, second) == (f"call-id-1{suffix}", f"call-id-2{suffix}")
     assert first != second
     assert first != CONSTANT_ID_FROM_HASHED_PLACEHOLDER
     assert second != CONSTANT_ID_FROM_HASHED_PLACEHOLDER
@@ -6142,8 +6147,13 @@ def test_get_spend_logs_id_stays_unique_when_the_response_is_a_redaction_placeho
 def test_get_spend_logs_id_prefers_the_response_id_for_batch_and_file_calls(call_type):
     """A batch or file response that survives redaction carries its own id, so the row
     keys off that rather than the per-call id."""
-    expected = "batch_abc123_batch_cost" if call_type == "aretrieve_batch" else "batch_abc123"
-    assert get_spend_logs_id(call_type, {"id": "batch_abc123"}, {"litellm_call_id": "call-id-1"}) == expected
+    row_id = get_spend_logs_id(call_type, {"id": "batch_abc123"}, {"litellm_call_id": "call-id-1"})
+    provider_id = get_provider_response_id(call_type, {"id": "batch_abc123"}, {"litellm_call_id": "call-id-1"})
+    if call_type == "aretrieve_batch":
+        assert (row_id, provider_id) == ("batch_abc123_batch_cost", None)
+    else:
+        assert provider_id == "batch_abc123"
+        assert row_id not in ("batch_abc123", "call-id-1")
 
 
 @pytest.mark.parametrize(
@@ -6181,8 +6191,10 @@ def test_get_logging_payload_keeps_every_video_poll_off_the_create_row(status_ca
         )
     )
 
-    assert create["request_id"] == "video_abc"
+    assert create["provider_response_id"] == "video_abc"
+    assert create["request_id"] != "video_abc"
     assert status["request_id"] == status_id
+    assert status["provider_response_id"] is None
 
 
 @pytest.mark.parametrize(("response_cost", "pays_the_job"), [(0.01, False), (0.43, True)])
@@ -6269,7 +6281,7 @@ def test_get_logging_payload_gives_redacted_batch_and_file_rows_distinct_request
     ]
     request_ids = [payload["request_id"] for payload in payloads]
 
-    assert request_ids == ["call-id-batch_batch_cost", "call-id-file"]
+    assert request_ids[0] == "call-id-batch_batch_cost"
     assert len(set(request_ids)) == len(request_ids)
     assert CONSTANT_ID_FROM_HASHED_PLACEHOLDER not in request_ids
 
@@ -6293,8 +6305,10 @@ def test_get_spend_logs_id_keys_off_batch_identity_when_the_body_was_redacted(ca
         {"litellm_call_id": "call-id-2", "standard_logging_object": standard_logging_object},
     )
 
-    expected = "batch_abc123_batch_cost" if call_type == "aretrieve_batch" else "batch_abc123"
-    assert first == second == expected
+    if call_type == "aretrieve_batch":
+        assert first == second == "batch_abc123_batch_cost"
+    else:
+        assert first != second
     assert first != CONSTANT_ID_FROM_HASHED_PLACEHOLDER
 
 
@@ -6339,11 +6353,12 @@ def test_a_background_response_billing_event_writes_a_row_apart_from_the_read_th
         for call_id, metadata in (("call-read", read_metadata), ("call-bill", billing_metadata))
     )
 
-    assert request_ids == ("resp_shared", "resp_shared_background_cost")
+    assert request_ids[1] == "resp_shared_background_cost"
+    assert request_ids[0] not in ("resp_shared", "call-read")
 
 
 @pytest.mark.parametrize("call_type", ["aget_responses", "acancel_responses"])
-def test_a_read_or_cancel_row_carries_the_id_its_callbacks_logged(call_type: str):
+def test_a_read_or_cancel_row_never_takes_the_id_of_the_row_that_created_the_response(call_type: str):
     row: Final = get_logging_payload(
         kwargs={
             "call_type": call_type,
@@ -6356,7 +6371,8 @@ def test_a_read_or_cancel_row_carries_the_id_its_callbacks_logged(call_type: str
         end_time=datetime.datetime.now(timezone.utc),
     )
 
-    assert row["request_id"] == "resp_logged_by_callbacks"
+    assert row["request_id"] not in ("resp_logged_by_callbacks", "call-read")
+    assert row["provider_response_id"] is None
 
 
 @pytest.mark.parametrize("forged_marker", [True, BackgroundResponseSettlement.SETTLES.value])
@@ -6382,14 +6398,19 @@ def test_a_request_body_cannot_move_its_spend_row_onto_a_background_settlement_i
         end_time=failed_at,
     )
 
-    assert row["request_id"] == "call-failed"
+    assert not row["request_id"].endswith("_background_cost")
+    assert row["provider_response_id"] is None
 
 
-def test_get_spend_logs_id_prefers_the_response_id_over_the_standard_logging_id():
-    """An unredacted response keeps deciding its own row key, so cache-hit ids and every
-    other call type behave exactly as they did before."""
+def test_a_response_id_equal_to_the_call_id_is_still_the_provider_response_id():
+    """A provider can echo the client's call id as its response id, and a lookup by that id must find the row."""
+    assert get_provider_response_id("acompletion", {"id": "same-id"}, {"litellm_call_id": "same-id"}) == "same-id"
+
+
+def test_the_provider_response_id_prefers_the_response_id_over_the_standard_logging_id():
+    """An unredacted response keeps naming the provider's id for its row."""
     assert (
-        get_spend_logs_id(
+        get_provider_response_id(
             "acompletion",
             {"id": "chatcmpl-from-response"},
             {"litellm_call_id": "call-id-1", "standard_logging_object": {"id": "id-from-standard-payload"}},
@@ -6477,7 +6498,7 @@ async def test_spend_log_request_id_is_the_message_id_a_bridged_streaming_caller
         start_time=datetime.datetime.now(timezone.utc),
         end_time=datetime.datetime.now(timezone.utc),
     )
-    assert payload["request_id"] == streamed_message_id
+    assert payload["provider_response_id"] == streamed_message_id
 
 
 @pytest.mark.asyncio
@@ -6540,13 +6561,16 @@ def test_batch_cost_row_does_not_collide_with_the_batch_creation_row():
     batch_id = "bGl0ZWxsbV9wcm94eTttb2RlbF9pZDphYmM7bGxtX2JhdGNoX2lkOnh5eg"
 
     creation_row_id = get_spend_logs_id("acreate_batch", {"id": batch_id}, {"litellm_call_id": "call-create"})
+    creation_provider_id = get_provider_response_id(
+        "acreate_batch", {"id": batch_id}, {"litellm_call_id": "call-create"}
+    )
     cost_row_id = get_spend_logs_id(
         "aretrieve_batch",
         dict(REDACTED_RESPONSE_PLACEHOLDER),
         {"litellm_call_id": "call-poller", "standard_logging_object": {"id": batch_id}},
     )
 
-    assert creation_row_id == batch_id
+    assert creation_provider_id == batch_id
     assert cost_row_id != creation_row_id
     assert cost_row_id == f"{batch_id}_batch_cost"
 
@@ -7555,14 +7579,15 @@ def _anthropic_messages_logging_obj(*, stream: bool) -> Any:
     return logging_obj
 
 
-def _spend_log_request_id(response_obj: Any, kwargs: dict) -> str:
+def _spend_log_provider_response_id(response_obj: Any, kwargs: dict) -> str:
     payload = get_logging_payload(
         kwargs=kwargs,
         response_obj=response_obj,
         start_time=datetime.datetime.now(timezone.utc),
         end_time=datetime.datetime.now(timezone.utc),
     )
-    return payload["request_id"]
+    assert payload["request_id"] != payload["provider_response_id"]
+    return payload["provider_response_id"]
 
 
 def test_spend_log_request_id_is_the_message_id_a_non_streaming_messages_caller_received():
@@ -7576,7 +7601,7 @@ def test_spend_log_request_id_is_the_message_id_a_non_streaming_messages_caller_
 
     assert logged_response.id == "msg_01Lit6806NonStreaming"
     assert (
-        _spend_log_request_id(
+        _spend_log_provider_response_id(
             response_obj=logged_response,
             kwargs={
                 "call_type": "anthropic_messages",
@@ -7615,7 +7640,7 @@ def test_spend_log_request_id_is_the_message_id_a_streaming_messages_caller_rece
 
     assert logged["result"].id == "msg_01Lit6806Streaming"
     assert (
-        _spend_log_request_id(
+        _spend_log_provider_response_id(
             response_obj=logged["result"],
             kwargs={
                 **logged["kwargs"],
@@ -7656,7 +7681,7 @@ def test_spend_log_request_id_for_chat_completions_is_untouched():
     /v1/chat/completions callers look their rows up by the chatcmpl- id in the response body.
     """
     assert (
-        _spend_log_request_id(
+        _spend_log_provider_response_id(
             response_obj=litellm.ModelResponse(id="chatcmpl-EJvWIw3DAhuKYuwp3jJI4Pnhp2vjv", choices=[]),
             kwargs={
                 "call_type": "acompletion",
@@ -7699,7 +7724,7 @@ def test_spend_log_request_id_is_the_response_id_a_bridged_messages_caller_recei
 
     assert logged_response.id == "resp_01Lit6806Bridged"
     assert (
-        _spend_log_request_id(
+        _spend_log_provider_response_id(
             response_obj=logged_response,
             kwargs={
                 "call_type": "anthropic_messages",
@@ -8102,7 +8127,7 @@ class TestGetLoggingPayloadOCR:
         )
 
         assert payload["call_type"] == "ocr"
-        assert payload["request_id"] == "ocr-test-123"
+        assert payload["provider_response_id"] == "ocr-test-123"
         assert payload["prompt_tokens"] == 0
         assert payload["completion_tokens"] == 0
         assert payload["total_tokens"] == 0
@@ -9475,7 +9500,7 @@ def test_optional_mcp_metadata_does_not_change_legacy_spend_payload(tool_metadat
     actual: Final = spend_tracking_utils.get_logging_payload(
         {**kwargs, "mcp_tool_call_metadata": tool_metadata}, response, now, now
     )
-    assert actual == expected
+    assert {**actual, "request_id": None} == {**expected, "request_id": None}
 
 
 @pytest.mark.parametrize("completion_start", [None, "absent", "reported"])

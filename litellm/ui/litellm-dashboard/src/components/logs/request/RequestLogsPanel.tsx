@@ -41,9 +41,13 @@ import { exportLogsCsv, LOGS_EXPORT_LIMIT } from "./logsCsvExport";
 import { toast } from "@/lib/toast";
 
 const PAGE_SIZE = DEFAULT_PAGE_SIZE_OPTIONS[0];
-const matchesLogId = (log: LogEntry, logId: string) => log.request_id === logId || log.litellm_call_id === logId;
+const matchesLogId = (log: LogEntry, logId: string) =>
+  log.request_id === logId || log.provider_response_id === logId || log.litellm_call_id === logId;
 const findLogById = (logs: readonly LogEntry[], logId: string): LogEntry | null =>
-  logs.find((log) => log.request_id === logId) ?? logs.find((log) => log.litellm_call_id === logId) ?? null;
+  logs.find((log) => log.request_id === logId) ??
+  logs.find((log) => log.provider_response_id === logId) ??
+  logs.find((log) => log.litellm_call_id === logId) ??
+  null;
 
 interface RequestLogsPanelProps {
   accessToken: string;

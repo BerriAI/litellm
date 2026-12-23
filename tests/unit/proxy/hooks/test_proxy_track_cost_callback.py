@@ -300,7 +300,9 @@ async def test_attempt_rows_are_attributed_to_the_deployment_that_billed_them():
         "essay-fallback",
     )
     assert attempt_1["api_base"] == "https://api.openai.com/v1"
-    assert attempt_1["request_id"] == "call-1-attempt-1"
+    assert attempt_1["litellm_call_id"] == "call-1-attempt-1"
+    assert attempt_1["request_id"] not in ("call-1", "call-1-attempt-1")
+    assert attempt_1["provider_response_id"] is None
     assert attempt_1["spend"] == 4.8e-05
 
 
@@ -4598,7 +4600,7 @@ async def test_sidecar_writes_the_same_spend_row_and_counters_as_the_in_process_
     in_process_row, in_process_counters, in_process_tools = await _spend_row_written_by(in_process)
     sidecar_row, sidecar_counters, sidecar_tools = await _spend_row_written_by(via_sidecar)
 
-    assert sidecar_row == in_process_row
+    assert {**sidecar_row, "request_id": None} == {**in_process_row, "request_id": None}
     assert in_process_row["spend"] == 0.0125
     assert in_process_row["team_id"] == "team-1"
     assert in_process_row["end_user"] == "end-user-1"
@@ -4653,7 +4655,7 @@ async def test_sidecar_keeps_guardrail_prompt_text_out_of_a_no_log_spend_row(mon
     sidecar_row, _, _ = await _spend_row_written_by(via_sidecar)
 
     assert matched_prompt_text not in json.dumps(sidecar_row, default=str), sidecar_row["metadata"]
-    assert sidecar_row == in_process_row
+    assert {**sidecar_row, "request_id": None} == {**in_process_row, "request_id": None}
     assert sidecar_row["spend"] == 0.0125
     assert json.loads(sidecar_row["metadata"])["guardrail_information"][0]["guardrail_name"] == "cf-mask"
 

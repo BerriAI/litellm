@@ -333,6 +333,9 @@ pub struct RowInput {
     /// The row's base request id: `get_spend_logs_id(...)` in the glue, or the contract's
     /// `SpendLogId.id` in the spend log callback. The cache-hit suffix is added by the builder.
     pub(crate) request_id: Option<String>,
+    /// The id the provider gave its response, `None` for a job's cost row and a row with no
+    /// provider answer.
+    pub(crate) provider_response_id: Option<String>,
     pub(crate) call_type: Option<String>,
     /// The `cache_hit` kwarg, `None` when it is not a bool.
     pub(crate) cache_hit: Option<bool>,
@@ -394,6 +397,7 @@ impl RowInput {
                 Value::Str(id) => Some(id.clone()),
                 _ => None,
             },
+            provider_response_id: text_field(value, "provider_response_id"),
             call_type: match get_or_none(value, "call_type") {
                 Value::Str(kind) => Some(kind.clone()),
                 _ => None,

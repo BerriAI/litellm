@@ -324,6 +324,7 @@ def spend_log_row_input(
         _model_group_provider,  # pyright: ignore[reportPrivateUsage]  # router registry lookups stay with the router
         _snapshotless_cost_breakdown,  # pyright: ignore[reportPrivateUsage]  # validated against the CostBreakdown type
         _string_or_empty,  # pyright: ignore[reportPrivateUsage]  # the router lookup key is read the logging payload's way
+        get_provider_response_id,
         get_spend_logs_id,
         is_no_log_call,
         should_store_prompts_and_responses_in_spend_logs,
@@ -366,6 +367,12 @@ def spend_log_row_input(
 
     return {
         "request_id": get_spend_logs_id(
+            call_type or "acompletion",  # pyright: ignore[reportArgumentType]  # the logged call type, passed as main passes it
+            response_obj_dict,
+            kwargs,
+            metadata,
+        ),
+        "provider_response_id": get_provider_response_id(
             call_type or "acompletion",  # pyright: ignore[reportArgumentType]  # the logged call type, passed as main passes it
             response_obj_dict,
             kwargs,
@@ -498,6 +505,7 @@ def _spend_logs_payload(row: NativeSpendLogRow) -> SpendLogsPayload:
         request_duration_ms=row["request_duration_ms"],
         status=row["status"],
         litellm_call_id=row["litellm_call_id"],
+        provider_response_id=row["provider_response_id"],
     )
 
 

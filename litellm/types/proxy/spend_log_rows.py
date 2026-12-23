@@ -47,6 +47,7 @@ class NativeSpendLogRow(TypedDict):
     request_duration_ms: ReadOnly[int | None]
     status: ReadOnly[Literal["success", "failure"]]
     litellm_call_id: ReadOnly[str | None]
+    provider_response_id: ReadOnly[str | None]
 
 
 class LedgerColumns(TypedDict):

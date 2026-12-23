@@ -89,7 +89,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     _snapshotless_cost_breakdown,
     _string_or_empty,
     _without_tokens,
-    get_spend_logs_id,
+    get_spend_log_ids,
     redact_logged_api_key,
     requester_ip_address_logging_disabled,
     sanitize_error_information_for_spend_logs,
@@ -247,8 +247,8 @@ _BATCH_TRACE_CALL_TYPES: Final = frozenset(
 
 
 def _get_batch_trace_session_id(call_type: str | None, request_id: str | None) -> str | None:
-    """A batch's create row and its poller-written cost row both derive their request id
-    from the same batch id (the cost row appends BATCH_COST_REQUEST_ID_SUFFIX), so using
+    """A batch's create row carries the batch id as its provider response id and its
+    poller-written cost row derives its request id from it (appending BATCH_COST_REQUEST_ID_SUFFIX), so using
     that id as the session groups the batch lifecycle into one trace on the logs UI. The
     poller builds its own logging context, so per-request trace ids can never link them.
     """
@@ -805,7 +805,7 @@ def logging_payload(
     ) and isinstance(_combined_usage, litellm.Usage):
         usage = _combined_usage.model_dump()
 
-    id = get_spend_logs_id(call_type or "acompletion", response_obj_dict, kwargs, metadata)
+    id, provider_response_id = get_spend_log_ids(call_type or "acompletion", response_obj_dict, kwargs, metadata)
     standard_logging_payload: Final = cast(StandardLoggingPayload | None, kwargs.get("standard_logging_object", None))
     standard_logging_metadata: Final = cast(  # cast-ok: excluded fields can remove metadata from the payload
         StandardLoggingMetadata,
@@ -1154,13 +1154,16 @@ def logging_payload(
                 metadata=metadata,
                 standard_logging_payload=standard_logging_payload,
                 omit_when_missing=_omits_session_id_when_missing(metadata),
-                batch_trace_session_id=_get_batch_trace_session_id(call_type=call_type, request_id=id),
+                batch_trace_session_id=_get_batch_trace_session_id(
+                    call_type=call_type, request_id=provider_response_id or id
+                ),
             ),
             request_duration_ms=_get_request_duration_ms(start_time, end_time),
             status=_get_status_for_spend_log(
                 metadata=metadata,
             ),
             litellm_call_id=litellm_call_id,
+            provider_response_id=provider_response_id,
         )
 
         spend_tracking_utils.verbose_proxy_logger.debug(

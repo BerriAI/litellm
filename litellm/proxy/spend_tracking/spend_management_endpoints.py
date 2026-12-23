@@ -134,7 +134,7 @@ _SPEND_LOG_LIST_COLUMNS: Final = """
                 cache_hit, cache_key, request_tags, team_id,
                 organization_id, end_user, requester_ip_address,
                 session_id, status, mcp_namespaced_tool_name, agent_id,
-                litellm_call_id,
+                litellm_call_id, provider_response_id,
                 COALESCE(request_duration_ms,
                     (EXTRACT(EPOCH FROM ("endTime" - "startTime")) * 1000)::INTEGER) AS request_duration_ms
 """
@@ -291,7 +291,7 @@ def _spend_log_id_filter(
 ) -> tuple[str, tuple[object, ...]]:
     match id_column:
         case "request_id":
-            return "request_id = $1", (lookup_id,)
+            return "(request_id = $1 OR provider_response_id = $1)", (lookup_id,)
         case "litellm_call_id":
             bounds: Final = tuple(
                 (operator, bound.isoformat())
@@ -474,10 +474,18 @@ class _LitellmCallIdEquals(TypedDict):
     litellm_call_id: ReadOnly[str]
 
 
-def _request_id_or_call_id_clause(request_id: str) -> tuple[_RequestIdEquals, _LitellmCallIdEquals]:
+class _ProviderResponseIdEquals(TypedDict):
+    provider_response_id: ReadOnly[str]
+
+
+def _request_id_or_call_id_clause(
+    request_id: str,
+) -> tuple[_RequestIdEquals, _ProviderResponseIdEquals, _LitellmCallIdEquals]:
+    """A row is named by its own id, by the id the provider gave its response, or by the call id the client holds."""
     request_id_clause: Final[_RequestIdEquals] = {"request_id": request_id}
+    provider_response_id_clause: Final[_ProviderResponseIdEquals] = {"provider_response_id": request_id}
     call_id_clause: Final[_LitellmCallIdEquals] = {"litellm_call_id": request_id}
-    return (request_id_clause, call_id_clause)
+    return (request_id_clause, provider_response_id_clause, call_id_clause)
 
 
 async def _find_spend_log_owners(
@@ -2554,12 +2562,13 @@ def _build_spend_log_search_condition(
     end_date: datetime,
     next_param_index: int,
 ) -> _SpendLogSearchCondition:
-    """request_id (indexed) matches across all time; the unindexed id columns only inside the window."""
+    """request_id and provider_response_id (indexed) match across all time; the unindexed id columns only inside
+    the window."""
     raw: Final = f"${next_param_index}"
     window_start: Final = f"${next_param_index + 1}"
     window_end: Final = f"${next_param_index + 2}"
     sql: Final = (
-        f"(request_id = {raw} OR ("
+        f"(request_id = {raw} OR provider_response_id = {raw} OR ("
         f"\"startTime\" >= ({window_start}::timestamptz AT TIME ZONE 'UTC') "
         f"AND \"startTime\" <= ({window_end}::timestamptz AT TIME ZONE 'UTC') "
         f'AND (litellm_call_id = {raw} OR api_key = {raw} OR team_id = {raw} OR "user" = {raw} OR end_user = {raw} '
@@ -2690,9 +2699,9 @@ async def ui_view_spend_logs(
     search: str | None = fastapi.Query(
         default=None,
         description=(
-            "Match a log whose request_id, litellm_call_id, api_key (hash), team_id, user, end_user, "
-            "session_id, or model_id equals this value. request_id matches across all time; the other columns "
-            "match inside start_date/end_date, which stay required"
+            "Match a log whose request_id, provider_response_id, litellm_call_id, api_key (hash), team_id, user, "
+            "end_user, session_id, or model_id equals this value. request_id and provider_response_id match "
+            "across all time; the other columns match inside start_date/end_date, which stay required"
         ),
     ),
 ):
@@ -2977,7 +2986,7 @@ async def ui_view_spend_logs(
         request_id_filter: Final = where_conditions.get("request_id")
         exact_request_id_first: Final = f"(request_id = ${p}) DESC, " if isinstance(request_id_filter, str) else ""
         if isinstance(request_id_filter, str):
-            sql_conditions.append(f"(request_id = ${p} OR litellm_call_id = ${p})")
+            sql_conditions.append(f"(request_id = ${p} OR provider_response_id = ${p} OR litellm_call_id = ${p})")
             sql_params.append(request_id_filter)
             p += 1
 
@@ -5238,7 +5247,8 @@ def _spend_log_payload_query(
     scope_sql: Final = f" AND {scope_clause}" if scope_clause else ""
     return (
         f"""
-            SELECT request_id, messages, response, proxy_server_request, metadata, "user", team_id
+            SELECT request_id, provider_response_id, messages, response, proxy_server_request, metadata,
+                "user", team_id
             FROM "LiteLLM_SpendLogs"
             WHERE {id_filter}{scope_sql}
             LIMIT 1
@@ -5297,7 +5307,9 @@ async def _resolve_spend_log_payload_row(
 
 
 def _stored_request_id(row: Mapping[str, object] | None, lookup_id: str) -> str:
-    stored: Final = None if row is None else row.get("request_id")
+    """The id a logging integration filed the request under: the provider's response id, which a row logged before
+    that id had a column of its own holds as its ``request_id``."""
+    stored: Final = None if row is None else row.get("provider_response_id") or row.get("request_id")
     return stored if isinstance(stored, str) else lookup_id
 
 

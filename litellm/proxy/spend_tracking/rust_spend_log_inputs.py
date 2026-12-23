@@ -127,7 +127,7 @@ def _row_input(kwargs: Mapping[str, object], response: object, start_time: datet
         )
     except Exception as error:  # noqa: BLE001  # update_database logs a row it cannot build and still charges it
         return {"unbuildable": str(error)}
-    return {key: value for key, value in built.items() if key != "request_id"}
+    return {key: value for key, value in built.items() if key not in ("request_id", "provider_response_id")}
 
 
 def _row(

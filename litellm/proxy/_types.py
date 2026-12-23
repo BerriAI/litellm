@@ -4347,6 +4347,7 @@ class SpendLogsPayload(TypedDict):
     request_duration_ms: int | None
     status: Literal["success", "failure"]
     litellm_call_id: ReadOnly[str | None]
+    provider_response_id: ReadOnly[NotRequired[str | None]]
 
 
 class ManagementEndpointLoggingPayload(LiteLLMPydanticObjectBase):

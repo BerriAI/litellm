@@ -96,6 +96,7 @@ pub(crate) fn python_row(request_id: &str, fields: &str) -> String {
         "request_duration_ms": 1000,
         "status": "success",
         "litellm_call_id": null,
+        "provider_response_id": null,
     }) {
         Value::Object(row) => row,
         _ => Map::new(),

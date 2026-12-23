@@ -2006,7 +2006,7 @@ class TestOpenAIPassthroughResponsesStreamingSpendLog:
         assert spend_log_row["completion_tokens"] == self.OUTPUT_TOKENS
         assert spend_log_row["total_tokens"] == self.INPUT_TOKENS + self.OUTPUT_TOKENS
         assert spend_log_row["spend"] == pytest.approx(self._expected_spend())
-        assert spend_log_row["request_id"] == self.RESPONSE_ID
+        assert spend_log_row["provider_response_id"] == self.RESPONSE_ID
         assert spend_log_row["model"] == "gpt-4o-mini"
 
         row_metadata = json.loads(spend_log_row["metadata"])
@@ -2285,7 +2285,7 @@ class TestOpenAIPassthroughEmbeddingsSpendLog:
         assert spend_log_row["spend"] == pytest.approx(self._expected_spend())
         assert spend_log_row["model"] == self.MODEL
         assert spend_log_row["custom_llm_provider"] == "openai"
-        assert spend_log_row["request_id"] == self.CALL_ID
+        assert spend_log_row["litellm_call_id"] == self.CALL_ID
 
 
 RESPONSES_URL: Final = "https://api.openai.com/v1/responses"
@@ -2770,7 +2770,7 @@ class TestOpenAIPassthroughResponsesSubRouteBilling:
         assert first.spend_row["request_id"].startswith(STORED_RESPONSE_ID)
         assert not later.spend_row["spend"]
         assert not later.spend_row["total_tokens"]
-        assert later.spend_row["request_id"] == later_call_id
+        assert later.spend_row["litellm_call_id"] == later_call_id
 
     @pytest.mark.asyncio
     async def test_the_proxy_database_keeps_a_background_response_billed_once(self, local_model_cost_map, monkeypatch):
@@ -3701,7 +3701,7 @@ class TestOpenAIPassthroughBackgroundResponseCreatorBilling:
         (read_row,) = rows.logged_for(READER_METADATA["user_api_key_team_id"])
         assert len(rows.billed()) == 1
         _assert_billed_to_the_creator(rows.billed()[0], create_row, await _reader_paid_spend())
-        assert read_row["request_id"] == READ_CALL_ID
+        assert read_row["litellm_call_id"] == READ_CALL_ID
         assert read_row["team_id"] == READER_METADATA["user_api_key_team_id"]
         assert not read_row["spend"]
 
@@ -3741,7 +3741,7 @@ class TestOpenAIPassthroughBackgroundResponseCreatorBilling:
 
         read_row: Final = rows.spend_rows()[-1]
         assert [row.spend_row["team_id"] for row in rows.billed()] == [CREATOR_METADATA["user_api_key_team_id"]]
-        assert read_row["request_id"] == READ_CALL_ID
+        assert read_row["litellm_call_id"] == READ_CALL_ID
         assert not read_row["spend"]
 
     @pytest.mark.asyncio
@@ -4301,7 +4301,7 @@ class TestOpenAIPassthroughBackgroundResponseCreatorBilling:
 
         (read_row,) = rows.logged_for(READER_METADATA["user_api_key_team_id"])
         assert dispatch.refused == [CREATE_CALL_ID]
-        assert read_row["request_id"] == READ_CALL_ID
+        assert read_row["litellm_call_id"] == READ_CALL_ID
         assert not read_row["spend"]
         assert rows.billed() == ()
 
@@ -5280,7 +5280,7 @@ class TestInteractionsPassthroughBackgroundCreatorBilling:
             passthrough_logging, interactions_url, provider, _interaction("completed", INTERACTION_USAGE)
         )
 
-        assert [row.spend_row["request_id"] for row in rows.billed()] == [CREATE_CALL_ID]
+        assert [row.spend_row["litellm_call_id"] for row in rows.billed()] == [CREATE_CALL_ID]
         assert rows.billed()[0].spend_row["spend"] == pytest.approx(_interaction_cost(provider))
         assert creators.rows == {}
 
@@ -5300,7 +5300,7 @@ class TestInteractionsPassthroughBackgroundCreatorBilling:
         fetch.outcomes.put_nowait(Fetched(body=_interaction("failed", None)))
         await _poll_settled(creators)
 
-        assert [row["request_id"] for row in rows.spend_rows()] == [CREATE_CALL_ID]
+        assert [row["litellm_call_id"] for row in rows.spend_rows()] == [CREATE_CALL_ID]
         assert not rows.spend_rows()[0]["spend"]
         assert creators.rows == {}
 

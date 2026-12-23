@@ -104,7 +104,7 @@ def test_reused_ollama_ids_have_distinct_response_and_spend_ids() -> None:
             start_time=FIXED_TIME,
             end_time=FIXED_TIME,
         )
-        assert logged["request_id"] == response.id
+        assert logged["provider_response_id"] == response.id
         reparsed: Final = convert_to_model_response_object(
             response_object=response.model_dump(), model_response_object=ModelResponse()
         )

@@ -7,6 +7,7 @@ import json
 import operator
 import re
 import sqlite3
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import timezone
 from functools import partial
@@ -82,7 +83,7 @@ def _filter_logs_by_date_range(logs, where):
 
 
 _SEARCH_CLAUSE_RE = re.compile(
-    r'\(request_id = \$(\d+) OR \("startTime" >= \(\$(\d+)::timestamptz AT TIME ZONE \'UTC\'\) '
+    r'\(request_id = \$(\d+) OR provider_response_id = \$\1 OR \("startTime" >= \(\$(\d+)::timestamptz AT TIME ZONE \'UTC\'\) '
     r'AND "startTime" <= \(\$(\d+)::timestamptz AT TIME ZONE \'UTC\'\) '
     r'AND \(litellm_call_id = \$\1 OR api_key = \$\1 OR team_id = \$\1 OR "user" = \$\1 OR end_user = \$\1 '
     r"OR session_id = \$\1 OR model_id = \$\1\)\)\)"
@@ -90,8 +91,8 @@ _SEARCH_CLAUSE_RE = re.compile(
 
 
 def _matches_spend_log_search(log, search):
-    """Mirror the search clause: request_id across all time, the other id columns inside the window."""
-    if log.get("request_id") == search["value"]:
+    """Mirror the search clause: request_id and provider_response_id across all time, the other id columns inside the window."""
+    if search["value"] in (log.get("request_id"), log.get("provider_response_id")):
         return True
     if not _filter_logs_by_date_range([log], {"startTime": {"gte": search["gte"], "lte": search["lte"]}}):
         return False
@@ -152,7 +153,9 @@ def _reconstruct_ui_where_from_sql(sql_query, params):
         api_key_not_in = re.fullmatch(r"api_key NOT IN \(\$(\d+), \$(\d+)\)", cond)
         api_key_any = re.fullmatch(r"api_key = ANY\(\$(\d+)::text\[\]\)", cond)
         organization_any = re.fullmatch(r'"?organization_id"? = ANY\(\$(\d+)::text\[\]\)', cond)
-        req_or_call = re.fullmatch(r"\(request_id = \$(\d+) OR litellm_call_id = \$\1\)", cond)
+        req_or_call = re.fullmatch(
+            r"\(request_id = \$(\d+) OR provider_response_id = \$\1 OR litellm_call_id = \$\1\)", cond
+        )
         if req_or_call:
             where["request_id_or_call_id"] = params[int(req_or_call.group(1)) - 1]
         elif gte:
@@ -774,6 +777,7 @@ def test_ui_view_request_response_forbids_non_admin_without_db(client, monkeypat
 
 ignored_keys = [
     "request_id",
+    "provider_response_id",
     "litellm_call_id",
     "metadata.litellm_call_id",
     "session_id",
@@ -2714,7 +2718,7 @@ async def test_ui_view_spend_logs_request_id_lookup_ignores_date_window(client, 
         rows = _filter_logs_by_date_range(mock_spend_logs, where)
         rid_either = where.get("request_id_or_call_id")
         if rid_either:
-            rows = [r for r in rows if rid_either in (r["request_id"], r.get("litellm_call_id"))]
+            rows = [r for r in rows if rid_either in (r["request_id"], r.get("provider_response_id"), r.get("litellm_call_id"))]
         elif where.get("request_id"):
             rows = [r for r in rows if r["request_id"] == where["request_id"]]
         return rows
@@ -2786,7 +2790,7 @@ async def test_ui_view_spend_logs_request_id_lookup_matches_litellm_call_id(clie
     def filter_fn(where):
         rid_either = where.get("request_id_or_call_id")
         if rid_either:
-            return [r for r in mock_spend_logs if rid_either in (r["request_id"], r.get("litellm_call_id"))]
+            return [r for r in mock_spend_logs if rid_either in (r["request_id"], r.get("provider_response_id"), r.get("litellm_call_id"))]
         if where.get("request_id"):
             return [r for r in mock_spend_logs if r["request_id"] == where["request_id"]]
         return list(mock_spend_logs)
@@ -3297,7 +3301,7 @@ async def test_ui_view_spend_logs_request_id_owner_lookup_drops_window_keeps_sco
         rows = _filter_logs_by_date_range(mock_spend_logs, where)
         rid_either = where.get("request_id_or_call_id")
         if rid_either:
-            rows = [r for r in rows if rid_either in (r["request_id"], r.get("litellm_call_id"))]
+            rows = [r for r in rows if rid_either in (r["request_id"], r.get("provider_response_id"), r.get("litellm_call_id"))]
         elif where.get("request_id"):
             rows = [r for r in rows if r["request_id"] == where["request_id"]]
         return rows
@@ -3344,7 +3348,7 @@ def test_build_spend_log_search_condition_windows_every_branch_except_request_id
     )
 
     assert condition.sql == (
-        "(request_id = $3 OR (\"startTime\" >= ($4::timestamptz AT TIME ZONE 'UTC') "
+        "(request_id = $3 OR provider_response_id = $3 OR (\"startTime\" >= ($4::timestamptz AT TIME ZONE 'UTC') "
         "AND \"startTime\" <= ($5::timestamptz AT TIME ZONE 'UTC') "
         'AND (litellm_call_id = $3 OR api_key = $3 OR team_id = $3 OR "user" = $3 OR end_user = $3 OR session_id = $3 OR model_id = $3)))'
     )
@@ -4234,6 +4238,8 @@ class TestSpendLogsPayload:
             )
             if differences:
                 pytest.fail(f"Dictionary mismatch: {differences}")
+            assert payload["provider_response_id"] == response.id
+            assert uuid.UUID(payload["request_id"]).version == 4
 
     def mock_anthropic_response(*args, **kwargs):
         mock_response = MagicMock()
@@ -6636,7 +6642,7 @@ async def test_view_spend_logs_internal_user_combines_user_with_request_id(clien
         where = mock_client.db.captured_where
         assert where is not None
         assert where["user"] == "internal-user-2"
-        assert where["OR"] == ({"request_id": "req-abc"}, {"litellm_call_id": "req-abc"})
+        assert where["OR"] == ({"request_id": "req-abc"}, {"provider_response_id": "req-abc"}, {"litellm_call_id": "req-abc"})
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
@@ -6661,7 +6667,7 @@ async def test_view_spend_logs_non_date_range_combines_user_with_request_id(clie
         where = mock_client.db.captured_where
         assert where is not None
         assert where["user"] == "internal-user-3"
-        assert where["OR"] == ({"request_id": "req-xyz"}, {"litellm_call_id": "req-xyz"})
+        assert where["OR"] == ({"request_id": "req-xyz"}, {"provider_response_id": "req-xyz"}, {"litellm_call_id": "req-xyz"})
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 

@@ -226,7 +226,8 @@ def test_a_golden_scenario_row(monkeypatch: pytest.MonkeyPatch, name: str) -> No
 
     row: Final = get_logging_payload(kwargs=kwargs, response_obj={"id": f"resp-{name}"}, start_time=_NOW, end_time=_NOW)
 
-    assert row["request_id"] == f"resp-{name}"
+    if row["provider_response_id"] != f"resp-{name}":
+        pytest.fail(f"{name} stored provider_response_id {row['provider_response_id']!r}")
 
 
 def _nested(depth: int) -> object:

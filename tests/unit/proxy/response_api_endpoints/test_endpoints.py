@@ -3463,7 +3463,7 @@ class TestResponsesWSFirstFrameModelAuth:
         assert row["model_group"] == "mini-group"
         assert json.loads(row["request_tags"]) == ["ws-tag"]
         assert row["spend"] == 0.5
-        assert row["request_id"] == write["kwargs"]["litellm_call_id"] and len(row["request_id"]) == 36
+        assert row["litellm_call_id"] == write["kwargs"]["litellm_call_id"] and len(row["request_id"]) == 36
         assert json.loads(row["proxy_server_request"]) == (
             {"input": "my email is <EMAIL_ADDRESS>", "metadata": {"trace": "t1"}, "model": "gpt-4o-mini"}
             if outcome == "refused"
@@ -4852,7 +4852,7 @@ class TestResponsesWSFirstFrameModelAuth:
         )
         assert release.await_count == 1
         assert release.await_args.kwargs["budget_reservation"] == budget_reservation
-        assert [row["request_id"] for row in rows_while_open] == [
+        assert [row["litellm_call_id"] for row in rows_while_open] == [
             write["kwargs"]["litellm_call_id"] for write in writes[:2]
         ]
         assert len({row["request_id"] for row in rows_while_open}) == 2

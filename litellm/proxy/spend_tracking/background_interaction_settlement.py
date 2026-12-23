@@ -116,8 +116,16 @@ class _SpendLogKey(TypedDict):
     request_id: ReadOnly[str]
 
 
+class _ProviderResponseKey(TypedDict):
+    provider_response_id: ReadOnly[str]
+
+
+class _NamedByInteraction(TypedDict):
+    OR: ReadOnly[tuple[_SpendLogKey, _ProviderResponseKey]]
+
+
 class _SpendLogLookup(Protocol):
-    def find_unique(self, *, where: _SpendLogKey) -> Awaitable[object | None]: ...
+    def find_first(self, *, where: _NamedByInteraction) -> Awaitable[object | None]: ...
 
 
 _CLEARED_CREATE_CONTEXT: Final[Mapping[str, object]] = MappingProxyType({})
@@ -240,9 +248,21 @@ class PrismaBackgroundSettlementStore:
     async def _outcome_a_dead_settler_left(self, interaction_id: str) -> Literal["billed", "unsettled"] | None:
         if not self.spend_logs_kept():
             return "unsettled"
-        if await self.spend_logs.find_unique(where=_SpendLogKey(request_id=interaction_id)) is None:
+        if await self._creation_row(interaction_id) is None:
             return None
         return "billed"
+
+    def _creation_row(self, interaction_id: str) -> Awaitable[object | None]:
+        """The row the interaction's settlement logged: under the interaction's id as its ``request_id`` before the
+        provider's id had a column of its own, and with it as ``provider_response_id`` since."""
+        return self.spend_logs.find_first(
+            where={
+                "OR": (
+                    _SpendLogKey(request_id=interaction_id),
+                    _ProviderResponseKey(provider_response_id=interaction_id),
+                )
+            }
+        )
 
     @property
     def _lease(self) -> timedelta:

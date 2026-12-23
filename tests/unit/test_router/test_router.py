@@ -2812,7 +2812,7 @@ async def test_continued_stream_success_log_bills_every_cut_leg(
         success["prompt_tokens"],
         success["completion_tokens"],
     )
-    assert {chunk.id for chunk in chunks} == {spend_row["request_id"]}
+    assert {chunk.id for chunk in chunks} == {spend_row["provider_response_id"]}
 
 
 @pytest.mark.asyncio

@@ -70,6 +70,11 @@ END_USER_RESTRICTED_PREDICATE: Final = (
 REQUEST_LOG_INDEXES: Final = (
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_api_key_startTime_idx", '("api_key", "startTime")'),
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_litellm_call_id_idx", '("litellm_call_id")'),
+    RequestLogIndex(
+        "LiteLLM_SpendLogs",
+        "LiteLLM_SpendLogs_provider_response_id_idx",
+        '("provider_response_id") WHERE (provider_response_id IS NOT NULL)',
+    ),
     RequestLogIndex("LiteLLM_DailyUserSpend", "LiteLLM_DailyUserSpend_api_key_date_idx", '("api_key", "date")'),
     RequestLogIndex(
         "LiteLLM_EndUserTable",

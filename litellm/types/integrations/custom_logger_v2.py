@@ -376,6 +376,7 @@ class Cost(Record):
 
 class SpendLogId(Record):
     id: str | None = None
+    provider_response_id: str | None = None
 
 
 class BilledRetryAttempt(Record):

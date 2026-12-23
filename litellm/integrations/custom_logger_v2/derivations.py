@@ -594,17 +594,25 @@ def _response_ids(response: object) -> Mapping[str, object]:
 
 
 def _spend_log_id(row: Mapping[str, object], response: object) -> SpendLogId:
-    from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_provider_response_id, get_spend_logs_id
 
     call_type: Final = row.get("call_type") or "acompletion"
+    response_ids: Final = _response_ids(response)
+    metadata: Final = spend_metadata(mapping(row.get("litellm_params")) or {})
     return coerce_record(
         SpendLogId,
         {
             "id": get_spend_logs_id(
                 call_type,  # pyright: ignore[reportArgumentType]  # the writer passes the logged call type unchecked
-                _response_ids(response),
+                response_ids,
                 row,
-                spend_metadata(mapping(row.get("litellm_params")) or {}),
+                metadata,
+            ),
+            "provider_response_id": get_provider_response_id(
+                call_type,  # pyright: ignore[reportArgumentType]  # the writer passes the logged call type unchecked
+                response_ids,
+                row,
+                metadata,
             ),
         },
     )

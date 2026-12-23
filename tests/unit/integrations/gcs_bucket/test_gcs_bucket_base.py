@@ -33,7 +33,7 @@ def test_ollama_payload_key_matches_returned_response_id() -> None:
     object_name: Final = logger._get_object_name({}, {"error_str": None}, response)
     assert response.id != "chatcmpl-0"
     assert object_name.split("/", 1)[1] == response.id
-    assert logged["request_id"] == response.id
+    assert logged["provider_response_id"] == response.id
 
 
 class TestGCSBucketBase:
@@ -51,12 +51,8 @@ class TestGCSBucketBase:
             mock_token = "mock-token"
 
             with (
-                patch(
-                    "litellm.vertex_chat_completion.ensure_access_token"
-                ) as mock_ensure_token,
-                patch(
-                    "litellm.vertex_chat_completion._get_token_and_url"
-                ) as mock_get_token,
+                patch("litellm.vertex_chat_completion.ensure_access_token") as mock_ensure_token,
+                patch("litellm.vertex_chat_completion._get_token_and_url") as mock_get_token,
             ):
                 mock_ensure_token.return_value = (mock_auth_header, test_project_id)
                 mock_get_token.return_value = (mock_token, "mock-url")
@@ -94,12 +90,8 @@ class TestGCSBucketBase:
         mock_token = "mock-token"
 
         with (
-            patch(
-                "litellm.vertex_chat_completion.ensure_access_token"
-            ) as mock_ensure_token,
-            patch(
-                "litellm.vertex_chat_completion._get_token_and_url"
-            ) as mock_get_token,
+            patch("litellm.vertex_chat_completion.ensure_access_token") as mock_ensure_token,
+            patch("litellm.vertex_chat_completion._get_token_and_url") as mock_get_token,
         ):
             mock_ensure_token.return_value = (mock_auth_header, None)
             mock_get_token.return_value = (mock_token, "mock-url")
@@ -162,11 +154,7 @@ class TestGCSBucketBase:
         logger = GCSBucketLogger.__new__(GCSBucketLogger)
 
         object_name = logger._get_object_name(
-            kwargs={
-                "litellm_params": {
-                    "metadata": {"gcs_log_id": "../../target?uploadType=media"}
-                }
-            },
+            kwargs={"litellm_params": {"metadata": {"gcs_log_id": "../../target?uploadType=media"}}},
             logging_payload={"id": "payload"},
             response_obj={"id": "response-id"},
         )

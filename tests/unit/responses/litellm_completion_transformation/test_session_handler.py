@@ -1455,16 +1455,21 @@ class _SqliteBackedPrismaDB:
         self,
         rows: list[tuple[str, str, str, str, str | None, str | None]],
         metadata: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
+        provider_response_ids: Mapping[str, str] = MappingProxyType({}),
     ) -> None:
         self._connection = sqlite3.connect(":memory:")
         self._connection.row_factory = sqlite3.Row
         self._connection.execute(
             'CREATE TABLE "LiteLLM_SpendLogs" '
-            '(request_id TEXT, api_key TEXT, session_id TEXT, "endTime" TEXT, "user" TEXT, team_id TEXT, metadata TEXT)'
+            '(request_id TEXT, api_key TEXT, session_id TEXT, "endTime" TEXT, "user" TEXT, team_id TEXT, '
+            "metadata TEXT, provider_response_id TEXT)"
         )
         self._connection.executemany(
-            'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [(*row, json.dumps(metadata[row[0]]) if row[0] in metadata else None) for row in rows],
+            'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+                (*row, json.dumps(metadata[row[0]]) if row[0] in metadata else None, provider_response_ids.get(row[0]))
+                for row in rows
+            ],
         )
         self.reads: list[tuple[object, ...]] = []
 
@@ -1773,6 +1778,150 @@ async def test_a_turn_continued_along_a_stored_path_takes_the_session_of_the_tur
 
     assert session["previous_response_ids"] == ("root", "child")
     assert session["litellm_session_id"] == "second-session"
+
+
+@pytest.mark.asyncio
+async def test_a_response_id_finds_the_turns_logged_under_ids_of_their_own():
+    """A row's request_id is the proxy's own, so the id a client chains from is the row's provider_response_id."""
+    fake_prisma_client: Final = _FakePrismaClient(results=[])
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("row-root", "key", "session", "2026-01-01T00:00:01", "", ""),
+            ("row-child", "key", "session", "2026-01-01T00:00:02", "", ""),
+            ("row-sibling", "key", "session", "2026-01-01T00:00:03", "", ""),
+        ],
+        metadata={
+            "row-root": _stored_path(),
+            "row-child": _stored_path("resp_root"),
+            "row-sibling": _stored_path("resp_root"),
+        },
+        provider_response_ids={"row-root": "resp_root", "row-child": "resp_child", "row-sibling": "resp_sibling"},
+    )
+    fake_prisma_client.db = sqlite_db
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        spend_logs: Final = await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id("resp_child")
+        session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            "resp_child"
+        )
+
+    assert [row["request_id"] for row in spend_logs] == ["row-root", "row-child"]
+    assert session["previous_response_ids"] == ("row-root", "row-child")
+
+
+@pytest.mark.asyncio
+async def test_a_response_id_two_owners_both_received_replays_neither_history():
+    """A provider that repeats its ids gives two keys the same one, and the id alone cannot say whose turns to send."""
+    fake_prisma_client: Final = _FakePrismaClient(results=[])
+    fake_prisma_client.db = _SqliteBackedPrismaDB(
+        [
+            ("row-victim", "victim-key", "victim-session", "2026-01-01T00:00:01", "", ""),
+            ("row-attacker", "attacker-key", "attacker-session", "2026-01-01T00:00:02", "", ""),
+        ],
+        metadata={"row-victim": _stored_path(), "row-attacker": _stored_path()},
+        provider_response_ids={"row-victim": "resp_static", "row-attacker": "resp_static"},
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        spend_logs: Final = await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id("resp_static")
+
+    assert list(spend_logs) == []
+
+
+@pytest.mark.asyncio
+async def test_a_response_id_one_owner_received_twice_replays_only_the_newest_conversation():
+    """Two conversations of one key that ended on the same provider id must not be sent to the model as one."""
+    fake_prisma_client: Final = _FakePrismaClient(results=[])
+    fake_prisma_client.db = _SqliteBackedPrismaDB(
+        [
+            ("row-old-root", "key", "old-session", "2026-01-01T00:00:01", "", ""),
+            ("row-old", "key", "old-session", "2026-01-01T00:00:02", "", ""),
+            ("row-new-root", "key", "new-session", "2026-01-01T00:00:03", "", ""),
+            ("row-new", "key", "new-session", "2026-01-01T00:00:04", "", ""),
+        ],
+        metadata={
+            "row-old-root": _stored_path(),
+            "row-old": _stored_path("resp_old_root"),
+            "row-new-root": _stored_path(),
+            "row-new": _stored_path("resp_new_root"),
+        },
+        provider_response_ids={
+            "row-old-root": "resp_old_root",
+            "row-old": "resp_static",
+            "row-new-root": "resp_new_root",
+            "row-new": "resp_static",
+        },
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        spend_logs: Final = await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id("resp_static")
+
+    assert [row["request_id"] for row in spend_logs] == ["row-new-root", "row-new"]
+
+
+@pytest.mark.asyncio
+async def test_a_path_stored_before_the_upgrade_replays_only_the_rows_it_names():
+    """An old path names its turns by the provider's id, which was their request_id. A newer row of the same owner
+    whose provider repeated that id is another conversation's turn."""
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("resp_old_root", "key", "old-session", "2026-01-01T00:00:01", "", ""),
+            ("resp_old_child", "key", "old-session", "2026-01-01T00:00:02", "", ""),
+            ("row-unrelated", "key", "new-session", "2026-01-01T00:00:03", "", ""),
+        ],
+        metadata={
+            "resp_old_root": _stored_path(),
+            "resp_old_child": _stored_path("resp_old_root"),
+            "row-unrelated": _stored_path(),
+        },
+        provider_response_ids={"row-unrelated": "resp_old_root"},
+    )
+
+    assert await _history_request_ids(sqlite_db, "resp_old_child") == ["resp_old_root", "resp_old_child"]
+
+
+@pytest.mark.asyncio
+async def test_a_path_naming_a_missed_turn_by_a_repeated_provider_id_replays_the_newest_turn_before_its_end():
+    """A turn whose lookup missed is named by its provider id. When the provider repeated that id, the turn the path
+    means is the newest one carrying it that ended no later than the turn being continued."""
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("row-earlier", "key", "earlier-session", "2026-01-01T00:00:01", "", ""),
+            ("row-root", "key", "session", "2026-01-01T00:00:02", "", ""),
+            ("row-child", "key", "session", "2026-01-01T00:00:03", "", ""),
+            ("row-later", "key", "later-session", "2026-01-01T00:00:04", "", ""),
+        ],
+        metadata={
+            "row-earlier": _stored_path(),
+            "row-root": _stored_path(),
+            "row-child": _stored_path("resp_static"),
+            "row-later": _stored_path(),
+        },
+        provider_response_ids={
+            "row-earlier": "resp_static",
+            "row-root": "resp_static",
+            "row-child": "resp_child",
+            "row-later": "resp_static",
+        },
+    )
+
+    assert await _history_request_ids(sqlite_db, "resp_child") == ["row-root", "row-child"]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_given_the_provider_id_of_the_missed_turn_it_continued_still_replays_that_turn():
+    """The path names the parent by a provider id the child's own response repeated, and the child is not its own
+    parent."""
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("row-root", "key", "session", "2026-01-01T00:00:01", "", ""),
+            ("row-child", "key", "session", "2026-01-01T00:00:02", "", ""),
+        ],
+        metadata={"row-root": _stored_path(), "row-child": _stored_path("resp_static")},
+        provider_response_ids={"row-root": "resp_static", "row-child": "resp_static"},
+    )
+
+    assert await _history_request_ids(sqlite_db, "row-child") == ["row-root", "row-child"]
 
 
 @pytest.mark.asyncio
@@ -2239,9 +2388,7 @@ def _kept_in_cold_storage(
     }
 
 
-def _cold_storage_object(
-    declared_name: str, earlier_input: tuple[Mapping[str, object], ...] = ()
-) -> dict[str, object]:
+def _cold_storage_object(declared_name: str, earlier_input: tuple[Mapping[str, object], ...] = ()) -> dict[str, object]:
     return {
         "messages": [*earlier_input, {"role": "user", "content": "Fetch document N-42"}],
         "model_parameters": {
@@ -2488,7 +2635,9 @@ _ARN_ROUTE_THAT_FILLS: Final = {
 
 def _stored_turns(*spend_logs: dict[str, object]) -> StoredTurns:
     return StoredTurns(
-        spend_logs=cast(tuple[SpendLogsPayload, ...], spend_logs),  # cast-ok: rows hold only the fields the replay reads
+        spend_logs=cast(
+            tuple[SpendLogsPayload, ...], spend_logs
+        ),  # cast-ok: rows hold only the fields the replay reads
         proxy_server_requests=tuple(as_str_mapping(spend_log["proxy_server_request"]) for spend_log in spend_logs),
     )
 
@@ -2570,7 +2719,9 @@ async def test_a_stored_blank_user_turn_replays_the_placeholder_its_model_saw(
 
 @pytest.mark.asyncio
 async def test_a_stored_blank_user_turn_replays_as_sent_when_its_model_accepts_a_prefill() -> None:
-    replay: Final = await _replay_of_a_blank_follow_up(_ROUTE_THAT_ACCEPTS_A_PREFILL, [{"role": "user", "content": "   "}])
+    replay: Final = await _replay_of_a_blank_follow_up(
+        _ROUTE_THAT_ACCEPTS_A_PREFILL, [{"role": "user", "content": "   "}]
+    )
 
     assert replay == [("user", "What is 2+2?"), ("assistant", "Four."), ("user", "   "), ("assistant", "Eight.")]
 
@@ -2808,7 +2959,12 @@ async def test_previous_response_refuses_to_replay_a_redacted_turn_kept_in_cold_
     assert not route.called
 
 
-_CODE_WORD_LOOKUP: Final = {"type": "function_call", "call_id": "call_code_word", "name": "read_code_word", "arguments": "{}"}
+_CODE_WORD_LOOKUP: Final = {
+    "type": "function_call",
+    "call_id": "call_code_word",
+    "name": "read_code_word",
+    "arguments": "{}",
+}
 _CODE_WORD_RESULT: Final = {"type": "function_call_output", "call_id": "call_code_word", "output": "PLUM-42"}
 
 
@@ -2845,7 +3001,11 @@ async def test_previous_response_on_turns_stored_redacted_refuses_input_that_res
 @pytest.mark.parametrize(
     "resent_history",
     [
-        [*_CODE_WORD_TURN, {"role": "assistant", "content": "OK"}, {"role": "user", "content": "What is my code word?"}],
+        [
+            *_CODE_WORD_TURN,
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "What is my code word?"},
+        ],
         [{"role": "user", "content": "Look up my code word."}, _CODE_WORD_LOOKUP, _CODE_WORD_RESULT],
     ],
     ids=["assistant_reply", "tool_call"],
@@ -3179,11 +3339,15 @@ async def test_previous_response_replays_from_a_resend_kept_in_cold_storage_over
     )
     stored: Final = _StoredSpendLogs(
         (
-            _kept_in_cold_storage(_turn_stored_in_full(response_ids[0], [], "Bonjour."), stored_request, "cold/turn-1.json"),
+            _kept_in_cold_storage(
+                _turn_stored_in_full(response_ids[0], [], "Bonjour."), stored_request, "cold/turn-1.json"
+            ),
             _kept_in_cold_storage(
                 _turn_stored_redacted(response_ids[1], "Plan a Tokyo trip."), stored_request, "cold/turn-2.json"
             ),
-            _kept_in_cold_storage(_turn_stored_in_full(response_ids[2], [], "PLUM-42"), stored_request, "cold/turn-3.json"),
+            _kept_in_cold_storage(
+                _turn_stored_in_full(response_ids[2], [], "PLUM-42"), stored_request, "cold/turn-3.json"
+            ),
         )
     )
 
