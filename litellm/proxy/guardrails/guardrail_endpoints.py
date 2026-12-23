@@ -8,7 +8,7 @@ import inspect
 import json
 import os
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType, UnionType
@@ -200,6 +200,7 @@ def _reject_encrypted_litellm_params(litellm_params: object) -> None:
 _AUDIT_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _AUDITED_GUARDRAIL_FIELDS: Final = ("guardrail_id", "guardrail_name", "guardrail_info", "status", "team_id")
 _AUDITED_LITELLM_PARAMS: Final = ("guardrail", "mode", "default_on")
+_SIGNER_NEUTRAL_PATCH_PARAMS: Final = frozenset({"default_on"})
 _NEW_GUARDRAIL_STATUS: Final = "active"
 
 
@@ -633,7 +634,11 @@ def _signer_options_error(guardrail: Guardrail) -> str | None:
     return invalid_options_reason(litellm_params, guardrail)
 
 
-def _reject_invalid_signer_update(guardrail: Guardrail, caller: UserAPIKeyAuth) -> None:
+def _reject_invalid_signer_update(
+    guardrail: Guardrail, caller: UserAPIKeyAuth, *, changed_params: Iterable[str] | None = None
+) -> None:
+    if changed_params is not None and not set(changed_params) - _SIGNER_NEUTRAL_PATCH_PARAMS:
+        return
     options_error: Final = _signer_options_error(guardrail)
     if options_error is not None:
         raise HTTPException(
@@ -1794,7 +1799,7 @@ async def patch_guardrail(
             guardrail_info=guardrail_info,
             team_id=_as_str_object_mapping(existing_guardrail).get("team_id"),
         )
-        _reject_invalid_signer_update(guardrail, user_api_key_dict)
+        _reject_invalid_signer_update(guardrail, user_api_key_dict, changed_params=requested_litellm_params.keys())
         result: Final = _as_str_object_mapping(
             await _save_admin_guardrail(
                 guardrail_id=guardrail_id,

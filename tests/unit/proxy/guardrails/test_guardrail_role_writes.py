@@ -306,7 +306,7 @@ def test_a_role_whose_signer_update_is_rejected_is_not_shown_the_stored_setting(
         "end_user_token_header": f"x-litellm-{SECRET}",
     }
     table: Final = _Table(_row("one", signer))
-    edit: Final = {"litellm_params": {"default_on": True}}
+    edit: Final = {"litellm_params": {"mode": ["pre_mcp_call"]}}
 
     by_role: Final = _client(monkeypatch, table, Permission.GUARDRAIL_UPDATE).patch("/guardrails/one", json=edit)
     by_admin: Final = _client(monkeypatch, table, role=LitellmUserRoles.PROXY_ADMIN).patch("/guardrails/one", json=edit)

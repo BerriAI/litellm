@@ -12,6 +12,7 @@ Tests cover:
 import base64
 import datetime
 import json
+import pathlib
 import time
 from collections.abc import Callable, Mapping
 from typing import Any, Dict, Final, Optional
@@ -21,7 +22,7 @@ import jwt
 import pytest
 import respx
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 import litellm
 from litellm.types.guardrails import Guardrail
@@ -2667,6 +2668,108 @@ async def test_db_poll_of_a_signer_row_turned_invalid_refuses_to_sign_like_a_fre
     assert option in str(listing_exc.value.detail)
     assert len(_signer_mod.get_active_mcp_jwt_signers()) == 1
     assert await _published_discovery() == ([], None)
+
+
+def _unusable_signing_key(key: str, missing_dir: pathlib.Path) -> str:
+    pkcs8: Final = serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8
+    keys: Final[Mapping[str, Callable[[], str]]] = {
+        "ec": lambda: ec.generate_private_key(ec.SECP256R1())
+        .private_bytes(*pkcs8, serialization.NoEncryption())
+        .decode(),
+        "encrypted_rsa": lambda: rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        .private_bytes(*pkcs8, serialization.BestAvailableEncryption(b"passphrase"))
+        .decode(),
+        "missing_file": lambda: f"file://{missing_dir / 'signing-key.pem'}",
+    }
+    return keys[key]()
+
+
+_UNUSABLE_SIGNING_KEYS: Final = pytest.mark.parametrize("key", ["ec", "encrypted_rsa", "missing_file"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@_UNUSABLE_SIGNING_KEYS
+@pytest.mark.parametrize("load", ["db", "config"])
+async def test_signer_with_an_unusable_signing_key_refuses_to_sign_and_publishes_no_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, load: str, key: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+
+    monkeypatch.setenv("MCP_JWT_SIGNING_KEY", _unusable_signing_key(key, tmp_path))
+    handler: Final = InMemoryGuardrailHandler()
+    if load == "db":
+        handler.sync_guardrail_from_db(_stored_signer_row())
+    else:
+        handler.initialize_guardrail(_stored_signer_row(), source="config")
+
+    with pytest.raises(HTTPException) as listing_exc:
+        await _signer_mod.inject_mcp_jwt_headers_for_upstream(
+            UserAPIKeyAuth(api_key="hashed-key", user_id="alice"), for_list_tools=True
+        )
+
+    assert listing_exc.value.status_code == 500
+    assert "MCP_JWT_SIGNING_KEY" in str(listing_exc.value.detail)
+    assert str(tmp_path) not in str(listing_exc.value.detail)
+    assert await _published_discovery() == ([], None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@_UNUSABLE_SIGNING_KEYS
+async def test_admin_create_of_a_signer_with_an_unusable_signing_key_is_rejected_before_it_is_saved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, key: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+
+    monkeypatch.setenv("MCP_JWT_SIGNING_KEY", _unusable_signing_key(key, tmp_path))
+    registry: Final = MagicMock(add_guardrail_to_db=AsyncMock())
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry),
+        patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler()),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await _admin_write("create", _stored_signer_row(), "ttl_seconds", 120)
+
+    assert exc.value.status_code == 400
+    assert "MCP_JWT_SIGNING_KEY" in str(exc.value.detail)
+    assert registry.add_guardrail_to_db.await_count == 0
+    assert _signer_mod.get_active_mcp_jwt_signers() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@_INVALID_STORED_OPTIONS
+async def test_admin_can_switch_off_default_on_for_a_stored_signer_with_an_invalid_option(
+    option: str, value: object
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+
+    stored: Final = _stored_signer_row(**{option: value})
+    registry: Final = MagicMock(
+        get_guardrail_by_id_from_db=AsyncMock(return_value=stored),
+        update_guardrail_in_db=AsyncMock(side_effect=lambda **saved: saved["guardrail"]),
+    )
+    handler: Final = InMemoryGuardrailHandler()
+    handler.sync_guardrail_from_db(stored)
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry),
+        patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", handler),
+    ):
+        await _admin_write("patch", stored, "default_on", False)
+
+    assert registry.update_guardrail_in_db.await_args.kwargs["guardrail"]["litellm_params"].default_on is False
+    assert "Authorization" not in await _signer_mod.inject_mcp_jwt_headers_for_upstream(
+        UserAPIKeyAuth(api_key="hashed-key", user_id="alice"), for_list_tools=True
+    )
 
 
 @pytest.mark.parametrize("option", ["a2a_target_header", "end_user_token_header"])

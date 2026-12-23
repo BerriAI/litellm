@@ -84,6 +84,7 @@ from typing import TYPE_CHECKING, Final, Optional, TypeAlias
 
 import httpx
 import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -371,11 +372,19 @@ def _load_private_key_from_env(env_var: str) -> _SigningPrivateKey:
     key_material: Final = os.environ.get(env_var, "")
     if not key_material:
         raise ValueError(f"MCPJWTSigner: environment variable '{env_var}' is set but empty.")
-    key_bytes: Final = _read_key_bytes_from_material(key_material)
-    loaded: Final = serialization.load_pem_private_key(key_bytes, password=None)
+    try:
+        loaded: Final = serialization.load_pem_private_key(_read_key_bytes_from_material(key_material), password=None)
+    except OSError as exc:
+        raise ValueError(
+            f"MCPJWTSigner: could not read the key file named in '{env_var}': {exc.strerror or type(exc).__name__}"
+        ) from exc
+    except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
+        raise ValueError(f"MCPJWTSigner: could not load the private key in '{env_var}': {exc}") from exc
     if isinstance(loaded, (RSAPrivateKey, Ed25519PrivateKey)):
         return loaded
-    raise TypeError(f"MCPJWTSigner: unsupported private key type {type(loaded).__name__}; expected RSA or Ed25519.")
+    raise ValueError(
+        f"MCPJWTSigner: '{env_var}' holds an unsupported {type(loaded).__name__}; expected an RSA or Ed25519 key."
+    )
 
 
 def _generate_rsa_key_pair() -> RSAPrivateKey:
@@ -519,7 +528,7 @@ class MCPJWTSigner(CustomGuardrail):
         }
         super().__init__(**options)
 
-        key_material: Final = os.environ.get(self.SIGNING_KEY_ENV)
+        key_material: Final = os.environ.get(self.SIGNING_KEY_ENV) if config_error is None else None
         if key_material:
             self._private_key: _SigningPrivateKey = _load_private_key_from_env(self.SIGNING_KEY_ENV)
             self._persistent_key: bool = True
