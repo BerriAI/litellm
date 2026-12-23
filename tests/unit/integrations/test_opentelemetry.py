@@ -4939,6 +4939,35 @@ class TestOpenTelemetryResponsesAPI(unittest.TestCase):
         value = self._get_attr(mock_span, "gen_ai.system_instructions")
         self.assertEqual(value, "You are a helpful assistant.")
 
+    def test_system_instructions_keep_the_text_of_a_content_block_system_kwarg(self):
+        otel = OpenTelemetry()
+        mock_span = MagicMock()
+
+        kwargs = self._base_kwargs(
+            system=[
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli;"},
+                {"type": "text", "text": "You are a helpful assistant."},
+            ]
+        )
+
+        otel.set_attributes(span=mock_span, kwargs=kwargs, response_obj=self._responses_api_response_obj())
+
+        self.assertEqual(
+            json.loads(self._get_attr(mock_span, "gen_ai.system_instructions")),
+            [
+                {
+                    "role": "system",
+                    "parts": [
+                        {
+                            "type": "text",
+                            "content": "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli;",
+                        },
+                        {"type": "text", "content": "You are a helpful assistant."},
+                    ],
+                }
+            ],
+        )
+
     def test_system_instructions_from_system_instructions_kwarg(self):
         """Vertex AI Gemini path uses kwargs['system_instructions'] (existing behavior)."""
         otel = OpenTelemetry()

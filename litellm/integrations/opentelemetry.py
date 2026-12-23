@@ -549,6 +549,25 @@ class OpenTelemetryConfig:
         )
 
 
+def _system_content_block_as_part(block: _SupportsGetWithDefault) -> object:
+    if block.get("type") == "text" and block.get("content") is None:
+        return {"type": "text", "content": block.get("text", "")}
+    return block
+
+
+def _system_content_blocks_as_message(system_instructions: Iterable[object]) -> Iterable[object]:
+    """
+    An Anthropic `system` list holds content blocks with no role, so wrap them as one system message
+    """
+    items: Final = list(system_instructions)
+    blocks: Final = [
+        item for item in items if has_attributes(item, _SupportsGetWithDefault, "get") and item.get("role") is None
+    ]
+    if not blocks or len(blocks) != len(items):
+        return items
+    return [{"role": "system", "content": [_system_content_block_as_part(block) for block in blocks]}]
+
+
 class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
     logs_every_failed_attempt: ClassVar[bool] = True
     reads_original_response: ClassVar[bool] = True
@@ -2976,7 +2995,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     )
                 else:
                     transformed_system_instructions: Final = self._transform_messages_to_otel_semantic_conventions(
-                        system_instructions
+                        _system_content_blocks_as_message(system_instructions)
                     )
                     self.safe_set_attribute(
                         span=span,
