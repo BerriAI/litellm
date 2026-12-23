@@ -258,11 +258,8 @@ def test_security_worker_services_isolate_identical_database_and_cache_keys(tmp_
                 assert cache.get("same-key") == marker
 
 
-@pytest.mark.parametrize("roles_enabled", [False, True])
-def test_sweep_checks_mcp_tools_404_for_credentials_even_when_roles_are_off(
-    monkeypatch: pytest.MonkeyPatch, roles_enabled: bool
-) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", str(roles_enabled).lower())
+@pytest.mark.parametrize("expect_tools_404", [False, True])
+def test_sweep_still_scans_expected_404s_and_reports_other_missing_routes(expect_tools_404: bool) -> None:
     marker: Final = canary(MARKER)
     server: Final = "/v1/mcp/server/registered"
     tools: Final = f"{server}/tools"
@@ -273,11 +270,16 @@ def test_sweep_checks_mcp_tools_404_for_credentials_even_when_roles_are_off(
         return Reply(status=404 if request.target == server else 200)
 
     with wire_server(respond) as peer, httpx.Client(base_url=peer.url, trust_env=False) as client:
-        report: Final = sweep_routes(Gateway(client, "admin", peer.url), (marker,), {"server_id": "registered"})
+        report: Final = sweep_routes(
+            Gateway(client, "admin", peer.url),
+            (marker,),
+            {"server_id": "registered"},
+            expected_404s=frozenset({"/v1/mcp/server/{server_id}/tools"}) if expect_tools_404 else frozenset(),
+        )
 
     tools_404: Final = f"GET {tools} as admin -> 404"
     server_404: Final = f"GET {server} as admin -> 404"
-    assert set(report.not_found) == ({server_404, tools_404} if roles_enabled else {server_404})
+    assert set(report.not_found) == ({server_404} if expect_tools_404 else {server_404, tools_404})
     assert [(hit.slot, hit.location) for hit in report.hits] == [(MARKER, tools_404)]
 
 
