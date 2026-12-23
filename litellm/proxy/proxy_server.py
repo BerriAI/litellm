@@ -101,7 +101,7 @@ from litellm.constants import (
     SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS,
     VLLM_CHOICE_FIELDS,
 )
-from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.model_resolution import base_model_for_pricing, provider_base_model_key
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     get_fallback_errors_from_headers,
@@ -146,6 +146,7 @@ from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     kimi_k3_template_tokens,
     kimi_k3_tokens,
 )
+from litellm.llms.bedrock_mantle.common_utils import is_bedrock_mantle_deployment
 from litellm.proxy._types import (
     UI_TEAM_ID,
     AwsErrorTypeProxyException,
@@ -493,6 +494,7 @@ from litellm.messages.dispatch import messages_target
 from litellm.proxy._lazy_features import attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import *
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
+from litellm.proxy.agent_endpoints.change_request_routes import router as change_request_router
 from litellm.proxy.alerting_endpoints.alerts import router as alerts_router
 from litellm.proxy.alerting_endpoints.model_deprecation_alerts import (
     router as model_deprecation_alerts_router,
@@ -609,7 +611,7 @@ from litellm.proxy.common_utils.codex_catalog_source import codex_catalog_source
 from litellm.proxy.common_utils.codex_model_catalog import CodexCatalogRow, codex_catalog_rows, codex_model_list_body
 from litellm.proxy.common_utils.config_includes import resolve_include_file_path, resolve_includes
 from litellm.proxy.common_utils.config_sync_pubsub import ConfigSyncSubscriber
-from litellm.proxy.common_utils.credential_hydration import decrypted_or_stored
+from litellm.proxy.common_utils.credential_hydration import decrypted_or_stored, resolved_credentials
 from litellm.proxy.common_utils.custom_openapi_spec import JsonObject
 from litellm.proxy.common_utils.debug_utils import init_verbose_loggers
 from litellm.proxy.common_utils.debug_utils import router as debugging_endpoints_router
@@ -676,6 +678,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     proxy_exception_for,
     relayable_headers,
+    relayable_raised_headers,
     route_failure_proxy_exception,
     sendable_headers,
     under_caller_headers,
@@ -10022,9 +10025,10 @@ class ProxyConfig:
 
     async def get_credentials(self, prisma_client: PrismaClient):
         try:
-            credentials = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
-            credentials = [self.decrypt_credentials(cred) for cred in credentials]
-            await self.delete_credentials(credentials)  # delete credentials that are not in the all-up list
+            stored: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
+            decrypted: Final = [self.decrypt_credentials(cred) for cred in stored]
+            await self.delete_credentials(decrypted)  # delete credentials that are not in the all-up list
+            credentials: Final = list(await asyncio.to_thread(resolved_credentials, decrypted))
             CredentialAccessor.upsert_credentials(credentials)  # upsert credentials that are in the all-up list
         except Exception as e:
             verbose_proxy_logger.exception(
@@ -11196,7 +11200,12 @@ def get_litellm_model_info(model: Mapping[str, object] = MappingProxyType({})) -
     if not isinstance(own_model, str):
         return {}
     priced_base_model: Final = base_model_for_pricing((as_str_mapping(model.get("model_info")) or {}).get("base_model"))
-    model_to_lookup: Final = priced_base_model if "azure" in own_model or priced_base_model else own_model
+    model_to_lookup: Final = (
+        provider_base_model_key(priced_base_model, own_model, litellm_params.get("custom_llm_provider"))
+        or priced_base_model
+        if "azure" in own_model or priced_base_model
+        else own_model
+    )
     if model_to_lookup is None:
         return {}
     try:
@@ -15013,7 +15022,7 @@ def _get_provider_token_counter(
 ) -> tuple[BaseTokenCounter | None, str | None, str | None]:
     """
     Auto-route to the correct provider's token counter based on model/deployment.
-    Uses the existing get_provider_model_info infrastructure with switch-case pattern.
+    Uses ProviderConfigManager.get_provider_token_counter_model_info with switch-case pattern.
     """
     if deployment is None:
         return None
@@ -15033,7 +15042,7 @@ def _get_provider_token_counter(
             api_key=deployment.get("litellm_params", {}).get("api_key"),
         )
 
-        # Switch case pattern using existing get_provider_model_info
+        # Switch case pattern using get_provider_token_counter_model_info
         from litellm.utils import ProviderConfigManager
 
         # Convert string provider to LlmProviders enum
@@ -15043,7 +15052,7 @@ def _get_provider_token_counter(
         if llm_provider_enum == LlmProviders.ANTHROPIC_GOOGLE_CLOUD:
             return anthropic_google_cloud_token_counter(), model, custom_llm_provider
         if llm_provider_enum not in _PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO:
-            provider_model_info: Final = ProviderConfigManager.get_provider_model_info(
+            provider_model_info: Final = ProviderConfigManager.get_provider_token_counter_model_info(
                 model=full_model, provider=llm_provider_enum
             )
             if provider_model_info is not None:
@@ -15282,6 +15291,7 @@ async def _provider_token_count(
     added_framing: int = 0,
     forwards_request_fields: bool = False,
     estimates_on_any_failure: bool = False,
+    falls_back_to_estimate: bool = False,
 ) -> Union["TokenCountResponse", ProviderCountFailure, None]:
     """Count with the provider, using the token_count_model in its region when one is set.
 
@@ -15314,12 +15324,16 @@ async def _provider_token_count(
         "If that region is not enabled for the AWS account, enable it or set token_count_model in model_info"
     )
     failure: Final = counted if region_hint is None else counted.with_hint(region_hint)
-    framing_can_stand_in: Final = (count_model is None or not count_model.configured) and (
+    count_model_unconfigured: Final = count_model is None or not count_model.configured
+    framing_can_stand_in: Final = count_model_unconfigured and (
         failure.cannot_count_model
         or (estimates_on_any_failure and not failure.rejected_before_provider_call)
         or (pinned_count_model is not None and failure.denied_in_region)
     )
-    if not (framing_can_stand_in and settings.frames_counts and local_estimate_allowed):
+    estimate_stands_in: Final = local_estimate_allowed and (
+        (framing_can_stand_in and settings.frames_counts) or falls_back_to_estimate
+    )
+    if not estimate_stands_in:
         raise failure.to_proxy_exception()
     if pinned_count_model is not None:
         verbose_proxy_logger.warning(
@@ -16439,6 +16453,7 @@ async def _count_request_tokens(
         configured=deployment_view.get("model_info", {}),
         default=cost_map_row,
         deployment_region=partial(_deployment_aws_region, deployment_view),
+        counts_in_deployment_region=is_bedrock_mantle_deployment(deployment_view.get("litellm_params", {})),
     )
 
     # Try provider-specific token counting first - only for non-direct requests (from provider endpoints)
@@ -16654,6 +16669,7 @@ async def _count_request_tokens(
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
+            falls_back_to_estimate=is_bedrock_mantle_deployment(count_litellm_params),
         )
     )
     if isinstance(ladder, TokenCountResponse):
@@ -17852,9 +17868,15 @@ def _sort_models(
             input_cost: Final = model_info.get("input_cost_per_token", 0) or 0
             output_cost: Final = model_info.get("output_cost_per_token", 0) or 0
             token_cost: Final = sum_of(input_cost, output_cost)
-            per_second_cost: Final = sum_of(
-                model_info.get("input_cost_per_second", 0) or 0,
-                model_info.get("output_cost_per_second", 0) or 0,
+            output_per_second: Final = model_info.get("output_cost_per_second", 0) or 0
+            shows_only_output_rate: Final = output_per_second and model_info.get("mode") in (
+                None,
+                "audio_transcription",
+            )
+            per_second_cost: Final = (
+                output_per_second
+                if shows_only_output_rate
+                else sum_of(model_info.get("input_cost_per_second", 0) or 0, output_per_second)
             )
             # Token-priced models sort ahead of per-second-priced ones, and unpriced models stay last in both orders
             if token_cost:
@@ -20105,7 +20127,11 @@ async def async_queue_request(
 def _queued_call_failure(e: Exception) -> ProxyException:
     if isinstance(e, litellm.BadRequestError):
         return ProxyException(
-            message=e.message, type="invalid_request_error", param=getattr(e, "param", None), code=e.status_code
+            message=e.message,
+            type="invalid_request_error",
+            param=getattr(e, "param", None),
+            code=e.status_code,
+            headers=relayable_raised_headers(e),
         )
     return proxy_exception_for(e, default_status_code=status.HTTP_400_BAD_REQUEST)
 
@@ -21494,6 +21520,8 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "mcp_internal_ip_ranges": "List",
         "mcp_allowed_clients": "TypedDictionary",
         "mcp_client_id_header": "String",
+        "safeguards_classifier_model": "String",
+        "safeguards_classifier_threshold": "Float",
         "mcp_trusted_proxy_ranges": "List",
         "mcp_xff_num_trusted_hops": "Integer",
         "mcp_prefer_client_id_metadata_document": "Boolean",
@@ -22769,6 +22797,14 @@ async def reload_model_cost_map(
         current_time = utc_now()
         proxy_config.model_cost_map_loaded_at = current_time
         provenance: Final = get_model_cost_map_provenance()
+        is_env_forced: Final = reload_result.source == "local"
+        reload_message: Final = (
+            f"Reinstalled the bundled price data ({models_count} models). No remote price data was fetched "
+            "because this proxy serves the bundled model cost map only "
+            "(LITELLM_LOCAL_MODEL_COST_MAP=True or LITELLM_OFFLINE_MODE=true)."
+            if is_env_forced
+            else f"Price data reloaded successfully! {models_count} models updated."
+        )
 
         # Publish a new revision so every other pod reloads on its next poll; this pod has
         # already served it, so adopt it here rather than reloading again a tick later
@@ -22792,13 +22828,15 @@ async def reload_model_cost_map(
             )
             raise _logged_db_failure("Failed to reload model cost map", reload_detail, e) from e
 
-        verbose_proxy_logger.info("Model cost map reloaded successfully in current pod. Models count: %s", models_count)
+        verbose_proxy_logger.info("Model cost map reload in current pod: %s", reload_message)
 
         return {
-            "message": f"Price data reloaded successfully! {models_count} models updated.",
+            "message": reload_message,
             "status": "success",
             "models_count": models_count,
             "timestamp": current_time.isoformat(),
+            "source": reload_result.source,
+            "is_env_forced": is_env_forced,
             **provenance,
         }
     except HTTPException:
@@ -23342,13 +23380,12 @@ async def get_routes():
     """
     Get a list of available routes in the FastAPI application.
     """
-    from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
     from litellm.proxy.common_utils.get_routes import GetRoutes
-    from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
+    from litellm.proxy.common_utils.switched_route import SwitchedRoute
 
     routes: Final = []
     for route in app.routes:
-        if isinstance(route, (ChangeRequestGatedRoute, RolesGatedRoute)):
+        if isinstance(route, SwitchedRoute):
             continue
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:
@@ -23415,6 +23452,7 @@ include_router(app, pass_through_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, health_router, RouteCategory.HEALTH_PROBE)
 include_router(app, deployment_warning_router, RouteCategory.HEALTH_PROBE)
 include_router(app, key_management_router, RouteCategory.MANAGEMENT)
+include_router(app, change_request_router, RouteCategory.MANAGEMENT)
 include_router(app, internal_user_router, RouteCategory.MANAGEMENT)
 include_router(app, daily_activity_router, RouteCategory.MANAGEMENT)
 include_router(app, password_management_router, RouteCategory.MANAGEMENT)

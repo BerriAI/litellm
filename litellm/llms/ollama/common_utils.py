@@ -10,8 +10,12 @@ from pydantic import BaseModel, TypeAdapter
 import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
+from litellm.constants import (
+    RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS,
+    RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS,
+)
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
-from litellm.litellm_core_utils.model_cost_table import FailedLookup
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, FailedLookup, VersionCached, published
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -21,6 +25,19 @@ _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
 _THINK_OFF_REASON: Final = "Ollama takes think only as on or off, and litellm maps this level to off."
 _DECODED_JSON: Final = TypeAdapter(object)
+_MODEL_INFO_LOOKUP_TIMEOUT: Final = httpx.Timeout(
+    RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS, connect=RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS
+)
+
+
+_SERVER_REPORTED_FIELDS: Final = (
+    "max_tokens",
+    "max_input_tokens",
+    "max_output_tokens",
+    "supports_function_calling",
+    "supports_vision",
+    "supports_reasoning",
+)
 
 
 class _JsonLookup(Protocol):
@@ -136,13 +153,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
         import litellm
         from litellm.secret_managers.main import get_secret_str
 
-        return (
-            api_key
-            or os.environ.get("OLLAMA_API_KEY")
-            or litellm.api_key
-            or litellm.openai_key
-            or get_secret_str("OLLAMA_API_KEY")
-        )
+        return api_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key or get_secret_str("OLLAMA_API_KEY")
 
     @staticmethod
     def get_api_base(api_base: str | None = None) -> str:
@@ -231,9 +242,36 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return any(name.lower() in model_cost_keys for name in potential_model_names)
 
     @staticmethod
+    def is_in_loaded_cost_map(model: str) -> bool:
+        """Whether the loaded cost map has a row for the model. A row that holds only what a router or
+        ``register_model`` wrote does not count."""
+        stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
+        names: Final = {
+            name.lower()
+            for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
+        }
+        rows: Final = (row for key, row in (*published().items(),) if key.lower() in names)
+        return any(not isinstance(row, AliasedCostEntry) or row.keys() - row.registered_fields for row in rows)
+
+    def look_up_server_reported_model_info(
+        self, model: str, api_base: str | None, api_key: str | None
+    ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
+        if self.is_in_loaded_cost_map(model):
+            return {}
+        looked_up: Final = self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        if isinstance(looked_up, FailedLookup):
+            return FailedLookup({})
+        return {name: looked_up[name] for name in _SERVER_REPORTED_FIELDS if looked_up.get(name) is not None}
+
+    @staticmethod
+    def _capabilities(ollama_model_info: object) -> frozenset[object]:
+        capabilities: Final = require_attributes(ollama_model_info, _JsonLookup, "get").get("capabilities", None)
+        return frozenset(as_object_list(capabilities) or ())
+
+    @staticmethod
     def _supports_function_calling(ollama_model_info: object) -> bool:
         _template: Final[str] = str(require_attributes(ollama_model_info, _JsonLookup, "get").get("template", "") or "")
-        return "tools" in _template.lower()
+        return "tools" in OllamaModelInfo._capabilities(ollama_model_info) or "tools" in _template.lower()
 
     @staticmethod
     def _get_max_tokens(ollama_model_info: object) -> object:
@@ -272,6 +310,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
                 url=join_api_base(api_base, "api/show"),
                 json={"name": model},
                 headers=headers,
+                timeout=_MODEL_INFO_LOOKUP_TIMEOUT,
             )
             response.raise_for_status()
         except Exception:
@@ -291,12 +330,15 @@ class OllamaModelInfo(BaseLLMModelInfo):
 
         model_info: Final = _DECODED_JSON.validate_python(response.json())
         max_tokens: Final = self._get_max_tokens(model_info)
+        capabilities: Final = self._capabilities(model_info)
 
         return {
             "key": model,
             "litellm_provider": "ollama",
             "mode": "chat",
             "supports_function_calling": self._supports_function_calling(model_info),
+            "supports_vision": "vision" in capabilities,
+            "supports_reasoning": "thinking" in capabilities,
             "input_cost_per_token": 0.0,
             "output_cost_per_token": 0.0,
             "max_tokens": max_tokens,
@@ -345,6 +387,13 @@ class OllamaModelInfo(BaseLLMModelInfo):
         Return the base model name for Ollama (no-op).
         """
         return model
+
+
+@VersionCached
+def server_reported_model_info(
+    model: str, api_base: str | None, api_key: str | None
+) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
+    return OllamaModelInfo().look_up_server_reported_model_info(model, api_base, api_key)
 
 
 def ollama_think(model: str, reasoning_effort: object) -> object:

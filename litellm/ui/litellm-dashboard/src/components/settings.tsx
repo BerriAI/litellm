@@ -49,6 +49,7 @@ import type {
   SlackFormValues,
 } from "./Settings/LoggingAndAlerts/LoggingCallbacks/schema";
 import { AlertingObject } from "./Settings/LoggingAndAlerts/LoggingCallbacks/types";
+import { AlertsLoadFailedNotice } from "./Settings/LoggingAndAlerts/AlertsLoadFailedNotice";
 import { alerts_to_UI_NAME, slackAlertKeys } from "./Settings/LoggingAndAlerts/slackAlertLabels";
 import { parseErrorMessage } from "./shared/errorUtils";
 
@@ -344,6 +345,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
   const activeAlerts = slackForm.watch("activeAlerts");
   const [savedAlerts, setSavedAlerts] = useState<readonly AlertType[] | null>(null);
   const { isSubmitting: isSavingAlerts } = slackForm.formState;
+  const [alertsLoad, setAlertsLoad] = useState({ failed: false, attempt: 0 });
 
   const [showAddCallbacksModal, setShowAddCallbacksModal] = useState(false);
   const [callbackConfigs, setCallbackConfigs] = useState<any[]>([]);
@@ -436,28 +438,24 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
         setCallbacks(data.callbacks);
         setAllCallbacks(data.available_callbacks);
 
-        let alerts_data = data.alerts;
-        if (alerts_data) {
-          if (alerts_data.length > 0) {
-            let _alert_info = alerts_data[0];
-            let catch_all_webhook = _alert_info.variables.SLACK_WEBHOOK_URL;
-
-            let active_alerts = _alert_info.active_alerts ?? [];
-            setSlackValue("activeAlerts", active_alerts);
-            setCatchAllWebhookURL(catch_all_webhook);
-            setAlertToWebhooks(_alert_info.alerts_to_webhook);
-          }
+        const alertInfo = data.alerts?.[0];
+        if (alertInfo) {
+          setSlackValue("activeAlerts", alertInfo.active_alerts ?? []);
+          setCatchAllWebhookURL(alertInfo.variables.SLACK_WEBHOOK_URL);
+          setAlertToWebhooks(alertInfo.alerts_to_webhook);
         }
 
-        setSavedAlerts(alerts_data?.[0]?.active_alerts ?? []);
-        setAlerts(alerts_data);
+        setSavedAlerts(alertInfo?.active_alerts ?? []);
+        setAlerts(data.alerts);
         setAgentChangeAlerts(data.agent_change_alerts === true);
+      } catch {
+        setAlertsLoad((load) => ({ ...load, failed: true }));
       } finally {
         setIsLoadingCallbacks(false);
       }
     };
     fetchCallbacks();
-  }, [accessToken, userRole, userID, setSlackValue]);
+  }, [accessToken, userRole, userID, setSlackValue, alertsLoad.attempt]);
 
   const isAlertOn = (alertName: AlertType) => {
     return activeAlerts && activeAlerts.includes(alertName);
@@ -678,6 +676,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
                   }}
                 />
               </p>
+              {alertsLoad.failed && <AlertsLoadFailedNotice setAlertsLoad={setAlertsLoad} />}
               <Table>
                 <TableHeader>
                   <TableRow>

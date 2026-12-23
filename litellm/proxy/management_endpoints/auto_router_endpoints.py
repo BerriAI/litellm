@@ -747,16 +747,30 @@ def _savings_cohort(
 def _compared_row(row: _SessionAggRow) -> _SessionAggRow:
     _, baseline_spend = _savings_cohort(row.turns, row.savings_estimated_turns, row.spend, row.saved_spend)
     compared: Final = row.router_type in _SAVINGS_COMPARED_ROUTER_TYPES and baseline_spend is not None
+    if not compared:
+        return row.model_copy(
+            update={
+                "savings_estimated_turns": 0,
+                "savings_estimated_actual_spend": 0.0,
+                "savings_estimated_classifier_cost": 0.0,
+                "savings_estimated_saved_spend": 0.0,
+            }
+        )
+    classifier_cost: Final = row.classifier_cost if row.classifier_cost_recorded_turns == row.turns else None
+    if row.router_type == "switchyard":
+        return row.model_copy(
+            update={
+                "savings_estimated_classifier_cost": (
+                    classifier_cost if row.savings_estimated_turns == row.turns else None
+                )
+            }
+        )
     return row.model_copy(
         update={
-            "savings_estimated_turns": row.turns if compared else 0,
-            "savings_estimated_actual_spend": row.spend if compared else 0.0,
-            "savings_estimated_classifier_cost": (
-                row.classifier_cost if row.classifier_cost_recorded_turns == row.turns else None
-            )
-            if compared
-            else 0.0,
-            "savings_estimated_saved_spend": row.saved_spend if compared else 0.0,
+            "savings_estimated_turns": row.turns,
+            "savings_estimated_actual_spend": row.spend,
+            "savings_estimated_classifier_cost": classifier_cost,
+            "savings_estimated_saved_spend": row.saved_spend,
         }
     )
 

@@ -453,7 +453,7 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 		Additional: make(map[string]interface{}),
 	}
 	// On update, access_groups goes only through the PATCH below so an omitted attribute never resends stale state.
-	if !isUpdate {
+	if !isUpdate && modelConfigAttrSet(d, "access_groups") {
 		modelReq.ModelInfo.AccessGroups = expandStringList(d.Get("access_groups").(*schema.Set).List())
 	}
 
@@ -605,7 +605,7 @@ func resourceLiteLLMModelRead(d *schema.ResourceData, m interface{}) error {
 	if err := d.Set("batch_enqueued_token_limit", modelResp.ModelInfo.BatchEnqueuedTokenLimit); err != nil {
 		return err
 	}
-	d.Set("access_groups", modelResp.ModelInfo.AccessGroups)
+	d.Set("access_groups", []string(modelResp.ModelInfo.AccessGroups))
 
 	// Preserve credential name from state since it might not be returned by API
 	d.Set("litellm_credential_name", d.Get("litellm_credential_name").(string))
