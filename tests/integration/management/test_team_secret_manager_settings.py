@@ -21,7 +21,7 @@ from tests.integration._support.client import (
     team_admin_permissions,
 )
 
-ACCESS_KEY_ID: Final = "AKIAINTEGRATION00000"
+ACCESS_KEY_ID: Final = f"integration-access-key-{uuid.uuid4().hex}"
 SECRET_ACCESS_KEY: Final = f"integration-secret-{uuid.uuid4().hex}"
 SETTINGS: Final[dict[str, JsonValue]] = {
     "aws_access_key_id": ACCESS_KEY_ID,

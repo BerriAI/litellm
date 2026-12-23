@@ -246,7 +246,7 @@ from litellm.proxy.management_helpers.team_metadata_validation import (
 )
 from litellm.proxy.management_helpers.team_secret_manager_settings import (
     MASKED_SECRET_WITHOUT_STORED_VALUE,
-    holds_masked_secrets,
+    adds_masked_secrets,
     team_request_with_stored_secrets,
     team_without_secrets,
 )
@@ -1926,7 +1926,7 @@ async def new_team(
     ```
     """
     try:
-        if holds_masked_secrets(data):
+        if adds_masked_secrets(data, None):
             raise HTTPException(status_code=400, detail={"error": MASKED_SECRET_WITHOUT_STORED_VALUE})
         _raise_on_unsendable_mixpanel_callback(
             data.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
@@ -2868,7 +2868,7 @@ async def update_team(
                     declared_metadata_keys=frozenset(field.key for field in TEAM_METADATA_SCHEMA_REGISTRY.get()),
                 )
             )
-        if holds_masked_secrets(data):
+        if adds_masked_secrets(data, existing_team):
             raise HTTPException(status_code=400, detail={"error": MASKED_SECRET_WITHOUT_STORED_VALUE})
 
         await validate_router_settings_weights(

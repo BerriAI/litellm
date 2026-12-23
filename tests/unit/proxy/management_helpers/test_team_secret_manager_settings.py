@@ -14,13 +14,13 @@ from litellm.proxy._types import (
     UpdateTeamRequest,
 )
 from litellm.proxy.management_helpers.team_secret_manager_settings import (
-    holds_masked_secrets,
+    adds_masked_secrets,
     organization_without_team_secrets,
     team_request_with_stored_secrets,
     team_without_secrets,
 )
 
-ACCESS_KEY_ID: Final = "AKIAEXAMPLE000000000"
+ACCESS_KEY_ID: Final = "stored-access-key-id"
 SECRET_ACCESS_KEY: Final = "stored-secret-access-key"
 STORED_SETTINGS: Final = {
     "aws_access_key_id": ACCESS_KEY_ID,
@@ -70,6 +70,23 @@ def test_a_team_row_hides_every_credential_and_keeps_the_rest_readable() -> None
         },
     }
     assert _metadata(team) == STORED_METADATA
+
+
+def test_a_credential_that_points_at_an_env_var_stays_readable() -> None:
+    team: Final = LiteLLM_TeamTable(
+        team_id="team-1",
+        metadata={
+            "secret_manager_settings": {
+                "aws_secret_access_key": "os.environ/TEAM_A_SECRET",
+                "aws_session_token": "token-mentioning-os.environ/TEAM_A_SECRET",
+            }
+        },
+    )
+
+    assert _settings_in_metadata(team_without_secrets(team)) == {
+        "aws_secret_access_key": "os.environ/TEAM_A_SECRET",
+        "aws_session_token": "***REDACTED***",
+    }
 
 
 def _nested(depth: int, leaf: dict[str, object]) -> dict[str, object]:
@@ -185,7 +202,7 @@ def test_masked_values_in_changed_settings_take_the_stored_credentials(changes: 
     "changes",
     [
         {"vault_token": "***REDACTED***"},
-        {"headers": [{"name": "x-auth", "client_secret": "***REDACTED***"}, {"name": "x-team"}]},
+        {"headers": [{"name": "x-team"}, {"name": "x-auth-v2", "client_secret": "***REDACTED***"}]},
     ],
 )
 @pytest.mark.parametrize("field", ["metadata", "secret_manager_settings"])
@@ -194,7 +211,7 @@ def test_a_masked_value_with_no_stored_credential_in_its_place_is_still_flagged(
 ) -> None:
     restored: Final = team_request_with_stored_secrets(_request(field, {**_shown_settings(), **changes}), _team())
 
-    assert holds_masked_secrets(restored)
+    assert adds_masked_secrets(restored, _team())
 
 
 @pytest.mark.parametrize(
@@ -203,6 +220,8 @@ def test_a_masked_value_with_no_stored_credential_in_its_place_is_still_flagged(
         {},
         {"aws_region_name": "us-gov-east-1"},
         {"headers": [{"name": "x-team"}, {"name": "x-auth", "client_secret": "***REDACTED***"}]},
+        {"headers": [{"name": "x-auth", "client_secret": "***REDACTED***"}, {"name": "x-team"}]},
+        {"headers": [{"name": "x-team", "value": "v2"}, {"name": "x-auth", "client_secret": "***REDACTED***"}]},
     ],
 )
 def test_masked_values_with_a_stored_credential_in_their_place_are_not_flagged(changes: dict[str, object]) -> None:
@@ -210,7 +229,65 @@ def test_masked_values_with_a_stored_credential_in_their_place_are_not_flagged(c
         _request("metadata", {**_shown_settings(), **changes}), _team()
     )
 
-    assert not holds_masked_secrets(restored)
+    assert not adds_masked_secrets(restored, _team())
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [{"name": "x-team", "value": "v2"}, {"name": "x-auth", "client_secret": "***REDACTED***"}],
+        [{"name": "x-auth", "client_secret": "***REDACTED***"}, {"name": "x-team"}, {"name": "x-new"}],
+    ],
+)
+def test_a_list_edit_keeps_the_stored_credentials_of_the_entries_it_left_unchanged(
+    headers: list[dict[str, object]],
+) -> None:
+    restored: Final = team_request_with_stored_secrets(
+        _request("secret_manager_settings", {**_shown_settings(), "headers": headers}), _team()
+    )
+
+    restored_headers: Final = (as_str_mapping(_settings(restored)) or {}).get("headers")
+    assert {"name": "x-auth", "client_secret": "stored-client-secret"} in (restored_headers or [])
+    assert "***REDACTED***" not in str(restored_headers)
+
+
+def test_a_list_entry_matching_two_stored_entries_gets_neither_credential() -> None:
+    stored_headers: Final = [{"name": "x-auth", "client_secret": "first"}, {"name": "x-auth", "client_secret": "second"}]
+    team: Final = LiteLLM_TeamTable(team_id="team-1", metadata={"secret_manager_settings": {"headers": stored_headers}})
+    masked_entry: Final = {"name": "x-auth", "client_secret": "***REDACTED***"}
+
+    restored: Final = team_request_with_stored_secrets(
+        UpdateTeamRequest(
+            team_id="team-1", secret_manager_settings={"headers": [masked_entry, masked_entry, {"name": "x-new"}]}
+        ),
+        team,
+    )
+
+    assert adds_masked_secrets(restored, team)
+
+
+def test_masks_already_stored_on_the_team_do_not_block_a_save() -> None:
+    stored_settings: Final = {"aws_secret_access_key": "***REDACTED***", "aws_region_name": "us-gov-west-1"}
+    team: Final = LiteLLM_TeamTable(team_id="team-1", metadata={"secret_manager_settings": stored_settings})
+    shown_settings: Final = _settings_in_metadata(team_without_secrets(team))
+
+    region_change: Final = team_request_with_stored_secrets(
+        UpdateTeamRequest(
+            team_id="team-1",
+            secret_manager_settings={**(as_str_mapping(shown_settings) or {}), "aws_region_name": "us-gov-east-1"},
+        ),
+        team,
+    )
+    added_mask: Final = team_request_with_stored_secrets(
+        UpdateTeamRequest(
+            team_id="team-1",
+            secret_manager_settings={**(as_str_mapping(shown_settings) or {}), "vault_token": "***REDACTED***"},
+        ),
+        team,
+    )
+
+    assert not adds_masked_secrets(region_change, team)
+    assert adds_masked_secrets(added_mask, team)
 
 
 @pytest.mark.parametrize(
@@ -218,16 +295,17 @@ def test_masked_values_with_a_stored_credential_in_their_place_are_not_flagged(c
     [
         ({"aws_secret_access_key": "***REDACTED***", "aws_region_name": "us-gov-west-1"}, True),
         ("***REDACTED***", True),
+        ({"headers": [{"name": "x-auth", "client_secret": "***REDACTED***"}]}, True),
         ({"aws_secret_access_key": "new-secret", "aws_region_name": "us-gov-west-1"}, False),
     ],
 )
 def test_a_new_team_is_flagged_for_any_masked_value(settings: object, flagged: bool) -> None:
-    assert holds_masked_secrets(NewTeamRequest(metadata={"secret_manager_settings": settings})) is flagged
+    assert adds_masked_secrets(NewTeamRequest(metadata={"secret_manager_settings": settings}), None) is flagged
 
 
 def test_changed_settings_sent_with_every_credential_are_stored_as_sent() -> None:
     sent: Final = {
-        "aws_access_key_id": "AKIAROTATED000000000",
+        "aws_access_key_id": "rotated-access-key-id",
         "aws_secret_access_key": "rotated-secret-access-key",
         "aws_region_name": "us-gov-east-1",
     }

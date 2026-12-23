@@ -20838,13 +20838,13 @@ _CHANGED_SETTINGS_KEEPING_A_MASKED_SECRET = {
 }
 
 
-def _team_with_secrets(prisma: MagicMock, cache: MagicMock) -> None:
+def _team_with_secrets(prisma: MagicMock, cache: MagicMock, stored: dict[str, object] = _STORED_TEAM_SECRETS) -> None:
     existing_team = MagicMock(team_id="team-1", organization_id=None, model_id=None)
     existing_team.model_dump.return_value = {
         "team_id": "team-1",
         "organization_id": None,
         "members_with_roles": [{"user_id": "team-admin", "role": "admin"}],
-        "metadata": {"secret_manager_settings": _STORED_TEAM_SECRETS},
+        "metadata": {"secret_manager_settings": stored},
     }
     prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing_team)
     prisma.jsonify_team_object = lambda db_data: db_data
@@ -20887,6 +20887,40 @@ async def test_update_team_keeps_the_stored_secret_for_a_masked_value_in_changed
 
         written = mock_prisma.db.litellm_teamtable.update.call_args.kwargs["data"]
         assert written["metadata"]["secret_manager_settings"] == {**_STORED_TEAM_SECRETS, "aws_region_name": "us-gov-east-1"}
+
+
+@pytest.mark.asyncio
+async def test_update_team_saves_a_team_whose_stored_settings_already_hold_the_mask(
+    disable_audit_logging_for_mocked_team,
+):
+    from fastapi import Request
+
+    from litellm.proxy._types import UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+
+    stored_mask = {"aws_secret_access_key": "***REDACTED***", "aws_region_name": "us-gov-west-1"}
+    with (
+        patch(  # test-quality-ok: proxy_server module global is the endpoint's only injection point
+            "litellm.proxy.proxy_server.prisma_client"
+        ) as mock_prisma,
+        patch(  # test-quality-ok: proxy_server module global is the endpoint's only injection point
+            "litellm.proxy.proxy_server.user_api_key_cache"
+        ) as mock_cache,
+        patch(  # test-quality-ok: proxy_server module global is the endpoint's only injection point
+            "litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"
+        ),
+    ):
+        _team_with_secrets(mock_prisma, mock_cache, stored_mask)
+
+        await update_team(
+            data=UpdateTeamRequest(team_id="team-1", max_budget=10, metadata={"secret_manager_settings": stored_mask}),
+            http_request=MagicMock(spec=Request),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+        )
+
+        written = mock_prisma.db.litellm_teamtable.update.call_args.kwargs["data"]
+        assert written["max_budget"] == 10
+        assert written["metadata"]["secret_manager_settings"] == stored_mask
 
 
 @pytest.mark.asyncio

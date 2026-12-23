@@ -1170,7 +1170,7 @@ async def delete_organization(
             *(team_counter(team_id) for team_id in team_ids_in_deleted_orgs),
         ),
     )
-    return deleted_orgs
+    return [organization_without_team_secrets(organization) for organization in deleted_orgs]
 
 
 _LOCK_ORG_TEAMS_SQL: Final = (
