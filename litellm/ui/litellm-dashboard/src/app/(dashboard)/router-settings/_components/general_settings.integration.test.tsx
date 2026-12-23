@@ -87,6 +87,7 @@ describe("GeneralSettings General tab", () => {
     ["maximum_spend_logs_cleanup_run_budget", "5m", "10m"],
     ["maximum_spend_logs_cleanup_batch_timeout", "", "45s"],
     ["mcp_client_id_header", "x-client-id", "X-MCP-Client.ID"],
+    ["safeguards_classifier_model", null, "jev"],
   ])("displays, updates and resets the String setting %s", async (fieldName, initialValue, updatedValue) => {
     vi.mocked(getGeneralSettingsCall).mockResolvedValue([
       ...SETTINGS_FIXTURE,

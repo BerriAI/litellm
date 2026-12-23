@@ -31,15 +31,31 @@ export const callbackToPayload = (formValues: CallbackFormValues, callbackName: 
 });
 
 type SlackPayload = {
-  general_settings: Pick<NonNullable<ConfigPayload["general_settings"]>, "alert_to_webhook_url" | "alert_types">;
+  general_settings: Pick<NonNullable<ConfigPayload["general_settings"]>, "alert_to_webhook_url"> & {
+    alert_types?: AlertType[];
+  };
 };
 
 export const slackToPayload = (
   { activeAlerts, ...webhookUrls }: SlackFormValues,
   alertTypes: AlertType[],
+  previousAlerts: readonly AlertType[],
+  inherited: { saved?: Readonly<Record<string, string | string[]>> | null; fallback?: string | null } = {},
 ): SlackPayload => ({
   general_settings: {
-    alert_to_webhook_url: Object.fromEntries(alertTypes.map((key) => [key, webhookUrls[key] ?? ""])),
-    alert_types: activeAlerts,
+    alert_to_webhook_url: Object.fromEntries([
+      // A save replaces every webhook, so what is stored for an agent change alert goes back even when its row is hidden.
+      ...Object.entries(inherited.saved ?? {}).filter(([key]) => key.startsWith("agent_change_")),
+      ...alertTypes.flatMap((key) => {
+        const value = webhookUrls[key] ?? "";
+        // An untouched agent change input only shows what is inherited or saved. Writing that text would pin the
+        // default URL to the alert, or turn a saved list into one string.
+        const shown = String(inherited.saved?.[key] || inherited.fallback || "");
+        return key.startsWith("agent_change_") && value === shown ? [] : [[key, value]];
+      }),
+    ]),
+    ...(previousAlerts.length === activeAlerts.length && activeAlerts.every((key) => previousAlerts.includes(key))
+      ? {}
+      : { alert_types: activeAlerts }),
   },
 });

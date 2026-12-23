@@ -229,6 +229,8 @@ When the upstream URL, issuer, or authentication type changes, Terraform resends
 * `aws_session_name` - (Optional) Session name passed to STS AssumeRole when `aws_role_name` is set.
 * `mcp_access_groups` - (Optional) List of access groups that can use this MCP server.
 * `allowed_tools` - (Optional) List of tool names exposed by this MCP server. Returned by the proxy and tracked for drift. When omitted, values already stored on the proxy are preserved across updates and provider upgrades. Set `allowed_tools = []` to clear the allowlist on the proxy.
+* `extra_headers` - (Optional) List of client request header names forwarded to this MCP server. Returned by the proxy and tracked for drift. When omitted, values already stored on the proxy are preserved across updates and provider upgrades. Set `extra_headers = []` to clear forwarded headers on the proxy.
+* `allow_all_keys` - (Optional) Whether all virtual keys are allowed to access this MCP server without explicit MCP grants. Defaults to `false` on the proxy when omitted on create. Returned by the proxy and tracked for drift when configured. When omitted, the stored value on the proxy is preserved across updates and provider upgrades; set `allow_all_keys = false` explicitly to disable access for all keys.
 * `command` - (Optional) Command to run for stdio transport.
 * `args` - (Optional) List of arguments for the command (stdio transport only). Do not pass secrets as arguments; args are shown in plans, stored unencrypted in state, and visible in the server's process list.
 * `env` - (Optional, Sensitive) Map of environment variables for the command (stdio transport only). Hidden from plan output but still stored unencrypted in state; secure your state backend when configuring tokens here.
@@ -288,7 +290,17 @@ terraform import litellm_mcp_server.example server-id-here
 
 ## Access Control
 
-Use `mcp_access_groups` to control which teams or users can access the MCP server tools. This integrates with LiteLLM's permission management system.
+Use `mcp_access_groups` to control which teams or users can access the MCP server tools, or set `allow_all_keys = true` to make the server available to every virtual key without explicit MCP grants. Use `extra_headers` to forward specific client request headers to the upstream MCP server:
+
+```terraform
+resource "litellm_mcp_server" "shared_tools" {
+  server_name    = "shared-tools"
+  url            = "https://mcp.example.com/mcp"
+  transport      = "http"
+  allow_all_keys = true
+  extra_headers  = ["x-tenant-id", "x-request-id"]
+}
+```
 
 ## Cost Tracking
 

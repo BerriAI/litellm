@@ -112,6 +112,7 @@ from litellm.proxy.mcp_server.idp_token_exchange import (
     exchange_idp_subject_token,
     token_exchange_available,
 )
+from litellm.proxy.mcp_server.mcp_catalog import missing_client_detail
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshOwnershipProven,
     RefreshTokenPresented,
@@ -1402,6 +1403,19 @@ async def _hydrate_bridge_shared_client(mcp_server: MCPServer, request: Request)
     await _reuse_persisted_dcr_client_if_available(mcp_server, f"{get_request_base_url(request)}/callback")
 
 
+def _raise_if_client_missing(server: MCPServer) -> None:
+    if detail := missing_client_detail(server):
+        raise HTTPException(status_code=400, detail=dict(detail))
+
+
+async def _raise_if_client_is_placeholder(server: MCPServer, client_id: str) -> None:
+    """Registering a server answers with the server's own name as the client ID when the gateway keeps the real one.
+    Another worker may have saved that client after this one loaded the server, so the database is read first."""
+    if client_id in (server.alias, server.server_name, server.name, server.server_id) and missing_client_detail(server):
+        await _reuse_persisted_dcr_client_if_available(server)
+        _raise_if_client_missing(server)
+
+
 async def authorize_with_server(
     request: Request,
     mcp_server: MCPServer,
@@ -1420,6 +1434,7 @@ async def authorize_with_server(
         resolved_server.dcr_issuer, resolved_server.dcr_server_url, resolved_server.issuer, resolved_server.url
     ):
         raise HTTPException(status_code=400, detail="OAuth client belongs to a different issuer; register a new client")
+    await _raise_if_client_is_placeholder(resolved_server, client_id)
     if resolved_server.effective_authorization_url is None:
         raise HTTPException(
             status_code=400,
@@ -2050,12 +2065,12 @@ def _apply_persisted_dcr_credentials(mcp_server: MCPServer, credentials: _Persis
 
 
 async def _load_store_dcr_credentials(
-    mcp_server: MCPServer, *, raise_on_error: bool = False
+    mcp_server: MCPServer, *, for_write: bool = False
 ) -> _PersistedDcrCredentials | None:
     """DCR client persisted in the server-scoped OAuth-client store for a config-declared server
     (which has no LiteLLM_MCPServerTable row). Returns None when the store has no usable client_id
-    or the DB is unreachable. Registration writes request strict reads so a failed lookup cannot
-    be mistaken for an absent client."""
+    or the DB is unreachable. ``for_write`` reads the primary and raises on a failed lookup, so a save
+    cannot mistake a lagging or unreachable database for an absent client."""
     from litellm.proxy.mcp_server.db import (  # noqa: PLC0415  # avoids circular import
         get_mcp_server_oauth_client_credentials,
     )
@@ -2064,10 +2079,10 @@ async def _load_store_dcr_credentials(
     try:
         prisma_client = get_prisma_client_or_throw("Database not connected. Cannot read MCP OAuth client registration.")
         blob: Final = await get_mcp_server_oauth_client_credentials(
-            prisma_client=prisma_client, server_id=mcp_server.server_id
+            prisma_client=prisma_client, server_id=mcp_server.server_id, use_writer=for_write
         )
     except Exception as exc:  # noqa: BLE001  # best-effort read; DB may be unreachable
-        if raise_on_error:
+        if for_write:
             raise
         verbose_logger.debug(
             "register_client_with_server: failed to read stored DCR client for server_id=%s: %s",
@@ -2127,7 +2142,7 @@ async def hydrate_config_dcr_clients(servers: Sequence[MCPServer]) -> bool:
 async def _resolve_persisted_dcr_client(
     mcp_server: MCPServer,
     *,
-    raise_on_error: bool = False,
+    for_write: bool = False,
 ) -> tuple[Optional["LiteLLM_MCPServerTable"], _PersistedDcrCredentials | None]:
     """Resolve a server's persisted DCR client using the same two-level rule the write path uses, so
     read and write always agree. First, whether the server HAS a LiteLLM_MCPServerTable row: a row is
@@ -2137,7 +2152,10 @@ async def _resolve_persisted_dcr_client(
     than a store fallback. Second, among rowless servers: a config-declared server keeps its client in
     the server-scoped store, while a rowless non-config server is a throwaway temp/session server with
     no persisted client. Returns (row_or_None, credentials_or_None); the row is only needed by the
-    reuse path to refresh the registry for a DB-declared server."""
+    reuse path to refresh the registry for a DB-declared server.
+
+    ``for_write`` is for the caller about to save a client: the row comes from the primary, so the save is
+    neither conditioned on nor merged into a stale copy, and a failed read raises."""
     from litellm.proxy.mcp_server.db import get_mcp_server  # noqa: PLC0415  # avoids circular import
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # avoids circular import
         global_mcp_server_manager,
@@ -2146,9 +2164,11 @@ async def _resolve_persisted_dcr_client(
 
     try:
         prisma_client = get_prisma_client_or_throw("Database not connected. Cannot read MCP OAuth client registration.")
-        row: Final = await get_mcp_server(prisma_client=prisma_client, server_id=mcp_server.server_id)
+        row: Final = await get_mcp_server(
+            prisma_client=prisma_client, server_id=mcp_server.server_id, use_writer=for_write
+        )
     except Exception as exc:  # noqa: BLE001  # best-effort read; DB may be unreachable
-        if raise_on_error:
+        if for_write:
             raise
         verbose_logger.debug(
             "register_client_with_server: failed to read persisted DCR client for server_id=%s: %s",
@@ -2165,14 +2185,14 @@ async def _resolve_persisted_dcr_client(
             return row, credentials
         return row, None
     if global_mcp_server_manager.is_config_declared_server(mcp_server.server_id):
-        return None, await _load_store_dcr_credentials(mcp_server, raise_on_error=raise_on_error)
+        return None, await _load_store_dcr_credentials(mcp_server, for_write=for_write)
     return None, None
 
 
 async def _reuse_persisted_dcr_client_if_available(
-    mcp_server: MCPServer, current_redirect_uri: str | None = None
+    mcp_server: MCPServer, current_redirect_uri: str | None = None, *, for_write: bool = False
 ) -> bool:
-    persisted_mcp_server, credentials = await _resolve_persisted_dcr_client(mcp_server)
+    persisted_mcp_server, credentials = await _resolve_persisted_dcr_client(mcp_server, for_write=for_write)
     if credentials is None:
         return False
     if current_redirect_uri is not None and _redirect_uri_not_registered(credentials, current_redirect_uri):
@@ -2335,7 +2355,7 @@ async def _persist_dcr_client_registration(
         return "persisted"
 
     try:
-        stored, latest_credentials = await _resolve_persisted_dcr_client(mcp_server, raise_on_error=True)
+        stored, latest_credentials = await _resolve_persisted_dcr_client(mcp_server, for_write=True)
         if stored is not None and (
             stored.url != mcp_server.url
             or stored.auth_type != mcp_server.auth_type
@@ -2385,7 +2405,7 @@ async def _persist_dcr_client_registration(
         if stored is not None:
             return (
                 "reused"
-                if await _reuse_persisted_dcr_client_if_available(mcp_server, current_redirect_uri)
+                if await _reuse_persisted_dcr_client_if_available(mcp_server, current_redirect_uri, for_write=True)
                 else "failed"
             )
         if global_mcp_server_manager.is_config_declared_server(mcp_server.server_id):
@@ -2400,7 +2420,7 @@ async def _persist_dcr_client_registration(
                 server_id=mcp_server.server_id,
                 credentials=credentials,
             ):
-                winner: Final = await _load_store_dcr_credentials(mcp_server, raise_on_error=True)
+                winner: Final = await _load_store_dcr_credentials(mcp_server, for_write=True)
                 return "reused" if winner and _apply_persisted_dcr_credentials(mcp_server, winner) else "failed"
         _apply_persisted_dcr_credentials(mcp_server, _PersistedDcrCredentials.model_validate(credentials))
         return "persisted"
@@ -2473,9 +2493,10 @@ async def _post_dcr_registration(
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        status_code, detail = dcr_fault_detail(
-            classify_upstream_dcr_rejection(exc.response, log_context=server.server_id)
-        )
+        fault: Final = classify_upstream_dcr_rejection(exc.response, log_context=server.server_id)
+        if exc.response.status_code in (401, 403):
+            _raise_if_client_missing(server)
+        status_code, detail = dcr_fault_detail(fault)
         raise HTTPException(status_code=status_code, detail=detail) from exc
     return response
 
@@ -2658,6 +2679,8 @@ async def register_client_with_server(
     ):
         return dummy_return
 
+    if resolved_server.effective_registration_url is None:
+        _raise_if_client_missing(resolved_server)
     if resolved_server.effective_authorization_url is None:
         raise HTTPException(
             status_code=400,

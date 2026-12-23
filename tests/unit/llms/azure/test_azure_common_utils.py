@@ -462,6 +462,7 @@ def test_initialize_honors_explicit_max_retries(setup_mocks, configured, expecte
             "acreate_fine_tuning_job",
             "acancel_fine_tuning_job",
             "alist_fine_tuning_jobs",
+            "alist_batches",
             "aretrieve_fine_tuning_job",
             "afile_list",
             "aimage_edit",
