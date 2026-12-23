@@ -8,7 +8,7 @@ from litellm.constants import (
     SESSION_ID_FROM_TRACE_ID_PARAM_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, is_codex_user_agent
 
 _HTTP_HEADER_NAME_PATTERN: Final = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _FORBIDDEN_AFFINITY_HEADERS: Final = frozenset(
@@ -37,6 +37,7 @@ _FORBIDDEN_AFFINITY_HEADERS: Final = frozenset(
 
 
 _VENDOR_SESSION_HEADER_PATTERN: Final = re.compile(r"^x-.+-session-id$")
+_CODEX_SESSION_HEADERS: Final = ("session-id", "session_id", "thread-id", "conversation_id")
 _SESSION_ID_VALUE_PATTERN: Final = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
 
 
@@ -113,11 +114,12 @@ def _request_headers(source: object) -> Mapping[str, object]:
 
 
 def _session_id_header(headers: Mapping[str, object]) -> str | None:
-    """The session header, by the proxy's rules: LiteLLM's own, then ``x-<vendor>-session-id``, then ``x-session-id``."""
+    """The session header, by the proxy's rules: LiteLLM's own, a vendor's, Codex's, then ``x-session-id``."""
     explicit: Final = headers.get("x-litellm-session-id")
     if isinstance(explicit, str) and explicit:
         return explicit
-    names: Final = (*filter(_VENDOR_SESSION_HEADER_PATTERN.match, headers), "x-session-id")
+    codex_headers: Final = _CODEX_SESSION_HEADERS if is_codex_user_agent(str(headers.get("user-agent"))) else ()
+    names: Final = (*filter(_VENDOR_SESSION_HEADER_PATTERN.match, headers), *codex_headers, "x-session-id")
     values: Final = (value for name in names if isinstance(value := headers.get(name), str))
     return next(filter(_SESSION_ID_VALUE_PATTERN.match, values), None)
 
