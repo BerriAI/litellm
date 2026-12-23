@@ -2183,8 +2183,42 @@ def _stream_failure_frame(
     return seal + error_frame if seal else error_frame
 
 
-def _anthropic_passthrough_block_frames(block: ModifyResponseException) -> tuple[str, ...]:
-    return tuple(chunk.decode() for chunk in AnthropicMessagesHandler().build_block_sse_chunks(block))
+def _after_open_frame_seal(
+    frames: tuple[str, ...], seal_open_frame: Callable[[bytes], str] | None, recent_tail: bytes
+) -> tuple[str, ...]:
+    seal: Final = "" if seal_open_frame is None or not frames else seal_open_frame(recent_tail)
+    return (seal, *frames) if seal else frames
+
+
+class _AnthropicPassthroughBlockReply:
+    """Renders a guardrail's passthrough block for what an Anthropic stream has sent so far.
+
+    Nothing sent gets the whole replacement message, a sent ``message_start`` with no
+    content block gets the rest of that message, and a stream that already sent
+    content gets no frames, so its caller ends it with the error frame.
+    """
+
+    __slots__ = ("_content_started", "_message_started")
+
+    def __init__(self) -> None:
+        self._message_started = False
+        self._content_started = False
+
+    def record(self, frame: object) -> None:
+        """Note a frame on its way out. A passthrough relays raw bytes through a serializer typed as str."""
+        if self._content_started:
+            return
+        sent: Final = frame.encode() if isinstance(frame, str) else frame if isinstance(frame, bytes) else b""
+        self._content_started = b"content_block_start" in sent
+        self._message_started = self._message_started or b"message_start" in sent
+
+    def frames(self, block: ModifyResponseException) -> tuple[str, ...]:
+        if self._content_started:
+            return ()
+        return tuple(
+            chunk.decode()
+            for chunk in AnthropicMessagesHandler().build_block_sse_chunks(block, stream_started=self._message_started)
+        )
 
 
 def _responses_late_failure_frames(exc: Exception) -> tuple[str, ...]:
@@ -6468,9 +6502,11 @@ class ProxyBaseLLMRequestProcessing:
         ``answer_status`` gives a failure the status the route answers it with
         before the failure hook records it.
 
-        ``serialize_passthrough_block`` renders a guardrail's passthrough block raised
-        before any frame went out, such as one on the retry of a stream that broke
-        before output, as the reply a block on the first attempt gets.
+        ``serialize_passthrough_block`` renders a guardrail's passthrough block, such
+        as one on the retry of a stream that broke before output, as the reply a block
+        on the first attempt gets. It returns no frames when the stream is too far
+        along for that reply, and it is skipped when the failure hook replaced the
+        block, so the hook's answer reaches the client.
         """
         verbose_proxy_logger.debug("inside generator")
         # Resolve per-stream (not per-chunk) whether the heavy per-chunk path
@@ -6599,7 +6635,7 @@ class ProxyBaseLLMRequestProcessing:
                 tuple(serialize_passthrough_block(e))
                 if isinstance(e, ModifyResponseException)
                 and serialize_passthrough_block is not None
-                and not response_started
+                and transformed_exception is None
                 else ()
             )
             if (
@@ -6611,7 +6647,7 @@ class ProxyBaseLLMRequestProcessing:
                     raise
                 raise failure from e
             stream_completed = True
-            for frame in block_frames or (
+            for frame in _after_open_frame_seal(block_frames, seal_open_frame, recent_tail) or (
                 _stream_failure_frame(failure, serialize_error, seal_open_frame, recent_tail),
             ):
                 yield frame
@@ -6670,20 +6706,28 @@ class ProxyBaseLLMRequestProcessing:
         response reports.
         """
         restamper: Final = AnthropicStreamModelRestamper(restamp_model) if restamp_model else None
+        block_reply: Final = _AnthropicPassthroughBlockReply()
+        serialize_chunk: Final = ProxyBaseLLMRequestProcessing._sse_chunk_serializer(restamper)
+
+        def serialize_and_record(chunk: object) -> str:
+            frame: Final = serialize_chunk(chunk)
+            block_reply.record(frame)
+            return frame
+
         return wrap_sse_stream_with_keepalive_pings(
             stream=ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
                 response=response,
                 user_api_key_dict=user_api_key_dict,
                 request_data=request_data,
                 proxy_logging_obj=proxy_logging_obj,
-                serialize_chunk=ProxyBaseLLMRequestProcessing._sse_chunk_serializer(restamper),
+                serialize_chunk=serialize_and_record,
                 serialize_error=_anthropic_proxy_error_sse_frame,
                 request=request,
                 flush_tail=None if restamper is None else restamper.flush,
                 seal_open_frame=seal_open_sse_frame,
                 answer_status=with_answered_status,
                 serialize_refusal_after_output=True,
-                serialize_passthrough_block=_anthropic_passthrough_block_frames,
+                serialize_passthrough_block=block_reply.frames,
             ),
             ping_interval_seconds=keepalive_ping_interval_seconds,
             error_frame_after_start=_anthropic_refusal_sse_frame,
