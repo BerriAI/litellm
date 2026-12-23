@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from pydantic import BaseModel, ConfigDict
 
 
@@ -8,3 +10,12 @@ class HeldRole(BaseModel):
 
     role_id: str
     permissions: tuple[str, ...] | None
+
+
+class RoleAssignment(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    user_id: str
+    role_id: str
+    assigned_by: str
+    created_at: datetime

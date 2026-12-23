@@ -143,6 +143,7 @@ PARAMETER_ALIASES: Final = MappingProxyType(
 )
 NOT_FOUND_EXPECTED: Final = MappingProxyType(
     {
+        "/management/v1/users/{user_id:path}/roles": "answers 404 while roles are switched off, as here",
         "/fallback/{model}": "answers 404 when the model has no fallbacks configured",
         "/team/{team_id}/members/me": "answers 404 when the caller is not a member, which the admin is not",
         "/guardrails/submissions/{guardrail_id}": "answers 404 for a guardrail no team submitted for review",

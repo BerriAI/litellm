@@ -22436,7 +22436,7 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
     tx_manager: Final[_InvitationAcceptTxManager] = prisma_client.db.tx()
     async with tx_manager as tx:
         updated_count: Final = await tx.litellm_invitationlink.update_many(
-            where={"id": data.invitation_link, "is_accepted": False},
+            where={"id": data.invitation_link, "is_accepted": False, "expires_at": invite_obj.expires_at},
             data={
                 "is_accepted": True,
                 "updated_at": current_time,
