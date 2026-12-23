@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 
+import type { GuardrailProviderParamsMap } from "./guardrailFormValidation";
 import { populateGuardrailProviderMap } from "./guardrail_info_helpers";
 import {
   buildGuardrailUpdatePayload,
@@ -14,6 +15,16 @@ const storedTwice = (guardrail: string, setting: string, topLevel: unknown, nest
   litellm_params: { guardrail, [setting]: topLevel, optional_params: { [setting]: nested, untouched: "kept" } },
 });
 
+type Descriptor = GuardrailProviderParamsMap[string][string];
+
+const field = (type: string, fields?: Record<string, Descriptor>): Descriptor => ({
+  param: "",
+  description: "",
+  required: false,
+  type,
+  ...(fields ? { fields } : {}),
+});
+
 const saveForm = (
   stored: StoredGuardrail,
   setting: string,
@@ -21,11 +32,11 @@ const saveForm = (
   { tier = "optional", type = "number" }: { tier?: "optional" | "provider"; type?: string } = {},
 ) => {
   const guardrail = String(stored.litellm_params.guardrail);
-  const field = { description: setting, type };
-  const fields =
-    tier === "provider" ? { [setting]: field } : { optional_params: { type: "nested", fields: { [setting]: field } } };
-  const providerParams = { [guardrail]: { ui_friendly_name: guardrail, ...fields } };
-  populateGuardrailProviderMap(providerParams);
+  const fields = { [setting]: field(type) };
+  const providerParams: GuardrailProviderParamsMap = {
+    [guardrail]: tier === "provider" ? fields : { optional_params: field("nested", fields) },
+  };
+  populateGuardrailProviderMap({ [guardrail]: { ui_friendly_name: guardrail } });
   const updateParams = {
     values: { ...guardrailInfoToFormValues(stored), ...edits },
     guardrailData: stored,
@@ -36,7 +47,7 @@ const saveForm = (
     toolPermissionConfig: { rules: [], default_action: "deny", on_disallowed_action: "block" },
     toolPermissionDirty: false,
     guardrailProviderSpecificParams: providerParams,
-  };
+  } satisfies Parameters<typeof buildGuardrailUpdatePayload>[0];
   const payload = buildGuardrailUpdatePayload(updateParams);
   return { ...stored.litellm_params, ...payload?.litellm_params };
 };
@@ -136,14 +147,10 @@ describe("a guardrail with optional_params", () => {
   );
 
   describe("saved while someone else changed optional_params", () => {
-    const field = (type: string) => ({ description: "", required: false, type });
-    const guardrailProviderSpecificParams = {
+    const guardrailProviderSpecificParams: GuardrailProviderParamsMap = {
       zscaler_ai_guard: {
         timeout: field("number"),
-        optional_params: {
-          ...field("nested"),
-          fields: { rate: field("number"), other: field("number"), rules: field("array") },
-        },
+        optional_params: field("nested", { rate: field("number"), other: field("number"), rules: field("array") }),
       },
     };
     const guardrailData = {
