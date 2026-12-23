@@ -439,25 +439,43 @@ def _configuration_update_adding(vector_store_ids: list[str]) -> dict[str, objec
 
 
 @pytest.mark.asyncio
-async def test_a_hundred_configuration_update_vector_store_ids_cost_one_store_lookup():
+async def test_a_hundred_configuration_update_vector_store_ids_are_authorized_in_one_store_round_trip():
     from litellm.proxy.common_request_processing import (
         _authorize_response_file_search_vector_stores,
     )
 
     vector_store_ids = [f"vs_native_{index:03d}" for index in range(100)]
-    lookup = AsyncMock(return_value=[])
+    other_teams_store = LiteLLM_ManagedVectorStoresTable(
+        vector_store_id=vector_store_ids[-1],
+        custom_llm_provider="openai",
+        vector_store_name=None,
+        vector_store_description=None,
+        vector_store_metadata=None,
+        created_at=None,
+        updated_at=None,
+        litellm_credential_name=None,
+        litellm_params={},
+        team_id="team-b",
+        user_id=None,
+    )
+    round_trips: list[list[str]] = []
+
+    async def read_stores(*, uuids: list[str], **_: object) -> list[LiteLLM_ManagedVectorStoresTable]:
+        round_trips.append(list(uuids))
+        return [other_teams_store]
 
     with (
         patch.object(litellm, "vector_store_registry", None),
         patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
-        patch("litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", lookup),
+        patch("litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", read_stores),
+        pytest.raises(HTTPException) as exc_info,
     ):
         await _authorize_response_file_search_vector_stores(
             data=_configuration_update_adding(vector_store_ids),
             user_api_key_dict=UserAPIKeyAuth(team_id="team-a"),
         )
 
-    assert [call.kwargs["uuids"] for call in lookup.await_args_list] == [vector_store_ids]
+    assert (exc_info.value.status_code, round_trips) == (403, [vector_store_ids])
 
 
 @pytest.mark.asyncio

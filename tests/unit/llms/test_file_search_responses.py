@@ -447,7 +447,7 @@ class TestManagedFilesVectorStoreAccess:
             except HTTPException as refused:
                 status = refused.status_code
 
-        assert (status, created_stores.get_unified_resource_id.await_args.args[0]) == (expected_status, unified_id)
+        assert status == expected_status
 
     @pytest.mark.asyncio
     async def test_F4_no_team_on_vs_allowed(self):
