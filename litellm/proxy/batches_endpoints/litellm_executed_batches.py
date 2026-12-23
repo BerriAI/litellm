@@ -20,7 +20,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
 from litellm.constants import EXACT_CACHE_PARTITION_METADATA_KEY, LITELLM_EXECUTED_BATCH_CONCURRENCY
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -28,6 +28,7 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, metadata_variable_name_for_route
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
@@ -116,10 +117,17 @@ class BatchInputLine(LiteLLMBaseModel):
 
 
 def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, object]:
-    claimed: Final = as_str_mapping(body.get("litellm_metadata"))
-    if claimed is None:
-        return body
-    return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
+    sanitized: Final = {
+        slot: LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))
+        for slot in ("metadata", "litellm_metadata")
+        if (claimed := as_str_mapping(body.get(slot))) is not None
+    }
+    return {**body, **sanitized}
+
+
+def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:
+    tags: Final = as_object_list(fields.get("tags")) or ()
+    return tuple(tag for tag in tags if isinstance(tag, str) and not is_system_tag(tag))
 
 
 @dataclass(frozen=True, slots=True)
@@ -667,11 +675,18 @@ class LiteLLMExecutedBatchRunner:
         )
         return _dump(await self._router_call(run.endpoint)(**params))
 
-    def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, Mapping[str, object]]:
+    def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, object]:
         if metadata_variable_name_for_route(run.endpoint) == "metadata":
             return {"metadata": self._row_metadata(run)}
         caller_fields: Final = as_str_mapping(body.get("litellm_metadata")) or {}
-        return {"litellm_metadata": {**caller_fields, **self._row_metadata(run)}}
+        tags: Final = dict.fromkeys((*_caller_tags(caller_fields), *run.request_tags))
+        session_id: Final = caller_fields.get("session_id")
+        session: Final = (
+            {"litellm_session_id": session_id}
+            if isinstance(session_id, str) and session_id and "litellm_session_id" not in body
+            else {}
+        )
+        return {"litellm_metadata": {**caller_fields, **self._row_metadata(run), "tags": list(tags)}, **session}
 
     def _router_call(self, endpoint: BatchEndpoint) -> _RouterCall:
         method: Final[object] = getattr(self.llm_router, _ROUTER_METHODS[endpoint], None)

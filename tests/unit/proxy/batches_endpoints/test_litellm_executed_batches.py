@@ -1140,8 +1140,12 @@ class SuccessLog(CustomLogger):
 
 @pytest.mark.parametrize(
     ("row_metadata", "upstream_metadata"),
-    [({"metadata": {"order": "row-1"}}, {"order": "row-1"}), ({}, None)],
-    ids=["row-sets-metadata", "row-without-metadata"],
+    [
+        ({"metadata": {"order": "row-1"}}, {"order": "row-1"}),
+        ({}, None),
+        ({"metadata": {"order": "row-1", "user_api_key_alias": "other", "user_api_key_hash": "other"}}, {"order": "row-1"}),
+    ],
+    ids=["row-sets-metadata", "row-without-metadata", "row-metadata-names-another-key"],
 )
 async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
     row_metadata: Mapping[str, object],
@@ -1163,7 +1167,12 @@ async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
         "custom_id": "row-1",
         "method": "POST",
         "url": "/v1/responses",
-        "body": {"model": "row-model", "input": "hi", "litellm_metadata": {"session_id": "session-1"}, **row_metadata},
+        "body": {
+            "model": "row-model",
+            "input": "hi",
+            "litellm_metadata": {"session_id": "session-1", "tags": ["row-tag", "litellm:system"]},
+            **row_metadata,
+        },
     }
     harness: Final = make_runner(content=jsonl(row))
     harness.router.aresponses.side_effect = router.aresponses
@@ -1182,6 +1191,43 @@ async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
     assert logged_metadata["user_api_key"] == LiteLLMProxyRequestSetup.get_logged_api_key(harness.user)
     assert logged_metadata["user_api_key_alias"] == "alias-1"
     assert logged_metadata["session_id"] == "session-1"
+    logged_payload: Final = as_str_mapping(logged["standard_logging_object"]) or {}
+    assert logged_payload["request_tags"] == ["row-tag", "tag-a"]
+    assert logged_payload["trace_id"] == "session-1"
+
+
+def responses_row(content: str, **body_extra: object) -> dict[str, object]:
+    return {
+        "custom_id": "row-1",
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {"model": "row-model", "input": content, **body_extra},
+    }
+
+
+async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:
+    semantic_cache: Final = Cache(
+        type=LiteLLMCacheType.VALKEY_SEMANTIC, host="localhost", port="6379", similarity_threshold=0.8
+    )
+    team_a_key_hash: Final = LiteLLMProxyRequestSetup.get_logged_api_key(TEAM_A)
+    team_a_identity: Final = {
+        "user_api_key": team_a_key_hash,
+        "user_api_key_hash": team_a_key_hash,
+        "user_api_key_team_id": TEAM_A.team_id,
+    }
+    runs: Final = (
+        (TEAM_A, responses_row("when do we launch?")),
+        (TEAM_B, responses_row("when do we launch?")),
+        (TEAM_B, responses_row("when do we launch?", metadata=team_a_identity)),
+    )
+    harnesses: Final = tuple(make_runner(content=jsonl(row), user=caller) for caller, row in runs)
+    for harness in harnesses:
+        await harness.create_and_finish("/v1/responses")
+    team_a_key, own_key, claimed_key = (
+        semantic_cache.get_cache_key(**harness.router.aresponses.await_args.kwargs) for harness in harnesses
+    )
+    assert own_key != team_a_key
+    assert claimed_key == own_key
 
 
 async def test_cancel_unknown_batch_is_404() -> None:
