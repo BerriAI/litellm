@@ -610,11 +610,12 @@ def _parse_binary_body(body: bytes) -> dict[str, object]:
     try:
         return dict(_decode_json_object(body))
     except ValidationError:
-        pass
+        return {}
     except meteorjson.JSONDecodeError as e:
         if parses_request_body_like_route():
             return dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # meteorjson error is untyped
-    _refuse_json_nested_too_deep(body)
+    if not _over_repair_limit(body):
+        _refuse_json_nested_too_deep(body)
     return {}
 
 
