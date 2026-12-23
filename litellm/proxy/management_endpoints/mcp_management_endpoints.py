@@ -69,6 +69,9 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
 )
+from litellm.proxy.management.roles.authorize import held, may, role_route
+from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
+from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_endpoints.sso.id_jag_assertion_capture import (
     id_jag_assertion_capture_gap,
 )
@@ -76,6 +79,7 @@ from litellm.proxy.management_helpers.audit_logs import (
     get_audit_log_changed_by,
     is_audit_logging_enabled,
 )
+from litellm.proxy.mcp_server.role_view import server_shown, servers_shown
 from litellm.proxy.mcp_server.utils import (
     LITELLM_MCP_SERVER_DESCRIPTION,
     LITELLM_MCP_SERVER_NAME,
@@ -1417,6 +1421,7 @@ if MCP_AVAILABLE:
         dependencies=[Depends(user_api_key_auth)],
         response_model=list[LiteLLM_MCPServerTable],
     )
+    @role_route(Permission.MCP_SERVER_READ)
     @catalog_operation(lambda: global_mcp_server_manager)
     async def fetch_all_mcp_servers(
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -1535,7 +1540,17 @@ if MCP_AVAILABLE:
         # only a full PROXY_ADMIN sees credential-bearing fields; everyone else
         # goes through the non-admin sanitizer
         if not _user_is_full_admin(user_api_key_dict):
-            return _sanitize_mcp_server_list_for_non_admin(redacted_mcp_servers)
+            todays: Final = _sanitize_mcp_server_list_for_non_admin(redacted_mcp_servers)
+            # A filter asks what that team, user or connected app can call, and a role lets nobody call a server.
+            filtered: Final = connected_app_view is True or any(
+                isinstance(value, str) and value.strip() for value in (team_id, user_id)
+            )
+            if filtered or not may(user_api_key_dict, Permission.MCP_SERVER_READ):
+                return todays
+            every: Final = _redact_mcp_credentials_list(
+                await global_mcp_server_manager.get_all_mcp_servers_unfiltered()
+            )
+            return sorted(servers_shown(todays, every, held(user_api_key_dict)), key=_mcp_server_display_order)
 
         return redacted_mcp_servers
 
@@ -1550,6 +1565,7 @@ if MCP_AVAILABLE:
         description="Health check for MCP servers",
         dependencies=[Depends(user_api_key_auth)],
     )
+    @role_route(Permission.MCP_SERVER_HEALTH_RUN)
     @catalog_operation(lambda: global_mcp_server_manager)
     async def health_check_servers(
         server_ids: list[str] | None = Query(
@@ -1596,6 +1612,12 @@ if MCP_AVAILABLE:
         auth_contexts: Final = await build_effective_auth_contexts(user_api_key_dict)
 
         server_status_map: Final[dict[str, Literal["healthy", "reachable", "unhealthy", "unknown"] | None]] = {}
+        if Permission.MCP_SERVER_HEALTH_RUN in held(user_api_key_dict):
+            # The caller's own servers follow, as a grant can name one that is not loaded.
+            every: Final = await global_mcp_server_manager.get_all_mcp_servers_with_health_unfiltered(
+                server_ids=server_ids
+            )
+            server_status_map.update({server.server_id: server.status for server in every})
         for auth_context in auth_contexts:
             servers = await global_mcp_server_manager.get_all_mcp_servers_with_health_and_teams(
                 user_api_key_auth=auth_context,
@@ -1956,12 +1978,83 @@ if MCP_AVAILABLE:
             await global_mcp_server_manager.reload_servers_from_database()
         return _redact_mcp_credentials(rejected)
 
+    async def _health_now(server_id: str, include_reachability: bool) -> Mapping[str, object]:
+        """The health fields of a server, from a check run now."""
+        try:
+            health_result: Final = await global_mcp_server_manager.health_check_server(server_id)
+            return {
+                "status": _mcp_health_status_for_response(health_result.status, include_reachability) or "unknown",
+                "last_health_check": health_result.last_health_check,
+                "health_check_error": health_result.health_check_error,
+            }
+        except Exception as e:
+            verbose_proxy_logger.debug("Error performing health check on server %s: %s", server_id, e)
+            return {"status": "unknown", "last_health_check": datetime.now(), "health_check_error": str(e)}
+
+    async def _server_seen_by_role(
+        server: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth, include_reachability: bool
+    ) -> LiteLLM_MCPServerTable:
+        """A server only a role shows. Its upstream is called only for someone who may run health checks."""
+        granted: Final = held(caller)
+        health: Final = (
+            await _health_now(server.server_id, include_reachability)
+            if Permission.MCP_SERVER_HEALTH_RUN in granted
+            else {"status": "unknown", "last_health_check": None, "health_check_error": None}
+        )
+        return server_shown(_redact_mcp_credentials(server.model_copy(update=health)), granted)
+
+    @role_route(Permission.MCP_SERVER_READ)
+    @catalog_operation(lambda: global_mcp_server_manager)
+    @management_endpoint_wrapper
+    async def fetch_mcp_server_tools(
+        request: Request,
+        server_id: str,
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+        include_disabled_tools: Annotated[
+            bool, Query(description="Also return the tools the server's allowlist turns off.")
+        ] = False,
+    ) -> Mapping[str, object]:
+        if _is_restricted_virtual_key_request(user_api_key_dict):
+            raise HTTPException(status_code=403, detail={"error": "Restricted keys cannot list management tools."})
+        is_view_only: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY
+        if not (is_view_only or may(user_api_key_dict, Permission.MCP_SERVER_READ)):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "You do not have permission to view this MCP server's tools."},
+            )
+        from litellm.proxy.auth.ip_address_utils import IPAddressUtils
+
+        # As on the detail route, the address check is for servers from the config file, not ones saved in the database.
+        client_ip: Final = (
+            None if server_id in global_mcp_server_manager.registry else IPAddressUtils.get_mcp_client_ip(request)
+        )
+        server: Final = global_mcp_server_manager.get_mcp_server_by_id(server_id, client_ip=client_ip)
+        if server is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail={"error": f"MCP server '{server_id}' not found."}
+            )
+        from litellm.proxy.mcp_server.rest_endpoints import list_server_tools_for_management
+
+        return {
+            "tools": await list_server_tools_for_management(server, request, user_api_key_dict, include_disabled_tools)
+        }
+
+    router.add_api_route(
+        "/server/{server_id}/tools",
+        fetch_mcp_server_tools,
+        methods=["GET"],
+        description="The tools a registered server serves, for callers who manage MCP rather than call it",
+        dependencies=[Depends(user_api_key_auth)],
+        route_class_override=RolesGatedRoute,
+    )
+
     @router.get(
         "/server/{server_id}",
         description="Returns the mcp server info",
         dependencies=[Depends(user_api_key_auth)],
         response_model=LiteLLM_MCPServerTable,
     )
+    @role_route(Permission.MCP_SERVER_READ)
     @catalog_operation(lambda: global_mcp_server_manager)
     async def fetch_mcp_server(
         request: Request,
@@ -1996,27 +2089,38 @@ if MCP_AVAILABLE:
             name_client_ip=client_ip,
             match_name=True,
         )
-        authorized: Final = await authorize_mcp_server(
-            resolved,
-            user_api_key_dict,
-            manager=global_mcp_server_manager,
-            is_admin_view=is_admin_view,
-            not_found_detail={"error": f"MCP Server with id {server_id} not found"},
-            forbidden_detail={
-                "error": (
-                    f"User does not have permission to view mcp server with id {server_id}. "
-                    "You can only view mcp servers that you have access to."
-                )
-            },
-            non_admin_missing="not_found",
-            allow_catalog_view=(
-                _get_user_mcp_management_mode() == "view_all"
-                and not is_restricted_virtual_key
-                and resolved is not None
-                and resolved.table.approval_status in (None, MCPApprovalStatus.active, "approved")
-                and global_mcp_server_manager.get_mcp_server_by_id(resolved.table.server_id) is not None
-            ),
+        seen_by_role: Final = (
+            Permission.MCP_SERVER_READ in held(user_api_key_dict)
+            and resolved is not None
+            and resolved.table.approval_status in (None, MCPApprovalStatus.active, "approved")
+            and global_mcp_server_manager.get_mcp_server_by_id(resolved.table.server_id) is not None
         )
+        try:
+            authorized: Final = await authorize_mcp_server(
+                resolved,
+                user_api_key_dict,
+                manager=global_mcp_server_manager,
+                is_admin_view=is_admin_view,
+                not_found_detail={"error": f"MCP Server with id {server_id} not found"},
+                forbidden_detail={
+                    "error": (
+                        f"User does not have permission to view mcp server with id {server_id}. "
+                        "You can only view mcp servers that you have access to."
+                    )
+                },
+                non_admin_missing="not_found",
+                allow_catalog_view=(
+                    _get_user_mcp_management_mode() == "view_all"
+                    and not is_restricted_virtual_key
+                    and resolved is not None
+                    and resolved.table.approval_status in (None, MCPApprovalStatus.active, "approved")
+                    and global_mcp_server_manager.get_mcp_server_by_id(resolved.table.server_id) is not None
+                ),
+            )
+        except HTTPException:
+            if not seen_by_role or resolved is None:
+                raise
+            return await _server_seen_by_role(resolved.table, user_api_key_dict, include_reachability)
         mcp_server: Final = authorized.table
         from_db: Final = authorized.source == "db"
 
@@ -2025,25 +2129,16 @@ if MCP_AVAILABLE:
             await global_mcp_server_manager.add_server(mcp_server)
 
         # Perform health check on the server using server manager
-        try:
-            health_result: Final = await global_mcp_server_manager.health_check_server(server_id)
-            # Update the server object with health check results
-            mcp_server.status = _mcp_health_status_for_response(health_result.status, include_reachability) or "unknown"
-            mcp_server.last_health_check = health_result.last_health_check
-            mcp_server.health_check_error = health_result.health_check_error
-        except Exception as e:
-            verbose_proxy_logger.debug("Error performing health check on server %s: %s", server_id, e)
-            mcp_server.status = "unknown"
-            mcp_server.last_health_check = datetime.now()
-            mcp_server.health_check_error = str(e)
+        checked: Final = mcp_server.model_copy(update=await _health_now(server_id, include_reachability))
 
-        redacted: Final = _redact_mcp_credentials(mcp_server)
+        redacted: Final = _redact_mcp_credentials(checked)
         if is_restricted_virtual_key:
             return _sanitize_mcp_server_for_virtual_key(redacted)
         # only a full PROXY_ADMIN sees credential-bearing fields; everyone else
         # goes through the non-admin sanitizer
         if not _user_is_full_admin(user_api_key_dict):
-            return _sanitize_mcp_server_for_non_admin(redacted)
+            todays: Final = _sanitize_mcp_server_for_non_admin(redacted)
+            return server_shown(redacted, held(user_api_key_dict), today=todays) if seen_by_role else todays
         return redacted
 
     @router.post(
