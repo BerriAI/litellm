@@ -99,10 +99,10 @@ from ..common_utils import (
 )
 from .transformation import (
     ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
-    STRICT_FORWARDED_TOOL_NAMES_PARAM,
     AnthropicConfig,
     JsonModeRequest,
     anthropic_thinking_lacks_replayed_blocks,
+    forwarded_strict_tool_names,
     with_extra_body_fields,
 )
 
@@ -119,7 +119,6 @@ _STRICT_TOOL_REJECTIONS_BEYOND_THE_SHARED_CHECK: Final = (
     "disallowed feature structured_outputs",
 )
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
-_STR_LIST: Final = TypeAdapter(list[str])
 
 
 def _loads_stream_chunk(payload: str) -> dict[str, object] | None:
@@ -805,10 +804,8 @@ class AnthropicChatCompletion(BaseLLM):
         json_mode: Final = bool(optional_params.pop("json_mode", False))
         is_vertex_request: Final[bool] = optional_params.pop("is_vertex_request", False)
         optional_params.pop("vertex_count_tokens_location", None)
-        strict_forwarded_tool_names: Final = frozenset(
-            _STR_LIST.validate_python(
-                _STR_KEYED_MAPPING.validate_python(optional_params).get(STRICT_FORWARDED_TOOL_NAMES_PARAM, [])
-            )
+        strict_forwarded_tool_names: Final = (
+            forwarded_strict_tool_names(_STR_KEYED_MAPPING.validate_python(optional_params)) or frozenset[str]()
         )
         _is_function_call: Final = False
         messages = copy.deepcopy(messages)

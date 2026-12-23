@@ -5837,6 +5837,42 @@ def test_a_strict_tool_claude_rejects_is_sent_again_without_strict_under_drop_pa
     assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'
 
 
+@pytest.mark.parametrize("callers_value", ["abc", 5, {"a": 1}, [1]])
+@pytest.mark.parametrize("tools", [None, [_strict_tool_with_pattern("^foo$")]])
+def test_a_callers_own_strict_forwarded_tool_names_field_reaches_claude_and_its_rejection_reaches_the_caller(
+    callers_value: object, tools: list[dict[str, object]] | None
+):
+    fields_claude_got: Final[list[object]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        fields_claude_got.append(json.loads(request.content).get("litellm_strict_forwarded_tool_names"))
+        return httpx.Response(
+            400,
+            json={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "litellm_strict_forwarded_tool_names: Extra inputs are not permitted",
+                },
+            },
+        )
+
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(transport=httpx.MockTransport(reply))
+
+    with pytest.raises(litellm.BadRequestError, match="Extra inputs are not permitted"):
+        litellm.completion(
+            model="anthropic/claude-opus-5",
+            messages=[{"role": "user", "content": "save foo"}],
+            tools=tools,
+            api_key="anthropic-key",
+            client=client,
+            litellm_strict_forwarded_tool_names=callers_value,
+        )
+
+    assert fields_claude_got == [callers_value]
+
+
 @pytest.mark.asyncio
 async def test_a_strict_tool_claude_rejects_is_sent_again_without_strict_on_the_async_path():
     strict_flags_sent: Final[list[tuple[object, ...]]] = []
