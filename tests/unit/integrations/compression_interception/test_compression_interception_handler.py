@@ -10,6 +10,7 @@ from litellm.integrations.compression_interception.handler import (
     CompressionInterceptionLogger,
 )
 from litellm.types.utils import CallTypes
+from tests.unit.conftest import write_cost_map_field
 
 
 def test_initialize_from_proxy_config():
@@ -653,7 +654,10 @@ def _notes(topic: str, sentence: str) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-async def test_follow_up_resends_the_compressed_history_its_replayed_thinking_was_generated_after():
+async def test_follow_up_resends_the_compressed_history_its_replayed_thinking_was_generated_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
     logger = CompressionInterceptionLogger(compression_trigger=2000, compression_target=1000)
     client_tools = [{"name": "get_weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]
     turn_one = [

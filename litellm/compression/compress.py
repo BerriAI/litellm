@@ -266,6 +266,21 @@ def _first_replayed_thinking_index(messages: Sequence[Mapping[str, object]]) -> 
     return next((index for index, msg in enumerate(messages) if _replays_thinking(msg)), None)
 
 
+def _binds_thinking_to_history(model: str) -> bool:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+    try:
+        resolved_model, custom_llm_provider, _, _ = get_llm_provider(model=model)
+    except BadRequestError:
+        return False
+    return any(
+        AnthropicModelInfo.supports_model_capability(name, "supports_thinking_block_binding", custom_llm_provider)
+        for name in (resolved_model, model)
+    )
+
+
 def _append_replayed_thinking_turns(
     prefix: CompressedResult,
     replayed_turns: Sequence[Mapping[str, object]],
@@ -273,9 +288,9 @@ def _append_replayed_thinking_turns(
     model: str,
 ) -> CompressedResult:
     """
-    Claude binds each thinking signature to the exact tools and earlier messages it was generated after, so the
-    turns from the first replayed thinking block on stay verbatim and the history before it is compressed exactly
-    as it was on the request that produced that block.
+    A model that binds each thinking signature to the exact tools and earlier messages it was generated after
+    rejects any rewrite of them, so the turns from the first replayed thinking block on stay verbatim and the
+    history before it is compressed exactly as it was on the request that produced that block.
     """
     messages: Final = [*prefix["messages"], *(dict(turn) for turn in replayed_turns)]
     if "compression_skipped_reason" in prefix:
@@ -477,7 +492,7 @@ def compress(
         )
 
     replayed_thinking_index: Final = _first_replayed_thinking_index(original_messages)
-    if replayed_thinking_index is not None:
+    if replayed_thinking_index is not None and _binds_thinking_to_history(model):
         return _append_replayed_thinking_turns(
             prefix=compress(
                 original_messages[:replayed_thinking_index],

@@ -16,6 +16,7 @@ import respx
 from litellm.compression.compress import compress, get_protected_indices
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.types.utils import CallTypes
+from tests.unit.conftest import write_cost_map_field
 
 
 def test_protects_system_last_user_and_last_assistant():
@@ -283,33 +284,55 @@ def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
     assert result["cache"] == {"message_1": recipe_context}
 
 
-def test_chat_completions_follow_up_keeps_the_history_before_replayed_thinking_blocks():
-    turn_one = [
-        {"role": "user", "content": "Gardening notes: tomatoes need sun. " * 300},
-        {"role": "assistant", "content": "Noted."},
-        {"role": "user", "content": "Astronomy notes: Jupiter has a storm. " * 300},
-        {"role": "assistant", "content": "Noted."},
-        {"role": "user", "content": "Call get_weather for the capital of France."},
-    ]
-    model_turn = {
-        "role": "assistant",
-        "content": None,
-        "thinking_blocks": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}],
-        "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}],
-    }
-    tool_result = {"role": "tool", "tool_call_id": "call_1", "content": "Rainy all week in Paris. " * 300}
+_TURN_ONE: Final = (
+    {"role": "user", "content": "Gardening notes: tomatoes need sun. " * 300},
+    {"role": "assistant", "content": "Noted."},
+    {"role": "user", "content": "Astronomy notes: Jupiter has a storm. " * 300},
+    {"role": "assistant", "content": "Noted."},
+    {"role": "user", "content": "Call get_weather for the capital of France."},
+)
+_MODEL_TURN: Final = {
+    "role": "assistant",
+    "content": None,
+    "thinking_blocks": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}],
+    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}],
+}
+_TOOL_RESULT: Final = {"role": "tool", "tool_call_id": "call_1", "content": "Rainy all week in Paris. " * 300}
 
-    first = compress(turn_one, model="gpt-4o", compression_trigger=2000, compression_target=1000)
+
+def test_chat_completions_follow_up_keeps_the_history_before_replayed_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+
+    first = compress(list(_TURN_ONE), model="gpt-4o", compression_trigger=2000, compression_target=1000)
     second = compress(
-        [*turn_one, model_turn, tool_result], model="gpt-4o", compression_trigger=2000, compression_target=1000
+        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT], model="gpt-4o", compression_trigger=2000, compression_target=1000
     )
 
     assert first["cache"]
-    assert second["messages"] == [*first["messages"], model_turn, tool_result]
+    assert second["messages"] == [*first["messages"], _MODEL_TURN, _TOOL_RESULT]
     assert second["compressed_tokens"] == token_counter(model="gpt-4o", messages=second["messages"])
     assert second["compressed_tokens"] < second["original_tokens"]
     assert second["cache"] == first["cache"]
     assert second["tools"] == first["tools"]
+
+
+@pytest.mark.parametrize("unbound_model", ["gpt-4o", "a-deployment-alias-no-provider-resolves"])
+def test_follow_up_on_a_model_that_does_not_bind_thinking_still_compresses_its_later_history(
+    monkeypatch: pytest.MonkeyPatch, unbound_model: str
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    bound: Final = compress(
+        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT], model="gpt-4o", compression_trigger=2000, compression_target=1000
+    )
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", False)
+    unbound: Final = compress(
+        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT], model=unbound_model, compression_trigger=2000, compression_target=1000
+    )
+
+    assert _TOOL_RESULT not in unbound["messages"]
+    assert unbound["compressed_tokens"] < bound["compressed_tokens"]
 
 
 @pytest.mark.parametrize(
@@ -319,7 +342,10 @@ def test_chat_completions_follow_up_keeps_the_history_before_replayed_thinking_b
         {"type": "redacted_thinking", "data": "opaque"},
     ],
 )
-def test_history_left_uncompressed_before_replayed_thinking_stays_uncompressed(thinking_block):
+def test_history_left_uncompressed_before_replayed_thinking_stays_uncompressed(
+    monkeypatch: pytest.MonkeyPatch, thinking_block: dict[str, str]
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
     messages = [
         {"role": "user", "content": "Short question about the weather."},
         {"role": "assistant", "content": "Sure."},
