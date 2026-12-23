@@ -391,7 +391,10 @@ def _caller_session_beside_trace_header(
     normalized_headers: Mapping[str, str], data: Mapping[str, object], metadata_variable_name: str
 ) -> str | None:
     session_headers: Final = {key: value for key, value in normalized_headers.items() if key != "x-litellm-trace-id"}
-    return get_chain_id_from_headers(session_headers) or _caller_body_session_id(data, metadata_variable_name)
+    body_session: Final = _caller_body_session_id(data, metadata_variable_name)
+    return get_chain_id_from_headers(session_headers) or (
+        body_session if body_session != normalized_headers.get("x-litellm-trace-id") else None
+    )
 
 
 def _claude_code_subagent_tier_session(normalized_headers: Mapping[str, str]) -> str | None:

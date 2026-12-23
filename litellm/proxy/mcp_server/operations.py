@@ -4122,6 +4122,7 @@ async def _execute_mcp_server_tool_call(
         chain_id: Final = get_chain_id_from_headers(raw_headers)
         if chain_id:
             body_data["litellm_trace_id"] = chain_id
+            body_data["litellm_session_id"] = chain_id
 
         request: Final = build_synthetic_mcp_request(
             path="/mcp/tools/call",
@@ -4153,7 +4154,7 @@ async def _execute_mcp_server_tool_call(
                 proxy_config=proxy_config,
             )
         else:
-            data = {**body_data, "litellm_session_id": chain_id} if chain_id else body_data
+            data = body_data
 
         response: Final = await call_mcp_tool(
             user_api_key_auth=user_api_key_auth,
