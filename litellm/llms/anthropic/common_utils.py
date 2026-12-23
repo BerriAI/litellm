@@ -2571,16 +2571,6 @@ def is_anthropic_missing_leading_thinking_error(error_text: str) -> bool:
     return "must start with a thinking block" in error_text
 
 
-def _is_unsigned_thinking_block(block: object) -> bool:
-    match block:
-        case {"type": "thinking", "signature": str() as signature} if signature:
-            return False
-        case {"type": "thinking"}:
-            return True
-        case _:
-            return False
-
-
 def _is_tool_result(block: object) -> bool:
     match block:
         case {"type": "tool_result"}:
@@ -2601,23 +2591,42 @@ def _is_assistant(message: object) -> bool:
     return fields is not None and fields.get("role") == "assistant"
 
 
-def _opens_with_unsigned_thinking(message: object) -> bool:
+def _is_unsigned_thinking_block(block: object) -> bool:
+    match block:
+        case {"type": "thinking", "signature": str() as signature} if signature:
+            return False
+        case {"type": "thinking"}:
+            return True
+        case _:
+            return False
+
+
+def _is_claude_thinking_opener(block: object) -> bool:
+    return _is_thinking_block(block) and not is_encrypted_reasoning_block(block)
+
+
+def _opens_with(message: object, opens: Callable[[object], bool]) -> bool:
     fields: Final = as_str_mapping(message)
     content: Final = as_object_list(fields.get("content")) if fields is not None else None
-    return _is_unsigned_thinking_block(next(iter(content or ()), None))
+    return opens(next(iter(content or ()), None))
 
 
-def _final_turn_opens_with_unsigned_thinking(messages: Sequence[object]) -> bool:
+def _final_turn_opens_with(messages: Sequence[object], opens: Callable[[object], bool]) -> bool:
     final_turn: Final = tuple(takewhile(_continues_the_final_turn, reversed(messages)))
-    return _opens_with_unsigned_thinking(next(filter(_is_assistant, reversed(final_turn)), None))
+    return _opens_with(next(filter(_is_assistant, reversed(final_turn)), None), opens)
 
 
-def stripped_the_unsigned_thinking_that_opened_the_final_turn(
-    caller_messages: Sequence[object], sent_messages: object
+def final_turn_opens_with_thinking(messages: object) -> bool:
+    return _final_turn_opens_with(as_object_list(messages) or (), _is_claude_thinking_opener)
+
+
+def lost_the_thinking_that_opened_the_final_turn(
+    caller_messages: Sequence[object], sent_messages: object, *, after_a_thinking_strip: bool
 ) -> bool:
-    return _final_turn_opens_with_unsigned_thinking(caller_messages) and not _final_turn_opens_with_unsigned_thinking(
-        as_object_list(sent_messages) or ()
+    removed_by_litellm: Final = _final_turn_opens_with(caller_messages, _is_unsigned_thinking_block) or (
+        after_a_thinking_strip and _final_turn_opens_with(caller_messages, _is_thinking_block)
     )
+    return removed_by_litellm and not final_turn_opens_with_thinking(sent_messages)
 
 
 _ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: Final = re.compile(
@@ -2703,6 +2712,30 @@ def is_anthropic_thinking_strip_error(error_text: str) -> bool:
     return is_anthropic_invalid_thinking_block_error(error_text) and not is_anthropic_thinking_binding_mismatch_error(
         error_text
     )
+
+
+def stripped_thinking_after(earlier_error_texts: Iterable[str]) -> bool:
+    return any(is_anthropic_thinking_strip_error(earlier) for earlier in earlier_error_texts)
+
+
+def counted_thinking_retries(error_texts: Sequence[str]) -> int:
+    """
+    The first retry that removes thinking stays out of the retry budget, since every later thinking error removes
+    every thinking block, so thinking recovery never takes more of the budget than the one retry it used to.
+    """
+    removed_thinking: Final = any(
+        is_anthropic_thinking_strip_error(text) or is_anthropic_missing_leading_thinking_error(text)
+        for text in error_texts
+    )
+    return len(error_texts) - 1 if removed_thinking else len(error_texts)
+
+
+def is_binding_mismatch_after_a_thinking_strip(error_text: str, earlier_error_texts: Iterable[str]) -> bool:
+    """
+    A binding mismatch that follows LiteLLM's own removal of a rejected block, such as a history whose system prompt
+    changed, so the later blocks LiteLLM kept were never valid for this request.
+    """
+    return is_anthropic_thinking_binding_mismatch_error(error_text) and stripped_thinking_after(earlier_error_texts)
 
 
 _CLAUDE_STRICT_TOOLS_REJECTION: Final = re.compile(
@@ -3031,12 +3064,93 @@ def strip_thinking_blocks_from_anthropic_messages_request_dict(
         data.pop("thinking", None)
 
 
-def strips_thinking_from_anthropic_messages_request(request_body: Mapping[object, object]) -> bool:
-    messages: Final = as_object_list(request_body.get("messages"))
-    drops_thinking: Final = "thinking" in request_body and not has_clear_thinking_edit(request_body)
-    return drops_thinking or (
-        messages is not None and strip_thinking_blocks_from_anthropic_messages(messages) != messages
+_THINKING_BLOCK_LOCATION: Final = re.compile(r"messages\.(\d+)\.content\.(\d+)")
+
+
+def _named_thinking_block_locations(error_text: str) -> frozenset[tuple[int, int]]:
+    return frozenset(
+        (int(message_index), int(block_index))
+        for message_index, block_index in (match.groups("") for match in _THINKING_BLOCK_LOCATION.finditer(error_text))
     )
+
+
+def _is_thinking_block(block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    return fields is not None and fields.get("type") in ("thinking", "redacted_thinking")
+
+
+def _holds_thinking_block(messages: Sequence[object], location: tuple[int, int]) -> bool:
+    message_index, block_index = location
+    fields: Final = as_str_mapping(messages[message_index]) if message_index < len(messages) else None
+    content: Final = as_object_list(fields.get("content")) if fields is not None else None
+    return content is not None and block_index < len(content) and _is_thinking_block(content[block_index])
+
+
+def _message_without_thinking_blocks_through(message_index: int, message: object, cutoff: tuple[int, int]) -> object:
+    fields: Final = as_str_mapping(message)
+    content: Final = as_object_list(fields.get("content")) if fields is not None else None
+    if fields is None or content is None or message_index > cutoff[0]:
+        return message
+    kept: Final = tuple(
+        block
+        for block_index, block in enumerate(content)
+        if (message_index, block_index) > cutoff or not _is_thinking_block(block)
+    )
+    if len(kept) == len(content):
+        return message
+    return {**fields, "content": list(kept)} if kept else _DROP_ANTHROPIC_MESSAGE
+
+
+def _messages_without_thinking_through_named_block(
+    messages: Sequence[object], error_text: str
+) -> Sequence[object] | None:
+    cutoff: Final = max(
+        (
+            location
+            for location in _named_thinking_block_locations(error_text)
+            if _holds_thinking_block(messages, location)
+        ),
+        default=None,
+    )
+    if cutoff is None:
+        return None
+    return tuple(
+        kept
+        for kept in (
+            _message_without_thinking_blocks_through(message_index, message, cutoff)
+            for message_index, message in enumerate(messages)
+        )
+        if kept is not _DROP_ANTHROPIC_MESSAGE
+    )
+
+
+def messages_without_invalid_thinking_blocks(
+    messages: object, error_text: str, *, every_block: bool = False
+) -> Sequence[object] | None:
+    """
+    Remove the thinking block the error names and every thinking block before it, since Anthropic only accepts an
+    unbroken run of a conversation's thinking blocks. An error naming no block, or ``every_block``, removes every
+    thinking block, and one naming a block the request does not hold gives None so the provider error stands.
+    """
+    listed: Final = as_object_list(messages)
+    if listed is None:
+        return None
+    named: Final = None if every_block else _messages_without_thinking_through_named_block(listed, error_text)
+    if named is not None:
+        return named
+    if every_block or not _THINKING_BLOCK_LOCATION.search(error_text):
+        return tuple(strip_thinking_blocks_from_anthropic_messages(listed))
+    return None
+
+
+def strips_invalid_thinking_block_from_anthropic_messages_request(
+    request_body: Mapping[object, object], error_text: str
+) -> bool:
+    messages: Final = as_object_list(request_body.get("messages"))
+    if messages is None:
+        return False
+    stripped: Final = messages_without_invalid_thinking_blocks(messages, error_text)
+    return stripped is not None and stripped != tuple(messages)
 
 
 _DROP_ANTHROPIC_MESSAGE: Final = object()
