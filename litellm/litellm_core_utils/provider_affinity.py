@@ -115,13 +115,14 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
     if litellm_params is None:
         return None
     metadata_values: Final = _metadata_values(litellm_params)
+    chain_id: Final = _get_value(litellm_params, "litellm_trace_id")
     preserved_session: Final = next(
         (
             value
             for metadata in metadata_values
-            if not _get_value(metadata, PREVIOUS_RESPONSE_IDS_METADATA_KEY)
-            and isinstance(value := _get_value(metadata, CALLER_SESSION_ID_METADATA_KEY), str)
+            if isinstance(value := _get_value(metadata, CALLER_SESSION_ID_METADATA_KEY), str)
             and value
+            and not (value == chain_id and _get_value(metadata, PREVIOUS_RESPONSE_IDS_METADATA_KEY))
         ),
         None,
     )

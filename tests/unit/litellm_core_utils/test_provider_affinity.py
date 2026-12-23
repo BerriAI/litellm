@@ -50,21 +50,23 @@ def test_a_call_made_for_a_request_does_not_take_its_trace_id_header_as_the_sess
 
 
 @pytest.mark.parametrize(
-    ("previous_ids", "request_session", "expected"),
+    ("previous_ids", "request_session", "preserved", "expected"),
     [
-        (["resp-1"], None, None),
-        (["resp-1"], "this-turn", "this-turn"),
-        ([], None, "stamped"),
+        (["resp-1"], None, "first-turn", None),
+        (["resp-1"], "this-turn", "first-turn", "this-turn"),
+        (["resp-1"], None, "this-turn", "this-turn"),
+        ([], None, "first-turn", "first-turn"),
     ],
-    ids=["follow-up-without-a-session", "follow-up-with-its-own-session", "first-turn"],
+    ids=["no-session", "own-session", "own-session-beside-a-trace-id-header", "not-a-follow-up"],
 )
 def test_a_follow_up_does_not_take_the_session_of_the_first_turn(
-    previous_ids: list[str], request_session: str | None, expected: str | None
+    previous_ids: list[str], request_session: str | None, preserved: str, expected: str | None
 ) -> None:
     litellm_params: Final = {
         "litellm_session_id": request_session,
+        "litellm_trace_id": "first-turn",
         "litellm_metadata": {
-            CALLER_SESSION_ID_METADATA_KEY: "stamped",
+            CALLER_SESSION_ID_METADATA_KEY: preserved,
             PREVIOUS_RESPONSE_IDS_METADATA_KEY: previous_ids,
         },
     }
