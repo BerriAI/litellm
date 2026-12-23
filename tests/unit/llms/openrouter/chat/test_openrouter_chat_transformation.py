@@ -733,6 +733,21 @@ async def test_openrouter_keeps_max_when_no_fallback_model_is_listed(fallbacks: 
     assert await _efforts_sent_to_openrouter("max", **fallbacks) == ["max"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("in_extra_body", [False, True])
+@pytest.mark.parametrize(
+    ("reasoning", "sent"),
+    [({"effort": "xhigh"}, "xhigh"), ({"effort": "max"}, "max"), ({"effort": "low"}, "max"), ({"exclude": True}, "max")],
+)
+async def test_openrouter_lowers_max_only_to_match_an_xhigh_reasoning_object(
+    reasoning: dict[str, object], sent: str, in_extra_body: bool, use_async: bool
+):
+    request: Final = {"extra_body": {"reasoning": reasoning}} if in_extra_body else {"reasoning": reasoning}
+
+    assert await _efforts_sent_to_openrouter("max", use_async=use_async, **request) == [sent]
+
+
 def test_openrouter_reasoning_effort_max_does_not_mutate_caller_dict():
     """
     map_openai_params must not mutate the caller-supplied non_default_params dict.

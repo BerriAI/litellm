@@ -76,10 +76,14 @@ def openrouter_model_supports_cache_control(model: str) -> bool:
     return any(supported_model.value in model_lower for supported_model in CacheControlSupportedModels)
 
 
-def _lower_max_for_fallback_lists(params: Mapping[str, object]) -> Mapping[str, object]:
-    # With a fallback list OpenRouter answers from the next model instead of returning the rejection of "max"
+def _lower_max_openrouter_cannot_take(params: Mapping[str, object]) -> Mapping[str, object]:
+    # With a fallback list OpenRouter answers from the next model instead of returning the rejection of "max",
+    # and it refuses a "reasoning_effort" that differs from "reasoning.effort"
+    if params.get("reasoning_effort") != "max":
+        return params
     extra_body: Final = as_str_mapping(params.get("extra_body")) or {}
-    if params.get("reasoning_effort") == "max" and (params.get("models") or extra_body.get("models")):
+    reasoning: Final = as_str_mapping(extra_body.get("reasoning") or params.get("reasoning")) or {}
+    if params.get("models") or extra_body.get("models") or reasoning.get("effort") == "xhigh":
         return {**params, "reasoning_effort": "xhigh"}
     return params
 
@@ -354,7 +358,7 @@ class OpenrouterConfig(OpenAIGPTConfig):
                 **(target.headers or litellm.headers or {}),
             },
             optional_params=with_class_defaults(
-                {**_lower_max_for_fallback_lists(target.optional_params)},
+                {**_lower_max_openrouter_cannot_take(target.optional_params)},
                 type(self).get_config(),
                 merged_keys=frozenset({"extra_body"}),
             ),
