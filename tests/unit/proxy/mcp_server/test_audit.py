@@ -139,10 +139,16 @@ async def test_a_server_entry_names_what_changed_and_holds_no_stored_secret(
 async def test_a_server_entry_holds_no_account(rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
     sent: Final = [{"id": "planted-account", "auth_type": "bearer_token", "token": "planted-token"}]
-    write: Final = AccountsWrite(sent, saved=[ReplacedProfiles(changed=True)])
+    write: Final = AccountsWrite(sent, saved=[ReplacedProfiles(removed=("planted-gone",), changed=True)])
     record: Final = audit_mcp_server("updated", UserAPIKeyAuth(user_id="someone"), accounts=write)
     assert record is not None
-    server: Final = LiteLLM_MCPServerTable(server_id="server", transport="http")
+    server: Final = LiteLLM_MCPServerTable.model_validate(
+        {
+            "server_id": "server",
+            "transport": "http",
+            "additional_auth": ({"id": "planted-account", "auth_type": "bearer_token"},),
+        }
+    )
     record("server", server, server.model_copy(update={"description": "new"}))
     await drain_audit_tasks()
 
@@ -157,7 +163,7 @@ async def test_a_created_server_entry_says_its_accounts_were_set(
 ) -> None:
     monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
     sent: Final = [{"id": "planted-account", "auth_type": "bearer_token", "token": "planted-token"}]
-    write: Final = AccountsWrite(sent, saved=[ReplacedProfiles(changed=True)])
+    write: Final = AccountsWrite(sent, saved=[ReplacedProfiles(removed=(), changed=True)])
     record: Final = audit_mcp_server("created", UserAPIKeyAuth(user_id="someone"), accounts=write)
     assert record is not None
     record("server", None, LiteLLM_MCPServerTable(server_id="server", transport="http"))

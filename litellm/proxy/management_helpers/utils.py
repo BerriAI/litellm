@@ -34,6 +34,7 @@ from litellm.proxy._types import (  # key request types; user request types; tea
     DeleteUserRequest,
     KeyRequest,
     LiteLLM_BudgetTable,
+    LiteLLM_MCPServerTable,
     LiteLLM_TeamMembership,
     LiteLLM_UserTable,
     ManagementEndpointLoggingPayload,
@@ -878,8 +879,14 @@ class _ObjectItems(Protocol):
     def __iter__(self) -> Iterator[object]: ...
 
 
+def _model_fields(model: BaseModel) -> Mapping[str, object]:
+    # An MCP server's accounts stay out of spans.
+    hidden: Final = ("additional_auth", "broken_assignments") if isinstance(model, LiteLLM_MCPServerTable) else ()
+    return {name: value for name, value in dict(model).items() if name not in hidden}
+
+
 def _without_credential_fields(value: object, depth: int = 0) -> object:
-    plain: Final[object] = dict(value) if isinstance(value, BaseModel) else value
+    plain: Final[object] = _model_fields(value) if isinstance(value, BaseModel) else value
     mapping: Final = _object_mapping(plain)
     within_bound: Final = depth < DEFAULT_MAX_RECURSE_DEPTH
     if mapping is not None:
@@ -903,6 +910,8 @@ def _response_fields(result: object) -> Mapping[str, object]:
 
         if isinstance(result, DailyActivityJSONResponse):
             return result.trace_summary
+    if isinstance(result, LiteLLM_MCPServerTable):
+        return _model_fields(result)
     if has_attributes(result, KeywordArguments, "keys"):
         return dict(result)
     if has_attributes(result, _KeyValuePairs, "__iter__") or has_attributes(result, _KeyValuePairs, "__getitem__"):

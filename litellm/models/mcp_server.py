@@ -8,14 +8,22 @@ Canonical definition for ``litellm_mcpservertable``. Re-exported from
 import enum
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import Literal
+from typing import Annotated, Final, Literal, TypeAlias
 
 from pydantic import Field, ValidationInfo, field_validator
+from pydantic.fields import FieldInfo
 
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
-from litellm.types.mcp import MCPAuthType, MCPCredentials, MCPTransportType
+from litellm.types.mcp import (
+    MCPAuth,
+    MCPAuthType,
+    MCPCredentials,
+    MCPTokenEndpointAuthMethod,
+    MCPTransportType,
+)
 from litellm.types.mcp_server.mcp_server_manager import (
     MCPInfo,
     MCPOAuthIdentityBinding,
@@ -51,6 +59,43 @@ class MCPEnvVar(LiteLLMPydanticObjectBase):
     value: str = ""
     scope: MCPEnvVarScope = MCPEnvVarScope.global_
     description: str | None = None
+
+
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+# An answer leaves an absent setting out, so it can be sent back as a request.
+_ABSENT: Final[FieldInfo] = Field(exclude_if=_is_none)
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileView:
+    """A named account as answers show it: never a secret or a client id."""
+
+    id: str
+    auth_type: MCPAuth
+    oauth2_flow: Annotated[Literal["client_credentials"] | None, _ABSENT] = None
+    token_url: Annotated[str | None, _ABSENT] = None
+    scopes: Annotated[tuple[str, ...] | None, _ABSENT] = None
+    token_endpoint_auth_method: Annotated[MCPTokenEndpointAuthMethod | None, _ABSENT] = None
+
+
+HolderKind: TypeAlias = Literal["key", "team", "agent"]
+
+
+@dataclass(frozen=True, slots=True)
+class Holder:
+    kind: HolderKind
+    id: str  # a key is named by its hash
+
+
+@dataclass(frozen=True, slots=True)
+class AssignedHolders:
+    """The first holders still assigned to a removed account, and how many there are."""
+
+    holders: tuple[Holder, ...]
+    total: int
 
 
 class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
@@ -134,6 +179,9 @@ class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
     submitted_at: datetime | None = None
     reviewed_at: datetime | None = None
     review_notes: str | None = None
+    # Attached to an admin's answer after the role check, never held by the registry.
+    additional_auth: tuple[ProfileView, ...] | Literal["unreadable"] | None = Field(default=None, exclude_if=_is_none)
+    broken_assignments: AssignedHolders | None = Field(default=None, exclude_if=_is_none)
 
     @field_validator("events", "oauth_identity_binding", mode="before")
     @classmethod

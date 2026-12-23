@@ -66,7 +66,17 @@ _CONFIG_AS_STORED: Final = frozenset({"extra_headers", "audience", "subject_toke
 _CONFIG_NAMES_ONLY: Final = frozenset({"static_headers", "env_vars"})
 CONFIG: Final = _ADDRESSES | _CONFIG_AS_STORED | _CONFIG_NAMES_ONLY
 NEVER: Final = frozenset(
-    {"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding", "needs_oauth_client"}
+    {
+        "credentials",
+        "command",
+        "args",
+        "env",
+        "pinned_tools",
+        "oauth_identity_binding",
+        "needs_oauth_client",
+        "additional_auth",
+        "broken_assignments",
+    }
 )
 _SHOWN_INFO: Final = frozenset(
     {
