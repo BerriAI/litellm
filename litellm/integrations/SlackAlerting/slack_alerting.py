@@ -67,7 +67,6 @@ from litellm.types.integrations.slack_alerting import (
     AlertType,
     CallInfo,
     InvitationModel,
-    InvitationNew,
     Litellm_EntityType,
     VirtualKeyEvent,
     WebhookEvent,
@@ -591,6 +590,7 @@ class SlackAlerting(CustomBatchLogger):
         self,
         request_data: dict[str, object] | None = None,
         user_api_key_dict: UserAPIKeyAuth | None = None,
+        is_tool_call: bool = False,
     ):
         if self.alerting is None or self.alert_types is None:
             return
@@ -599,7 +599,7 @@ class SlackAlerting(CustomBatchLogger):
             return
 
         await self.hanging_request_check.add_request_to_hanging_request_check(
-            request_data=request_data, user_api_key_dict=user_api_key_dict
+            request_data=request_data, user_api_key_dict=user_api_key_dict, is_tool_call=is_tool_call
         )
 
     async def failed_tracking_alert(self, error_message: str, failing_model: str):
@@ -1377,9 +1377,11 @@ Model Info:
             if email_logo_url is not None or email_support_contact is not None:
                 raise ValueError(f"Trying to Customize Email Alerting\n {CommonProxyErrors.not_premium_user.value}")
 
-    async def _construct_user_invitation_link(self, recipient_user_id: str | None, base_url: str) -> str:
+    async def _construct_user_invitation_link(
+        self, recipient_user_id: str | None, base_url: str, invited_by_proxy_admin: str | None = None
+    ) -> str:
         from litellm.proxy.management_helpers.user_invitation import (
-            create_invitation_for_user,
+            welcome_mail_invitation,
         )
         from litellm.proxy.proxy_server import prisma_client
 
@@ -1394,16 +1396,13 @@ Model Info:
                 ),
                 from_attributes=True,
             )
-            invitation: Final = (
-                existing_invitations[0]
-                if existing_invitations
-                else TypeAdapter(InvitationModel).validate_python(
-                    await create_invitation_for_user(
-                        data=InvitationNew(user_id=recipient_user_id),
-                        user_api_key_dict=UserAPIKeyAuth(user_id=recipient_user_id),
-                    ),
-                    from_attributes=True,
-                )
+            invitation: Final = TypeAdapter(InvitationModel).validate_python(
+                await welcome_mail_invitation(
+                    invitee=recipient_user_id,
+                    invited_by_proxy_admin=invited_by_proxy_admin,
+                    latest=existing_invitations[0] if existing_invitations else None,
+                ),
+                from_attributes=True,
             )
         except Exception as e:  # noqa: BLE001  # best-effort link build; any DB/creation failure falls back to base_url
             verbose_proxy_logger.error(
@@ -1476,7 +1475,9 @@ Model Info:
                     if team_row is not None:
                         team_name = team_row.team_alias or "-"
                 invitation_link: Final = await self._construct_user_invitation_link(
-                    recipient_user_id=recipient_user_id, base_url=base_url
+                    recipient_user_id=recipient_user_id,
+                    base_url=base_url,
+                    invited_by_proxy_admin=webhook_event.invited_by_proxy_admin,
                 )
                 email_html_content = USER_INVITED_EMAIL_TEMPLATE.format(
                     email_logo_url=email_logo_url,

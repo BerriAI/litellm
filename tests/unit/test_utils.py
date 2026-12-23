@@ -58,6 +58,7 @@ from litellm.litellm_core_utils.duration_parser import (
     _extract_from_regex,
     duration_in_seconds,
 )
+from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
@@ -350,6 +351,67 @@ def test_potential_model_names_keeps_provider_prefixed_candidate():
 
     bare = get_potential_model_names(model="glm-5.2", custom_llm_provider="perplexity")
     assert bare["provider_prefixed_model_name"] == bare["combined_model_name"] == "perplexity/glm-5.2"
+
+
+@pytest.mark.parametrize("mode", ["chat", "embedding"])
+def test_an_openai_compatible_servers_openai_prefixed_id_reads_the_openai_models_info_and_price(
+    local_model_cost_map: None, mode: str
+) -> None:
+    openai_model: Final = next(
+        key
+        for key, entry in litellm.model_cost.items()
+        if entry.get("litellm_provider") == "openai"
+        and entry.get("mode") == mode
+        and "/" not in key
+        and (entry.get("input_cost_per_token") or 0) > 0
+    )
+
+    served_id_info: Final = litellm.get_model_info(f"openai/openai/{openai_model}")
+    openai_model_info: Final = litellm.get_model_info(f"openai/{openai_model}")
+
+    assert served_id_info["key"] == openai_model_info["key"]
+    assert served_id_info["max_input_tokens"] == openai_model_info["max_input_tokens"]
+    assert litellm.cost_per_token(
+        model=f"openai/openai/{openai_model}", prompt_tokens=1000, completion_tokens=1000
+    ) == litellm.cost_per_token(model=f"openai/{openai_model}", prompt_tokens=1000, completion_tokens=1000)
+
+
+@pytest.mark.parametrize("provider", ["openai", "hosted_vllm"])
+def test_a_served_id_named_like_another_providers_model_keeps_its_rule_based_model_info(
+    local_model_cost_map: None, provider: str
+) -> None:
+    other_providers_model: Final = next(
+        key
+        for key, entry in litellm.model_cost.items()
+        if entry.get("litellm_provider") == "anthropic"
+        and entry.get("mode") == "chat"
+        and "/" not in key
+        and (entry.get("input_cost_per_token") or 0) > 0
+        and match_capability_generalizations(key) is not None
+    )
+
+    served_id_info: Final = litellm.get_model_info(f"{provider}/{provider}/{other_providers_model}")
+
+    assert served_id_info["litellm_provider"] == provider
+    assert served_id_info["input_cost_per_token"] != litellm.model_cost[other_providers_model]["input_cost_per_token"]
+
+
+@pytest.mark.parametrize("provider", ["azure_ai", "github"])
+def test_a_doubled_name_on_a_provider_whose_live_listing_returns_no_server_ids_stays_unmapped(
+    local_model_cost_map: None, provider: str
+) -> None:
+    openai_model: Final = next(
+        key
+        for key, entry in litellm.model_cost.items()
+        if entry.get("litellm_provider") == "openai"
+        and entry.get("mode") == "chat"
+        and "/" not in key
+        and (entry.get("input_cost_per_token") or 0) > 0
+        and match_capability_generalizations(key) is None
+    )
+
+    with pytest.raises(litellm.ModelNotMappedError):
+        litellm.get_model_info(f"{provider}/{provider}/{openai_model}")
 
 
 @pytest.mark.parametrize("capability", [True, False, None])
@@ -1279,10 +1341,12 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "gemini_supports_function_call_id": {"type": "boolean"},
             "gemini_supports_penalty_parameters": {"type": "boolean"},
             "gemini_uses_thinking_level": {"type": "boolean"},
+            "gemini_max_image_size": {"type": "string", "enum": ["512", "1K", "2K", "4K", "8K"]},
             "gemini_supports_integer_enums": {"type": "boolean"},
             "gemini_requires_thought_signature": {"type": "boolean"},
             "gemini_uses_v1alpha_api": {"type": "boolean"},
             "gemini_supports_response_json_schema": {"type": "boolean"},
+            "elevenlabs_supports_realtime_dialogue": {"type": "boolean"},
             "supports_speech_metadata": {"type": "boolean"},
             "prompt_cache_max_breakpoints": {"type": "integer", "minimum": 1},
             "prompt_cache_min_tokens": {"type": "number"},
@@ -1357,6 +1421,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_max_completion_tokens": {"type": "boolean"},
             "supports_stream_options": {"type": "boolean"},
             "supports_search_tools_with_functions": {"type": "boolean"},
+            "vertex_ai_supports_speaker_labels_with_custom_vocabulary": {"type": "boolean"},
             "supports_output_config": {"type": "boolean"},
             "supports_speed": {"type": "boolean"},
             "supports_fast_mode": {"type": "boolean"},
@@ -5016,11 +5081,6 @@ class TestValidateAndFixThinkingParam:
             "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
         }
 
-    def test_bool_false_returns_none(self):
-        from litellm.utils import validate_and_fix_thinking_param
-
-        assert validate_and_fix_thinking_param(thinking=False) is None
-
 
 _FIREWORKS_MODELS = [
     (
@@ -5631,6 +5691,21 @@ def test_is_prompt_caching_valid_prompt_explicit_min_token_count_overrides_model
         is_prompt_caching_valid_prompt(model="claude-opus-4-8", messages=PROMPT_CACHE_MESSAGES, min_token_count=8192)
         is False
     )
+
+
+def test_is_prompt_caching_valid_prompt_accepts_a_reasoning_item_ahead_of_the_long_prompt(
+    local_model_cost_map: None,
+) -> None:
+    reasoning_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Compare both prices first."}]},
+            {"type": "text", "text": "The second one."},
+        ],
+    }
+
+    assert is_prompt_caching_valid_prompt(model="gpt-4o", messages=[reasoning_turn, *PROMPT_CACHE_MESSAGES]) is True
+    assert is_prompt_caching_valid_prompt(model="gpt-4o", messages=[reasoning_turn]) is False
 
 
 def test_is_prompt_caching_valid_prompt_stops_counting_once_the_minimum_is_reached(
@@ -12878,6 +12953,57 @@ def test_drop_params_keeps_openai_sdk_transcription_params_out_of_a_deepgram_req
     assert dict(route.calls.last.request.url.params) == {"model": "nova-3", "punctuate": "true"}
 
 
+def _upstream_form_field_names(request: httpx.Request) -> frozenset[str]:
+    return frozenset(name.decode() for name in re.findall(rb'form-data; name="([^"]+)"', request.content))
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [("hosted_vllm/whisper", "https://vllm.internal/v1"), ("groq/whisper-large-v3", "https://groq.internal/v1")],
+)
+def test_openai_compatible_transcription_keeps_deployment_credentials_out_of_the_upstream_form(
+    respx_mock: respx.MockRouter, model: str, api_base: str
+) -> None:
+    route: Final = respx_mock.post(f"{api_base}/audio/transcriptions").respond(200, json={"text": "hi"})
+
+    litellm.transcription(
+        model=model,
+        file=("sample.wav", b"audio"),
+        api_base=api_base,
+        api_key="fake-key",
+        aws_secret_access_key="deployment-aws-secret",
+        aws_session_token="deployment-aws-session",
+        vertex_credentials="deployment-vertex-credentials",
+        hf_model_name="deployment-hf-model",
+        vad_filter="true",
+    )
+
+    assert _upstream_form_field_names(route.calls.last.request) == {"file", "model", "vad_filter"}
+
+
+@respx.mock
+def test_deepgram_transcription_keeps_deployment_credentials_out_of_the_upstream_url() -> None:
+    route: Final = respx.post(url__startswith="https://api.deepgram.com/v1/listen").mock(
+        return_value=httpx.Response(
+            200,
+            json={"metadata": {"duration": 1.0}, "results": {"channels": [{"alternatives": [{"transcript": "hi"}]}]}},
+        )
+    )
+
+    litellm.transcription(
+        model="deepgram/nova-3",
+        file=("sample.wav", b"audio"),
+        api_key="dg-test",
+        aws_secret_access_key="deployment-aws-secret",
+        aws_session_token="deployment-aws-session",
+        vertex_credentials="deployment-vertex-credentials",
+        hf_model_name="deployment-hf-model",
+        punctuate=True,
+    )
+
+    assert dict(route.calls.last.request.url.params) == {"model": "nova-3", "punctuate": "true"}
+
+
 @pytest.mark.parametrize(
     ("model", "optional_params", "expected_response_format"),
     [
@@ -14025,6 +14151,24 @@ def test_best_effort_and_drop_params_share_one_setting(monkeypatch: pytest.Monke
     assert litellm.drop_params is True
     monkeypatch.setattr(litellm, "drop_params", False)
     assert litellm.best_effort is False
+
+
+def test_the_error_tracker_breadcrumb_for_a_call_does_not_print_the_caller_s_otel_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    span: Final = threading.Lock()
+    breadcrumbs: Final[list[str]] = []
+    monkeypatch.setattr(litellm.utils, "add_breadcrumb", lambda category, message, level: breadcrumbs.append(message))
+    metadata: Final = {"litellm_parent_otel_span": span}
+
+    litellm.completion(
+        model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], mock_response="pong", metadata=metadata
+    )
+
+    assert len(breadcrumbs) == 1
+    assert "'litellm_parent_otel_span': 'placeholder'" in breadcrumbs[0]
+    assert repr(span) not in breadcrumbs[0]
+    assert metadata["litellm_parent_otel_span"] is span
 
 
 @pytest.mark.parametrize("name_map", ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"])

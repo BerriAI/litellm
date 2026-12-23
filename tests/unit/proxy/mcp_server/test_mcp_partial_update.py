@@ -982,6 +982,45 @@ async def test_toolset_audit_falls_back_only_after_a_failed_snapshot(
         fallback.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audited", [True, False])
+async def test_editing_a_toolset_that_was_just_deleted_reports_it_missing(audited: bool) -> None:
+    from typing import Final
+
+    from litellm.proxy.mcp_server.toolset_db import update_mcp_toolset
+    from litellm.types.mcp_server.mcp_toolset import MCPToolset, UpdateMCPToolsetRequest
+
+    client: Final = _mock_toolset_prisma()
+    client.db.litellm_mcptoolsettable.update = AsyncMock(return_value=None)
+    tx: Final = client.tx.return_value.__aenter__.return_value
+    tx.execute_raw = AsyncMock()
+    tx.litellm_mcptoolsettable.find_unique = AsyncMock(return_value=None)
+    tx.litellm_mcptoolsettable.update = AsyncMock(return_value=None)
+    snapshots: Final[list[MCPToolset]] = []
+
+    saved: Final = await update_mcp_toolset(
+        client,
+        UpdateMCPToolsetRequest(toolset_id="gone", description="updated"),
+        "user",
+        snapshot_before=snapshots.append if audited else None,
+    )
+
+    assert saved is None
+    assert snapshots == []
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_toolset_that_is_already_gone_reports_it_missing() -> None:
+    from typing import Final
+
+    from litellm.proxy.mcp_server.toolset_db import delete_mcp_toolset
+
+    client: Final = _mock_toolset_prisma()
+    client.db.litellm_mcptoolsettable.delete = AsyncMock(return_value=None)
+
+    assert await delete_mcp_toolset(client, "gone") is None
+
+
 async def _run_toolset_update(payload: dict) -> dict:
     """The columns PUT /v1/mcp/toolset writes for this payload, minus the audit stamp
     every write carries. The prisma double is injected, so nothing is patched."""

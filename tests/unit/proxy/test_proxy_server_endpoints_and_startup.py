@@ -12009,6 +12009,50 @@ def test_model_info_cost_sort_keeps_per_second_priced_models_apart_from_unpriced
     assert tuple(model["model_name"] for model in sorted_models) == expected_names
 
 
+@pytest.mark.parametrize(
+    ("direction", "expected_names"),
+    [
+        ("asc", ("stt-both-rates", "video-mid", "video-high")),
+        ("desc", ("video-high", "video-mid", "stt-both-rates")),
+    ],
+)
+@pytest.mark.parametrize("stt_mode", ["audio_transcription", None])
+def test_model_info_cost_sort_ranks_a_transcription_model_by_the_output_rate_the_table_shows(
+    direction: str, expected_names: tuple[str, ...], stt_mode: str | None
+) -> None:
+    stt_output_rate: Final = 0.0001
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "video-high", "model_info": {"mode": "video_generation", "output_cost_per_second": 0.0003}},
+        {
+            "model_name": "stt-both-rates",
+            "model_info": {
+                "mode": stt_mode,
+                "input_cost_per_second": stt_output_rate,
+                "output_cost_per_second": stt_output_rate,
+            },
+        },
+        {"model_name": "video-mid", "model_info": {"mode": "video_generation", "output_cost_per_second": 0.00015}},
+    ]
+
+    sorted_models: Final = proxy_server_module._sort_models(models, "costs", direction)
+
+    assert tuple(model["model_name"] for model in sorted_models) == expected_names
+
+
+def test_model_info_cost_sort_still_adds_both_per_second_rates_for_modes_that_show_both() -> None:
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "video-out-only", "model_info": {"mode": "video_generation", "output_cost_per_second": 0.3}},
+        {
+            "model_name": "video-both-rates",
+            "model_info": {"mode": "video_generation", "input_cost_per_second": 0.2, "output_cost_per_second": 0.2},
+        },
+    ]
+
+    sorted_models: Final = proxy_server_module._sort_models(models, "costs", "desc")
+
+    assert tuple(model["model_name"] for model in sorted_models) == ("video-both-rates", "video-out-only")
+
+
 class TestSortModelsByDisplayName:
     """Regression: team BYOK rows persist an internal `model_name` like
     `model_name_{team_id}_{uuid}` and expose the user-facing name via
@@ -12291,6 +12335,28 @@ def test_get_config_list_includes_user_api_key_cache_max_size(monkeypatch):
         assert resp.status_code == 200, resp.text
         fields = {item["field_name"]: item for item in resp.json()}
         assert fields["user_api_key_cache_max_size"]["field_type"] == "Integer"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_get_config_list_shows_the_safeguards_classifier_settings_the_proxy_runs_with(monkeypatch):
+    mock_prisma = MagicMock()
+    mock_prisma.db.litellm_config.find_first = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server_module, "prisma_client", mock_prisma)
+    monkeypatch.setattr(
+        proxy_server_module,
+        "general_settings",
+        {"safeguards_classifier_model": "jev", "safeguards_classifier_threshold": 0.3},
+    )
+    app.dependency_overrides[proxy_server_module.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    try:
+        resp = TestClient(app).get("/config/list", params={"config_type": "general_settings"})
+        assert resp.status_code == 200, resp.text
+        fields = {item["field_name"]: (item["field_type"], item["field_value"]) for item in resp.json()}
+        assert fields["safeguards_classifier_model"] == ("String", "jev")
+        assert fields["safeguards_classifier_threshold"] == ("Float", 0.3)
     finally:
         app.dependency_overrides.clear()
 
@@ -17466,6 +17532,30 @@ def test_initialize_jwt_auth_refuses_a_global_audience_or_jwks_url_naming_an_uns
     )
 
     with pytest.raises(ValidationError, match=field):
+        ProxyStartupEvent.initialize_jwt_auth(
+            general_settings=general_settings, prisma_client=None, user_api_key_cache=DualCache()
+        )
+
+
+def test_initialize_jwt_auth_refuses_a_spiffe_trust_domain_naming_an_unset_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic import ValidationError
+
+    from litellm.proxy.proxy_server import ProxyConfig, ProxyStartupEvent
+
+    monkeypatch.delenv("UNSET_SPIFFE_TRUST_DOMAIN", raising=False)
+    monkeypatch.setattr(proxy_server_module, "litellm_jwtauth", proxy_server_module.litellm_jwtauth)
+    issuer: Final = {
+        "issuer": "https://spire.example",
+        "audience": "litellm",
+        "spiffe_trust_domain": "os.environ/UNSET_SPIFFE_TRUST_DOMAIN",
+    }
+    general_settings: Final = ProxyConfig()._check_for_os_environ_vars(
+        config={"enable_jwt_auth": True, "litellm_jwtauth": {"issuers": [issuer]}}
+    )
+
+    with pytest.raises(ValidationError, match="spiffe_trust_domain"):
         ProxyStartupEvent.initialize_jwt_auth(
             general_settings=general_settings, prisma_client=None, user_api_key_cache=DualCache()
         )

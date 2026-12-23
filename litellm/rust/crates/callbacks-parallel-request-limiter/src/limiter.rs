@@ -627,6 +627,9 @@ impl ParallelRequestLimiter {
 
     async fn release_stashed(&self, state: &LimiterState, in_logging_callback: bool, ctx: Ctx<'_>) {
         let _guard = state.release.lock().await;
+        if state.defers_release_to_borrowers() {
+            return;
+        }
         let Some(acquisition) = state.stash().parallel_slot.clone() else {
             return;
         };
@@ -1396,7 +1399,22 @@ impl ParallelRequestLimiter {
 
     pub async fn take_parallel_slot(&self, state: &LimiterState) -> Option<SlotAcquisition> {
         let _guard = state.release.lock().await;
+        if state.defers_release_to_borrowers() {
+            return None;
+        }
         state.stash().parallel_slot.take()
+    }
+
+    /// Ends one borrower's use of the request's slot, freeing the slot when its owner already let go of it.
+    pub async fn return_borrowed_slot(&self, state: &LimiterState) {
+        let _guard = state.release.lock().await;
+        if !state.last_borrower_returns_released_slot() {
+            return;
+        }
+        let Some(acquisition) = state.stash().parallel_slot.take() else {
+            return;
+        };
+        self.engine.release_slots(&acquisition).await;
     }
 
     pub async fn release_for_settlement(

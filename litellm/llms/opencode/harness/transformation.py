@@ -18,22 +18,32 @@ already has, so reusing the ids would break the original wherever it was saved. 
 import files a session under the folder named in its JSON, so the copy names the sandbox folder.
 A failed or timed-out export or import fails that turn instead of hanging, and the next turn
 tries again. Verified against opencode 1.14.41, 1.15.5, 1.15.6 and 1.19.3.
+
+OpenCode 2 has no --pure and runs a repo's .opencode/plugin/*.js at startup, so OpenCode2HarnessConfig
+turns project config off instead. That also stops opencode reading the repo's AGENTS.md, so the one in
+the sandbox folder is passed as an instructions file. Export and import moved under `opencode session`
+with a new JSON shape. It lets tools leave the sandbox folder by default and adds tools that start sessions
+in other folders, so read-only and edit allow a fixed list of tools instead. OpenCode names a file inside
+the sandbox folder by its relative path, so the deny on absolute paths only stops edits outside it.
+Verified against opencode 2.3.0, 2.4.3 and 2.6.7. Older 2.x is refused, because code run by its `execute`
+tool can fetch URLs when webfetch is denied.
 """
 
 from __future__ import annotations
 
 import itertools
 import json
+import re
 import secrets
 import string
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
+from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
-from litellm.harness.errors import CapabilityUnsupported, HarnessError, OptionsMismatch
+from litellm.harness.errors import CapabilityUnsupported, HarnessError, HarnessInstallFailed, OptionsMismatch
 from litellm.harness.options import OpenCodeOptions
 from litellm.harness.types import (
     Capabilities,
@@ -53,6 +63,7 @@ from litellm.llms.base_llm.harness.transformation import (
     HarnessTurnError,
     HarnessTurnRequest,
     HarnessTurnResponse,
+    HarnessVersionRequest,
     event_list,
 )
 from litellm.llms.base_llm.harness.utils import (
@@ -69,6 +80,8 @@ if TYPE_CHECKING:
     from litellm.harness.context import SessionContext
 
 OPENCODE_BINARY: Final = "opencode"
+OPENCODE_VERSION: Final = re.compile(r"\bv?(\d+)\.(\d+)\.\d+")
+OPENCODE_2_MIN_VERSION: Final = (2, 3)
 OPENCODE_PROVIDER_ID: Final = "litellm"
 OPENCODE_PROVIDER_NPM: Final = "@ai-sdk/openai-compatible"
 # A fixed title skips opencode's extra title-generation model call on the first turn.
@@ -79,7 +92,9 @@ ID_ORDERED_PREFIX_LENGTH: Final = 16
 ID_RANDOM_LENGTH: Final = 14
 ID_RANDOM_ALPHABET: Final = string.ascii_letters + string.digits
 INSTRUCTIONS_FILENAME: Final = "instructions.md"
+PROJECT_INSTRUCTIONS_FILENAME: Final = "AGENTS.md"
 XDG_DIRNAME: Final = "xdg"
+VERSION_CHECK_DIRNAME: Final = "version-check"
 XDG_SUBDIRS: Final = ("config", "data", "state", "cache")
 
 # Env that keeps opencode off the network (except the endpoint) and away from ~/.claude.
@@ -100,6 +115,11 @@ OPENCODE_ISOLATION_ENV: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
+# Both names, because opencode 2 reads the first one and falls back to the second only when it is unset.
+OPENCODE_2_NO_PROJECT_CONFIG_ENV: Final[Mapping[str, str]] = MappingProxyType(
+    {"OPENCODE_CONFIG_PROJECT_DISABLE": "1", "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
+)
+
 MANAGED_CONFIG_KEYS: Final = frozenset(
     {
         "provider",
@@ -109,11 +129,13 @@ MANAGED_CONFIG_KEYS: Final = frozenset(
         "tools",
         "enabled_providers",
         "disabled_providers",
-        # plugins run arbitrary code as the host user; runs always use --pure
+        # plugins run arbitrary code as the host user; runs never load them
         "plugin",
     }
 )
-AGENT_MANAGED_KEYS: Final = frozenset({"permission", "tools", "model"})
+# opencode 2 names for the keys above. opencode 1 ignores or rejects them itself.
+OPENCODE_2_MANAGED_CONFIG_KEYS: Final = MANAGED_CONFIG_KEYS | {"providers", "permissions", "policies", "plugins"}
+AGENT_MANAGED_KEYS: Final = frozenset({"permission", "permissions", "tools", "model"})
 
 # Later keys win in opencode, so disable_tools denies go last. `opencode run` auto-rejects
 # anything left at "ask", so no mode leaves a tool on ask.
@@ -122,6 +144,16 @@ PERMISSION_RULES: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType(
         "read-only": MappingProxyType({"edit": "deny", "bash": "deny", "webfetch": "deny"}),
         "edit": MappingProxyType({"edit": "allow", "bash": "deny", "webfetch": "allow"}),
         "full": MappingProxyType({"*": "allow"}),
+    }
+)
+
+# The mode rules above go on top of these. `opencode run` rejects opencode's own ask for .env files, so they
+# are denied here too.
+OPENCODE_2_RESTRICTED_RULES: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "*": "deny",
+        "read": {"*": "allow", "*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"},
+        **dict.fromkeys(("glob", "grep", "skill", "subagent", "todowrite", "websearch", "execute"), "allow"),
     }
 )
 
@@ -148,6 +180,8 @@ NATIVE_TO_NORMALIZED: Final[Mapping[str, str]] = MappingProxyType(
         "patch": "edit",
         "apply_patch": "edit",
         "bash": "bash",
+        "shell": "bash",
+        "subagent": "task",
         "glob": "glob",
         "grep": "grep",
         "list": "ls",
@@ -162,6 +196,7 @@ OPENCODE_BUILTIN_TOOLS: Final = frozenset(
         "task",
         "todowrite",
         "todoread",
+        "execute",
         "skill",
         "invalid",
         "question",
@@ -217,11 +252,45 @@ class ExportedSession(BaseModel):
     info: ExportedSessionInfo
     messages: tuple[ExportedMessage, ...]
 
+    @property
+    def directory(self) -> str:
+        return self.info.directory
+
     def ids(self) -> Iterator[str]:
         yield self.info.id
         for message in self.messages:
             yield message.info.id
             yield from (part.id for part in message.parts)
+
+
+class ExportedLocation(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    directory: str
+
+
+class ExportedSession2Info(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    location: ExportedLocation
+
+
+class ExportedSession2(BaseModel):
+    """The ids and folder of an opencode 2 `opencode session export`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    info: ExportedSession2Info
+    messages: tuple[ExportedMessageInfo, ...]
+
+    @property
+    def directory(self) -> str:
+        return self.info.location.directory
+
+    def ids(self) -> Iterator[str]:
+        yield self.info.id
+        yield from (message.id for message in self.messages)
 
 
 EXPORT_JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
@@ -247,27 +316,33 @@ def with_id_fields_replaced(value: JsonValue, fresh: Mapping[str, str], key: str
 
 def filed_under(exported: JsonValue, workdir: str) -> JsonValue:
     match exported:
-        case {"info": dict() as info}:
+        case {"info": {"directory": str()} as info}:
             return {**exported, "info": {**info, "directory": workdir}}
         case _:
             return exported
 
 
-def session_copy(exported: str, path: str, workdir: str) -> HarnessSessionCopy | None:
+def session_copy(
+    exported: str,
+    path: str,
+    workdir: str,
+    shape: type[ExportedSession | ExportedSession2],
+    import_command: Sequence[str],
+) -> HarnessSessionCopy | None:
     """A copy of an exported session filed under workdir, or None when the session is already filed there."""
     try:
         raw: Final = EXPORT_JSON.validate_json(exported)
-        session: Final = ExportedSession.model_validate(raw)
+        session: Final = shape.model_validate(raw)
     except ValidationError as exc:
         raise HarnessError(f"opencode export did not print a session: {exc.errors()[0]['msg']}") from exc
-    if session.info.directory == workdir:
+    if session.directory == workdir:
         return None
     fresh: Final = MappingProxyType({old: fresh_id(old) for old in session.ids()})
     return HarnessSessionCopy(
         session_id=fresh[session.info.id],
         path=path,
         data=json.dumps(filed_under(with_id_fields_replaced(raw, fresh), workdir)).encode("utf-8"),
-        import_command=(OPENCODE_BINARY, "--pure", "import", path),
+        import_command=(*import_command, path),
     )
 
 
@@ -306,21 +381,20 @@ def _tool_events(part: Mapping[str, object]) -> Sequence[Event]:
 def _error_message(error: object) -> str:
     if not isinstance(error, dict):
         return str(error or "opencode reported an error")
-    data = error.get("data")
-    if isinstance(data, dict) and data.get("message"):
-        return str(data["message"])
-    return str(error.get("name") or "opencode reported an error")
+    fields: Final = _as_dict(error)
+    message: Final = _as_dict(fields.get("data")).get("message") or fields.get("message") or fields.get("name")
+    return str(message or "opencode reported an error")
 
 
-def validate_user_config(config: Mapping[str, object]) -> None:
+def validate_user_config(config: Mapping[str, object], managed_keys: Set[str] = MANAGED_CONFIG_KEYS) -> None:
     """Reject OpenCodeOptions.config keys LiteLLM manages (or that bypass permissions)."""
     for key in config:
-        if key in MANAGED_CONFIG_KEYS:
+        if key in managed_keys:
             raise OptionsMismatch(
                 f"OpenCodeOptions.config[{key!r}] is managed by LiteLLM; use the matching "
                 "agent() argument (model=, permissions=, disable_tools=) instead"
             )
-    for section in ("agent", "mode"):
+    for section in ("agent", "agents", "mode"):
         entries = config.get(section)
         if entries is None:
             continue
@@ -348,6 +422,17 @@ def permission_rules(permissions: PermissionMode, disable_tools: Sequence[str]) 
     return dict(rules)  # mutable-ok: opencode config JSON
 
 
+def mcp_server_names(config: Mapping[str, object]) -> Iterator[str]:
+    """Configured MCP servers, as opencode 2 spells them in tool names."""
+    servers: Final = _as_dict(config.get("mcp"))
+    for name in itertools.chain(servers, _as_dict(servers.get("servers"))):
+        yield re.sub(r"[^a-zA-Z0-9_-]", "_", str(name))
+
+
+def xdg_env(root: str) -> Mapping[str, str]:
+    return MappingProxyType({f"XDG_{sub.upper()}_HOME": f"{root}/{sub}" for sub in XDG_SUBDIRS})
+
+
 def takes_images(model: str, through_gateway: bool) -> bool:
     """Whether opencode is told the model takes images. It swaps every image for a note that the model cannot read
     it otherwise, so only a model LiteLLM's model map lists without vision is left that way. The map is read without
@@ -362,20 +447,18 @@ def build_opencode_config(
     images: bool,
     base_url: str,
     token_path: str,
-    permissions: PermissionMode,
-    disable_tools: Sequence[str] = (),
+    permission: Mapping[str, object],
     user_config: Mapping[str, object] | None = None,
-    instructions_path: str | None = None,
+    instructions_paths: Sequence[str] = (),
     skills_path: str | None = None,
 ) -> Mapping[str, object]:
     """The full opencode config: user config underneath, LiteLLM-managed keys on top."""
     user: Final = user_config or MappingProxyType({})
     validate_user_config(user)
     qualified = f"{OPENCODE_PROVIDER_ID}/{model}"
-    extra_instructions: Final = (instructions_path,) if instructions_path else ()
     instructions: Final = [
         *_spread_items(user.get("instructions") or ()),
-        *extra_instructions,
+        *instructions_paths,
     ]  # mutable-ok: opencode config JSON
     user_skills = _as_dict(user.get("skills"))
     extra_skills: Final = (skills_path,) if skills_path else ()
@@ -399,7 +482,7 @@ def build_opencode_config(
         "enabled_providers": [OPENCODE_PROVIDER_ID],  # mutable-ok: opencode config JSON
         "model": qualified,
         "small_model": qualified,
-        "permission": permission_rules(permissions, disable_tools),
+        "permission": permission,
         "autoupdate": False,
         "share": "disabled",
     }
@@ -423,11 +506,38 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
         permission_modes=frozenset({"read-only", "edit", "full"}),
     )
 
+    # Never load plugins. A repo's .opencode/plugin/*.js would otherwise run as the host user at
+    # startup, before any tool permission applies.
+    run_isolation_args: ClassVar[Sequence[str]] = ("--pure",)
+    saved_sessions_dirname: ClassVar[str] = "opencode"
+
     def get_binary(self) -> str:
         return OPENCODE_BINARY
 
+    def get_version_request(self, ctx: SessionContext, private_dir: str) -> HarnessVersionRequest:
+        # Even --version creates opencode's folders, so keep them out of the user's home and the session's own.
+        env: Final = MappingProxyType(
+            {**self.get_options(ctx).env, **xdg_env(f"{private_dir}/{VERSION_CHECK_DIRNAME}")}
+        )
+        return HarnessVersionRequest(argv=(OPENCODE_BINARY, "--version"), env=env)
+
+    def for_version(self, version_output: str) -> BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStreamState]:
+        found: Final = OPENCODE_VERSION.search(version_output)
+        if found is None or int(found[1]) < 2:
+            return OpenCodeHarnessConfig()
+        if (int(found[1]), int(found[2])) < OPENCODE_2_MIN_VERSION:
+            raise HarnessInstallFailed(f"opencode {found[0]} is not supported. Upgrade to opencode 2.3.0 or later")
+        return OpenCode2HarnessConfig()
+
     def get_install_hint(self) -> str:
         return "npm install -g opencode-ai (or brew install sst/tap/opencode)"
+
+    def get_project_instructions_paths(self, workdir: str) -> Sequence[str]:
+        """Repo instructions files opencode has to be told about because it does not find them itself."""
+        return ()
+
+    def get_permission_rules(self, ctx: SessionContext, private_dir: str) -> Mapping[str, object]:
+        return permission_rules(ctx.permissions, ctx.disable_tools)
 
     def validate_environment(self, ctx: SessionContext) -> None:
         options: OpenCodeOptions = self.get_options(ctx)
@@ -452,21 +562,25 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
             images=takes_images(model, through_gateway=ctx.gateway is not None),
             base_url=ctx.sandbox.host_url(ctx.endpoint.port).rstrip("/") + "/v1",
             token_path=f"{private_dir}/{TOKEN_FILENAME}",
-            permissions=ctx.permissions,
-            disable_tools=ctx.disable_tools,
+            permission=self.get_permission_rules(ctx, private_dir),
             user_config=options.config,
-            instructions_path=f"{private_dir}/{INSTRUCTIONS_FILENAME}" if instructions is not None else None,
+            instructions_paths=(
+                *self.get_project_instructions_paths(ctx.sandbox.workdir),
+                *((f"{private_dir}/{INSTRUCTIONS_FILENAME}",) if instructions is not None else ()),
+            ),
             skills_path=f"{private_dir}/skills" if ctx.skills else None,
-        )
-        xdg: Final = MappingProxyType(
-            {f"XDG_{sub.upper()}_HOME": f"{private_dir}/{XDG_DIRNAME}/{sub}" for sub in XDG_SUBDIRS}
         )
         return HarnessSessionSetup(
             files=files,
-            persisted_dirs=((XDG_DIRNAME, "opencode"),),
+            persisted_dirs=((XDG_DIRNAME, self.saved_sessions_dirname),),
             skills_dir="skills",
             env=MappingProxyType(
-                {**OPENCODE_ISOLATION_ENV, **options.env, **xdg, "OPENCODE_CONFIG_CONTENT": json.dumps(config)}
+                {
+                    **OPENCODE_ISOLATION_ENV,
+                    **options.env,
+                    **xdg_env(f"{private_dir}/{XDG_DIRNAME}"),
+                    "OPENCODE_CONFIG_CONTENT": json.dumps(config),
+                }
             ),
         )
 
@@ -480,12 +594,10 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
     ) -> HarnessTurnRequest:
         options: OpenCodeOptions = self.get_options(ctx)
         model = ctx.model or (ctx.endpoint.model if ctx.endpoint else None)
-        # --pure: never load plugins. A repo's .opencode/plugin/*.js would otherwise run as the
-        # host user at startup, before any tool permission applies.
         argv: Final = (
             OPENCODE_BINARY,
             "run",
-            "--pure",
+            *self.run_isolation_args,
             "--format",
             "json",
             "--thinking",
@@ -501,7 +613,13 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
         return (OPENCODE_BINARY, "--pure", "export", native_session_id)
 
     def transform_resume_copy(self, exported: str, private_dir: str, workdir: str) -> HarnessSessionCopy | None:
-        return session_copy(exported, f"{private_dir}/{RESUME_COPY_FILENAME}", workdir)
+        return session_copy(
+            exported,
+            f"{private_dir}/{RESUME_COPY_FILENAME}",
+            workdir,
+            ExportedSession,
+            (OPENCODE_BINARY, "--pure", "import"),
+        )
 
     def create_stream_state(self) -> OpenCodeStreamState:
         return OpenCodeStreamState()
@@ -552,3 +670,48 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
             )
         output_json = last_json_object(state.final_text) if ctx.output is not None else None
         return HarnessTurnResponse(final_text=state.final_text, output_json=output_json)
+
+
+class OpenCode2HarnessConfig(OpenCodeHarnessConfig):
+    # Without --standalone opencode 2 can hand the turn to a background server started with another config.
+    run_isolation_args = ("--standalone",)
+    # opencode 1 cannot open a database that opencode 2 created.
+    saved_sessions_dirname = "opencode2"
+
+    def get_project_instructions_paths(self, workdir: str) -> Sequence[str]:
+        return (f"{workdir.rstrip('/')}/{PROJECT_INSTRUCTIONS_FILENAME}",)
+
+    def get_permission_rules(self, ctx: SessionContext, private_dir: str) -> Mapping[str, object]:
+        mode_rules: Final = permission_rules(ctx.permissions, ())
+        config: Final = self.get_options(ctx).config
+        # With no provider configured, opencode 2 asks the user to pick one, and `opencode run` fails the turn.
+        unusable: Final = () if config.get("websearch") else ("websearch",)
+        denied: Final = dict.fromkeys((*native_tool_names(ctx.disable_tools, NORMALIZED_TO_NATIVE), *unusable), "deny")
+        if ctx.permissions == "full":
+            return {**mode_rules, **denied}
+        readable: Final = (f"{private_dir}/skills/*", f"{private_dir}/{XDG_DIRNAME}/data/opencode/tool-output/*")
+        rules: Final = {
+            **OPENCODE_2_RESTRICTED_RULES,
+            **{f"{server}_*": "allow" for server in mcp_server_names(config)},
+            **mode_rules,
+            "edit": {"*": mode_rules["edit"], "/*": "deny"},
+            "external_directory": dict.fromkeys(readable, "allow"),
+        }
+        return {**{action: rule for action, rule in rules.items() if action not in denied}, **denied}
+
+    def transform_session_setup(self, ctx: SessionContext, private_dir: str) -> HarnessSessionSetup:
+        validate_user_config(self.get_options(ctx).config, OPENCODE_2_MANAGED_CONFIG_KEYS)
+        setup: Final = super().transform_session_setup(ctx, private_dir)
+        return replace(setup, env=MappingProxyType({**setup.env, **OPENCODE_2_NO_PROJECT_CONFIG_ENV}))
+
+    def transform_resume_export_command(self, native_session_id: str) -> Sequence[str]:
+        return (OPENCODE_BINARY, "session", "export", "--standalone", native_session_id)
+
+    def transform_resume_copy(self, exported: str, private_dir: str, workdir: str) -> HarnessSessionCopy | None:
+        return session_copy(
+            exported,
+            f"{private_dir}/{RESUME_COPY_FILENAME}",
+            workdir,
+            ExportedSession2,
+            (OPENCODE_BINARY, "session", "import", "--standalone", "--directory", workdir),
+        )
