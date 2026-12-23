@@ -22,8 +22,15 @@ from datetime import datetime, timezone
 from math import isfinite, ulp
 from typing import Final, Literal, Protocol, TypeAlias, runtime_checkable
 
-from litellm.proxy.applied_budgets.spend import flush_decides_destination
 from litellm.repositories.prisma_protocols import BatchTable, PrismaBatch
+
+
+def _applied_budgets_take_spend() -> bool:
+    from litellm.proxy.applied_budgets.spend import (  # noqa: PLC0415  # keeps the proxy out of SDK imports
+        flush_decides_destination,
+    )
+
+    return flush_decides_destination()
 
 
 def _spend_reset_data(budget_reset_at: datetime | None, spend_decrement: float) -> Mapping[str, object]:
@@ -231,7 +238,7 @@ class UserSpendResetWrites:
         expected_max_budget: float | None,
         expected_budget_duration: str | None,
     ) -> None:
-        if flush_decides_destination():
+        if _applied_budgets_take_spend():
             _ = _queue_guarded_spend_reset(
                 self.batch,
                 _USER_APPLIED_SPEND_RESET_SQL,
@@ -245,7 +252,7 @@ class UserSpendResetWrites:
             )
 
     def _queue_applied_mirror(self, user_id: str) -> None:
-        if flush_decides_destination():
+        if _applied_budgets_take_spend():
             self.batch.execute_raw(_USER_APPLIED_RESET_MIRROR_SQL, user_id)
 
     def queue_spend_reset(

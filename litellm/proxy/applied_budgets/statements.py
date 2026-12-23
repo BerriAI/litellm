@@ -137,13 +137,52 @@ SELECT {_columns(spec.keys)} FROM entities
 """
 
 
+def _is_entity(spec: EntitySpec, row: LiteralString, entity_id: LiteralString) -> LiteralString:
+    """Matches an entity row to an applied budget's ``entity_id`` on the row's key columns, so the primary key
+    index serves it. A two column id is taken apart the way ``compound_entity_id`` builds it."""
+    if spec.compound is None:
+        return f"{row}.{spec.keys[0]} = {entity_id}"
+    first, second = spec.compound
+    size: Final[LiteralString] = f"split_part({entity_id}, ':', 1)"
+    return (
+        f"{row}.{first} = substr({entity_id}, length({size}) + 2, {size}::int)"
+        f" AND {row}.{second} = substr({entity_id}, length({size}) + {size}::int + 3)"
+    )
+
+
+@cache
+def return_due_spend(spec: EntitySpec) -> LiteralString:
+    """Puts the period spend of entities whose shared budget is due back on their rows, so the reset that follows
+    closes the period there with the rules it already has. A cost that lands after this starts the next period."""
+    kind: Final = spec.entity_type
+    return f"""
+WITH due AS (
+    SELECT a.id, a.entity_id, a.spend
+    FROM "LiteLLM_AppliedBudget" AS a
+    JOIN "LiteLLM_BudgetTable" AS b ON b.budget_id = a.budget_id
+    WHERE a.entity_type = '{kind}' AND a.id = 'legacy-link:{kind}:' || a.entity_id AND a.spend <> 0
+        AND b.budget_reset_at <= $1::timestamp
+    ORDER BY a.id
+    FOR UPDATE OF a
+), returned AS (
+    UPDATE {spec.table} AS e SET spend = COALESCE(e.spend, 0) + due.spend
+    FROM due
+    WHERE {_is_entity(spec, "e", "due.entity_id")}
+    RETURNING due.id
+)
+UPDATE "LiteLLM_AppliedBudget" AS a SET spend = 0 FROM returned WHERE a.id = returned.id
+"""
+
+
 @cache
 def apply_limits(spec: EntitySpec) -> LiteralString:
     """Runs after an entity's legacy limits were written, on the same connection, and reads the stored state itself.
     Rerunning it changes nothing."""
-    if isinstance(spec.limits, LinkedBudget):
-        return _apply_linked_budget(spec, spec.limits.column)
-    return _apply_own_limits(spec, spec.limits.rule_columns, spec.limits.progress_columns, spec.limits.limited)
+    return (
+        _apply_linked_budget(spec, spec.limits.column)
+        if isinstance(spec.limits, LinkedBudget)
+        else _apply_own_limits(spec, spec.limits.rule_columns, spec.limits.progress_columns, spec.limits.limited)
+    )
 
 
 @cache
@@ -215,7 +254,7 @@ WITH due AS (
 UPDATE {spec.table} AS e
 SET total_spend = e.total_spend + moved.amount
 FROM (SELECT entity_id, SUM(amount) AS amount FROM due GROUP BY entity_id) AS moved
-WHERE {_entity_id(spec, "e")} = moved.entity_id
+WHERE {_is_entity(spec, "e", "moved.entity_id")}
 """
 
 

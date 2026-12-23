@@ -1,21 +1,26 @@
 """Where a flushed cost lands, decided by the stored state inside the flush's own transaction."""
 
 from collections.abc import Mapping, Sequence
-from typing import Final, Protocol
+from datetime import datetime
+from typing import Final, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
-from typing_extensions import LiteralString
+from typing_extensions import LiteralString, Self
 
-from litellm.proxy.applied_budgets.entities import USER, EntitySpec
-from litellm.proxy.applied_budgets.statements import add_spend, apply_limits, period_spend, record_total_spend
+from litellm.proxy.applied_budgets.entities import LINKED, MIGRATED, ORGANIZATION, USER, EntitySpec
+from litellm.proxy.applied_budgets.statements import (
+    add_spend,
+    apply_limits,
+    period_spend,
+    record_total_spend,
+    return_due_spend,
+)
 from litellm.proxy.applied_budgets.store import followed_state
 
 TOTAL_SPEND_INTERVAL_SECONDS: Final = 600
 TOTAL_SPEND_BATCH_SIZE: Final = 500
 
 USER_SPEND_SQL: Final = add_spend(USER)
-RECORD_USER_TOTAL_SPEND_SQL: Final = record_total_spend(USER)
-USER_PERIOD_SPEND_SQL: Final = period_spend(USER)
 
 
 class _EntitySpend(BaseModel):
@@ -60,19 +65,61 @@ def add_linked_spend(batch: SpendBatch, spec: EntitySpec, costs: Sequence[tuple[
     batch.execute_raw(add_spend(spec), *key_arrays, [cost for _keys, cost in ordered])
 
 
-async def record_user_total_spend(database: SpendDatabase) -> int:
-    """Moves waiting lifetime spend onto user rows in batches. Returns how many user rows it raised."""
+async def record_total_spends(database: SpendDatabase) -> int:
+    """Moves waiting lifetime spend onto entity rows in batches. Returns how many entity rows it raised."""
     if not flush_decides_destination():
         return 0
     recorded = 0  # rebind-ok: counts across batches
-    while moved := await database.execute_raw(RECORD_USER_TOTAL_SPEND_SQL, TOTAL_SPEND_BATCH_SIZE):
-        recorded += moved
+    for spec in MIGRATED:
+        while moved := await database.execute_raw(record_total_spend(spec), TOTAL_SPEND_BATCH_SIZE):
+            recorded += moved
     return recorded
 
 
-async def user_period_spend(database: SpendReader, user_ids: Sequence[str]) -> Mapping[str, float]:
-    """What each user has spent this period on both sides together. Empty while this worker follows ``off``."""
-    if not user_ids or not flush_decides_destination():
+async def return_spend_of_due_budgets(database: SpendDatabase, now: datetime) -> None:
+    """Runs before the shared budget reset, which only knows the entity rows."""
+    if not flush_decides_destination():
+        return
+    for spec in LINKED:
+        _ = await database.execute_raw(return_due_spend(spec), now)
+
+
+async def entity_period_spend(
+    database: SpendReader, spec: EntitySpec, keys: Sequence[tuple[str, ...]]
+) -> Mapping[str, float]:
+    """What each entity has spent this period on both sides together, by the id its applied budgets carry. Empty
+    while this worker follows ``off``."""
+    if not keys or not flush_decides_destination():
         return {}
-    rows: Final = _ENTITY_SPEND.validate_python(await database.query_raw(USER_PERIOD_SPEND_SQL, list(user_ids)))
+    key_arrays: Final = [[entity[at] for entity in keys] for at in range(len(spec.keys))]
+    rows: Final = _ENTITY_SPEND.validate_python(await database.query_raw(period_spend(spec), *key_arrays))
     return {row.entity_id: row.spend for row in rows}
+
+
+async def user_period_spend(database: SpendReader, user_ids: Sequence[str]) -> Mapping[str, float]:
+    return await entity_period_spend(database, USER, [(user_id,) for user_id in user_ids])
+
+
+class _HasSpend(Protocol):
+    organization_id: str
+    spend: float
+
+    def model_copy(self, *, update: Mapping[str, object]) -> Self: ...
+
+
+_Organization = TypeVar("_Organization", bound=_HasSpend)
+
+
+async def organizations_with_period_spend(
+    database: SpendReader, organizations: Sequence[_Organization]
+) -> Sequence[_Organization]:
+    """The same rows showing what each organization spent this period on both sides together."""
+    spend: Final = await entity_period_spend(
+        database, ORGANIZATION, [(organization.organization_id,) for organization in organizations]
+    )
+    return [
+        organization.model_copy(update={"spend": spend[organization.organization_id]})
+        if organization.organization_id in spend
+        else organization
+        for organization in organizations
+    ]

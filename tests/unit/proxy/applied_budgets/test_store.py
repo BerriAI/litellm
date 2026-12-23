@@ -64,11 +64,24 @@ class UnreachableDatabase:
         raise ConnectionError("database is down")
 
 
+@dataclass(frozen=True, slots=True)
+class Client:
+    db: FakeDatabase | UnreachableDatabase
+
+
+@dataclass(frozen=True, slots=True)
+class ClientWithoutDatabase:
+    @property
+    def db(self) -> FakeDatabase:
+        raise AttributeError("db")
+
+
 async def test_a_worker_that_cannot_read_the_state_keeps_acting_on_the_last_one_it_read() -> None:
     row: Final = {"mode": "on", "phase": "copying_limits", "cursor": "user-5", "run": 3}
     try:
-        await follow_and_report(FakeDatabase(rows=(row,), changed=1), "worker-1")
-        await follow_and_report(UnreachableDatabase(), "worker-1")
+        await follow_and_report(Client(FakeDatabase(rows=(row,), changed=1)), "worker-1")
+        await follow_and_report(Client(UnreachableDatabase()), "worker-1")
+        await follow_and_report(ClientWithoutDatabase(), "worker-1")
         assert followed_state() == COPYING
     finally:
-        await follow_and_report(FakeDatabase(), "worker-1")
+        await follow_and_report(Client(FakeDatabase()), "worker-1")

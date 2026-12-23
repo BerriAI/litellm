@@ -49,7 +49,7 @@ from litellm.proxy._types import (
     LiteLLM_UserTable,
     LiteLLM_VerificationToken,
 )
-from litellm.proxy.applied_budgets.spend import user_period_spend
+from litellm.proxy.applied_budgets.spend import return_spend_of_due_budgets, user_period_spend
 from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions
 from litellm.proxy.common_utils.timezone_utils import (
     BudgetResetSettings,
@@ -1609,6 +1609,7 @@ class ResetBudgetJob:
 
     async def _reset_budget_for_litellm_budget_table_chunk(self) -> _ChunkOutcome:
         start_time: Final = time.time()
+        await return_spend_of_due_budgets(self.prisma_client.db, datetime.now(timezone.utc).replace(tzinfo=None))
         outcome: Final = await self._reset_expired_budget_cascade()
         end_time: Final = time.time()
 

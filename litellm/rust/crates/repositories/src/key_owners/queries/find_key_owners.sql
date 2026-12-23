@@ -20,6 +20,10 @@ SELECT
       'updated_at', to_char(u.updated_at, utc.format),
       'organization_memberships', COALESCE((
         SELECT jsonb_agg(to_jsonb(om) || jsonb_build_object(
+          'spend', om.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.id = 'legacy-link:organization_member:' || length(om.user_id) || ':' || om.user_id || ':' || om.organization_id
+       ), 0),
           'created_at', to_char(om.created_at, utc.format),
           'updated_at', to_char(om.updated_at, utc.format)
         ))
@@ -100,6 +104,10 @@ SELECT
   ) AS "membership_row: RawJson",
   (
     SELECT to_jsonb(o) || jsonb_build_object(
+      'spend', o.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.id = 'legacy-link:organization:' || o.organization_id
+       ), 0),
       'models', COALESCE(to_jsonb(o.models), '[]'::jsonb),
       'created_at', to_char(o.created_at, utc.format),
       'updated_at', to_char(o.updated_at, utc.format),
@@ -133,6 +141,10 @@ SELECT
   ) AS "organization_row: RawJson",
   (
     SELECT to_jsonb(p) || jsonb_build_object(
+      'spend', p.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.id = 'legacy-link:project:' || p.project_id
+       ), 0),
       'models', COALESCE(to_jsonb(p.models), '[]'::jsonb),
       'created_at', to_char(p.created_at, utc.format),
       'updated_at', to_char(p.updated_at, utc.format),

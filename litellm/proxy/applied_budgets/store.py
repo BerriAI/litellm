@@ -95,10 +95,15 @@ async def follow_state(database: StateDatabase) -> MigrationState:
     return _FOLLOWED.state
 
 
-async def follow_and_report(database: StateDatabase, worker_id: str) -> None:
+class StateClient(Protocol):
+    @property
+    def db(self) -> StateDatabase: ...
+
+
+async def follow_and_report(client: StateClient, worker_id: str) -> None:
     """Reports only what this worker already acts on, so a failed read leaves it counted as behind."""
     try:
-        _ = await report_state(database, worker_id, await follow_state(database))
+        _ = await report_state(client.db, worker_id, await follow_state(client.db))
     except Exception as follow_err:  # noqa: BLE001  # a failed read must never take down the worker
         verbose_proxy_logger.warning("applied budgets: this worker could not read the migration state: %s", follow_err)
 

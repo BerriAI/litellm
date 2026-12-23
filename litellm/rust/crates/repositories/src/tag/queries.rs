@@ -75,7 +75,20 @@ mod tests {
         )
         .execute(&mut **tx)
         .await;
-        result.map(|_| ())
+        result?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture inserts are outside the compile-checked query set"
+        )]
+        let applied = sqlx::query(
+            r#"
+            INSERT INTO "LiteLLM_AppliedBudget" (id, entity_type, entity_id, budget_id, spend, updated_at)
+            VALUES ('legacy-link:tag:tag-a', 'tag', 'tag-a', 'tag-budget', 2.25, NOW())
+            "#,
+        )
+        .execute(&mut **tx)
+        .await;
+        applied.map(|_| ())
     }
 
     #[rstest]
@@ -119,7 +132,7 @@ mod tests {
                     Some("first"),
                     vec!["m1".to_owned()],
                     Some(r#"{"id1": "m1"}"#),
-                    1.5,
+                    3.75,
                     Some("tag-budget"),
                 ),
                 ("tag-b", None, vec![], None, 0.0, None),

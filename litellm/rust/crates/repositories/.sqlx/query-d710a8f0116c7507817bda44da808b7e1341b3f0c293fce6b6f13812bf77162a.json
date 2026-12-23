@@ -1,0 +1,55 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n  (\n    SELECT to_jsonb(u) || jsonb_build_object(\n      'teams', COALESCE(to_jsonb(u.teams), '[]'::jsonb),\n      'models', COALESCE(to_jsonb(u.models), '[]'::jsonb),\n      'allowed_cache_controls', COALESCE(to_jsonb(u.allowed_cache_controls), '[]'::jsonb),\n      'policies', COALESCE(to_jsonb(u.policies), '[]'::jsonb),\n      'last_breach_check_at', to_char(u.last_breach_check_at, utc.format),\n      'budget_reset_at', to_char(CASE WHEN limits.applied THEN a.budget_reset_at ELSE u.budget_reset_at END, utc.format),\n      'spend', u.spend + COALESCE(a.spend, 0),\n      'max_budget', CASE WHEN limits.applied THEN b.max_budget ELSE u.max_budget END,\n      'rollover_max_budget', CASE WHEN limits.applied THEN b.rollover_max_budget ELSE u.rollover_max_budget END,\n      'rollover_credit', CASE WHEN limits.applied THEN a.rollover_credit ELSE u.rollover_credit END,\n      'max_parallel_requests', CASE WHEN limits.applied THEN b.max_parallel_requests ELSE u.max_parallel_requests END,\n      'tpm_limit', CASE WHEN limits.applied THEN b.tpm_limit ELSE u.tpm_limit END,\n      'rpm_limit', CASE WHEN limits.applied THEN b.rpm_limit ELSE u.rpm_limit END,\n      'budget_duration', CASE WHEN limits.applied THEN b.budget_duration ELSE u.budget_duration END,\n      'model_max_budget', CASE WHEN limits.applied THEN COALESCE(b.model_max_budget, '{}') ELSE u.model_max_budget END,\n      'created_at', to_char(u.created_at, utc.format),\n      'updated_at', to_char(u.updated_at, utc.format),\n      'organization_memberships', COALESCE((\n        SELECT jsonb_agg(to_jsonb(om) || jsonb_build_object(\n          'spend', om.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.id = 'legacy-link:organization_member:' || length(om.user_id) || ':' || om.user_id || ':' || om.organization_id\n       ), 0),\n          'created_at', to_char(om.created_at, utc.format),\n          'updated_at', to_char(om.updated_at, utc.format)\n        ))\n        FROM \"LiteLLM_OrganizationMembership\" om WHERE om.user_id = u.user_id\n      ), '[]'::jsonb)\n    )\n    FROM \"LiteLLM_UserTable\" u\n    CROSS JOIN LATERAL (\n      SELECT COALESCE(\n        (SELECT mode || ':' || phase FROM \"LiteLLM_AppliedBudgetMigration\" WHERE id = 'applied_budgets'),\n        'off:done'\n      ) AS at\n    ) AS state\n    LEFT JOIN \"LiteLLM_AppliedBudget\" AS a\n      ON state.at IN ('on:moving_spend', 'on:done', 'rolled_back:copying_back')\n      AND a.entity_type = 'user'\n      AND a.entity_id = u.user_id\n      AND a.budget_id = 'applied-own:user:' || u.user_id\n    LEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = a.budget_id\n    CROSS JOIN LATERAL (\n      SELECT state.at IN ('on:moving_spend', 'on:done')\n        OR COALESCE(a.is_out_of_sync_with_legacy, FALSE) AS applied\n    ) AS limits\n    WHERE u.user_id = $1\n  ) AS \"user_row: RawJson\",\n  (\n    SELECT to_jsonb(t) || jsonb_build_object(\n      'admins', COALESCE(to_jsonb(t.admins), '[]'::jsonb),\n      'members', COALESCE(to_jsonb(t.members), '[]'::jsonb),\n      'models', COALESCE(to_jsonb(t.models), '[]'::jsonb),\n      'team_member_permissions', COALESCE(to_jsonb(t.team_member_permissions), '[]'::jsonb),\n      'access_group_ids', COALESCE(to_jsonb(t.access_group_ids), '[]'::jsonb),\n      'policies', COALESCE(to_jsonb(t.policies), '[]'::jsonb),\n      'default_team_member_models', COALESCE(to_jsonb(t.default_team_member_models), '[]'::jsonb),\n      'budget_reset_at', to_char(t.budget_reset_at, utc.format),\n      'created_at', to_char(t.created_at, utc.format),\n      'updated_at', to_char(t.updated_at, utc.format),\n      'litellm_model_table', (\n        SELECT (to_jsonb(m) - 'aliases') || jsonb_build_object(\n          'model_aliases', m.aliases,\n          'created_at', to_char(m.created_at, utc.format),\n          'updated_at', to_char(m.updated_at, utc.format)\n        )\n        FROM \"LiteLLM_ModelTable\" m WHERE m.id = t.model_id\n      ),\n      'object_permission', (\n        SELECT to_jsonb(op) || jsonb_build_object(\n          'mcp_servers', COALESCE(to_jsonb(op.mcp_servers), '[]'::jsonb),\n          'mcp_access_groups', COALESCE(to_jsonb(op.mcp_access_groups), '[]'::jsonb),\n          'mcp_toolsets', COALESCE(to_jsonb(op.mcp_toolsets), '[]'::jsonb),\n          'blocked_tools', COALESCE(to_jsonb(op.blocked_tools), '[]'::jsonb),\n          'vector_stores', COALESCE(to_jsonb(op.vector_stores), '[]'::jsonb),\n          'agents', COALESCE(to_jsonb(op.agents), '[]'::jsonb),\n          'agent_access_groups', COALESCE(to_jsonb(op.agent_access_groups), '[]'::jsonb),\n          'models', COALESCE(to_jsonb(op.models), '[]'::jsonb),\n          'search_tools', COALESCE(to_jsonb(op.search_tools), '[]'::jsonb),\n          'skills', COALESCE(to_jsonb(op.skills), '[]'::jsonb)\n        )\n        FROM \"LiteLLM_ObjectPermissionTable\" op WHERE op.object_permission_id = t.object_permission_id\n      )\n    )\n    FROM \"LiteLLM_TeamTable\" t WHERE t.team_id = $2\n  ) AS \"team_row: RawJson\",\n  (\n    SELECT to_jsonb(tm) || jsonb_build_object(\n      'litellm_budget_table', (\n        SELECT to_jsonb(b) || jsonb_build_object(\n          'allowed_models', COALESCE(to_jsonb(b.allowed_models), '[]'::jsonb),\n          'budget_reset_at', to_char(b.budget_reset_at, utc.format),\n          'temp_budget_expiry', to_char(b.temp_budget_expiry, utc.format),\n          'created_at', to_char(b.created_at, utc.format),\n          'updated_at', to_char(b.updated_at, utc.format)\n        )\n        FROM \"LiteLLM_BudgetTable\" b WHERE b.budget_id = tm.budget_id\n      )\n    )\n    FROM \"LiteLLM_TeamMembership\" tm WHERE tm.user_id = $3 AND tm.team_id = $2\n  ) AS \"membership_row: RawJson\",\n  (\n    SELECT to_jsonb(o) || jsonb_build_object(\n      'spend', o.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.id = 'legacy-link:organization:' || o.organization_id\n       ), 0),\n      'models', COALESCE(to_jsonb(o.models), '[]'::jsonb),\n      'created_at', to_char(o.created_at, utc.format),\n      'updated_at', to_char(o.updated_at, utc.format),\n      'litellm_budget_table', (\n        SELECT to_jsonb(b) || jsonb_build_object(\n          'allowed_models', COALESCE(to_jsonb(b.allowed_models), '[]'::jsonb),\n          'budget_reset_at', to_char(b.budget_reset_at, utc.format),\n          'temp_budget_expiry', to_char(b.temp_budget_expiry, utc.format),\n          'created_at', to_char(b.created_at, utc.format),\n          'updated_at', to_char(b.updated_at, utc.format)\n        )\n        FROM \"LiteLLM_BudgetTable\" b WHERE b.budget_id = o.budget_id\n      ),\n      'object_permission', (\n        SELECT to_jsonb(op) || jsonb_build_object(\n          'mcp_servers', COALESCE(to_jsonb(op.mcp_servers), '[]'::jsonb),\n          'mcp_access_groups', COALESCE(to_jsonb(op.mcp_access_groups), '[]'::jsonb),\n          'mcp_toolsets', COALESCE(to_jsonb(op.mcp_toolsets), '[]'::jsonb),\n          'blocked_tools', COALESCE(to_jsonb(op.blocked_tools), '[]'::jsonb),\n          'vector_stores', COALESCE(to_jsonb(op.vector_stores), '[]'::jsonb),\n          'agents', COALESCE(to_jsonb(op.agents), '[]'::jsonb),\n          'agent_access_groups', COALESCE(to_jsonb(op.agent_access_groups), '[]'::jsonb),\n          'models', COALESCE(to_jsonb(op.models), '[]'::jsonb),\n          'search_tools', COALESCE(to_jsonb(op.search_tools), '[]'::jsonb),\n          'skills', COALESCE(to_jsonb(op.skills), '[]'::jsonb)\n        )\n        FROM \"LiteLLM_ObjectPermissionTable\" op WHERE op.object_permission_id = o.object_permission_id\n      )\n    )\n    FROM \"LiteLLM_OrganizationTable\" o WHERE o.organization_id = $4\n  ) AS \"organization_row: RawJson\",\n  (\n    SELECT to_jsonb(p) || jsonb_build_object(\n      'spend', p.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.id = 'legacy-link:project:' || p.project_id\n       ), 0),\n      'models', COALESCE(to_jsonb(p.models), '[]'::jsonb),\n      'created_at', to_char(p.created_at, utc.format),\n      'updated_at', to_char(p.updated_at, utc.format),\n      'litellm_budget_table', (\n        SELECT to_jsonb(b) || jsonb_build_object(\n          'allowed_models', COALESCE(to_jsonb(b.allowed_models), '[]'::jsonb),\n          'budget_reset_at', to_char(b.budget_reset_at, utc.format),\n          'temp_budget_expiry', to_char(b.temp_budget_expiry, utc.format),\n          'created_at', to_char(b.created_at, utc.format),\n          'updated_at', to_char(b.updated_at, utc.format)\n        )\n        FROM \"LiteLLM_BudgetTable\" b WHERE b.budget_id = p.budget_id\n      ),\n      'object_permission', (\n        SELECT to_jsonb(op) || jsonb_build_object(\n          'mcp_servers', COALESCE(to_jsonb(op.mcp_servers), '[]'::jsonb),\n          'mcp_access_groups', COALESCE(to_jsonb(op.mcp_access_groups), '[]'::jsonb),\n          'mcp_toolsets', COALESCE(to_jsonb(op.mcp_toolsets), '[]'::jsonb),\n          'blocked_tools', COALESCE(to_jsonb(op.blocked_tools), '[]'::jsonb),\n          'vector_stores', COALESCE(to_jsonb(op.vector_stores), '[]'::jsonb),\n          'agents', COALESCE(to_jsonb(op.agents), '[]'::jsonb),\n          'agent_access_groups', COALESCE(to_jsonb(op.agent_access_groups), '[]'::jsonb),\n          'models', COALESCE(to_jsonb(op.models), '[]'::jsonb),\n          'search_tools', COALESCE(to_jsonb(op.search_tools), '[]'::jsonb),\n          'skills', COALESCE(to_jsonb(op.skills), '[]'::jsonb)\n        )\n        FROM \"LiteLLM_ObjectPermissionTable\" op WHERE op.object_permission_id = p.object_permission_id\n      )\n    )\n    FROM \"LiteLLM_ProjectTable\" p WHERE p.project_id = $5\n  ) AS \"project_row: RawJson\"\nFROM (SELECT 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"' AS format) AS utc\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_row: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "team_row: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "membership_row: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "organization_row: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "project_row: RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "d710a8f0116c7507817bda44da808b7e1341b3f0c293fce6b6f13812bf77162a"
+}

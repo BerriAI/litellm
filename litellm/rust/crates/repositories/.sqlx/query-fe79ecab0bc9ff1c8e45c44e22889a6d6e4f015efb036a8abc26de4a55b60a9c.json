@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT o.organization_id,\n       o.organization_alias,\n       o.budget_id,\n       o.metadata AS \"metadata: RawJson\",\n       COALESCE(o.models, '{}') AS \"models!\",\n       o.spend,\n       o.model_spend AS \"model_spend: RawJson\",\n       o.object_permission_id,\n       o.created_by,\n       o.updated_by,\n       to_jsonb(b) AS \"litellm_budget_table?: Json<Budget>\"\nFROM \"LiteLLM_OrganizationTable\" AS o\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = o.budget_id AND $2\nWHERE o.organization_id = $1\n",
+  "query": "SELECT o.organization_id,\n       o.organization_alias,\n       o.budget_id,\n       o.metadata AS \"metadata: RawJson\",\n       COALESCE(o.models, '{}') AS \"models!\",\n       o.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.id = 'legacy-link:organization:' || o.organization_id\n       ), 0) AS \"spend!\",\n       o.model_spend AS \"model_spend: RawJson\",\n       o.object_permission_id,\n       o.created_by,\n       o.updated_by,\n       NULL::jsonb AS \"litellm_budget_table?: Json<Budget>\"\nFROM \"LiteLLM_OrganizationTable\" AS o\nWHERE o.organization_alias = $1\nORDER BY o.organization_id\nLIMIT 2\n",
   "describe": {
     "columns": [
       {
@@ -55,14 +55,9 @@
       },
       {
         "ordinal": 5,
-        "name": "spend",
+        "name": "spend!",
         "type_info": "Float8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_OrganizationTable\"",
-            "name": "spend"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 6,
@@ -117,8 +112,7 @@
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Bool"
+        "Text"
       ]
     },
     "nullable": [
@@ -127,7 +121,7 @@
       false,
       false,
       null,
-      false,
+      null,
       false,
       true,
       false,
@@ -135,5 +129,5 @@
       null
     ]
   },
-  "hash": "8d5098197c65842f4e636c0b272b68984ff4d406780f363be6cc6e53b27a9b9d"
+  "hash": "fe79ecab0bc9ff1c8e45c44e22889a6d6e4f015efb036a8abc26de4a55b60a9c"
 }

@@ -16,7 +16,6 @@ from typing_extensions import ReadOnly
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.user import LiteLLM_UserTable, SCIMPlaceholder
-from litellm.proxy.applied_budgets.limits import apply_user_limits
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository, DbRecord, record_to_dict
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
@@ -396,6 +395,10 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
             created: Final = await transaction.litellm_usertable.upsert(
                 where={"user_id": data["user_id"]}, data={"create": dict(data), "update": {}}
             )
+            from litellm.proxy.applied_budgets.limits import (  # noqa: PLC0415  # keeps the proxy out of SDK imports
+                apply_user_limits,
+            )
+
             _ = await apply_user_limits(transaction, (created.user_id,))
             return created
 

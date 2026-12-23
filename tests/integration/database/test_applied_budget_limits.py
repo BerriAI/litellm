@@ -3,7 +3,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Final, Literal
 
 import psycopg
@@ -25,11 +25,19 @@ from litellm.proxy.applied_budgets.limits import apply_user_limits, delete_appli
 from litellm.proxy.applied_budgets.spend import (
     USER_SPEND_SQL,
     add_linked_spend,
-    record_user_total_spend,
+    entity_period_spend,
+    record_total_spends,
     user_period_spend,
 )
 from litellm.proxy.applied_budgets.state import MigrationState, request_mode
-from litellm.proxy.applied_budgets.statements import add_spend, apply_limits, move_spend, return_spend
+from litellm.proxy.applied_budgets.statements import (
+    add_spend,
+    apply_limits,
+    move_spend,
+    record_total_spend,
+    return_due_spend,
+    return_spend,
+)
 from litellm.proxy.applied_budgets.store import follow_state, load_state, reported_state, save_state
 from litellm.repositories.unit_of_work import UserSpendResetWrites
 
@@ -297,7 +305,7 @@ async def test_a_user_with_two_applied_budgets_is_charged_on_both_and_its_lifeti
 
     _ = await database.execute_raw(USER_SPEND_SQL, ["spend-c"], [0.75])
     _ = await database.execute_raw(USER_SPEND_SQL, ["spend-c"], [0.25])
-    recorded: Final = await record_user_total_spend(database)
+    recorded: Final = await record_total_spends(database)
 
     assert (
         recorded,
@@ -553,6 +561,91 @@ async def test_an_entity_linked_to_a_shared_budget_moves_its_spend_there_and_bac
         [{"id": link, "budget_id": "linked-rule", "applied": 0.0, "unrecorded": 0.0}],
         [{"spend": 5.75, "total_spend": 10.75}],
     )
+
+
+@pytest.mark.parametrize(
+    ("spec", "insert", "keys", "legacy"),
+    [
+        pytest.param(
+            TAG,
+            """INSERT INTO "LiteLLM_TagTable" (tag_name, budget_id, spend, total_spend, updated_at)
+               VALUES ('due-tag', %s, 4, 9, NOW())""",
+            (["due-tag"],),
+            """SELECT budget_id, spend, total_spend FROM "LiteLLM_TagTable"
+               WHERE tag_name = 'due-tag' ORDER BY budget_id""",
+            id="tag",
+        ),
+        pytest.param(
+            TEAM_MEMBER,
+            """INSERT INTO "LiteLLM_TeamMembership" (user_id, team_id, budget_id, spend, total_spend)
+               VALUES ('12:due', %s || '-team', %s, 4, 9)""",
+            (["due-rule-team", "later-rule-team"], ["12:due", "12:due"]),
+            """SELECT budget_id, spend, total_spend FROM "LiteLLM_TeamMembership"
+               WHERE user_id = '12:due' ORDER BY budget_id""",
+            id="team_member",
+        ),
+    ],
+)
+async def test_only_spend_on_a_due_shared_budget_returns_to_its_row_and_lifetime_spend_follows_once(
+    database: Database, spec: EntitySpec, insert: LiteralString, keys: tuple[list[str], ...], legacy: LiteralString
+) -> None:
+    await database.enter("on", "done")
+    now: Final = datetime(2030, 1, 1)
+    _ = await database.rows(
+        """INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, budget_reset_at, created_by, updated_by, updated_at)
+           VALUES ('due-rule', 50, %s, 'test', 'test', NOW()), ('later-rule', 50, %s, 'test', 'test', NOW())
+           RETURNING budget_id""",
+        now - timedelta(seconds=1),
+        now + timedelta(seconds=1),
+    )
+    rules: Final = ("due-rule", "later-rule") if spec is TEAM_MEMBER else ("due-rule",)
+    for rule in rules:
+        _ = await database.connection.execute(insert, (rule,) * insert.count("%s"))
+    costs: Final = [1.5] * len(keys[0])
+    _ = await database.execute_raw(apply_limits(spec), *keys)
+    _ = await database.execute_raw(move_spend(spec), *keys)
+    _ = await database.execute_raw(add_spend(spec), *keys, costs)
+
+    _ = await database.execute_raw(return_due_spend(spec), now)
+    _ = await database.execute_raw(return_due_spend(spec), now)
+    _ = await database.execute_raw(record_total_spend(spec), 10)
+    _ = await database.execute_raw(record_total_spend(spec), 10)
+
+    assert (
+        await database.rows(legacy)
+        == [
+            {"budget_id": "due-rule", "spend": 5.5, "total_spend": 10.5},
+            {"budget_id": "later-rule", "spend": 0.0, "total_spend": 10.5},
+        ][: len(rules)]
+    )
+
+
+async def test_period_spend_of_an_organization_and_its_member_adds_both_sides(database: Database) -> None:
+    await database.enter("on", "moving_spend")
+    _ = await database.connection.execute(
+        """WITH rule AS (
+               INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, created_by, updated_by, updated_at)
+               VALUES ('read-rule', 50, 'test', 'test', NOW())
+           ), member AS (INSERT INTO "LiteLLM_UserTable" (user_id) VALUES ('read:user')),
+           organization AS (
+               INSERT INTO "LiteLLM_OrganizationTable"
+                   (organization_id, organization_alias, budget_id, spend, created_by, updated_by, updated_at)
+               VALUES ('read-org', 'read-org', 'read-rule', 4, 'test', 'test', NOW()),
+                      ('read-idle', 'read-idle', 'read-rule', 2, 'test', 'test', NOW())
+           )
+           INSERT INTO "LiteLLM_OrganizationMembership" (user_id, organization_id, budget_id, spend, updated_at)
+           VALUES ('read:user', 'read-org', 'read-rule', 3, NOW())"""
+    )
+    _ = await database.execute_raw(apply_limits(ORGANIZATION), ["read-org"])
+    _ = await database.execute_raw(add_spend(ORGANIZATION), ["read-org"], [1.5])
+    _ = await database.execute_raw(apply_limits(ORGANIZATION_MEMBER), ["read-org"], ["read:user"])
+    _ = await database.execute_raw(add_spend(ORGANIZATION_MEMBER), ["read-org"], ["read:user"], [0.25])
+    await follow_state(database)
+
+    assert (
+        await entity_period_spend(database, ORGANIZATION, [("read-org",), ("read-idle",), ("read-missing",)]),
+        await entity_period_spend(database, ORGANIZATION_MEMBER, [("read-org", "read:user")]),
+    ) == ({"read-org": 5.5, "read-idle": 2.0}, {compound_entity_id("read:user", "read-org"): 3.25})
 
 
 @dataclass(frozen=True, slots=True)

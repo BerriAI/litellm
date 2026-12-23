@@ -138,7 +138,11 @@ SELECT u.user_id AS "user_id!",
        u.created_at,
        u.updated_at,
        COALESCE(
-           (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.organization_id)
+           (SELECT jsonb_agg(to_jsonb(m) || jsonb_build_object('spend', m.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.id = 'legacy-link:organization_member:' || length(m.user_id) || ':' || m.user_id || ':' || m.organization_id
+       ), 0))
+                             ORDER BY m.organization_id)
             FROM "LiteLLM_OrganizationMembership" AS m
             WHERE m.user_id = u.user_id),
            '[]'

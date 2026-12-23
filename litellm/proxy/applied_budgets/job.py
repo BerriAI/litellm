@@ -18,6 +18,7 @@ from litellm.proxy.applied_budgets.entities import MIGRATED, EntitySpec
 from litellm.proxy.applied_budgets.state import advance
 from litellm.proxy.applied_budgets.statements import apply_limits, batch_after, move_spend, return_spend
 from litellm.proxy.applied_budgets.store import StateDatabase, every_worker_follows, load_state, save_state
+from litellm.proxy.db.db_span import db_span
 
 JOB_INTERVAL_SECONDS: Final = 10
 BATCH_SIZE: Final = 500
@@ -78,8 +79,9 @@ async def run_step(database: JobDatabase) -> StepResult:
             _ = await save_state(transaction, expected=state, new=replace(state, cursor=at.next_type()))
             return "moved"
         key_arrays: Final = [[row[key] for row in rows] for key in spec.keys]
-        for statement in statements:
-            _ = await transaction.execute_raw(statement(spec), *key_arrays)
+        async with db_span("applied_budget_migration_batch", "LiteLLM_AppliedBudget"):
+            for statement in statements:
+                _ = await transaction.execute_raw(statement(spec), *key_arrays)
         last: Final = tuple(rows[-1][key] for key in spec.keys)
         _ = await save_state(transaction, expected=state, new=replace(state, cursor=at.after_keys(last)))
         return "moved"

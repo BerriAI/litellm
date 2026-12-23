@@ -56,6 +56,7 @@ class EntitySpec:
     entity_id: LiteralString
     limits: OwnLimits | LinkedBudget
     has_total_spend: bool = True
+    compound: tuple[LiteralString, LiteralString] | None = None
 
 
 USER: Final = EntitySpec(
@@ -96,6 +97,7 @@ TEAM_MEMBER: Final = EntitySpec(
     keys=("team_id", "user_id"),
     entity_id="length({a}.user_id) || ':' || {a}.user_id || ':' || {a}.team_id",
     limits=LinkedBudget("budget_id"),
+    compound=("user_id", "team_id"),
 )
 
 ORGANIZATION: Final = EntitySpec(
@@ -112,6 +114,7 @@ ORGANIZATION_MEMBER: Final = EntitySpec(
     keys=("organization_id", "user_id"),
     entity_id="length({a}.user_id) || ':' || {a}.user_id || ':' || {a}.organization_id",
     limits=LinkedBudget("budget_id"),
+    compound=("user_id", "organization_id"),
 )
 
 PROJECT: Final = EntitySpec(
@@ -124,4 +127,5 @@ PROJECT: Final = EntitySpec(
 
 # The entity types the job carries, in the order it carries them. A type joins once its load, edit, spend, and
 # reset paths all follow the stored state.
-MIGRATED: Final[tuple[EntitySpec, ...]] = (USER,)
+MIGRATED: Final[tuple[EntitySpec, ...]] = (USER, ORGANIZATION, ORGANIZATION_MEMBER, PROJECT, TAG)
+LINKED: Final[tuple[EntitySpec, ...]] = tuple(spec for spec in MIGRATED if isinstance(spec.limits, LinkedBudget))

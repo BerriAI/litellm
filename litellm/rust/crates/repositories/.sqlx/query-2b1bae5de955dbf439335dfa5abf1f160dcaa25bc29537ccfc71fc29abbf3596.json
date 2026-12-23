@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT t.tag_name AS \"tag_name!\",\n       t.description,\n       COALESCE(t.models, '{}') AS \"models!\",\n       t.model_info AS \"model_info: RawJson\",\n       t.spend AS \"spend!\",\n       t.budget_id,\n       t.created_at AS \"created_at!\",\n       t.created_by,\n       t.updated_at AS \"updated_at!\",\n       to_jsonb(b) AS \"litellm_budget_table?: Json<Budget>\"\nFROM \"LiteLLM_TagTable\" AS t\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = t.budget_id\nWHERE t.tag_name = ANY($1)\n",
+  "query": "SELECT t.tag_name AS \"tag_name!\",\n       t.description,\n       COALESCE(t.models, '{}') AS \"models!\",\n       t.model_info AS \"model_info: RawJson\",\n       t.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.id = 'legacy-link:tag:' || t.tag_name\n       ), 0) AS \"spend!\",\n       t.budget_id,\n       t.created_at AS \"created_at!\",\n       t.created_by,\n       t.updated_at AS \"updated_at!\",\n       to_jsonb(b) AS \"litellm_budget_table?: Json<Budget>\"\nFROM \"LiteLLM_TagTable\" AS t\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = t.budget_id\nWHERE t.tag_name = ANY($1)\n",
   "describe": {
     "columns": [
       {
@@ -46,12 +46,7 @@
         "ordinal": 4,
         "name": "spend!",
         "type_info": "Float8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_TagTable\"",
-            "name": "spend"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 5,
@@ -114,7 +109,7 @@
       true,
       null,
       true,
-      true,
+      null,
       true,
       true,
       true,
@@ -122,5 +117,5 @@
       null
     ]
   },
-  "hash": "bada6f65d44c69145a95aba0fbf70b597b438dc36f3c804e51c20fb05350891c"
+  "hash": "2b1bae5de955dbf439335dfa5abf1f160dcaa25bc29537ccfc71fc29abbf3596"
 }

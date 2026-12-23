@@ -3,7 +3,10 @@ SELECT o.organization_id,
        o.budget_id,
        o.metadata AS "metadata: RawJson",
        COALESCE(o.models, '{}') AS "models!",
-       o.spend,
+       o.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.id = 'legacy-link:organization:' || o.organization_id
+       ), 0) AS "spend!",
        o.model_spend AS "model_spend: RawJson",
        o.object_permission_id,
        o.created_by,
