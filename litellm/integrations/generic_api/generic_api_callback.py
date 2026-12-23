@@ -85,11 +85,12 @@ def get_callback_config(callback_name: str) -> dict | None:
 
 
 async def _serialized_between_event_loop_turns(batch: Sequence[object], max_depth: int) -> tuple[str, ...]:
-    bodies: Final[list[str]] = []
-    for entry in batch:
-        bodies.append(safe_dumps(entry, max_depth=max_depth))
+    async def serialized(entry: object) -> str:
+        body: Final = safe_dumps(entry, max_depth=max_depth)
         await asyncio.sleep(0)
-    return tuple(bodies)
+        return body
+
+    return tuple([await serialized(entry) for entry in batch])
 
 
 def substitute_env_variables(value: str) -> str:
@@ -457,10 +458,10 @@ class GenericAPILogger(CustomBatchLogger):
 
             if self.log_format == "single":
                 # Send each log as individual HTTP request in parallel
-                tasks: Final[list[Coroutine[object, object, httpx.Response]]] = [
+                tasks: Final[tuple[Coroutine[object, object, httpx.Response], ...]] = tuple(
                     self._post_with_retries(data=body)
                     for body in await _serialized_between_event_loop_turns(batch, DEFAULT_MAX_RECURSE_DEPTH)
-                ]
+                )
 
                 # Execute all requests in parallel
                 responses: Final = await asyncio.gather(*tasks, return_exceptions=True)
