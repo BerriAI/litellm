@@ -433,14 +433,11 @@ def _is_token_rate(field: str) -> bool:
     return "token" in field and "cost" in field
 
 
-def _discounts_an_own_cache_rate(
-    field: str, model_info: Mapping[str, object], lent: Mapping[str, object], backend_entry: Mapping[str, object]
-) -> bool:
+def _discounts_an_own_cache_rate(field: str, rates: Mapping[str, object], backend_entry: Mapping[str, object]) -> bool:
     if not (field.startswith("cache_") and field.endswith("_batches")):
         return False
     real_time: Final = field.removesuffix("_batches")
-    own_rate: Final = model_info.get(real_time)
-    return (lent.get(real_time) if own_rate is None else own_rate) != backend_entry.get(real_time)
+    return rates.get(real_time) != backend_entry.get(real_time)
 
 
 def _inherited_unset_prices(
@@ -485,30 +482,30 @@ def _inherited_unset_prices(
         *(("input_", "cache_") if model_info.get("input_cost_per_token_batches") is not None else ()),
         *(("output_",) if model_info.get("output_cost_per_token_batches") is not None else ()),
     )
-    lent: Final = {
-        field: value
-        for field, value in backend_entry.items()
-        if (
-            _is_token_rate(field)
-            and not (field.startswith("cache_read_input_token_cost_") and field.endswith(replaced_cache_read_variants))
-            and not field.startswith(modality_rates_of_set_directions)
-            and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))
-        )
-        or (field == "tiered_pricing" and not sets_both_flat_rates)
-    }
-    sets_flat_input: Final = model_info.get("input_cost_per_token") is not None
     resolved: Final = pricing_with_overrides(
         {
             field: value
-            for field, value in lent.items()
-            if not (sets_flat_input and _discounts_an_own_cache_rate(field, model_info, lent, backend_entry))
+            for field, value in backend_entry.items()
+            if (
+                _is_token_rate(field)
+                and not (
+                    field.startswith("cache_read_input_token_cost_") and field.endswith(replaced_cache_read_variants)
+                )
+                and not field.startswith(modality_rates_of_set_directions)
+                and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))
+            )
+            or (field == "tiered_pricing" and not sets_both_flat_rates)
         },
         model_info,
     )
+    sets_flat_input: Final = model_info.get("input_cost_per_token") is not None
     return {
         field: copy.deepcopy(value)
         for field, value in resolved.items()
-        if value is not None and model_info.get(field) is None and field not in superseded
+        if value is not None
+        and model_info.get(field) is None
+        and field not in superseded
+        and not (sets_flat_input and _discounts_an_own_cache_rate(field, resolved, backend_entry))
     }
 
 
