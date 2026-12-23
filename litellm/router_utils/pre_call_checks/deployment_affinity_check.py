@@ -317,8 +317,8 @@ class DeploymentAffinityCheck(CustomLogger):
         """
         Extract a stable affinity key from request kwargs.
 
-        Source (proxy): `metadata.user_api_key_hash` for virtual-key callers. JWT-authenticated
-        callers carry no key hash, so their `metadata.user_api_key_user_id` stands in for it,
+        Source (proxy): `metadata.user_api_key_hash`, a virtual key's hash or a session key. For a
+        caller that carries neither, `metadata.user_api_key_user_id` stands in for it,
         namespaced under `USER_ID_AFFINITY_PREFIX` so a user id can never alias a key hash.
 
         Note: the OpenAI `user` parameter is an end-user identifier and is intentionally
