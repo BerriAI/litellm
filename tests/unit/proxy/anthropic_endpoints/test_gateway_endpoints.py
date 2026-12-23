@@ -956,6 +956,17 @@ def test_managed_settings_emits_structured_fetch_log_for_200_and_304(caplog: pyt
         assert raw_token not in event["key_hash"]
 
 
+def test_safe_key_hash_hashes_64_char_hex_opaque_tokens():
+    from litellm.proxy.anthropic_endpoints.gateway_endpoints import _safe_key_hash
+
+    opaque_hex_token = "0123456789abcdef" * 4
+    hashed = _safe_key_hash(opaque_hex_token)
+    assert hashed is not None
+    assert hashed.startswith("sha256:")
+    assert hashed != opaque_hex_token
+    assert opaque_hex_token not in hashed
+
+
 def test_managed_settings_404_when_gateway_disabled():
     with _gateway_env(enabled=False, managed_settings={"env": {}}) as (client, _):
         resp = client.get("/claude_code_gateway/managed/settings")

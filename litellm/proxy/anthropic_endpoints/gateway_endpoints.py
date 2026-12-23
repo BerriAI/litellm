@@ -519,14 +519,9 @@ class _ResolvedManagedSettings:
     layers_applied: tuple[str, ...]
 
 
-_HEX_CHARS: Final = frozenset("0123456789abcdef")
-
-
 def _safe_key_hash(api_key: str | None) -> str | None:
     if not api_key:
         return None
-    if len(api_key) == 64 and all(ch in _HEX_CHARS for ch in api_key):
-        return api_key
     return "sha256:" + hashlib.sha256(api_key.encode("utf-8")).hexdigest()
 
 
