@@ -221,6 +221,45 @@ def test_a_proxy_model_denial_404_relayed_by_other_proxies_gets_the_retries_its_
     )
 
 
+def _chat_route_404(provider: str, upstream_message: str) -> litellm.NotFoundError:
+    return litellm.NotFoundError(
+        message=f"{provider}Exception - {upstream_message}",
+        llm_provider=provider.lower(),
+        model="claude-opus-5-5",
+        body={"message": upstream_message, "type": "invalid_request_error", "param": None, "code": "404"},
+    )
+
+
+def _relayed_on_the_chat_route(body: str) -> str:
+    return (
+        f"litellm.NotFoundError: AnthropicException - {body}\n\n"
+        "LiteLLM: model group 'claude-opus-5-5' failed with the error above. No fallback was attempted."
+    )
+
+
+@pytest.mark.parametrize("provider", ("OpenAI", "Azure_ai"))
+def test_a_proxy_model_denial_404_relayed_on_the_chat_route_gets_the_retries_its_old_403_got(provider: str) -> None:
+    policy: Final = RetryPolicy(NotFoundErrorRetries=4, DefaultRetries=1)
+    denial: Final = _chat_route_404(provider, _relayed_on_the_chat_route(_denial_body("key_model_access_denied")))
+    not_served: Final = _chat_route_404(provider, "The model `claude-opus-5-5` does not exist")
+
+    assert get_num_retries_from_retry_policy(exception=denial, retry_policy=policy) == 1
+    assert get_num_retries_from_retry_policy(exception=not_served, retry_policy=policy) == 4
+
+
+def test_a_proxy_model_denial_404_the_litellm_proxy_provider_quotes_as_a_python_dict_gets_the_retries_its_old_403_got() -> (
+    None
+):
+    policy: Final = RetryPolicy(NotFoundErrorRetries=4, DefaultRetries=1)
+    upstream_message: Final = _relayed_on_the_chat_route(_denial_body("key_model_access_denied"))
+    body: Final = {"message": upstream_message, "type": "invalid_request_error", "param": None, "code": "404"}
+    denial: Final = litellm.NotFoundError(
+        message=f"Error code: 404 - {dict(error=body)}", llm_provider="litellm_proxy", model="claude-opus-5-5", body=body
+    )
+
+    assert get_num_retries_from_retry_policy(exception=denial, retry_policy=policy) == 1
+
+
 @pytest.mark.parametrize(
     "provider_message",
     (

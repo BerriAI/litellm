@@ -6563,7 +6563,7 @@ async def test_add_router_settings_from_db_config_edge_cases():
     mock_prisma_client = MagicMock()
     mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
 
-    config_data = {"router_settings": {"routing_strategy": "usage-based"}}
+    config_data = {"router_settings": {"routing_strategy": "usage-based-routing-v2"}}
 
     proxy_config.router_settings.load_yaml(config_data["router_settings"])
     await proxy_config._add_router_settings_from_db_config(
@@ -6572,7 +6572,7 @@ async def test_add_router_settings_from_db_config_edge_cases():
     )
 
     # Should use only config settings
-    mock_router.update_settings.assert_called_once_with(routing_strategy="usage-based")
+    mock_router.update_settings.assert_called_once_with(routing_strategy="usage-based-routing-v2")
     mock_router.reset_mock()
 
     # Test Case 4: Config has no router_settings
@@ -17958,6 +17958,24 @@ async def test_accounting_window_keys_cover_the_stored_key_and_the_cached_team()
             "window_start": (team_reset - timedelta(days=7)).isoformat(),
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_accounting_window_keys_skip_only_the_key_row_of_a_jwt_session_value():
+    reset_at: Final = datetime(2026, 11, 13, tzinfo=timezone.utc)
+    row: Final = _StoredRow(
+        budget_limits=[{"budget_duration": "30d", "max_budget": 100.0, "reset_at": reset_at.isoformat()}]
+    )
+    client: Final = _prisma_with_rows(
+        keys={"jwt-session-alice": row, "cli-session-alice": row}, teams={"jwt-session-alice": row}
+    )
+
+    with _accounting_window_env({}, client):
+        jwt_windows: Final = await proxy_server_module.accounting_window_keys("jwt-session-alice", "jwt-session-alice")
+        cli_windows: Final = await proxy_server_module.accounting_window_keys("cli-session-alice", None)
+
+    assert [(window["entity_type"], window["entity_id"]) for window in jwt_windows] == [("team", "jwt-session-alice")]
+    assert [window["entity_id"] for window in cli_windows] == ["cli-session-alice"]
 
 
 @pytest.mark.asyncio
