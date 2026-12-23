@@ -70,10 +70,10 @@ def with_canonical_authorization(
 ) -> dict[str, _HeaderValue] | None:  # mutable-ok: same
     if headers is None or accepts_openai_key(custom_llm_provider):
         return headers
-    if api_key and not JSONProviderRegistry.exists(custom_llm_provider or ""):
-        return headers
+    if JSONProviderRegistry.exists(custom_llm_provider or ""):
+        return {"Authorization" if name.lower() == "authorization" else name: value for name, value in headers.items()}
     spellings: Final = [name for name in headers if name.lower() == "authorization"]
-    if not spellings or "Authorization" in spellings:
+    if api_key or not spellings or "Authorization" in spellings:
         return headers
     return {"Authorization" if name == spellings[-1] else name: value for name, value in headers.items()}
 

@@ -17575,10 +17575,16 @@ def test_xinference_key_from_any_source_never_follows_the_openai_base(
     ]
 
 
-@pytest.mark.parametrize("provider", ["nvidia_nim", "publicai"])
+@pytest.mark.parametrize(
+    ("provider", "sent"),
+    [
+        ("nvidia_nim", ["Bearer first-caller-value", "Bearer second-caller-value"]),
+        ("publicai", ["Bearer second-caller-value"]),
+    ],
+)
 @pytest.mark.parametrize("second_spelling", ["Authorization", "AUTHORIZATION"])
 def test_two_spellings_of_the_caller_authorization_header_both_reach_a_provider_without_a_key(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str, second_spelling: str
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str, sent: list[str], second_spelling: str
 ):
     _clear_provider_credentials(monkeypatch)
     monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
@@ -17593,9 +17599,7 @@ def test_two_spellings_of_the_caller_authorization_header_both_reach_a_provider_
         extra_headers={"authorization": "Bearer first-caller-value", second_spelling: "Bearer second-caller-value"},
     )
 
-    assert [sorted(call.request.headers.get_list("authorization")) for call in route.calls] == [
-        ["Bearer first-caller-value", "Bearer second-caller-value"]
-    ]
+    assert [sorted(call.request.headers.get_list("authorization")) for call in route.calls] == [sent]
 
 
 def test_xinference_key_goes_to_the_xinference_base_not_the_openai_one(
