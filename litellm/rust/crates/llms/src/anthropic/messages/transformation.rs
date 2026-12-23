@@ -307,7 +307,9 @@ pub fn should_retry_anthropic_messages_on_http_error(
     let lost_leading_thinking_to_the_strip =
         is_anthropic_missing_leading_thinking_error(error_text)
             && request_body.get("thinking").is_some()
-            && context.caller_final_turn_opens_with_thinking
+            && (context.caller_final_turn_opens_with_unsigned_thinking
+                || (context.thinking_stripped_by_an_earlier_retry
+                    && context.caller_final_turn_opens_with_thinking))
             && !raw_final_turn_opens_with_claude_thinking(request_body.get("messages"));
     let strips_an_invalid_thinking_block = is_anthropic_thinking_strip_error(error_text)
         && strip_invalid_thinking_blocks_from_anthropic_messages_request(
@@ -920,8 +922,10 @@ mod tests {
 
     use super::*;
     use crate::anthropic::common_utils::ENCRYPTED_REASONING_SIGNATURE_PREFIX;
-    use crate::anthropic::common_utils::final_turn_opens_with_claude_thinking;
     use crate::base_llm::messages::context::SupportedEffortTiers;
+    use crate::base_llm::messages::final_turn::{
+        final_turn_opens_with_thinking, final_turn_opens_with_unsigned_thinking,
+    };
     use litellm_http::request::header_values;
 
     type Env = &'static [(&'static str, &'static str)];
@@ -1921,6 +1925,7 @@ mod tests {
                     claude_base_model: false,
                     keeps_unsigned_thinking: false,
                     caller_final_turn_opens_with_thinking: false,
+                    caller_final_turn_opens_with_unsigned_thinking: false,
                     final_http_error_retry: false,
                     thinking_stripped_by_an_earlier_retry: false,
                 }
@@ -2688,9 +2693,11 @@ mod tests {
                 )
                 .unwrap();
                 let context = MessagesTransformContext {
-                    caller_final_turn_opens_with_thinking: final_turn_opens_with_claude_thinking(
+                    caller_final_turn_opens_with_thinking: final_turn_opens_with_thinking(
                         &caller_messages,
                     ),
+                    caller_final_turn_opens_with_unsigned_thinking:
+                        final_turn_opens_with_unsigned_thinking(&caller_messages),
                     ..MessagesTransformContext::default()
                 };
                 retry_anthropic_messages_after_http_error(

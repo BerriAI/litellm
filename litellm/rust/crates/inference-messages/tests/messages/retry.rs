@@ -656,7 +656,7 @@ async fn each_retry_removes_the_rejected_block_and_every_earlier_one_and_keeps_t
     )
     .await;
     let host = RecordingCall::<Messages>::new(MessagesCall {
-        api_key: Some("sk-ant".into()),
+        api_key: Some("<API_KEY>".into()),
         api_base: Some(upstream.uri()),
         ..with_fields(
             call,

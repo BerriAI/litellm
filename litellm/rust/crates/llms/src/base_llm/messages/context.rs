@@ -206,6 +206,7 @@ pub struct MessagesTransformContext {
     pub claude_base_model: bool,
     pub keeps_unsigned_thinking: bool,
     pub caller_final_turn_opens_with_thinking: bool,
+    pub caller_final_turn_opens_with_unsigned_thinking: bool,
     pub final_http_error_retry: bool,
     pub thinking_stripped_by_an_earlier_retry: bool,
 }
@@ -234,6 +235,7 @@ impl MessagesTransformContext {
             claude_base_model: false,
             keeps_unsigned_thinking: false,
             caller_final_turn_opens_with_thinking: false,
+            caller_final_turn_opens_with_unsigned_thinking: false,
             final_http_error_retry: false,
             thinking_stripped_by_an_earlier_retry: false,
         }

@@ -215,9 +215,9 @@ class BaseAnthropicMessagesConfig(ABC):
         and issue one more attempt (bounded by max_retry_on_anthropic_messages_http_error).
         A binding-mismatch 400 is never retried, so the caller sees it and drops its own stale thinking.
         A final turn that must open with thinking is retried only when LiteLLM removed the
-        thinking that opened that turn of ``caller_messages``, since otherwise the caller
-        sent it that way, and a binding mismatch is retried only when it follows LiteLLM's
-        own removal of a rejected block in ``earlier_errors``.
+        thinking that opened that turn of ``caller_messages``, by the unsigned strip before
+        sending or by a retry for one of ``earlier_errors``, since otherwise the caller sent
+        it that way. A binding mismatch is retried only after such a retry too.
         """
         from litellm.llms.anthropic.common_utils import (
             is_anthropic_missing_leading_thinking_error,
@@ -227,6 +227,7 @@ class BaseAnthropicMessagesConfig(ABC):
             is_claude_strict_tools_rejection,
             lost_the_thinking_that_opened_the_final_turn,
             messages_with_renamed_tool_use_ids,
+            stripped_thinking_after,
             strips_invalid_thinking_block_from_anthropic_messages_request,
             tools_without_strict,
             validated_object_mapping,
@@ -254,7 +255,11 @@ class BaseAnthropicMessagesConfig(ABC):
             is_anthropic_missing_leading_thinking_error(error_text)
             and body is not None
             and "thinking" in body
-            and lost_the_thinking_that_opened_the_final_turn(caller_messages, body.get("messages"))
+            and lost_the_thinking_that_opened_the_final_turn(
+                caller_messages,
+                body.get("messages"),
+                after_a_thinking_strip=stripped_thinking_after(earlier.response.text for earlier in earlier_errors),
+            )
         )
         strips_an_invalid_thinking_block: Final = (
             is_anthropic_thinking_strip_error(error_text)

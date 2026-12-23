@@ -3,8 +3,8 @@ use std::sync::LazyLock;
 
 use crate::base_llm::messages::context::MessagesModelCapabilities;
 use crate::base_llm::messages::final_turn::{
-    final_turn_opens_with, is_raw_thinking_block, is_raw_unsigned_thinking_block,
-    is_thinking_block, is_unsigned_thinking_block, raw_final_turn_opens_with,
+    is_raw_thinking_block, is_raw_unsigned_thinking_block, is_unsigned_thinking_block,
+    raw_final_turn_opens_with,
 };
 use fancy_regex::Regex;
 use litellm_auth::CredentialPlacement;
@@ -1419,20 +1419,8 @@ fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
     })
 }
 
-fn opens_with_claude_thinking(block: &ContentBlock) -> bool {
-    is_thinking_block(block) && !is_encrypted_reasoning_block(block)
-}
-
 fn opens_with_raw_claude_thinking(block: &Value) -> bool {
     is_raw_thinking_block(block) && !is_raw_encrypted_reasoning_block(block)
-}
-
-pub fn final_turn_opens_with_claude_thinking(messages: &[Recognized<Message>]) -> bool {
-    final_turn_opens_with(
-        messages,
-        opens_with_claude_thinking,
-        opens_with_raw_claude_thinking,
-    )
 }
 
 pub fn raw_final_turn_opens_with_claude_thinking(messages: Option<&Value>) -> bool {

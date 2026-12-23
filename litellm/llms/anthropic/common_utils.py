@@ -2553,24 +2553,42 @@ def _is_assistant(message: object) -> bool:
     return fields is not None and fields.get("role") == "assistant"
 
 
-def _opens_with_thinking(message: object) -> bool:
+def _is_unsigned_thinking_block(block: object) -> bool:
+    match block:
+        case {"type": "thinking", "signature": str() as signature} if signature:
+            return False
+        case {"type": "thinking"}:
+            return True
+        case _:
+            return False
+
+
+def _is_claude_thinking_opener(block: object) -> bool:
+    return _is_thinking_block(block) and not is_encrypted_reasoning_block(block)
+
+
+def _opens_with(message: object, opens: Callable[[object], bool]) -> bool:
     fields: Final = as_str_mapping(message)
     content: Final = as_object_list(fields.get("content")) if fields is not None else None
-    opener: Final = next(iter(content or ()), None)
-    return _is_thinking_block(opener) and not is_encrypted_reasoning_block(opener)
+    return opens(next(iter(content or ()), None))
 
 
-def _final_turn_opens_with_thinking(messages: Sequence[object]) -> bool:
+def _final_turn_opens_with(messages: Sequence[object], opens: Callable[[object], bool]) -> bool:
     final_turn: Final = tuple(takewhile(_continues_the_final_turn, reversed(messages)))
-    return _opens_with_thinking(next(filter(_is_assistant, reversed(final_turn)), None))
+    return _opens_with(next(filter(_is_assistant, reversed(final_turn)), None), opens)
 
 
 def final_turn_opens_with_thinking(messages: object) -> bool:
-    return _final_turn_opens_with_thinking(as_object_list(messages) or ())
+    return _final_turn_opens_with(as_object_list(messages) or (), _is_claude_thinking_opener)
 
 
-def lost_the_thinking_that_opened_the_final_turn(caller_messages: Sequence[object], sent_messages: object) -> bool:
-    return _final_turn_opens_with_thinking(caller_messages) and not final_turn_opens_with_thinking(sent_messages)
+def lost_the_thinking_that_opened_the_final_turn(
+    caller_messages: Sequence[object], sent_messages: object, *, after_a_thinking_strip: bool
+) -> bool:
+    removed_by_litellm: Final = _final_turn_opens_with(caller_messages, _is_unsigned_thinking_block) or (
+        after_a_thinking_strip and _final_turn_opens_with(caller_messages, _is_thinking_block)
+    )
+    return removed_by_litellm and not final_turn_opens_with_thinking(sent_messages)
 
 
 _ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: Final = re.compile(
@@ -2619,14 +2637,16 @@ def is_anthropic_thinking_strip_error(error_text: str) -> bool:
     )
 
 
+def stripped_thinking_after(earlier_error_texts: Iterable[str]) -> bool:
+    return any(is_anthropic_thinking_strip_error(earlier) for earlier in earlier_error_texts)
+
+
 def is_binding_mismatch_after_a_thinking_strip(error_text: str, earlier_error_texts: Iterable[str]) -> bool:
     """
     A binding mismatch that follows LiteLLM's own removal of a rejected block, such as a history whose system prompt
     changed, so the later blocks LiteLLM kept were never valid for this request.
     """
-    return is_anthropic_thinking_binding_mismatch_error(error_text) and any(
-        is_anthropic_thinking_strip_error(earlier) for earlier in earlier_error_texts
-    )
+    return is_anthropic_thinking_binding_mismatch_error(error_text) and stripped_thinking_after(earlier_error_texts)
 
 
 _CLAUDE_STRICT_TOOLS_REJECTION: Final = re.compile(
