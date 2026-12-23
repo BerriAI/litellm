@@ -242,6 +242,7 @@ from litellm.litellm_core_utils.tool_fields import (
     full_names_by_sent_name,
     with_renamed_tool_calls,
 )
+from litellm.litellm_core_utils.traceback_formatting import format_stack_of
 from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
@@ -9669,14 +9670,15 @@ class StandardLoggingPayloadSetup:
         error_class: Final[str] = logged_class_name(original_exception) if original_exception else ""
         _llm_provider_in_exception: Final = getattr(original_exception, "llm_provider", "")
 
-        traceback_info = traceback_str or ""
-        if original_exception and (
-            litellm.log_client_error_tracebacks or not is_expected_client_error(original_exception)
-        ):
-            tb: Final[TracebackType | None] = getattr(original_exception, "__traceback__", None)
-            if tb:
-                tb_lines: Final = traceback.format_tb(tb)
-                traceback_info += "".join(tb_lines[:MAXIMUM_TRACEBACK_LINES_TO_LOG])  # Limit to first 100 lines
+        tb: Final[TracebackType | None] = (
+            getattr(original_exception, "__traceback__", None)
+            if original_exception
+            and (litellm.log_client_error_tracebacks or not is_expected_client_error(original_exception))
+            else None
+        )
+        traceback_info: Final = (traceback_str or "") + (
+            format_stack_of(tb, MAXIMUM_TRACEBACK_LINES_TO_LOG) if tb else ""
+        )
 
         # Prefer the `.message` attribute (set by ProxyException and every
         # litellm.exceptions.* class) over str(exc); ProxyException does not

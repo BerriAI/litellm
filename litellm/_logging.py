@@ -49,6 +49,7 @@ from litellm.litellm_core_utils.secret_redaction import (
 from litellm.litellm_core_utils.secret_redaction import (
     redact_string as redact_secret_string,
 )
+from litellm.litellm_core_utils.traceback_formatting import format_exc_info
 from litellm.rust_bridge import diagnostics
 
 set_verbose = False
@@ -521,7 +522,7 @@ def _render_exception(record: logging.LogRecord) -> str | None:
     if not isinstance(record.exc_info, tuple) or len(record.exc_info) < 2 or record.exc_info[1] is None:
         return None
     try:
-        return record.exc_text or SecretRedactionFilter._formatter.formatException(record.exc_info)
+        return record.exc_text or format_exc_info(record.exc_info)
     except Exception:
         return "REDACTED"
 

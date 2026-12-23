@@ -159,6 +159,7 @@ from litellm.litellm_core_utils.tool_fields import (
     resolve_deployment_tool_fields,
     tools_without_hosted_mcp,
 )
+from litellm.litellm_core_utils.traceback_formatting import format_exception
 from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
@@ -2919,7 +2920,7 @@ def client(original_function):
                         if importlib.util.find_spec("tenacity") is not None:
                             return litellm.responses_with_retries(*args, **kwargs)
                         verbose_logger.warning(_SYNC_RETRIES_NEED_TENACITY)
-            traceback_exception: Final = traceback.format_exc()
+            traceback_exception: Final = format_exception(e)
             end_time = datetime.datetime.now()
 
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
@@ -3206,7 +3207,7 @@ def client(original_function):
 
             return _replayed_when_run_unstreamed(result, transcription_runs_unstreamed)
         except Exception as e:
-            traceback_exception: Final = traceback.format_exc()
+            traceback_exception: Final = format_exception(e)
             await _close_unread_speech(result, call_type, "stream" in kwargs and kwargs["stream"] is True)
             # Reuse the timestamp taken right when the deployment call itself failed, before
             # the failure hook ran, so a slow callback doesn't inflate the reported duration.
