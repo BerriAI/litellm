@@ -6469,8 +6469,8 @@ class ProxyBaseLLMRequestProcessing:
         """
         verbose_proxy_logger.debug("inside generator")
         # Resolve per-stream (not per-chunk) whether the heavy per-chunk path
-        # is needed. When no callback overrides ``async_post_call_streaming_hook``,
-        # no CustomGuardrail is active, and cost injection is disabled, the
+        # is needed. When no callback overrides ``async_post_call_streaming_hook``
+        # and cost injection is disabled, the
         # per-chunk hook returns the chunk unchanged, ``str_so_far`` is never
         # consumed, and cost injection is a no-op -- so the per-chunk coroutine
         # await, response-string materialization, and cost-injection call are
@@ -6480,7 +6480,7 @@ class ProxyBaseLLMRequestProcessing:
             request_data  # pyright: ignore[reportUnknownArgumentType]  # request_data is the untyped proxy request dict
         )
         cost_injection_enabled: Final = stream_cost_injection_requested(request_headers)
-        fast_path = not caps.has_streaming_chunk_override and not caps.has_guardrail and not cost_injection_enabled
+        fast_path = not caps.has_streaming_chunk_override and not cost_injection_enabled
         debug_enabled: Final = verbose_proxy_logger.isEnabledFor(logging.DEBUG)
         stream_completed = False
         client_disconnected = False

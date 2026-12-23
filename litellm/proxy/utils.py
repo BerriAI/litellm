@@ -4986,8 +4986,7 @@ class ProxyLogging:
     def has_streaming_chunk_hook_overrides() -> bool:
         """True iff any callback overrides ``async_post_call_streaming_hook``
         (the per-chunk hook, distinct from the iterator wrapper)."""
-        caps: Final = ProxyLogging.callback_capabilities()
-        return caps.has_streaming_chunk_override or caps.has_guardrail
+        return ProxyLogging.callback_capabilities().has_streaming_chunk_override
 
     def needs_iterator_wrap(self) -> bool:
         """Whether ``async_data_generator`` needs to wrap the upstream stream
@@ -5001,8 +5000,7 @@ class ProxyLogging:
         ``_apply_streaming_chunk_hooks`` for every emitted chunk. Instance
         method for the same reason as :py:meth:`needs_iterator_wrap`.
         """
-        caps: Final = ProxyLogging.callback_capabilities()
-        return caps.has_streaming_chunk_override or caps.has_guardrail
+        return ProxyLogging.callback_capabilities().has_streaming_chunk_override
 
     @staticmethod
     def has_during_call_guardrails() -> bool:
@@ -6180,12 +6178,11 @@ class ProxyLogging:
         """
         # Per-chunk fast path: skip the response-string materialization and
         # callback scan when no configured callback overrides
-        # ``async_post_call_streaming_hook`` AND no CustomGuardrail is
-        # active. ``get_response_string`` walks every choice/delta on the
+        # ``async_post_call_streaming_hook``. ``get_response_string`` walks every choice/delta on the
         # chunk so paying it per chunk for no-op callbacks dominated stream
         # CPU time even after the iterator-chain fix.
         caps: Final = ProxyLogging.callback_capabilities()
-        if not caps.has_streaming_chunk_override and not caps.has_guardrail:
+        if not caps.has_streaming_chunk_override:
             return response
 
         from litellm.proxy.proxy_server import llm_router

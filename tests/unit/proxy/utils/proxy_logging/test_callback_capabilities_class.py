@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy.utils import ProxyLogging, _CallbackCapabilities
 
@@ -35,6 +36,11 @@ class _OverridesIterator(CustomLogger):
 class _OverridesPerChunk(CustomLogger):
     async def async_post_call_streaming_hook(self, *args, **kwargs):  # type: ignore[override]
         return None
+
+
+class _PerChunkGuardrail(CustomGuardrail):
+    async def async_post_call_streaming_hook(self, user_api_key_dict: Any, response: str) -> Any:
+        return response
 
 
 class _OverridesPreCall(CustomLogger):
@@ -251,10 +257,18 @@ def test_needs_per_chunk_streaming_hook_truth_table(proxy_logging, monkeypatch, 
     monkeypatch.setattr(litellm, "callbacks", [_OverridesIterator()])
     ProxyLogging._callback_capabilities_cache.clear()
     snapshot["only_iter_override_false"] = proxy_logging.needs_per_chunk_streaming_hook()
+    monkeypatch.setattr(litellm, "callbacks", [CustomGuardrail(guardrail_name="scans-whole-stream")])
+    ProxyLogging._callback_capabilities_cache.clear()
+    snapshot["guardrail_without_per_chunk_hook_false"] = proxy_logging.needs_per_chunk_streaming_hook()
+    monkeypatch.setattr(litellm, "callbacks", [_PerChunkGuardrail(guardrail_name="checks-each-chunk")])
+    ProxyLogging._callback_capabilities_cache.clear()
+    snapshot["guardrail_with_per_chunk_hook_true"] = proxy_logging.needs_per_chunk_streaming_hook()
     assert snapshot == {
         "empty_false": False,
         "per_chunk_override_true": True,
         "only_iter_override_false": False,
+        "guardrail_without_per_chunk_hook_false": False,
+        "guardrail_with_per_chunk_hook_true": True,
     }
 
 
