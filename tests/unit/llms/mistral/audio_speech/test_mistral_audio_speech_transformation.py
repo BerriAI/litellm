@@ -5,7 +5,8 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
-from pydantic import ValidationError
+import respx
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.llms.base_llm.text_to_speech.transformation import BaseTextToSpeechConfig
@@ -13,6 +14,7 @@ from litellm.llms.mistral.audio_speech.transformation import (
     MistralTextToSpeechConfig,
     MistralTextToSpeechException,
 )
+from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.utils import ProviderConfigManager
 
 SPEECH_URL: Final = "https://api.mistral.ai/v1/audio/speech"
@@ -307,3 +309,34 @@ def test_transform_response_rejects_a_request_body_that_is_not_a_json_object(
             raw_response=raw_response,
             logging_obj=MagicMock(),
         )
+
+
+CONVERSATION_HISTORY: Final = [{"role": "user", "audio": {"data": "UklGRg==", "role": "user"}}]
+
+
+@pytest.mark.respx()
+def test_speech_forwards_the_mistral_fields_mistral_documents(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(SPEECH_URL).mock(
+        return_value=httpx.Response(200, json={"audio_data": base64.b64encode(b"ID3audio").decode()})
+    )
+
+    speech: Final = litellm.speech(  # pyright: ignore[reportUnknownMemberType]  # speech() takes untyped **kwargs
+        model="mistral/voxtral-mini-tts-2603",
+        input="Hello.",
+        voice="en_paul_neutral",
+        api_key="test-key",
+        expressiveness=2.0,
+        watermarking=False,
+        prompt_cache_key="greeting",
+        phoneme_hints={"Voxtral": ["v", "ɒ", "k", "s", "t", "r", "æ", "l"]},
+        conversation_history=CONVERSATION_HISTORY,
+    )
+
+    assert isinstance(speech, HttpxBinaryResponseContent)
+    body: Final = TypeAdapter(dict[str, object]).validate_json(route.calls.last.request.content)
+    # Request fields from https://docs.mistral.ai/api/endpoint/audio/speech (checked 2026-12-06).
+    assert body["expressiveness"] == 2.0
+    assert body["watermarking"] is False
+    assert body["prompt_cache_key"] == "greeting"
+    assert body["phoneme_hints"] == {"Voxtral": ["v", "ɒ", "k", "s", "t", "r", "æ", "l"]}
+    assert body["conversation_history"] == CONVERSATION_HISTORY
