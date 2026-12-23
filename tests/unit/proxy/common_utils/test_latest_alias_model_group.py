@@ -1078,3 +1078,38 @@ def test_a_latest_name_served_by_a_hosts_copy_counts_against_the_model_it_copies
         model_list=[{"model_name": ALIAS, "litellm_params": {"model": hosted, "api_key": "k"}}]
     )
     assert latest_alias_counted_models(ALIAS, router, None) == counted
+
+
+def _path_alias_and_lookalike() -> tuple[str, str, str]:
+    for name in litellm.model_cost:
+        expanded = expand_model_latest_alias(name)
+        if len(expanded) != 2 or expanded[1].count("/") < 3:
+            continue
+        provider, last = expanded[1].split("/", 1)[0], expanded[1].rsplit("/", 1)[1]
+        lookalike = next(
+            (
+                other
+                for other in litellm.model_cost
+                if other.startswith(f"{provider}/") and other.endswith(f"/{last}") and other != expanded[1]
+            ),
+            None,
+        )
+        if lookalike is not None and len(expand_model_latest_alias(lookalike)) == 1:
+            return name, expanded[1], lookalike
+    pytest.skip("the cost map has no path-style latest alias with a lookalike model")
+
+
+@pytest.mark.parametrize("served", ["versioned", "lookalike"])
+def test_a_path_style_latest_name_counts_only_the_model_its_whole_path_names(served: str) -> None:
+    alias, versioned, lookalike = _path_alias_and_lookalike()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": alias,
+                "litellm_params": {"model": versioned if served == "versioned" else lookalike, "api_key": "k"},
+            }
+        ]
+    )
+    assert latest_alias_counted_models(alias, router, None) == (
+        (alias, versioned) if served == "versioned" else (alias,)
+    )

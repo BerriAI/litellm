@@ -106,11 +106,11 @@ def _cost_map_model(model: str, provider: str | None) -> str | None:
 
 
 def _model_stem(identity: str) -> str:
-    return DATED_SNAPSHOT_SUFFIX.sub("", identity.rsplit("/", 1)[-1].split("@", 1)[0])
+    return DATED_SNAPSHOT_SUFFIX.sub("", identity.split("@", 1)[0])
 
 
 def _names_the_model(identity: str, target: str) -> bool:
-    return identity == target or identity.endswith((f".{target}", f"-{target}"))
+    return identity == target or identity.endswith((f"/{target}", f".{target}", f"-{target}"))
 
 
 def _names_any(identity: str, targets: frozenset[str]) -> bool:
