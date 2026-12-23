@@ -339,7 +339,7 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
     UnifiedLLMGuardrails,
     resolve_endpoint_translation,
 )
-from litellm.proxy.guardrails.request_fallback_entries import scan_request_fallback_entries
+from litellm.proxy.guardrails.request_fallback_entries import FallbackScanLimits, scan_request_fallback_entries
 from litellm.proxy.hooks import PROXY_HOOKS, get_proxy_hook
 from litellm.proxy.hooks.cache_control_check import (  # noqa: F401, RUF100  # legacy module exports
     PROXY_CacheControlCheck,
@@ -798,6 +798,12 @@ def _policy_state_metadata(data: Mapping[str, object]) -> Mapping[str, object]:
             and ("_guardrail_pipelines" in bucket or "_pipeline_managed_guardrails" in bucket)
         ),
         {},
+    )
+
+
+def _fallback_scan_limits() -> FallbackScanLimits:
+    return FallbackScanLimits(
+        max_content_entries=litellm.ROUTER_MAX_FALLBACKS, max_depth=2 * litellm.ROUTER_MAX_FALLBACKS
     )
 
 
@@ -4300,7 +4306,7 @@ class ProxyLogging:
                 endpoint_type=endpoint_type,
             )
 
-        return await scan_request_fallback_entries(checked, scan_fallback_entry)
+        return await scan_request_fallback_entries(checked, scan_fallback_entry, _fallback_scan_limits())
 
     async def _dispatch_pre_call(self, run: "_PreCallRun") -> dict[str, object] | None:  # mutable-ok: request dict
         try:
@@ -5058,6 +5064,7 @@ class ProxyLogging:
                     call_type=call_type,
                     guardrails_only=True,
                 ),
+                _fallback_scan_limits(),
             )
         return data
 

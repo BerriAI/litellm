@@ -1057,30 +1057,26 @@ def _iter_fallback_field_values(request_body: Mapping[str, object]) -> Iterator[
                 yield source.get(field)
 
 
-def reject_deep_fallback_nesting(depth: int) -> None:
-    if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
-        raise ValueError("Rejected Request: fallback nesting exceeds the allowed validation depth.")
-
-
-def fallback_entry_is_target(entry: Mapping[str, object]) -> bool:
+def _is_group_map(entry: Mapping[str, object]) -> bool:
     values: Final = tuple(entry.values())
-    return not (values and all(isinstance(value, list) for value in values))
-
-
-def fallback_entry_nested_keys(entry: Mapping[str, object]) -> tuple[str, ...]:
-    return REQUEST_FALLBACK_FIELDS if isinstance(entry.get("model"), str) else tuple(entry)
+    return bool(values) and all(isinstance(value, list) for value in values)
 
 
 def _iter_fallback_targets(value: object, depth: int) -> Iterator[str | Mapping[str, object]]:
-    reject_deep_fallback_nesting(depth)
+    if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
+        raise ValueError("Rejected Request: fallback nesting exceeds the allowed validation depth.")
     for item in as_object_list(value) or ():
         if isinstance(item, str):
             yield item
         elif (entry := as_str_mapping(item)) is not None:
-            if fallback_entry_is_target(entry):
+            if not _is_group_map(entry):
                 yield entry
-            for key in fallback_entry_nested_keys(entry):
-                yield from _iter_fallback_targets(entry.get(key), depth + 1)
+            if isinstance(entry.get("model"), str):
+                for field in REQUEST_FALLBACK_FIELDS:
+                    yield from _iter_fallback_targets(entry.get(field), depth + 1)
+            else:
+                for target_list in entry.values():
+                    yield from _iter_fallback_targets(target_list, depth + 1)
 
 
 def _reject_client_chosen_federation(litellm_params: Mapping[str, object], *, manages_deployments: bool) -> None:
