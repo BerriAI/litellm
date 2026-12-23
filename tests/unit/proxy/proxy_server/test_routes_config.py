@@ -24,6 +24,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 from .conftest import VOLATILE_KEYS, normalize
 
 
@@ -446,6 +447,39 @@ def test_config_field_update_persists_request_log_flags(
     assert json.loads(table.upsert.await_args.kwargs["data"]["update"]["param_value"]) == {flag: True}
     assert ps.current_general_settings().get(flag) is True
     assert ps.disable_spend_logs is (flag == "disable_spend_logs")
+
+
+@pytest.mark.parametrize("saved", [0.3, "0.3"])
+def test_config_field_update_saves_a_safeguards_threshold_the_classifier_then_uses(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    saved: float | str,
+) -> None:
+    from litellm.llms.anthropic.messages.safeguards import read_flag_threshold_setting
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _install_litellm_config(mock_prisma)
+    table.find_first = AsyncMock(return_value=None)
+    table.upsert = AsyncMock(return_value={})
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    _seed_settings_store(monkeypatch, {})
+    monkeypatch.setattr(ps, "general_settings", {})
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post(
+            "/config/field/update",
+            json={
+                "field_name": "safeguards_classifier_threshold",
+                "field_value": saved,
+                "config_type": "general_settings",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert read_flag_threshold_setting() == 0.3
 
 
 def test_config_field_update_non_admin_rejected(client, auth_as, mock_prisma, monkeypatch):
@@ -1395,6 +1429,102 @@ def test_get_config_callbacks_happy(client, auth_as, mock_prisma, monkeypatch):
         "has_router_settings": True,
         "has_available_callbacks": True,
     }
+
+
+def _callbacks_answer(client, auth_as, monkeypatch, *, alert_types: list[str], on: bool | None) -> bytes:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    switch_change_requests(monkeypatch, on)
+    monkeypatch.setattr(
+        ps.proxy_config, "get_config", AsyncMock(return_value={"general_settings": {"alerting": ["slack"]}})
+    )
+    monkeypatch.setattr(ps.proxy_logging_obj.slack_alerting_instance, "alert_types", alert_types)
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response: Final = client.get("/get/config/callbacks")
+    assert response.status_code == 200
+    return response.content
+
+
+def test_get_config_callbacks_only_mentions_change_alerts_while_change_requests_are_on(
+    client, auth_as, mock_prisma, monkeypatch
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES
+
+    _install_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps, "llm_router", None)
+
+    unset, off, on = (
+        _callbacks_answer(client, auth_as, monkeypatch, alert_types=DEFAULT_ALERT_TYPES, on=flag)
+        for flag in (None, False, True)
+    )
+
+    defaults: Final = [alert.value for alert in DEFAULT_ALERT_TYPES]
+    assert unset == off
+    assert b"agent_change" not in off
+    assert json.loads(off)["alerts"][0]["active_alerts"] == defaults
+    assert json.loads(on)["agent_change_alerts"] is True
+    assert json.loads(on)["alerts"][0]["active_alerts"] == [*defaults, "agent_change_proposed", "agent_change_decided"]
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_get_config_callbacks_returns_a_stored_alert_list_as_stored(
+    client, auth_as, mock_prisma, monkeypatch, on: bool
+) -> None:
+    from litellm.proxy import proxy_server as ps
+
+    _install_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    stored: Final = ["llm_exceptions", "agent_change_proposed"]
+
+    answer: Final = _callbacks_answer(client, auth_as, monkeypatch, alert_types=stored, on=on)
+
+    assert json.loads(answer)["alerts"][0]["active_alerts"] == stored
+
+
+def test_settings_accept_change_alerts_while_on_without_listing_them_in_the_schema(monkeypatch) -> None:
+    from litellm.proxy._types import ConfigGeneralSettings
+
+    switch_change_requests(monkeypatch, True)
+    stored: Final = {"alert_types": ["llm_exceptions", "agent_change_decided"]}
+
+    settings: Final = ConfigGeneralSettings.model_validate(stored)
+
+    assert settings.model_dump(mode="json", exclude_unset=True) == stored
+    assert "agent_change" not in json.dumps(ConfigGeneralSettings.model_json_schema())
+
+
+@pytest.mark.parametrize("on", [None, False])
+@pytest.mark.parametrize("name", ["agent_change_proposed", "agent_change_decided"])
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/config/update", lambda name: {"general_settings": {"alert_types": ["llm_exceptions", name]}}),
+        (
+            "/config/field/update",
+            lambda name: {"field_name": "alert_types", "field_value": [name], "config_type": "general_settings"},
+        ),
+    ],
+)
+def test_change_alerts_are_refused_like_any_unknown_name_while_change_requests_are_off(
+    client, auth_as, mock_prisma, monkeypatch, on: bool | None, name: str, path: str, body
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    switch_change_requests(monkeypatch, on)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps, "store_model_in_db", True)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        refused: Final = client.post(path, json=body(name))
+        unknown: Final = client.post(path, json=body("no_such_alert"))
+
+    assert refused.status_code == unknown.status_code >= 400
+    assert refused.text == unknown.text.replace("no_such_alert", name)
+    mock_prisma.db.litellm_config.upsert.assert_not_called()
 
 
 def test_get_config_callbacks_internal_error(client, auth_as, mock_prisma, monkeypatch):

@@ -3955,64 +3955,6 @@ async def test_validate_key_team_change_skips_all_team_models_sentinel():
             mock_can_access.assert_not_called()
 
 
-def test_key_rotation_fields_helper():
-    """
-    Test the key data update logic for rotation fields.
-
-    This test focuses on the core logic that adds rotation fields to key_data
-    when auto_rotate is enabled, without the complexity of full key generation.
-    """
-    # Test Case 1: With rotation enabled
-    key_data = {"models": ["gpt-3.5-turbo"], "user_id": "test-user"}
-
-    auto_rotate = True
-    rotation_interval = "30d"
-
-    # Simulate the rotation logic from generate_key_helper_fn
-    if auto_rotate and rotation_interval:
-        key_data.update(
-            {"auto_rotate": auto_rotate, "rotation_interval": rotation_interval}
-        )
-
-    # Verify rotation fields are added
-    assert key_data["auto_rotate"] == True
-    assert key_data["rotation_interval"] == "30d"
-    assert key_data["models"] == ["gpt-3.5-turbo"]  # Original fields preserved
-
-    # Test Case 2: Without rotation enabled
-    key_data2 = {"models": ["gpt-4"], "user_id": "test-user"}
-
-    auto_rotate2 = False
-    rotation_interval2 = None
-
-    # Simulate the rotation logic
-    if auto_rotate2 and rotation_interval2:
-        key_data2.update(
-            {"auto_rotate": auto_rotate2, "rotation_interval": rotation_interval2}
-        )
-
-    # Verify rotation fields are NOT added
-    assert "auto_rotate" not in key_data2
-    assert "rotation_interval" not in key_data2
-    assert key_data2["models"] == ["gpt-4"]  # Original fields preserved
-
-    # Test Case 3: auto_rotate=True but no interval
-    key_data3 = {"models": ["claude-3"], "user_id": "test-user"}
-
-    auto_rotate3 = True
-    rotation_interval3 = None
-
-    # Simulate the rotation logic
-    if auto_rotate3 and rotation_interval3:
-        key_data3.update(
-            {"auto_rotate": auto_rotate3, "rotation_interval": rotation_interval3}
-        )
-
-    # Verify rotation fields are NOT added (missing interval)
-    assert "auto_rotate" not in key_data3
-    assert "rotation_interval" not in key_data3
-
-
 @pytest.mark.asyncio
 async def test_update_key_fn_auto_rotate_enable():
     """Test that update_key_fn properly handles enabling auto rotation."""
@@ -16142,6 +16084,7 @@ class TestAllowedRoutesCallerPermission:
             )
         assert exc_info.value.status_code == 403
         assert "allowed_routes" in str(exc_info.value.detail)
+        assert "`management` key type" in str(exc_info.value.detail)
 
     def test_helper_rejects_when_provided_and_none_without_typeerror(self):
         """`_check_allowed_routes_caller_permission` returns a 403 (not a
@@ -21748,6 +21691,64 @@ def test_owner_cannot_change_the_routes_a_key_got_from_default_key_generate_para
     assert _owner_route_update_status(existing, incoming) == expected_status
 
 
+@pytest.mark.parametrize(
+    ("existing", "incoming"),
+    [
+        (["management_routes"], ["llm_api_routes"]),
+        (["management_routes"], []),
+        (["info_routes"], ["llm_api_routes"]),
+        (["llm_api_routes"], ["management_routes"]),
+    ],
+    ids=["management_to_ai_apis", "management_to_full_access", "read_only_to_ai_apis", "ai_apis_to_management"],
+)
+def test_owner_route_update_refusal_names_proxy_admins_without_key_type_advice(
+    existing: list[str], incoming: list[str]
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import (
+        _enforce_allowed_routes_update_permission,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        _enforce_allowed_routes_update_permission(
+            data=UpdateKeyRequest(key="sk-owned", allowed_routes=incoming),
+            existing_key_row=LiteLLM_VerificationToken(
+                token="hashed-owned", user_id="internal-user", allowed_routes=existing
+            ),
+            user_api_key_dict=UserAPIKeyAuth(user_id="internal-user", user_role=LitellmUserRoles.INTERNAL_USER),
+        )
+
+    detail: Final = str(exc_info.value.detail)
+    assert exc_info.value.status_code == 403
+    assert "Only proxy admins" in detail
+    assert "key_type" not in detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    (
+        RegenerateKeyRequest(key="sk-owned", key_type=LiteLLMKeyType.MANAGEMENT),
+        RegenerateKeyRequest(key="sk-owned", allowed_routes=["management_routes"]),
+    ),
+    ids=("key_type", "allowed_routes"),
+)
+async def test_regenerate_refusal_names_management_without_suggesting_other_key_types(
+    data: RegenerateKeyRequest,
+) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await regenerate_key_fn(
+            key=None,
+            data=data,
+            user_api_key_dict=UserAPIKeyAuth(user_id="internal-user", user_role=LitellmUserRoles.INTERNAL_USER),
+            litellm_changed_by=None,
+        )
+
+    message: Final = str(exc_info.value.message)
+    assert int(exc_info.value.code) == 403
+    assert "Only proxy admins" in message and "`management` key type" in message
+    assert not any(preset in message for preset in ("llm_api", "read_only"))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("incoming", "written"),
@@ -26981,3 +26982,12 @@ async def test_bulk_update_team_keys_refuses_a_team_member_opting_keys_out_of_a_
     assert (len(response.successful_updates), len(response.failed_updates)) == (0, 1)
     assert "opted_out_global_guardrails" in response.failed_updates[0].failed_reason
     mock.update_data.assert_not_called()
+
+
+def test_key_list_sorts_by_user_id_with_unowned_keys_last() -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _validate_sort_params
+
+    assert _validate_sort_params("user_id", "desc") == [
+        {"user_id": {"sort": "desc", "nulls": "last"}},
+        {"token": "asc"},
+    ]

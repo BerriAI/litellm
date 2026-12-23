@@ -178,7 +178,17 @@ _UNATTRIBUTED_TRACKABLE_CALL_TYPES: Final[frozenset[str]] = frozenset(
 )
 
 _PAYLOADLESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
-    ("_arealtime", "aget_interaction", "adelete_interaction", "acancel_interaction")
+    (
+        "_arealtime",
+        "acreate_realtime_client_secret",
+        "acreate_realtime_transcription_session",
+        "arealtime_calls",
+        "acreate_realtime_translation_client_secret",
+        "arealtime_translation_calls",
+        "aget_interaction",
+        "adelete_interaction",
+        "acancel_interaction",
+    )
 )
 
 # Both spellings, because call_type reaches the callback as str(...) of either the

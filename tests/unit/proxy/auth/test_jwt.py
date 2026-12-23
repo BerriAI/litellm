@@ -25,6 +25,7 @@ from litellm.caching.caching import DualCache
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.proxy._types import (
+    JWTIssuerConfig,
     JWTLiteLLMRoleMap,
     LiteLLM_JWTAuth,
     LiteLLM_OrganizationTable,
@@ -265,6 +266,19 @@ def test_jwt_user_takes_its_role_and_limits_from_its_user_row(
         5,
         "u@example.com",
     )
+
+
+@pytest.mark.parametrize(("is_proxy_admin", "expected"), [(False, 2), (True, None)])
+def test_jwt_user_carries_its_parallel_request_cap_unless_it_is_a_proxy_admin(
+    jwt_identity: Callable[..., RustIdentity.Jwt], is_proxy_admin: bool, expected: int | None
+) -> None:
+    user: Final = LiteLLM_UserTable(user_id="u", user_role="internal_user", max_parallel_requests=2)
+
+    token: Final = proxy_jwt.auth_from_result(
+        proxy_jwt.jwt_result(jwt_identity(user=user, is_proxy_admin=is_proxy_admin), "jwt")
+    )
+
+    assert token.user_max_parallel_requests == expected
 
 
 def test_jwt_result_carries_every_row_the_identity_names(
@@ -524,6 +538,38 @@ async def test_an_assertion_for_another_audience_is_rejected_not_raised(jwt_sett
     assert isinstance(rejected, proxy_jwt.AssertionRejection)
     assert not isinstance(accepted, proxy_jwt.AssertionRejection)
     assert accepted["sub"] == "user-1"
+
+
+def _spiffe_settings(spiffe_trust_domain: str | None) -> RustAuthSettings:
+    trust_domain: Final = {} if spiffe_trust_domain is None else {"spiffe_trust_domain": spiffe_trust_domain}
+    issuer: Final = JWTIssuerConfig(issuer=_ISSUER, jwks_url=_JWKS_URL, audience="litellm", **trust_domain)
+    return RustAuthSettings(
+        {"enable_jwt_auth": True},
+        LiteLLM_JWTAuth(issuers=[issuer]),
+        core.HostFacts(master_key=None, premium=True, has_db=False),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_spiffe_issuer_verifies_a_jwt_svid_for_a_workload_in_its_trust_domain(
+    jwt_settings: RustAuthSettings,
+) -> None:
+    svid: Final = _signed({"sub": "spiffe://poc.example/agents/research-bot", "aud": "litellm"})
+
+    verified: Final = await proxy_jwt.verify(_spiffe_settings("poc.example"), svid)
+
+    assert verified["sub"] == "spiffe://poc.example/agents/research-bot"
+
+
+@pytest.mark.asyncio
+async def test_a_spiffe_issuer_refuses_a_workload_from_another_trust_domain(jwt_settings: RustAuthSettings) -> None:
+    svid: Final = _signed({"sub": "spiffe://partner.example/agents/research-bot", "aud": "litellm"})
+
+    accepted_without_trust_domain: Final = await proxy_jwt.verify(_spiffe_settings(None), svid)
+    with pytest.raises(Exception, match="not in the issuer's SPIFFE trust domain"):
+        _ = await proxy_jwt.verify(_spiffe_settings("poc.example"), svid)
+
+    assert accepted_without_trust_domain["sub"] == "spiffe://partner.example/agents/research-bot"
 
 
 _ENV_JWKS_URL: Final = "https://env.example/jwks"

@@ -40,6 +40,8 @@ class VertexAIPartnerModelsAnthropicMessagesConfig(AnthropicMessagesConfig, Vert
         return "vertex_ai"
 
     def should_strip_billing_metadata(self) -> bool:
+        """Vertex AI hashes Claude Code's billing block into the cached prompt prefix, so a new
+        conversation would rewrite the cache instead of reading it."""
         return True
 
     def supports_diagnostics(self) -> bool:

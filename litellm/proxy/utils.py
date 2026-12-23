@@ -166,6 +166,7 @@ from litellm import (
 from litellm._internal_context import service_target
 from litellm._logging import redact_string, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
+from litellm._uuid import uuid
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items, object_mapping
@@ -843,10 +844,13 @@ def _drop_built_stream_token_ids(request_data: Mapping[str, object]) -> None:
 
 def _drop_token_ids_ahead_of_chunk_check(
     callback: CustomLogger, chunk: object, request_data: Mapping[str, object]
-) -> None:
-    if _overrides_hook(callback, "async_post_call_streaming_hook"):
-        _drop_stream_chunk_token_ids(chunk)
-        _drop_built_stream_token_ids(request_data)
+) -> object:
+    if not _overrides_hook(callback, "async_post_call_streaming_hook"):
+        return chunk
+    kept: Final = _without_token_id_only_choices(chunk)
+    _drop_stream_chunk_token_ids(chunk)
+    _drop_built_stream_token_ids(request_data)
+    return kept
 
 
 _PLAIN_STREAM_FIELDS: Final = TypeAdapter(dict[str, object])
@@ -873,12 +877,24 @@ def _is_token_id_only_chunk(chunk: object) -> bool:
     return bool(choices) and all(_choice_carries_only_token_ids(choice) for choice in choices)
 
 
+def _survives_token_id_drop(choice: object) -> bool:
+    return stream_item_field(choice, "index") == 0 or not _choice_carries_only_token_ids(choice)
+
+
+def _without_token_id_only_choices(chunk: object) -> object:
+    choices: Final = stream_item_items(chunk, "choices")
+    kept: Final = [choice for choice in choices if _survives_token_id_drop(choice)] or list(choices[:1])
+    if len(kept) == len(choices) or not isinstance(chunk, BaseModel):
+        return chunk
+    return chunk.model_copy(update={"choices": kept})
+
+
 async def _without_token_id_only_chunks(response: AsyncIterable[object]) -> AsyncGenerator[object, None]:
     async for chunk in response:
         if _is_token_id_only_chunk(chunk):
             _drop_stream_chunk_token_ids(chunk)
             continue
-        yield chunk
+        yield _without_token_id_only_choices(chunk)
 
 
 def _is_messages_route(user_api_key_dict: UserAPIKeyAuth) -> bool:
@@ -3116,6 +3132,17 @@ class ProxyLogging:
         for callback in failure_callbacks:
             add_configured_callback_to_specific_event(callback, "failure")
 
+    @contextlib.asynccontextmanager
+    async def alert_if_hanging(self, model: str, user_api_key_dict: UserAPIKeyAuth | None) -> AsyncGenerator[None]:
+        call_id: Final = str(uuid.uuid4())
+        try:
+            await self.slack_alerting_instance.response_taking_too_long(
+                request_data={"litellm_call_id": call_id, "model": model}, user_api_key_dict=user_api_key_dict
+            )
+            yield
+        finally:
+            self.slack_alerting_instance.hanging_request_check.hanging_request_cache.delete_cache(key=call_id)
+
     async def update_request_status(self, litellm_call_id: object, status: Literal["success", "fail"]):
         # only use this if slack alerting is being used
         if self.alerting is None:
@@ -4175,7 +4202,9 @@ class ProxyLogging:
             raise ValueError("guardrails_only and skip_guardrails are mutually exclusive")
 
         if not guardrails_only:
-            self._init_response_taking_too_long_task(data=data, user_api_key_dict=user_api_key_dict)
+            self._init_response_taking_too_long_task(
+                data=data, user_api_key_dict=user_api_key_dict, call_type=call_type
+            )
 
         if data is None:
             return None
@@ -6208,7 +6237,9 @@ class ProxyLogging:
                     else:
                         _callback = callback
                     if _callback is not None and isinstance(_callback, CustomLogger):
-                        _drop_token_ids_ahead_of_chunk_check(_callback, response, data)
+                        response = _drop_token_ids_ahead_of_chunk_check(  # rebind-ok: hooks see the filtered chunk
+                            _callback, response, data
+                        )
                         if not response_str:
                             continue
                         callback_response = await self._invoke_streaming_chunk_callback(
@@ -7133,7 +7164,10 @@ class ProxyLogging:
         await _enforce_mcp_server_rate_limits(limiter, user_api_key_dict, server)
 
     def _init_response_taking_too_long_task(
-        self, data: dict[str, object] | None = None, user_api_key_dict: UserAPIKeyAuth | None = None
+        self,
+        data: dict[str, object] | None = None,
+        user_api_key_dict: UserAPIKeyAuth | None = None,
+        call_type: str | None = None,
     ):
         """
         Initialize the response taking too long task if user is using slack alerting
@@ -7143,6 +7177,8 @@ class ProxyLogging:
         This handles checking for if a request is hanging for too long
         """
         ## ALERTING ###
+        if call_type == CallTypes.call_mcp_tool.value:
+            return
         if self.slack_alerting_instance and self.slack_alerting_instance.alerting is not None:
             asyncio.create_task(
                 self.slack_alerting_instance.response_taking_too_long(
@@ -12238,12 +12274,12 @@ def _declared_endpoints(info: Mapping[str, object] | None) -> tuple[str, ...] | 
     )
 
 
-def _shared_supported_endpoints(infos: Iterable[Mapping[str, object] | None]) -> tuple[str, ...]:
-    """The endpoints every info that declares `supported_endpoints` agrees on, in the
-    first declaration's order, so a listed name never advertises an endpoint that one
-    of its deployments would reject.
+def _shared_supported_endpoints(declarations: Iterable[tuple[str, ...] | None]) -> tuple[str, ...]:
+    """The endpoints every declared `supported_endpoints` list agrees on, in the first
+    declaration's order, so a listed name never advertises an endpoint that one of its
+    deployments would reject.
     """
-    declared: Final = tuple(endpoints for endpoints in map(_declared_endpoints, infos) if endpoints is not None)
+    declared: Final = tuple(endpoints for endpoints in declarations if endpoints is not None)
     if not declared:
         return ()
     return tuple(endpoint for endpoint in declared[0] if all(endpoint in other for other in declared[1:]))
@@ -12334,13 +12370,15 @@ def create_model_info_response(
     if max_output_tokens is not None:
         base["max_output_tokens"] = max_output_tokens
 
-    routable_infos: Final = (
-        llm_router.registry().group(lookup_model, field="deployment_model_info", team_id=team_id)
+    routable_endpoints: Final = (
+        llm_router.registry().group(lookup_model, field="supported_endpoints", team_id=team_id)
         if llm_router is not None
         else ()
     )
     supported_endpoints: Final = _shared_supported_endpoints(
-        routable_infos if routable_infos else tuple(candidates[0] for candidates in candidate_sets if candidates)
+        routable_endpoints
+        if routable_endpoints
+        else (_declared_endpoints(candidates[0]) for candidates in candidate_sets if candidates)
     )
     listed: Final[ModelInfoResponse] = (
         {**base, "supported_endpoints": supported_endpoints} if supported_endpoints else base

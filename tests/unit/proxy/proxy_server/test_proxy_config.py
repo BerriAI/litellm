@@ -65,6 +65,7 @@ from litellm.rust_bridge import _rust
 from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.utils import CredentialItem
 from litellm.utils import get_model_cost_key
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 from tests.unit.proxy.conftest import start_as_fips_build
 
 from .conftest import normalize
@@ -3753,6 +3754,30 @@ def test_ProxyConfig__load_alerting_settings_noop_when_no_alerting():
     }
 
 
+@pytest.mark.asyncio
+async def test_ProxyConfig_loads_stored_change_alert_names_while_change_requests_are_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import ProxyLogging
+
+    switch_change_requests(monkeypatch, False)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    from_file: Final = ["db_exceptions", "agent_change_proposed"]
+    from_database: Final = ["llm_exceptions", "agent_change_decided"]
+    pc: Final = ProxyConfig()
+
+    pc._load_alerting_settings({"alerting": ["slack"], "alert_types": from_file})
+    loaded_from_file: Final = proxy_logging.slack_alerting_instance.alert_types
+    await pc._update_general_settings({"alert_types": from_database})
+
+    assert loaded_from_file == from_file
+    assert proxy_logging.slack_alerting_instance.alert_types == from_database
+
+
 def test_ProxyConfig__load_alerting_settings_invalid_alerting_raises():
     pc = ProxyConfig()
     with pytest.raises(RuntimeError):
@@ -5102,6 +5127,31 @@ async def test_ProxyConfig_get_credentials_carries_the_stored_display_name_and_m
         "Prod OpenAI",
         "db",
         {"api_key": "sk-labeled"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_ProxyConfig_get_credentials_reads_a_reference_again_on_every_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    pc = ProxyConfig()
+    fake_prisma = _fake_prisma_with_encrypted_credential("vault-cred", "os.environ/PROXY_CONFIG_ROTATED_KEY")
+    _stub_add_deployment_collaborators(monkeypatch, pc, fake_prisma)
+
+    monkeypatch.setenv("PROXY_CONFIG_ROTATED_KEY", "secret-before-rotation")
+    await pc.get_credentials(prisma_client=fake_prisma)
+    before_rotation: Final = CredentialAccessor.get_credential_values("vault-cred")
+    monkeypatch.setenv("PROXY_CONFIG_ROTATED_KEY", "secret-after-rotation")
+    await pc.get_credentials(prisma_client=fake_prisma)
+
+    loaded: Final = CredentialAccessor.find_credential("vault-cred")
+    assert loaded is not None
+    assert (before_rotation, CredentialAccessor.get_credential_values("vault-cred"), dict(loaded.written_values)) == (
+        {"api_key": "secret-before-rotation"},
+        {"api_key": "secret-after-rotation"},
+        {"api_key": "os.environ/PROXY_CONFIG_ROTATED_KEY"},
     )
 
 
