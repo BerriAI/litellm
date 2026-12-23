@@ -147440,7 +147440,6 @@
         "output_cost_per_second": 0.4,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3",
@@ -147466,7 +147465,6 @@
         "output_cost_per_second_720p": 0.4,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1",
@@ -147489,7 +147487,6 @@
         "output_cost_per_second": 0.4,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 7,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1/extend-video",
@@ -147516,7 +147513,6 @@
         "output_cost_per_second_720p": 0.15,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1/fast",
@@ -147539,7 +147535,6 @@
         "output_cost_per_second": 0.15,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 7,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1/fast/extend-video",
@@ -147566,7 +147561,6 @@
         "output_cost_per_second_720p": 0.15,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1/fast/first-last-frame-to-video",
@@ -147593,7 +147587,6 @@
         "output_cost_per_second_720p": 0.15,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1/fast/image-to-video",
@@ -147618,7 +147611,6 @@
         "output_cost_per_second_720p": 0.15,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1/fast/reference-to-video",
@@ -147645,7 +147637,6 @@
         "output_cost_per_second_720p": 0.4,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1/first-last-frame-to-video",
@@ -147672,7 +147663,6 @@
         "output_cost_per_second_720p": 0.4,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1/image-to-video",
@@ -147698,7 +147688,6 @@
         "output_cost_per_second_720p": 0.05,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1/lite",
@@ -147723,7 +147712,6 @@
         "output_cost_per_second_720p": 0.05,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1/lite/first-last-frame-to-video",
@@ -147749,7 +147737,6 @@
         "output_cost_per_second_720p": 0.05,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1/lite/image-to-video",
@@ -147776,7 +147763,6 @@
         "output_cost_per_second_720p": 0.4,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3.1/reference-to-video",
@@ -147800,7 +147786,6 @@
         "output_cost_per_second": 0.15,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3/fast",
@@ -147823,7 +147808,6 @@
         "output_cost_per_second": 0.15,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3/fast/image-to-video",
@@ -147847,7 +147831,6 @@
         "output_cost_per_second": 0.4,
         "provider_specific_entry": {
             "fal_ai_default_duration_seconds": 8,
-            "fal_ai_uses_audio_off_rate": true,
             "fal_ai_uses_duration_seconds_suffix": true
         },
         "source": "https://fal.ai/models/fal-ai/veo3/image-to-video",

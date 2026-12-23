@@ -551,18 +551,13 @@ class FalAIVideoConfig(BaseVideoConfig):
         request_id: Final[str] = _response_string(response_data, "request_id")
         provider: Final[str] = custom_llm_provider or _FAL_AI_PROVIDER
         duration: Final[float | None] = _numeric_duration(request_params.get("duration"))
-        audio_off_rate_applies: Final[bool] = (
-            request_params.get("generate_audio") is False
-            and _cost_map_entry(model).get("fal_ai_uses_audio_off_rate") is True
-        )
         resolution: Final[object] = request_params.get("resolution")
         seconds: Final[str | None] = _duration_value(request_params["duration"]) if duration is not None else None
         size: Final[str | None] = resolution if isinstance(resolution, str) else None
         usage: Final[_VideoParams] = {
             key: value
             for key, value in (
-                # TODO: price these seconds once the cost map can hold an audio-off video rate
-                ("duration_seconds", None if audio_off_rate_applies else duration),
+                ("duration_seconds", duration),
                 ("video_resolution", _billed_resolution(resolution, profile)),
                 ("video_count", _billed_video_count(model, request_params)),
             )
