@@ -4047,6 +4047,19 @@ class TestGuardrailBlockErrorPayloadNeverStringifiesNone:
         assert frame["error"]["param"] is None
         assert frame["error"]["code"] == "400"
 
+    def test_a_context_window_overflow_answers_openais_overflow_code_streamed_and_not(self):
+        from litellm.exceptions import ContextWindowExceededError
+        from litellm.proxy.common_request_processing import proxy_exception_from_route_error, sse_error_payload
+
+        overflow: Final = ContextWindowExceededError(
+            message="prompt is too long: 1350057 tokens > 1000000 maximum", model="claude", llm_provider="anthropic"
+        )
+        error_status, streamed = sse_error_payload(overflow)
+
+        assert error_status == 400
+        assert streamed["code"] == "context_length_exceeded"
+        assert proxy_exception_from_route_error(overflow).to_dict()["code"] == streamed["code"]
+
     def test_a_streaming_frame_keeps_the_status_a_proxy_exception_was_raised_with(self):
         """ProxyException stores its status as the string ``code``, so a 429 raised before the
         first chunk used to reach the SSE frame as a 500."""

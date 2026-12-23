@@ -373,6 +373,21 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "differences": "变更内容",
+      "previous": "变更前",
+      "notSet": "未设置",
+      "proposedValue": "提案值",
+      "destination": "目标地址",
+      "headers": "请求头名称",
+      "protected": "受保护的值",
+      "unchanged": "受保护的值没有变化。",
+      "protection": {
+        "added": "已添加",
+        "removed": "已移除",
+        "modified": "已更改"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "无",
@@ -7526,6 +7541,8 @@
       },
       "labels": {
         "llmExceptions": "LLM 异常",
+        "agentChangeProposed": "智能体变更已提出",
+        "agentChangeDecided": "智能体变更已处理",
         "llmTooSlow": "LLM 响应过慢",
         "llmRequestsHanging": "LLM 请求挂起",
         "budgetAlerts": "预算告警（API 密钥、用户）",
@@ -11639,6 +11656,7 @@
         "percentYes": "{{percentage}}% 为“是”",
         "yes": "是",
         "selectedChoice": "已选选项",
+        "selectedChoices": "已选多个选项",
         "confidence": "置信度 {{percentage}}%",
         "score": "得分",
         "refused": "模型拒绝回答",
@@ -19888,6 +19906,7 @@
       "teamSelectionRequiredDescription": "团队管理员需要先选择自己的团队，再添加模型。",
       "provider": "提供商",
       "providerHint": "例如 OpenAI、Azure OpenAI、Anthropic、Bedrock 等。",
+      "browseProviderPlugins": "在提供商目录中浏览社区插件",
       "required": "必填",
       "noProvidersFound": "未找到提供商",
       "loadingProviders": "正在加载提供商…",

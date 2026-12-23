@@ -263,6 +263,32 @@ async def test_waiter_observes_shared_expiry_after_reading_just_before_it(monkey
 
 
 @pytest.mark.asyncio
+async def test_scheduler_queue_expires_from_redis_on_its_own_ttl_despite_a_global_redis_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server: Final = FakeServer()
+
+    class Pool(BlockingConnectionPool):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(connection_class=FakeConnection, server=server, **kwargs)
+
+    monkeypatch.setattr(time, "time", _SchedulerClock())
+    monkeypatch.setattr(redis, "Redis", FakeRedis)
+    monkeypatch.setattr(redis.asyncio, "BlockingConnectionPool", Pool)
+    monkeypatch.setattr(litellm, "default_redis_ttl", 3600)
+    cache: Final = RedisCache(host="scheduler-own-ttl")
+    scheduler: Final = Scheduler(redis_cache=cache)
+
+    try:
+        await scheduler.add_request(FlowItem(priority=0, request_id="dead-replica", model_name="own-ttl"))
+    finally:
+        await cache.disconnect()
+
+    queue_ttl: Final = FakeRedis(server=server).ttl(f"{SchedulerCacheKeys.queue.value}:own-ttl")
+    assert queue_ttl == SchedulerCacheKeys.default_in_memory_ttl.value
+
+
+@pytest.mark.asyncio
 async def test_wait_for_turn_during_cooldown_survives_the_queue_key_expiring():
     cache: Final = _ExpiringCache()
     scheduler: Final = Scheduler(redis_cache=cache)
