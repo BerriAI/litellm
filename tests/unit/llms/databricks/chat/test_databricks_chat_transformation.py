@@ -3216,6 +3216,58 @@ def test_databricks_claude_drops_the_openai_tool_search_tool_under_drop_params(m
     ]
 
 
+@pytest.mark.parametrize(
+    "tool, tool_type",
+    [
+        ({"type": "computer_toolset_20260801"}, "computer_toolset_20260801"),
+        (
+            {"type": "computer_20250124", "name": "computer", "display_width_px": 1280, "display_height_px": 800},
+            "computer_20250124",
+        ),
+        ({"type": "namespace", "name": "ns", "tools": [{"type": "made_up_tool_v1"}]}, "made_up_tool_v1"),
+    ],
+    ids=["computer_toolset", "native_computer", "namespace_member"],
+)
+def test_databricks_claude_answers_400_naming_a_tool_it_cannot_send_or_drops_it_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, tool: dict[str, object], tool_type: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "databricks-claude-sonnet-5-5",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    lookup_tool: Final = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+    request: Final = {
+        "model": "databricks/databricks-claude-sonnet-5-5",
+        "api_base": DATABRICKS_API_BASE,
+        "api_key": DATABRICKS_API_KEY,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [tool, lookup_tool],
+        "num_retries": 0,
+    }
+
+    with pytest.raises(BadRequestError) as rejected:
+        litellm.completion(**request)
+
+    assert rejected.value.status_code == 400
+    assert f"`{tool_type}` tool type, since LiteLLM does not map it to a Claude tool" in str(rejected.value)
+    assert route.call_count == 0
+
+    litellm.completion(**request, drop_params=True)
+
+    sent_tools: Final = json.loads(route.calls.last.request.content)["tools"]
+    assert [sent_tool["function"]["name"] for sent_tool in sent_tools] == ["lookup"]
+
+
 @pytest.mark.parametrize("drop_params", [True, False])
 def test_databricks_chat_drops_beta_gated_thinking_fields_only_under_drop_params(
     drop_params: bool, monkeypatch: pytest.MonkeyPatch

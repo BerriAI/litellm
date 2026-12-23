@@ -1745,7 +1745,7 @@ def test_defer_loading_rejects_non_boolean_values():
         "defer_loading": "true",
     }
 
-    with pytest.raises(ValueError, match="defer_loading must be a boolean"):
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="defer_loading must be a boolean"):
         config.map_tool_helper(tool)
 
 
@@ -4175,6 +4175,84 @@ def test_tool_use_turn_waiting_on_a_server_call_keeps_its_thinking_and_both_call
     assert [block["tool_use_id"] for block in replayed[2]["content"]] == ["toolu_01Weather"]
 
 
+_STILL_CHECKING: Final = {"type": "text", "text": "Still checking."}
+
+
+@pytest.mark.parametrize("thinking_inline", [False, True], ids=["thinking_blocks", "inline_thinking"])
+@pytest.mark.parametrize("split_reply", [False, True], ids=["one_reply", "reply_split_in_two"])
+def test_new_user_message_after_a_turn_waiting_on_a_server_call_drops_the_server_call_it_never_ran(
+    thinking_inline: bool, split_reply: bool
+):
+    parsed: Final = _parsed_assistant_message(
+        [_FETCH_AND_WEATHER_THINKING, _CHECKING_BOTH, _FETCH_STILL_WAITING_ON_ITS_RESULT, _WEATHER_TOOL_USE], "tool_use"
+    ).model_dump()
+    message: Final = (
+        {**parsed, "thinking_blocks": None, "content": [_FETCH_AND_WEATHER_THINKING, _CHECKING_BOTH]}
+        if thinking_inline
+        else parsed
+    )
+
+    replayed: Final = _replayed(
+        {"role": "user", "content": "Fetch example.com, then tell me the weather in Paris"},
+        message,
+        *(({"role": "assistant", "content": _STILL_CHECKING["text"]},) if split_reply else ()),
+        {"role": "tool", "tool_call_id": "toolu_01Weather", "content": "18C"},
+        {"role": "user", "content": "Is that warm for December?"},
+    )
+
+    assert replayed[1]["content"] == [
+        _FETCH_AND_WEATHER_THINKING,
+        _CHECKING_BOTH,
+        _WEATHER_TOOL_USE,
+        *((_STILL_CHECKING,) if split_reply else ()),
+    ]
+    assert [block["type"] for block in replayed[2]["content"]] == ["tool_result", "text"]
+
+
+_BASH_STILL_WAITING_ON_ITS_RESULT: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_01LateBash",
+    "name": "bash_code_execution",
+    "input": {"command": "python3 -c 'print(2 + 2)'"},
+}
+_LATE_BASH_RESULT: Final = {
+    "type": "bash_code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01LateBash",
+    "content": {"type": "bash_code_execution_result", "stdout": "4\n", "stderr": "", "return_code": 0},
+}
+_LATE_FETCH_RESULT: Final = {
+    "type": "web_fetch_tool_result",
+    "tool_use_id": "srvtoolu_01Fetch",
+    "content": {"type": "web_fetch_result", "url": "https://example.com/", "content": {"type": "document"}},
+}
+
+
+@pytest.mark.parametrize(
+    ("server_call", "late_result"),
+    [
+        pytest.param(_BASH_STILL_WAITING_ON_ITS_RESULT, _LATE_BASH_RESULT, id="code_execution"),
+        pytest.param(_FETCH_STILL_WAITING_ON_ITS_RESULT, _LATE_FETCH_RESULT, id="web_fetch"),
+    ],
+)
+def test_server_result_claude_returned_a_response_late_is_replayed_in_that_later_turn(
+    server_call: Mapping[str, object], late_result: Mapping[str, object]
+):
+    waiting_turn: Final = _parsed_assistant_message([server_call, _WEATHER_TOOL_USE], "tool_use")
+    late_turn: Final = _parsed_assistant_message([late_result, _CHECKING_BOTH], "end_turn")
+
+    replayed: Final = _replayed(
+        {"role": "user", "content": "Run that, then tell me the weather in Paris"},
+        waiting_turn.model_dump(),
+        {"role": "tool", "tool_call_id": "toolu_01Weather", "content": "18C"},
+        late_turn.model_dump(),
+        {"role": "user", "content": "Is that warm for December?"},
+    )
+
+    assert [turn["role"] for turn in replayed] == ["user", "assistant", "user", "assistant", "user"]
+    assert sorted(replayed[1]["content"], key=lambda block: block["id"]) == [server_call, _WEATHER_TOOL_USE]
+    assert replayed[3]["content"] == [late_result, _CHECKING_BOTH]
+
+
 _PARIS_TEXT: Final = "Paris is the capital of France."
 _PARIS_ANSWER: Final[Mapping[str, str]] = {"type": "text", "text": _PARIS_TEXT}
 
@@ -5858,10 +5936,10 @@ def test_advisor_tool_map_tool_helper_with_optional_fields():
 
 
 def test_advisor_tool_map_tool_helper_missing_model():
-    """advisor_20260301 without model should raise ValueError."""
+    """advisor_20260301 without model should answer 400."""
     config = AnthropicConfig()
     tool = {"type": "advisor_20260301", "name": "advisor"}
-    with pytest.raises(ValueError, match="valid model"):
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="valid model"):
         config.map_tool_helper(tool)  # type: ignore
 
 
@@ -7840,6 +7918,32 @@ def test_eager_input_streaming_not_set_on_computer_use_tool():
 
     assert mapped_tool["type"] == "computer_20250124"
     assert "eager_input_streaming" not in mapped_tool
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        {"type": "web_search_20250305"},
+        {"type": "bash_20250124"},
+        {"type": "computer_20251124", "function": {"name": "computer"}},
+        {"type": "computer_20251124", "function": {"name": "computer", "parameters": {"display_width_px": 1024}}},
+    ],
+    ids=["web_search_without_name", "bash_without_name", "computer_without_parameters", "computer_without_height"],
+)
+def test_malformed_hosted_tool_answers_400(respx_mock: respx.MockRouter, tool: dict[str, object]) -> None:
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages")
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        litellm.completion(
+            model="anthropic/claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[tool],
+            api_key="mock_api_key",
+        )
+
+    assert rejected.value.status_code == 400
+    assert "Missing required parameter" in rejected.value.message
+    assert not route.called
 
 
 def _computer_tool_with_defer_loading_and_allowed_callers(tool_type: str) -> dict[str, object]:
@@ -10781,6 +10885,29 @@ def test_completion_forwards_caller_anthropic_beta_header_with_computer_tool(res
     ]
 
 
+def test_native_claude_computer_tool_reaches_anthropic_as_sent_with_its_beta_header(respx_mock: respx.MockRouter):
+    """computer_20251124 needs the computer-use-2025-11-24 beta (platform.claude.com computer-use-tool, read 2026-10-29)"""
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=_anthropic_message_body([{"type": "text", "text": "ok"}], "end_turn"))
+    )
+    computer_tool: Final = {
+        "type": "computer_20251124",
+        "name": "computer",
+        "display_width_px": 1280,
+        "display_height_px": 800,
+    }
+
+    litellm.completion(
+        model="anthropic/claude-sonnet-5",
+        api_key="mock_api_key",
+        messages=[{"role": "user", "content": "Take a screenshot"}],
+        tools=[computer_tool],
+    )
+
+    sent_request: Final = route.calls.last.request
+    assert json.loads(sent_request.content)["tools"] == [computer_tool]
+    sent_betas: Final = frozenset(beta.strip() for beta in sent_request.headers.get("anthropic-beta", "").split(","))
+    assert "computer-use-2025-11-24" in sent_betas
 # Tool-to-beta pairs from Anthropic's computer use docs; api.anthropic.com answered 400 to
 # computer_20251124 without computer-use-2025-11-24 and 200 with it on 2026-10-31
 @pytest.mark.usefixtures("local_beta_headers_config")
@@ -11578,6 +11705,281 @@ def test_transform_request_tool_config_point_without_tools_drops_the_key():
     assert "cache_control_injection_points" not in data
     assert "tools" not in data
     assert litellm_params["metadata"] == {}
+
+
+_WHITE_PIXEL_DATA_URL: Final = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+)
+
+
+def _toolset_member_reply(toolset_name: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json=_anthropic_message_body(
+            [{"type": "tool_use", "id": "toolu_shot", "name": "screenshot", "toolset_name": toolset_name, "input": {}}],
+            "tool_use",
+        ),
+    )
+
+
+def _replayed_tool_call(tool_call: object, carries_provider_fields: bool) -> dict[str, object]:
+    plain: Final = {
+        "id": tool_call.id,
+        "type": "function",
+        "function": {"name": tool_call.function.name, "arguments": tool_call.function.arguments},
+    }
+    if not carries_provider_fields:
+        return plain
+    return {**plain, "provider_specific_fields": tool_call.provider_specific_fields}
+
+
+@pytest.mark.parametrize("carries_provider_fields", [True, False], ids=["replayed_as_returned", "replayed_plain"])
+@pytest.mark.parametrize(
+    "toolset_type, toolset_name",
+    [("computer_toolset_20260801", "computer"), ("browser_toolset_20260801", "browser")],
+)
+def test_claude_toolset_agent_loop_runs_two_turns_on_chat_completions(
+    respx_mock: respx.MockRouter, toolset_type: str, toolset_name: str, carries_provider_fields: bool
+):
+    """Anthropic requires the replayed tool_use and its tool_result to carry the same toolset_name
+    (platform.claude.com computer-use-tool, read 2026-10-28)."""
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=_toolset_member_reply(toolset_name)
+    )
+    tools: Final = [{"type": toolset_type}]
+    user_turn: Final = {"role": "user", "content": "Take a screenshot first."}
+
+    first: Final = litellm.completion(
+        model="anthropic/claude-sonnet-5-5", api_key="mock_api_key", messages=[user_turn], tools=tools
+    )
+
+    first_request: Final = route.calls.last.request
+    assert json.loads(first_request.content)["tools"] == [{"type": toolset_type}]
+    assert "computer-use" not in first_request.headers.get("anthropic-beta", "")
+    tool_call: Final = first.choices[0].message.tool_calls[0]
+    assert (tool_call.function.name, tool_call.provider_specific_fields) == (
+        "screenshot",
+        {"toolset_name": toolset_name},
+    )
+
+    litellm.completion(
+        model="anthropic/claude-sonnet-5-5",
+        api_key="mock_api_key",
+        tools=tools,
+        messages=[
+            user_turn,
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [_replayed_tool_call(tool_call, carries_provider_fields)],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": [{"type": "image_url", "image_url": {"url": _WHITE_PIXEL_DATA_URL}}],
+            },
+        ],
+    )
+
+    replayed_messages: Final = json.loads(route.calls.last.request.content)["messages"]
+    tool_use: Final = replayed_messages[1]["content"][0]
+    tool_result: Final = replayed_messages[2]["content"][0]
+    replayed_toolset_name: Final = toolset_name if carries_provider_fields else None
+    assert tool_use == {
+        "type": "tool_use",
+        "id": "toolu_shot",
+        "name": "screenshot",
+        "input": {},
+        **({"toolset_name": replayed_toolset_name} if carries_provider_fields else {}),
+    }
+    assert (tool_result["type"], tool_result["tool_use_id"], tool_result.get("toolset_name")) == (
+        "tool_result",
+        "toolu_shot",
+        replayed_toolset_name,
+    )
+    assert tool_result["content"][0]["type"] == "image"
+
+
+def test_plain_tool_calls_beside_a_toolset_replay_without_a_toolset_name(respx_mock: respx.MockRouter):
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=_toolset_member_reply("computer")
+    )
+    lookup_tool: Final = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+
+    litellm.completion(
+        model="anthropic/claude-sonnet-5-5",
+        api_key="mock_api_key",
+        tools=[{"type": "computer_toolset_20260801"}, lookup_tool],
+        messages=[
+            {"role": "user", "content": "Look it up, then take a screenshot."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "toolu_lookup", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+                    {"id": "toolu_shot", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "toolu_lookup", "content": "found"},
+            {"role": "tool", "tool_call_id": "toolu_shot", "content": "done"},
+        ],
+    )
+
+    sent_messages: Final = json.loads(route.calls.last.request.content)["messages"]
+    toolset_name_by_block_id: Final = {
+        block.get("id", block.get("tool_use_id")): block.get("toolset_name")
+        for message in sent_messages[1:]
+        for block in message["content"]
+    }
+    assert toolset_name_by_block_id == {"toolu_lookup": None, "toolu_shot": None}
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        {"type": "code_interpreter", "container": {"type": "auto"}},
+        {"type": "file_search", "vector_store_ids": ["vs_1"]},
+        {"type": "image_generation"},
+        {"type": "web_search"},
+        {"type": "web_search_preview"},
+    ],
+    ids=lambda tool: tool["type"],
+)
+def test_tool_type_claude_cannot_express_answers_400_naming_it_or_drops_under_drop_params(
+    respx_mock: respx.MockRouter, tool: dict[str, object]
+):
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=_toolset_member_reply("computer")
+    )
+    lookup_tool: Final = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+    request: Final = {
+        "model": "anthropic/claude-sonnet-5-5",
+        "api_key": "mock_api_key",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [tool, lookup_tool],
+    }
+
+    with pytest.raises(litellm.exceptions.BadRequestError) as rejected:
+        litellm.completion(**request)
+
+    assert rejected.value.status_code == 400
+    assert f"`{tool['type']}` tool type, since LiteLLM does not map it to a Claude tool" in str(rejected.value)
+    assert "`litellm.drop_params=True`" in str(rejected.value)
+    assert route.call_count == 0
+
+    litellm.completion(**request, drop_params=True)
+
+    assert [sent_tool["name"] for sent_tool in json.loads(route.calls.last.request.content)["tools"]] == ["lookup"]
+
+
+@pytest.mark.parametrize(
+    "member",
+    [{"type": "made_up_tool_v1"}, {"type": "made_up_tool_v1", "name": "made_up"}],
+    ids=["nameless", "named"],
+)
+def test_namespace_member_claude_cannot_express_answers_400_naming_it_or_drops_under_drop_params(
+    respx_mock: respx.MockRouter, member: dict[str, object]
+):
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=_anthropic_message_body([{"type": "text", "text": "ok"}], "end_turn"))
+    )
+    lookup_member: Final = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+    request: Final = {
+        "model": "anthropic/claude-sonnet-5-5",
+        "api_key": "mock_api_key",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "namespace", "name": "ns", "tools": [member, lookup_member]}],
+    }
+
+    with pytest.raises(litellm.exceptions.BadRequestError) as rejected:
+        litellm.completion(**request)
+
+    assert rejected.value.status_code == 400
+    assert "`made_up_tool_v1` tool type, since LiteLLM does not map it to a Claude tool" in str(rejected.value)
+    assert route.call_count == 0
+
+    litellm.completion(**request, drop_params=True)
+
+    assert [sent_tool["name"] for sent_tool in json.loads(route.calls.last.request.content)["tools"]] == ["lookup"]
+
+
+@pytest.mark.parametrize("toolset_type", ["computer_toolset_20260801", "browser_toolset_20260801"])
+def test_toolset_inside_a_namespace_reaches_anthropic_as_sent(respx_mock: respx.MockRouter, toolset_type: str):
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=_anthropic_message_body([{"type": "text", "text": "ok"}], "end_turn"))
+    )
+    lookup_member: Final = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+
+    litellm.completion(
+        model="anthropic/claude-sonnet-5-5",
+        api_key="mock_api_key",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "namespace", "name": "ns", "tools": [{"type": toolset_type}, lookup_member]}],
+    )
+
+    sent_tools: Final = json.loads(route.calls.last.request.content)["tools"]
+    assert [sent_tool.get("name", sent_tool["type"]) for sent_tool in sent_tools] == [toolset_type, "lookup"]
+
+
+@pytest.mark.parametrize(
+    "tool, message",
+    [
+        (
+            {
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}},
+                "defer_loading": "yes",
+            },
+            "defer_loading must be a boolean",
+        ),
+        (
+            {
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}, "allowed_callers": "direct"},
+            },
+            "allowed_callers must be a list of strings",
+        ),
+        ({"type": "advisor_20260301"}, "Advisor tool must have a valid model"),
+    ],
+    ids=["defer_loading", "allowed_callers", "advisor_model"],
+)
+def test_malformed_tool_answers_400_without_calling_anthropic(
+    respx_mock: respx.MockRouter, tool: dict[str, object], message: str
+):
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=_anthropic_message_body([{"type": "text", "text": "ok"}], "end_turn"))
+    )
+
+    with pytest.raises(litellm.exceptions.BadRequestError, match=message) as rejected:
+        litellm.completion(
+            model="anthropic/claude-sonnet-5-5",
+            api_key="mock_api_key",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[tool],
+        )
+
+    assert rejected.value.status_code == 400
+    assert route.call_count == 0
+
+
+def test_anthropic_shaped_tool_without_a_type_reaches_anthropic_as_sent(respx_mock: respx.MockRouter):
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=_anthropic_message_body([{"type": "text", "text": "ok"}], "end_turn"))
+    )
+    lookup_tool: Final = {
+        "name": "lookup",
+        "description": "Look a word up.",
+        "input_schema": {"type": "object", "properties": {"word": {"type": "string"}}},
+    }
+
+    litellm.completion(
+        model="anthropic/claude-sonnet-5-5",
+        api_key="mock_api_key",
+        messages=[{"role": "user", "content": "Look up 'toolset'."}],
+        tools=[lookup_tool],
+    )
+
+    assert json.loads(route.calls.last.request.content)["tools"] == [lookup_tool]
 
 
 CLEAR_THINKING_EDIT: Final = {"type": "clear_thinking_20251015", "keep": "all"}

@@ -5293,6 +5293,11 @@ class TestEnsureOutputItemContentPartAdded:
         iterator._reasoning_output_index = None
         iterator._final_tool_events_queued = False
         iterator._custom_tool_names = set()
+        iterator._computer_use_requested = False
+        iterator._computer_call_ids = frozenset()
+        iterator._code_interpreter_calls_added = frozenset()
+        iterator._code_interpreter_calls_coded = frozenset()
+        iterator._code_interpreter_calls_completed = frozenset()
         iterator.responses_api_request = {}
         iterator._namespace_tool_names = LiteLLMCompletionResponsesConfig.namespace_tool_name_map(None)
         iterator._web_search_calls = {}
@@ -6133,9 +6138,15 @@ def test_anthropic_code_execution_is_never_a_client_function_call_on_responses()
         )
     )
 
-    assert [(item.type, getattr(item, "call_id", item.id)) for item in response.output if item.type != "message"] == [
-        ("code_interpreter_call", "srvtoolu_01Bash"),
-        ("function_call", "toolu_01Weather"),
+    assert [
+        (item.type, getattr(item, "call_id", item.id), item.status)
+        for item in response.output
+        if item.type != "message"
+    ] == [
+        ("code_interpreter_call", "srvtoolu_01Bash", "completed"),
+        ("code_interpreter_call", "srvtoolu_02Edit", "incomplete"),
+        ("code_interpreter_call", "srvtoolu_03Bash", "incomplete"),
+        ("function_call", "toolu_01Weather", "completed"),
     ]
 
 
@@ -8901,6 +8912,25 @@ async def test_bridge_partial_response_on_disconnect_bills_only_the_input_since_
     assert await _input_tokens_billed_on_disconnect(
         cast(ResponseInputParam, [*history_it_replaces, *since_compaction])
     ) == await _input_tokens_billed_on_disconnect(since_compaction)
+
+
+@pytest.mark.parametrize(
+    "hosted_tool",
+    [
+        {"type": "computer_use_preview", "display_width": 1024, "display_height": 768, "environment": "browser"},
+        {"type": "code_interpreter", "container": {"type": "auto"}},
+    ],
+    ids=["computer_use_preview", "code_interpreter"],
+)
+def test_hosted_tool_reaches_a_route_that_builds_no_anthropic_request_as_sent(hosted_tool: Mapping[str, object]) -> None:
+    result: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="gemini/gemini-3.8-flash",
+        input="Use the tool.",
+        responses_api_request={"tools": [hosted_tool]},
+        custom_llm_provider="gemini",
+    )
+
+    assert result["tools"] == [hosted_tool]
 
 
 def test_a_hosted_mcp_tool_sent_to_responses_on_bedrock_converse_answers_400(monkeypatch) -> None:

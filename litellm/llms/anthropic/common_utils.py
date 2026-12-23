@@ -10,7 +10,7 @@ import sys
 from collections.abc import Callable, Container, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from itertools import chain, filterfalse, takewhile
+from itertools import chain, filterfalse, product, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, TypeVar
 from urllib.parse import quote, urlparse
@@ -33,6 +33,7 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
     DROP_UNSUPPORTED_PARAMS_HINT,
 )
+from litellm.cost.row_configs import with_row_configs
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -74,6 +75,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
+    ANTHROPIC_CLIENT_TOOLSET_PREFIXES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA_HEADER,
     ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES_BETA_HEADER,
@@ -1113,10 +1115,16 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         """Returns the computer tool version if used, e.g. 'computer_20250124' or None"""
         if tools is None:
             return None
-        for tool in tools:
-            if "type" in tool and tool["type"].startswith("computer_"):
-                return tool["type"]
-        return None
+        return next(
+            (
+                tool["type"]
+                for tool in tools
+                if "type" in tool
+                and tool["type"].startswith("computer_")
+                and not tool["type"].startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES)
+            ),
+            None,
+        )
 
     def is_web_search_tool_used(self, tools: list[AllAnthropicToolsValues] | None) -> bool:
         """Returns True if web_search tool is used"""
@@ -1376,6 +1384,20 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         except Exception:
             pass
         return None
+
+    @staticmethod
+    def computer_use_tool_type(model: str) -> str | None:
+        from litellm.utils import get_bundled_model_cost_map
+
+        cost_maps: Final = (as_str_mapping(litellm.model_cost) or {}, get_bundled_model_cost_map())
+        rows: Final = (
+            as_str_mapping(cost_map.get(candidate))
+            for cost_map, candidate in product(cost_maps, AnthropicModelInfo._model_map_lookup_candidates(model))
+        )
+        tool_types: Final = (
+            with_row_configs(row).get("anthropic_computer_use_tool_type") for row in rows if row is not None
+        )
+        return next((tool_type for tool_type in tool_types if isinstance(tool_type, str)), None)
 
     @staticmethod
     def _get_exact_model_capability(model: str, key: str) -> bool | None:

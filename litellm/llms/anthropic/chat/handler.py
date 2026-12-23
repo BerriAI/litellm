@@ -61,10 +61,12 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallFunctionChunk,
 )
 from litellm.types.responses.main import (
+    CLAUDE_CODE_EXECUTION_RESULT_TYPES,
     HOSTED_WEB_TOOL_NAMES,
     OutputCodeInterpreterCall,
     build_code_interpreter_log_outputs,
     build_web_search_call,
+    claude_code_execution_code,
 )
 from litellm.types.utils import (
     Delta,
@@ -94,6 +96,7 @@ from .transformation import (
     STRICT_FORWARDED_TOOL_NAMES_PARAM,
     AnthropicConfig,
     JsonModeRequest,
+    openai_tool_call_chunk,
     with_extra_body_fields,
 )
 
@@ -1170,13 +1173,12 @@ class ModelResponseIterator:
         """
         results: Final[list[OutputCodeInterpreterCall]] = []
         for tr in self.tool_results:
-            if tr.get("type") != "bash_code_execution_tool_result":
+            if tr.get("type") not in CLAUDE_CODE_EXECUTION_RESULT_TYPES:
                 continue
             call_id = tr.get("tool_use_id", "")
             content = tr.get("content", {})
             log_outputs = build_code_interpreter_log_outputs(content)
-            tool_input = self._server_tool_inputs.get(call_id, {})
-            code = tool_input.get("command", "") if is_str_keyed_dict(tool_input) else ""
+            code = claude_code_execution_code(self._server_tool_inputs.get(call_id, {}))
             results.append(
                 OutputCodeInterpreterCall.model_validate(
                     {
@@ -1247,14 +1249,12 @@ class ModelResponseIterator:
                     # Using str(input) here would prepend '{}' causing invalid JSON accumulation.
                     if content_block_start["content_block"]["type"] == "tool_use":
                         self.tool_index += 1
-                        tool_use = ChatCompletionToolCallChunk(
-                            id=content_block_start["content_block"]["id"],
-                            type="function",
-                            function=ChatCompletionToolCallFunctionChunk(
-                                name=_stream_tool_name,
-                                arguments="",
-                            ),
+                        tool_use = openai_tool_call_chunk(
+                            tool_id=content_block_start["content_block"]["id"],
+                            name=_stream_tool_name,
+                            arguments="",
                             index=self.tool_index,
+                            content_block=content_block_start["content_block"],
                         )
                     # Track server tool use inputs for code_interpreter_results.
                     # The initial input in content_block_start is typically {}

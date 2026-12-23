@@ -1515,6 +1515,31 @@ async def test_handler_sends_the_compaction_beta_with_a_compacted_history(httpx_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("computer_tool_type", ("computer_20251124", "computer_20250124"))
+async def test_handler_sends_the_beta_inference_sends_for_a_native_computer_tool(
+    httpx_transport_clients, computer_tool_type: str
+) -> None:
+    inference_beta: Final = AnthropicModelInfo().get_computer_tool_beta_header(computer_tool_type)
+    with respx.mock:
+        route: Final = respx.post("https://gateway.example/v1/messages/count_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 1530})
+        )
+        result: Final = await AnthropicCountTokensHandler().handle_count_tokens_request(
+            model="claude-sonnet-4-6",
+            messages=[{"role": "user", "content": "Take a screenshot."}],
+            tools=[
+                {"type": computer_tool_type, "name": "computer", "display_width_px": 1024, "display_height_px": 768}
+            ],
+            auth_header={"x-api-key": "test-key"},
+            api_base="https://gateway.example",
+        )
+
+    assert result == {"input_tokens": 1530}
+    assert inference_beta is not None
+    assert inference_beta in route.calls.last.request.headers["anthropic-beta"].split(",")
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport_clients")
 @pytest.mark.parametrize(
     ("context_management", "forwarded", "sent_beta", "unsent_beta"),

@@ -54,6 +54,7 @@ attributes! {
     aliases: Vec<String>,
     /// What a Claude model does on every API that serves it.
     anthropic_chat_model_config: AnthropicChatModelCostMapConfig,
+    anthropic_computer_use_tool_type: ComputerToolVersion,
     /// What depends on the Anthropic API serving the model.
     anthropic_provider_config: AnthropicProviderCostMapConfig,
     audio_transcription_config: String,
@@ -315,6 +316,7 @@ provider_config! {
 chat_model_config! {
     /// A row's `anthropic_chat_model_config`. An absent key leaves that behavior to the row's flat field.
     AnthropicChatModelCostMapConfig {
+        computer_use_tool_type: ComputerToolVersion,
         supports_adaptive_thinking: bool,
         supports_between_tools_thinking: bool,
         supports_forced_tool_use: bool,
@@ -547,6 +549,27 @@ impl<'de> Deserialize<'de> for Dbu {
     }
 }
 
+/// A Claude computer tool version, written `computer_` and a YYYYMMDD date.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ComputerToolVersion(String);
+
+impl<'de> Deserialize<'de> for ComputerToolVersion {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let version = String::deserialize(deserializer)?;
+        let dated = version
+            .strip_prefix("computer_")
+            .is_some_and(|date| date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()));
+        if dated {
+            return Ok(Self(version));
+        }
+        Err(de::Error::invalid_value(
+            de::Unexpected::Str(&version),
+            &"a Claude computer tool version written computer_YYYYMMDD",
+        ))
+    }
+}
+
 /// A calendar date written YYYY-MM-DD.
 #[derive(
     Clone,
@@ -602,7 +625,7 @@ mod schema {
 
     use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 
-    use super::{Dbu, IsoDate};
+    use super::{ComputerToolVersion, Dbu, IsoDate};
 
     impl JsonSchema for IsoDate {
         fn inline_schema() -> bool {
@@ -617,6 +640,18 @@ mod schema {
                 "format": "date",
                 "pattern": r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$"
             })
+        }
+    }
+
+    impl JsonSchema for ComputerToolVersion {
+        fn inline_schema() -> bool {
+            true
+        }
+        fn schema_name() -> Cow<'static, str> {
+            "ComputerToolVersion".into()
+        }
+        fn json_schema(_: &mut SchemaGenerator) -> Schema {
+            json_schema!({"type": "string", "pattern": r"^computer_[0-9]{8}$"})
         }
     }
 
@@ -676,6 +711,10 @@ mod tests {
     #[case::gemini_max_image_size_unknown_tier("gemini_max_image_size", json!("16K"), false)]
     #[case::anthropic_chat_model_config("anthropic_chat_model_config", json!({"supports_adaptive_thinking": true, "thinking_always_on": false}), true)]
     #[case::anthropic_chat_model_config_empty("anthropic_chat_model_config", json!({}), true)]
+    #[case::anthropic_chat_model_config_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_20250124"}), true)]
+    #[case::anthropic_chat_model_config_later_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_20260801"}), true)]
+    #[case::anthropic_chat_model_config_computer_use_tool_type_not_text("anthropic_chat_model_config", json!({"computer_use_tool_type": 20250124}), false)]
+    #[case::anthropic_chat_model_config_misspelled_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_2025124"}), false)]
     #[case::anthropic_chat_model_config_provider_key("anthropic_chat_model_config", json!({"supports_mid_conversation_system": true}), false)]
     #[case::anthropic_chat_model_config_openai_key("anthropic_chat_model_config", json!({"reasoning_modes": ["pro"]}), false)]
     #[case::anthropic_chat_model_config_not_a_flag("anthropic_chat_model_config", json!({"supports_output_config": "yes"}), false)]
@@ -822,6 +861,12 @@ mod tests {
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]
     #[case::thinking_on_by_default_not_a_flag("thinking_on_by_default", json!("yes"), false)]
+    #[case::anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("computer_20251124"), true)]
+    #[case::later_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("computer_20260801"), true)]
+    #[case::anthropic_computer_use_tool_type_not_text("anthropic_computer_use_tool_type", json!(20250124), false)]
+    #[case::misspelled_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("computer_2025124"), false)]
+    #[case::empty_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!(""), false)]
+    #[case::other_tool_as_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("bash_20250124"), false)]
     #[case::reasoning_contexts("reasoning_contexts", json!(["reasoning", "non_reasoning"]), true)]
     #[case::reasoning_modes("reasoning_modes", json!(["none", "adaptive"]), true)]
     #[case::reasoning_context_not_a_list("reasoning_contexts", json!("reasoning"), false)]

@@ -21,6 +21,10 @@ from litellm.litellm_core_utils.model_param_helper import embeds_thought_signatu
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message, is_present_non_string
 from litellm.responses.additional_tools import HoistedAdditionalTools, hoist_additional_tools
 from litellm.responses.bridge_check import str_keyed_mapping
+from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
+    requests_openai_code_interpreter,
+    with_computer_calls_as_declared,
+)
 from litellm.responses.litellm_completion_transformation.client_tool_search import bridge_client_tool_search
 from litellm.responses.litellm_completion_transformation.compaction_items import holds_compaction_summary
 from litellm.responses.litellm_completion_transformation.compaction_trigger import (
@@ -315,7 +319,7 @@ class LiteLLMCompletionTransformationHandler:
             litellm_completion_response: Final[ModelResponse | litellm.CustomStreamWrapper] = litellm.completion(
                 **{
                     **request_kwargs,
-                    **litellm_completion_request,
+                    **with_computer_calls_as_declared(litellm_completion_request),
                     **with_caller_message_count(request_kwargs, responses_input_message_count(input)),
                     "_skip_responses_api_bridge": True,
                 },
@@ -406,6 +410,7 @@ class LiteLLMCompletionTransformationHandler:
                 stored_turns=stored_turns,
                 input_replaces_history=holds_compaction_summary(with_compaction_items_as_params(request_input)),
                 request_input=request_input,
+                reuses_claude_container=requests_openai_code_interpreter(responses_api_request.get("tools")),
             )
             if previous_response_id
             else {
@@ -416,7 +421,7 @@ class LiteLLMCompletionTransformationHandler:
 
         completion_kwargs: Final[Mapping[str, object]] = {
             **request_kwargs,
-            **completion_request,
+            **with_computer_calls_as_declared(completion_request),
             **with_caller_message_count(request_kwargs, caller_message_count),
             "_skip_responses_api_bridge": True,
         }

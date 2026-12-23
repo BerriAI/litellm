@@ -5,7 +5,14 @@ from itertools import filterfalse
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
-from pydantic import TypeAdapter
+from openai.types.responses import (
+    ResponseCodeInterpreterCallCodeDeltaEvent,
+    ResponseCodeInterpreterCallCodeDoneEvent,
+    ResponseCodeInterpreterCallCompletedEvent,
+    ResponseCodeInterpreterCallInProgressEvent,
+    ResponseCodeInterpreterCallInterpretingEvent,
+)
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -17,7 +24,7 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
-from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
     ChunkProcessor,
     _ThinkingChunk,  # pyright: ignore[reportPrivateUsage]  # the chunk shape get_combined_thinking_content reads
@@ -31,6 +38,13 @@ from litellm.llms.anthropic.common_utils import (
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, close_async_stream, first_output_arrived
 from litellm.main import stream_chunk_builder
+from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
+    claude_code_execution_step_code,
+    is_claude_code_execution_use,
+    is_computer_member_call,
+    openai_computer_call,
+    requests_openai_computer_use,
+)
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
 from litellm.responses.litellm_completion_transformation.custom_tools import (
@@ -54,12 +68,14 @@ from litellm.responses.litellm_completion_transformation.tool_search_results imp
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
+    code_interpreter_calls_in,
     echoed_reasoning,
     hosted_tool_results_of,
 )
 from litellm.responses.streaming_iterator import (
     SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
     ResponsesAPIStreamingIterator,
+    model_id_from_metadata,
     stamp_responses_usage_cost,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -96,15 +112,20 @@ from litellm.types.llms.openai import (
     WebSearchCallInProgressEvent,
     WebSearchCallSearchingEvent,
 )
-from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation, with_requested_web_search_action
-from litellm.types.utils import Delta as ChatCompletionDelta
+from litellm.types.responses.main import (
+    GenericResponseOutputItemContentAnnotation,
+    OutputCodeInterpreterCall,
+    with_requested_web_search_action,
+)
 from litellm.types.utils import (
+    ChatCompletionMessageToolCall,
     ModelResponse,
     ModelResponseStream,
     StreamingChoices,
     TextCompletionResponse,
     Usage,
 )
+from litellm.types.utils import Delta as ChatCompletionDelta
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
@@ -138,6 +159,12 @@ def _output_items_with_id(items: tuple[object, ...], item_type: str, item_id: st
 
 def _tool_call_objects(tool_calls: object) -> tuple[object, ...]:
     return tuple(tool_calls) if isinstance(tool_calls, list) else ()
+
+
+def _tool_call_function_name_and_arguments(tool_call: object) -> tuple[str, str]:
+    function: Final = message_field(tool_call, "function")
+    name: Final = str(message_field(function, "name") or "")
+    return name, serialize_tool_call_arguments(message_field(function, "arguments"))
 
 
 def _tool_call_id_of(tool_call: object) -> str:
@@ -305,6 +332,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
+        self._computer_use_requested: bool = requests_openai_computer_use(request_tools)
+        self._computer_call_ids: frozenset[str] = frozenset()
+        self._code_interpreter_calls_added: frozenset[str] = frozenset()
+        self._code_interpreter_calls_coded: frozenset[str] = frozenset()
+        self._code_interpreter_calls_completed: frozenset[str] = frozenset()
 
     def close(self) -> None:
         if self.async_stream_cleanup.has_callback:
@@ -333,6 +365,136 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return None
         self._tool_search_executions = MappingProxyType({**self._tool_search_executions, call_id: execution})
         return execution
+
+    def _is_computer_call(self, call_id: str, tool_call: object) -> bool:
+        if call_id in self._computer_call_ids:
+            return True
+        if not self._computer_use_requested or not is_computer_member_call(tool_call):
+            return False
+        self._computer_call_ids = self._computer_call_ids | {call_id}
+        return True
+
+    def _is_code_execution_call(self, call_id: str, fn_name: str) -> bool:
+        return call_id in self._code_interpreter_calls_added or is_claude_code_execution_use(call_id, fn_name)
+
+    def _streamed_code_interpreter_call(self, call: OutputCodeInterpreterCall) -> BaseLiteLLMOpenAIResponseObject:
+        item: Final = BaseLiteLLMOpenAIResponseObject(**call.model_dump())
+        ResponsesAPIRequestUtils.encode_container_id_on_output_item(
+            item=item,
+            custom_llm_provider=self.custom_llm_provider,
+            model_id=model_id_from_metadata(self.litellm_metadata),
+        )
+        return item
+
+    def _queue_tool_event(self, event: BaseModel) -> None:
+        self._pending_tool_events.append(BaseLiteLLMOpenAIResponseObject(**event.model_dump()))
+
+    def _queue_code_interpreter_call_added(self, call_id: str, output_index: int) -> None:
+        if call_id in self._code_interpreter_calls_added:
+            return
+        self._code_interpreter_calls_added = self._code_interpreter_calls_added | {call_id}
+        in_progress: Final = OutputCodeInterpreterCall(
+            type="code_interpreter_call", id=call_id, code="", container_id="", status="in_progress", outputs=None
+        )
+        self._queue_output_item_added(output_index, BaseLiteLLMOpenAIResponseObject(**in_progress.model_dump()))
+        self._queue_tool_event(
+            ResponseCodeInterpreterCallInProgressEvent(
+                type="response.code_interpreter_call.in_progress",
+                item_id=call_id,
+                output_index=output_index,
+                sequence_number=SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
+            )
+        )
+
+    def _queue_code_interpreter_call_code(self, call_id: str, output_index: int, code: str) -> None:
+        if call_id in self._code_interpreter_calls_coded:
+            return
+        self._code_interpreter_calls_coded = self._code_interpreter_calls_coded | {call_id}
+        self._queue_tool_event(
+            ResponseCodeInterpreterCallCodeDeltaEvent(
+                type="response.code_interpreter_call_code.delta",
+                item_id=call_id,
+                output_index=output_index,
+                sequence_number=SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
+                delta=code,
+            )
+        )
+        self._queue_tool_event(
+            ResponseCodeInterpreterCallCodeDoneEvent(
+                type="response.code_interpreter_call_code.done",
+                item_id=call_id,
+                output_index=output_index,
+                sequence_number=SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
+                code=code,
+            )
+        )
+        self._queue_tool_event(
+            ResponseCodeInterpreterCallInterpretingEvent(
+                type="response.code_interpreter_call.interpreting",
+                item_id=call_id,
+                output_index=output_index,
+                sequence_number=SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
+            )
+        )
+
+    def _queue_code_interpreter_call_completed(self, call_id: str, output_index: int) -> None:
+        if call_id in self._code_interpreter_calls_completed:
+            return
+        self._code_interpreter_calls_completed = self._code_interpreter_calls_completed | {call_id}
+        self._queue_tool_event(
+            ResponseCodeInterpreterCallCompletedEvent(
+                type="response.code_interpreter_call.completed",
+                item_id=call_id,
+                output_index=output_index,
+                sequence_number=SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
+            )
+        )
+
+    def _queue_streamed_code_interpreter_call(self, call_id: str, output_index: int, arguments: str) -> None:
+        self._queue_code_interpreter_call_added(call_id, output_index)
+        code: Final = claude_code_execution_step_code(arguments)
+        if code is not None:
+            self._queue_code_interpreter_call_code(call_id, output_index, code)
+
+    def _queue_code_interpreter_results(self) -> None:
+        if self._code_interpreter_calls_added <= self._code_interpreter_calls_completed:
+            return
+        results: Final = self._accumulated_provider_specific_fields.get("code_interpreter_results")
+        for call in code_interpreter_calls_in(results):
+            if call.id not in self._code_interpreter_calls_added:
+                continue
+            output_index = self._get_or_assign_tool_output_index(call.id)
+            self._queue_code_interpreter_call_added(call.id, output_index)
+            self._queue_code_interpreter_call_code(call.id, output_index, call.code or "")
+            self._queue_code_interpreter_call_completed(call.id, output_index)
+
+    def _queue_code_interpreter_call_done(self, output_index: int, call: OutputCodeInterpreterCall) -> None:
+        self._queue_code_interpreter_call_added(call.id, output_index)
+        self._queue_code_interpreter_call_code(call.id, output_index, call.code or "")
+        if call.status == "completed":
+            self._queue_code_interpreter_call_completed(call.id, output_index)
+        self._pending_tool_events.append(
+            OutputItemDoneEvent(
+                type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+                output_index=output_index,
+                item=self._streamed_code_interpreter_call(call),
+            )
+        )
+
+    def _queued_computer_call_events(self, call_id: str, output_index: int, member: str, arguments: str) -> bool:
+        in_progress: Final = openai_computer_call(call_id, member, arguments, "in_progress")
+        completed: Final = openai_computer_call(call_id, member, arguments, "completed")
+        if in_progress is None or completed is None:
+            return False
+        self._queue_output_item_added(output_index, BaseLiteLLMOpenAIResponseObject(**in_progress.model_dump()))
+        self._pending_tool_events.append(
+            OutputItemDoneEvent(
+                type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+                output_index=output_index,
+                item=BaseLiteLLMOpenAIResponseObject(**completed.model_dump()),
+            )
+        )
+        return True
 
     def _next_output_item_added(self, output_index: int, item: BaseLiteLLMOpenAIResponseObject) -> OutputItemAddedEvent:
         return OutputItemAddedEvent(
@@ -403,17 +565,24 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             )
         )
 
-    def _queue_streamed_tool_search_calls(self, chunk: ModelResponseStream) -> None:
+    def _queue_streamed_server_tool_calls(self, chunk: ModelResponseStream) -> None:
         if not chunk.choices:
             return
         for call in anthropic_server_tool_calls(chunk.choices[0].delta):
-            if (execution := self._tool_search_execution(call.id, call.function.name or "")) is None:
-                continue
-            if call.id not in self._tool_output_index_by_call_id:
-                self._queue_held_annotations()
-            self._queue_tool_search_call_done(
-                call.id, self._get_or_assign_tool_output_index(call.id), call.function.arguments, execution
-            )
+            self._queue_streamed_server_tool_call(call)
+
+    def _queue_streamed_server_tool_call(self, call: ChatCompletionMessageToolCall) -> None:
+        fn_name: Final = call.function.name or ""
+        execution: Final = self._tool_search_execution(call.id, fn_name)
+        if execution is None and not self._is_code_execution_call(call.id, fn_name):
+            return
+        if call.id not in self._tool_output_index_by_call_id:
+            self._queue_held_annotations()
+        output_index: Final = self._get_or_assign_tool_output_index(call.id)
+        if execution is None:
+            self._queue_streamed_code_interpreter_call(call.id, output_index, call.function.arguments)
+            return
+        self._queue_tool_search_call_done(call.id, output_index, call.function.arguments, execution)
 
     def _get_or_assign_tool_output_index(self, call_id: str) -> int:
         existing: Final = self._tool_output_index_by_call_id.get(call_id)
@@ -590,25 +759,16 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         Note: Some providers (like Bedrock) send tool call arguments in one large chunk.
         We split these into smaller deltas to match OpenAI's token-by-token streaming behavior.
         """
-        if not isinstance(tool_calls, list):
-            return
-
-        for tc in tool_calls:
+        for tc in parts_of(tool_calls):
             call_id = self._tool_call_id(tc)
             if not call_id:
                 continue
             if call_id in self._web_search_calls:
                 continue
 
-            fn = tc.get("function") if isinstance(tc, dict) else getattr(tc, "function", None)
-            fn_name = ""
-            fn_args_delta = ""
-            if isinstance(fn, dict):
-                fn_name = str(fn.get("name") or "")
-                fn_args_delta = serialize_tool_call_arguments(fn.get("arguments"))
-            else:
-                fn_name = str(getattr(fn, "name", "") or "")
-                fn_args_delta = serialize_tool_call_arguments(getattr(fn, "arguments", ""))
+            fn_name, fn_args_delta = _tool_call_function_name_and_arguments(tc)
+            if self._is_computer_call(call_id, tc):
+                continue
             if call_id not in self._tool_output_index_by_call_id:
                 self._queue_held_annotations()
             output_index = self._get_or_assign_tool_output_index(call_id)
@@ -647,7 +807,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if self._final_tool_events_queued:
             return
         self._final_tool_events_queued = True
+        self._queue_tool_calls_done(litellm_complete_object)
+        for call in LiteLLMCompletionResponsesConfig.late_code_interpreter_calls(litellm_complete_object):
+            self._queue_code_interpreter_call_done(self._get_or_assign_tool_output_index(call.id), call)
 
+    def _queue_tool_calls_done(self, litellm_complete_object: ModelResponse) -> None:
         try:
             message: Final = litellm_complete_object.choices[0].message
             server_tool_calls: Final = anthropic_server_tool_calls(message)
@@ -659,23 +823,17 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return
 
         server_tool_call_ids: Final = frozenset(tool_call.id for tool_call in server_tool_calls)
-
+        code_interpreter_calls: Final = LiteLLMCompletionResponsesConfig.code_interpreter_calls_by_id(
+            litellm_complete_object
+        )
         for tc in tool_calls:
-            call_id_raw = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+            call_id_raw = message_field(tc, "id")
             if not call_id_raw:
                 continue
             call_id = str(call_id_raw)
             output_index = self._get_or_assign_tool_output_index(call_id)
 
-            fn = tc.get("function") if isinstance(tc, dict) else getattr(tc, "function", None)
-            fn_name = ""
-            fn_args = ""
-            if isinstance(fn, dict):
-                fn_name = str(fn.get("name") or "")
-                fn_args = serialize_tool_call_arguments(fn.get("arguments"))
-            else:
-                fn_name = str(getattr(fn, "name", "") or "")
-                fn_args = serialize_tool_call_arguments(getattr(fn, "arguments", ""))
+            fn_name, fn_args = _tool_call_function_name_and_arguments(tc)
             web_search_call = self._web_search_calls.get(call_id)
             if web_search_call is not None:
                 if call_id not in self._queued_web_search_call_ids:
@@ -684,6 +842,13 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 continue
             if (search_execution := self._tool_search_execution(call_id, fn_name)) is not None:
                 self._queue_tool_search_call_done(call_id, output_index, fn_args, search_execution)
+                continue
+            if self._is_computer_call(call_id, tc) and self._queued_computer_call_events(
+                call_id, output_index, fn_name, fn_args
+            ):
+                continue
+            if (code_interpreter_call := code_interpreter_calls.get(call_id)) is not None:
+                self._queue_code_interpreter_call_done(output_index, code_interpreter_call)
                 continue
             if call_id in server_tool_call_ids:
                 continue
@@ -1564,6 +1729,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                                 self._merge_provider_specific_fields(src)
                                 self._reserve_web_search_indexes(src)
                                 self._queue_arrived_tool_search_outputs()
+                        self._queue_code_interpreter_results()
                         self._queue_web_search_calls_opening_the_output(chunk)
                         self._ensure_output_item_for_chunk(chunk)
                         # Proceed to transformation
@@ -1630,6 +1796,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             self._merge_provider_specific_fields(src)
                             self._reserve_web_search_indexes(src)
                             self._queue_arrived_tool_search_outputs()
+                    self._queue_code_interpreter_results()
                     self._queue_web_search_calls_opening_the_output(chunk)
                     self._ensure_output_item_for_chunk(chunk)
                     # Always snapshot before returning any pending events so that
@@ -1654,7 +1821,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     def _queue_chunk_events(self, chunk: ModelResponseStream) -> None:
         self._hold_chunk_annotations(chunk)
-        self._queue_streamed_tool_search_calls(chunk)
+        self._queue_streamed_server_tool_calls(chunk)
         response_api_chunk: Final = self._transform_chat_completion_chunk_to_response_api_chunk(chunk)
         if response_api_chunk:
             self._pending_response_events.append(response_api_chunk)

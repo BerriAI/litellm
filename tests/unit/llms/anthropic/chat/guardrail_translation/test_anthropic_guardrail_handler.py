@@ -3990,6 +3990,18 @@ class TestToolsTheGuardrailLeftAloneReachTheProviderAsSent:
     async def test_unchanged_tools_are_not_rewritten(self, guardrail: CustomGuardrail) -> None:
         assert await self._tools_after(guardrail) == self._sent_tools_in_provider_order()
 
+    async def test_malformed_openai_tool_the_guardrail_hands_back_answers_400(self) -> None:
+        malformed: Final = {
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}},
+            "defer_loading": "yes",
+        }
+
+        with pytest.raises(litellm.exceptions.BadRequestError, match="defer_loading must be a boolean") as rejected:
+            await self._tools_after(ToolsCopyingGuardrail(guardrail_name="test"), [malformed])
+
+        assert rejected.value.status_code == 400
+
     @pytest.mark.parametrize("in_place", [True, False], ids=["edited-in-place", "edited-on-a-copy"])
     async def test_only_the_tool_the_guardrail_changed_is_rewritten(self, in_place: bool) -> None:
         tools: Final = await self._tools_after(ToolDescriptionMaskingGuardrail(tool_name="Read", in_place=in_place))

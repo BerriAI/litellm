@@ -13,9 +13,10 @@ import inspect
 import json
 import pickle
 from collections import deque
-from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain, islice, repeat, takewhile
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
@@ -94,6 +95,10 @@ class _HasInput(Protocol):
 
 class _HasAction(Protocol):
     action: object
+
+
+class _HasActions(Protocol):
+    actions: object
 
 
 MESSAGE_REDACTION_ENABLE_HEADERS: Final = ("litellm-enable-message-redaction", "x-litellm-enable-message-redaction")
@@ -765,11 +770,52 @@ def _web_action_redactions(action: Mapping[str, object]) -> Mapping[str, object]
     }
 
 
-def _redacted_web_search_action(action: object) -> object:
+def _computer_action_redactions(action: Mapping[str, object]) -> Mapping[str, object]:
+    return {"text": REDACTED_BY_LITELLM} if action.get("text") is not None else {}
+
+
+def _redacted_action(action: object, redactions: Callable[[Mapping[str, object]], Mapping[str, object]]) -> object:
     if isinstance(action, BaseModel):
-        return action.model_copy(update=dict(_web_action_redactions(action.model_dump())))
+        return action.model_copy(update=dict(redactions(action.model_dump())))
     mapping: Final = _as_mapping(action)
-    return action if mapping is None else {**mapping, **_web_action_redactions(mapping)}
+    return action if mapping is None else {**mapping, **redactions(mapping)}
+
+
+def _redacted_web_search_action(action: object) -> object:
+    return _redacted_action(action, _web_action_redactions)
+
+
+def _redacted_computer_action(action: object) -> object:
+    return _redacted_action(action, _computer_action_redactions)
+
+
+def _redacted_computer_actions(actions: object) -> object:
+    if not isinstance(actions, list):
+        return actions
+    return [_redacted_computer_action(action) for action in _RESPONSE_ITEMS.validate_python(actions)]
+
+
+_ACTION_REDACTORS: Final[Mapping[str, Callable[[object], object]]] = MappingProxyType(
+    {"web_search_call": _redacted_web_search_action, "computer_call": _redacted_computer_action}
+)
+
+
+def _action_redactor(output_type: object) -> Callable[[object], object] | None:
+    return _ACTION_REDACTORS.get(output_type) if isinstance(output_type, str) else None
+
+
+def _redacted_action_field(item_mapping: Mapping[str, object]) -> Mapping[str, object]:
+    redacted: Final = _action_redactor(item_mapping.get("type"))
+    action: Final = item_mapping.get("action")
+    actions: Final = item_mapping.get("actions")
+    return {
+        **({} if redacted is None or action is None else {"action": redacted(action)}),
+        **(
+            {"actions": _redacted_computer_actions(actions)}
+            if item_mapping.get("type") == "computer_call" and actions is not None
+            else {}
+        ),
+    }
 
 
 def _redacted_web_search_call(item: object) -> object:
@@ -966,12 +1012,21 @@ def _redact_responses_api_output(output_items: Iterable[object]) -> None:
             output_item.arguments = REDACTED_BY_LITELLM
         if output_type == "custom_tool_call" and has_attributes(output_item, _HasInput, "input"):
             output_item.input = REDACTED_BY_LITELLM
+        if output_type == "code_interpreter_call":
+            _redact_field_when_present(output_item, "code")
+            _drop_field_when_present(output_item, "outputs")
         if (
-            output_type == "web_search_call"
+            (redacted_action := _action_redactor(output_type)) is not None
             and has_attributes(output_item, _HasAction, "action")
             and output_item.action is not None
         ):
-            output_item.action = _redacted_web_search_action(output_item.action)
+            output_item.action = redacted_action(output_item.action)
+        if (
+            output_type == "computer_call"
+            and has_attributes(output_item, _HasActions, "actions")
+            and output_item.actions is not None
+        ):
+            output_item.actions = _redacted_computer_actions(output_item.actions)
 
 
 _RESPONSE_ITEMS: Final = TypeAdapter(tuple[object, ...])
@@ -1043,11 +1098,17 @@ def _redacted_responses_api_output_item(item: object, redacted_str: str) -> obje
             if item_mapping.get("type") == "image_generation_call" and item_mapping.get("result") is not None
             else {}
         ),
-        **(
-            {"action": _redacted_web_search_action(item_mapping["action"])}
-            if item_mapping.get("type") == "web_search_call" and item_mapping.get("action") is not None
-            else {}
-        ),
+        **_redacted_code_interpreter_fields(item_mapping, redacted_str),
+        **_redacted_action_field(item_mapping),
+    }
+
+
+def _redacted_code_interpreter_fields(item_mapping: Mapping[str, object], redacted_str: str) -> Mapping[str, object]:
+    if item_mapping.get("type") != "code_interpreter_call":
+        return {}
+    return {
+        **({"code": redacted_str} if item_mapping.get("code") is not None else {}),
+        **({"outputs": None} if item_mapping.get("outputs") is not None else {}),
     }
 
 
@@ -1492,9 +1553,22 @@ def perform_redaction(
             if typed_result.reasoning is not None:
                 typed_result.reasoning = None
             return typed_result.model_copy(
-                update={"instructions": REDACTED_BY_LITELLM}
-                if redact_streaming_responses and typed_result.instructions is not None
-                else {}
+                update={
+                    **(
+                        {"instructions": REDACTED_BY_LITELLM}
+                        if redact_streaming_responses and typed_result.instructions is not None
+                        else {}
+                    ),
+                    **(
+                        {
+                            "output": _redact_responses_api_output_dict(
+                                _RESPONSE_ITEMS.validate_python(output), REDACTED_BY_LITELLM
+                            )
+                        }
+                        if isinstance(output, list)
+                        else {}
+                    ),
+                }
             )
         elif isinstance(_result, litellm.EmbeddingResponse):
             if hasattr(_result, "data") and _result.data is not None:

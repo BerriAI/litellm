@@ -79,6 +79,7 @@ from litellm.types.utils import (
 from ...anthropic.chat.transformation import (
     REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT,
     AnthropicConfig,
+    tools_databricks_claude_can_express,
     tools_without_unsupported_tool_search,
 )
 from ...openai.chat.gpt_transformation import names_claude
@@ -709,12 +710,16 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         # if claude, convert to anthropic tool and then to databricks tool
         anthropic_tools, _ = self._map_tools(
             tools=list(
-                tools_without_unsupported_tool_search(
-                    tools=_TOOLS_ADAPTER.validate_python(tools),
+                tools_databricks_claude_can_express(
+                    tools=tools_without_unsupported_tool_search(
+                        tools=_TOOLS_ADAPTER.validate_python(tools),
+                        model=model,
+                        route="databricks",
+                        drop_params=drop_params,
+                        remedy="",
+                    ),
                     model=model,
-                    route="databricks",
                     drop_params=drop_params,
-                    remedy="",
                 )
             )
         )  # unclear how mcp tool calling on databricks works

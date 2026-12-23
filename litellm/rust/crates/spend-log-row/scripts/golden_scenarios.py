@@ -83,6 +83,21 @@ _RESPONSES_RESPONSE: Final = {
         {"type": "image_generation_call", "id": "ig_1", "status": "completed", "result": "base64-image"},
         {"type": "image_generation_call", "id": "ig_2", "status": "in_progress", "result": None},
         {"type": "web_search_call", "action": {"type": "search", "query": "q", "queries": ["a"], "pattern": None}},
+        {
+            "type": "code_interpreter_call",
+            "id": "ci_1",
+            "code": "print(secret)",
+            "container_id": "cntr_1",
+            "outputs": [{"type": "logs", "logs": "secret"}],
+        },
+        {"type": "code_interpreter_call", "id": "ci_2", "code": None, "outputs": None},
+        {"type": "computer_call", "id": "cu_1", "action": {"type": "type", "text": "secret typed text"}},
+        {"type": "computer_call", "id": "cu_2", "action": {"type": "click", "button": "left", "x": 1, "y": 2}},
+        {
+            "type": "computer_call",
+            "id": "cu_3",
+            "actions": [{"type": "type", "text": "secret batched text"}, {"type": "keypress", "keys": ["ENTER"]}],
+        },
     ],
 }
 

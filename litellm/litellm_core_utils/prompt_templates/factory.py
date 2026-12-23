@@ -2122,6 +2122,7 @@ def _is_anthropic_document_data_uri(url: str) -> bool:
 def convert_to_anthropic_tool_result(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     force_base64: bool = False,
+    toolset_name: str | None = None,
     rename_tool_use_id: Callable[[str], str] = sanitize_anthropic_tool_use_id,
 ) -> AnthropicMessagesToolResultParam:
     """
@@ -2261,7 +2262,9 @@ def convert_to_anthropic_tool_result(
         raise Exception(f"Unable to parse anthropic tool result for message: {message}")
     if cache_control is not None:
         anthropic_tool_result["cache_control"] = cache_control
-    return anthropic_tool_result
+    if toolset_name is None:
+        return anthropic_tool_result
+    return {**anthropic_tool_result, "toolset_name": toolset_name}
 
 
 def convert_function_to_anthropic_tool_invoke(
@@ -2367,6 +2370,42 @@ def server_tool_answers_replaced_by_their_result(messages: Sequence[object]) -> 
     )
 
 
+def _toolset_name_the_tool_call_carries(tool_call: object) -> str | None:
+    match message_field(tool_call, "provider_specific_fields"):
+        case {"toolset_name": str() as toolset_name}:
+            return toolset_name
+        case _:
+            return None
+
+
+def _tool_call_id_and_toolset_name(tool_call: object) -> tuple[str, str] | None:
+    match message_field(tool_call, "id"), _toolset_name_the_tool_call_carries(tool_call):
+        case str() as tool_call_id, str() as toolset_name:
+            return tool_call_id, toolset_name
+        case _:
+            return None
+
+
+def toolset_names_by_tool_call_id(messages: Sequence[object]) -> Mapping[str, str]:
+    assistant_tool_calls: Final = itertools.chain.from_iterable(
+        parts_of(message_field(message, "tool_calls"))
+        for message in messages
+        if message_field(message, "role") == "assistant"
+    )
+    return MappingProxyType(
+        dict(
+            pair
+            for tool_call in assistant_tool_calls
+            if (pair := _tool_call_id_and_toolset_name(tool_call)) is not None
+        )
+    )
+
+
+def _toolset_name_answered(tool_message: object, toolset_names: Mapping[str, str]) -> str | None:
+    tool_call_id: Final = message_field(tool_message, "tool_call_id")
+    return toolset_names.get(tool_call_id) if isinstance(tool_call_id, str) else None
+
+
 def tool_call_ids_answered_by_client(
     messages: Sequence[object], supports_mid_conversation_system: bool = True
 ) -> frozenset[str]:
@@ -2406,6 +2445,16 @@ class _SuffixMatcher(Protocol):
     def endswith(self, suffix: str, /) -> bool: ...
 
 
+def _anthropic_tool_use(
+    tool_id: str, name: str, tool_input: object, toolset_name: str | None
+) -> AnthropicMessagesToolUseParam:
+    if toolset_name is None:
+        return AnthropicMessagesToolUseParam(type="tool_use", id=tool_id, name=name, input=tool_input)
+    return AnthropicMessagesToolUseParam(
+        type="tool_use", id=tool_id, name=name, input=tool_input, toolset_name=toolset_name
+    )
+
+
 def _is_server_tool_result(block: Mapping[str, object]) -> bool:
     block_type: Final = block.get("type")
     return isinstance(block_type, str) and block_type.endswith("_tool_result")
@@ -2442,18 +2491,36 @@ def _last_block_id_among(blocks: Sequence[Mapping[str, object]], ids: frozenset[
     return next(block_id for block in reversed(blocks) if (block_id := _block_id(block)) in ids)
 
 
+def _assistant_indexes_a_user_message_follows(messages: Sequence[AllMessageValues]) -> frozenset[int]:
+    runs: Final = tuple(
+        (is_assistant, tuple(indexes))
+        for is_assistant, indexes in itertools.groupby(
+            range(len(messages)), key=lambda index: message_field(messages[index], "role") == "assistant"
+        )
+    )
+    return frozenset(
+        itertools.chain.from_iterable(
+            indexes
+            for (is_assistant, indexes), (_, next_indexes) in itertools.pairwise(runs)
+            if is_assistant and any(message_field(messages[index], "role") == "user" for index in next_indexes)
+        )
+    )
+
+
 def _paused_turn_replay(
     tool_invokes: Sequence[_AnthropicToolInvokeItem],
     thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
     *,
     is_final_message: bool,
+    user_writes_next: bool,
 ) -> tuple[
     tuple[_AnthropicToolInvokeItem, ...],
     tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
 ]:
     unrun_ids: Final = _paused_server_tool_use_ids(tool_invokes)
     if not unrun_ids:
-        return tuple(tool_invokes), tuple(thinking_blocks)
+        left_unrun_ids: Final = _unrun_server_tool_use_ids(tool_invokes) if user_writes_next else frozenset()
+        return tuple(block for block in tool_invokes if _block_id(block) not in left_unrun_ids), tuple(thinking_blocks)
     dropped_ids: Final = (
         unrun_ids - frozenset((_last_block_id_among(tool_invokes, unrun_ids),)) if is_final_message else unrun_ids
     )
@@ -2468,9 +2535,12 @@ def _str_mappings_in(items: object) -> tuple[Mapping[str, object], ...]:
     return tuple(filter(None, map(as_str_mapping, validated)))
 
 
-def _web_search_results_of(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+def _server_tool_results_of(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     provider_specific_fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
-    return _str_mappings_in(provider_specific_fields.get("web_search_results"))
+    return (
+        *_str_mappings_in(provider_specific_fields.get("web_search_results")),
+        *_str_mappings_in(provider_specific_fields.get("tool_results")),
+    )
 
 
 def _results_of_earlier_server_tool_uses(
@@ -2628,6 +2698,7 @@ def convert_to_anthropic_tool_invoke(
     web_search_results: object = None,
     tool_results: object = None,
     answered_tool_ids: Container[str] = frozenset(),
+    toolset_names: Mapping[str, str] = MappingProxyType({}),
     server_tool_call_ids: Container[str] = frozenset(),
     split_tool_use_ids: Mapping[str, tuple[str, ...]] = _NO_SPLIT_TOOL_USE_IDS,
     rename_tool_use_id: Callable[[str], str] = sanitize_anthropic_tool_use_id,
@@ -2724,12 +2795,7 @@ def convert_to_anthropic_tool_invoke(
             )
         else:
             _tool_use_params = [
-                AnthropicMessagesToolUseParam(
-                    type="tool_use",
-                    id=rename_tool_use_id(tool_use_id),
-                    name=tool_name,
-                    input=tool_input,
-                )
+                _anthropic_tool_use(rename_tool_use_id(tool_use_id), tool_name, tool_input, toolset_names.get(tool_id))
                 for tool_use_id, tool_input in tool_inputs
             ]
 
@@ -3654,6 +3720,7 @@ def anthropic_messages_pt(
     messages = [_sanitize_empty_text_content(m) for m in messages]
     replaced_server_tool_answers: Final = server_tool_answers_replaced_by_their_result(messages)
     client_answered_tool_ids: Final = _tool_call_ids_in_tool_messages(messages) - replaced_server_tool_answers
+    toolset_names: Final = toolset_names_by_tool_call_id(messages)
     rename_tool_use_id: Final = sanitize_anthropic_tool_use_id if rewrites_tool_use_ids else _callers_tool_use_id
     split_tool_use_ids_by_message: Final = split_tool_use_ids_per_message(
         messages, concatenated_argument_object_count, rename_tool_use_id, "__concat_"
@@ -3682,6 +3749,7 @@ def anthropic_messages_pt(
     force_base64 = is_bedrock_invoke or is_vertex_ai
 
     tool_result_later_in_turn: Final = _tool_result_later_in_turn(messages, replaced_server_tool_answers)
+    assistant_indexes_a_user_message_follows: Final = _assistant_indexes_a_user_message_follows(messages)
     msg_i = 0
     while msg_i < len(messages):
         user_content: list[AnthropicMessagesUserMessageValues] = []
@@ -3793,7 +3861,10 @@ def anthropic_messages_pt(
             ) and message_field(user_message_types_block, "tool_call_id") not in replaced_server_tool_answers:
                 # OpenAI's tool message content will always be a string
                 _tool_result = convert_to_anthropic_tool_result(
-                    user_message_types_block, force_base64=force_base64, rename_tool_use_id=rename_tool_use_id
+                    user_message_types_block,
+                    force_base64=force_base64,
+                    toolset_name=_toolset_name_answered(user_message_types_block, toolset_names),
+                    rename_tool_use_id=rename_tool_use_id,
                 )
                 user_content.append(_tool_result)
                 user_content.extend(
@@ -3865,6 +3936,7 @@ def anthropic_messages_pt(
                     tool_results=_provider_specific_fields.get("tool_results"),
                     answered_tool_ids=client_answered_tool_ids,
                     server_tool_call_ids=_server_tool_call_ids(assistant_content_block),
+                    toolset_names=toolset_names,
                     split_tool_use_ids=split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i),
                     rename_tool_use_id=rename_tool_use_id,
                 )
@@ -3873,7 +3945,10 @@ def anthropic_messages_pt(
             )
             turn_paused = bool(_paused_server_tool_use_ids(tool_invoke_results))
             replayed_tool_invokes, replayed_thinking_blocks = _paused_turn_replay(
-                tool_invoke_results, thinking_blocks or (), is_final_message=msg_i == len(messages) - 1
+                tool_invoke_results,
+                thinking_blocks or (),
+                is_final_message=msg_i == len(messages) - 1,
+                user_writes_next=msg_i in assistant_indexes_a_user_message_follows,
             )
 
             if (
@@ -4066,7 +4141,7 @@ def anthropic_messages_pt(
         )
         late_server_tool_results = _results_of_earlier_server_tool_uses(
             unanswered_server_tool_use_ids - answered_in_turn,
-            tuple(itertools.chain.from_iterable(map(_web_search_results_of, messages[assistant_turn_start:msg_i]))),
+            tuple(itertools.chain.from_iterable(map(_server_tool_results_of, messages[assistant_turn_start:msg_i]))),
         )
         if assistant_content or late_server_tool_results:
             new_messages.append(

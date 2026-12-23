@@ -5379,3 +5379,40 @@ def test_process_anthropic_headers_prefers_the_anthropic_rate_limit_when_both_na
 
     assert processed["x-ratelimit-remaining-tokens"] == "11999000"
     assert processed["llm_provider-x-ratelimit-remaining-tokens"] == "49900"
+
+
+class TestComputerUseToolType:
+    @pytest.mark.parametrize(
+        "alias",
+        [
+            "claude-sonnet-4.6",
+            "claude-sonnet-4-6-20260219",
+            "us.anthropic.claude-sonnet-4-6",
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-6",
+            "vertex_ai/claude-sonnet-4-6",
+        ],
+    )
+    @pytest.mark.usefixtures("local_model_cost_map")
+    def test_an_alias_takes_the_computer_tool_version_of_its_base_row(self, alias: str) -> None:
+        from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+        base_tool_type: Final = AnthropicModelInfo.computer_use_tool_type("claude-sonnet-4-6")
+
+        assert base_tool_type is not None
+        assert AnthropicModelInfo.computer_use_tool_type(alias) == base_tool_type
+
+    @pytest.mark.usefixtures("local_model_cost_map")
+    def test_a_row_registered_at_runtime_names_its_own_computer_tool_version(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "team-claude",
+            {"litellm_provider": "anthropic", "anthropic_chat_model_config": {"computer_use_tool_type": "computer_20250124"}},
+        )
+        monkeypatch.setitem(litellm.model_cost, "team-claude-toolset", {"litellm_provider": "anthropic"})
+
+        assert AnthropicModelInfo.computer_use_tool_type("team-claude") == "computer_20250124"
+        assert AnthropicModelInfo.computer_use_tool_type("team-claude-toolset") is None

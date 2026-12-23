@@ -36,6 +36,11 @@ from litellm.litellm_core_utils.tool_fields import (
     with_tool_calls_named_as_declared,
 )
 from litellm.responses.additional_tools import with_additional_tools_hoisted
+from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
+    ClaudeHostedToolCall,
+    requests_openai_computer_use,
+    stored_claude_reply_to_replay,
+)
 from litellm.responses.litellm_completion_transformation.client_tool_search import (
     bridge_client_tool_search,
     bridged_client_tool_search_input,
@@ -747,6 +752,7 @@ class ResponsesSessionHandler:
         stored_turns: StoredTurns | None = None,
         empty_user_turn_text: str | None = None,
         keep_tool_references: bool = False,
+        replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall] = frozenset(),
     ) -> ChatCompletionSession:
         """
         Return the chat completion message history for a previous response id
@@ -794,6 +800,7 @@ class ResponsesSessionHandler:
             empty_user_turn_text,
             keep_tool_references,
             custom_tool_names=custom_names_by_turn[start.index : replayed_turns],
+            replayed_claude_tool_calls=replayed_claude_tool_calls,
         )
         history_before_replay: Final = ResponsesSessionHandler._history_of_turns(
             all_spend_logs[: start.index],
@@ -804,6 +811,7 @@ class ResponsesSessionHandler:
             empty_user_turn_text,
             keep_tool_references,
             custom_tool_names=custom_names_by_turn[: start.index],
+            replayed_claude_tool_calls=replayed_claude_tool_calls,
         )
         chat_completion_message_history: Final = (
             list(with_stored_calls_the_input_answers(replayed_history, history_before_replay))
@@ -880,6 +888,7 @@ class ResponsesSessionHandler:
         keep_tool_references: bool = False,
         *,
         custom_tool_names: Sequence[frozenset[str]],
+        replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall] = frozenset(),
     ) -> list["SessionMessage"]:
         return reduce(
             lambda history, turn: ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
@@ -892,6 +901,7 @@ class ResponsesSessionHandler:
                 tool_names=turn[2],
                 keep_tool_references=keep_tool_references,
                 custom_tool_names=turn[3],
+                replayed_claude_tool_calls=replayed_claude_tool_calls,
             ),
             zip(spend_logs, proxy_server_requests, sent_tool_names, custom_tool_names, strict=True),
             [],
@@ -915,6 +925,7 @@ class ResponsesSessionHandler:
         *,
         tool_names: SentToolNames = _NO_TOOL_NAMES,
         custom_tool_names: frozenset[str] | None = None,
+        replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall] = frozenset(),
     ):
         """
         Extend the chat completion message history with the spend log payload
@@ -952,6 +963,8 @@ class ResponsesSessionHandler:
             _custom_tool_names_declared_in(proxy_server_request_dict)
             if custom_tool_names is None
             else custom_tool_names,
+            replayed_claude_tool_calls,
+            requests_openai_computer_use((proxy_server_request_dict or {}).get("tools")),
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -964,6 +977,7 @@ class ResponsesSessionHandler:
                 replay_tool_search=True,
                 tool_names=tool_names,
                 keep_tool_references=keep_tool_references,
+                replayed_claude_tool_calls=replayed_claude_tool_calls,
             )
             input_before_blank_tail: Final = without_blank_user_tail(stored_input)
             inference_continues_the_blank_tail: Final = empty_user_turn_text == "" and len(
@@ -994,6 +1008,8 @@ class ResponsesSessionHandler:
         item_cache_control: bool,
         tool_call_provider_fields: bool,
         custom_tool_names: frozenset[str] = frozenset(),
+        replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall] = frozenset(),
+        computer_use_requested: bool = False,
     ) -> Sequence[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -1015,6 +1031,7 @@ class ResponsesSessionHandler:
                 only_since_compaction=True,
                 replay_tool_search=True,
                 tool_names=tool_names,
+                replayed_claude_tool_calls=replayed_claude_tool_calls,
             )
         if not isinstance(stored_response, dict) or not stored_response:
             return ()
@@ -1027,7 +1044,12 @@ class ResponsesSessionHandler:
         )
         for message in chat_completion_messages:
             _normalize_redacted_tool_call_arguments(message, custom_tool_names)
-        return chat_completion_messages
+        return tuple(
+            kept
+            for message in chat_completion_messages
+            if (kept := stored_claude_reply_to_replay(message, computer_use_requested, replayed_claude_tool_calls))
+            is not None
+        )
 
     @staticmethod
     async def get_proxy_server_request_from_spend_log(
