@@ -766,10 +766,26 @@ class LLMCachingHandler:
                     if per_input_entry and expanded_entry is None:
                         verbose_logger.debug("LiteLLM Cache: unusable per-input embedding entry, treating it as a miss")
                         return CachingHandlerResponse(cached_result=None)
+                    stored_response: Final = (
+                        _without_stored_entry_fields(cached_result) if expanded_entry is None else expanded_entry
+                    )
+                    provider_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
+                        model=model or "",
+                        custom_llm_provider=kwargs.get("custom_llm_provider", None),
+                        api_base=kwargs.get("api_base", None),
+                        api_key=kwargs.get("api_key", None),
+                    )
+                    self._update_litellm_logging_obj_environment(
+                        logging_obj=logging_obj,
+                        model=f"{custom_llm_provider}/{provider_model}",
+                        kwargs=kwargs,
+                        cached_result=stored_response,
+                        is_async=False,
+                        custom_llm_provider=custom_llm_provider,
+                        entry_prompt_follows_key=_entry_prompt_follows_key(cached_result),
+                    )
                     converted_result: Final = self._convert_cached_result_to_model_response(
-                        cached_result=_without_stored_entry_fields(cached_result)
-                        if expanded_entry is None
-                        else expanded_entry,
+                        cached_result=stored_response,
                         call_type=call_type,
                         kwargs=kwargs,
                         logging_obj=logging_obj,
@@ -779,29 +795,8 @@ class LLMCachingHandler:
                         stored_model_prefix=_stored_model_prefix(cached_result),
                     )
 
-                    # LOG SUCCESS
                     cache_hit: Final = True
                     end_time: Final = datetime.datetime.now()
-                    (
-                        model,
-                        custom_llm_provider,
-                        dynamic_api_key,
-                        api_base,
-                    ) = litellm.get_llm_provider(
-                        model=model or "",
-                        custom_llm_provider=kwargs.get("custom_llm_provider", None),
-                        api_base=kwargs.get("api_base", None),
-                        api_key=kwargs.get("api_key", None),
-                    )
-                    self._update_litellm_logging_obj_environment(
-                        logging_obj=logging_obj,
-                        model=f"{custom_llm_provider}/{model}",
-                        kwargs=kwargs,
-                        cached_result=converted_result,
-                        is_async=False,
-                        custom_llm_provider=custom_llm_provider,
-                        entry_prompt_follows_key=_entry_prompt_follows_key(cached_result),
-                    )
 
                     if not is_internal_call.get() and not _should_defer_streaming_cache_hit_callbacks(
                         cached_result=converted_result

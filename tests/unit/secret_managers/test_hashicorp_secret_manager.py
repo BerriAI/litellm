@@ -32,6 +32,7 @@ PARITY_ENV_VARS: Final = (
     "HCP_VAULT_SECRET_NAMESPACE",
     "HCP_VAULT_MOUNT_NAME",
     "HCP_VAULT_PATH_PREFIX",
+    "HCP_VAULT_DATA_KEY",
     "HCP_VAULT_APPROLE_ROLE_ID",
     "HCP_VAULT_APPROLE_SECRET_ID",
     "HCP_VAULT_APPROLE_MOUNT_PATH",
@@ -47,7 +48,7 @@ def _build_manager(monkeypatch: pytest.MonkeyPatch, env: Mapping[str, str]) -> H
     monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", True)
     for name in NAMESPACE_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
-    for name in ("HCP_VAULT_CLIENT_CERT", "HCP_VAULT_CLIENT_KEY", "HCP_VAULT_CERT_ROLE"):
+    for name in ("HCP_VAULT_CLIENT_CERT", "HCP_VAULT_CLIENT_KEY", "HCP_VAULT_CERT_ROLE", "HCP_VAULT_DATA_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HCP_VAULT_ADDR", VAULT_ADDR)
     monkeypatch.delenv("HCP_VAULT_TOKEN", raising=False)
@@ -156,6 +157,41 @@ def test_sync_read_caches_per_data_key_for_the_same_secret_path(monkeypatch: pyt
     assert manager.sync_read_secret("DB_CREDS") == "sk-from-vault"
     assert manager.sync_read_secret("DB_CREDS", optional_params=password_params) == "pw-from-vault"
     assert manager.sync_read_secret("DB_CREDS") == "sk-from-vault"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_hcp_vault_data_key_names_the_field_read_and_written_unless_team_settings_override_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    manager: Final = _build_manager(monkeypatch, {"HCP_VAULT_DATA_KEY": " password "})
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    secret_url: Final = f"{VAULT_ADDR}/v1/secret/data/DB_CREDS"
+    respx.get(secret_url).respond(json=SECRET_RESPONSE)
+    write_route: Final = respx.post(secret_url).respond(json={"data": {"version": 1}})
+    fields: Final = SECRET_RESPONSE["data"]["data"]
+
+    assert manager.sync_read_secret("DB_CREDS") == fields["password"]
+    assert (
+        manager.sync_read_secret("DB_CREDS", optional_params={"secret_manager_settings": {"data": "key"}})
+        == fields["key"]
+    )
+    await manager.async_write_secret("DB_CREDS", "value-mock")
+    assert _JSON_OBJECT.validate_json(write_route.calls.last.request.content) == {"data": {"password": "value-mock"}}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_description_never_replaces_the_value_stored_under_that_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    manager: Final = _build_manager(monkeypatch, {"HCP_VAULT_DATA_KEY": "description"})
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    write_route: Final = respx.post(f"{VAULT_ADDR}/v1/secret/data/DB_CREDS").respond(json={"data": {"version": 1}})
+
+    await manager.async_write_secret("DB_CREDS", "value-mock", description="Rotated from OLD_CREDS")
+
+    assert _JSON_OBJECT.validate_json(write_route.calls.last.request.content) == {"data": {"description": "value-mock"}}
 
 
 @pytest.mark.asyncio

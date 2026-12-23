@@ -13166,12 +13166,23 @@ _BUSY_GUARDRAIL: Final = HTTPException(
 )
 
 
+_BUSY_PROXY_REJECTION: Final = ProxyException(
+    message="busy, retry later",
+    type="throttling_error",
+    param=None,
+    code=429,
+    headers=dict(_BUSY_GUARDRAIL.headers or {}),
+)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"])
 async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_after(
+    rejection: Exception,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     proxy_logging: Final = MagicMock()
-    proxy_logging.pre_call_hook = AsyncMock(side_effect=_BUSY_GUARDRAIL)
+    proxy_logging.pre_call_hook = AsyncMock(side_effect=rejection)
     proxy_logging.post_call_failure_hook = AsyncMock()
 
     async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
@@ -15465,6 +15476,54 @@ async def test_chat_completion_pass_through_endpoint_reads_a_body_only_json_can_
         "anthropic",
     )
     assert forwarded["messages"] == [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [b"[1, 2]", b'"hello"', b"42", b"null", b"(1, 2)"],
+    ids=["array", "string", "number", "null", "tuple"],
+)
+async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_is_not_an_object_as_a_client_error(
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+):
+    proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"parse_request_body_like_route": False})
+
+    with pytest.raises(ProxyException) as raised:
+        await chat_completion_pass_through_endpoint(
+            fastapi_response=Response(),
+            request=_request_with_body("application/json", body),
+            adapter_id="anthropic",
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+
+    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
+    assert raised.value.message == "Invalid JSON payload: expected an object"
+    proxy_logging.pre_call_hook.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [b"", b"   ", b"{not json"], ids=["empty", "blank", "malformed"])
+async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_does_not_parse_as_a_client_error(
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+):
+    proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"parse_request_body_like_route": False})
+
+    with pytest.raises(ProxyException) as raised:
+        await chat_completion_pass_through_endpoint(
+            fastapi_response=Response(),
+            request=_request_with_body("application/json", body),
+            adapter_id="anthropic",
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+
+    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
+    assert raised.value.message.startswith("Invalid JSON payload: ")
+    proxy_logging.pre_call_hook.assert_not_called()
 
 
 _ADAPTER_BODY_WITH_S3_IMAGE: Final = json.dumps(

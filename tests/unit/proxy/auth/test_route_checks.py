@@ -219,7 +219,7 @@ def test_user_banner_read_open_to_non_admin_roles(role):
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality-ok: denials raise
     user_obj = LiteLLM_UserTable(
         user_id="test_user",
         user_email="test@example.com",
@@ -246,7 +246,7 @@ def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> None:  # test-quality-ok: denials raise
     RouteChecks.non_proxy_admin_allowed_routes_check(
         user_obj=LiteLLM_UserTable(user_id="test_user", user_email="test@example.com", user_role=role),
         _user_role=role,
@@ -1082,6 +1082,10 @@ def test_virtual_key_llm_api_route_includes_passthrough_prefix(route):
         "/v1beta/models/gemini-2.0-flash:generateContent",
         "/v1beta/models/bedrock/claude-sonnet-3.7:generateContent",
         "/v1beta/models/gemini-1.5-pro:streamGenerateContent",
+        "/v1/models/gemini-2.5-flash:countTokens",
+        "/v1/models/gemini-2.0-flash:generateContent",
+        "/v1/models/bedrock/claude-sonnet-3.7:generateContent",
+        "/v1/models/gemini-1.5-pro:streamGenerateContent",
         "/models/gemini-2.5-flash:countTokens",
         "/models/gemini-2.0-flash:generateContent",
         "/models/bedrock/claude-sonnet-3.7:generateContent",
@@ -1242,6 +1246,55 @@ def test_virtual_key_allowed_routes_with_no_member_names_only_explicit():
 
     assert exc_info.value.status_code == 403
     assert "Virtual key is not allowed to call this route" in str(exc_info.value.detail)
+
+
+@pytest.mark.parametrize(
+    "allowed_route, route",
+    [
+        ("/v1/models", "/v1/models/gemini-text:generateContent"),
+        ("/v1/models/*", "/v1/models/gemini-text:streamGenerateContent"),
+        ("/v1/models*", "/v1/models/gemini-text:countTokens"),
+        ("/v1/model*", "/v1/models/gemini-text:generateContent"),
+        ("/v1/m*", "/v1/models/gemini-text:streamGenerateContent"),
+        ("/v1/models/gemini-text*", "/v1/models/gemini-text:generateContent"),
+        ("/v1/models*", "/v1/models/gemini-text:generateContent\n"),
+        ("/v1/models/*", "/v1/models/:generateContent"),
+        ("/v1/models", "/v1/models/:countTokens"),
+        ("internal_user_routes", "/v1/models/gemini-text:generateContent"),
+        ("internal_user_routes", "/v1/models/:streamGenerateContent"),
+    ],
+)
+def test_virtual_key_openai_models_grant_does_not_reach_gemini_v1_inference(allowed_route: str, route: str) -> None:
+    valid_token: Final = UserAPIKeyAuth(user_id="test_user", allowed_routes=[allowed_route])
+
+    with pytest.raises(HTTPException) as exc_info:
+        RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=valid_token)
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "allowed_route, route",
+    [
+        ("/v1/models", "/v1/models/gemini-text"),
+        ("/v1/models/*", "/v1/models/llama3:8b"),
+        ("/v1/model*", "/v1/models/gemini-text"),
+        ("/v1*", "/v1/models/gemini-text:generateContent"),
+        ("/v1/models/gemini-text:generateContent", "/v1/models/gemini-text:generateContent"),
+        ("/v1/*", "/v1/models/gemini-text:streamGenerateContent"),
+        ("/v1", "/v1/models/gemini-text:countTokens"),
+        ("google_routes", "/v1/models/gemini-text:generateContent"),
+        ("llm_api_routes", "/v1/models/gemini-text:countTokens"),
+        ("internal_user_routes", "/v1/models/llama3:8b"),
+        ("google_routes", "/v1/interactions"),
+        ("google_routes", "/v1/interactions/abc123"),
+        ("llm_api_routes", "/v1/interactions/abc123/cancel"),
+    ],
+)
+def test_virtual_key_grant_that_names_the_route_reaches_gemini_v1_routes(allowed_route: str, route: str) -> None:
+    valid_token: Final = UserAPIKeyAuth(user_id="test_user", allowed_routes=[allowed_route])
+
+    assert RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=valid_token) is True
 
 
 def test_anthropic_count_tokens_route_is_llm_api_route():
@@ -3156,6 +3209,31 @@ def test_route_in_additional_public_routes_wildcard_match():
         assert route_in_additonal_public_routes("/other/path") is False
 
 
+@pytest.mark.parametrize(
+    ("public_route", "route", "expected"),
+    [
+        ("/v1/models*", "/v1/models/gpt-4o", True),
+        ("/v1/models*", "/v1/models/gemini-text:generateContent", False),
+        ("/v1/models/*", "/v1/models/gemini-text:streamGenerateContent", False),
+        ("/v1/model*", "/v1/models/gpt-4o", True),
+        ("/v1/model*", "/v1/models/gemini-text:generateContent", False),
+        ("/v1/m*", "/v1/models/gemini-text:streamGenerateContent", False),
+        ("/v1*", "/v1/models/gemini-text:generateContent", True),
+        ("/v1/models/{model_id}", "/v1/models/gemini-text:countTokens", False),
+        ("/v1/models/gemini-text:generateContent", "/v1/models/gemini-text:generateContent", True),
+        ("/v1/*", "/v1/models/gemini-text:generateContent", True),
+    ],
+)
+def test_route_in_additional_public_routes_keeps_models_grants_off_gemini_v1(public_route, route, expected):
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": [public_route]}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert route_in_additonal_public_routes(route) is expected
+
+
 def test_route_in_additional_public_routes_exact_match():
     """
     Test that route_in_additonal_public_routes supports exact matches.
@@ -4805,7 +4883,7 @@ def test_auto_router_session_read_grant_rejects_other_methods_paths_and_scopes(
     assert error.value.status_code == 403
 
 
-@pytest.mark.parametrize("route", ["/key/generate", "/key/update"])
+@pytest.mark.parametrize("route", ["/key/generate", "/key/update", "/key/delete"])
 def test_team_service_account_key_allowed_key_management_routes(route):
     """A service account key (user_id=None, team_id set, metadata.service_account_id)
     can reach key-management routes; team scoping is enforced in the handlers."""
@@ -4829,9 +4907,9 @@ def test_team_service_account_key_allowed_key_management_routes(route):
     assert result is None
 
 
-@pytest.mark.parametrize("route", ["/team/new", "/spend/logs/ui", "/key/delete", "/key/regenerate"])
-def test_team_service_account_key_rejected_outside_generate_and_update(route):
-    """The service account carve-out covers only /key/generate and /key/update; other
+@pytest.mark.parametrize("route", ["/team/new", "/spend/logs/ui", "/key/regenerate"])
+def test_team_service_account_key_rejected_outside_generate_update_and_delete(route):
+    """The service account carve-out covers only /key/generate, /key/update, and /key/delete; other
     key-management routes lack team scoping for a userless caller and stay denied."""
     valid_token = UserAPIKeyAuth(
         api_key="sk",
@@ -5651,3 +5729,22 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         )
     except HTTPException as exc:
         pytest.fail(f"History visibility could not run: {exc.detail}")
+
+
+def test_internal_users_can_discover_plugins_for_add_model_but_viewers_cannot() -> None:
+    route: Final = "/model/provider_plugins"
+    request: Final = Request({"type": "http", "method": "GET", "path": route, "headers": []})
+
+    def discover(role: LitellmUserRoles) -> None:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=LiteLLM_UserTable(user_id="operator", user_role=role),
+            _user_role=role,
+            route=route,
+            request=request,
+            valid_token=UserAPIKeyAuth(user_id="operator", user_role=role),
+            request_data={},
+        )
+
+    discover(LitellmUserRoles.INTERNAL_USER)
+    with pytest.raises(ProxyException, match="Only proxy admin"):
+        discover(LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)

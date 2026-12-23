@@ -33,6 +33,7 @@ import { cn } from "@/lib/cva.config";
 
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
@@ -57,6 +58,7 @@ import {
   Organization,
   requestErrorActivityCall,
   tagListCall,
+  type UserInfoV2Response,
   userDailyActivityUserPageCall,
 } from "@/components/networking";
 import AdvancedDatePicker from "@/components/shared/advanced_date_picker";
@@ -87,6 +89,10 @@ import ModelViewToggle, { ModelViewType } from "./ModelViewToggle";
 import TopKeyView, { type TopKeyItem } from "@/components/UsagePage/components/EntityUsage/TopKeyView";
 import { getGlobalTopKeys } from "./EntityUsage/entityUsageAggregations";
 import { AriaUsageTrigger } from "@/components/liteadmin/LiteAdmin";
+import {
+  usePromptCacheAlertsEnabled,
+  useSpendReconciliationEnabled,
+} from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures";
 import ProviderCostReconciliation from "./ProviderCostReconciliation/ProviderCostReconciliation";
 import { allowedUsageOptions, UsageViewSelect } from "./UsageViewSelect/UsageViewSelect";
 import UserRecordLink from "./UserRecordLink";
@@ -127,6 +133,14 @@ import { computePromptCachingAnalytics } from "./promptCaching/promptCachingData
 
 const GATEWAY_ENDPOINT_COLORS = ["#2b3fd6", "#ef4444"];
 
+const ownSpendBudget = (
+  user: Pick<UserInfoV2Response, "effective_max_budget" | "max_budget" | "budget_limits">,
+): number | null | undefined => {
+  const maxBudget = user.effective_max_budget ?? user.max_budget ?? null;
+  if (maxBudget === null && (user.budget_limits?.length ?? 0) > 0) return undefined;
+  return maxBudget;
+};
+
 interface UsagePageProps {
   teams: Team[];
   organizations: Organization[];
@@ -162,6 +176,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
 
   const [fetchedTags, setFetchedTags] = useState<FetchedForRange<EntityList[]> | null>(null);
   const { data: agentsResponse } = useAgents();
+  const { data: currentUser } = useCurrentUser();
   const isAdmin = hasProxyWideSpendView(userRole);
   const controlPlane = useControlPlane();
   const canViewErrors = isAdmin && !controlPlane;
@@ -179,7 +194,16 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   const [isCloudZeroModalOpen, setIsCloudZeroModalOpen] = useState(false);
   const [isGlobalExportModalOpen, setIsGlobalExportModalOpen] = useState(false);
   const selectedUsageView = usageViewFromParams(urlParams);
-  const selectedTab = usageTabFromParams(urlParams, isAdmin, canViewErrors);
+  const spendReconciliationEnabled = useSpendReconciliationEnabled();
+  const promptCacheAlertsEnabled = usePromptCacheAlertsEnabled();
+  const disabledTabs = useMemo(
+    () => [
+      ...(spendReconciliationEnabled ? [] : (["reconciliation"] as const)),
+      ...(promptCacheAlertsEnabled ? [] : (["prompt-caching"] as const)),
+    ],
+    [spendReconciliationEnabled, promptCacheAlertsEnabled],
+  );
+  const selectedTab = usageTabFromParams(urlParams, isAdmin, canViewErrors, disabledTabs);
   const usageView = allowedViews.includes(selectedUsageView) ? selectedUsageView : DEFAULT_USAGE_VIEW;
 
   const selectedClient = CLIENT_USAGE_VIEWS.includes(usageView) ? urlParams.client : null;
@@ -461,14 +485,17 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
         disabled: !canViewErrors,
         tooltip: controlPlane ? t("controlPlane.actionUnavailable") : undefined,
       };
-      items.push(errorsTab, {
-        value: "reconciliation",
-        label: t("usage.pageView.tabs.providerCostReconciliation"),
-        beta: true,
-      });
+      items.push(errorsTab);
+      if (spendReconciliationEnabled) {
+        items.push({
+          value: "reconciliation",
+          label: t("usage.pageView.tabs.providerCostReconciliation"),
+          beta: true,
+        });
+      }
     }
     return items;
-  }, [t, isAdmin, canViewErrors, controlPlane]);
+  }, [t, isAdmin, canViewErrors, controlPlane, spendReconciliationEnabled]);
   const activeOverflowTab = overflowTabs.find((tab) => tab.value === selectedTab) ?? null;
 
   const fetchTopApiKeys = useCallback(
@@ -608,19 +635,21 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         <TabsTrigger value="models" className="flex-none px-3">
                           {t("usage.pageView.tabs.modelActivity")}
                         </TabsTrigger>
-                        <TabsTrigger value="prompt-caching" className="flex-none px-3">
-                          <span className="inline-flex items-center gap-1.5">
-                            <span>{t("usage.pageView.tabs.promptCaching")}</span>
-                            {!loading && promptCachingAnalytics.flaggedRows.length > 0 && (
-                              <Badge variant="destructive" className="h-4 px-1.5 text-[10px]">
-                                {t("usage.pageView.promptCaching.lowBadge", {
-                                  count: promptCachingAnalytics.flaggedRows.length,
-                                })}
-                              </Badge>
-                            )}
-                            <BetaBadge />
-                          </span>
-                        </TabsTrigger>
+                        {promptCacheAlertsEnabled && (
+                          <TabsTrigger value="prompt-caching" className="flex-none px-3">
+                            <span className="inline-flex items-center gap-1.5">
+                              <span>{t("usage.pageView.tabs.promptCaching")}</span>
+                              {!loading && promptCachingAnalytics.flaggedRows.length > 0 && (
+                                <Badge variant="destructive" className="h-4 px-1.5 text-[10px]">
+                                  {t("usage.pageView.promptCaching.lowBadge", {
+                                    count: promptCachingAnalytics.flaggedRows.length,
+                                  })}
+                                </Badge>
+                              )}
+                              <BetaBadge />
+                            </span>
+                          </TabsTrigger>
+                        )}
                         <TabsTrigger value="keys" className="flex-none px-3">
                           {t("usage.pageView.tabs.keyActivity")}
                         </TabsTrigger>
@@ -686,12 +715,17 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       totals={totals}
                       loading={loading}
                       requestCountsPending={requestCountsPending}
+                      ownBudget={
+                        currentUser && effectiveUserId !== null && effectiveUserId === userID
+                          ? ownSpendBudget(currentUser)
+                          : undefined
+                      }
                       onOpenModels={openModels}
                       onOpenKeys={openKeys}
                       onOpenUsers={openUsers}
                       onOpenErrors={canViewErrors && effectiveUserId === null ? openErrors : undefined}
                       promptCachingAlert={
-                        !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
+                        promptCacheAlertsEnabled && !loading && promptCachingAnalytics.flaggedRows.length > 0 ? (
                           <div
                             role="alert"
                             className="flex flex-col gap-2 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between sm:gap-3 dark:border-warning/40 dark:bg-warning/15"
@@ -922,7 +956,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       />
                     </TabsContent>
                   )}
-                  {isAdmin && (
+                  {isAdmin && spendReconciliationEnabled && (
                     <TabsContent value="reconciliation">
                       <ProviderCostReconciliation />
                     </TabsContent>

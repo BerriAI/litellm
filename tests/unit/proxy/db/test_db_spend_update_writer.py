@@ -47,7 +47,7 @@ from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdate
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     build_window_spend_transaction,
 )
-from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
+from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_event import (
     SpendEvent,
@@ -628,7 +628,7 @@ class _RecordingDb:
         self._execute_raw = execute_raw
 
     async def execute_raw(self, query: str, *args: object) -> int:
-        if query == ROLLUP_LOCK_TIMEOUT_SQL:
+        if query == rollup_lock_timeout_sql():
             self.session_settings.append((query, args))
             return 0
         self.statements.append((query, args))
@@ -6290,7 +6290,7 @@ def _lock_timeout_error() -> PrismaDataError:
 @pytest.mark.asyncio
 async def test_daily_spend_upsert_runs_under_the_rollup_lock_timeout():
     """The bulk daily upsert opens its transaction by bounding how long it may wait on
-    rows another pod holds; the setting is transaction-local and bound as a parameter.
+    rows another pod holds; the setting is transaction-local.
     """
     prisma_client = _RecordingPrisma()
     daily_spend_transactions = {
@@ -6318,7 +6318,7 @@ async def test_daily_spend_upsert_runs_under_the_rollup_lock_timeout():
         entity_id_field="user_id",
     )
 
-    assert prisma_client.db.session_settings == [(ROLLUP_LOCK_TIMEOUT_SQL, (f"{SPEND_ROLLUP_LOCK_TIMEOUT_MS}ms",))]
+    assert prisma_client.db.session_settings == [(f"SET LOCAL lock_timeout = {SPEND_ROLLUP_LOCK_TIMEOUT_MS}", ())]
     assert len(prisma_client.db.statements) == 1
     assert daily_spend_transactions == {}
 

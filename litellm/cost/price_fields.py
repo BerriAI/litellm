@@ -7,3 +7,6 @@ Price: TypeAlias = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False
 
 Multiplier: TypeAlias = Annotated[float, Field(strict=True, ge=1, allow_inf_nan=False)]
 """A factor on a call's token costs, never below 1."""
+
+DiscountMultiplier: TypeAlias = Annotated[float, Field(strict=True, gt=0, le=1, allow_inf_nan=False)]
+"""A factor that lowers a call's token costs, above 0 and never above 1."""
