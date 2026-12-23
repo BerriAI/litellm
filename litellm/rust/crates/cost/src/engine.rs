@@ -448,6 +448,8 @@ mod parity {
     #[case::chat_openai_cached_prompt("chat", "openai_cached_prompt")]
     #[case::chat_openai_plain("chat", "openai_plain")]
     #[case::chat_azure_cached_prompt("chat", "azure_cached_prompt")]
+    #[case::chat_dashscope_cached_prompt("chat", "dashscope_cached_prompt")]
+    #[case::chat_dashscope_audio_bills_as_text("chat", "dashscope_audio_bills_as_text")]
     #[case::chat_deepseek_plain("chat", "deepseek_plain")]
     #[case::chat_deepseek_cached_prompt("chat", "deepseek_cached_prompt")]
     #[case::chat_tencent_cached_prompt("chat", "tencent_cached_prompt")]

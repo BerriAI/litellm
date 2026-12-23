@@ -38,6 +38,9 @@ pub(super) enum Rule {
     /// `chat/providers/openai.py`, and `_cost_map_row_cost` for a provider without a branch of its own: the generic
     /// token math with the call's data residency
     GenericWithResidency,
+    /// `chat/providers/dashscope.py`: every prompt token that is not a cache read or write bills as text, and
+    /// every completion token that is not reasoning bills as output text
+    Dashscope,
     /// `chat/providers/xai.py` token math: the completion details are dropped, so reasoning and every output
     /// modality bill at the output text price
     Xai,
@@ -123,6 +126,15 @@ impl Rule {
                 Ok(Self::Generic)
             }
             Provider::Other(name)
+                if !web_search
+                    && matches!(
+                        name.as_str(),
+                        "dashscope" | "qwencloud" | "qwen_ai_platform"
+                    ) =>
+            {
+                Ok(Self::Dashscope)
+            }
+            Provider::Other(name)
                 if name == "xai" && !web_search && query.header.reported.is_none() =>
             {
                 Ok(Self::Xai)
@@ -134,6 +146,24 @@ impl Rule {
     /// The usage the provider's calculator hands to the generic token math
     pub(super) fn billed(self, usage: &TokenUsage) -> TokenUsage {
         match self {
+            Self::Dashscope => TokenUsage {
+                input: Modalities {
+                    text: usage.prompt_tokens.saturating_sub(
+                        usage.cache_read.text
+                            + usage.cache_read.audio
+                            + usage.cache_read.image
+                            + usage.cache_write.default
+                            + usage.cache_write.one_hour
+                            + usage.cache_write.twelve_hours,
+                    ),
+                    ..Modalities::default()
+                },
+                output: Modalities {
+                    text: usage.output.total(),
+                    ..Modalities::default()
+                },
+                ..usage.clone()
+            },
             Self::Xai => TokenUsage {
                 output: Modalities {
                     text: usage.completion_total(),
@@ -187,7 +217,11 @@ impl Rule {
                 inference_geo: geo,
                 ..base
             }),
-            Self::Bedrock { geo: false } | Self::AzureAi | Self::Generic | Self::Xai => Some(base),
+            Self::Bedrock { geo: false }
+            | Self::AzureAi
+            | Self::Generic
+            | Self::Dashscope
+            | Self::Xai => Some(base),
             Self::GenericWithResidency => Some(CallContext {
                 residency: basis.residency(),
                 fedramp_endpoint: basis.fedramp(),
@@ -212,7 +246,9 @@ impl Rule {
                 .map(|rate| rate.unit_price)
         };
         match self {
-            Self::Generic | Self::GenericWithResidency | Self::Xai => Err(Kind::Tokens),
+            Self::Generic | Self::GenericWithResidency | Self::Dashscope | Self::Xai => {
+                Err(Kind::Tokens)
+            }
             Self::Bedrock { .. } => {
                 let size = used.context.unwrap_or(SearchContextSize::Medium);
                 Ok(rate(size).map_or(Usd::ZERO, |rate| rate * Quantity::Count(used.requests)))
@@ -400,6 +436,9 @@ mod tests {
     #[case::amazon_nova("amazon_nova", TokenUsage::default(), Ok(Rule::Generic))]
     #[case::databricks("databricks", TokenUsage::default(), Ok(Rule::Generic))]
     #[case::web_search_is_priced_elsewhere("deepseek", search(1, None), Err(Kind::Tokens))]
+    #[case::dashscope("dashscope", TokenUsage::default(), Ok(Rule::Dashscope))]
+    #[case::qwencloud("qwencloud", TokenUsage::default(), Ok(Rule::Dashscope))]
+    #[case::qwen_ai_platform("qwen_ai_platform", TokenUsage::default(), Ok(Rule::Dashscope))]
     #[case::xai("xai", TokenUsage::default(), Ok(Rule::Xai))]
     #[case::xai_web_search_is_priced_elsewhere("xai", search(1, None), Err(Kind::Tokens))]
     #[case::openai("openai", TokenUsage::default(), Ok(Rule::GenericWithResidency))]
