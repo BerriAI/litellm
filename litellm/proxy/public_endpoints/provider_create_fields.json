@@ -4941,5 +4941,33 @@
       }
     ],
     "default_model_placeholder": "vispark/vision-medium"
+  },
+  {
+    "provider": "BULLMODEL",
+    "provider_display_name": "BullModel",
+    "litellm_provider": "bullmodel",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.bullmodel.com/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "bullmodel/claude-sonnet-4.6"
   }
 ]
