@@ -888,6 +888,18 @@ def test_health_check_params_lose_to_the_audio_speech_voice_knob():
             id="deployment-voice-skipped-for-bare-model-outside-wildcard",
         ),
         pytest.param(
+            {"health_check_params": {"custom_llm_provider": "openai"}},
+            {"voice": "Puck"},
+            "alloy",
+            id="deployment-voice-skipped-for-params-provider",
+        ),
+        pytest.param(
+            {"health_check_params": {"custom_llm_provider": "dashscope"}},
+            {"custom_llm_provider": "dashscope", "voice": "Puck"},
+            "Puck",
+            id="same-params-provider-keeps-deployment-voice",
+        ),
+        pytest.param(
             {"health_check_model": "openai/gpt-4o-mini-tts"},
             {"model": "dashscope/*", "voice": "Puck"},
             "alloy",

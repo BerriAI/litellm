@@ -974,6 +974,14 @@ def _deployment_serves_health_check_model(deployment_model: str | None, probe_pa
     return any(re.match(pattern, route) is not None for route in _health_check_model_routes(model, probe_params))
 
 
+def _deployment_voice_fits_probe(
+    deployment_model: str | None, deployment_provider: object, probe_params: Mapping[str, object]
+) -> bool:
+    return probe_params.get("custom_llm_provider") == deployment_provider and _deployment_serves_health_check_model(
+        deployment_model, probe_params
+    )
+
+
 def update_litellm_params_for_health_check(
     model_info: dict, litellm_params: dict, deployment_model: str | None = None
 ) -> dict[str, object]:
@@ -991,7 +999,8 @@ def update_litellm_params_for_health_check(
       reject unknown fields with 400 "Unknown parameter: 'max_tokens'".
     - updates the `model` param with the `health_check_model` if it exists Doc: https://docs.litellm.ai/docs/proxy/health#wildcard-routes
     - sets the `voice` param for `audio_speech` mode to `health_check_voice`, else the `health_check_params` voice,
-      else the deployment's own `litellm_params` voice while `deployment_model` serves the probe's model, else "alloy"
+      else the deployment's own `litellm_params` voice while the probe keeps the deployment's `custom_llm_provider`
+      and `deployment_model` serves the probe's model, else "alloy"
       Doc: https://docs.litellm.ai/docs/proxy/health#text-to-speech-models
     - for Bedrock models with region routing (bedrock/region/model), strips the litellm routing prefix but preserves the model ID, and pins `custom_llm_provider` to `bedrock` (only when the deployment hasn't already set one, so an explicit `bedrock_converse` survives) so the bare model id still resolves to the provider (e.g. cross-region ids like `us.cohere.embed-v4:0`)
     - asks OpenAI and Azure chat models that support audio output for `modalities` text + audio and a wav
@@ -1005,6 +1014,7 @@ def update_litellm_params_for_health_check(
     """
     incoming_model: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("model")
     deployment_voice: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("voice")
+    deployment_provider: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("custom_llm_provider")
     base_model_owner: Final = deployment_model or (incoming_model if isinstance(incoming_model, str) else None)
     mode: Final = resolve_health_check_mode(
         model_info,
@@ -1052,8 +1062,8 @@ def update_litellm_params_for_health_check(
             or health_check_params_voice
             or (
                 deployment_voice
-                if _deployment_serves_health_check_model(
-                    base_model_owner, _PROBE_PARAMS_ADAPTER.validate_python(litellm_params)
+                if _deployment_voice_fits_probe(
+                    base_model_owner, deployment_provider, _PROBE_PARAMS_ADAPTER.validate_python(litellm_params)
                 )
                 else None
             )
