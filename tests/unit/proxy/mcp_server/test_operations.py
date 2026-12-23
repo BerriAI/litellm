@@ -1394,6 +1394,44 @@ def _scoped_rig(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_logging_metadata", [False, True])
+async def test_tool_failure_hook_preserves_mcp_metadata(
+    monkeypatch: pytest.MonkeyPatch, with_logging_metadata: bool
+) -> None:
+    _scoped_rig(monkeypatch)
+    monkeypatch.setattr(operations, "execute_mcp_tool", AsyncMock(side_effect=HTTPException(status_code=404)))
+    failure_hook: Final = AsyncMock()
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", SimpleNamespace(post_call_failure_hook=failure_hook))
+    recorded_tool: Final = {"name": "resolved_tool", "arguments": {"q": 2}}
+    logging: Final = MagicMock(
+        model_call_details={"model": None, "mcp_tool_call_metadata": recorded_tool},
+        async_failure_handler=AsyncMock(),
+    )
+
+    with pytest.raises(HTTPException) as error:
+        await operations.call_mcp_tool(
+            name="memory_server-list_rules",
+            arguments={"q": 1},
+            user_api_key_auth=UserAPIKeyAuth(api_key="sk-test"),
+            raw_headers={"mcp-session-id": "test-session"},
+            litellm_logging_obj=logging if with_logging_metadata else None,
+        )
+
+    assert error.value.status_code == 404
+    failure_hook.assert_awaited_once()
+    request_data: Final = failure_hook.await_args.kwargs["request_data"]
+    assert request_data["call_type"] == "call_mcp_tool"
+    assert request_data["model"] == "MCP: memory_server-list_rules"
+    tool: Final = request_data["metadata"]["mcp_tool_call_metadata"]
+    if with_logging_metadata:
+        assert tool == recorded_tool
+    else:
+        assert tool["name"] == "list_rules"
+        assert tool["arguments"] == {"q": 1}
+        assert tool["mcp_session_id"] == "test-session"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["memory_server", "other_server"])
 async def test_bare_tool_name_on_a_single_server_scope_routes_to_that_server_cold(
     monkeypatch: pytest.MonkeyPatch, scope: str

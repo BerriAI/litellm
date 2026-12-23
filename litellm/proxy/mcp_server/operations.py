@@ -3457,6 +3457,39 @@ async def resolve_scoped_mcp_server(
     return _single_scoped_server(mcp_servers, allowed_mcp_servers)
 
 
+def _mcp_tool_failure_request_data(
+    name: str,
+    arguments: Mapping[str, object] | None,
+    raw_headers: Mapping[str, str] | None,
+    logging_obj: LiteLLMLoggingObj | None,
+    request_data: Mapping[str, object],
+) -> Mapping[str, object]:
+    details: Final[Mapping[str, object]] = logging_obj.model_call_details if logging_obj is not None else {}
+    model: Final = details.get("model") or f"MCP: {name}"
+    recorded_tool: Final = details.get("mcp_tool_call_metadata")
+    tool_name, server_name = split_server_prefix_from_name(name)
+    fallback_tool: Final = (
+        StandardLoggingMCPToolCall(
+            name=tool_name,
+            arguments=dict(arguments),
+            namespaced_tool_name=f"{server_name}/{tool_name}" if server_name else tool_name,
+            mcp_session_id=_mcp_session_id_from_headers(dict(raw_headers) if raw_headers is not None else None),
+        )
+        if recorded_tool is None and arguments is not None
+        else None
+    )
+    tool_metadata: Final = recorded_tool if recorded_tool is not None else fallback_tool
+
+    metadata: Final = request_data.get("metadata")
+    failure_data: Final = {**request_data, "call_type": CallTypes.call_mcp_tool.value, "model": model}
+    if tool_metadata is None:
+        return failure_data
+    existing_metadata: Final[Mapping[object, object]] = (
+        TypeAdapter(Mapping[object, object]).validate_python(metadata) if isinstance(metadata, dict) else {}
+    )
+    return {**failure_data, "metadata": {**existing_metadata, "mcp_tool_call_metadata": tool_metadata}}
+
+
 class _CallMcpToolOptions(TypedDict, total=False, extra_items=object):
     litellm_logging_obj: ReadOnly[LiteLLMLoggingObj | None]
 
@@ -3545,7 +3578,12 @@ async def call_mcp_tool(
             **kwargs,
         )
     except Exception as e:
-        await fire_mcp_tool_call_failure_logging(litellm_logging_obj, e, start_time, user_api_key_auth, kwargs)
+        failure_request_data: Final = _mcp_tool_failure_request_data(
+            name, arguments, raw_headers, litellm_logging_obj, kwargs
+        )
+        await fire_mcp_tool_call_failure_logging(
+            litellm_logging_obj, e, start_time, user_api_key_auth, failure_request_data
+        )
         raise
 
     if isinstance(response, InputRequiredResult):
