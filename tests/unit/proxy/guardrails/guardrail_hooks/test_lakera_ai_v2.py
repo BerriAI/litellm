@@ -2482,7 +2482,7 @@ async def test_call_v2_guard_returns_the_lakera_verdict_and_logs_it_without_the_
     ("lakera_status", "expected_status"),
     [
         *((status, 400) for status in (400, 401, 403, 404, 413, 422)),
-        *((status, status) for status in (429, 500, 503)),
+        *((status, status) for status in (408, 409, 429, 500, 503)),
     ],
 )
 async def test_lakera_error_response_names_the_guardrail_without_vendor_detail(

@@ -489,7 +489,7 @@ class LakeraAIGuardrail(CustomGuardrail):
             lakera_status: Final = e.response.status_code
             verbose_proxy_logger.error("Lakera AI v2 guard returned %s: %s", lakera_status, e.response.text)
             raise BaseLLMException(
-                status_code=lakera_status if lakera_status == 429 or lakera_status >= 500 else 400,
+                status_code=lakera_status if lakera_status in (408, 409, 429) or lakera_status >= 500 else 400,
                 message=f"Guardrail '{self.guardrail_name}' failed: Lakera returned an error",
             ) from None
         finally:
