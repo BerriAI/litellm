@@ -102,19 +102,14 @@ def _is_websocket_passthrough_row(kwargs: Mapping[str, object]) -> bool:
 def _slots_released(kwargs: Mapping[str, object]) -> int:
     """A websocket turn callback releases nothing; the socket's slot is released once at disconnect.
     A background usage settlement releases nothing either, since its request released its slot when it returned.
-    A row whose slot was released before it logged releases nothing again.
-    A semantic cache embedding releases nothing, since the request it runs inside holds the slot."""
+    A row whose slot was released before it logged releases nothing again."""
     if (
         kwargs.get("call_type") in _CONNECTION_SCOPED_CALL_TYPES
         or _is_websocket_passthrough_row(kwargs)
-        or _holds_no_slot(kwargs)
+        or _released_by_its_request(kwargs)
     ):
         return 0
     return 1
-
-
-def _holds_no_slot(kwargs: Mapping[str, object]) -> bool:
-    return _released_by_its_request(kwargs) or _is_semantic_cache_embedding(kwargs)
 
 
 def _is_semantic_cache_embedding(kwargs: Mapping[str, object]) -> bool:
@@ -132,7 +127,7 @@ def _released_by_its_request(kwargs: Mapping[str, object]) -> bool:
 
 
 def _request_count_for_an_uncounted_minute(kwargs: Mapping[str, object]) -> int:
-    return 0 if _holds_no_slot(kwargs) else 1
+    return 0 if _released_by_its_request(kwargs) else 1
 
 
 _RateLimitScopeType: TypeAlias = Literal["key", "model_per_key", "user", "customer", "team"]
@@ -633,6 +628,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             get_model_group_from_litellm_kwargs,
         )
 
+        if _is_semantic_cache_embedding(kwargs):  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+            return
         litellm_parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(kwargs=kwargs)
         try:
             self.print_verbose("INSIDE parallel request limiter ASYNC SUCCESS LOGGING")
@@ -837,6 +834,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_log_failure_event(self, kwargs, response_obj: object, start_time: object, end_time: object) -> None:
+        if _is_semantic_cache_embedding(kwargs):  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+            return
         try:
             self.print_verbose("Inside Max Parallel Request Failure Hook")
             litellm_parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(kwargs=kwargs)

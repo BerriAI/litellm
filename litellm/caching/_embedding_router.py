@@ -36,7 +36,15 @@ _PARENT_DEPLOYMENT_KEYS: Final = frozenset(
     {"model_group", "deployment", "model_info", "api_base", "deployment_model_name"}
 )
 _PARENT_GUARDRAIL_RESULT_KEYS: Final = frozenset({"standard_logging_guardrail_information", "applied_guardrails"})
-_PARENT_CALL_ONLY_KEYS: Final = _PARENT_CALL_RESERVATION_KEYS | _PARENT_DEPLOYMENT_KEYS | _PARENT_GUARDRAIL_RESULT_KEYS
+_PARENT_LOGGING_RECORD_ID_KEYS: Final = frozenset(
+    {"generation_id", "id", "run_id", "dotted_order", "span_id", "step_id", "gcs_log_id"}
+)
+_PARENT_CALL_ONLY_KEYS: Final = (
+    _PARENT_CALL_RESERVATION_KEYS
+    | _PARENT_DEPLOYMENT_KEYS
+    | _PARENT_GUARDRAIL_RESULT_KEYS
+    | _PARENT_LOGGING_RECORD_ID_KEYS
+)
 
 
 def resolve_embedding_router(
@@ -63,8 +71,8 @@ def _proxy_stamped_metadata(request_kwargs: Mapping[str, object]) -> Mapping[str
 
 
 def build_router_embedding_metadata(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    """The proxy-stamped request metadata minus the parent call's reservations, deployment and
-    guardrail results, flagged as a cache embedding.
+    """The proxy-stamped request metadata minus the parent call's reservations, deployment, guardrail
+    results and logging record ids, flagged as a cache embedding.
 
     ``/v1/messages`` and ``/v1/responses`` stamp ``litellm_metadata`` and leave ``metadata`` to the caller.
     """

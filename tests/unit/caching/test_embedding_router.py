@@ -237,6 +237,31 @@ async def test_build_metadata_leaves_the_parent_deployment_to_the_parent(path: s
     assert request_kwargs[stamped_bucket]["model_info"] == parent_deployment["model_info"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
+async def test_build_metadata_gives_the_embedding_its_own_logging_records_in_the_parent_trace(
+    path: str, body: Mapping[str, object]
+):
+    stamped_bucket = "metadata" if path == "/v1/chat/completions" else "litellm_metadata"
+    parent_record_ids = {
+        "generation_id": "parent-generation",
+        "id": "parent-run",
+        "run_id": "parent-run",
+        "dotted_order": "20261222T000000000000Zparent-run",
+        "span_id": "parent-span",
+        "step_id": "parent-step",
+        "gcs_log_id": "parent-log",
+    }
+    trace_ids = {"trace_id": "shared-trace", "existing_trace_id": "shared-trace", "parent_observation_id": "root"}
+    request_kwargs = await _proxied_request_kwargs(path, {**body, stamped_bucket: {**parent_record_ids, **trace_ids}})
+
+    md = build_router_embedding_metadata(request_kwargs)
+
+    _assert_charged_to_authenticated_key(md)
+    assert not md.keys() & parent_record_ids.keys()
+    assert {key: md[key] for key in trace_ids} == trace_ids
+    assert request_kwargs[stamped_bucket]["generation_id"] == "parent-generation"
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("path", "body"), HTTP_ROUTE_BODIES, ids=HTTP_ROUTE_IDS)
