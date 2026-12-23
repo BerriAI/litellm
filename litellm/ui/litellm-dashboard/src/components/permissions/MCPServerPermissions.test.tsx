@@ -175,6 +175,25 @@ describe("MCPServerPermissions", () => {
     expect(screen.getByText("0 tools (all denied)")).toBeInTheDocument();
   });
 
+  it("should not claim every tool is denied when an access group can still grant tools on the server", async () => {
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+      { server_id: mockServerId1, server_name: mockServerName1, alias: mockServerName1 },
+    ]);
+
+    render(
+      <MCPServerPermissions
+        mcpServers={[mockServerId1]}
+        mcpAccessGroups={["group-1"]}
+        mcpToolPermissions={{ [mockServerId1]: [] }}
+        accessToken={mockAccessToken}
+      />,
+    );
+
+    expect(await screen.findByText(/DW_MCP/)).toBeInTheDocument();
+    expect(screen.getByText("0 tools")).toBeInTheDocument();
+    expect(screen.queryByText("0 tools (all denied)")).not.toBeInTheDocument();
+  });
+
   it("should display access groups correctly", async () => {
     /**
      * Tests that access groups are displayed with the correct styling

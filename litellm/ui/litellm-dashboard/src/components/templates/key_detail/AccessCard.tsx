@@ -159,7 +159,11 @@ function McpGrantView({
       {servers.length > 0 ? (
         <BadgeRow>
           {servers.map((server) => (
-            <McpServerBadge key={server.identifier} server={server} />
+            <McpServerBadge
+              key={server.identifier}
+              server={server}
+              hasOtherToolGrants={toolsets.length > 0 || accessGroups.length > 0}
+            />
           ))}
         </BadgeRow>
       ) : null}
@@ -173,7 +177,7 @@ function McpGrantView({
   );
 }
 
-function McpServerBadge({ server }: { server: ResolvedMcpServer }) {
+function McpServerBadge({ server, hasOtherToolGrants }: { server: ResolvedMcpServer; hasOtherToolGrants: boolean }) {
   const { t } = useTranslation();
   if (server.allowedTools === undefined || mcpGrantsAllTools(server.allowedTools)) {
     return (
@@ -185,8 +189,10 @@ function McpServerBadge({ server }: { server: ResolvedMcpServer }) {
   const tools = server.allowedTools;
   if (tools.length === 0) {
     return (
-      <Badge variant="destructive" title={server.identifier}>
-        {t("keyDetail.overview.access.serverNoTools", { name: server.name })}
+      <Badge variant={hasOtherToolGrants ? "secondary" : "destructive"} title={server.identifier}>
+        {hasOtherToolGrants
+          ? t("keyDetail.overview.access.serverTools", { name: server.name, count: 0 })
+          : t("keyDetail.overview.access.serverNoTools", { name: server.name })}
       </Badge>
     );
   }

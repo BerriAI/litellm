@@ -136,6 +136,7 @@ export function MCPServerPermissions({
     ...mcpAccessGroups.map((group) => ({ type: "accessGroup", value: group, tooltip: "" })),
   ];
   const totalCount = mergedItems.length + mcpToolsets.length;
+  const hasOtherToolGrants = mcpToolsets.length > 0 || mcpAccessGroups.length > 0;
 
   return (
     <div className="space-y-3">
@@ -166,7 +167,7 @@ export function MCPServerPermissions({
           {mergedItems.map((item, index) => {
             const toolsForServer = item.type === "server" ? getToolPermissionsFor(item.value) : undefined;
             const hasToolRestrictions = toolsForServer && toolsForServer.length > 0;
-            const deniesAllTools = toolsForServer !== undefined && toolsForServer.length === 0;
+            const hasNoDirectTools = toolsForServer !== undefined && toolsForServer.length === 0;
             const isExpanded = expandedServers.has(item.value);
 
             return (
@@ -199,9 +200,15 @@ export function MCPServerPermissions({
                     )}
                   </div>
 
-                  {deniesAllTools && (
-                    <span className="text-xs font-medium text-destructive shrink-0 whitespace-nowrap">
-                      {t("permissions.mcpServerPermissions.noToolsAllowed")}
+                  {hasNoDirectTools && (
+                    <span
+                      className={`text-xs font-medium shrink-0 whitespace-nowrap ${
+                        hasOtherToolGrants ? "text-muted-foreground" : "text-destructive"
+                      }`}
+                    >
+                      {hasOtherToolGrants
+                        ? `0 ${t("permissions.mcpServerPermissions.tools", { count: 0 })}`
+                        : t("permissions.mcpServerPermissions.noToolsAllowed")}
                     </span>
                   )}
 
