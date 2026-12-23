@@ -602,66 +602,44 @@ def _scanned_system_text_block_indexes(system: object) -> tuple[int, ...]:
     )
 
 
-def _system_block_index_by_scanned_block(system: object, scanned: Sequence[ScannedText]) -> Mapping[int, int]:
+def _scanned_system_text_blocks(system: object) -> tuple[object, ...]:
     """
-    Where each scanned system text block sits in the system prompt right now.
+    The system text blocks a guardrail scans, as the request's own block objects.
 
-    Another guardrail running on the same request can leave a blanked block out
-    while this one awaits its result, so a block that moved is found again by
-    the text that was scanned.
+    Guardrails that overlap on one request each hold on to the blocks they
+    scanned, so a block another guardrail left out or rewrote in the meantime
+    never shifts a response onto its neighbour.
     """
-    current: Final = _scanned_system_text_block_indexes(system)
-    scanned_blocks: Final = tuple(
-        (item.target.block_idx, item.text) for item in scanned if isinstance(item.target, SystemBlockTextTarget)
-    )
-    if len(scanned_blocks) == len(current):
-        return {block_idx: current[block_idx] for block_idx, _ in scanned_blocks if block_idx < len(current)}
     blocks: Final = as_object_list(system) or ()
-    current_texts: Final = tuple(
-        (idx, mapping.get("text")) for idx in current if (mapping := as_str_mapping(blocks[idx])) is not None
-    )
-
-    def place(placed: tuple[Mapping[int, int], int], scanned_block: tuple[int, str]) -> tuple[Mapping[int, int], int]:
-        found, start = placed
-        block_idx, text = scanned_block
-        match: Final = next(
-            (pos for pos in range(start, len(current_texts)) if current_texts[pos][1] == text),
-            None,
-        )
-        return placed if match is None else ({**found, block_idx: current_texts[match][0]}, match + 1)
-
-    initial: Final[tuple[Mapping[int, int], int]] = ({}, 0)
-    return reduce(place, scanned_blocks, initial)[0]
+    return tuple(blocks[idx] for idx in _scanned_system_text_block_indexes(system))
 
 
-def _write_back_system_block(system: object, index_by_block: Mapping[int, int], block_idx: int, response: str) -> None:
-    blocks: Final = as_object_list(system)
-    index: Final = index_by_block.get(block_idx)
-    if blocks is None or index is None:
+def _write_back_system_block(scanned_blocks: Sequence[object], block_idx: int, response: str) -> None:
+    if block_idx >= len(scanned_blocks):
         return
-    block: Final = blocks[index]
+    block: Final = scanned_blocks[block_idx]
     if isinstance(block, dict):
         block["text"] = response
 
 
 def _system_blocks_a_guardrail_emptied(
-    scanned: Sequence[ScannedText], responses: Sequence[str], index_by_block: Mapping[int, int]
+    scanned: Sequence[ScannedText], responses: Sequence[str], scanned_blocks: Sequence[object]
 ) -> frozenset[int]:
     return frozenset(
-        index_by_block[item.target.block_idx]
+        id(scanned_blocks[item.target.block_idx])
         for item, response in zip(scanned, responses)
         if isinstance(item.target, SystemBlockTextTarget)
-        and item.target.block_idx in index_by_block
+        and item.target.block_idx < len(scanned_blocks)
         and item.text.strip()
         and not response.strip()
     )
 
 
-def _system_blocks_without(system: object, dropped_indexes: frozenset[int]) -> Sequence[object] | None:
+def _system_blocks_without(system: object, dropped_block_ids: frozenset[int]) -> Sequence[object] | None:
     blocks: Final = as_object_list(system)
     if blocks is None:
         return None
-    return [block for idx, block in enumerate(blocks) if idx not in dropped_indexes]
+    return [block for block in blocks if id(block) not in dropped_block_ids]
 
 
 def _claude_code_billing_header_only(system: object) -> str | Sequence[object] | None:
@@ -1314,6 +1292,9 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
 
         # Step 1: Extract all text content, images, and tool calls
+        scanned_system_blocks: Final = _scanned_system_text_blocks(
+            cast(Mapping[str, object], data).get("system")  # cast-ok: Anthropic request body
+        )
         top_level_system_scanned: Final = (
             ()
             if hoisted_system_message is None or scan_only_tool_results
@@ -1421,6 +1402,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                     data=data,
                     responses=guardrailed_texts,
                     scanned=scanned,
+                    scanned_system_blocks=scanned_system_blocks,
                 )
 
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)
@@ -1844,20 +1826,20 @@ class AnthropicMessagesHandler(BaseTranslation):
         data: dict[str, object],  # mutable-ok: API message payload
         responses: Sequence[str],
         scanned: tuple[ScannedText, ...],
+        scanned_system_blocks: Sequence[object],
     ) -> None:
         """
         Apply guardrail responses back to the top-level system prompt and the input messages.
         """
         raw_messages: Final = data.get("messages")
         messages: Final[Sequence[_WritableMessage]] = raw_messages if isinstance(raw_messages, list) else ()
-        system_block_indexes: Final = _system_block_index_by_scanned_block(data.get("system"), scanned)
         for item, guardrail_response in zip(scanned, responses):
             match item.target:
                 case SystemStringTarget():
                     if isinstance(system := data.get("system"), str):
                         data["system"] = _system_string_after_guardrail(system, guardrail_response)
                 case SystemBlockTextTarget(block_idx=block_idx):
-                    _write_back_system_block(data.get("system"), system_block_indexes, block_idx, guardrail_response)
+                    _write_back_system_block(scanned_system_blocks, block_idx, guardrail_response)
                 case (
                     MessageContentTarget()
                     | ContentBlockTextTarget()
@@ -1867,7 +1849,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                     _write_back_message_text(messages[message_target.msg_idx], message_target, guardrail_response)
                 case _:
                     assert_never(item.target)
-        emptied_system_blocks: Final = _system_blocks_a_guardrail_emptied(scanned, responses, system_block_indexes)
+        emptied_system_blocks: Final = _system_blocks_a_guardrail_emptied(scanned, responses, scanned_system_blocks)
         if emptied_system_blocks:
             remaining_system: Final = _system_blocks_without(data.get("system"), emptied_system_blocks)
             if remaining_system:
