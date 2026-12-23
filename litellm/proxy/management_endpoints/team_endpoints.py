@@ -7718,8 +7718,11 @@ async def _alias_metadata_of_every_team(
 async def _teams_named(
     prisma_client: PrismaClient, team_ids: Sequence[str] | None, *, tolerate_database_outage: bool
 ) -> Sequence["prisma_models.LiteLLM_TeamTable"]:
-    where_condition: Final[_TeamIdInFilter] = {"team_id": {"in": list(team_ids)}} if team_ids else {}
-    lookup: Final = _team_db(prisma_client).find_many(where=where_condition)
+    lookup: Final = (
+        find_many_in(_team_db(prisma_client), "team_id", team_ids)
+        if team_ids
+        else _team_db(prisma_client).find_many(where={})
+    )
     return await unless_database_fails(lookup, [], "its team aliases") if tolerate_database_outage else await lookup
 
 
