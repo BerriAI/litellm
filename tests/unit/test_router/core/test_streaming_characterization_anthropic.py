@@ -8,7 +8,6 @@ Scripted streams are async iterators of raw SSE byte frames (``streaming_helpers
 """
 
 import asyncio
-import inspect
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Final
 
@@ -813,48 +812,59 @@ async def test_streams_that_all_overflow_try_each_context_window_target_once(
     host.answer("openai/a", overflows("a"), overflows("a"))
     host.answer("openai/b", overflows("b"))
     host.answer("openai/c", overflows("c"))
-    core = make_core(
+    core: Final = make_core(
         model_list=[*GROUPS_AB, deployment("c", "c")], context_window_fallbacks=[{"a": chain}], num_retries=0
     )
-    frames = await collect_bytes(await open_stream(core))
+    frames: Final = await collect_bytes(await open_stream(core))
     assert frames == [MESSAGE_START, CONTEXT_WINDOW_FRAME]
     assert host.deployments_called() == called
 
 
-async def test_no_keepalive_ping_sends_the_failed_deployments_headers_while_its_fallback_opens(
-    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+async def test_a_stream_awaits_its_fallback_only_while_the_fallback_opens(
+    make_core: MakeCore, host: ScriptedHost
 ) -> None:
+    streams: Final[list[FallbackAwareAnthropicMessagesStream]] = []
+    awaited_while_opening: Final[list[bool]] = []
+
+    def open_fallback(**request: object) -> ByteStream:  # kwargs-ok: the host passes the request kwargs
+        awaited_while_opening.append(streams[0].awaits_fallback)
+        return fallback_ok()(**request)
+
     host.answer("openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a")))
-    host.answer("openai/b", fallback_ok())
-    invoke: Final = ScriptedHost.invoke
+    host.answer("openai/b", open_fallback)
+    core: Final = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream: Final = await open_stream(core)
+    assert isinstance(stream, FallbackAwareAnthropicMessagesStream)
+    streams.append(stream)
+    awaited_before: Final = stream.awaits_fallback
+    await collect_bytes(stream)
+    assert (awaited_before, awaited_while_opening, stream.awaits_fallback) == (False, [True], False)
+    assert hidden(stream)["model_id"] == "b-stream"
 
-    def invoke_with_a_slow_fallback(self: ScriptedHost, op: str) -> Callable[..., object]:
-        endpoint: Final = invoke(self, op)
-        if not inspect.iscoroutinefunction(endpoint):
-            return endpoint
 
-        async def answer(*args: object, **kwargs: object) -> object:  # kwargs-ok: the endpoint's request
-            if kwargs.get("model") == "openai/b":
-                await asyncio.sleep(0.2)
-            return await endpoint(*args, **kwargs)
+async def test_no_keepalive_ping_is_sent_while_a_stream_awaits_its_fallback() -> None:
+    ping_was_held: Final = asyncio.Event()
 
-        return answer
+    class AwaitingFallback(ByteStream):
+        @property
+        def awaits_fallback(self) -> bool:
+            ping_was_held.set()
+            return True
 
-    monkeypatch.setattr(ScriptedHost, "invoke", invoke_with_a_slow_fallback)
-    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
-    stream = await open_stream(core)
-    sent = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
-        response=stream,
+        async def __anext__(self) -> bytes:
+            await ping_was_held.wait()
+            return await super().__anext__()
+
+    sent: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        response=AwaitingFallback((MESSAGE_START, MESSAGE_STOP), None, None),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed"),
         request_data={"model": "a"},
         proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
-        keepalive_ping_interval_seconds=0.02,
+        keepalive_ping_interval_seconds=0.01,
     )
-    first = await anext(sent)
-    served_at_first_frame = hidden(stream)["model_id"]
+    first: Final = await anext(sent)
     await sent.aclose()
     assert "message_start" in str(first)
-    assert served_at_first_frame == "b-stream"
 
 
 async def test_headers_read_before_the_last_fallbacks_first_frame_name_the_last_fallback(
@@ -875,17 +885,17 @@ async def test_headers_read_before_the_last_fallbacks_first_frame_name_the_last_
     host.answer(
         "openai/d", lambda **_: SlowToStart((MESSAGE_START, text_delta("D"), MESSAGE_STOP), None, {"model_id": "d"})
     )
-    core = make_core(
+    core: Final = make_core(
         model_list=[*GROUPS_AB, deployment("c", "c"), deployment("d", "d")],
         context_window_fallbacks=[{"a": ["b", "c", "d"]}],
         num_retries=0,
     )
-    stream = await open_stream(core)
+    stream: Final = await open_stream(core)
     assert isinstance(stream, FallbackAwareAnthropicMessagesStream)
-    reading = asyncio.ensure_future(collect_bytes(stream))
+    reading: Final = asyncio.ensure_future(collect_bytes(stream))
     await asyncio.wait_for(opened.wait(), timeout=5)
     stream.follow_source_attribution()
-    served_before_the_first_frame = hidden(stream)["model_id"]
+    served_before_the_first_frame: Final = hidden(stream)["model_id"]
     released.set()
     assert await reading == [MESSAGE_START, text_delta("D"), MESSAGE_STOP]
     assert served_before_the_first_frame == "d"

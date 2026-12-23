@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use super::{
     Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried, context_window_refusal,
@@ -168,6 +169,25 @@ impl StreamOrigin {
             .cloned()
             .map(Tried::Target)
             .collect()
+    }
+
+    /// The level's target with the params the tried dict targets merged, which the Python host
+    /// does not hand back.
+    fn target_after_tried(&self) -> Target {
+        let merged: Map<String, Value> = self
+            .attempted_targets
+            .iter()
+            .filter_map(FallbackTarget::params)
+            .flat_map(|params| params.clone())
+            .collect();
+        Target {
+            params: self
+                .target
+                .params
+                .clone()
+                .or_else(|| (!merged.is_empty()).then(|| Arc::new(merged))),
+            ..self.target.clone()
+        }
     }
 
     /// The stream's failure as its level's, on the deployment the stream ran on.
@@ -388,7 +408,11 @@ impl<H: RouterHost> Call<'_, H> {
             op,
             request,
             at: origin.at(),
-            target: origin.target,
+            target: if window_refused {
+                origin.target_after_tried()
+            } else {
+                origin.target
+            },
             chain: &mut chain,
         };
         self.fall_back(level, failed).await

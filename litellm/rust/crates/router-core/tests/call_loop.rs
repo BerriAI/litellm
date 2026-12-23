@@ -3818,6 +3818,29 @@ async fn streams_that_all_overflow_try_each_target_of_the_chain_once(
     assert_eq!(served.await, expected);
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_fallback_after_an_overflowed_dict_target_keeps_the_params_it_merged(
+    config: RouterConfig,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let settings = json!({"context_window_fallbacks": [
+        {"primary": [{"model": "backup", "max_tokens": 16}, "other"]}
+    ]});
+    let hosted = router(with_other_group(config), settings, host.clone());
+    let hop = origin(json!({
+        "group": "backup", "depth": 1, "level": 1,
+        "attempted_targets": ["primary", {"model": "backup", "max_tokens": 16}]
+    }));
+
+    let served = overflow_until_nothing_takes_over(&hosted, &host, hop, Vec::new()).await;
+
+    assert_eq!(served, ["other"]);
+    let sent = host.params_sent.lock().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].as_ref().unwrap()["max_tokens"], 16);
+}
+
 fn with_other_group(config: RouterConfig) -> RouterConfig {
     let other = serde_json::from_value(json!({
         "model_name": "other", "litellm_params": {"model": "openai/d"}, "model_info": {"id": "o1"}

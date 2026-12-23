@@ -59,11 +59,11 @@ impl From<Vec<Value>> for Fallbacks {
 }
 
 /// One target of a chain: a group name, or a dict target that also overrides request params.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, veil::Redact)]
 #[serde(untagged)]
 pub enum FallbackTarget {
     Name(String),
-    Params(Map<String, Value>),
+    Params(#[redact(with = "[REDACTED]")] Map<String, Value>),
 }
 
 impl FallbackTarget {
@@ -319,6 +319,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn debug_output_hides_the_params_of_a_dict_target() {
+        let target = json!({"model": "b", "api_key": "credential-value"});
+        let debug = format!("{:?}", FallbackTarget::of(&target).unwrap());
+        assert!(!debug.contains("credential-value"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
 
     #[rstest]
     #[case::an_int(json!({"model": 5}), true)]

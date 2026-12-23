@@ -230,10 +230,6 @@ impl CacheOutcome {
 #[derive(Clone, PartialEq, veil::Redact)]
 pub(crate) struct DictTargets(#[redact(with = "[REDACTED]")] pub(crate) Vec<Map<String, Value>>);
 
-/// The targets a fallback chain tried, whose dict targets can carry an api key.
-#[derive(Clone, PartialEq, veil::Redact)]
-pub(crate) struct AttemptedTargets(#[redact(with = "[REDACTED]")] pub(crate) Vec<FallbackTarget>);
-
 /// What a call is blocked on, for Python to run.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum HostCall {
@@ -265,7 +261,7 @@ pub(crate) enum HostCall {
         shape: AttemptShape,
         refused_ids: Vec<String>,
         provider_refused_window: bool,
-        attempted_targets: AttemptedTargets,
+        attempted_targets: Vec<FallbackTarget>,
     },
     Sleep {
         seconds: f64,
@@ -896,7 +892,7 @@ impl RouterHost for PythonRouterHost {
             shape: AttemptShape::of(attempt),
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
-            attempted_targets: AttemptedTargets(attempt.attempted_targets.clone()),
+            attempted_targets: attempt.attempted_targets.clone(),
         };
         let (result, cached_tokens, blocked, deferred, tracks_usage) = match call_host(call).await {
             HostCallResponse::Attempt(result) => (result, 0, None, false, None),
