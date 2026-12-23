@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from os import getenv
 from typing import Final
@@ -18,6 +18,7 @@ from litellm.proxy._types import LitellmUserRoles
 from litellm.proxy.agent_endpoints import agent_registry, change_requests
 from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.agent_endpoints.agent_versions import announce, save_version
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.types.agents import PatchAgentRequest
 from tests.integration.management.test_agent_proposal_read_real_io import (
     _AUTHOR,
@@ -284,27 +285,125 @@ async def test_an_approved_proposal_cannot_be_withdrawn_or_rejected(proxy: Proxy
     assert (await proxy.http.post(f"/v1/change_requests/{change}/withdraw")).status_code == 409
 
 
+@pytest.mark.parametrize(
+    "removal",
+    [
+        'DELETE FROM "LiteLLM_TeamTable" WHERE team_id = %s',
+        'UPDATE "LiteLLM_TeamTable" SET blocked = true WHERE team_id = %s',
+        "UPDATE \"LiteLLM_TeamTable\" SET members_with_roles = '[]' WHERE team_id = %s",
+        "UPDATE \"LiteLLM_TeamTable\" SET created_at = NOW() + INTERVAL '1 day' WHERE team_id = %s",
+    ],
+    ids=["deleted", "blocked", "author-removed", "recreated"],
+)
 @pytest.mark.asyncio
-async def test_a_new_agent_cannot_be_approved_yet_and_nothing_is_written(proxy: Proxy) -> None:  # noqa: F811
+async def test_a_team_lost_during_an_approval_refuses_the_new_agent(
+    proxy: Proxy,  # noqa: F811
+    gap: Gap,
+    removal: str,
+) -> None:
     team: Final = _ruled_team(proxy.database, "another")
     change, agent = await _new_agent(proxy, team)
 
-    assert await _decide(proxy, change) == (409, "approval_unavailable")
+    async def remove() -> None:
+        _sql(proxy.database, removal, team)
+
+    assert await _during(gap, proxy, change, remove) == (409, "team_changed")
     assert _sql(proxy.database, 'SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id = %s', agent) == []
     assert _sql(proxy.database, _STATUS, change) == [("proposed",)]
+    assert global_agent_registry.get_agent_by_id(agent) is None
+    assert _sql(
+        proxy.database, 'SELECT agents FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = %s', team
+    ) == [(["another"],)]
 
 
+@pytest.mark.parametrize(
+    "change_of_settings",
+    [
+        "UPDATE \"LiteLLM_ObjectPermissionTable\" SET agents = '{another,late}' WHERE object_permission_id = %s",
+        "UPDATE \"LiteLLM_ObjectPermissionTable\" SET agent_access_groups = '{late}' WHERE object_permission_id = %s",
+        "UPDATE \"LiteLLM_TeamTable\" SET access_group_ids = '{late}' WHERE team_id = %s",
+    ],
+    ids=["agents", "agent-groups", "access-groups"],
+)
+@pytest.mark.asyncio
+async def test_team_settings_changed_during_an_approval_are_granted_from_as_they_are(
+    proxy: Proxy,  # noqa: F811
+    gap: Gap,
+    change_of_settings: str,
+) -> None:
+    team: Final = _ruled_team(proxy.database, "another")
+    change, agent = await _new_agent(proxy, team)
+
+    async def edit() -> None:
+        _sql(proxy.database, change_of_settings, team)
+
+    assert await _during(gap, proxy, change, edit) == (200, "deployed")
+    ((granted,),) = _sql(proxy.database, _TEAM_AGENTS, team)
+    assert isinstance(granted, list)
+    assert granted.count(agent) == 1 and granted[0] == "another"
+
+
+@pytest.mark.asyncio
+async def test_a_reviewer_who_gives_up_does_not_stop_a_save_or_its_cache_clears(
+    proxy: Proxy,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    team: Final = _ruled_team(proxy.database, "another")
+    change, agent = await _new_agent(proxy, team)
+    client: Final = proxy_server.prisma_client
+    assert client is not None
+    cleared: Final[list[str]] = []
+    evict: Final = agent_registry.evict_and_broadcast
+
+    async def recording(keys: Sequence[str], cache: UserApiKeyCache) -> None:
+        cleared.extend(keys)
+        await evict(keys, cache)
+
+    monkeypatch.setattr(agent_registry, "evict_and_broadcast", recording)
+    saving, release = asyncio.Event(), asyncio.Event()
+    save: Final = change_requests.save_reviewed
+
+    async def slowly(*args: object) -> object:
+        answer: Final = await save(*args)  # pyright: ignore[reportArgumentType]  # passed through
+        saving.set()
+        await release.wait()
+        return answer
+
+    monkeypatch.setattr(change_requests, "save_reviewed", slowly)
+    actor: Final = change_requests.Actor("root", admin=True)
+    reviewing: Final = asyncio.create_task(
+        change_requests.decide(client, actor, change, change_requests.Decision(deploy=True))
+    )
+    await asyncio.wait_for(saving.wait(), 15)
+    reviewing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reviewing
+    release.set()
+    for _ in range(200):
+        if global_agent_registry.get_agent_by_id(agent) is not None:
+            break
+        await asyncio.sleep(0.05)
+    assert _sql(proxy.database, _STATUS, change) == [("deployed",)]
+    assert global_agent_registry.get_agent_by_id(agent) is not None
+    assert f"team_id:{team}" in cleared
+
+
+@pytest.mark.parametrize("creating", [False, True], ids=["edit", "create"])
 @pytest.mark.asyncio
 async def test_an_approval_cut_at_any_statement_saves_all_or_nothing(
     database: str,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
+    creating: bool,
 ) -> None:
     async with _cuttable(database, monkeypatch) as (relay, cut):
         team: Final = _ruled_team(database, "another")
-        made: Final = await cut.proposed()
-        change, agent = str(made["id"]), str(made["resource_id"])
-        untouched: Final = [("old", 0)]
-        saved: Final = [("new", 1)]
+        if creating:
+            change, agent = await _new_agent(cut, team)
+        else:
+            made: Final = await cut.proposed()
+            change, agent = str(made["id"]), str(made["resource_id"])
+        untouched: Final = [] if creating else [("old", 0)]
+        saved: Final = [("made" if creating else "new", 1)]
         refused: Final[list[tuple[int, str]]] = []
         for statement in range(1, 60):
             relay.arm_at(statement)
@@ -323,6 +422,19 @@ async def test_an_approval_cut_at_any_statement_saves_all_or_nothing(
         assert _sql(database, _LIVE, agent) == saved, refused
         assert set(refused) <= {(503, "store_unavailable")}, refused
         assert len(refused) >= 5, refused
+
+
+@pytest.mark.asyncio
+async def test_a_name_taken_in_the_configuration_refuses_the_new_agent(proxy: Proxy) -> None:  # noqa: F811
+    team: Final = _ruled_team(proxy.database, "another")
+    change, agent = await _new_agent(proxy, team)
+    taken: Final = _agent(proxy.database)
+    proxy.caller.user = _REVIEWER
+    wanted: Final = (await proxy.http.get(f"/v1/change_requests/{change}")).json()["config"]["agent_name"]
+    _sql(proxy.database, 'UPDATE "LiteLLM_AgentsTable" SET agent_name = %s WHERE agent_id = %s', wanted, taken)
+    assert await _decide(proxy, change) == (409, "name_conflict")
+    assert _sql(proxy.database, _STATUS, change) == [("proposed",)]
+    assert _sql(proxy.database, _TEAM_AGENTS, team) == [(["another"],)]
 
 
 @pytest.mark.asyncio
