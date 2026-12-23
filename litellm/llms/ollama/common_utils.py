@@ -22,11 +22,14 @@ _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
 _THINK_OFF_REASON: Final = "Ollama takes think only as on or off, and litellm maps this level to off."
 _DECODED_JSON: Final = TypeAdapter(object)
 _OLLAMA_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
+_ROW_IDENTITY_FIELDS: Final = frozenset({"key", "litellm_provider"})
 
 
-def _row_provider(row: object) -> object:
+def _describes_the_model(row: object, providers: frozenset[object]) -> bool:
     fields: Final = as_str_mapping(row)
-    return None if fields is None else fields.get("litellm_provider")
+    if fields is None or fields.get("litellm_provider") not in providers:
+        return False
+    return any(value is not None for name, value in fields.items() if name not in _ROW_IDENTITY_FIELDS)
 
 
 _SERVER_REPORTED_FIELDS: Final = (
@@ -246,7 +249,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
         )
         providers: Final = OllamaModelInfo._providers_the_static_lookup_accepts(model)
         return tuple(
-            row for key, row in (*published().items(),) if key.lower() in names and _row_provider(row) in providers
+            row for key, row in (*published().items(),) if key.lower() in names and _describes_the_model(row, providers)
         )
 
     @staticmethod
@@ -308,6 +311,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
         from litellm import module_level_client
 
+        provider: Final = "ollama_chat" if model.startswith("ollama_chat/") else "ollama"
+        cost_map_key: Final = model
         model = self._strip_ollama_model_prefix(model)
         passed_api_base: Final = api_base
         api_base = self.get_server_api_base(api_base)
@@ -325,8 +330,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
             verbose_logger.debug("OllamaError: Could not get model info.")
             return FailedLookup(
                 {
-                    "key": model,
-                    "litellm_provider": "ollama",
+                    "key": cost_map_key,
+                    "litellm_provider": provider,
                     "mode": "chat",
                     "input_cost_per_token": 0.0,
                     "output_cost_per_token": 0.0,
@@ -341,8 +346,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
         capabilities: Final = self._capabilities(model_info)
 
         return {
-            "key": model,
-            "litellm_provider": "ollama",
+            "key": cost_map_key,
+            "litellm_provider": provider,
             "mode": "chat",
             "supports_function_calling": self._supports_function_calling(model_info),
             "supports_vision": "vision" in capabilities,

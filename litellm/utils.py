@@ -8210,7 +8210,7 @@ def _look_up_model_info(
             if callable(provider_get_model_info):
                 try:
                     provider_model_info: Final = provider_get_model_info(
-                        model=model,
+                        model=runtime_lookup_model(model, custom_llm_provider),
                         api_base=api_base,
                         api_key=api_key,
                     )
@@ -8726,6 +8726,12 @@ def _build_model_info(
 def looks_up_model_info_at_runtime(model: str | None, custom_llm_provider: str | None) -> bool:
     provider: Final = custom_llm_provider or (model or "").partition("/")[0]
     return provider in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS
+
+
+def runtime_lookup_model(model: str, custom_llm_provider: object) -> str:
+    if not isinstance(custom_llm_provider, str) or not looks_up_model_info_at_runtime(None, custom_llm_provider):
+        return model
+    return model if looks_up_model_info_at_runtime(model, None) else f"{custom_llm_provider}/{model}"
 
 
 def model_info_lookup_api_key(model: str | None, custom_llm_provider: str | None, api_key: str | None) -> str | None:

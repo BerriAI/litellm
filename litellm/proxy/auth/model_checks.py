@@ -42,6 +42,7 @@ from litellm.utils import (
     get_valid_models,
     looks_up_model_info_at_runtime,
     potential_model_names_in_lookup_order,
+    runtime_lookup_model,
 )
 
 LLM_PROVIDER_PREFIXES: Final = frozenset(llm_provider.value for llm_provider in LlmProviders)
@@ -1126,13 +1127,16 @@ _OLLAMA_PROVIDERS: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OL
 
 def deployment_model_info(model: str, litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     """``get_model_info`` for a deployment, asking the server it is served from when the provider has to be asked."""
-    if not looks_up_model_info_at_runtime(model, None):
+    routed_model: Final = runtime_lookup_model(model, litellm_params.get("custom_llm_provider"))
+    if not looks_up_model_info_at_runtime(routed_model, None):
         return litellm.get_model_info(model)
     server: Final = deployment_server(litellm_params)
-    model_info: Final = with_batch_rates(get_model_info_for_call(model, None, *server))
-    if model.partition("/")[0] not in _OLLAMA_PROVIDERS:
+    model_info: Final = with_batch_rates(get_model_info_for_call(routed_model, None, *server))
+    if routed_model.partition("/")[0] not in _OLLAMA_PROVIDERS:
         return model_info
-    reported: Final = server_reported_model_info(model, server.api_base, server.api_key if server.api_base else None)
+    reported: Final = server_reported_model_info(
+        routed_model, server.api_base, server.api_key if server.api_base else None
+    )
     return {**model_info, **{name: value for name, value in reported.items() if model_info.get(name) is None}}
 
 
