@@ -931,6 +931,11 @@ def _returns_its_own_extra_body(params: dict[str, object]) -> dict[str, object]:
     return {**params, "extra_body": {"tier": "template"}}
 
 
+def _removes_the_callers_extra_body_in_place(params: dict[str, object]) -> dict[str, object]:
+    params.pop("extra_body", None)
+    return params
+
+
 def _leaves_extra_body_alone(params: dict[str, object]) -> dict[str, object]:
     return {**params, "temperature": 0.2}
 
@@ -997,9 +1002,10 @@ async def _send_with_template(
     [
         (_adds_a_tier_to_the_callers_extra_body_in_place, {"tier": "template", "kept": "caller"}),
         (_returns_its_own_extra_body, {"tier": "template", "kept": None}),
+        (_removes_the_callers_extra_body_in_place, {"tier": None, "kept": None}),
         (_leaves_extra_body_alone, {"tier": "caller", "kept": "caller"}),
     ],
-    ids=["in_place", "returned", "untouched"],
+    ids=["in_place", "returned", "removed_in_place", "untouched"],
 )
 async def test_the_extra_body_a_prompt_manager_leaves_in_its_params_is_sent(
     respx_mock: respx.MockRouter,

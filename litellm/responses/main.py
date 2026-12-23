@@ -943,13 +943,14 @@ def _deployment_model_info_after_prompt_swap(
 class _AsyncPromptManagementOutcome:
     merged_optional_params: Mapping[str, object]
     deployment_model_info: object
+    extra_body: Mapping[str, object] | None
     chat_bridge_prompt_kwargs: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
 
 
-def _extra_body_from_prompt_params(
-    extra_body: Mapping[str, object] | None, prompt_params: Mapping[str, object]
+def _extra_body_the_prompt_hook_left(
+    prompt_params: Mapping[str, object], request_kwargs: Mapping[str, object]
 ) -> Mapping[str, object] | None:
-    return as_str_mapping(prompt_params.get("extra_body", extra_body))
+    return as_str_mapping(prompt_params.get("extra_body", request_kwargs.get("extra_body")))
 
 
 @cache
@@ -1499,6 +1500,7 @@ async def aresponses(
                 deployment_model_info=_deployment_model_info_after_prompt_swap(
                     requested_provider, custom_llm_provider, kwargs.get("model_info")
                 ),
+                extra_body=_extra_body_the_prompt_hook_left(merged_optional_params, kwargs),
                 chat_bridge_prompt_kwargs=_chat_bridge_prompt_kwargs(
                     original_model,
                     model,
@@ -1631,8 +1633,8 @@ def _apply_prompt_management_to_responses_call(
     """Returns the prompt-managed input, model and provider, the deployment metadata that still
     describes the upstream (``None`` once the prompt manager moved the request to another provider),
     what a chat call bridged from here inherits: the marker that the prompt template already applied and the
-    template's settings the Responses request cannot carry, and the extra_body to send, which is the prompt
-    manager's whenever its params carry one, as on chat completions."""
+    template's settings the Responses request cannot carry, and the extra_body to send: the one the prompt
+    manager's params carry, else what it left in the request kwargs it was handed, as on chat completions."""
     carried_outcome: Final[object] = kwargs.get("_async_prompt_merged_params")
     kwargs.pop("_async_prompt_merged_params", None)
     if carried_outcome is not None:
@@ -1647,7 +1649,7 @@ def _apply_prompt_management_to_responses_call(
             custom_llm_provider,
             async_outcome.deployment_model_info,
             async_outcome.chat_bridge_prompt_kwargs,
-            _extra_body_from_prompt_params(extra_body, async_outcome.merged_optional_params),
+            async_outcome.extra_body,
         )
 
     prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))
@@ -1714,6 +1716,7 @@ def _apply_prompt_management_to_responses_call(
         )
         local_vars["custom_llm_provider"] = resolved_provider
         prompt_params: Final[Mapping[str, object]] = MappingProxyType({**merged_optional_params})
+        request_extra_body: Final = _extra_body_the_prompt_hook_left(prompt_params, kwargs)
         for name in _named_params(responses) & kwargs.keys():
             kwargs.pop(name)
         for key, value in prompt_params.items():
@@ -1731,7 +1734,7 @@ def _apply_prompt_management_to_responses_call(
                 params_the_hook_saw,
                 prompt_params,
             ),
-            _extra_body_from_prompt_params(extra_body, prompt_params),
+            request_extra_body,
         )
 
     return input, model, custom_llm_provider, kwargs.get("model_info"), MappingProxyType({}), extra_body
