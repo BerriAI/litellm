@@ -112,6 +112,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     team_member_budget_entity_id,
 )
 from litellm.proxy.litellm_pre_call_utils import reject_url_valued_destination
+from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp.parked_stream_dispatch import IN_FLIGHT_ROUND
 from litellm.router import Router
@@ -20104,6 +20105,29 @@ def test_a_streamed_error_event_keeps_the_aws_signing_details_out() -> None:
         "The Canonical String for this request should have been\nREDACTED\n"
     )
     assert not [detail for detail in _AWS_SIGNING_DETAILS if detail in event]
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    (
+        "'GET\n/x\n\nhost:qa",
+        "'GET\\n/x\\n\\nhost:qa",
+        "".join(("AKIA", "IOSFODNN7EXAMPLE")),
+        "asiapacificsalesassistant",
+    ),
+    ids=("canonical_request_opening", "escaped_canonical_request_opening", "access_key_id_shape", "holding_asia"),
+)
+def test_an_unknown_model_error_reports_the_model_name_as_typed(model_name: str) -> None:
+    expected: Final = (
+        f"/chat/completions: Invalid model name passed in model={model_name}. "
+        "Call `/v1/models` to view available models for your key."
+    )
+
+    reported: Final = proxy_exception_from_http_exception(
+        ProxyModelNotFoundError("/chat/completions", model_name), {}
+    ).to_dict()
+
+    assert (reported["message"], reported["provider_specific_fields"]) == (expected, {"error": expected})
 
 
 _RESPONSES_TOOL_TURN_INPUT: Final = (

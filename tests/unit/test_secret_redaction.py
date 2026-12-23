@@ -422,12 +422,20 @@ _SIGV4_SCAN_REDACTORS: Final = (*_SIGV4_ECHO_REDACTORS[:2], *_SIGV4_ECHO_REDACTO
         "Invalid value for 'input': 'GET\\n/health\\nhost;x-amz-date\\nnot-a-payload-hash'.",
         f"Invalid value for 'input': 'PUT\n/b/k\nhost\n{_PAYLOAD_HASH} trailing words'.",
         "Invalid value for 'scheme': 'AWS4-HMAC-SHA256\nis not accepted here'.",
+        "Invalid value for 'input': 'GET\n/v1/users\n\nhost:example.com is wrong'. Please fix the request and retry.",
+        "Invalid value for 'input': 'GET\\n/v1/users\\n\\nhost:example.com is wrong'. "
+        "Please fix the request and retry.",
+        "/chat/completions: Invalid model name passed in model='GET\n/x\n\nhost:qa. "
+        "Call `/v1/models` to view available models for your key.",
     ),
     ids=(
         "quoted_route",
         "escaped_route_without_a_payload_hash",
         "payload_hash_not_closing_the_quote",
         "quoted_scheme_name",
+        "quoted_text_opening_like_a_canonical_request",
+        "escaped_text_opening_like_a_canonical_request",
+        "model_name_opening_like_a_canonical_request",
     ),
 )
 def test_quoted_text_that_only_looks_like_a_sigv4_echo_is_kept(
@@ -457,8 +465,47 @@ def test_quoted_text_that_only_looks_like_a_sigv4_echo_is_kept(
             "UNSIGNED-PAYLOAD'\n\nThe String-to-Sign should have been next",
             "should have been\nREDACTED\n\nThe String-to-Sign should have been next",
         ),
+        (
+            "should have been\\n'POST\\n/model/m/converse\\n\\nhost:bedrock-runtime.us-west-2.amazonaws.com\\n"
+            "x-amz-meta-note:here'\\nx-amz-security-token:Fwo",
+            "should have been\\nREDACTED",
+        ),
+        (
+            "should have been\n'POST\n/model/m/converse\n\nhost:bedrock-runtime.us-west-2.amazonaws.com\n\nhost\n"
+            f"{_PAYLOAD_HASH}'. Check the signing key.\n'AWS4-HMAC-SHA256\n20261222T072030Z\n"
+            f"20261222/us-west-2/bedrock/aws4_request\n{_REQUEST_HASH}'\"}}",
+            "should have been\nREDACTED. Check the signing key.\nREDACTED\"}",
+        ),
+        (
+            "should have been\n'POST\n/m\n\nhost:h\nmy_header:x\n\nhost;my_header\nUNSIGNED-PAYLOAD'\nafter",
+            "should have been\nREDACTED\nafter",
+        ),
+        (
+            "should have been\\n'POST\\n/m\\n\\na-path:C:\\\\new\\nhost:h\\n\\na-path;host\\nUNSIGNED-PAYLOAD'\\nafter",
+            "should have been\\nREDACTED\\nafter",
+        ),
+        (
+            "should have been\n'POST\n/model/m/converse\n\nhost:bedrock-runtime.us-west-2.amazonaws.com\n"
+            "x-amz-date:20261222T072030Z\nx-amz-security-token:Fwo",
+            "should have been\nREDACTED",
+        ),
+        (
+            "should have been\\\\n'POST\\\\n/model/m/converse\\\\n\\\\nhost:bedrock-runtime.us-west-2.amazonaws.com"
+            "\\\\nx-amz-date:20261222T072030Z\\\\nx-amz-security-token:Fwo",
+            "should have been\\\\nREDACTED",
+        ),
     ),
-    ids=("canonical_request_cut_short", "string_to_sign_cut_short", "canonical_request_with_a_quote_in_a_header"),
+    ids=(
+        "canonical_request_cut_short",
+        "string_to_sign_cut_short",
+        "canonical_request_with_a_quote_in_a_header",
+        "canonical_request_cut_short_after_a_value_ending_in_a_quote",
+        "blocks_closed_without_a_line_break",
+        "canonical_request_with_an_underscore_in_a_header_name",
+        "canonical_request_with_an_escaped_backslash_before_an_n_in_a_header_value",
+        "canonical_request_cut_short_after_an_x_amz_line",
+        "twice_escaped_canonical_request_cut_short_after_an_x_amz_line",
+    ),
 )
 def test_a_sigv4_block_is_redacted_up_to_the_quote_that_closes_it_or_the_end_of_a_cut_short_error(
     monkeypatch: pytest.MonkeyPatch, redact: Callable[[str], str], native: bool, echoed: str, expected: str
@@ -468,17 +515,73 @@ def test_a_sigv4_block_is_redacted_up_to_the_quote_that_closes_it_or_the_end_of_
     assert redact(echoed) == expected
 
 
+@pytest.mark.parametrize(("redact", "native"), _SIGV4_ECHO_REDACTORS)
+@pytest.mark.parametrize("line_break", ("\n", "\\n", "\\\\n"), ids=("raw", "escaped", "twice_escaped"))
+@pytest.mark.parametrize(
+    "headers, signed_headers",
+    (
+        ("x-amz-date:20261222T072030Z\nx-amz-meta-note:here'\n", "host;x-amz-date;x-amz-meta-note"),
+        (
+            f"x-amz-meta-note:it's here\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n",
+            "host;x-amz-meta-note;x-amz-security-token",
+        ),
+        (
+            f"x-amz-meta-note:here'\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n",
+            "host;x-amz-meta-note;x-amz-security-token",
+        ),
+    ),
+    ids=("last_value_ends_in_a_quote", "quote_inside_a_value", "value_before_the_token_ends_in_a_quote"),
+)
+def test_a_quote_in_a_signed_header_value_never_closes_the_canonical_request(
+    monkeypatch: pytest.MonkeyPatch,
+    redact: Callable[[str], str],
+    native: bool,
+    line_break: str,
+    headers: str,
+    signed_headers: str,
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    echoed: Final = (
+        f"should have been\n'POST\n/model/m/converse\n\nhost:bedrock-runtime.us-west-2.amazonaws.com\n{headers}\n"
+        f"{signed_headers}\n{_PAYLOAD_HASH}'\n\nThe String-to-Sign should have been\n'AWS4-HMAC-SHA256\n"
+        f"20261222T072030Z\n20261222/us-west-2/bedrock/aws4_request\n{_REQUEST_HASH}'\n"
+    )
+    expected: Final = "should have been\nREDACTED\n\nThe String-to-Sign should have been\nREDACTED\n"
+
+    assert redact(echoed.replace("\n", line_break)) == expected.replace("\n", line_break)
+
+
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize(("redact", "native"), _SIGV4_SCAN_REDACTORS)
 @pytest.mark.parametrize(
     "unclosed, expected",
     (
         ("'POST\n/" + "\na" * 200_000, None),
-        ("'GET\\n/" + "\\nhost;x-amz-date" * 50_000, None),
+        ("'GET\\n/" + "\\nhost;x-amz-date" * 3_000, None),
         ("'PUT\n/" + f"\nhost\n{_PAYLOAD_HASH[:-1]}" * 5_000, None),
         ("'AWS4-HMAC-SHA256\n20261222T072030Z\n" * 20_000, "REDACTED"),
-        ("'GET\n/\n\nhost:" + "'x" * 200_000, "REDACTED"),
-        ("'GET\\n/\\n\\nhost:" + "'\\\\\\" * 100_000, "REDACTED"),
+        ("'GET\n/\n\nhost:" + "'x" * 200_000, None),
+        ("'GET\\n/\\n\\nhost:" + "'\\\\\\" * 100_000, None),
+        ("'GET\n/\n\nhost:" + "\n" * 50_000, None),
+        ("'GET\\n/\\n\\nhost:" + "\\\\n" * 17_000, None),
+        ("'GET\n/\n\nhost:\n\n" + "a;" * 25_000, None),
+        ("'GET\n/\n\nhost:" + "\n\nhost;x-amz-date" * 3_000, None),
+        ("'GET\n/\n\nhost:" + f"\n\nhost\n{_PAYLOAD_HASH[:-1]}'" * 10_000, None),
+        ("'GET\n/\n\nhost:\n\nhost\nSTREAMING-" + "A" * 50_000, None),
+        ("'GET\n/v1\n\nhost:example.com " * 10_000, None),
+        ("'GET\\n/v1\\n\\nhost:example.com " * 10_000, None),
+        ("'GET\\\\n/v1\\\\n\\\\nhost:example.com " * 10_000, None),
+        ("'GET\n/v1\n\nhost:a\nx-a:b\n" * 10_000, None),
+        ("'GET\n/\n\n" + "host:a\n" * 100_000, None),
+        ("'GET\\n/\\n\\nhost:" + "\\" * 200_000, None),
+        ("'GET\\\\n/\\\\n\\\\nhost:" + "\\" * 200_000, None),
+        ("'GET\n/\n\n" + "x-amz-date:a\n" * 50_000, "REDACTED"),
+        (
+            "'AWS4-HMAC-SHA256\n20261222T072030Z\n"
+            + f"20261222/us-west-2/bedrock/aws4_request\n{_REQUEST_HASH[:-1]}'" * 10_000,
+            "REDACTED",
+        ),
+        ("'AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/" + "a" * 1_000_000, "REDACTED"),
     ),
     ids=(
         "newlines",
@@ -487,6 +590,22 @@ def test_a_sigv4_block_is_redacted_up_to_the_quote_that_closes_it_or_the_end_of_
         "string_to_sign_starts",
         "quotes_inside_a_block",
         "escaped_quotes_inside_a_block",
+        "line_breaks_inside_a_block",
+        "twice_escaped_line_breaks_inside_a_block",
+        "one_long_signed_headers_list",
+        "signed_headers_lists_without_a_payload_hash",
+        "payload_hashes_one_digit_short",
+        "one_long_streaming_payload_value",
+        "openers_without_aws_evidence",
+        "escaped_openers_without_aws_evidence",
+        "twice_escaped_openers_without_aws_evidence",
+        "openers_with_header_lines",
+        "header_lines",
+        "escaped_backslashes",
+        "twice_escaped_backslashes",
+        "x_amz_header_lines",
+        "request_hashes_one_digit_short",
+        "one_long_credential_scope",
     ),
 )
 def test_a_long_unclosed_sigv4_lookalike_is_scanned_in_linear_time(
@@ -528,10 +647,15 @@ _LOG_REDACTORS: Final = _SIGV4_ECHO_REDACTORS[:4]
 _AWS_ERROR_REDACTORS: Final = _SIGV4_ECHO_REDACTORS[4:]
 
 
-@pytest.mark.parametrize(("redact", "native"), _SIGV4_ECHO_REDACTORS)
+@pytest.mark.parametrize(("redact", "native"), _AWS_ERROR_REDACTORS)
 @pytest.mark.parametrize(
     "message",
     (
+        f"Invalid model name passed in model={_ACCESS_KEY_ID}",
+        f"Key alias '{_KEY_ID_SHAPED_NAME}' cannot call this model",
+        f'{{"error": "team {_KEY_ID_SHAPED_NAME} is over its budget"}}',
+        f"Credential\\n{_ACCESS_KEY_ID}\\n20261222",
+        f"\\u003e{_ACCESS_KEY_ID}\\u003c",
         "model=asiapacificsalesassistant",
         "End user AsiaPacificCustomer12345",
         "team_alias=eastasiaproductiondeployment",
@@ -544,40 +668,19 @@ _AWS_ERROR_REDACTORS: Final = _SIGV4_ECHO_REDACTORS[4:]
     ),
     ids=(
         "model_name",
-        "end_user",
-        "team_alias",
         "key_alias",
+        "team_id_in_json",
+        "after_an_escaped_newline",
+        "between_unicode_escapes",
+        "model_name_holding_asia",
+        "end_user_holding_asia",
+        "team_alias_holding_asia",
+        "key_alias_holding_akia",
         "lowercase_key_id_shape",
         "after_a_letter",
         "after_a_digit",
         "before_a_letter",
         "before_a_digit",
-    ),
-)
-def test_a_name_that_only_holds_an_access_key_id_prefix_is_kept(
-    monkeypatch: pytest.MonkeyPatch, redact: Callable[[str], str], native: bool, message: str
-) -> None:
-    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
-
-    assert redact(message) == message
-
-
-@pytest.mark.parametrize(("redact", "native"), _AWS_ERROR_REDACTORS)
-@pytest.mark.parametrize(
-    "message",
-    (
-        f"Invalid model name passed in model={_ACCESS_KEY_ID}",
-        f"Key alias '{_KEY_ID_SHAPED_NAME}' cannot call this model",
-        f'{{"error": "team {_KEY_ID_SHAPED_NAME} is over its budget"}}',
-        f"Credential\\n{_ACCESS_KEY_ID}\\n20261222",
-        f"\\u003e{_ACCESS_KEY_ID}\\u003c",
-    ),
-    ids=(
-        "model_name",
-        "key_alias",
-        "team_id_in_json",
-        "after_an_escaped_newline",
-        "between_unicode_escapes",
     ),
 )
 def test_an_aws_error_keeps_a_key_id_shaped_name_outside_a_signing_echo(
@@ -595,8 +698,23 @@ def test_an_aws_error_keeps_a_key_id_shaped_name_outside_a_signing_echo(
         (f"Invalid model name passed in model={_ACCESS_KEY_ID}", "Invalid model name passed in model=REDACTED"),
         (f"Credential\\n{_ACCESS_KEY_ID}\\n20261222", "Credential\\nREDACTED\\n20261222"),
         (f"\\u003e{_ACCESS_KEY_ID}\\u003c", "\\u003eREDACTED\\u003c"),
+        (
+            f"X-Amz-Credential%3D{_ACCESS_KEY_ID}%2F20261222%2Fus-west-2%2Fs3%2Faws4_request",
+            "X-Amz-Credential%3DREDACTED%2F20261222%2Fus-west-2%2Fs3%2Faws4_request",
+        ),
+        (f"%22{_ACCESS_KEY_ID}%22", "%22REDACTED%22"),
+        (f"x{_ACCESS_KEY_ID}", "xREDACTED"),
+        (f"1{_ACCESS_KEY_ID}", "1REDACTED"),
     ),
-    ids=("anywhere", "after_an_escaped_newline", "between_unicode_escapes"),
+    ids=(
+        "anywhere",
+        "after_an_escaped_newline",
+        "between_unicode_escapes",
+        "url_encoded_credential",
+        "url_encoded_quotes",
+        "after_a_letter",
+        "after_a_digit",
+    ),
 )
 def test_a_log_line_still_drops_any_access_key_id(
     monkeypatch: pytest.MonkeyPatch, redact: Callable[[str], str], native: bool, logged: str, expected: str

@@ -19,25 +19,40 @@ _MINIMUM_TOKEN_LENGTH: Final = min(MINIMUM_CUSTOM_KEY_LENGTH, len("xoxb-") + 10)
 
 _PEM_PRIVATE_KEY_BLOCK: Final = r"-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----"
 
-_AWS_ACCESS_KEY_ID: Final = (
-    r"(?-i:(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\\u[0-9A-Fa-f]{4}))(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9]))"
-)
 _SIGV4_LINE_BREAK: Final = r"(?:\n|\\{1,2}n)"
 _SIGV4_CREDENTIAL_SCOPE: Final = r"[0-9]{8}/[a-z0-9-]+/[a-z0-9-]+/aws4_request"
-_SIGV4_TO_CLOSING_QUOTE: Final = rf"[^']*(?:'(?!{_SIGV4_LINE_BREAK}|\Z)[^']*)*'?"
+_SIGV4_HEADER_NAME: Final = r"[a-z0-9!#$%&'*+.^_`|~-]+"
+_SIGV4_PAYLOAD_HASH: Final = r"(?:[0-9a-f]{64}|UNSIGNED-PAYLOAD|STREAMING-[A-Z0-9-]+)"
 _SIGNING_ACCESS_KEY_ID: Final = r"(?-i:(?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9])"
+
+
+def _quoted_canonical_request(line_break: str, header_value_character: str) -> str:
+    header_line: Final = f"{_SIGV4_HEADER_NAME}:{header_value_character}*"
+    return (
+        rf"'(?:GET|HEAD|POST|PUT|PATCH|DELETE){line_break}/[^\s'\\]*{line_break}[^\s'\\]*{line_break}"
+        rf"(?:{header_line}(?:{line_break}{header_line})*{line_break}{line_break}"
+        rf"{_SIGV4_HEADER_NAME}(?:;{_SIGV4_HEADER_NAME})*{line_break}{_SIGV4_PAYLOAD_HASH}\\{{0,2}}'"
+        rf"|(?:{header_line}{line_break})*?x-amz-[\s\S]*\Z)"
+    )
+
 
 # What a SigV4 error echoes back about the credential that signed the call: the session token as the value of the
 # signed header or presigned query param (its name stays, as a canonical header line, a query param, a header line,
-# or a quoted dict or JSON key), the quoted canonical request and string to sign in a JSON service's message, from
-# their opening line to the quote AWS closes them with (one followed by a line break) or to the end of a cut-short
-# message, and S3's token, canonical request, string to sign and signature elements, hex dumps included
+# or a quoted dict or JSON key), the quoted canonical request and string to sign in a JSON service's message, and
+# S3's token, canonical request, string to sign and signature elements, hex dumps included. A quoted block ends at
+# the quote AWS closes it with right after its last two lines (the signed headers and the payload hash, or the
+# credential scope and the request hash), so a quote inside a header value never ends it. Cut short before that
+# quote, a string to sign runs to the end of the text, and so does a canonical request once it reaches an x-amz-
+# header line, which every SigV4 request signs ahead of the session token. A canonical request is read line by line
+# in the escaping its first line break shows (none, once or twice), so quoted text that only starts like one is kept
 _AWS_SIGV4_ECHOES: Final = (
     r"(?:(?<=x-amz-security-token[:=])|(?<=x-amz-security-token: )|(?<=x-amz-security-token['\"][:=]['\"])"
     r"|(?<=x-amz-security-token['\"][:=] ['\"]))[A-Za-z0-9+/=%]+",
-    rf"'(?:GET|HEAD|POST|PUT|PATCH|DELETE){_SIGV4_LINE_BREAK}/[^\s'\\]*{_SIGV4_LINE_BREAK}[^\s'\\]*"
-    rf"{_SIGV4_LINE_BREAK}[a-z0-9-]+:{_SIGV4_TO_CLOSING_QUOTE}",
-    rf"'AWS4-HMAC-SHA256{_SIGV4_LINE_BREAK}[0-9]{{8}}T[0-9]{{6}}Z{_SIGV4_LINE_BREAK}{_SIGV4_TO_CLOSING_QUOTE}",
+    _quoted_canonical_request(r"\n", r"[^\n]"),
+    _quoted_canonical_request(r"\\n", r"(?:[^\\\n]|\\[^n\n])"),
+    _quoted_canonical_request(r"\\\\n", r"(?:[^\\\n]|\\[^\\\n]|\\\\(?:[^\\\nn]|\\[^\\\n]|\\\\))"),
+    rf"'AWS4-HMAC-SHA256{_SIGV4_LINE_BREAK}[0-9]{{8}}T[0-9]{{6}}Z{_SIGV4_LINE_BREAK}"
+    rf"(?:{_SIGV4_CREDENTIAL_SCOPE}{_SIGV4_LINE_BREAK}[0-9a-f]{{64}}\\{{0,2}}'|[\s\S]*\Z)",
     r"<Token-\d+>[^<]*</Token-\d+>",
     r"<CanonicalRequest(?:Bytes)?>[^<]*</CanonicalRequest(?:Bytes)?>",
     r"<StringToSign(?:Bytes)?>[^<]*</StringToSign(?:Bytes)?>",
@@ -71,7 +86,7 @@ def _build_secret_patterns() -> "re.Pattern[str]":
         # Credential %s formatting (space separator, no key= prefix)
         r"(?:client_secret|azure_password|azure_username)\s+[^\s,'\"})\]{}>]+",
         # AWS access key IDs
-        _AWS_ACCESS_KEY_ID,
+        r"(?:AKIA|ASIA)[0-9A-Z]{16}",
         *_AWS_SIGV4_ECHOES,
         # Bearer tokens (OAuth, JWT, etc.)
         r"Bearer\s+[A-Za-z0-9\-._~+/]{10,}=*",
