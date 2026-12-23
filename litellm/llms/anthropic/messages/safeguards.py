@@ -65,6 +65,15 @@ _TRUNCATION_MARKER: Final = " [truncated]"
 _USER_TEXT_TRUNCATION_MARKER: Final = " [middle truncated] "
 _JSON_STRING_ENCODER: Final = json.JSONEncoder(ensure_ascii=False)
 _CLAUDE_CODE_REMINDER_PREFIX: Final = "<system-reminder>"
+_CLAUDE_CODE_NON_USER_PREFIXES: Final = (
+    _CLAUDE_CODE_REMINDER_PREFIX,
+    "<local-command-caveat>",
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+    "<bash-stdout>",
+    "<bash-stderr>",
+    "<command-output>",
+)
 _CLASSIFIER_CONTEXT_KEYS: Final = (
     "permission_mode",
     "platform",
@@ -874,7 +883,7 @@ def _text_line(role: str, text: str, limits: TranscriptLimits, escaped_cap: _Esc
         return _TranscriptLine(_prompt_json({role: _clipped(text, limits.line_char_limit, escaped_cap)}))
     return _TranscriptLine(
         _prompt_json({role: _clipped_in_the_middle(text, limits.line_char_limit, escaped_cap)}),
-        from_user=not text.lstrip().startswith(_CLAUDE_CODE_REMINDER_PREFIX),
+        from_user=not text.lstrip().startswith(_CLAUDE_CODE_NON_USER_PREFIXES),
     )
 
 

@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from starlette.exceptions import HTTPException
+from starlette.requests import ClientDisconnect
 from typing_extensions import assert_never
 
 from litellm._logging import verbose_proxy_logger
@@ -17,6 +18,7 @@ from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.openai_error_payload import error_status_code
 from litellm.proxy.common_utils.validation_error_body import ValidationErrorDetail, public_validation_errors
 from litellm.proxy.litellm_pre_call_utils import sanitize_for_log
+from litellm.proxy.middleware.request_size_limit_middleware import RequestEntityTooLarge
 from litellm.proxy.utils import handle_exception_on_proxy
 from litellm.types.proxy.management_endpoints.scim_v2 import SCIMError, ScimErrorDetail, ScimType
 
@@ -160,13 +162,19 @@ class _ScimUserName(BaseModel):
 
 async def _user_name_in_body(request: Request) -> str | None:
     try:
-        return _ScimUserName.model_validate_json(await request.body()).user_name
+        body: Final = await request.body()
+    except (ClientDisconnect, RequestEntityTooLarge):
+        return None
+    try:
+        return _ScimUserName.model_validate_json(body).user_name
     except ValidationError:
         return None
 
 
 async def _log_refused_create(request: Request, answered: ScimError) -> None:
-    user_name: Final = await _user_name_in_body(request)
+    user_name: Final = (
+        None if answered.status_code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE else await _user_name_in_body(request)
+    )
     verbose_proxy_logger.warning(
         "SCIM create user %s failed with %s: %s",
         "with no readable userName" if user_name is None else sanitize_for_log(user_name),

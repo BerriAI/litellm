@@ -198,3 +198,61 @@ def test_explicit_scim_error_type_reaches_the_response():
         "detail": "Unsupported SCIM filter",
         "scimType": "invalidFilter",
     }
+
+
+@pytest.mark.asyncio
+async def test_scim_user_create_413_error_does_not_reread_request_body():
+    from fastapi import APIRouter, FastAPI, Request
+    from litellm.proxy.management_endpoints.scim.scim_errors import ScimRoute
+    from litellm.proxy.middleware.request_size_limit_middleware import RequestSizeLimitMiddleware
+
+    router: Final = APIRouter(route_class=ScimRoute)
+
+    @router.post("/scim/v2/Users")
+    async def create_user(request: Request):
+        await request.body()
+        return {"ok": True}
+
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.add_exception_handler(ScimError, lambda _req, exc: scim_error_response(exc))
+
+    wrapped: Final = RequestSizeLimitMiddleware(
+        app=app,
+        get_max_request_size_mb=lambda: 0.0001,
+        is_request_size_limit_enabled=lambda: True,
+    )
+
+    receive_calls = 0
+
+    async def chunked_receive():
+        nonlocal receive_calls
+        receive_calls += 1
+        if receive_calls == 1:
+            return {"type": "http.request", "body": b"x" * 200, "more_body": True}
+        raise AssertionError("receive should not be called again after 413")
+
+    sent: list[dict[str, object]] = []
+
+    async def send(message: dict[str, object]) -> None:
+        sent.append(message)
+
+    scope: Final = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/scim/v2/Users",
+        "raw_path": b"/scim/v2/Users",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/scim+json")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+
+    await wrapped(scope, chunked_receive, send)
+
+    assert receive_calls == 1
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    assert start["status"] == 413

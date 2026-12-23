@@ -25,6 +25,7 @@ from litellm.llms.gemini.common_utils import GeminiError, GeminiModelInfo
 from litellm.types.llms.gemini_audio_transcription import (
     GeminiTranscriptionAudioInput,
     GeminiTranscriptionConfig,
+    GeminiTranscriptionError,
     GeminiTranscriptionInteractionRequest,
     GeminiTranscriptionInteractionResponse,
     GeminiTranscriptionWordAnnotation,
@@ -151,9 +152,10 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             )
         parsed: Final = GeminiTranscriptionInteractionResponse.model_validate(response_json)
         if parsed.status != "completed":
-            raise GeminiError(
-                status_code=raw_response.status_code,
-                message=f"Gemini transcription interaction did not complete (status={parsed.status})",
+            raise _incomplete_interaction_error(
+                raw_status_code=raw_response.status_code,
+                interaction_status=parsed.status,
+                error=parsed.error,
             )
         text_contents: Final = tuple(
             content
@@ -206,6 +208,62 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         if not _wants_words(timestamp_granularities, optional_params.get("response_format")) and "words" in response:
             delattr(response, "words")
         return response
+
+
+_GOOGLE_RPC_STATUS_TO_HTTP: Final[Mapping[str, int]] = {
+    "INVALID_ARGUMENT": 400,
+    "FAILED_PRECONDITION": 400,
+    "OUT_OF_RANGE": 400,
+    "UNAUTHENTICATED": 401,
+    "PERMISSION_DENIED": 403,
+    "NOT_FOUND": 404,
+    "ALREADY_EXISTS": 409,
+    "ABORTED": 409,
+    "RESOURCE_EXHAUSTED": 429,
+    "CANCELLED": 499,
+    "INTERNAL": 500,
+    "UNKNOWN": 500,
+    "DATA_LOSS": 500,
+    "UNIMPLEMENTED": 501,
+    "UNAVAILABLE": 503,
+    "DEADLINE_EXCEEDED": 504,
+}
+
+
+def _interaction_error_status_code(raw_status_code: int, error: GeminiTranscriptionError | None) -> int:
+    if error is None:
+        return raw_status_code
+    if isinstance(error.code, int) and 400 <= error.code <= 599:
+        return error.code
+    for candidate in (error.status, error.code if isinstance(error.code, str) else None):
+        if candidate is None:
+            continue
+        mapped = _GOOGLE_RPC_STATUS_TO_HTTP.get(candidate.upper())
+        if mapped is not None:
+            return mapped
+    return raw_status_code
+
+
+def _incomplete_interaction_error(
+    raw_status_code: int,
+    interaction_status: str | None,
+    error: GeminiTranscriptionError | None,
+) -> GeminiError:
+    status_code: Final = _interaction_error_status_code(raw_status_code, error)
+    base_message: Final = f"Gemini transcription interaction did not complete (status={interaction_status})"
+    if error is None:
+        return GeminiError(status_code=status_code, message=base_message)
+    details: Final = tuple(
+        part
+        for part in (
+            f"code={error.code}" if error.code is not None else None,
+            f"error_status={error.status}" if error.status else None,
+            error.message if error.message else None,
+        )
+        if part is not None
+    )
+    message: Final = f"{base_message}: {', '.join(details)}" if details else base_message
+    return GeminiError(status_code=status_code, message=message)
 
 
 _EMPTY_TRANSCRIPTION_CONFIG: Final[GeminiTranscriptionConfig] = {}

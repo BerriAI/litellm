@@ -74,10 +74,19 @@ class GeminiTranscriptionUsage(LiteLLMBaseModel):
     input_tokens_by_modality: tuple[GeminiTranscriptionModalityTokens, ...] = ()
 
 
+class GeminiTranscriptionError(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
+
+    code: int | str | None = None
+    status: str | None = None
+    message: str | None = None
+
+
 class GeminiTranscriptionInteractionResponse(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
 
     id: str | None = None
     status: str | None = None
+    error: GeminiTranscriptionError | None = None
     usage: GeminiTranscriptionUsage | None = None
     steps: tuple[GeminiTranscriptionStep, ...] = ()

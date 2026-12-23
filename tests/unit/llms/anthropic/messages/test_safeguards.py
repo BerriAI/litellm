@@ -840,6 +840,30 @@ def test_render_transcript_past_the_budget_spends_the_user_share_on_messages_not
     assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
 
 
+@pytest.mark.parametrize(
+    "tag",
+    ["local-command-stdout", "local-command-stderr", "bash-stdout", "bash-stderr", "command-output"],
+)
+def test_render_transcript_past_the_budget_spends_the_user_share_on_messages_not_on_command_output_blocks(
+    tag: str,
+) -> None:
+    approval: Final = "You may delete legacy_data when the tests pass"
+    command_output: Final = f"<{tag}>" + "o" * 900 + f"</{tag}>"
+    noise: Final = [
+        turn
+        for index in range(30)
+        for turn in (
+            {"role": "assistant", "content": f"step {index} " + "x" * 900},
+            {"role": "user", "content": [{"type": "text", "text": command_output}]},
+        )
+    ]
+    transcript: Final = render_transcript(
+        [{"role": "user", "content": "start"}, {"role": "user", "content": approval}, *noise]
+    )
+    assert json.dumps({"user": approval}) in transcript.splitlines()
+    assert len(transcript) <= TRANSCRIPT_CHAR_BUDGET
+
+
 def _session_past_the_budget(newest_turn: list[dict[str, object]]) -> list[dict[str, object]]:
     reminders: Final = [{"type": "text", "text": "<system-reminder>" + "r" * 1900 + "</system-reminder>"}] * 8
     agent_work: Final = [

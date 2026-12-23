@@ -1661,6 +1661,38 @@ async def test_first_sign_in_joins_default_teams_the_concurrent_first_sign_in_ha
     assert signed_in.teams == ["team-joined", "team-pending"]
 
 
+@pytest.mark.asyncio
+async def test_first_sign_in_reraises_non_conflict_error_without_rejoining_default_teams(monkeypatch):
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"teams": ["team-default"]})
+    existing: Final = LiteLLM_UserTable(user_id="sso-subject", user_email="person@example.com", teams=[])
+    table: Final = _UserTable(existing)
+    prisma: Final = _users_db(table)
+    joined_calls: Final[list[object]] = []
+
+    async def failing_insert() -> NewUserResponse:
+        raise RuntimeError("transient db error")
+
+    async def record_join(user: LiteLLM_UserTable, teams: Sequence[object], prisma_client: object) -> None:
+        joined_calls.append(teams)
+
+    with pytest.raises(RuntimeError, match="transient db error"):
+        await _insert_sso_user_or_find_concurrent_insert(
+            insert=failing_insert(),
+            user_id="sso-subject",
+            prisma_client=prisma,
+            join_default_teams=record_join,
+        )
+
+    assert joined_calls == []
+
+
+def test_sso_lookup_user_ids_includes_mapped_user_id():
+    from litellm.proxy.management_endpoints.ui_sso import sso_lookup_user_ids
+
+    assert sso_lookup_user_ids("alt-id", "provider-id", "mapped-id") == ("alt-id", "provider-id", "mapped-id")
+    assert sso_lookup_user_ids("alt-id", "alt-id", "mapped-id") == ("alt-id", "mapped-id")
+
+
 def test_get_user_email_and_id_extracts_microsoft_role():
     """
     Test that _get_user_email_and_id_from_result extracts user_role from Microsoft SSO.
