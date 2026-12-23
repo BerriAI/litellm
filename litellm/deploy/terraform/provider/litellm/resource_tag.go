@@ -127,15 +127,23 @@ func tagSuppressEquivalentModelMaxBudget(k, oldValue, newValue string, d *schema
 // d.Get merges state into attributes the config leaves out, so a computed
 // budget_id or model_max_budget read from the proxy must not be sent back as
 // if the config had declared it.
-func setTagLimit[T comparable](d *schema.ResourceData, key string, value *T) {
+// setTagBudgetAttribute stores what the proxy holds for a budget attribute and
+// leaves one it does not hold null unless state has a value to clear.
+func setTagBudgetAttribute[T comparable](d *schema.ResourceData, key string, value *T) {
 	var zero T
-	if value == nil || *value == zero && key == "budget_duration" {
-		if _, inState := d.GetOk(key); inState {
-			d.Set(key, nil)
-		}
+	if value != nil && *value != zero {
+		d.Set(key, *value)
 		return
 	}
-	d.Set(key, *value)
+	if value != nil {
+		if _, isString := any(zero).(string); !isString {
+			d.Set(key, zero)
+			return
+		}
+	}
+	if _, inState := d.GetOk(key); inState {
+		d.Set(key, nil)
+	}
 }
 
 func tagAttributeNotConfigured(d *schema.ResourceData, key string) bool {
@@ -261,14 +269,14 @@ func resourceLiteLLMTagRead(d *schema.ResourceData, m interface{}) error {
 		budgetID = GetStringValue(bt.BudgetID, d.Get("budget_id").(string))
 	}
 	modelMaxBudget, _ := budgetModelMaxBudgetString(bt.ModelMaxBudget)
-	d.Set("budget_id", budgetID)
-	setTagLimit(d, "max_budget", bt.MaxBudget)
-	setTagLimit(d, "soft_budget", bt.SoftBudget)
-	setTagLimit(d, "max_parallel_requests", bt.MaxParallelRequests)
-	setTagLimit(d, "tpm_limit", bt.TPMLimit)
-	setTagLimit(d, "rpm_limit", bt.RPMLimit)
-	setTagLimit(d, "budget_duration", &bt.BudgetDuration)
-	d.Set("model_max_budget", modelMaxBudget)
+	setTagBudgetAttribute(d, "budget_id", &budgetID)
+	setTagBudgetAttribute(d, "max_budget", bt.MaxBudget)
+	setTagBudgetAttribute(d, "soft_budget", bt.SoftBudget)
+	setTagBudgetAttribute(d, "max_parallel_requests", bt.MaxParallelRequests)
+	setTagBudgetAttribute(d, "tpm_limit", bt.TPMLimit)
+	setTagBudgetAttribute(d, "rpm_limit", bt.RPMLimit)
+	setTagBudgetAttribute(d, "budget_duration", &bt.BudgetDuration)
+	setTagBudgetAttribute(d, "model_max_budget", &modelMaxBudget)
 
 	log.Printf("[INFO] Successfully read tag with name: %s", d.Id())
 	return nil

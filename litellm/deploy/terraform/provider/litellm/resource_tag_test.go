@@ -262,7 +262,7 @@ func TestResourceLiteLLMTagRead_InlineLimitsRemovedOutsideTerraform(t *testing.T
 	}
 }
 
-func TestResourceLiteLLMTagRead_LeavesAbsentLimitsUnset(t *testing.T) {
+func TestResourceLiteLLMTagRead_LeavesAbsentBudgetAttributesUnset(t *testing.T) {
 	for _, budgetTable := range []string{`null`, `{"budget_id":"proxy-created-budget","max_budget":null,"rpm_limit":null}`} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, `{"prod":{"name":"prod","litellm_budget_table":%s}}`, budgetTable)
@@ -276,7 +276,11 @@ func TestResourceLiteLLMTagRead_LeavesAbsentLimitsUnset(t *testing.T) {
 		srv.Close()
 
 		attrs := d.State().Attributes
-		for _, key := range []string{"max_budget", "soft_budget", "max_parallel_requests", "tpm_limit", "rpm_limit", "budget_duration"} {
+		keys := []string{"max_budget", "soft_budget", "max_parallel_requests", "tpm_limit", "rpm_limit", "budget_duration", "model_max_budget"}
+		if budgetTable == `null` {
+			keys = append(keys, "budget_id")
+		}
+		for _, key := range keys {
 			if value, ok := attrs[key]; ok {
 				t.Errorf("budget table %s: %s in state = %q, want it unset", budgetTable, key, value)
 			}
