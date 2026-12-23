@@ -767,7 +767,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         if standard_logging_payload is None:
             raise Exception("DataDogLLMObs: standard_logging_object is not set")
 
-        raw_metadata: Final = kwargs.get("litellm_params", {}).get("metadata", {})
+        litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or _EMPTY_MAPPING
+        raw_metadata: Final = litellm_params.get("metadata")
         metadata: Final = raw_metadata if isinstance(raw_metadata, dict) else {}
         redact_payload: Final = self._payload_logging_is_off(kwargs)
 
@@ -785,7 +786,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         error_info: Final = self._assemble_error_info(standard_logging_payload)
 
         raw_parent_id: Final = metadata.get("parent_id")
-        metadata_parent_id: Final[str | None] = str(raw_parent_id) if raw_parent_id else None
+        metadata_parent_id: Final[str | None] = f"{raw_parent_id}" if raw_parent_id else None
 
         tool_definitions: Final = (
             () if redact_payload else _to_dd_tool_definitions(standard_logging_payload.get("model_parameters"))
@@ -813,7 +814,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         }
 
         metrics: Final = self._assemble_metrics(standard_logging_payload, tool_output_tokens)
-        session_id: Final = get_caller_session_id(kwargs.get("litellm_params"))
+        session_id: Final = get_caller_session_id(litellm_params)
 
         payload: Final[LLMObsPayload] = LLMObsPayload(
             parent_id=metadata_parent_id if metadata_parent_id else "undefined",

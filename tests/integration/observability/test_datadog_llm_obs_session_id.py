@@ -1,6 +1,7 @@
 import json
 import uuid
 from collections.abc import Iterator, Mapping
+from itertools import chain
 from pathlib import Path
 from typing import Final
 
@@ -55,14 +56,13 @@ def proxy(tmp_path_factory: pytest.TempPathFactory, intake: Wire) -> Iterator[Ga
         yield owned
 
 
-def _spans_mentioning(intake: Wire, seen: list[Request], marker: str) -> tuple[Mapping[str, JsonValue], ...]:
-    seen.extend(intake.drain())
-    return tuple(
-        span
-        for request in seen
-        for span in json.loads(request.body)["data"]["attributes"]["spans"]
-        if marker in json.dumps(span["meta"]["input"])
-    )
+def _spans(request: Request) -> tuple[Mapping[str, JsonValue], ...]:
+    return tuple(json.loads(request.body)["data"]["attributes"]["spans"])
+
+
+def _new_spans_mentioning(intake: Wire, marker: str) -> tuple[Mapping[str, JsonValue], ...]:
+    spans: Final = chain.from_iterable(map(_spans, intake.drain()))
+    return tuple(span for span in spans if marker in json.dumps(span["meta"]["input"]))
 
 
 @pytest.mark.parametrize(
@@ -94,7 +94,6 @@ def test_llm_obs_spans_carry_the_callers_session_id_and_only_that(
 ) -> None:
     session: Final = str(uuid.uuid4())
     marker: Final = f"marker-{uuid.uuid4().hex}"
-    seen: Final[list[Request]] = []
     with wire_server(_anthropic) as provider, proxy.scenario() as scenario:
         model: Final = scenario.model(model="anthropic/claude-sonnet-5-6", api_base=provider.url)
         response: Final = proxy.request(
@@ -109,5 +108,5 @@ def test_llm_obs_spans_carry_the_callers_session_id_and_only_that(
             headers={name: value.replace("{session}", session) for name, value in headers.items()},
         )
         assert response.status_code == 200, response.text
-        spans: Final = eventually(lambda: _spans_mentioning(intake, seen, marker), lambda found: len(found) == 1, 40)
+        spans: Final = eventually(lambda: _new_spans_mentioning(intake, marker), lambda found: len(found) == 1, 40)
     assert [span.get("session_id", "absent") for span in spans] == [session if expected else "absent"]
