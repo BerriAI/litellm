@@ -118,7 +118,7 @@ from litellm.responses.bridge_check import keep_registered_mode
 from litellm.router_api import RouterRegistry, deployment_id
 from litellm.router_rust.invoke.shaping import ROUTER_CLIENTS_TARGET
 from litellm.router_rust.surface.indexes import HostedIndexes
-from litellm.router_rust.surface.model_info import HostModelInfo
+from litellm.router_rust.surface.model_info import ContextLimits, HostModelInfo
 from litellm.router_rust.surface.model_list import HostedModelList
 from litellm.router_rust.surface.replay import live_registries
 from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
@@ -217,6 +217,13 @@ BuildInstall: TypeAlias = Literal["replace", "append", "upsert"]
 BuildRunner: TypeAlias = Callable[
     [Sequence[object], str, bool, BuildInstall, Callable[[Mapping[str, object]], object]], None
 ]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _RememberedLimits:
+    discovered: DiscoveredDeploymentModelInfo | None
+    read_from: tuple[model_cost_table.ModelCostVersion, Mapping[str, object], Mapping[str, object]]
+    limits: ContextLimits | None
 
 
 @dataclasses.dataclass(slots=True)
@@ -1087,6 +1094,7 @@ class HostRegistry(HostModelInfo):
         self._has_wildcard_catalog: bool = False
         # The PTU share teams and team ceilings, until the model list next changes.
         self._ptu_cache: _PTUMemo | None = None
+        self._context_limits: Final[dict[tuple[str, str], _RememberedLimits]] = {}  # mutable-ok: a bounded memo
         self._unconfigured_group_info: Final = model_cost_table.VersionCached(self._model_group_info_or_missing)
         self._configured_group_info: model_cost_table.VersionCached[[str], ModelGroupInfo | None] | None = None
         deployment_info: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._core_get_deployment_model_info)
@@ -1337,6 +1345,36 @@ class HostRegistry(HostModelInfo):
             deployment_info.model_dump()
         )
 
+    def _core_get_context_limits(
+        self, deployment: Mapping[str, object], received_model_name: str
+    ) -> ContextLimits | None:
+        """The router model info fields the pre-call checks read on every pick, remembered per deployment until its
+        configuration, its discovered limits or the cost map change."""
+        params: Final = as_str_mapping(deployment.get("litellm_params"))
+        model_info: Final = as_str_mapping(deployment.get("model_info"))
+        model_id: Final = model_info.get("id") if model_info is not None else None
+        if params is None or model_info is None or not isinstance(model_id, str):
+            return ContextLimits.of(
+                self._core_get_router_model_info(deployment=dict(deployment), received_model_name=received_model_name)
+            )
+        key: Final = (model_id, received_model_name)
+        version: Final = model_cost_table.model_cost_version()
+        discovered: Final = self._live_discovered_model_info(model_id)
+        remembered: Final = self._context_limits.get(key)
+        if (
+            remembered is not None
+            and remembered.discovered is discovered
+            and remembered.read_from == (version, params, model_info)
+        ):
+            return remembered.limits
+        limits: Final = ContextLimits.of(
+            self._core_get_router_model_info(deployment=dict(deployment), received_model_name=received_model_name)
+        )
+        if len(self._context_limits) >= max(2 * len(self._core_model_list), DEFAULT_MAX_LRU_CACHE_SIZE):
+            self._context_limits.clear()
+        self._context_limits[key] = _RememberedLimits(discovered, (version, dict(params), dict(model_info)), limits)
+        return limits
+
     def _invalidate_model_group_info_cache(self) -> None:
         self._ptu_cache = None
         configured: Final = self._configured_group_info
@@ -1354,6 +1392,7 @@ class HostRegistry(HostModelInfo):
         self.cached_deployment_tracks_usage.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self._zero_cost_cache.clear()
         self._deployment_catalog_keys.clear()
+        self._context_limits.clear()
 
     def set_routing_groups(self, groups: Sequence[RoutingGroup]) -> None:
         """``_init_routing_groups``' registry side: the groups by name, and the caches they feed."""

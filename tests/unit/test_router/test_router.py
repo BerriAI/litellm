@@ -20997,7 +20997,7 @@ async def test_pre_call_facts_read_each_capped_stand_in_deployment_model_info_at
     rows: Final = as_str_mapping(answer.get("deployments")) or {}
     assert {id: (as_str_mapping(row) or {}).get("max_input_tokens") for id, row in rows.items()} == caps
     assert {(as_str_mapping(row) or {}).get("input_tokens") for row in rows.values()} == {tokens}
-    assert registry._core_get_router_model_info.call_count <= len(caps)
+    assert registry._core_get_context_limits.call_count <= len(caps)
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
@@ -22375,3 +22375,56 @@ def test_registry_finds_a_team_deployment_by_public_and_internal_name_for_its_te
     assert [row["model_info"]["id"] for row in registry.deployments(internal_name, team_id="team-a")] == ["team-row"]
     assert list(registry.deployments("public-chat", team_id="team-b")) == []
     assert list(registry.deployments("public-chat")) == []
+
+
+def _cost_map_only(model: str) -> dict[str, dict[str, object] | str]:
+    return {
+        "model_name": "m",
+        "litellm_params": {"model": model, "api_key": "my-fake-key"},
+        "model_info": {"id": "only"},
+    }
+
+
+def _fits(router: Router) -> bool:
+    try:
+        router.get_available_deployment(model="m", messages=[{"role": "user", "content": "one two three " * 50}])
+    except litellm.ContextWindowExceededError:
+        return False
+    return True
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_pre_call_checks_follow_a_cost_map_window_registered_between_picks():
+    model: Final = _cost_map_window("anthropic/my-shrinking-model", 200_000)
+    router: Final = Router(model_list=[_cost_map_only(model)], enable_pre_call_checks=True, num_retries=0)
+    assert _fits(router) and _fits(router)
+
+    _cost_map_window(model, 5)
+
+    assert not _fits(router)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("section", "large", "small"),
+    [
+        pytest.param("model_info", {"base_model": "azure/my-large-model"}, {"base_model": "azure/my-small-model"}),
+        pytest.param("litellm_params", {"model": "azure/my-large-model"}, {"model": "azure/my-small-model"}),
+    ],
+)
+def test_pre_call_checks_read_the_deployment_they_are_given_not_an_earlier_one_with_its_id(
+    section: str, large: dict[str, object], small: dict[str, object]
+):
+    _cost_map_window("azure/my-large-model", 200_000)
+    _cost_map_window("azure/my-small-model", 5)
+    served: Final = _cost_map_only("azure/my-deployment")
+    router: Final = Router(
+        model_list=[{**served, section: {**served[section], **large}}], enable_pre_call_checks=True, num_retries=0
+    )
+    before: Final = copy.deepcopy(router.model_list[0])
+    after: Final = {**before, section: {**before[section], **small}}
+    messages: Final = [{"role": "user", "content": "one two three " * 50}]
+
+    assert len(router._pre_call_checks(model="m", healthy_deployments=[before], messages=messages)) == 1
+    with pytest.raises(litellm.ContextWindowExceededError):
+        router._pre_call_checks(model="m", healthy_deployments=[after], messages=messages)

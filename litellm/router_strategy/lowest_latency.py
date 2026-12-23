@@ -626,12 +626,9 @@ class LowestLatencyLoggingHandler(CustomLogger):
         ### GET AVAILABLE DEPLOYMENTS ### filter out any deployments > tpm/rpm limits
 
         potential_deployments: Final = []
+        deployments_by_id: Final = {m["model_info"]["id"]: m for m in healthy_deployments}  # pyright: ignore[reportUnknownVariableType]  # untyped deployment dicts
         for item, item_map in all_deployments.items():
-            ## get the item from model list
-            _deployment = None
-            for m in healthy_deployments:
-                if item == m["model_info"]["id"]:
-                    _deployment = m
+            _deployment = deployments_by_id.get(item)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # untyped deployment dicts
 
             if _deployment is None:
                 continue  # skip to next one

@@ -56,6 +56,7 @@ from litellm.types.utils import SelectTokenizerResponse
 
 if TYPE_CHECKING:
     from litellm.router_python_host import PythonHost
+    from litellm.router_rust.surface.model_info import ContextLimits
     from litellm.types.utils import LlmProviders
 
 # The chat params a deployment must take when the request sends them (`_PRE_CALL_CHECK_FILTERED_PARAMS`).
@@ -135,9 +136,9 @@ class PreCallRegistry(Protocol):
 
     def _core_deployments_named(self, model_name: str) -> Sequence[Mapping[str, object]] | None: ...
 
-    def _core_get_router_model_info(
+    def _core_get_context_limits(
         self, deployment: Mapping[str, object], received_model_name: str
-    ) -> Mapping[str, object]: ...
+    ) -> "ContextLimits | None": ...
 
 
 def count_tokens(
@@ -293,21 +294,16 @@ def _token_id_count(host: "PythonHost", count: int) -> int:
     return 0 if host.dynamic().disable_token_counter else count
 
 
-def _router_model_info(registry: PreCallRegistry, model: str, deployment: Mapping[str, object]) -> Mapping[str, object]:
-    """``_deployment_max_input_tokens``'s lookup: the deployment's router model info, or none when
+def _context_limits(registry: PreCallRegistry, model: str, deployment: Mapping[str, object]) -> "ContextLimits | None":
+    """``_deployment_max_input_tokens``'s lookup: the limits in the deployment's router model info, or none when
     the deployment cannot be resolved."""
     try:
-        return registry._core_get_router_model_info(  # pyright: ignore[reportPrivateUsage]  # the host registry's lookup
+        return registry._core_get_context_limits(  # pyright: ignore[reportPrivateUsage]  # the host registry's lookup
             deployment=deployment, received_model_name=model
         )
     except Exception as e:  # noqa: BLE001  # best-effort: an unmappable deployment must not hide the others
         verbose_router_logger.debug("litellm.router.py::_deployment_max_input_tokens: skipping deployment. Got - %s", e)
-        return MappingProxyType({})
-
-
-def _max_input_tokens(model_info: Mapping[str, object]) -> int | None:
-    max_input_tokens: Final = model_info.get("max_input_tokens")
-    return max_input_tokens if isinstance(max_input_tokens, int) else None
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,15 +320,15 @@ def _read_model_info(registry: PreCallRegistry, model: str, deployment: Mapping[
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
     cap: Final = model_info.get("max_input_tokens")
     uncapped: Final = {key: value for key, value in model_info.items() if key != "max_input_tokens"}
-    catalog: Final = _router_model_info(
+    catalog: Final = _context_limits(
         registry, model, deployment if cap is None else {**deployment, "model_info": uncapped}
     )
-    catalog_window: Final = _max_input_tokens(catalog)
+    catalog_window: Final = catalog.max_input_tokens if catalog is not None else None
     own_window: Final = cap if isinstance(cap, int) else None
     return _ModelInfoRead(
-        window=own_window if cap is not None and catalog else catalog_window,
+        window=own_window if cap is not None and catalog is not None else catalog_window,
         catalog_window=catalog_window,
-        is_embedding=catalog.get("mode") == "embedding",
+        is_embedding=catalog is not None and catalog.is_embedding,
     )
 
 
@@ -471,7 +467,8 @@ class PreCallFacts:
     def _window(self, deployment_id: str) -> int | None:
         if deployment_id in self._windows:
             return self._windows[deployment_id]
-        return _max_input_tokens(_router_model_info(self._registry, self._model, self._record(deployment_id)))
+        limits: Final = _context_limits(self._registry, self._model, self._record(deployment_id))
+        return limits.max_input_tokens if limits is not None else None
 
     def _needs_count(self) -> bool:
         return self._has_input and any(limit is not None for limit in self._windows.values())

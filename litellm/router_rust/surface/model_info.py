@@ -95,6 +95,21 @@ _LITELLM_PARAMS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _OPAQUE_KEY: Final = "__litellm_python_value__"
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class ContextLimits:
+    """The router model info fields the pre-call checks read."""
+
+    max_input_tokens: int | None
+    is_embedding: bool
+
+    @classmethod
+    def of(cls, model_info: Mapping[str, object]) -> "ContextLimits | None":
+        if not model_info:
+            return None
+        window: Final = model_info.get("max_input_tokens")
+        return cls(window if isinstance(window, int) else None, model_info.get("mode") == "embedding")
+
+
 class _Wire:
     """Values as router-core's model-info merge reads them: plain JSON, with what JSON cannot spell
     (a datetime, a tuple, a non-finite float) passed as an opaque token the merge moves between
