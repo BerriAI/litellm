@@ -164,6 +164,7 @@ class SkillHubMetadata(LiteLLMBaseModel):
 
 
 class SkillHubUpdate(SkillHubMetadata):
+    visibility: SkillVisibility | None = None
     source: Mapping[str, str] | None = Field(
         None,
         description="Explicit replacement source reference. Omit/null to preserve the stored source and archive",

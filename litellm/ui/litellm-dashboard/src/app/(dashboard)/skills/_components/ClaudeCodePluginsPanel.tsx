@@ -24,6 +24,7 @@ import {
   getSkillHubSkill,
   deleteSkillHubSkill,
   setSkillHubVisibility,
+  updateSkillHubSkill,
 } from "@/components/networking";
 import AddPluginForm from "./add_plugin_form";
 import PluginTable from "./PluginTable";
@@ -102,11 +103,22 @@ function CatalogSkillDetail({
     if (!accessToken || !canChangeVisibility || changingVisibility) return;
     setChangingVisibility(true);
     try {
-      const updated = await setSkillHubVisibility(
-        accessToken,
-        displayedSkill.name,
-        displayedSkill.visibility === "public" ? "private" : "public",
-      );
+      const needsApproval = !isAdmin && displayedSkill.visibility === "private";
+      const updated = needsApproval
+        ? await updateSkillHubSkill(accessToken, displayedSkill.name, {
+            visibility: "public",
+            expected_updated_at: displayedSkill.updated_at,
+          })
+        : await setSkillHubVisibility(
+            accessToken,
+            displayedSkill.name,
+            displayedSkill.visibility === "public" ? "private" : "public",
+          );
+      if (isPendingSkill(updated)) {
+        onRefreshed(updated);
+        toast.success(t("skills.addForm.toasts.submitted"));
+        return;
+      }
       queryClient.setQueryData(detailKey, updated);
       onRefreshed(updated);
       toast.success(t("skills.panel.visibilityUpdated"));
@@ -140,6 +152,9 @@ function CatalogSkillDetail({
         onRestored={(restored) => queryClient.setQueryData(detailKey, restored)}
         onEditClick={canWrite && detail.isSuccess && !detail.isFetching ? () => onEdit(detail.data) : undefined}
         onVisibilityClick={visibilityActionReady ? () => void changeVisibility() : undefined}
+        visibilityActionLabel={
+          !isAdmin && displayedSkill.visibility === "private" ? t("skills.panel.requestPublicApproval") : undefined
+        }
         canRefresh={canWrite && detail.isSuccess}
         onRefreshed={(response) => {
           if (!isPendingSkill(response)) {

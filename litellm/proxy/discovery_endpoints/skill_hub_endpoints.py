@@ -339,6 +339,7 @@ async def replace_skill_metadata(
         description=body.description if "description" in body.model_fields_set else existing.description,
         manifest=updated_skill_manifest(request, name, existing.manifest, body),
         created_by=caller.user_id,
+        visibility=body.visibility,
     )
     return await _mutate(request, publication, existing, _require_store(uploads), submissions, caller)
 
@@ -365,7 +366,7 @@ def updated_skill_manifest(
             for key, value in manifest.items()
             if key not in replaced and not (changed and key == "agent_skill")
         },
-        **body.model_dump(exclude={"source", "expected_revision"}, exclude_none=True, exclude_unset=True),
+        **body.model_dump(exclude={"source", "expected_revision", "visibility"}, exclude_none=True, exclude_unset=True),
         "name": name,
         "source": source if changed else original,
     }
@@ -415,6 +416,8 @@ async def _set_skill_visibility(
     owner_id: Final = None if is_proxy_admin(caller) else caller.user_id
     if owner_id is not None and existing.created_by != owner_id:
         raise HTTPException(404, "Skill not found")
+    if enabled and not existing.enabled and owner_id is not None:
+        raise HTTPException(403, "Making a private skill public requires admin approval. Submit a skill update instead")
     if not await store.set_visibility(existing, enabled, owner_id):
         raise HTTPException(409, "The skill changed. Reload it before changing visibility")
 

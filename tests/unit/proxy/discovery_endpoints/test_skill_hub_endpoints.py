@@ -1091,25 +1091,46 @@ async def test_admin_can_make_an_existing_public_skill_private_during_update_app
     assert (await hub.client.get(f"{HUB}/{NAME}", headers=_headers(PLAIN_KEY))).status_code == 404
 
 
-async def test_creator_can_change_own_visibility_but_not_another_creators_skill(pending_hub: HubClient) -> None:
+@pytest.mark.parametrize("initial_visibility", ("public", "private"))
+async def test_creator_can_make_skill_private_but_needs_review_to_make_it_public(
+    pending_hub: HubClient, initial_visibility: str
+) -> None:
     hub: Final = pending_hub
-    pending: Final = await _upload(hub, _zip(FILES), MEMBER_KEY)
+    pending: Final = await _upload(hub, _zip(FILES), MEMBER_KEY, visibility=initial_visibility)
     assert pending.status_code == 200, pending.text
     path: Final = f"/skill-hub/submissions/{pending.json()['submission_id']}"
     approved: Final = await hub.client.put(path + "/approve", headers=_headers(MASTER_KEY))
     assert approved.status_code == 200, approved.text
-    _stored_upload(hub)
+    assert approved.json()["skill"]["visibility"] == initial_visibility
+    _stored_upload(hub, enabled=initial_visibility == "public")
 
     denied: Final = await hub.client.post(f"{HUB}/{NAME}/unpublish", headers=_headers(OTHER_KEY))
     assert denied.status_code == 404
-    changed: Final = await hub.client.post(f"{HUB}/{NAME}/unpublish", headers=_headers(MEMBER_KEY))
-    assert changed.status_code == 200, changed.text
-    assert changed.json()["visibility"] == "private"
+    if initial_visibility == "public":
+        changed: Final = await hub.client.post(f"{HUB}/{NAME}/unpublish", headers=_headers(MEMBER_KEY))
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["visibility"] == "private"
     assert (await hub.client.get(f"{HUB}/{NAME}", headers=_headers(OTHER_KEY))).status_code == 404
     assert (await hub.client.get(f"{HUB}/{NAME}", headers=_headers(MEMBER_KEY))).status_code == 200
-    restored: Final = await hub.client.post(f"{HUB}/{NAME}/publish", headers=_headers(MEMBER_KEY))
-    assert restored.status_code == 200, restored.text
-    assert restored.json()["visibility"] == "public"
+    assert (await hub.client.post(f"{HUB}/{NAME}/publish", headers=_headers(OTHER_KEY))).status_code == 404
+    direct: Final = await hub.client.post(f"{HUB}/{NAME}/publish", headers=_headers(MEMBER_KEY))
+    assert direct.status_code == 403
+    assert "requires admin approval" in direct.json()["detail"]
+    current: Final = hub.plugins.find_unique.return_value
+    requested: Final = await hub.client.put(
+        f"{HUB}/{NAME}",
+        headers=_headers(MEMBER_KEY),
+        json={"visibility": "public", "expected_updated_at": current.updated_at.isoformat()},
+    )
+    assert requested.status_code == 200, requested.text
+    assert requested.json()["status"] == "pending_review"
+    assert requested.json()["proposal"]["visibility"] == "public"
+    assert (await hub.client.get(f"{HUB}/{NAME}", headers=_headers(OTHER_KEY))).status_code == 404
+    reviewed: Final = await hub.client.put(
+        f"/skill-hub/submissions/{requested.json()['submission_id']}/approve", headers=_headers(MASTER_KEY)
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["skill"]["visibility"] == "public"
 
 
 @pytest.mark.parametrize("method", ("upload", "import", "register"))

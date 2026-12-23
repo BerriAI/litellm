@@ -259,6 +259,7 @@ interface SkillDetailProps {
   accessToken?: string | null;
   onPublishClick?: () => void;
   onVisibilityClick?: () => void;
+  visibilityActionLabel?: string;
   onEditClick?: () => void;
   onRestored?: (skill: SkillHubSkill) => void;
   canRefresh?: boolean;
@@ -272,6 +273,7 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
   accessToken,
   onEditClick,
   onVisibilityClick,
+  visibilityActionLabel,
   onRestored,
   canRefresh = false,
   onRefreshed,
@@ -380,7 +382,7 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
             )}
             {onVisibilityClick && (
               <Button variant="outline" onClick={onVisibilityClick}>
-                {t(skill.enabled ? "skills.panel.makePrivate" : "skills.panel.makePublic")}
+                {visibilityActionLabel ?? t(skill.enabled ? "skills.panel.makePrivate" : "skills.panel.makePublic")}
               </Button>
             )}
             {skill.portable && archivePath && (

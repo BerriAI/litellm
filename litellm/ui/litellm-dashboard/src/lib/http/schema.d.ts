@@ -53320,6 +53320,8 @@ export interface components {
              * @description Explicit higher SemVer, or omit/null for an automatic patch bump
              */
             version?: string | null;
+            /** Visibility */
+            visibility?: ("public" | "private") | null;
         };
         /** SkillHubUpload */
         SkillHubUpload: {

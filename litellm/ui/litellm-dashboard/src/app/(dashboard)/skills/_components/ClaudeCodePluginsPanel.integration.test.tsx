@@ -527,7 +527,17 @@ it("lets a creator make their published skill private", async () => {
   fireEvent.click(await screen.findByText(published.name));
   fireEvent.click(await screen.findByRole("button", { name: "Make private" }));
   expect(writes[0].path).toBe(`/skill-hub/skills/${published.name}/unpublish`);
-  expect(await screen.findByRole("button", { name: "Make public" })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: "Request public approval" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Request public approval" }));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1].path).toBe(`/skill-hub/skills/${published.name}`);
+  expect(writes[1].method).toBe("PUT");
+  expect(JSON.parse(String(writes[1].body))).toMatchObject({
+    visibility: "public",
+    expected_updated_at: published.updated_at,
+  });
+  expect(await screen.findByRole("button", { name: "Request public approval" })).toBeInTheDocument();
+  expect(toast.success).toHaveBeenCalledWith("Submitted for admin approval. The published skill is unchanged");
 });
 
 it("retries failed detail loading before enabling edits", async () => {

@@ -2373,6 +2373,7 @@
       "editButton": "编辑技能",
       "makePrivate": "设为私有",
       "makePublic": "设为公开",
+      "requestPublicApproval": "申请公开审批",
       "visibilityUpdated": "技能可见性已更新",
       "visibilityFailed": "无法更新技能可见性",
       "tabs": {
