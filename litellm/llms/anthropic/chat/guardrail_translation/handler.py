@@ -602,23 +602,56 @@ def _scanned_system_text_block_indexes(system: object) -> tuple[int, ...]:
     )
 
 
-def _write_back_system_block(system: object, scanned_indexes: tuple[int, ...], block_idx: int, response: str) -> None:
+def _system_block_index_by_scanned_block(system: object, scanned: Sequence[ScannedText]) -> Mapping[int, int]:
+    """
+    Where each scanned system text block sits in the system prompt right now.
+
+    Another guardrail running on the same request can leave a blanked block out
+    while this one awaits its result, so a block that moved is found again by
+    the text that was scanned.
+    """
+    current: Final = _scanned_system_text_block_indexes(system)
+    scanned_blocks: Final = tuple(
+        (item.target.block_idx, item.text) for item in scanned if isinstance(item.target, SystemBlockTextTarget)
+    )
+    if len(scanned_blocks) == len(current):
+        return {block_idx: current[block_idx] for block_idx, _ in scanned_blocks if block_idx < len(current)}
+    blocks: Final = as_object_list(system) or ()
+    current_texts: Final = tuple(
+        (idx, mapping.get("text")) for idx in current if (mapping := as_str_mapping(blocks[idx])) is not None
+    )
+
+    def place(placed: tuple[Mapping[int, int], int], scanned_block: tuple[int, str]) -> tuple[Mapping[int, int], int]:
+        found, start = placed
+        block_idx, text = scanned_block
+        match: Final = next(
+            (pos for pos in range(start, len(current_texts)) if current_texts[pos][1] == text),
+            None,
+        )
+        return placed if match is None else ({**found, block_idx: current_texts[match][0]}, match + 1)
+
+    initial: Final[tuple[Mapping[int, int], int]] = ({}, 0)
+    return reduce(place, scanned_blocks, initial)[0]
+
+
+def _write_back_system_block(system: object, index_by_block: Mapping[int, int], block_idx: int, response: str) -> None:
     blocks: Final = as_object_list(system)
-    if blocks is None or block_idx >= len(scanned_indexes):
+    index: Final = index_by_block.get(block_idx)
+    if blocks is None or index is None:
         return
-    block: Final = blocks[scanned_indexes[block_idx]]
+    block: Final = blocks[index]
     if isinstance(block, dict):
         block["text"] = response
 
 
 def _system_blocks_a_guardrail_emptied(
-    scanned: Sequence[ScannedText], responses: Sequence[str], scanned_indexes: tuple[int, ...]
+    scanned: Sequence[ScannedText], responses: Sequence[str], index_by_block: Mapping[int, int]
 ) -> frozenset[int]:
     return frozenset(
-        scanned_indexes[item.target.block_idx]
+        index_by_block[item.target.block_idx]
         for item, response in zip(scanned, responses)
         if isinstance(item.target, SystemBlockTextTarget)
-        and item.target.block_idx < len(scanned_indexes)
+        and item.target.block_idx in index_by_block
         and item.text.strip()
         and not response.strip()
     )
@@ -1817,7 +1850,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         """
         raw_messages: Final = data.get("messages")
         messages: Final[Sequence[_WritableMessage]] = raw_messages if isinstance(raw_messages, list) else ()
-        system_block_indexes: Final = _scanned_system_text_block_indexes(data.get("system"))
+        system_block_indexes: Final = _system_block_index_by_scanned_block(data.get("system"), scanned)
         for item, guardrail_response in zip(scanned, responses):
             match item.target:
                 case SystemStringTarget():

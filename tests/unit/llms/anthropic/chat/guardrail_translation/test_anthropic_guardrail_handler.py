@@ -5,6 +5,7 @@ Tests the handler's ability to process streaming output for Anthropic Messages A
 with guardrail transformations, specifically testing edge cases with empty choices.
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -3220,6 +3221,46 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         )
 
         assert "system" not in data
+
+    @pytest.mark.asyncio
+    async def test_guardrail_that_finishes_after_another_dropped_a_system_block_rewrites_its_own_blocks(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [
+                {"type": "text", "text": "POISON"},
+                {"type": "text", "text": "Keep SECRET safe."},
+                {"type": "text", "text": "You are helpful."},
+            ],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+        slow_guardrail_started: Final = asyncio.Event()
+        fast_guardrail_finished: Final = asyncio.Event()
+
+        class SlowMaskingGuardrail(MockCanaryMaskingGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                slow_guardrail_started.set()
+                await fast_guardrail_finished.wait()
+                return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+        async def run_fast_guardrail() -> None:
+            await slow_guardrail_started.wait()
+            await handler.process_input_messages(
+                data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement="")
+            )
+            fast_guardrail_finished.set()
+
+        await asyncio.gather(
+            handler.process_input_messages(
+                data=data, guardrail_to_apply=SlowMaskingGuardrail(canary="SECRET", replacement="[MASKED]")
+            ),
+            run_fast_guardrail(),
+        )
+
+        assert data["system"] == [
+            {"type": "text", "text": "Keep [MASKED] safe."},
+            {"type": "text", "text": "You are helpful."},
+        ]
 
     @pytest.mark.asyncio
     async def test_structured_rewrite_of_a_string_system_keeps_the_billing_header_first(self):
