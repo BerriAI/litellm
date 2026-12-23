@@ -135,13 +135,15 @@ _TOKEN_DELTA_FIELDS: Final = (
 )
 
 
-def _is_empty_reasoning_keepalive(chunk: ModelResponseStream) -> bool:
+def _carries_no_token(chunk: ModelResponseStream) -> bool:
     return bool(chunk.choices) and all(
-        choice.finish_reason is None
-        and getattr(choice.delta, "reasoning_content", None) == ""
-        and not any(getattr(choice.delta, field, None) for field in _TOKEN_DELTA_FIELDS)
+        choice.finish_reason is None and not any(getattr(choice.delta, field, None) for field in _TOKEN_DELTA_FIELDS)
         for choice in chunk.choices
     )
+
+
+def _has_only_empty_reasoning(chunk: ModelResponseStream) -> bool:
+    return all(getattr(choice.delta, "reasoning_content", None) == "" for choice in chunk.choices)
 
 
 async def _read_upstream_chunk(iterator: AsyncIterator[object]) -> object:
@@ -748,6 +750,7 @@ class CustomStreamWrapper:
         self.completion_stream = completion_stream
         self.sent_first_chunk = False
         self._first_token_time_recorded = False
+        self._merged_away_empty_reasoning = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
         self._attributes_before_first_choice: tuple[tuple[str, object], ...] = ()
@@ -1935,6 +1938,7 @@ class CustomStreamWrapper:
         if self.merge_reasoning_content_in_choices is not True:
             return
         delta: Final = model_response.choices[0].delta
+        self._merged_away_empty_reasoning = bool(getattr(delta, "reasoning_content", None) == "")
         reasoning_content: Final = getattr(delta, "reasoning_content", None) or ""
         content: Final = delta.content or ""
         ends_thinking: Final = bool(content or delta.tool_calls or delta.function_call)
@@ -1949,6 +1953,9 @@ class CustomStreamWrapper:
         self.sent_first_thinking_block = True
         self.sent_last_thinking_block = bool(closing)
         self._emitted_disqualifying_content = self._emitted_disqualifying_content or bool(reasoning_content)
+
+    def _is_empty_reasoning_keepalive(self, chunk: ModelResponseStream) -> bool:
+        return _carries_no_token(chunk) and (self._merged_away_empty_reasoning or _has_only_empty_reasoning(chunk))
 
     def _close_open_think_block(self) -> str | None:
         if not self.sent_first_thinking_block or self.sent_last_thinking_block:
@@ -3036,7 +3043,7 @@ class CustomStreamWrapper:
 
                     if response is None:
                         continue
-                    if not self._first_token_time_recorded and not _is_empty_reasoning_keepalive(response):
+                    if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(response):
                         self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
                         self._first_token_time_recorded = True
                     ## LOGGING
@@ -3252,7 +3259,7 @@ class CustomStreamWrapper:
                     if processed_chunk is None:
                         continue
 
-                    if not self._first_token_time_recorded and not _is_empty_reasoning_keepalive(processed_chunk):
+                    if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(processed_chunk):
                         self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
                         self._first_token_time_recorded = True
 
