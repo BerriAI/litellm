@@ -16,7 +16,7 @@ PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inferen
 SYSTEM_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-haiku-5-5"
 UNPRICED_HINT: Final = "records $0 spend"
 PROFILE_BEHIND_A_LABEL: Final = {"model": "bedrock/converse/my-claude", "model_id": PROFILE_ARN}
-UNPRICED_PROFILE: Final = {**PROFILE_BEHIND_A_LABEL, "regional_processing_uplift_multiplier_us": 1.1}
+UNPRICED_PROFILE: Final = {**PROFILE_BEHIND_A_LABEL, "cache_read_input_token_cost": 0.0000001}
 
 
 def _unpriced_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -42,15 +42,11 @@ def _profile_deployment(
 @pytest.mark.parametrize(
     "model_info",
     [
-        {"regional_processing_uplift_multiplier_us": 1.1},
-        {"output_vector_size": 1024},
         {"cache_read_input_token_cost": 0.0000001},
         {"base_model": "anthropic.claude-haiku-5-5-typo"},
         {"base_model": PROFILE_ARN},
     ],
     ids=[
-        "uplift-multiplier-only",
-        "output-vector-size-only",
         "cache-read-price-only",
         "base_model-the-cost-map-lacks",
         "base_model-is-the-profile-arn",
@@ -103,6 +99,9 @@ def test_an_application_profile_arn_sent_to_an_unpriced_model_id_warns_once(capl
         ({"model": f"bedrock/invoke/anthropic/{PROFILE_ARN}"}, None),
         (PROFILE_BEHIND_A_LABEL, None),
         ({"model": "bedrock/invoke/anthropic/my-claude", "model_id": PROFILE_ARN}, None),
+        ({"model": f"bedrock/converse/{PROFILE_ARN}"}, {"regional_processing_uplift_multiplier_us": 1.1}),
+        (PROFILE_BEHIND_A_LABEL, {"output_vector_size": 1024}),
+        ({**PROFILE_BEHIND_A_LABEL, "regional_endpoint_uplift_multiplier": 1.5}, None),
         (
             {
                 "model": f"bedrock/converse/{PROFILE_ARN}",
@@ -124,6 +123,9 @@ def test_an_application_profile_arn_sent_to_an_unpriced_model_id_warns_once(capl
         "invoke-profile-arn-priced-by-its-lookup",
         "converse-profile-arn-model_id-priced-by-its-lookup",
         "invoke-profile-arn-model_id-priced-by-its-lookup",
+        "model_info-uplift-only-priced-by-its-lookup",
+        "model_info-output-vector-size-only-priced-by-its-lookup",
+        "litellm_params-uplift-only-priced-by-its-lookup",
         "profile-arn-model_id-over-a-profile-arn-model-priced-by-its-lookup",
     ],
 )
