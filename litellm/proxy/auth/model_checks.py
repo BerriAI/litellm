@@ -516,7 +516,7 @@ def _intersect_key_and_team_models(
     effective_team_models: Final = tuple(
         model for model in team_models if model != SpecialModelNames.no_default_models.value
     )
-    if not effective_key_models or not effective_team_models:
+    if not effective_key_models or not (effective_team_models or team_model_aliases):
         return ModelListing(())
 
     if not _GRANTS_EVERY_MODEL.isdisjoint(effective_key_models):
