@@ -1707,7 +1707,7 @@ func TestResourceLiteLLMModelReadToleratesNonListAccessGroups(t *testing.T) {
 		stored interface{}
 		want   []interface{}
 	}{
-		"text":            {stored: "team-a", want: []interface{}{}},
+		"text":            {stored: "ab", want: []interface{}{"a", "b"}},
 		"empty text":      {stored: "", want: []interface{}{}},
 		"object":          {stored: map[string]interface{}{"team-a": true}, want: []interface{}{}},
 		"non-string item": {stored: []interface{}{1}, want: []interface{}{}},
@@ -1726,8 +1726,8 @@ func TestResourceLiteLLMModelReadToleratesNonListAccessGroups(t *testing.T) {
 			if err := resourceLiteLLMModelRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
 				t.Fatalf("read failed: %v", err)
 			}
-			if got := d.Get("access_groups").(*schema.Set).List(); !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("access_groups in state %v, want %v", got, tc.want)
+			if got := d.Get("access_groups").(*schema.Set); !got.Equal(schema.NewSet(got.F, tc.want)) {
+				t.Errorf("access_groups in state %v, want %v", got.List(), tc.want)
 			}
 			if got := d.Get("mode").(string); got != "chat" {
 				t.Errorf("mode in state %q, want the rest of the model to be read", got)

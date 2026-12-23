@@ -1,6 +1,9 @@
 package litellm
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // ProviderConfig holds the configuration for the LiteLLM provider.
 type ProviderConfig struct {
@@ -162,6 +165,12 @@ type ModelInfo struct {
 type modelAccessGroups []string
 
 func (g *modelAccessGroups) UnmarshalJSON(data []byte) error {
+	var text string
+	if err := json.Unmarshal(data, &text); err == nil {
+		// Match the groups the proxy derives from a text value.
+		*g = strings.Split(text, "")
+		return nil
+	}
 	var groups []string
 	if err := json.Unmarshal(data, &groups); err != nil {
 		*g = nil
