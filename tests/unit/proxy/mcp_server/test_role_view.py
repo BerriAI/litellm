@@ -282,6 +282,14 @@ def test_an_address_saved_as_a_name_is_never_shown(address: str, held: frozenset
     assert server_shown(server, held).mcp_info == {"server_name": "weather"}
 
 
+def test_an_address_stored_without_a_scheme_is_not_shown_as_a_name() -> None:
+    address: Final = "mcp.example.com/mcp/zq-path-secret"
+
+    assert info_for_role(_server(url=address, server_name="weather", mcp_info={"server_name": address})) == {
+        "server_name": "weather"
+    }
+
+
 @pytest.mark.parametrize("name", ["weather", "Weather tools", "weather.v2", "monday.com", "CI/CD", "docs_search"])
 def test_a_name_that_is_not_an_address_is_kept(name: str) -> None:
     assert info_for_role(_server(url=_URL, mcp_info={"server_name": name})) == {"server_name": name}
