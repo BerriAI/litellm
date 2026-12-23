@@ -83,6 +83,17 @@ _DETACH_KEY_SQL: Final = (
     'RETURNING "access_group_id"'
 )
 
+# Lists a new key once even where the group already names it, and returns every group that exists.
+_LIST_NEW_KEY_SQL: Final = (
+    _LOCK_LISTED_GROUPS + 'UPDATE "LiteLLM_AccessGroupTable" '
+    'SET "assigned_key_ids" = array_append(array_remove("assigned_key_ids", $1), $1) '
+    'WHERE "access_group_id" IN (SELECT "access_group_id" FROM locked) RETURNING "access_group_id"'
+)
+
+_EXISTING_GROUPS_SQL: Final = (
+    'SELECT "access_group_id" FROM "LiteLLM_AccessGroupTable" WHERE "access_group_id" = ANY($1::text[])'
+)
+
 _REPOINT_KEY_SQL: Final = (
     'WITH locked AS (SELECT "access_group_id" FROM "LiteLLM_AccessGroupTable" WHERE $1 = ANY("assigned_key_ids") '
     'ORDER BY "access_group_id" COLLATE "C" FOR UPDATE) '
@@ -112,6 +123,21 @@ async def _write_membership(prisma_client: object, sql: str, access_group_ids: f
     await _invalidate_moved_groups(
         await _raw_executor(prisma_client).query_raw(sql, key_token, sorted(access_group_ids))
     )
+
+
+async def missing_access_groups(prisma_client: object, group_ids: Sequence[str]) -> Sequence[str]:
+    rows: Final = await _raw_executor(prisma_client).query_raw(_EXISTING_GROUPS_SQL, group_ids)
+    found: Final = frozenset(_MovedGroupRow.model_validate(row).access_group_id for row in rows)
+    return sorted(frozenset(group_ids) - found)
+
+
+async def attach_new_key_to_groups(tx: _RawExecutor, key_token: str, group_ids: Sequence[str]) -> None:
+    if group_ids:
+        attached: Final = await tx.query_raw(_LIST_NEW_KEY_SQL, key_token, group_ids)
+        if len(attached) != len(group_ids):
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=409, detail="Access group membership changed. Retry key creation.")
 
 
 async def sync_key_access_group_membership(

@@ -1,10 +1,14 @@
 import re
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
+from typing_extensions import assert_never
+
 from litellm.constants import REDACTED_BY_LITELM_STRING
+from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, FrozenJsonValue
 from litellm.types.agents import AgentCard
 
 ParamKind: TypeAlias = Literal[
@@ -49,6 +53,8 @@ CARD_FIELDS: Final = frozenset(AgentCard.__annotations__) | {"supportedInterface
 PROXY_CARD_FIELDS: Final = frozenset(("supportedInterfaces", "securitySchemes", "security"))
 _HIDDEN_KINDS: Final = frozenset(("secret", "headers", "values"))
 ADMIN_PARAMS: Final = frozenset(("is_public", "make_public"))
+# The proxy resolves these against its own environment and secret store.
+SECRET_REFERENCES: Final = ("os.environ/", "oidc/", "aws_kms/")
 # The two objects are listed because one that is empty is shown as itself. What is inside them has its own rules.
 _PUBLIC_COLUMNS: Final = frozenset(
     "agent_name agent_card_params litellm_params extra_headers enabled execution_mode tpm_limit rpm_limit "
@@ -174,12 +180,101 @@ def _public_path(text: str) -> str:
     return f"{_PARAMETERS.split(path, maxsplit=1)[0]}?{REDACTED_BY_LITELM_STRING}"
 
 
-def public_text(text: str) -> str:
+def _public_text(text: str) -> str:
     return _public_path(text) if text.startswith("/") else _clean_urls(text)
 
 
-def public_address(text: str) -> str:
+def _public_address(text: str) -> str:
     """A setting that holds one address, so nothing else in it can be told apart from a sign-in."""
     if "://" in text or text.startswith("//"):
         return public_url(text)
     return REDACTED_BY_LITELM_STRING if "@" in text else _public_path(text)
+
+
+def values_inside(value: FrozenJsonValue) -> Sequence[FrozenJsonValue]:
+    """``value`` and everything nested in it, each object and list before what it holds."""
+    found: Final = [value]
+    for item in found:
+        if isinstance(item, Mapping):
+            found.extend(item.values())
+        elif isinstance(item, tuple):
+            found.extend(item)
+    return found
+
+
+def shown(value: FrozenJsonValue) -> FrozenJsonValue:
+    """A public value without the credentials that URLs inside it may carry."""
+    cleaned: Final[dict[int, FrozenJsonValue]] = {}  # mutable-ok: filled from the innermost values outwards
+    for item in reversed(values_inside(value)):
+        if isinstance(item, str):
+            cleaned[id(item)] = _public_text(item)
+        elif isinstance(item, Mapping):
+            cleaned[id(item)] = MappingProxyType({key: cleaned[id(inner)] for key, inner in item.items()})
+        elif isinstance(item, tuple):
+            cleaned[id(item)] = tuple(cleaned[id(inner)] for inner in item)
+        else:
+            cleaned[id(item)] = item
+    return cleaned[id(value)]
+
+
+def _has_shape(kind: ParamKind, value: FrozenJsonValue) -> bool:
+    """Whether a public setting holds what its kind says. Anything else could hold a credential."""
+    match kind:
+        case "names":
+            return isinstance(value, tuple) and all(isinstance(item, str) for item in value)
+        case "amount" | "count" | "flag":
+            return isinstance(value, (bool, int, float)) or (
+                isinstance(value, str) and _PLAIN_VALUE.fullmatch(value) is not None
+            )
+        case "text" | "name" | "path" | "url":
+            return isinstance(value, (str, bool, int, float))
+        case "oauth" | "secret" | "headers" | "values":
+            return False
+        case _:
+            assert_never(kind)
+
+
+@dataclass(frozen=True, slots=True)
+class Leaf:
+    """One setting of an agent: where it is, what it holds, and what of that may be displayed."""
+
+    path: Path
+    value: FrozenJsonValue
+
+    @property
+    def display(self) -> FrozenJsonValue:
+        if self.value is None or self.value == {}:
+            return self.value
+        if not is_public(self.path):
+            return REDACTED_BY_LITELM_STRING
+        kind: Final = _param_kind(self.path[1:]) if self.path[0] == "litellm_params" else None
+        if kind is not None and not _has_shape(kind, self.value):
+            return REDACTED_BY_LITELM_STRING
+        if not isinstance(self.value, str):
+            return shown(self.value)
+        if kind == "url" or self.path == ("agent_card_params", "url"):
+            return _public_address(self.value)
+        return _public_path(self.value) if kind == "path" else _public_text(self.value)
+
+    @property
+    def hides_something(self) -> bool:
+        return self.display != self.value
+
+
+def name_of(path: Path) -> str:
+    """``path`` as one string. A dot inside a name is escaped, so two settings never share a name."""
+    return ".".join(key.replace("\\", "\\\\").replace(".", "\\.") for key in path)
+
+
+def leaves(snapshot: AgentSnapshot) -> Mapping[Path, Leaf]:
+    """Every setting of an agent by its path. Lists and empty objects are single settings."""
+    pending: Final[list[tuple[Path, FrozenJsonValue]]] = [  # mutable-ok: grows while read, so no recursion
+        ((), snapshot.columns())
+    ]
+    found: Final[dict[Path, Leaf]] = {}  # mutable-ok: collects the settings the walk ends on
+    for path, value in pending:
+        if isinstance(value, Mapping) and value:
+            pending.extend(((*path, key), item) for key, item in value.items())
+        else:
+            found[path] = Leaf(path, value)
+    return MappingProxyType(found)

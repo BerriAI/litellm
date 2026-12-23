@@ -542,11 +542,19 @@ def supports_anthropic_cache_control(
         provider: Final = custom_llm_provider if custom_llm_provider is not None else get_llm_provider(model=model)[1]
     except Exception:  # noqa: BLE001  # Optional caching must not block an unroutable request
         return False
+    identified_model: Final = model if "claude" in model.lower() else _bedrock_base_model(provider, model_info) or model
     return (
         provider in ("anthropic", "anthropic_google_cloud", "bedrock", "vertex_ai", "azure_ai")
-        and "claude" in model.lower()
-        and _deployment_supports_prompt_caching(model, provider, model_info)
+        and "claude" in identified_model.lower()
+        and _deployment_supports_prompt_caching(identified_model, provider, model_info)
     )
+
+
+def _bedrock_base_model(provider: str, model_info: Mapping[str, object] | None) -> str | None:
+    if provider != "bedrock" or model_info is None:
+        return None
+    base_model: Final = model_info.get("base_model")
+    return base_model if isinstance(base_model, str) else None
 
 
 def _deployment_supports_prompt_caching(model: str, provider: str, model_info: Mapping[str, object] | None) -> bool:
@@ -1483,6 +1491,12 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return AnthropicModelInfo._is_always_on_thinking_model(
             model, custom_llm_provider
         ) or AnthropicModelInfo._supports_model_capability(model, "thinking_on_by_default", custom_llm_provider)
+
+    @staticmethod
+    def thinks_unless_disabled(model: str, custom_llm_provider: str) -> bool:
+        return not AnthropicModelInfo._is_always_on_thinking_model(
+            model, custom_llm_provider
+        ) and AnthropicModelInfo._supports_model_capability(model, "thinking_on_by_default", custom_llm_provider)
 
     @staticmethod
     def will_think(model: str, custom_llm_provider: str, request_params: Mapping[str, object]) -> bool:
@@ -3760,7 +3774,7 @@ STOP_REASON_FIELDS: Final[TypeAdapter[StopReasonFields]] = TypeAdapter(
     Annotated[StopReasonFields, BeforeValidator(_dict_or_empty)]
 )
 
-_STOP_REASONS_KEPT_RAW: Final = frozenset({"refusal", "pause_turn"})
+_STOP_REASONS_KEPT_RAW: Final = frozenset({"refusal", "pause_turn", "schema_enforcement_failed"})
 
 
 def stop_reason_provider_specific_fields(message: Mapping[str, object]) -> Mapping[str, object]:

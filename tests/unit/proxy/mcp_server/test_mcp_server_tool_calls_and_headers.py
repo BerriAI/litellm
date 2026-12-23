@@ -9303,6 +9303,23 @@ async def test_get_allowed_mcp_servers_from_mcp_server_names_known_alias_returns
 
 
 @pytest.mark.asyncio
+async def test_get_allowed_mcp_servers_from_mcp_server_names_exact_server_id_beats_case_variant_name():
+    from litellm.proxy.mcp_server.operations import _get_allowed_mcp_servers_from_mcp_server_names
+
+    allowed: Final = [
+        _make_mcp_server_for_scope_filter("id-s9", "Sh9"),
+        _make_mcp_server_for_scope_filter("sh9", "sh10x"),
+    ]
+
+    result: Final = await _get_allowed_mcp_servers_from_mcp_server_names(
+        mcp_servers=["sh9"],
+        allowed_mcp_servers=allowed,
+    )
+
+    assert [s.server_id for s in result] == ["sh9"]
+
+
+@pytest.mark.asyncio
 async def test_get_allowed_mcp_servers_from_mcp_server_names_mixed_known_and_unknown():
     """
     Mixed scope (one valid + one unknown) returns only the resolved server,
