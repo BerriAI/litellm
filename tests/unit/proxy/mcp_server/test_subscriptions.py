@@ -1756,7 +1756,7 @@ class _LegacyWorker:
             while number not in self._connected and not self.sessions[number].done():
                 await asyncio.sleep(0)
         if number not in self._connected:
-            with pytest.raises(MCPError, match="[Ss]ubscription limit reached"):
+            with pytest.raises(MCPError, match=r"[Ss]ubscription limit reached"):
                 await self.sessions[number]
             return False
         if self._lost[number]:
