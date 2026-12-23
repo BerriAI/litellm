@@ -4108,7 +4108,7 @@ def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> b
                 model=model, custom_llm_provider=custom_llm_provider
             )
 
-        model_info: Final = get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider)
+        model_info: Final = capability_model_info(model, custom_llm_provider)
 
         if model_info.get(key, False) is True:
             return True
@@ -6642,7 +6642,7 @@ def get_optional_params(
     passed_params.pop("model_info", None)
     passed_params.pop("_litellm_reasoning_drop_logger", None)
     provider_config: BaseConfig | None = None
-    if custom_llm_provider is not None and custom_llm_provider in [provider.value for provider in LlmProviders]:
+    if custom_llm_provider is not None and custom_llm_provider in LlmProvidersSet:
         provider_config = ProviderConfigManager.get_provider_chat_config(
             model=model,
             provider=LlmProviders(custom_llm_provider),
@@ -8088,6 +8088,12 @@ def cached_get_model_info_helper(
 _cached_get_model_info_helper = cached_get_model_info_helper
 
 
+def capability_model_info(model: str, custom_llm_provider: str | None) -> ModelInfoBase:
+    if looks_up_model_info_at_runtime(model, custom_llm_provider):
+        return get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider)
+    return cached_get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider)
+
+
 def cached_model_info_for_call(
     model: str, custom_llm_provider: str | None, api_base: str | None, api_key: str | None
 ) -> ModelInfoBase:
@@ -8894,6 +8900,7 @@ def get_model_info_for_call(
 def _clear_model_info_caches() -> None:
     _cached_get_model_info.cache_clear()
     _cached_model_info_with_batch_rates.cache_clear()
+    cached_get_model_info_helper.cache_clear()
 
 
 get_model_info.cache_clear = _clear_model_info_caches

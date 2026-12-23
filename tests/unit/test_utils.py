@@ -14122,3 +14122,21 @@ def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_key
         name_map: {"strict": {"type": "object"}, "query": {"type": "string"}},
         "required": ["strict", "query"],
     }
+
+
+def test_repeated_capability_checks_reuse_one_model_info_lookup_until_the_cost_map_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "capability-cache-probe"
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    litellm.register_model(
+        {model: {"litellm_provider": "openai", "mode": "chat", "supports_function_calling": True}}
+    )
+    litellm.utils.cached_get_model_info_helper.cache_clear()
+
+    answers: Final = [litellm.supports_function_calling(model=model, custom_llm_provider="openai") for _ in range(5)]
+    lookups: Final = litellm.utils.cached_get_model_info_helper.cache_info()
+    litellm.register_model({model: {"litellm_provider": "openai", "mode": "chat", "supports_function_calling": False}})
+
+    assert (answers, lookups.misses, lookups.hits) == ([True] * 5, 1, 4)
+    assert litellm.supports_function_calling(model=model, custom_llm_provider="openai") is False
