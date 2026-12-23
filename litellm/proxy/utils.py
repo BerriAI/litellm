@@ -98,6 +98,7 @@ from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsPayload,
 )
+from litellm.proxy.applied_budgets.limits import apply_user_limits
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -8348,6 +8349,7 @@ class PrismaClient:
                             },
                         )
                     raise e
+                _ = await apply_user_limits(self.db, (new_user_row.user_id,))
                 verbose_proxy_logger.info("Data Inserted into User Table")
                 return new_user_row
             elif table_name == "team":
@@ -8496,6 +8498,7 @@ class PrismaClient:
                         "update": {**update_key_values},  # just update user-specified values, if it already exists
                     },
                 )
+                _ = await apply_user_limits(self.db, (user_id,))
                 verbose_proxy_logger.info(
                     "\033[91m" + f"DB User Table - update succeeded {update_user_row}" + "\033[0m"
                 )
@@ -8576,6 +8579,10 @@ class PrismaClient:
                         },
                     )
                 await batcher.commit()
+                user_ids: Final[tuple[str, ...]] = tuple(
+                    map(str, map(attrgetter("user_id"), data_list))  # pyright: ignore[reportUnknownArgumentType]  # data_list is an untyped list
+                )
+                _ = await apply_user_limits(self.db, user_ids)
                 verbose_proxy_logger.info("\033[91m" + "DB User Table Batch update succeeded" + "\033[0m")
             elif (
                 table_name is not None

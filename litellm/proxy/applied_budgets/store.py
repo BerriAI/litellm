@@ -1,13 +1,17 @@
 """The stored ``use_applied_budgets`` state, and which live workers have caught up with it."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Final, Protocol
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import LiteralString
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy.applied_budgets.state import MigrationState, Mode, Phase
 from litellm.proxy.db.proxy_worker_heartbeat import PROXY_WORKER_LIVENESS_WINDOW_SECONDS
+
+FOLLOW_INTERVAL_SECONDS: Final = 10
 
 LOAD_STATE_SQL: Final = """
 SELECT mode, phase, cursor, run FROM "LiteLLM_AppliedBudgetMigration" WHERE id = 'applied_budgets'
@@ -71,6 +75,32 @@ async def load_state(database: StateDatabase) -> MigrationState:
         return MigrationState()
     row: Final = rows[0]
     return MigrationState(mode=row.mode, phase=row.phase, cursor=row.cursor, run=row.run)
+
+
+@dataclass(slots=True)
+class _Followed:
+    state: MigrationState
+
+
+_FOLLOWED: Final = _Followed(MigrationState())
+
+
+def followed_state() -> MigrationState:
+    """The state this worker last read and reports, which the migration job waits for before each step."""
+    return _FOLLOWED.state
+
+
+async def follow_state(database: StateDatabase) -> MigrationState:
+    _FOLLOWED.state = await load_state(database)
+    return _FOLLOWED.state
+
+
+async def follow_and_report(database: StateDatabase, worker_id: str) -> None:
+    """Reports only what this worker already acts on, so a failed read leaves it counted as behind."""
+    try:
+        _ = await report_state(database, worker_id, await follow_state(database))
+    except Exception as follow_err:  # noqa: BLE001  # a failed read must never take down the worker
+        verbose_proxy_logger.warning("applied budgets: this worker could not read the migration state: %s", follow_err)
 
 
 async def save_state(database: StateDatabase, *, expected: MigrationState, new: MigrationState) -> bool:

@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy._types import *
+from litellm.proxy.applied_budgets.limits import apply_user_limits
 from litellm.proxy.auth.auth_checks import (
     escape_ilike,
     evict_budget_windows_absent_marker,
@@ -1781,6 +1782,7 @@ async def _write_user_update(
             where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
         )
         if uncapped is not None:
+            _ = await apply_user_limits(prisma_client.db, (user_id,))
             return {"user_id": user_id, "data": uncapped}
     async with prisma_client.tx() as transaction:
         lock_tx: Final = cast("BudgetLimitsTransaction", transaction)  # cast-ok: Prisma implements raw queries
@@ -1797,6 +1799,7 @@ async def _write_user_update(
         row: Final = await user_tx_db(transaction).upsert(
             where={"user_id": user_id}, data={"create": rebased, "update": rebased}
         )
+        _ = await apply_user_limits(transaction, (user_id,))
     return {"user_id": user_id, "data": row}
 
 
@@ -2469,6 +2472,7 @@ async def bulk_user_update(
                         data={"budget_limits": windows_json},
                         atomicity="caller_transaction",
                     )
+                _ = await apply_user_limits(transaction, tuple(user.user_id for user in locked_users))
 
             for start in range(0, len(locked_users), _USER_CACHE_INVALIDATION_BATCH_SIZE):
                 await asyncio.gather(

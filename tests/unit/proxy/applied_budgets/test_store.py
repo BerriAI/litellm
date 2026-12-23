@@ -4,7 +4,14 @@ from typing import Final
 import pytest
 
 from litellm.proxy.applied_budgets.state import MigrationState
-from litellm.proxy.applied_budgets.store import every_worker_follows, load_state, report_state, save_state
+from litellm.proxy.applied_budgets.store import (
+    every_worker_follows,
+    follow_and_report,
+    followed_state,
+    load_state,
+    report_state,
+    save_state,
+)
 
 COPYING: Final = MigrationState(mode="on", phase="copying_limits", cursor="user-5", run=3)
 
@@ -46,3 +53,22 @@ async def test_a_worker_without_a_heartbeat_row_knows_its_report_was_lost(change
 async def test_the_job_waits_for_every_live_worker(behind: int, live: int, follows: bool) -> None:
     database: Final = FakeDatabase(rows=({"behind": behind, "live": live},))
     assert await every_worker_follows(database, COPYING) is follows
+
+
+@dataclass(frozen=True, slots=True)
+class UnreachableDatabase:
+    async def query_raw(self, query: str, *args: object) -> object:
+        raise ConnectionError("database is down")
+
+    async def execute_raw(self, query: str, *args: object) -> int:
+        raise ConnectionError("database is down")
+
+
+async def test_a_worker_that_cannot_read_the_state_keeps_acting_on_the_last_one_it_read() -> None:
+    row: Final = {"mode": "on", "phase": "copying_limits", "cursor": "user-5", "run": 3}
+    try:
+        await follow_and_report(FakeDatabase(rows=(row,), changed=1), "worker-1")
+        await follow_and_report(UnreachableDatabase(), "worker-1")
+        assert followed_state() == COPYING
+    finally:
+        await follow_and_report(FakeDatabase(), "worker-1")

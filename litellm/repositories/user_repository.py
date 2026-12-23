@@ -16,6 +16,7 @@ from typing_extensions import ReadOnly
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.user import LiteLLM_UserTable, SCIMPlaceholder
+from litellm.proxy.applied_budgets.limits import apply_user_limits
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository, DbRecord, record_to_dict
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
@@ -139,7 +140,7 @@ class _UserDb(Protocol):
 
 
 class _UserTransaction(_UserDb, Protocol):
-    async def execute_raw(self, query: str) -> int: ...
+    async def execute_raw(self, query: str, *args: object) -> int: ...
 
     async def query_raw(self, query: str, *args: object) -> object: ...
 
@@ -392,9 +393,11 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
                 return existing
             if await _count_billable_users(transaction.litellm_usertable) >= 5:
                 return None
-            return await transaction.litellm_usertable.upsert(
+            created: Final = await transaction.litellm_usertable.upsert(
                 where={"user_id": data["user_id"]}, data={"create": dict(data), "update": {}}
             )
+            _ = await apply_user_limits(transaction, (created.user_id,))
+            return created
 
     async def create_user(
         self,
