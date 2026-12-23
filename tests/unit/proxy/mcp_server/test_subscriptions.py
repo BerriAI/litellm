@@ -1512,19 +1512,32 @@ async def test_a_legacy_listener_that_lost_an_upstream_yields_its_caller_slot_to
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("per_caller", "held_listeners", "newcomer", "admitted", "closed_listeners"),
+    ("per_caller", "half_full", "held_listeners", "newcomer", "admitted", "closed_listeners"),
     [
-        pytest.param(1, (("apikey:a", True),), "apikey:a", True, [0], id="caller-full-own-lost"),
-        pytest.param(1, (("apikey:b", True), ("apikey:a", True)), "apikey:a", True, [1], id="own-lost-goes-first"),
-        pytest.param(8, (("apikey:b", True), ("apikey:c", False)), "apikey:a", True, [0], id="pool-full-other-lost"),
-        pytest.param(8, (("apikey:b", False), ("apikey:c", False)), "apikey:a", False, [], id="pool-full-healthy"),
-        pytest.param(1, (("apikey:b", True), ("apikey:a", False)), "apikey:a", False, [], id="caller-full-other-lost"),
-        pytest.param(1, (("key:b", True), ("key:c", True)), "key:a", True, [], id="no-pool-other-lost"),
+        pytest.param(1, False, (("apikey:a", True),), "apikey:a", True, [0], id="caller-full-own-lost"),
+        pytest.param(
+            1, False, (("apikey:b", True), ("apikey:a", True)), "apikey:a", True, [1], id="own-lost-goes-first"
+        ),
+        pytest.param(
+            8, False, (("apikey:b", True), ("apikey:c", False)), "apikey:a", True, [0], id="pool-full-other-lost"
+        ),
+        pytest.param(
+            8, False, (("apikey:b", False), ("apikey:c", False)), "apikey:a", False, [], id="pool-full-healthy"
+        ),
+        pytest.param(
+            1, False, (("apikey:b", True), ("apikey:a", False)), "apikey:a", False, [], id="caller-full-other-lost"
+        ),
+        pytest.param(1, False, (("key:b", True), ("key:c", True)), "key:a", True, [], id="no-pool-other-lost"),
+        pytest.param(2, True, (("apikey:b", True), ("apikey:c", False)), "apikey:a", True, [0], id="half-full-lost"),
+        pytest.param(
+            2, True, (("apikey:b", False), ("apikey:c", False)), "apikey:a", False, [], id="half-full-healthy"
+        ),
     ],
 )
 async def test_a_new_session_listener_reclaims_only_a_lost_listener_under_the_limit_that_is_full(
     monkeypatch: pytest.MonkeyPatch,
     per_caller: int,
+    half_full: bool,
     held_listeners: tuple[tuple[str, bool], ...],
     newcomer: str,
     admitted: bool,
@@ -1562,7 +1575,10 @@ async def test_a_new_session_listener_reclaims_only_a_lost_listener_under_the_li
         return (target("gone", _refuse_connection), healthy) if sessions[int(label)][1] else (healthy,)
 
     service: Final = subscriptions.GatewaySubscriptions(
-        max_per_caller=per_caller, max_per_api_key_pool=2, resolve_targets=resolve
+        max_listeners=4 if half_full else 128,
+        max_per_caller=per_caller,
+        max_per_api_key_pool=32 if half_full else 2,
+        resolve_targets=resolve,
     )
 
     def open_session(label: int) -> asyncio.Task[None]:
@@ -1605,6 +1621,82 @@ async def test_a_new_session_listener_reclaims_only_a_lost_listener_under_the_li
         for task in opened:
             task.cancel()
         await asyncio.gather(*opened, return_exceptions=True)
+
+
+async def _never_resolves(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+    await asyncio.Event().wait()
+    return ()
+
+
+async def _ask(service: subscriptions.GatewaySubscriptions, owner: str, pool: str | None) -> asyncio.Task[object]:
+    """A listen request that stays open when admitted and is already done when refused."""
+    request: Final = SubscriptionsListenRequestParams(notifications=SubscriptionFilter(tools_list_changed=True))
+    authorize: Final = AsyncMock(return_value=OperationContext(_caller=None))
+    task: Final = asyncio.create_task(
+        service.listen(context(Mock(spec=ServerSession)), request, authorize, owner, pool)
+    )
+    await asyncio.sleep(0)
+    return task
+
+
+async def _close(tasks: list[asyncio.Task[object]]) -> None:
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("order", "granted"),
+    [
+        pytest.param(tuple(pool for pool in range(1) for _ in range(33)), (32,), id="one-pool-alone"),
+        pytest.param(tuple(pool for pool in range(4) for _ in range(33)), (32, 32, 8, 8), id="one-after-another"),
+        pytest.param(tuple(pool for _ in range(33) for pool in range(4)), (16, 16, 16, 16), id="all-at-once"),
+    ],
+)
+async def test_api_key_pools_grow_past_a_callers_limit_only_while_half_the_slots_are_free(
+    order: tuple[int, ...], granted: tuple[int, ...]
+) -> None:
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=_never_resolves)
+    asked: Final[list[asyncio.Task[object]]] = []
+    admitted: Final = [0] * len(granted)
+    try:
+        for number, pool in enumerate(order):
+            asked.append(await _ask(service, f"apikey:{number}", f"ip:{pool}"))
+            admitted[pool] += not asked[-1].done()
+        assert tuple(admitted) == granted
+        for owner, pool in (("key:litellm", None), ("oauth:token", None), ("apikey:new", "ip:new")):
+            for _ in range(8):
+                asked.append(await _ask(service, owner, pool))
+                assert not asked[-1].done()
+    finally:
+        await _close(asked)
+
+
+@pytest.mark.asyncio
+async def test_a_half_full_worker_gives_a_pool_one_callers_limit_until_slots_free_up() -> None:
+    service: Final = subscriptions.GatewaySubscriptions(max_listeners=32, resolve_targets=_never_resolves)
+    others: Final = [await _ask(service, f"key:{number // 8}", None) for number in range(16)]
+    pooled: Final = [await _ask(service, f"apikey:{number}", "ip:shared") for number in range(8)]
+    asked: Final = [*others, *pooled]
+
+    async def next_in_pool() -> asyncio.Task[object]:
+        asked.append(await _ask(service, f"apikey:{len(asked)}", "ip:shared"))
+        return asked[-1]
+
+    try:
+        assert not any(task.done() for task in asked)
+        refused: Final = await next_in_pool()
+        assert refused.done()
+        assert "Caller subscription limit reached" in str(refused.exception())
+
+        await _close(others[:8])
+        assert (await next_in_pool()).done()
+
+        await _close(others[8:9])
+        assert not (await next_in_pool()).done()
+    finally:
+        await _close(asked)
 
 
 async def _offer_no_notifications(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:

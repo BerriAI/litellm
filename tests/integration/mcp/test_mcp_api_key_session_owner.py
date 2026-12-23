@@ -2,10 +2,11 @@ import asyncio
 import json
 import queue
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from itertools import chain
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -269,11 +270,13 @@ def _own_gateway(
 
 
 @contextmanager
-def _subscribing_gateway(gateway: Gateway, directory: Path) -> Iterator[str]:
+def _subscribing_gateway(
+    gateway: Gateway, directory: Path, extra: Mapping[str, object] = MappingProxyType({})
+) -> Iterator[str]:
     """The shared proxy does not advertise the protocol that has subscriptions/listen."""
     with _subscribable_upstream() as upstream:
         server: Final = {"url": upstream, "transport": "http", "protocol_version": "2026-07-28"}
-        settings: Final = {"mcp_advertised_versions": ["2025-11-25", "2026-07-28"]}
+        settings: Final = {"mcp_advertised_versions": ["2025-11-25", "2026-07-28"], **extra}
         with _own_gateway(gateway, directory, server, settings) as owned:
             yield str(owned.client.base_url).rstrip("/") + "/keyed/mcp"
 
@@ -348,6 +351,29 @@ def test_many_api_keys_behind_one_ip_share_a_subscription_ceiling(gateway: Gatew
         honored: Final = asyncio.run(run(url))
 
     assert honored == (True,) * 33
+
+
+def test_api_key_subscriptions_past_one_callers_limit_stop_at_half_the_worker(gateway: Gateway, tmp_path: Path) -> None:
+    async def run(url: str) -> tuple[bool | None, ...]:
+        admin: Final = {"x-litellm-api-key": "Bearer " + gateway.key}
+
+        def from_ip(last: int) -> dict[str, str]:
+            return {**_caller(), "X-Forwarded-For": f"203.0.113.{last}"}
+
+        async with AsyncExitStack() as held:
+            honored: Final = tuple(
+                [await _subscribe(held, url, from_ip(last), 8) for last in (1, 1, 1, 1, 2, 2, 2, 2, 3)]
+            )
+            async with AsyncExitStack() as extra:
+                with pytest.raises(MCPError, match="Caller subscription limit reached"):
+                    await _subscribe(extra, url, from_ip(3), 1)
+            return (*chain.from_iterable(honored), *await _subscribe(held, url, admin, 1))
+
+    proxied: Final = {"use_x_forwarded_for": True, "mcp_trusted_proxy_ranges": ["127.0.0.0/8"]}
+    with _subscribing_gateway(gateway, tmp_path, proxied) as url:
+        honored: Final = asyncio.run(run(url))
+
+    assert honored == (True,) * 73
 
 
 def test_each_api_key_has_its_own_subscription_limit(gateway: Gateway, tmp_path: Path) -> None:

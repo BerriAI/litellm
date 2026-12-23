@@ -651,7 +651,11 @@ class GatewaySubscriptions:
         """Whether the caller's limit and the pool's limit are reached."""
         owned: Final = sum(held == owner for held, _ in self._holders)
         pooled: Final = 0 if pool is None else sum(held == pool for _, held in self._holders)
-        return owned >= self._max_per_caller, pooled >= self._max_per_api_key_pool
+        # A pool grows past one caller's limit only while half the slots are free, so a few IPs with many
+        # API keys cannot take the whole worker from everyone else.
+        crowded: Final = self._slots.borrowed_tokens * 2 >= self._slots.total_tokens
+        pool_full: Final = pooled >= self._max_per_api_key_pool or (crowded and pooled >= self._max_per_caller)
+        return owned >= self._max_per_caller, pool_full
 
     async def _reclaim_degraded_slot(self, owner: str, pool: str | None) -> None:
         caller_full, pool_full = self._full_limits(owner, pool)
