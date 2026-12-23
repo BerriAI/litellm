@@ -30,9 +30,11 @@ from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_
 from litellm.litellm_core_utils.clientside_credential_handler import (
     blank_request_credentials_over_configured,
     clientside_credential_keys,
+    configures_credential,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     is_blank_credential,
-    is_clientside_credential,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    is_clientside_credential,
+    is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     uses_claude_subscription,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
@@ -802,6 +804,14 @@ def update_kwargs_with_deployment(
     deployment_model_name: Final = deployment.get("model_name")
     for key in _malformed_request_params_the_deployment_sets(deployment_params, defaults, kwargs):
         kwargs.pop(key)
+    if is_whitespace_only(kwargs.get("api_key")) and configures_credential(
+        "api_key", kwargs, deployment_params, defaults
+    ):
+        raise litellm_exceptions.BadRequestError(
+            message="api_key is only whitespace. Send a real key, or leave api_key out to use the model's own.",
+            model=str(deployment.get("model_name")),
+            llm_provider="",
+        )
     for key in blank_request_credentials_over_configured(kwargs, deployment_params, defaults):
         kwargs.pop(key)
     forwarded_authorization: Final = forwarded_caller_authorization(kwargs, deployment_params)

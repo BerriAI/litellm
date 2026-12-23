@@ -1222,11 +1222,14 @@ async def test_caller_credential_fields_ignore_the_user_information_the_proxy_ad
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blank", [None, ""])
-async def test_body_snapshot_leaves_out_a_blank_endpoint_but_keeps_a_real_one(blank: str | None) -> None:
+async def test_body_fields_leave_out_a_blank_endpoint_the_stored_body_keeps(blank: str | None) -> None:
     blank_base: Final = await _request_data_added_by_the_proxy({"api_base": blank, "base_url": blank}, {}, {})
     real_base: Final = await _request_data_added_by_the_proxy({"api_base": "https://caller.example/v1"}, {}, {})
 
-    assert {"api_base", "base_url"}.isdisjoint(blank_base["proxy_server_request"]["body"])
+    recorded: Final = blank_base["proxy_server_request"]
+    assert (recorded["body"]["api_base"], recorded["body"]["base_url"]) == (blank, blank)
+    assert {"api_base", "base_url"}.isdisjoint(recorded["body_fields"])
+    assert "body_fields" not in real_base["proxy_server_request"]
     assert real_base["proxy_server_request"]["body"]["api_base"] == "https://caller.example/v1"
 
 

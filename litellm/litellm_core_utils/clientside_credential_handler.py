@@ -105,6 +105,10 @@ def is_blank_configurable_credential(key: str, value: object) -> bool:
     return key in CONFIGURABLE_CREDENTIAL_KEYS and is_blank_credential(value)
 
 
+def is_whitespace_only(value: object) -> bool:
+    return isinstance(value, str) and value != "" and not value.strip()
+
+
 def _named_credential_values(
     request: Mapping[str, object], configured: tuple[Mapping[str, object], ...]
 ) -> Mapping[str, object]:
@@ -125,8 +129,12 @@ def blank_request_credentials_over_configured(
     )
     if not blank:
         return frozenset()
+    return frozenset(key for key in blank if configures_credential(key, request, *configured))
+
+
+def configures_credential(key: str, request: Mapping[str, object], *configured: Mapping[str, object]) -> bool:
     sources: Final = (*configured, _named_credential_values(request, configured))
-    return frozenset(key for key in blank if any(_sets(source, key) for source in sources))
+    return any(_sets(source, key) for source in sources)
 
 
 def _sets(params: Mapping[str, object], key: str) -> bool:

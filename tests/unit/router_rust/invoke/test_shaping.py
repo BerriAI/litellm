@@ -4,6 +4,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.exceptions import BadRequestError
 from litellm.models.credentials import CredentialItem
 from litellm.router_python_host import Endpoint
 from litellm.utils import with_named_credential
@@ -115,7 +116,6 @@ async def test_a_null_request_api_key_keeps_the_router_default() -> None:
 @pytest.mark.parametrize(
     ("configured", "sent"),
     [
-        pytest.param({"api_key": _CONFIGURED}, "   ", id="a whitespace caller key is the caller's own"),
         pytest.param({"api_key": _CONFIGURED}, "caller-key", id="a real caller key replaces the deployment's"),
         pytest.param({}, "", id="a blank key reaches a deployment that sets none"),
     ],
@@ -131,6 +131,29 @@ async def test_the_request_api_key_goes_through_when_it_overrides_nothing_blank(
 
     (call,) = host.calls_to("acompletion")
     assert call.kwargs["api_key"] == sent
+
+
+@pytest.mark.parametrize("whitespace", [" ", "   ", "\t"])
+@pytest.mark.asyncio
+async def test_a_whitespace_api_key_is_refused_where_it_would_replace_a_configured_key(whitespace: str) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment(api_key=_CONFIGURED)], num_retries=0)
+
+    with pytest.raises(BadRequestError, match="api_key is only whitespace"):
+        await complete(core, api_key=whitespace)
+
+    assert host.calls_to("acompletion") == []
+
+
+@pytest.mark.asyncio
+async def test_a_whitespace_api_key_reaches_a_deployment_that_sets_no_key() -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment()], num_retries=0)
+
+    await complete(core, api_key="   ")
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs["api_key"] == "   "
 
 
 class _BatchListHost(ScriptedHost):
