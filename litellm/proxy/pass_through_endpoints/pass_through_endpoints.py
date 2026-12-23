@@ -159,6 +159,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     request_sent_body,
     request_sent_json_object,
     safe_get_request_headers,
+    safe_get_request_parsed_body,
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
@@ -258,6 +259,7 @@ pass_through_endpoint_logging: Final = PassThroughEndpointLogging()
 
 _METADATA_KEYS: Final = frozenset(("litellm_metadata", "metadata"))
 _DECODED_JSON: Final = TypeAdapter(object)
+_OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RELAY_HEADERS: Final = TypeAdapter(dict[str, str])
 _RELAY_METADATA: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 _KEPT_OUT_OF_LITELLM_PARAMS: Final = _METADATA_KEYS | frozenset(wire_names(ProxyRequestState))
@@ -318,6 +320,33 @@ class _RegisteredPassThroughRoute(TypedDict):
 
 # Global registry to track registered pass-through routes and prevent memory leaks
 _registered_pass_through_routes: Final[dict[str, _RegisteredPassThroughRoute]] = {}
+
+
+def _build_json_request(
+    async_client: httpx.AsyncClient,
+    method: str,
+    url: httpx.URL,
+    *,
+    headers: Mapping[str, str] | None,
+    params: Mapping[str, object] | None,
+    body: object,
+) -> httpx.Request:
+    if body is None:
+        return async_client.build_request(method, url, headers=headers, params=params)  # pyright: ignore[reportArgumentType]  # legacy untyped query parameters
+    try:
+        content: Final = meteorjson.dumps(body)
+    except TypeError:
+        return async_client.build_request(method, url, headers=headers, params=params, json=body)  # pyright: ignore[reportArgumentType]  # legacy untyped query parameters
+    built: Final = async_client.build_request(method, url, headers=headers, params=params, content=content)  # pyright: ignore[reportArgumentType]  # legacy untyped query parameters
+    built.headers.setdefault("Content-Type", "application/json")
+    return built
+
+
+def _json_fingerprint(body: object) -> bytes | None:
+    try:
+        return meteorjson.dumps(body)
+    except TypeError:
+        return None
 
 
 def get_response_body(response: httpx.Response) -> dict | None:
@@ -742,12 +771,13 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
                 requested_query_params=requested_query_params,
                 validate_redirects=validate_redirects,
             )
-        generic_request: Final = async_client.build_request(
+        generic_request: Final = _build_json_request(
+            async_client,
             request.method,
             url,
             headers=headers,
             params=requested_query_params,
-            json=_parsed_body,
+            body=_parsed_body,
         )
         return await _send_with_redirect_check(
             async_client, generic_request, stream=True, validate_redirects=validate_redirects
@@ -2007,7 +2037,7 @@ async def pass_through_request(
             _parsed_body,
         )
 
-        parsed_client_body: Final = TypeAdapter(Mapping[str, object]).validate_python(_parsed_body)
+        parsed_client_body: Final = _OBJECT_MAPPING.validate_python(_parsed_body)
         client_body: Final = _prepare_passthrough_client_body(
             parsed_client_body,
             _client_sent_body(request, parsed_client_body, custom_body, is_multipart, strip_litellm_params),
@@ -2047,6 +2077,7 @@ async def pass_through_request(
         )
         litellm_trace_id: Final[str | None] = get_chain_id_from_headers(dict(request.headers))
         received_body_for_logging: Final = safe_dumps(await truncate_base64_in_messages_async(_parsed_body))
+        received_body_fingerprint: Final = _json_fingerprint(_parsed_body)
         logging_obj = Logging(
             model=passthrough_model,
             messages=[{"role": "user", "content": received_body_for_logging}],
@@ -2096,10 +2127,10 @@ async def pass_through_request(
             endpoint_type=endpoint_type,
         )
         _check_customer_passthrough_model_access(
-            request, TypeAdapter(Mapping[str, object]).validate_python(_parsed_body), user_api_key_dict, llm_router
+            request, _OBJECT_MAPPING.validate_python(_parsed_body), user_api_key_dict, llm_router
         )
         if custom_llm_provider in ("laya", "bespoke"):
-            hook_body: Final = TypeAdapter(dict[str, object]).validate_python(_parsed_body)
+            hook_body: Final = _METADATA_ADAPTER.validate_python(_parsed_body)
             hook_model: Final = hook_body.get("model")
             decision_body: Final = MappingProxyType(
                 {
@@ -2110,12 +2141,10 @@ async def pass_through_request(
                 }
             )
             _ = validate_oss_request(custom_llm_provider, decision_body)
-            _parsed_body = TypeAdapter(dict[str, object]).validate_python(decision_body)
+            _parsed_body = _METADATA_ADAPTER.validate_python(decision_body)
         if client_body.eu_jev_body is not None:
-            _parsed_body = TypeAdapter(dict[str, object]).validate_python(  # rebind-ok: body is rebound per stage
-                eu_jev_upstream_body(
-                    TypeAdapter(Mapping[str, object]).validate_python(_parsed_body), client_body.eu_jev_body
-                )
+            _parsed_body = _METADATA_ADAPTER.validate_python(  # rebind-ok: body is rebound per stage
+                eu_jev_upstream_body(_OBJECT_MAPPING.validate_python(_parsed_body), client_body.eu_jev_body)
             )
         resolved_timeout: Final = resolve_pass_through_request_timeout(timeout)
         async_client_obj: Final = get_async_httpx_client(
@@ -2315,7 +2344,11 @@ async def pass_through_request(
             ),
             _METADATA_ADAPTER.validate_python(kwargs["litellm_params"]),
         )
-        hooked_body_for_logging: Final = safe_dumps(await truncate_base64_in_messages_async(_parsed_body))
+        hooked_body_for_logging: Final = (
+            received_body_for_logging
+            if received_body_fingerprint is not None and received_body_fingerprint == _json_fingerprint(_parsed_body)
+            else safe_dumps(await truncate_base64_in_messages_async(_parsed_body))
+        )
         logging_obj.pre_call(
             input=[{"role": "user", "content": hooked_body_for_logging}],
             api_key="",
@@ -2366,12 +2399,13 @@ async def pass_through_request(
                         content=state_raw_body,
                     )
                     if state_raw_body is not None
-                    else async_client.build_request(
+                    else _build_json_request(
+                        async_client,
                         request.method,
                         url,
                         params=requested_query_params,
                         headers=outbound_headers,
-                        json=forwarded_json_body,
+                        body=forwarded_json_body,
                     )
                 )
 
@@ -2996,7 +3030,9 @@ async def _parse_request_data_by_content_type(
         # ✅ Handle JSON
         try:
             json_body: Final = require_attributes(
-                _DECODED_JSON.validate_python(await request.json()), _SupportsGet, "get"
+                _DECODED_JSON.validate_python(safe_get_request_parsed_body(request) or await request.json()),
+                _SupportsGet,
+                "get",
             )
             query_params_data = json_body.get("query_params")
             custom_body_data = json_body.get("custom_body")

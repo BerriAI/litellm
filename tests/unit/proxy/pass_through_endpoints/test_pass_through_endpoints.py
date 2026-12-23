@@ -2485,7 +2485,7 @@ async def test_pass_through_request_preserves_caller_streaming_request_field(bod
                 assert captured_hook_data.get("is_streaming_request") == "caller-value"
                 assert captured_hook_data.get("stream") is body_stream
 
-                upstream_json = async_client.build_request.call_args.kwargs["json"]
+                upstream_json = json.loads(async_client.build_request.call_args.kwargs["content"])
                 assert upstream_json["is_streaming_request"] == "caller-value"
                 assert "litellm_server_streaming_classification" not in upstream_json
                 assert upstream_json["contents"] == request_body["contents"]
@@ -2544,7 +2544,7 @@ async def test_streaming_pass_through_drops_marker_after_hook_rebuilds_body_from
                     user_api_key_dict=UserAPIKeyAuth(),
                 )
 
-                upstream_json = async_client.build_request.call_args.kwargs["json"]
+                upstream_json = json.loads(async_client.build_request.call_args.kwargs["content"])
                 assert upstream_json == request_body, upstream_json
 
 
@@ -15893,3 +15893,44 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
 
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"model": "claude", "messages": [{"role": "user", "content": 'héllo "wörld" \n 日本語 😀'}], "stream": False},
+        {"nested": {"list": [1, -2, True, None, {"k": ""}]}, "max_tokens": 2**40},
+        {"beyond_64_bits": 2**70, "text": "é"},
+        {},
+    ],
+)
+def test_upstream_json_request_matches_the_body_and_headers_httpx_would_send(body: dict[str, object]) -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _build_json_request
+
+    client: Final = httpx.AsyncClient()
+    url: Final = httpx.URL("https://upstream.test/v1/messages")
+    headers: Final = {"x-api-key": "k"}
+    expected: Final = client.build_request("POST", url, headers=headers, params={"a": "b"}, json=body)
+
+    built: Final = _build_json_request(client, "POST", url, headers=headers, params={"a": "b"}, body=body)
+
+    assert built.content == expected.content
+    assert dict(built.headers) == dict(expected.headers)
+    assert built.url == expected.url
+
+
+def test_upstream_json_request_keeps_the_caller_content_type_and_sends_no_body_for_none() -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _build_json_request
+
+    client: Final = httpx.AsyncClient()
+    url: Final = httpx.URL("https://upstream.test/v1/messages")
+    vendor_type: Final = "application/vnd.api+json"
+
+    typed: Final = _build_json_request(
+        client, "POST", url, headers={"content-type": vendor_type}, params=None, body={"a": 1}
+    )
+    empty: Final = _build_json_request(client, "GET", url, headers=None, params=None, body=None)
+
+    assert typed.headers["content-type"] == vendor_type
+    assert empty.content == b""
+    assert "content-type" not in empty.headers
