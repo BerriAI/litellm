@@ -311,6 +311,7 @@ if TYPE_CHECKING:
     from litellm.proxy.proxy_server import MappedUserId
 
 _RepositoryModelT = TypeVar("_RepositoryModelT", bound=BaseModel)
+_KeyRowT = TypeVar("_KeyRowT")
 
 
 class _UserRowLike(Protocol):
@@ -8783,6 +8784,34 @@ def _validate_sort_params(
     ]
 
 
+async def _find_keys_page(
+    table: TableActions[_KeyRowT],
+    *,
+    sort_by: str | None,
+    where: Mapping[str, object],
+    skip: int,
+    take: int,
+    order: Mapping[str, object] | Sequence[Mapping[str, object]],
+    include: Mapping[str, object] | None = None,
+) -> Sequence[_KeyRowT]:
+    """Sorting by ``user_id`` counts both NULL and empty owners as ownerless and pages them last."""
+    if sort_by != "user_id":
+        return await table.find_many(where=where, skip=skip, take=take, order=order, include=include)
+    owned_where: Final = {"AND": [where, {"user_id": {"not": ""}}]}  # SQL `<> ''` also drops NULL
+    owned: Final = await table.find_many(where=owned_where, skip=skip, take=take, order=order, include=include)
+    if len(owned) == take:
+        return owned
+    owned_count: Final = await table.count(where=owned_where)
+    ownerless: Final = await table.find_many(
+        where={"AND": [where, {"OR": [{"user_id": None}, {"user_id": ""}]}]},
+        skip=max(skip - owned_count, 0),
+        take=take - len(owned),
+        order={"token": "asc"},
+        include=include,
+    )
+    return (*owned, *ownerless)
+
+
 def _build_expires_where_clause(expires_filter: str, now: datetime) -> dict[str, object]:
     if expires_filter == "expired":
         return {"AND": [{"expires": {"not": None}}, {"expires": {"lt": now}}]}
@@ -9031,7 +9060,9 @@ async def list_key_helper(
 
     # Fetch keys with pagination
     if use_deleted_table:
-        keys = await DeletedVerificationTokenRepository(prisma_client).table.find_many(
+        keys = await _find_keys_page(
+            DeletedVerificationTokenRepository(prisma_client).table,
+            sort_by=sort_by,
             where=where,
             skip=skip,
             take=size,
@@ -9045,7 +9076,9 @@ async def list_key_helper(
             ),
         )
     else:
-        keys = await VerificationTokenRepository(prisma_client).table.find_many(
+        keys = await _find_keys_page(
+            VerificationTokenRepository(prisma_client).table,
+            sort_by=sort_by,
             where=where,
             skip=skip,
             take=size,

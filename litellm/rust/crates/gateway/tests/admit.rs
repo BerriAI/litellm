@@ -19,7 +19,7 @@ use axum::{
 use litellm_config::{Config, Environment};
 use litellm_gateway::{StoredConfig, host::auth::AuthStore};
 use litellm_license::Entitlements;
-use litellm_model_catalog::{CostMap, IntegrityLimits};
+use litellm_model_catalog::{BUNDLED_REGISTRY, CostMap, IntegrityLimits};
 use litellm_repositories::StoredObjects;
 use rstest::rstest;
 use serde::Deserialize;
@@ -67,6 +67,9 @@ struct Scenario {
     /// What the identity provider answers at its JWKS URL.
     #[serde(default)]
     jwks: Jwks,
+    /// The rows the cost map holds beside the bundled ones, each under its key.
+    #[serde(default)]
+    cost_map_rows: serde_json::Map<String, serde_json::Value>,
     requests: Vec<Sent>,
 }
 
@@ -453,6 +456,19 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
     let state = litellm_gateway::AppState::over(&config, &Environment::default(), &resources)
         .await
         .unwrap();
+    if !scenario.cost_map_rows.is_empty() {
+        let mut rows: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(BUNDLED_REGISTRY).unwrap();
+        rows.extend(scenario.cost_map_rows.clone());
+        state.inference.install(
+            CostMap::read(
+                &serde_json::to_vec(&rows).unwrap(),
+                None,
+                IntegrityLimits::UNCHECKED,
+            )
+            .unwrap(),
+        );
+    }
     let state = match scenario.enterprise {
         false => state,
         true => litellm_gateway::AppState {

@@ -124,7 +124,7 @@ def age(store: Store, seconds: int) -> None:
         )
 
 
-Point = Literal["login", "first", "later", "commit", "reply"]
+Point = Literal["login", "first", "later", "commit", "reply", "copy", "publish"]
 
 
 # "later" is the operation's own first statement: BEGIN, five settings and four setup reads come before it.
@@ -133,7 +133,10 @@ _BODY: Final = 11
 
 @dataclass(frozen=True)
 class Stall:
-    """Which connection stops being answered and where. "reply" forwards the COMMIT and swallows its answer."""
+    """Which connection stops being answered and where. "reply" forwards the COMMIT and swallows its answer.
+
+    "copy" holds the first row of a COPY back until heal(). "publish" stops at the first inventory update.
+    """
 
     connection: int
     point: Point
@@ -149,11 +152,13 @@ class Pooler:
         self.delay = delay
         self.connections = 0
         self.stalled = asyncio.Event()
+        self.healed = asyncio.Event()
         self.dsn = url
         self._tasks = set[asyncio.Task[None]]()
 
     def heal(self) -> None:
         self.stall = None
+        self.healed.set()
 
     def connection(self) -> tuple[str, str | None]:
         return self.dsn, None
@@ -228,12 +233,16 @@ class Pooler:
                         (point == "first" and statements == 1)
                         or (point == "later" and statements == _BODY)
                         or (point == "commit" and sql == b"COMMIT")
+                        or (point == "publish" and sql.startswith(b'UPDATE "LiteLLM_ResourceDiscoveryInventory"'))
                     ):
                         return await self._silence(reader)
                     if point == "reply" and sql == b"COMMIT":
                         muted.set()
                         server.write(header + body)
                         return await self._silence(reader)
+                if point == "copy" and header[:1] == b"d" and not self.stalled.is_set():
+                    self.stalled.set()
+                    await self.healed.wait()
                 await asyncio.sleep(self.delay)
                 server.write(header + body)
         finally:

@@ -7,7 +7,13 @@ a worker has started with none exited and Granian not shutting down. A worker th
 that exit stops the instance with exit code 1, as uvicorn's supervisor stops on a worker's startup failure.
 Granian's own crash-loop check only catches a replacement that exits within 5.5 s of its spawn, which a LiteLLM
 startup outlasts, so a replacement, a worker spawned after respawn turned on, that exits within 5.5 s after it
-reported its startup also turns respawn off, unless Granian is shutting down. Thread workers and Windows keep
+reported its startup also turns respawn off, unless Granian is shutting down. A reload (SIGHUP) stops every running
+worker on purpose, so each reload starts a new generation of replacements and a worker of an older generation
+that exits is not counted. A worker recreates the reports directory when a temp cleaner removed it, so a
+replacement that fails its startup can still stop the instance. A replacement that exits before it reports
+anything, like an out-of-memory kill or a failed import during startup, cannot report its failure, so once
+two processes in a row in one worker slot exit that way respawn turns off and the third one's exit stops the
+instance instead of retrying forever. Thread workers and Windows keep
 Granian's default of stopping on the first exit, since their workers share one process id or run as one worker.
 """
 
@@ -17,10 +23,10 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Final, NamedTuple, Protocol
 from uuid import uuid4
 
 from litellm._logging import print_startup_message, print_startup_warning
@@ -32,6 +38,11 @@ STOP_WARNING: Final = "LiteLLM Proxy: a Granian worker failed its startup, so th
 CRASH_LOOP_WARNING: Final = (
     "LiteLLM Proxy: a Granian worker exited right after its startup, so the next worker exit stops the proxy"
 )
+UNREPORTED_STARTUPS_WARNING: Final = (
+    "LiteLLM Proxy: Granian workers keep exiting before their startup finishes, so the next worker exit stops the proxy"
+)
+
+_UNREPORTED_STARTUPS: Final = 2
 _CRASH_LOOP_NS: Final = 5_500_000_000
 _POLL_SECONDS: Final = 0.1
 _ACKNOWLEDGE_POLLS: Final = 20
@@ -45,6 +56,8 @@ class GranianServer(Protocol):
 
     def serve(self) -> None: ...
 
+    def on_reload(self, hook: Callable[[], object]) -> object: ...
+
 
 def _report(name: str) -> Path | None:
     directory: Final = os.environ.get(STARTUP_REPORTS_ENV)
@@ -52,6 +65,7 @@ def _report(name: str) -> Path | None:
         return None
     report: Final = Path(directory, name)
     try:
+        report.parent.mkdir(mode=0o700, exist_ok=True)
         report.touch()
     except OSError:
         return None
@@ -59,7 +73,8 @@ def _report(name: str) -> Path | None:
 
 
 def report_worker_started() -> None:
-    prefix: Final = _REPLACED if REPLACEMENT_ENV in os.environ else _STARTED
+    generation: Final = os.environ.get(REPLACEMENT_ENV)
+    prefix: Final = _STARTED if generation is None else f"{_REPLACED}{generation}-"
     _ = _report(f"{prefix}{os.getpid()}-{time.monotonic_ns()}-{uuid4().hex}")
 
 
@@ -83,9 +98,16 @@ def process_is_running(pid: int) -> bool:
     return True
 
 
-def _exited_right_after_its_startup(report: Path, now_ns: int, worker_is_running: Callable[[int], bool]) -> bool:
-    pid, started_ns, _ = report.name.removeprefix(_REPLACED).split("-")
-    if now_ns - int(started_ns) <= _CRASH_LOOP_NS:
+def start_a_generation_of_replacements() -> None:
+    if REPLACEMENT_ENV in os.environ:
+        os.environ[REPLACEMENT_ENV] = uuid4().hex
+
+
+def _exited_right_after_its_startup(
+    report: Path, generation: str | None, now_ns: int, worker_is_running: Callable[[int], bool]
+) -> bool:
+    reported_generation, pid, started_ns, _ = report.name.removeprefix(_REPLACED).split("-")
+    if reported_generation == generation and now_ns - int(started_ns) <= _CRASH_LOOP_NS:
         return not worker_is_running(int(pid))
     report.unlink(missing_ok=True)
     return False
@@ -94,10 +116,43 @@ def _exited_right_after_its_startup(report: Path, now_ns: int, worker_is_running
 def _a_replacement_exited_right_after_its_startup(
     directory: Path, worker_is_running: Callable[[int], bool], clock: Callable[[], int]
 ) -> bool:
+    generation: Final = os.environ.get(REPLACEMENT_ENV)
     now: Final = clock()
     return any(
-        _exited_right_after_its_startup(report, now, worker_is_running) for report in directory.glob(f"{_REPLACED}*")
+        _exited_right_after_its_startup(report, generation, now, worker_is_running)
+        for report in directory.glob(f"{_REPLACED}*")
     )
+
+
+def _reported_pids(directory: Path) -> frozenset[int]:
+    started: Final = (report.name.split("-")[1] for report in directory.glob(f"{_STARTED}*"))
+    replaced: Final = (report.name.split("-")[2] for report in directory.glob(f"{_REPLACED}*"))
+    return frozenset(int(pid) for pid in (*started, *replaced))
+
+
+class _Startups(NamedTuple):
+    """Per worker slot, its process and how many processes in a row were replaced before reporting a startup."""
+
+    generation: str
+    pids: Mapping[int, int]
+    reported: frozenset[int]
+    unreported_in_a_row: Mapping[int, int]
+
+
+def _unreported_in_a_row(seen: _Startups, slot: int, pid: int, reported: frozenset[int]) -> int:
+    previous: Final = seen.pids.get(slot, pid)
+    if pid in reported or previous in reported:
+        return 0
+    return seen.unreported_in_a_row.get(slot, 0) + (previous != pid)
+
+
+def _observe_startups(seen: _Startups, directory: Path, workers: Mapping[int, int], generation: str) -> _Startups:
+    reported: Final = seen.reported | _reported_pids(directory)
+    if generation != seen.generation:
+        return _Startups(generation, workers, frozenset(workers.values()), {})
+    pids: Final = {**seen.pids, **workers}
+    in_a_row: Final = {slot: _unreported_in_a_row(seen, slot, pid, reported) for slot, pid in pids.items()}
+    return _Startups(generation, pids, reported & frozenset(pids.values()), in_a_row)
 
 
 def _failures(directory: Path) -> tuple[Path, ...]:
@@ -137,12 +192,22 @@ def _replace_until_a_startup_fails(
     worker_is_running: Callable[[int], bool],
     clock: Callable[[], int],
     stopped: threading.Event,
+    worker_pids: Callable[[], Mapping[int, int]],
 ) -> None:
-    os.environ[REPLACEMENT_ENV] = "1"
+    generation: Final = uuid4().hex
+    os.environ[REPLACEMENT_ENV] = generation
     turn_respawn(True)
     print_startup_message(RESPAWN_ON_NOTICE)
+    startups = _Startups(generation, {}, frozenset(), {})  # rebind-ok: carried from one poll to the next
     while not stopped.wait(_POLL_SECONDS):
         if _stopped_after_a_failure(turn_respawn, directory):
+            return
+        startups = _observe_startups(
+            startups, directory, worker_pids(), os.environ.get(REPLACEMENT_ENV, startups.generation)
+        )
+        if not shutting_down() and max(startups.unreported_in_a_row.values(), default=0) >= _UNREPORTED_STARTUPS:
+            turn_respawn(False)
+            print_startup_warning(f"{UNREPORTED_STARTUPS_WARNING}\n")
             return
         if not shutting_down() and _a_replacement_exited_right_after_its_startup(directory, worker_is_running, clock):
             turn_respawn(False)
@@ -158,9 +223,12 @@ def _supervise(
     worker_is_running: Callable[[int], bool],
     clock: Callable[[], int],
     stopped: threading.Event,
+    worker_pids: Callable[[], Mapping[int, int]],
 ) -> None:
     if _a_worker_started(directory, a_worker_exited, shutting_down, stopped):
-        _replace_until_a_startup_fails(turn_respawn, directory, shutting_down, worker_is_running, clock, stopped)
+        _replace_until_a_startup_fails(
+            turn_respawn, directory, shutting_down, worker_is_running, clock, stopped, worker_pids
+        )
     while not stopped.wait(_POLL_SECONDS):
         _acknowledge(_failures(directory))
 
@@ -173,6 +241,7 @@ def respawn_after_startup(
     worker_is_running: Callable[[int], bool] = process_is_running,
     temp_root: str | None = None,
     clock: Callable[[], int] = time.monotonic_ns,
+    worker_pids: Callable[[], Mapping[int, int]] = dict,
 ) -> Generator[None, None, None]:
     try:
         directory: Final = Path(tempfile.mkdtemp(prefix="litellm_granian_startup_", dir=temp_root))
@@ -184,7 +253,7 @@ def respawn_after_startup(
     stopped: Final = threading.Event()
     watcher: Final = threading.Thread(
         target=_supervise,
-        args=(turn_respawn, directory, a_worker_exited, shutting_down, worker_is_running, clock, stopped),
+        args=(turn_respawn, directory, a_worker_exited, shutting_down, worker_is_running, clock, stopped, worker_pids),
         name="granian-respawn",
         daemon=True,
     )
@@ -219,5 +288,15 @@ def serve_replacing_dead_workers(
     def shutting_down() -> bool:
         return bool(getattr(server, "interrupt_signal", False))
 
-    with respawn_after_startup(turn_respawn, a_worker_exited, shutting_down, worker_is_running):
+    def worker_pids() -> Mapping[int, int]:
+        workers: Final[tuple[object, ...]] = tuple(getattr(server, "wrks", ()))
+        pids: Final = (
+            (getattr(worker, "idx", None), getattr(getattr(worker, "inner", None), "pid", None)) for worker in workers
+        )
+        return {slot: pid for slot, pid in pids if isinstance(slot, int) and isinstance(pid, int)}
+
+    _ = server.on_reload(start_a_generation_of_replacements)
+    with respawn_after_startup(
+        turn_respawn, a_worker_exited, shutting_down, worker_is_running, worker_pids=worker_pids
+    ):
         server.serve()
