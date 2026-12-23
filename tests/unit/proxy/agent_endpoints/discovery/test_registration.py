@@ -230,6 +230,55 @@ def test_an_address_that_cannot_be_decoded_leaves_only_its_own_agent_unresolved(
     assert match(FOUNDRY, FOUNDRY.scope + "/Support", agents) == registered("Support")
 
 
+A2A_PATH: Final = "/agents/{}/endpoint/protocols/a2a"
+RESOURCE_URL: Final = "https://finance.openai.azure.com"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        FOUNDRY_URL + A2A_PATH.format("Support"),
+        FOUNDRY_URL + A2A_PATH.format("Support") + "/agentCard/v0.3?api-version=v1",
+        FOUNDRY_URL.replace("Azure.Project", "Other") + A2A_PATH.format("Billing"),
+    ],
+)
+def test_the_documented_address_of_another_foundry_agent_rules_it_out(url: str) -> None:
+    assert match(FOUNDRY, FOUNDRY.scope + "/Billing", {"Support": {"api_base": url}}) == NOT_REGISTERED
+    assert registration(FOUNDRY, FOUNDRY.scope + "/Billing", {"Support": Target({}, url)}, True) == NOT_REGISTERED
+
+
+@pytest.mark.parametrize("path", ["", "/", "/openai", "/openai/v1", "/openai/deployments/gpt-4o/chat/completions"])
+def test_a_model_on_the_azure_openai_resource_is_not_a_foundry_agent(path: str) -> None:
+    params: Final = {"model": "azure/gpt-4o", "custom_llm_provider": "azure", "api_base": RESOURCE_URL + path}
+    assert match(FOUNDRY, FOUNDRY.scope + "/Billing", {"Support": params}) == NOT_REGISTERED
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"api_base": FOUNDRY_URL + A2A_PATH.format("Billing")},
+        {"api_base": FOUNDRY_URL + A2A_PATH.format("billing")},
+        {"api_base": FOUNDRY_URL.replace("Azure.Project", "azure.project") + A2A_PATH.format("Billing")},
+        {"api_base": FOUNDRY_URL + A2A_PATH.format("Support") + "/../../../../Billing/endpoint/protocols/a2a"},
+        {"api_base": FOUNDRY_URL + A2A_PATH.format("%42illing")},
+        {"api_base": FOUNDRY_URL + "/agents/Support"},
+        {"api_base": FOUNDRY_URL + A2A_PATH.format("Support") + "/api/projects/Azure.Project/agents/Billing"},
+        {"api_base": FOUNDRY_URL + A2A_PATH.format("Support") + "#"},
+        {"api_base": "https://finance.services.ai.azure.com:443/api/projects/Azure.Project" + A2A_PATH.format("Support")},
+        {"api_base": "http://finance.openai.azure.com"},
+        {"api_base": RESOURCE_URL + "/api/projects/Azure.Project"},
+        {"api_base": RESOURCE_URL + "/openai/agents/Billing"},
+        {"api_base": RESOURCE_URL + "/openai/applications/x"},
+        {"api_base": RESOURCE_URL + "/anything"},
+        {"api_base": RESOURCE_URL, "extra_body": {"agent_reference": {"name": "Billing"}}},
+        {"api_base": RESOURCE_URL, "agent_reference": {"name": "Billing"}},
+        {"api_base": RESOURCE_URL, "model": "azure_ai/responses/agents/Billing", "custom_llm_provider": "azure_ai"},
+    ],
+)
+def test_an_address_that_may_reach_the_agent_stays_unresolved(params: Mapping[str, object]) -> None:
+    assert match(FOUNDRY, FOUNDRY.scope + "/Billing", {"Support": params}) == unresolved("Support")
+
+
 def test_registered_foundry_agent_does_not_hide_its_neighbors() -> None:
     target: Final = {"model": "agents/Billing", "custom_llm_provider": "azure_ai", "api_base": FOUNDRY_URL}
     assert match(FOUNDRY, FOUNDRY.scope + "/Refunds", {"Billing": target}) == NOT_REGISTERED
