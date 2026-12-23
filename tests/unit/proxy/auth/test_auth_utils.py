@@ -5954,7 +5954,78 @@ def test_rag_ingest_vector_store_still_rejects_aws_credentials(route: str, param
         )
 
 
-_VERTEX_TARGET_PARAMS: Final = ("vertex_location", "vertex_project", "vertex_ai_location", "vertex_ai_project")
+def _single_deployment_router(model_name: str, model: str) -> Router:
+    return Router(model_list=[{"model_name": model_name, "litellm_params": {"model": model, "api_key": "configured"}}])
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize("model", ["openai/gpt-5.6", "anthropic/claude-sonnet-5-6", "claude-sonnet-5-6"])
+def test_aws_credentials_and_region_pass_on_a_group_with_no_aws_deployment(param: str, model: str) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "no-aws", param: None},
+            general_settings={},
+            llm_router=_single_deployment_router("no-aws", model),
+            model="no-aws",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/us.anthropic.claude-haiku-5-5",
+        "anthropic.claude-haiku-5-5-v1:0",
+        "bedrock_mantle/openai.gpt-oss-120b",
+        "sagemaker/endpoint",
+        "sagemaker_chat/endpoint",
+        "sagemaker_nova/endpoint",
+        "aws_polly/standard",
+        "strands_decider/decider",
+    ],
+)
+def test_aws_credentials_and_region_are_rejected_on_a_group_that_reads_them(param: str, model: str) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "group", param: "caller-chosen"},
+            general_settings={},
+            llm_router=_single_deployment_router("group", model),
+            model="group",
+        )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize("model", ["unserved-group", ""])
+def test_aws_credentials_and_region_are_rejected_when_no_deployment_serves_the_model(param: str, model: str) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": model, param: "caller-chosen"},
+            general_settings={},
+            llm_router=_single_deployment_router("no-aws", "openai/gpt-5.6"),
+            model=model,
+        )
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+def test_aws_credentials_and_region_are_rejected_when_a_fallback_reads_them(param: str) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "no-aws", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
+            {"model_name": "pinned-bedrock", "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5"}},
+        ]
+    )
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "no-aws", param: "caller-chosen", "fallbacks": ["pinned-bedrock"]},
+            general_settings={},
+            llm_router=router,
+            model="no-aws",
+        )
+
+
+_VERTEX_TARGET_PARAMS: Final =("vertex_location", "vertex_project", "vertex_ai_location", "vertex_ai_project")
 
 
 def _vertex_pinned_router(configurable_clientside_auth_params: list[str]) -> Router:

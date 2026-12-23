@@ -400,6 +400,17 @@ _VERTEX_TARGET_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
         LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
     )
 )
+_AWS_CREDENTIAL_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
+    (
+        LlmProviders.BEDROCK.value,
+        LlmProviders.BEDROCK_MANTLE.value,
+        LlmProviders.SAGEMAKER.value,
+        LlmProviders.SAGEMAKER_CHAT.value,
+        LlmProviders.SAGEMAKER_NOVA.value,
+        LlmProviders.AWS_POLLY.value,
+        LlmProviders.STRANDS_DECIDER.value,
+    )
+)
 
 
 def _deployment_provider(litellm_params: LiteLLMParamsTypedDict) -> str | None:
@@ -412,12 +423,14 @@ def _deployment_provider(litellm_params: LiteLLMParamsTypedDict) -> str | None:
             return None
 
 
-def _model_group_reads_vertex_target(model: str, llm_router: Router | None, team_id: str | None = None) -> bool:
+def _model_group_reads(
+    reading_providers: frozenset[str], model: str, llm_router: Router | None, team_id: str | None = None
+) -> bool:
     if llm_router is None:
         return True
     deployments: Final = _model_group_deployments(model, llm_router, team_id)
     providers: Final = frozenset(_deployment_provider(deployment["litellm_params"]) for deployment in deployments)
-    return not deployments or None in providers or bool(providers & _VERTEX_TARGET_READING_PROVIDERS)
+    return not deployments or None in providers or bool(providers & reading_providers)
 
 
 def _allow_model_level_clientside_configurable_parameters(
@@ -817,7 +830,15 @@ _MAX_OPT_IN_FALLBACK_MODELS: Final = 100
 class _OptInGroups:
     every: tuple[str, ...]
     vertex_target: tuple[str, ...]
+    aws: tuple[str, ...]
     team_id: str | None = None
+
+    def checked_for(self, param: str) -> tuple[str, ...]:
+        if param in VERTEX_TARGET_PARAMS:
+            return self.vertex_target
+        if param in AWS_CREDENTIAL_AND_REGION_PARAMS:
+            return self.aws
+        return self.every
 
 
 _OptInKey = tuple[str | tuple[str, str | None], ...]
@@ -866,7 +887,14 @@ def _resolve_opt_in_groups(
     )
     return _OptInGroups(
         every=every,
-        vertex_target=tuple(group for group in every if _model_group_reads_vertex_target(group, llm_router, team_id)),
+        vertex_target=tuple(
+            group for group in every if _model_group_reads(_VERTEX_TARGET_READING_PROVIDERS, group, llm_router, team_id)
+        ),
+        aws=tuple(
+            group
+            for group in every
+            if _model_group_reads(_AWS_CREDENTIAL_READING_PROVIDERS, group, llm_router, team_id)
+        ),
         team_id=team_id,
     )
 
@@ -1013,9 +1041,7 @@ def _check_banned_params(
                 team_id=opt_in_groups().team_id,
             )
             is True
-            for model_group in (
-                opt_in_groups().vertex_target if param in VERTEX_TARGET_PARAMS else opt_in_groups().every
-            )
+            for model_group in opt_in_groups().checked_for(param)
         ):
             # Per-param opt-in: only THIS param is permitted by the
             # deployment's ``configurable_clientside_auth_params``. Skip

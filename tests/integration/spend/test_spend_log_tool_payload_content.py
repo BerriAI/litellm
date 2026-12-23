@@ -336,7 +336,6 @@ def test_stored_chat_response_keeps_logprob_tokens(gateway: Gateway, tmp_path: P
             model="openai/gpt-4o-mini",
             api_base=wire.url,
             api_key="synthetic-openai-key",
-            configurable_clientside_auth_params=["aws_secret_access_key"],
         )
         api_key: Final = scenario.key(key_alias=f"spend-log-h1-{uuid4()}", models=[model])
         response: Final = isolated.request(
@@ -430,7 +429,6 @@ def test_stored_messages_keep_tool_use_input(gateway: Gateway, tmp_path: Path) -
             model="anthropic/claude-sonnet-4-5-20250929",
             api_base=wire.url,
             api_key="synthetic-anthropic-key",
-            configurable_clientside_auth_params=["aws_secret_access_key"],
         )
         response: Final = isolated.request(
             "POST",
@@ -609,7 +607,6 @@ def test_previous_response_id_replay_sends_real_tool_payloads(gateway: Gateway, 
             model="anthropic/claude-sonnet-4-5-20250929",
             api_base=wire.url,
             api_key="synthetic-anthropic-key",
-            configurable_clientside_auth_params=["aws_secret_access_key"],
         )
         first_response: Final = isolated.request(
             "POST",
@@ -767,7 +764,6 @@ def test_chat_sdk_keeps_logprob_tokens(gateway: Gateway, tmp_path: Path, client_
             model="openai/gpt-4o-mini",
             api_base=wire.url,
             api_key="synthetic-openai-key",
-            configurable_clientside_auth_params=["aws_secret_access_key"],
         )
         response_id: Final = _openai_sdk_chat_response_id(
             isolated,
@@ -820,7 +816,6 @@ def test_chat_sdk_stream_include_usage_masks_request_fields(gateway: Gateway, tm
             model="openai/gpt-4o-mini",
             api_base=wire.url,
             api_key="synthetic-openai-key",
-            configurable_clientside_auth_params=["aws_secret_access_key"],
         )
         response_id: Final = _openai_sdk_stream_response_id(isolated, model, messages)
         row: Final = _stored_row(response_id)
@@ -1449,12 +1444,7 @@ def test_chat_cache_hit_keeps_logprob_tokens(gateway: Gateway, tmp_path: Path) -
         ) as isolated,
         isolated.scenario() as scenario,
     ):
-        model: Final = scenario.model(
-            model="openai/gpt-4o-mini",
-            api_base=wire.url,
-            api_key="synthetic-openai-key",
-            configurable_clientside_auth_params=["aws_secret_access_key"],
-        )
+        model: Final = scenario.model(model="openai/gpt-4o-mini", api_base=wire.url, api_key="synthetic-openai-key")
         body: Final = {
             "model": model,
             "messages": [{"role": "user", "content": "cache logprob control"}],
@@ -1501,12 +1491,7 @@ def test_messages_cache_hit_keeps_tool_input(gateway: Gateway, tmp_path: Path) -
         ) as isolated,
         isolated.scenario() as scenario,
     ):
-        model: Final = scenario.model(
-            model=ANTHROPIC_MODEL,
-            api_base=wire.url,
-            api_key="synthetic-anthropic-key",
-            configurable_clientside_auth_params=["aws_secret_access_key"],
-        )
+        model: Final = scenario.model(model=ANTHROPIC_MODEL, api_base=wire.url, api_key="synthetic-anthropic-key")
         body: Final = {
             "model": model,
             "max_tokens": 64,

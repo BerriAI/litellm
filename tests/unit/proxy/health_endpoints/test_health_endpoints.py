@@ -5434,7 +5434,7 @@ class TestConfigBaseForHealthCheck:
         "param", ["aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_region_name"]
     )
     def test_request_naming_an_aws_key_or_region_still_inherits_config_credentials(self, param: str) -> None:
-        base = self._base(self.CONFIG, {"model": "openai/gpt-4o", param: "us-west-2"}, selected_by_id=False)
+        base: Final = self._base(self.CONFIG, {"model": "openai/gpt-4o", param: "us-west-2"}, selected_by_id=False)
         assert base["vertex_credentials"] == "configured-creds"
         assert base["api_key"] == "sk-configured"
 
