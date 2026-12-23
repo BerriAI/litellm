@@ -864,7 +864,11 @@ async def test_the_provider_error_surfaces_when_the_second_context_window_fallba
     host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
     host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, error_frame(), stream_failure=context_window("b")))
     host.answer("openai/c", anthropic_stream(RETRY_MESSAGE_START, error_frame(), stream_failure=context_window("c")))
-    core = make_core(model_list=[*GROUPS_AB, deployment("c", "c")], context_window_fallbacks=[{"a": ["b"]}, {"b": ["c"]}], num_retries=0)
+    core = make_core(
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+        context_window_fallbacks=[{"a": ["b"]}, {"b": ["c"]}],
+        num_retries=0,
+    )
     stream = await open_stream(core)
     with pytest.raises(litellm.ContextWindowExceededError, match="too long"):
         await anext(aiter(stream))
