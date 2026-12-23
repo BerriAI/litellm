@@ -7754,6 +7754,8 @@
       "enterpriseFeature": "✨ 企业版功能",
       "saveChanges": "保存更改",
       "testAlerts": "测试告警",
+      "loadFailed": "无法加载已保存的告警设置，加载成功前无法保存",
+      "retryLoad": "重试",
       "toasts": {
         "saved": "告警已更新",
         "testTriggered": "已触发告警测试并向 Slack 发送请求，请在 Slack 查看日志或告警以验证"
