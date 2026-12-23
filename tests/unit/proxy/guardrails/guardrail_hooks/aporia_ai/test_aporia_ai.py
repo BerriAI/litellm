@@ -169,15 +169,27 @@ def test_guardrail_refuses_a_key_and_base_from_different_spellings(
         AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)
 
 
-def test_guardrail_still_starts_when_only_blank_legacy_env_names_are_set(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "documented_env",
+    [
+        pytest.param({}, id="no-documented-names"),
+        pytest.param({"APORIA_API_BASE": _API_BASE}, id="only-documented-base"),
+        pytest.param({"APORIA_API_KEY": "documented-key"}, id="only-documented-key"),
+    ],
+)
+def test_guardrail_still_starts_on_blank_legacy_env_names_while_a_documented_one_is_missing(
+    documented_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     for name in _ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("APORIO_API_KEY", "")
     monkeypatch.setenv("APORIO_API_BASE", "")
+    for name, value in documented_env.items():
+        monkeypatch.setenv(name, value)
 
     guardrail = AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)
 
-    assert guardrail.aporia_api_key == ""
+    assert (guardrail.aporia_api_key, guardrail.aporia_api_base) == ("", "")
 
 
 @pytest.mark.parametrize(

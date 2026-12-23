@@ -49,8 +49,8 @@ def _reads_legacy_env_names(env_names: tuple[tuple[str, str], ...]) -> bool:
     legacy_values: Final = tuple(os.environ.get(legacy_name) for _, legacy_name in env_names)
     if any(legacy_values):
         return True
-    documented_name_has_value: Final = any(os.environ.get(name) for name, _ in env_names)
-    return not documented_name_has_value and any(value is not None for value in legacy_values)
+    documented_names_have_values: Final = all(os.environ.get(name) for name, _ in env_names)
+    return not documented_names_have_values and any(value is not None for value in legacy_values)
 
 
 def _env_with_legacy_name(env_name: tuple[str, str], unset_env_names: tuple[tuple[str, str], ...]) -> str:
