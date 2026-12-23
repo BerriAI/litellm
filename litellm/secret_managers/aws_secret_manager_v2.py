@@ -27,6 +27,8 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.constants import SECRET_MANAGER_MISSING_SECRET_TTL
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
@@ -36,6 +38,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
 )
+from litellm.secret_managers.cache_write_guard import CacheWriteGuard
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
@@ -63,6 +66,16 @@ AWS_BOOTSTRAP_ENV_VARS: Final = frozenset(
         "AWS_BEDROCK_RUNTIME_ENDPOINT",
     }
 )
+_SECRET_NOT_FOUND_ERROR_TYPE: Final = "ResourceNotFoundException"
+
+
+def _is_secret_not_found(error: httpx.HTTPStatusError) -> bool:
+    try:
+        body: Final = _AWS_SECRET_MANAGER_RESPONSE.validate_python(error.response.json())
+    except ValueError:
+        return False
+    error_type: Final = body.get("__type")
+    return isinstance(error_type, str) and error_type.rpartition("#")[2] == _SECRET_NOT_FOUND_ERROR_TYPE
 
 
 class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
@@ -94,6 +107,14 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         self.aws_sts_endpoint = aws_sts_endpoint
         self.replica_regions: list[str] = replica_regions or []
         self.kms_key_id = kms_key_id
+        self._missing_secrets: Final = InMemoryCache(default_ttl=SECRET_MANAGER_MISSING_SECRET_TTL)
+        self._missing_secrets_guard: Final = CacheWriteGuard()
+
+    def _is_known_missing(self, secret_name: str) -> bool:
+        return self._missing_secrets.get_cache(secret_name) is not None  # pyright: ignore[reportUnknownMemberType]  # InMemoryCache.get_cache is untyped
+
+    def forget_cached_secret(self, secret_name: str) -> None:
+        self._missing_secrets_guard.forget(self._missing_secrets, secret_name)
 
     @classmethod
     def validate_environment(cls):
@@ -166,6 +187,10 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
                 secret_name=secret_name, primary_secret_name=primary_secret_name
             )
 
+        epoch: Final = self._missing_secrets_guard.read_started(secret_name)
+        if self._is_known_missing(secret_name):
+            return None
+
         endpoint_url, headers, body = await asyncio.to_thread(
             self._prepare_request,
             action="GetSecretValue",
@@ -185,6 +210,9 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         except httpx.TimeoutException:
             raise ValueError("Timeout error occurred")
         except Exception as e:
+            if isinstance(e, httpx.HTTPStatusError) and _is_secret_not_found(e):
+                self._missing_secrets_guard.store_if_current(self._missing_secrets, secret_name, epoch, True)
+                return None
             verbose_logger.exception(
                 "Error reading secret='%s' from AWS Secrets Manager: %s",
                 secret_name,
@@ -213,6 +241,10 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
                 secret_name=secret_name, primary_secret_name=primary_secret_name
             )
 
+        epoch: Final = self._missing_secrets_guard.read_started(secret_name)
+        if self._is_known_missing(secret_name):
+            return None
+
         endpoint_url, headers, body = self._prepare_request(
             action="GetSecretValue",
             secret_name=secret_name,
@@ -229,6 +261,9 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         except httpx.TimeoutException:
             raise ValueError("Timeout error occurred")
         except httpx.HTTPStatusError as e:
+            if _is_secret_not_found(e):
+                self._missing_secrets_guard.store_if_current(self._missing_secrets, secret_name, epoch, True)
+                return None
             verbose_logger.exception(
                 "Error reading secret='%s' from AWS Secrets Manager: %s, %s",
                 secret_name,
@@ -324,6 +359,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
             optional_params=optional_params,
             timeout=timeout,
         )
+        self.forget_cached_secret(secret_name)
 
         if self.replica_regions:
             try:
@@ -555,6 +591,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         try:
             response: Final = await async_client.post(url=endpoint_url, headers=headers, data=body.decode("utf-8"))
             response.raise_for_status()
+            self.forget_cached_secret(secret_name)
             return _AWS_SECRET_MANAGER_RESPONSE.validate_python(response.json())
         except httpx.HTTPStatusError as err:
             raise ValueError(f"HTTP error occurred: {err.response.text}")

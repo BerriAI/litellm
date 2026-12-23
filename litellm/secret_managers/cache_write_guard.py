@@ -28,10 +28,12 @@ class CacheWriteGuard:
             self._epochs[key] = started
             return started
 
-    def store_if_current(self, cache: InMemoryCache, key: str, epoch: _ReadEpoch, value: object) -> None:
+    def store_if_current(
+        self, cache: InMemoryCache, key: str, epoch: _ReadEpoch, value: object, ttl: int | None = None
+    ) -> None:
         with self._lock:
             if self._epochs.get(key) is epoch:
-                cache.set_cache(key, value)
+                cache.set_cache(key, value, **({} if ttl is None else {"ttl": ttl}))
 
     def forget(self, cache: InMemoryCache, key: str) -> None:
         with self._lock:

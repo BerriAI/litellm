@@ -4,14 +4,16 @@ Unit tests for AWSSecretsManagerV2 - mocked, no real AWS credentials required.
 Tests the write/read/delete cycle for JSON and simple string secrets.
 """
 
-import asyncio, functools, importlib, json, os, sys
+import asyncio, functools, importlib, json, os, sys, time
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 import respx
 
 import litellm
+from litellm.constants import SECRET_MANAGER_MISSING_SECRET_TTL
 from litellm.secret_managers.aws_secret_manager_v2 import AWSSecretsManagerV2
 from litellm.secret_managers.secret_manager_handler import async_get_secret_from_manager
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
@@ -713,3 +715,70 @@ def test_missing_botocore_keeps_dependency_identity():
         with pytest.raises(ModuleNotFoundError, match="pip install boto3") as caught:
             AWSSecretsManagerV2()._prepare_request(action="GetSecretValue", secret_name="test-secret")
     assert caught.value.name == "botocore"
+
+
+_SECRETS_MANAGER_URL = "https://secretsmanager.us-east-1.amazonaws.com/"
+_NOT_FOUND = {"__type": "ResourceNotFoundException", "Message": "Secrets Manager can't find the specified secret."}
+
+
+def _manager_for_missing_secret_reads(monkeypatch: pytest.MonkeyPatch) -> AWSSecretsManagerV2:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", None)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    for name, value in _STATIC_CREDENTIALS.items():
+        monkeypatch.setenv(name.upper(), value)
+    return AWSSecretsManagerV2()
+
+
+def test_a_secret_aws_does_not_hold_is_asked_for_once_until_the_miss_expires(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    manager = _manager_for_missing_secret_reads(monkeypatch)
+    route = respx_mock.post(_SECRETS_MANAGER_URL)
+    route.side_effect = [
+        httpx.Response(400, json=_NOT_FOUND),
+        httpx.Response(200, json={"SecretString": "added-later"}),
+    ]
+    started_at = time.time()
+
+    assert [manager.sync_read_secret("ABSENT") for _ in range(3)] == [None, None, None]
+    assert route.call_count == 1
+
+    monkeypatch.setattr(time, "time", lambda: started_at + SECRET_MANAGER_MISSING_SECRET_TTL + 1)
+    assert manager.sync_read_secret("ABSENT") == "added-later"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_writing_a_secret_aws_reported_missing_makes_the_next_read_ask_aws_again(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    manager = _manager_for_missing_secret_reads(monkeypatch)
+    route = respx_mock.post(_SECRETS_MANAGER_URL)
+    route.side_effect = [
+        httpx.Response(400, json=_NOT_FOUND),
+        httpx.Response(200, json={"ARN": "arn", "Name": "ABSENT"}),
+        httpx.Response(200, json={"SecretString": "just-written"}),
+    ]
+
+    assert await manager.async_read_secret("ABSENT") is None
+    assert await manager.async_read_secret("ABSENT") is None
+    assert route.call_count == 1
+
+    await manager.async_write_secret(secret_name="ABSENT", secret_value="just-written")
+    assert await manager.async_read_secret("ABSENT") == "just-written"
+
+
+def test_an_aws_error_other_than_not_found_is_retried_on_the_next_read(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    manager = _manager_for_missing_secret_reads(monkeypatch)
+    route = respx_mock.post(_SECRETS_MANAGER_URL)
+    route.side_effect = [
+        httpx.Response(400, json={"__type": "ThrottlingException", "Message": "Rate exceeded"}),
+        httpx.Response(200, json={"SecretString": "value"}),
+    ]
+
+    assert manager.sync_read_secret("THROTTLED") is None
+    assert manager.sync_read_secret("THROTTLED") == "value"

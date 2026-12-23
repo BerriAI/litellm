@@ -9,7 +9,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching import InMemoryCache
-from litellm.constants import SECRET_MANAGER_REFRESH_INTERVAL
+from litellm.constants import SECRET_MANAGER_MISSING_SECRET_TTL, SECRET_MANAGER_REFRESH_INTERVAL
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
@@ -71,6 +71,10 @@ class _JsonObjectSource(Protocol):
     """A Vault response whose body is a JSON object nothing further is assumed about."""
 
     def json(self) -> dict[str, object]: ...
+
+
+_HTTP_NOT_FOUND: Final = 404
+_MISSING_SECRET_BODY: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 def _vault_login_body(response: _VaultLoginResponseSource) -> _VaultLoginResponse:
@@ -434,6 +438,11 @@ class HashicorpSecretManager(BaseSecretManager):
                 return self._get_secret_value_from_json_response(cached_body, target["data_key"])
 
             response: Final = await async_client.get(target["url"], headers=self._get_request_headers())
+            if response.status_code == _HTTP_NOT_FOUND:
+                self._cache_guard.store_if_current(
+                    self.cache, target["url"], epoch, _MISSING_SECRET_BODY, ttl=SECRET_MANAGER_MISSING_SECRET_TTL
+                )
+                return None
             response.raise_for_status()
 
             json_resp: Final = _json_object_body(response)
@@ -470,6 +479,11 @@ class HashicorpSecretManager(BaseSecretManager):
                 return self._get_secret_value_from_json_response(cached_body, target["data_key"])
 
             response: Final = sync_client.get(target["url"], headers=self._get_request_headers())
+            if response.status_code == _HTTP_NOT_FOUND:
+                self._cache_guard.store_if_current(
+                    self.cache, target["url"], epoch, _MISSING_SECRET_BODY, ttl=SECRET_MANAGER_MISSING_SECRET_TTL
+                )
+                return None
             response.raise_for_status()
 
             json_resp: Final = _json_object_body(response)
@@ -522,6 +536,7 @@ class HashicorpSecretManager(BaseSecretManager):
                 json=data,
             )
             response.raise_for_status()
+            self._cache_guard.forget(self.cache, target["url"])
             return _json_object_body(response)
         except Exception as e:
             verbose_logger.exception("Error writing secret to Hashicorp Vault: %s", e)

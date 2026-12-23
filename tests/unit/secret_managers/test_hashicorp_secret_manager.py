@@ -1,6 +1,7 @@
 import datetime
 import json
 import threading
+import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -16,6 +17,7 @@ from cryptography.x509.oid import NameOID
 from pydantic import JsonValue, TypeAdapter
 
 import litellm.proxy.proxy_server
+from litellm.constants import SECRET_MANAGER_MISSING_SECRET_TTL
 from litellm.secret_managers.hashicorp_secret_manager import HashicorpSecretManager
 from litellm.secret_managers.main import read_fresh_secret_from_manager, read_secret_from_manager
 from litellm.types.secret_managers.main import KeyManagementSettings
@@ -780,3 +782,60 @@ def test_a_read_that_started_before_a_secret_was_forgotten_does_not_cache_the_ol
         old_read = in_flight.result(timeout=5)
 
     assert (old_read, manager.sync_read_secret("REDIS_PASSWORD")) == ("before-rotation", "after-rotation")
+
+
+@respx.mock
+def test_a_secret_vault_does_not_hold_is_asked_for_once_until_the_miss_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager: Final = _build_manager(monkeypatch, {})
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    route: Final = respx.get(f"{VAULT_ADDR}/v1/secret/data/ABSENT")
+    route.side_effect = [
+        httpx.Response(404, json={"errors": []}),
+        httpx.Response(200, json={"data": {"data": {"key": "added-later"}}}),
+    ]
+    started_at: Final = time.time()
+
+    assert [manager.sync_read_secret("ABSENT") for _ in range(3)] == [None, None, None]
+    assert route.call_count == 1
+
+    monkeypatch.setattr(time, "time", lambda: started_at + SECRET_MANAGER_MISSING_SECRET_TTL + 1)
+    assert manager.sync_read_secret("ABSENT") == "added-later"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_async_read_of_an_absent_secret_is_remembered_and_a_fresh_read_asks_vault_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager: Final = _build_manager(monkeypatch, {})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    route: Final = respx.get(f"{VAULT_ADDR}/v1/secret/data/ABSENT")
+    route.side_effect = [
+        httpx.Response(404, json={"errors": []}),
+        httpx.Response(200, json={"data": {"data": {"key": "added-later"}}}),
+    ]
+
+    assert await manager.async_read_secret("ABSENT") is None
+    assert await manager.async_read_secret("ABSENT") is None
+    assert route.call_count == 1
+
+    manager.forget_cached_secret("ABSENT")
+    assert await manager.async_read_secret("ABSENT") == "added-later"
+
+
+@respx.mock
+def test_a_vault_error_other_than_not_found_is_retried_on_the_next_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager: Final = _build_manager(monkeypatch, {})
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    route: Final = respx.get(f"{VAULT_ADDR}/v1/secret/data/FLAKY")
+    route.side_effect = [
+        httpx.Response(503, json={"errors": ["sealed"]}),
+        httpx.Response(200, json={"data": {"data": {"key": "value"}}}),
+    ]
+
+    assert manager.sync_read_secret("FLAKY") is None
+    assert manager.sync_read_secret("FLAKY") == "value"
