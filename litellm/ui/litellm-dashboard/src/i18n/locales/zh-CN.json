@@ -901,7 +901,9 @@
         "filteredTitle": "没有匹配的智能体",
         "title": "暂无智能体",
         "filteredDescription": "调整搜索条件以查看更多智能体。",
-        "description": "添加智能体后，组织成员即可使用。"
+        "description": "添加智能体后，组织成员即可使用。",
+        "memberTitle": "此处未列出智能体",
+        "memberDescription": "要查看您的团队可以修改的智能体，请选择“提议修改”。"
       },
       "loading": "正在加载智能体…",
       "searchPlaceholder": "按名称、ID 或说明搜索智能体…",
@@ -3353,7 +3355,8 @@
         "skills": "技能",
         "skillsNote": "此处仅显示此密钥直接获得的技能，不包括通过访问组获得的技能。",
         "serverTools_one": "{{name}}，{{count}} 个工具",
-        "serverTools_other": "{{name}}，{{count}} 个工具"
+        "serverTools_other": "{{name}}，{{count}} 个工具",
+        "serverNoTools": "{{name}}，未允许任何工具"
       },
       "guardrails": {
         "title": "护栏",
@@ -3961,6 +3964,7 @@
       "group": "组",
       "tools_one": "个工具",
       "tools_other": "个工具",
+      "noToolsAllowed": "0 个工具（全部拒绝）",
       "toolset": "工具集",
       "empty": "未配置 MCP 服务器、访问组或工具集"
     },
@@ -4994,26 +4998,32 @@
     },
     "cacheLeakage": {
       "sortBy": "按{{label}}排序",
-      "subjects": {
-        "models": "模型",
-        "keys": "密钥"
-      },
       "columns": {
         "model": "模型",
         "key": "密钥",
         "uncachedTokens": {
-          "label": "未缓存输入 Token",
-          "info": "此时间范围内发送的输入 Token 中，既未命中缓存也未写入缓存的部分"
+          "label": "未缓存 / 总输入",
+          "info": "未缓存输入 Token 占总输入 Token 的数量及比例（总输入减去缓存读取和缓存写入）。"
+        },
+        "cacheReads": {
+          "label": "缓存读取",
+          "info": "此时间范围内从提供商缓存读取的输入 Token。"
+        },
+        "cacheWrites": {
+          "label": "缓存写入",
+          "info": "此时间范围内写入提供商缓存的输入 Token。"
         },
         "cacheHitRate": {
           "label": "缓存命中率",
-          "info": "输入 Token 中由缓存提供的比例"
+          "info": "从提供商缓存读取的输入 Token 占总输入 Token 的比例（缓存读取 ÷ 总输入 Token）。缓存写入单独显示，不计入命中。"
         },
         "potentialSavings": {
-          "label": "潜在节省费用",
-          "info": "估算这些未缓存输入使用提示词缓存后可节省的费用。计算方式为未缓存输入 Token 数，乘以现有缓存流量每个 Token 的净节省额（扣除写入溢价后的实际节省额，除以缓存读取和写入 Token 总数）。当前缓存整体没有节省费用时留空。"
+          "label": "预计潜在节省",
+          "info": "估算这些未缓存输入使用提示词缓存后可节省的费用：未缓存输入 Token 数乘以现有缓存流量每个 Token 的净节省额（扣除写入溢价后的实际节省额 ÷ 缓存读取和写入 Token 总数）。当前缓存整体没有节省费用时显示为破折号。"
         }
       },
+      "uncachedOfTotal": "{{uncached}} / {{total}}",
+      "uncachedShare": "（{{percent}}）",
       "nouns": {
         "model": "模型",
         "key": "密钥",
@@ -5022,7 +5032,10 @@
       "keyLoadFailed": "无法加载此时间范围的密钥用量。",
       "empty": "此时间范围内没有{{noun}}用量。",
       "title": "按{{dimension}}统计的缓存流失",
-      "description": "发送大量未缓存输入且缓存命中率较低的{{subject}}很可能未使用提示词缓存。潜在节省额为估算值：未缓存输入按您现有缓存流量每个缓存 Token 的净节省额计价（已扣除缓存写入溢价）。",
+      "descriptions": {
+        "key": "从按非缓存读取输入排名前 20 的候选密钥中筛选出最多 10 个包含未缓存输入的密钥，按预计潜在节省（当整体缓存未产生净节省时按未缓存输入）排序。缓存命中率是指从提供商缓存读取的输入 Token 占比，与缓存写入分开统计；全部为缓存写入且无未缓存输入的密钥不会出现在此列表中。潜在节省为估算值。",
+        "model": "按预计潜在节省（当整体缓存未产生净节省时按未缓存输入）排名前 10 的包含未缓存输入的模型。缓存命中率是指从提供商缓存读取的输入 Token 占比，与缓存写入分开统计；全部为缓存写入且无未缓存输入的模型不会出现在此列表中。潜在节省为估算值。"
+      },
       "tabs": {
         "byKey": "按虚拟密钥",
         "byModel": "按模型"
@@ -14501,7 +14514,8 @@
         "toolSearch": "工具搜索",
         "networkSettings": "网络设置",
         "submitted": "已提交的 MCP 服务器",
-        "liveConnections": "实时连接"
+        "liveConnections": "实时连接",
+        "activity": "活动"
       },
       "searchPlaceholder": "按名称、别名、URL 或 ID 搜索",
       "resultCount": "共 {{total}} 个服务器，显示 {{shown}} 个",
@@ -15529,6 +15543,36 @@
       "changeToEveryone": "改为所有人",
       "changeToGroups_one": "改为 {{count}} 个组",
       "changeToGroups_other": "改为 {{count}} 个组"
+    },
+    "activityTab": {
+      "title": "工具调用",
+      "description": "通过网关进行的每次 MCP 工具调用。不显示参数和结果。",
+      "refresh": "刷新",
+      "loading": "正在加载工具调用...",
+      "empty": "没有可显示的工具调用。",
+      "loadMore": "加载更多",
+      "range": {
+        "label": "时间范围",
+        "days_other": "最近 {{count}} 天"
+      },
+      "status": {
+        "all": "所有状态",
+        "success": "成功",
+        "failure": "失败"
+      },
+      "filters": {
+        "user": "用户 ID",
+        "server": "服务器名称或 ID",
+        "tool": "工具名称"
+      },
+      "columns": {
+        "time": "时间",
+        "user": "用户",
+        "server": "服务器",
+        "tool": "工具",
+        "status": "状态",
+        "error": "错误"
+      }
     }
   },
   "mcpTools": {
@@ -16513,7 +16557,8 @@
       "failedRequests": "失败请求",
       "avgResponseTimeMs": "平均响应时间（毫秒）",
       "cacheReadInputTokens": "缓存读取输入 Token",
-      "cacheCreationInputTokens": "缓存写入输入 Token"
+      "cacheCreationInputTokens": "缓存写入输入 Token",
+      "cacheHitRate": "缓存命中率"
     },
     "topKeys": {
       "title": "费用最高的虚拟密钥",
@@ -16543,6 +16588,16 @@
       "promptCaching": "提示词缓存指标",
       "cacheRead": "缓存读取：{{tokens}} 个 Token",
       "cacheCreation": "缓存创建：{{tokens}} 个 Token",
+      "cacheHitRate": "缓存命中率：{{rate}}",
+      "cacheHitRateFormula": "缓存读取 Token / 输入 Token 总数 × 100（不含输出 Token）",
+      "cacheHitRateNoData": "暂无数据",
+      "cacheViewLabel": "提示词缓存视图",
+      "cacheViewTokens": "Token 数",
+      "cacheViewHitRate": "命中率 %",
+      "cacheReadLabel": "缓存读取",
+      "cacheCreationLabel": "缓存创建",
+      "totalInputLabel": "输入总量",
+      "tokensCount": "{{tokens}} 个 Token",
       "totalTokensOverTime": "Token 总数趋势",
       "totalRequestsOverTime": "请求总数趋势"
     },
@@ -20609,10 +20664,12 @@
       "addSubmit": "添加凭据"
     },
     "userConnectionsPanel": {
-      "disconnected": "已断开 GitHub Copilot 连接",
-      "disconnectFailed": "断开 GitHub Copilot 连接失败",
+      "claudeConnected": "已关联 Claude Code",
+      "claudeConnect": "请在终端运行 lite credentials connect --claude-code，并附上此凭据名称。",
+      "disconnected": "已断开账号连接",
+      "disconnectFailed": "断开账号连接失败",
       "title": "您的连接",
-      "description": "使用您个人账号的凭据。连接一次后，对关联模型的请求将使用您的访问权限。",
+      "description": "管理个人账号连接。Claude Code 登录信息仅保存在您的设备上。",
       "credential": "凭据",
       "provider": "提供商",
       "status": "状态",

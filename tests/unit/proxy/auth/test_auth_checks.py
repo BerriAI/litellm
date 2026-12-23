@@ -2096,6 +2096,50 @@ async def test_can_team_access_model_access_group_ids_denied():
             )
 
 
+def _router_with_one_shared_name_per_team_tag() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake"},
+                "model_info": {"id": f"dup-name-{team_id}", "access_groups": [tag], "team_id": team_id},
+            }
+            for team_id, tag in (("team-x", "other-tag"), ("team-y", "my-tag"))
+        ],
+        model_group_alias={"dup-alias": "dup-name"},
+    )
+
+
+@pytest.mark.parametrize("model", ["dup-name", "dup-alias"])
+@pytest.mark.asyncio
+async def test_can_team_access_model_denies_alias_when_only_another_teams_deployment_has_the_tag(model: str) -> None:
+    team_object: Final = LiteLLM_TeamTable(team_id="team-x", models=["my-tag"])
+
+    with pytest.raises(ProxyException) as denied:
+        await can_team_access_model(
+            model=model,
+            team_object=team_object,
+            llm_router=_router_with_one_shared_name_per_team_tag(),
+        )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+@pytest.mark.parametrize("model", ["dup-name", "dup-alias"])
+@pytest.mark.asyncio
+async def test_can_team_access_model_allows_alias_when_the_teams_own_deployment_has_the_tag(model: str) -> None:
+    team_object: Final = LiteLLM_TeamTable(team_id="team-y", models=["my-tag"])
+
+    assert (
+        await can_team_access_model(
+            model=model,
+            team_object=team_object,
+            llm_router=_router_with_one_shared_name_per_team_tag(),
+        )
+        is True
+    )
+
+
 # ---------------------------------------------------------------------------
 # can_key_call_model with access_group_ids fallback
 # ---------------------------------------------------------------------------
