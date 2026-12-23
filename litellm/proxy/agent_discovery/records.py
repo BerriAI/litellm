@@ -156,16 +156,21 @@ class Transaction:
         return "failed", due, record.failures + 1, crashes
 
     async def end(self, record: Record, result: Result | None) -> None:
-        """End the record's claim with its scan's result, or None for a cancelled scan. Nothing else ends a claim."""
+        """End the record's claim with its scan's result, or None for a cancelled scan. Nothing else ends a claim.
+
+        A result that pauses the source moves its revision, so that an edit begun before the pause is refused.
+        """
         failed: Final = result if isinstance(result, Failed) else None
         failure: Final = failed.failure if failed else None
         wait: Final = UNKNOWN_WAIT if result is None else failed.wait if failed else 0
         outcome, due, failures, crashes = self._ending(record, result)
         succeeded: Final = outcome == "succeeded"
+        pause: Final = failure == "limit" or (failure == "crash" and crashes >= 3)
         await self.db.execute(
             """UPDATE "LiteLLM_ResourceDiscoverySource"
             SET scan_id=NULL,expires=NULL,result=%s,error=%s,due=%s,failures=%s,crashes=%s,
                 retry_after=greatest(retry_after,%s),state=CASE WHEN %s THEN 'paused' ELSE state END,
+                revision=revision+CASE WHEN %s AND state<>'paused' THEN 1 ELSE 0 END,
                 successful_finish=CASE WHEN %s THEN clock_timestamp() ELSE successful_finish END
             WHERE source_id=%s""",
             (
@@ -175,7 +180,8 @@ class Transaction:
                 failures,
                 crashes,
                 self.now + timedelta(seconds=wait) if wait else None,
-                failure == "limit" or (failure == "crash" and crashes >= 3),
+                pause,
+                pause,
                 succeeded,
                 record.source_id,
             ),

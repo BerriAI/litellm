@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Awaitable, Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -25,6 +26,9 @@ Lookup: TypeAlias = Callable[[str], Awaitable[CredentialItem | None]]
 # Well inside the 30 seconds that a scan's claim lasts.
 _LOOKUP_SECONDS: Final = 5.0
 
+# A read that stalls keeps its thread after its caller gives up, so key files get threads of their own.
+_KEY_READS: Final = ThreadPoolExecutor(max_workers=2, thread_name_prefix="discovery-key")
+
 
 # Each credential key with the variable the scan process reads it from.
 _REQUIRED: Final = MappingProxyType(
@@ -44,10 +48,12 @@ _REQUIRED: Final = MappingProxyType(
 
 
 def _value(values: Mapping[str, object], key: str) -> str:
-    value: Final = values.get(key)
+    stored: Final = values.get(key)
+    # LiteLLM's Vertex calls also take the key as a JSON object.
+    value: Final = json.dumps(stored) if key == "vertex_credentials" and isinstance(stored, dict) else stored
     if not isinstance(value, str) or not value.strip() or "\x00" in value:
         raise ValueError("Unknown credential")
-    # A stored os.environ/ reference reaches memory as written. Providers disagree on expanding it, so refuse it.
+    # LiteLLM reads an os.environ/ reference when it loads a credential. One still here could not be read.
     if value.startswith("os.environ/"):
         raise ValueError("Unknown credential")
     return value
@@ -81,7 +87,11 @@ async def environment(source: DiscoverySource, lookup: Lookup) -> Mapping[str, s
         try:
             # A key saved as a file path is read from disk, which can stall.
             async with timeout(_LOOKUP_SECONDS):
-                return {name: await asyncio.to_thread(_service_account, value) for name, value in selected.items()}
+                loop: Final = asyncio.get_running_loop()
+                return {
+                    name: await loop.run_in_executor(_KEY_READS, _service_account, value)
+                    for name, value in selected.items()
+                }
         except asyncio.TimeoutError:
             raise Unavailable from None
     if source.provider == "aws_agentcore" and values.get("aws_session_token") not in (None, ""):
