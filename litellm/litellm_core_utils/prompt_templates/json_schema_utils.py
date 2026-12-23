@@ -9,10 +9,7 @@ from urllib.parse import unquote
 
 from pydantic import TypeAdapter
 
-try:
-    import meteorjson
-except ImportError:
-    meteorjson = None
+from litellm.litellm_core_utils.optional_meteorjson import DUMPS as _FAST_JSON_DUMPS
 
 _TOP_LEVEL_SCHEMA_COMBINATORS: Final = ("allOf", "anyOf", "oneOf")
 _OPENAI_REJECTED_TOP_LEVEL_SCHEMA_KEYS: Final = ("enum", "const", "not")
@@ -445,10 +442,10 @@ def _schema_without_rejected_regex(
 def _may_hold_a_regex_keyword(schema: Mapping[str, object]) -> bool:
     """A ``pattern`` or ``patternProperties`` key always serializes as ``"pattern...``, so a schema whose JSON lacks
     those bytes has no regex to drop and skips the level-by-level rebuild."""
-    if meteorjson is None:
+    if _FAST_JSON_DUMPS is None:
         return True
     try:
-        return b'"pattern' in meteorjson.dumps(schema)
+        return b'"pattern' in _FAST_JSON_DUMPS(schema)
     except (TypeError, RecursionError):
         return True
 

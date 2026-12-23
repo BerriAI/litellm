@@ -13,16 +13,15 @@ from typing import Final
 
 import openai._base_client as _openai_base_client
 
-try:
-    import meteorjson
-except ImportError:
-    meteorjson = None
+from litellm.litellm_core_utils.optional_meteorjson import DUMPS as _FAST_JSON_DUMPS
 
 
-def _meteorjson_first(sdk_dumps: Callable[[object], bytes]) -> Callable[[object], bytes]:
+def _meteorjson_first(
+    fast_dumps: Callable[[object], bytes], sdk_dumps: Callable[[object], bytes]
+) -> Callable[[object], bytes]:
     def meteorjson_first_dumps(obj: object) -> bytes:
         try:
-            return meteorjson.dumps(obj)
+            return fast_dumps(obj)
         except TypeError:
             return sdk_dumps(obj)
 
@@ -30,7 +29,8 @@ def _meteorjson_first(sdk_dumps: Callable[[object], bytes]) -> Callable[[object]
 
 
 def install() -> None:
-    sdk_dumps: Final = getattr(_openai_base_client, "openapi_dumps", None)
-    if meteorjson is None or sdk_dumps is None or sdk_dumps.__name__ == "meteorjson_first_dumps":
+    if _FAST_JSON_DUMPS is None or not hasattr(_openai_base_client, "openapi_dumps"):
         return
-    _openai_base_client.openapi_dumps = _meteorjson_first(sdk_dumps)
+    sdk_dumps: Final[Callable[[object], bytes]] = _openai_base_client.openapi_dumps
+    if sdk_dumps.__name__ != "meteorjson_first_dumps":
+        _openai_base_client.openapi_dumps = _meteorjson_first(_FAST_JSON_DUMPS, sdk_dumps)
