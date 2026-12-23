@@ -728,6 +728,17 @@ async def test_stdout_audit_callback_redacts_json_metadata_encoded_twice(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_stdout_audit_callback_prints_malformed_quoted_strings_that_mention_a_sensitive_word_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    updated_values = json.dumps({"team_id": "team-1", "team_alias": '"Secret Santa team'})
+    stdout = _FlushedStdout()
+    await _send_audit_logs(monkeypatch, stdout, ["stdout"], [_stdout_audit_log("audit-1", updated_values)])
+
+    assert json.loads(stdout.flushed)["updated_values"] == updated_values
+
+
+@pytest.mark.asyncio
 async def test_stdout_audit_callback_prints_json_encoded_plain_strings_unchanged(monkeypatch: pytest.MonkeyPatch):
     updated_values = json.dumps({"team_id": "team-1", "alias": json.dumps("team one")})
     stdout = _FlushedStdout()
@@ -875,7 +886,7 @@ async def test_stdout_audit_callback_does_not_block_the_event_loop_on_the_drop_w
     writer = audit_logs_module._StdoutAuditLogWriter()
     monkeypatch.setattr(audit_logs_module, "_STDOUT_AUDIT_LOG_WRITER", writer)
     monkeypatch.setattr(sys, "stdout", _StuckStdout())
-    monkeypatch.setattr(audit_logs_module.verbose_proxy_logger, "warning", _stuck_warning)
+    monkeypatch.setattr(audit_logs_module, "_log_from_writer_thread", _stuck_warning)
     logger = audit_logs_module._StdoutAuditLogger()
     try:
         await logger.async_log_audit_log_event(_build_audit_log_payload(_stdout_audit_log("audit-0", None)))

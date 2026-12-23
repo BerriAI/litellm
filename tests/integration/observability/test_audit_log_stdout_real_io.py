@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 from typing import Final
 
+from integration._support.client import eventually
+
 _EVENTS: Final = 2000
 
 _FILL_STUCK_STDOUT_THEN_EXIT: Final = f"""
@@ -97,3 +99,60 @@ def test_stdout_audit_callback_lets_the_process_exit_when_stderr_shares_the_stuc
         os.close(unread)
 
     assert (child.returncode, marker.read_text()) == (0, "submitted")
+
+
+_LINE_FILLING_ONE_PIPE_PAGE: Final = 3987
+
+_LOG_DROPS_TO_A_REFILLED_SHARED_PIPE_THEN_EXIT: Final = f"""
+import sys, time
+from pathlib import Path
+from litellm.proxy.management_helpers.audit_logs import _STDOUT_AUDIT_LOG_QUEUE_SIZE, _STDOUT_AUDIT_LOG_WRITER
+
+for i in range(_STDOUT_AUDIT_LOG_QUEUE_SIZE + 2000):
+    _STDOUT_AUDIT_LOG_WRITER.submit("x" * {_LINE_FILLING_ONE_PIPE_PAGE - 1} + "\\n", f"audit-{{i}}")
+Path(sys.argv[1]).write_text("submitted")
+sys.stdin.read()
+deadline = time.monotonic() + 30
+while _STDOUT_AUDIT_LOG_WRITER._dropped and time.monotonic() < deadline:
+    time.sleep(0.01)
+Path(sys.argv[1]).write_text("drops claimed" if not _STDOUT_AUDIT_LOG_WRITER._dropped else "drops pending")
+"""
+
+
+def test_stdout_audit_callback_lets_the_process_exit_when_the_drop_warning_hits_a_refilled_shared_pipe(
+    tmp_path: Path,
+):
+    marker: Final = tmp_path / "marker.txt"
+    unread, shared = os.pipe()
+    child: Final = subprocess.Popen(
+        [sys.executable, "-I", "-c", _LOG_DROPS_TO_A_REFILLED_SHARED_PIPE_THEN_EXIT, str(marker)],
+        stdin=subprocess.PIPE,
+        stdout=shared,
+        stderr=shared,
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True", "LITELLM_LOG": "WARNING"},
+    )
+    os.close(shared)
+    try:
+        submitted: Final = eventually(
+            lambda: marker.read_text() if marker.exists() else "",
+            lambda text: text == "submitted",
+            seconds=60,
+            return_last_on_timeout=True,
+        )
+        assert submitted == "submitted", f"child did not finish submitting, marker: {submitted!r}"
+        freed = 0
+        while freed < _LINE_FILLING_ONE_PIPE_PAGE:
+            freed += len(os.read(unread, _LINE_FILLING_ONE_PIPE_PAGE - freed))
+        assert child.stdin is not None
+        child.stdin.close()
+        try:
+            returncode: Final = child.wait(timeout=60)
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError(
+                f"process did not exit after its drop warning met a refilled shared pipe, marker: {marker.read_text()}"
+            ) from error
+    finally:
+        child.kill()  # test-quality-ok: a plain child interpreter, not a proxy worker, killed only so a hang cannot leak it
+        os.close(unread)
+
+    assert (returncode, marker.read_text()) == (0, "drops claimed")

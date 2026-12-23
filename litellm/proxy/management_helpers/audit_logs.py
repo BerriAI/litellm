@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import functools
 import json
+import logging
 import os
 import queue
 import select
@@ -20,7 +21,7 @@ from weakref import WeakKeyDictionary
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import LevelRoutingStreamHandler, verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_logger import CustomLogger
@@ -52,20 +53,64 @@ _STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS: Final = frozenset({"password", "secret"})
 _STDOUT_AUDIT_LOG_REDACTOR: Final = SensitiveDataMasker(sensitive_patterns=set(_STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS))
 
 
-def _write_stdout_line(line: str) -> None:
-    """Writes to the stdout file descriptor directly, so a stuck write never holds the sys.stdout lock that interpreter exit needs."""
-    try:
-        fd: Final = sys.stdout.fileno()
-    except (AttributeError, OSError, ValueError):
-        _ = sys.stdout.write(line)
-        sys.stdout.flush()
-        return
-    pending = memoryview(line.encode())
+def _write_fd(fd: int, line: str) -> None:
+    pending = memoryview(line.encode())  # rebind-ok: shrinks to the unwritten tail after each partial write
     while pending:
         try:
             pending = pending[os.write(fd, pending) :]
         except BlockingIOError:
             _ = select.select([], [fd], [])
+
+
+def _stream_fd(stream: object) -> int | None:
+    fileno: Final[object] = getattr(stream, "fileno", None)
+    if not callable(fileno):
+        return None
+    try:
+        fd: Final[object] = fileno()
+    except (OSError, ValueError):
+        return None
+    return fd if isinstance(fd, int) else None
+
+
+def _handler_fd(handler: logging.Handler) -> int | None:
+    """LevelRoutingStreamHandler picks its stream per record, and the writer thread only logs warnings and errors, which go to stderr."""
+    if isinstance(handler, LevelRoutingStreamHandler):
+        return _stream_fd(sys.stderr)
+    stream: Final[object] = getattr(handler, "stream", None)
+    return _stream_fd(stream) if isinstance(handler, logging.StreamHandler) else None
+
+
+def _write_stdout_line(line: str) -> None:
+    """Writes to the stdout file descriptor directly, so a stuck write never holds the sys.stdout lock that interpreter exit needs."""
+    if (fd := _stream_fd(sys.stdout)) is None:
+        _ = sys.stdout.write(line)
+        sys.stdout.flush()
+    else:
+        _write_fd(fd, line)
+
+
+def _log_from_writer_thread(level: int, msg: str, *args: object, exc_info: bool = False) -> None:
+    """Formats with the proxy's log handlers but writes to a stream handler's file descriptor directly, since stderr often shares the stuck stdout pipe."""
+    if not verbose_proxy_logger.isEnabledFor(level):
+        return
+    pathname, lineno, func, _ = verbose_proxy_logger.findCaller(stacklevel=2)
+    record: Final = verbose_proxy_logger.makeRecord(
+        verbose_proxy_logger.name, level, pathname, lineno, msg, args, sys.exc_info() if exc_info else None, func
+    )
+    if not verbose_proxy_logger.filter(record):
+        return
+    logger: logging.Logger | None = verbose_proxy_logger
+    while logger is not None:
+        for handler in logger.handlers:
+            if level < handler.level or not handler.filter(record):
+                continue
+            with contextlib.suppress(Exception):
+                if (fd := _handler_fd(handler)) is None:
+                    handler.handle(record)
+                else:
+                    _write_fd(fd, handler.format(record) + str(getattr(handler, "terminator", "\n")))
+        logger = logger.parent if logger.propagate else None
 
 
 class _StdoutAuditLogWriter:
@@ -112,7 +157,8 @@ class _StdoutAuditLogWriter:
             dropped, last_dropped_id = self._dropped, self._last_dropped_id
             self._dropped = 0
         if dropped:
-            verbose_proxy_logger.warning(
+            _log_from_writer_thread(
+                logging.WARNING,
                 "stdout audit log queue is full (%d lines), dropped %d audit logs, latest %s",
                 _STDOUT_AUDIT_LOG_QUEUE_SIZE,
                 dropped,
@@ -129,7 +175,7 @@ class _StdoutAuditLogWriter:
                 self._log_drops()
             except Exception:  # noqa: BLE001  # the writer thread must outlive any write error
                 previous_write_failed = True
-                verbose_proxy_logger.exception("Failed to write audit log to stdout")
+                _log_from_writer_thread(logging.ERROR, "Failed to write audit log to stdout", exc_info=True)
             finally:
                 self._lines.task_done()
 
@@ -138,13 +184,18 @@ _STDOUT_AUDIT_LOG_WRITER: Final = _StdoutAuditLogWriter()
 
 
 def _redact_json_string(value: str, depth: int) -> str:
-    if not value.lstrip().startswith(("{", "[", '"')):
+    stripped: Final = value.lstrip()
+    if not stripped.startswith(("{", "[", '"')):
         return value
     try:
         decoded: Final[JsonValue] = json.loads(value)
     except json.JSONDecodeError:
         lowered: Final = value.lower()
-        return REDACTED if any(pattern in lowered for pattern in _STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS) else value
+        return (
+            REDACTED
+            if stripped.startswith(("{", "[")) and any(p in lowered for p in _STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS)
+            else value
+        )
     except (ValueError, RecursionError):
         return REDACTED
     match decoded:
