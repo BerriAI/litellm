@@ -419,6 +419,11 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         path_prefixes=("/vantage",),
     ),
     LazyFeature(
+        name="ternary",
+        module_path="litellm.proxy.spend_tracking.ternary_endpoints",
+        path_prefixes=("/ternary",),
+    ),
+    LazyFeature(
         name="prompts",
         route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.prompts.prompt_endpoints",
