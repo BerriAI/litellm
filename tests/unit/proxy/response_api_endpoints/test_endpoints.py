@@ -6237,7 +6237,7 @@ async def _hang_up_after_the_first_chunk(path: str, body: Mapping[str, object]) 
             "raw_path": path.encode(),
             "query_string": b"",
             "root_path": "",
-            "headers": [(b"content-type", b"application/json"), (b"authorization", b"Bearer sk-test-cursor")],
+            "headers": [(b"content-type", b"application/json"), (b"authorization", b"Bearer <API_KEY>")],
             "client": ("127.0.0.1", 50000),
             "server": ("testserver", 80),
         },
