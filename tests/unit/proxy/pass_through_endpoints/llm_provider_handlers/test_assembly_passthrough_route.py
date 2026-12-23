@@ -16,6 +16,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import assemblyai_proxy_route
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import pass_through_request
 from litellm.types.router import DeploymentTypedDict
 from litellm.types.utils import StandardLoggingPayload
 from tests._master_key import MASTER_KEY
@@ -505,4 +506,40 @@ async def test_assemblyai_cost_lookup_uses_the_key_that_created_the_transcript(
     await _wait_for_success_log(recorder)
 
     assert create_route.calls[0].request.headers["authorization"] == expected_key
-    assert poll_route.calls[0].request.headers["authorization"] == f"Bearer {expected_key}"
+    assert poll_route.calls[0].request.headers["authorization"] == expected_key
+
+
+@pytest.mark.parametrize(
+    ("target", "sent_authorization", "expected_poll_authorization"),
+    [
+        (_UPSTREAM, "Bearer configured-key", "Bearer configured-key"),
+        ("https://transcripts.example.com/v2/transcript", "Bearer other-vendor-key", f"Bearer {_KEY}"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_configured_transcript_pass_through_only_shares_assemblyai_authorization_with_assemblyai(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    sent_authorization: str,
+    expected_poll_authorization: str,
+) -> None:
+    recorder: Final = _install_recorder(monkeypatch, "tr_configured")
+    create_route: Final = respx_mock.post(target).mock(
+        return_value=httpx.Response(200, json={"id": "tr_configured", "status": "queued", "audio_url": _AUDIO_URL})
+    )
+    poll_route: Final = respx_mock.get(f"{_UPSTREAM}/tr_configured").mock(
+        return_value=httpx.Response(200, json={"id": "tr_configured", "status": "completed", "text": "fires"})
+    )
+
+    await pass_through_request(
+        request=_request("POST", "/my-transcripts", json.dumps({"audio_url": _AUDIO_URL}).encode()),
+        target=target,
+        custom_headers={"Authorization": sent_authorization},
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+    await _wait_for_success_log(recorder)
+
+    assert create_route.calls[0].request.headers["authorization"] == sent_authorization
+    assert poll_route.calls[0].request.headers["authorization"] == expected_poll_authorization

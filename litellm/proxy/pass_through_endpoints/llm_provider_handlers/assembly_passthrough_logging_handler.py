@@ -114,7 +114,7 @@ class AssemblyAIPassthroughLoggingHandler:
         transcript_response: Final = self._poll_assembly_for_transcript_response(
             transcript_id=transcript_id,
             url_route=url_route,
-            request_api_key=httpx_response.request.headers.get("authorization"),
+            request_authorization=self._get_assembly_authorization(httpx_response.request),
         )
         verbose_proxy_logger.debug(
             "finished polling assembly for transcript response- got transcript response %s",
@@ -164,6 +164,15 @@ class AssemblyAIPassthroughLoggingHandler:
             )
         )
 
+    @staticmethod
+    def _get_assembly_authorization(request: httpx.Request) -> str | None:
+        """
+        Authorization a request sent to AssemblyAI, None when it went to another host whose credentials AssemblyAI must not get
+        """
+        if request.url.host not in ("api.assemblyai.com", "api.eu.assemblyai.com"):
+            return None
+        return request.headers.get("authorization")
+
     def _get_response_to_log(self, transcript_response: AssemblyAITranscriptResponse | None) -> dict[str, object]:
         if transcript_response is None:
             return {}
@@ -173,7 +182,7 @@ class AssemblyAIPassthroughLoggingHandler:
         self,
         transcript_id: str,
         request_region: Literal["eu"] | None = None,
-        request_api_key: str | None = None,
+        request_authorization: str | None = None,
     ) -> dict | None:
         """
         Get the transcript details from AssemblyAI API
@@ -189,11 +198,11 @@ class AssemblyAIPassthroughLoggingHandler:
         )
 
         _base_url: Final = self.assembly_ai_eu_base_url if request_region == "eu" else self.assembly_ai_base_url
-        _api_key: Final = request_api_key or passthrough_endpoint_router.get_credentials(
+        _api_key: Final = passthrough_endpoint_router.get_credentials(
             custom_llm_provider="assemblyai",
             region_name=request_region,
         )
-        if _api_key is None:
+        if not request_authorization and _api_key is None:
             raise ValueError("AssemblyAI API key not found")
         if any(c in transcript_id for c in ("/", "\\", "#", "?")) or ".." in transcript_id:
             raise ValueError(f"Invalid transcript_id {transcript_id!r}: contains disallowed characters")
@@ -201,7 +210,7 @@ class AssemblyAIPassthroughLoggingHandler:
         try:
             url: Final = f"{_base_url}/v2/transcript/{safe_transcript_id}"
             headers: Final = {
-                "Authorization": f"Bearer {_api_key}",
+                "Authorization": request_authorization or f"Bearer {_api_key}",
                 "Content-Type": "application/json",
             }
 
@@ -220,7 +229,7 @@ class AssemblyAIPassthroughLoggingHandler:
         self,
         transcript_id: str,
         url_route: str | None = None,
-        request_api_key: str | None = None,
+        request_authorization: str | None = None,
     ) -> AssemblyAITranscriptResponse | None:
         """
         Poll the status of the transcript until it is completed or timeout (30 minutes)
@@ -229,7 +238,7 @@ class AssemblyAIPassthroughLoggingHandler:
             transcript = self._get_assembly_transcript(
                 request_region=AssemblyAIPassthroughLoggingHandler.get_assembly_region_from_url(url=url_route),
                 transcript_id=transcript_id,
-                request_api_key=request_api_key,
+                request_authorization=request_authorization,
             )
             if transcript is None:
                 return None
