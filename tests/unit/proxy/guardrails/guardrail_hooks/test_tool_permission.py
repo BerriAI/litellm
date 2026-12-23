@@ -2683,6 +2683,170 @@ class TestToolPermissionGuardrailAnthropicMessages:
 
         assert result["tools"] == data["tools"]
 
+    def _programmatic_tool(self, shape: str, name: str, callers: list[str] | None) -> dict[str, object]:
+        listed: Final = {} if callers is None else {"allowed_callers": callers}
+        match shape:
+            case "chat":
+                return {"type": "function", **listed, "function": {"name": name, "parameters": {"type": "object"}}}
+            case "chat_function":
+                return {"type": "function", "function": {"name": name, "parameters": {"type": "object"}, **listed}}
+            case "messages":
+                return {"name": name, "input_schema": {"type": "object"}, **listed}
+            case _:
+                return {"type": "function", "name": name, "parameters": {"type": "object"}, **listed}
+
+    def _programmatic_request(self, shape: str, callers: list[str]) -> tuple[dict[str, object], CallTypesLiteral]:
+        tools: Final = [
+            self._programmatic_tool(shape, "get_weather", callers),
+            self._programmatic_tool(shape, "get_time", None),
+        ]
+        prompt: Final = "Use code to call get_weather for Paris and Tokyo."
+        chat: Final = {"model": "claude-opus-5-6", "messages": [{"role": "user", "content": prompt}], "tools": tools}
+        responses: Final = {"model": "claude-opus-5-6", "input": prompt, "tools": tools}
+        match shape:
+            case "chat" | "chat_function":
+                return chat, "acompletion"
+            case "messages":
+                return chat, "anthropic_messages"
+            case "responses":
+                return responses, "responses"
+            case _:
+                return {**responses, "tools": [{"type": "namespace", "name": "ops", "tools": tools}]}, "responses"
+
+    def _kept_tools_of(self, shape: str, kept: list[dict[str, object]]) -> list[dict[str, object]]:
+        return [{"type": "namespace", "name": "ops", "tools": kept}] if shape == "responses_namespace" else kept
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shape", ["chat", "chat_function", "messages", "responses", "responses_namespace"])
+    @pytest.mark.parametrize("caller", ["code_execution_20250825", "code_execution_20260120"])
+    @pytest.mark.parametrize("tool_name", [r"^code_execution$", r"^bash_code_execution$"], ids=["declared", "call"])
+    async def test_pre_call_rewrite_drops_a_tool_only_code_execution_may_call(
+        self, shape: str, caller: str, tool_name: str
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny_code", "tool_name": tool_name, "decision": "deny"}], "rewrite")
+        data, call_type = self._programmatic_request(shape, [caller])
+
+        result = await self._run_pre_call(guardrail, data, call_type)
+
+        assert result["tools"] == self._kept_tools_of(shape, [self._programmatic_tool(shape, "get_time", None)])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shape", ["chat", "chat_function", "messages", "responses", "responses_namespace"])
+    async def test_pre_call_rewrite_keeps_direct_calls_to_a_tool_code_execution_may_also_call(self, shape: str) -> None:
+        guardrail = self._pre_call([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "rewrite")
+        data, call_type = self._programmatic_request(shape, ["direct", "code_execution_20250825"])
+
+        result = await self._run_pre_call(guardrail, data, call_type)
+
+        assert result["tools"] == self._kept_tools_of(
+            shape,
+            [
+                self._programmatic_tool(shape, "get_weather", ["direct"]),
+                self._programmatic_tool(shape, "get_time", None),
+            ],
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool_type", ["web_search_20260209", "web_fetch_20260209"])
+    @pytest.mark.parametrize("call_type", ["acompletion", "anthropic_messages"])
+    async def test_pre_call_rewrite_lets_claude_call_a_web_tool_only_code_execution_may_call_directly(
+        self, tool_type: str, call_type: CallTypesLiteral
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "rewrite")
+        web_tool = {"type": tool_type, "name": tool_type.rsplit("_", 1)[0], "allowed_callers": ["code_execution_20260120"]}
+        data = {"model": "claude-opus-5-6", "messages": [{"role": "user", "content": "Find it."}], "tools": [web_tool]}
+
+        result = await self._run_pre_call(guardrail, data, call_type)
+
+        assert result["tools"] == [{**web_tool, "allowed_callers": ["direct"]}]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shape", ["chat", "chat_function", "messages", "responses", "responses_namespace"])
+    @pytest.mark.parametrize(
+        ("tool_name", "rule_id"), [(r"^code_execution$", "deny_code"), (r"^bash_code_execution$", "deny_bash")]
+    )
+    async def test_pre_call_block_rejects_a_tool_code_execution_may_call(
+        self, shape: str, tool_name: str, rule_id: str
+    ) -> None:
+        guardrail = self._pre_call([{"id": rule_id, "tool_name": tool_name, "decision": "deny"}], "block")
+        data, call_type = self._programmatic_request(shape, ["code_execution_20250825"])
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, data, call_type)
+
+        assert excinfo.value.status_code == 400
+        assert f"'{rule_id}'" in excinfo.value.detail["detection_message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("callers", "rules", "default_action"),
+        [
+            (["direct"], [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "allow"),
+            (
+                ["code_execution_20250825"],
+                [
+                    {"id": "allow_code_execution", "tool_name": r"^code_execution$", "decision": "allow"},
+                    {"id": "allow_tools", "tool_name": r"^get_(weather|time)$", "decision": "allow"},
+                ],
+                "deny",
+            ),
+        ],
+        ids=["direct_only", "code_execution_allowed"],
+    )
+    async def test_pre_call_keeps_a_tool_whose_callers_no_rule_denies(
+        self, callers: list[str], rules: list[dict[str, str]], default_action: Literal["allow", "deny"]
+    ) -> None:
+        guardrail = self._pre_call(rules, "block", default_action=default_action)
+        data, call_type = self._programmatic_request("chat", callers)
+
+        result = await self._run_pre_call(guardrail, copy.deepcopy(data), call_type)
+
+        assert result["tools"] == data["tools"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("members", [[], [{"type": "function", "name": "get_time"}]], ids=["empty", "listed"])
+    async def test_pre_call_reads_callers_from_namespace_members_not_the_namespace(
+        self, members: list[dict[str, object]]
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "block")
+        namespace = {"type": "namespace", "name": "ops", "allowed_callers": ["code_execution_20250825"], "tools": members}
+        data = {"model": "claude-opus-5-6", "input": "What time is it?", "tools": [namespace]}
+
+        result = await self._run_pre_call(guardrail, copy.deepcopy(data), "responses")
+
+        assert result["tools"] == data["tools"]
+
+    @pytest.mark.asyncio
+    async def test_post_call_judges_a_sub_tool_call_by_the_code_execution_a_programmatic_tool_turned_on(self) -> None:
+        rewriting = ToolPermissionGuardrail(
+            guardrail_name="deny-code-execution",
+            rules=[{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action="rewrite",
+            event_hook=GuardrailEventHooks.post_call,
+            default_on=True,
+        )
+        server_call = {
+            "id": "srvtoolu_01Exec",
+            "type": "function",
+            "function": {"name": "bash_code_execution", "arguments": json.dumps({"command": "echo hi"})},
+        }
+        response = ModelResponse(
+            choices=[
+                Choices(
+                    finish_reason="stop",
+                    message={"content": "Ran it.", "provider_specific_fields": {"server_tool_calls": [server_call]}},
+                )
+            ]
+        )
+        data, _ = self._programmatic_request("chat", ["code_execution_20250825"])
+
+        result = await rewriting.async_post_call_success_hook(
+            data=data, user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+        assert result.choices[0].message.provider_specific_fields["server_tool_calls"] == []
+
     @pytest.mark.asyncio
     async def test_pre_call_rewrite_relaxes_a_choice_for_a_tool_a_type_rule_removed(self) -> None:
         guardrail = self._pre_call([{"id": "deny_custom", "tool_type": r"^custom$", "decision": "deny"}], "rewrite")
