@@ -2450,13 +2450,14 @@ async def _anthropic_yield_recovered(
             await aclose_if_supported(recovered)
 
 
-def _raise_a_held_error_frame(frame: bytes, model: str) -> None:
+def _raise_a_held_error_frame(frame: bytes, source: object, model: str) -> None:
     from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
     from litellm.llms.anthropic.messages.native.streaming_iterator import parse_anthropic_error_event
 
     error_event: Final = parse_anthropic_error_event(frame)
     if error_event is not None:
-        raise anthropic_error_frame_exception(*error_event, model)
+        provider_stream: Final = getattr(source, "_source_iterator", source)
+        raise _bridged_stream_failure(provider_stream) or anthropic_error_frame_exception(*error_event, model)
 
 
 async def _anthropic_fallback_attempt(
@@ -2479,7 +2480,7 @@ async def _anthropic_fallback_attempt(
         holding = holds_preamble  # rebind-ok: cleared once a frame of the fallback reaches the client
         async for fallback_item in _anthropic_yield_recovered(fallback_response, wrapper, message_start_sent):
             if holding:
-                _raise_a_held_error_frame(fallback_item, e.model)
+                _raise_a_held_error_frame(fallback_item, fallback_response, e.model)
             content_seen = content_seen or not _is_anthropic_preamble_chunk(fallback_item)
             if holding and not content_seen and not _is_keepalive_frame(fallback_item):
                 held = (*held, fallback_item)
