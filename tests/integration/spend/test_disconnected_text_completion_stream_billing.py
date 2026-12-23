@@ -32,9 +32,19 @@ def _text_chunk(text: str) -> bytes:
     return f"data: {json.dumps(payload, separators=(',', ':'))}\n\n".encode()
 
 
+_FOLLOW_UP_COMPLETION: Final = {
+    "id": "cmpl-follow-up",
+    "object": "text_completion",
+    "created": 1,
+    "model": "gpt-3.5-turbo-instruct",
+    "choices": [{"index": 0, "text": "done", "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+}
+
+
 def _rows_for_key(key: str) -> list[dict[str, JsonValue]]:
     return read_rows(
-        'SELECT status, prompt_tokens, completion_tokens FROM "LiteLLM_SpendLogs" WHERE api_key=%s',
+        'SELECT status, prompt_tokens, completion_tokens FROM "LiteLLM_SpendLogs" WHERE api_key=%s ORDER BY "startTime"',
         (sha256(key.encode()).hexdigest(),),
     )
 
@@ -56,6 +66,8 @@ def test_a_text_completion_stream_left_before_its_first_chunk_writes_one_failure
         if request.target == "/v1/models":
             return Reply(body=json.dumps({"object": "list", "data": []}).encode())
         assert request.target.endswith("/completions"), request.target
+        if not json.loads(request.body).get("stream"):
+            return Reply(body=json.dumps(_FOLLOW_UP_COMPLETION).encode())
         return Reply(
             content_type="text/event-stream",
             chunks=(_text_chunk("first"), _text_chunk("second"), _text_chunk("third"), b"data: [DONE]\n\n"),
@@ -87,9 +99,18 @@ def test_a_text_completion_stream_left_before_its_first_chunk_writes_one_failure
         finally:
             caller_left.set()
 
-        rows: Final = eventually(lambda: _rows_for_key(key), lambda values: len(values) >= 1, seconds=70)
-        assert [row["status"] for row in rows] == ["failure"], (
-            f"a caller who left before the first chunk must get exactly one failure spend row, got {rows}"
+        _ = eventually(wire.open_connections, lambda still_open: still_open == 0, seconds=30)
+        follow_up: Final = gateway.request(
+            "POST", "/v1/completions", {"model": model, "prompt": "sent after the stream closed"}, key=key
+        )
+        assert follow_up.status_code == 200, follow_up.text
+
+        rows: Final = eventually(
+            lambda: _rows_for_key(key), lambda values: values[-1:] and values[-1]["status"] == "success", seconds=70
+        )
+        assert [row["status"] for row in rows] == ["failure", "success"], (
+            "a caller who left before the first chunk must get exactly one failure spend row "
+            f"by the time a later request is logged, got {rows}"
         )
         assert int(str(rows[0]["prompt_tokens"])) > 0, rows
         assert rows[0]["completion_tokens"] == 0, rows
