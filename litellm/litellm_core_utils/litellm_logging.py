@@ -112,6 +112,7 @@ from litellm.cost.shared.zero_cost_diagnostic import (
     zero_cost_warning,
 )
 from litellm.exceptions import (
+    CONTEXT_LENGTH_EXCEEDED_CODE,
     BudgetExceededError,
     logged_class_name,
     validate_rate_limit_category,
@@ -9667,18 +9668,17 @@ class StandardLoggingPayloadSetup:
 
         # ProxyException uses .code, LiteLLM exceptions use .status_code,
         # httpx.HTTPStatusError exposes status only as .response.status_code.
-        # A .code that is not a status (ContextWindowExceededError carries
-        # OpenAI's "context_length_exceeded") yields to the HTTP status.
+        # ContextWindowExceededError's .code is the "context_length_exceeded" clients
+        # read, not a status, so it logs its HTTP status like it did before it had one.
         # Stringified for Prisma JSON compatibility.
         error_code_attr: Final[object] = getattr(original_exception, "code", None)
-        code_text: Final = "" if error_code_attr is None or str(error_code_attr) == "None" else str(error_code_attr)
-        status_code_attr: object = getattr(original_exception, "status_code", None)
-        if status_code_attr is None:
-            response_attr: Final[object] = getattr(original_exception, "response", None)
-            status_code_attr = getattr(response_attr, "status_code", None)
-        if code_text and (code_text.isdigit() or status_code_attr is None):
-            error_status: str = code_text
+        if error_code_attr is not None and str(error_code_attr) not in ("", "None", CONTEXT_LENGTH_EXCEEDED_CODE):
+            error_status: str = str(error_code_attr)
         else:
+            status_code_attr: object = getattr(original_exception, "status_code", None)
+            if status_code_attr is None:
+                response_attr: Final[object] = getattr(original_exception, "response", None)
+                status_code_attr = getattr(response_attr, "status_code", None)
             error_status = str(status_code_attr) if status_code_attr is not None else ""
         error_class: Final[str] = logged_class_name(original_exception) if original_exception else ""
         _llm_provider_in_exception: Final = getattr(original_exception, "llm_provider", "")
