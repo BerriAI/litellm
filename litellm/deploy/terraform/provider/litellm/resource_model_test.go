@@ -1838,7 +1838,7 @@ func TestResourceLiteLLMModelPlansAccessGroupsOnStateWrittenBeforeTheAttribute(t
 			if tc.secret {
 				withSecret := func(v cty.Value) cty.Value {
 					vals := v.AsValueMap()
-					vals["model_api_key_wo"] = cty.StringVal("sk-your-key")
+					vals["model_api_key_wo"] = cty.StringVal("<API_KEY>")
 					vals["model_api_key_wo_version"] = cty.NumberIntVal(1)
 					return cty.ObjectVal(vals)
 				}
