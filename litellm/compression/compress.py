@@ -272,13 +272,10 @@ def _binds_thinking_to_history(model: str) -> bool:
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
     try:
-        resolved_model, custom_llm_provider, _, _ = get_llm_provider(model=model)
+        _, custom_llm_provider, _, _ = get_llm_provider(model=model)
     except BadRequestError:
         return False
-    return any(
-        AnthropicModelInfo.supports_model_capability(name, "supports_thinking_block_binding", custom_llm_provider)
-        for name in (resolved_model, model)
-    )
+    return AnthropicModelInfo.supports_model_capability(model, "supports_thinking_block_binding", custom_llm_provider)
 
 
 def _append_replayed_thinking_turns(

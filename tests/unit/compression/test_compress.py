@@ -300,19 +300,24 @@ _MODEL_TURN: Final = {
 _TOOL_RESULT: Final = {"role": "tool", "tool_call_id": "call_1", "content": "Rainy all week in Paris. " * 300}
 
 
+@pytest.mark.parametrize(
+    ("binding_row", "model"),
+    [("gpt-4o", "openai/gpt-4o"), ("azure/gpt-4o", "azure/gpt-4o")],
+)
 def test_chat_completions_follow_up_keeps_the_history_before_replayed_thinking_blocks(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, binding_row: str, model: str
 ) -> None:
-    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", False)
+    write_cost_map_field(monkeypatch, binding_row, "supports_thinking_block_binding", True)
 
-    first = compress(list(_TURN_ONE), model="gpt-4o", compression_trigger=2000, compression_target=1000)
+    first = compress(list(_TURN_ONE), model=model, compression_trigger=2000, compression_target=1000)
     second = compress(
-        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT], model="gpt-4o", compression_trigger=2000, compression_target=1000
+        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT], model=model, compression_trigger=2000, compression_target=1000
     )
 
     assert first["cache"]
     assert second["messages"] == [*first["messages"], _MODEL_TURN, _TOOL_RESULT]
-    assert second["compressed_tokens"] == token_counter(model="gpt-4o", messages=second["messages"])
+    assert second["compressed_tokens"] == token_counter(model=model, messages=second["messages"])
     assert second["compressed_tokens"] < second["original_tokens"]
     assert second["cache"] == first["cache"]
     assert second["tools"] == first["tools"]

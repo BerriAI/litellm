@@ -66588,6 +66588,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -66802,6 +66803,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -67065,6 +67067,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -67120,6 +67123,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -98490,6 +98494,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -98545,6 +98550,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -100611,6 +100617,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_on_by_default": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -100676,6 +100683,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_on_by_default": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -150006,6 +150014,7 @@
     },
     "anthropic_google_cloud/claude-fable-5-1": {
         "supports_low_reasoning_effort": true,
+        "supports_thinking_block_binding": true,
         "supports_web_search": true,
         "supports_anthropic_compaction": true,
         "cache_creation_input_token_cost": 1.25e-05,
@@ -150275,6 +150284,7 @@
     },
     "anthropic_google_cloud/claude-opus-5-5": {
         "supports_low_reasoning_effort": true,
+        "supports_thinking_block_binding": true,
         "supports_web_search": true,
         "supports_anthropic_compaction": true,
         "cache_creation_input_token_cost": 5e-06,
@@ -150617,6 +150627,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -150746,6 +150757,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_on_by_default": true,
         "supports_mid_conversation_system": true,
         "supports_assistant_prefill": false,
