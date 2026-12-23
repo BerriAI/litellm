@@ -9300,6 +9300,7 @@ async def test_update_team_guardrails_with_org_id(
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(
             return_value=mock_existing_team
         )
+        _run_transactions_on_the_mocked_db(mock_prisma)
         mock_prisma.writer_db.litellm_guardrailstable.find_many = AsyncMock(
             return_value=[
                 SimpleNamespace(guardrail_name="aporia-pre-call"),
@@ -11219,6 +11220,7 @@ async def _update_team_for_alert_validation(
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_teamtable.update = AsyncMock(return_value=existing_row)
         mock_prisma.jsonify_team_object = lambda db_data: db_data
+        _run_transactions_on_the_mocked_db(mock_prisma)
         mock_cache.async_get_cache = AsyncMock(
             return_value=LiteLLM_UserTable(user_id="admin-user", max_budget=None)
         )
@@ -11342,8 +11344,7 @@ async def test_update_team_clears_alerts_together_with_the_max_budget(
 
     written: Final = call.kwargs["data"]
     assert written["max_budget"] is None
-    assert "max_budget_alert_emails" not in written["metadata"]
-    assert written["metadata"]["cost_center"] == "eng"
+    assert json.loads(written["metadata"]) == {"cost_center": "eng"}
 
 
 @pytest.mark.asyncio
@@ -11356,8 +11357,7 @@ async def test_update_team_keeps_stored_invalid_alerts_through_unrelated_edits_t
         stored, 100.0, max_budget=100.0, team_alias="renamed", metadata={**stored, "cost_center": "ops"}
     )
 
-    assert call.kwargs["data"]["metadata"]["max_budget_alert_emails"] == {"150": ["nobody"]}
-    assert call.kwargs["data"]["metadata"]["cost_center"] == "ops"
+    assert json.loads(call.kwargs["data"]["metadata"]) == {**stored, "cost_center": "ops"}
 
 
 @pytest.mark.parametrize("recipient", ["", "   ", " , , "])
@@ -14370,6 +14370,16 @@ _PATCH_TEAM_ID = "team-merge-patch-test"
 _ABSENT = object()
 
 
+def _run_transactions_on_the_mocked_db(prisma: MagicMock) -> None:
+    async def lock_team_row(*_: object) -> list[Mapping[str, object]]:
+        stored: Final = await prisma.db.litellm_teamtable.find_unique()
+        return [{"budget_limits": None, **stored.model_dump()}]
+
+    prisma.db.query_raw = AsyncMock(side_effect=lock_team_row)
+    prisma.tx.return_value.__aenter__ = AsyncMock(return_value=prisma.db)
+    prisma.tx.return_value.__aexit__ = AsyncMock(return_value=False)
+
+
 async def _drive_team_write(
     kind,
     *,
@@ -14427,6 +14437,7 @@ async def _drive_team_write(
             new=AsyncMock(),
         ),
     ):
+        _run_transactions_on_the_mocked_db(pc)
         pc.db.litellm_budgettable.find_unique = AsyncMock(return_value=None)
         pc.db.litellm_teammembership.find_many = AsyncMock(return_value=[])
         pc.db.litellm_teamtable.find_unique = AsyncMock(
@@ -14462,7 +14473,9 @@ async def _drive_team_write(
 async def _written_metadata(kind, existing_metadata, body):
     _, update_mock = await _drive_team_write(kind, existing_metadata=existing_metadata, payload=body)
     written = update_mock.call_args.kwargs["data"]
-    return written["metadata"] if "metadata" in written else _ABSENT
+    if "metadata" not in written:
+        return _ABSENT
+    return json.loads(written["metadata"]) if isinstance(written["metadata"], str) else written["metadata"]
 
 
 # (label, existing_metadata, merge_patch_body, expected_POST_metadata, expected_PATCH_metadata)
@@ -14514,7 +14527,7 @@ _METADATA_MAPPING = [
         {"a": 1},
         {"metadata": {}},
         {},  # POST replaces with an empty object
-        {"a": 1},  # PATCH: an empty patch is a no-op
+        _ABSENT,  # PATCH: an empty patch is a no-op
     ),
     (
         "metadata-null-clears-in-both",
@@ -14567,7 +14580,7 @@ _STORED_METADATA_WITH_BUDGET: Final = {
 
 
 async def _written_metadata_with_budget(kind, body):
-    """Like ``_written_metadata`` but the team already owns a member budget row."""
+    """The metadata the row holds after the write, for a team that already owns a member budget row."""
     from litellm.proxy._types import LiteLLM_BudgetTable
 
     with (
@@ -14577,7 +14590,8 @@ async def _written_metadata_with_budget(kind, body):
             AsyncMock(return_value=LiteLLM_BudgetTable(budget_id="budget-existing-123")),
         ),
     ):
-        return await _written_metadata(kind, dict(_STORED_METADATA_WITH_BUDGET), body)
+        written = await _written_metadata(kind, dict(_STORED_METADATA_WITH_BUDGET), body)
+        return _STORED_METADATA_WITH_BUDGET if written is _ABSENT else written
 
 
 @pytest.mark.asyncio
@@ -16580,6 +16594,7 @@ def _wire_update_team(stack, existing_metadata):
     updated_team.model_dump.return_value = {"team_id": "test_team_id"}
     mock_prisma_client.db.litellm_teamtable.update = AsyncMock(return_value=updated_team)
     mock_prisma_client.jsonify_team_object = MagicMock(side_effect=lambda db_data: db_data)
+    _run_transactions_on_the_mocked_db(mock_prisma_client)
     return mock_prisma_client
 
 
@@ -19289,7 +19304,7 @@ async def test_update_team_team_admin_keeps_the_stored_lens_switch_it_leaves_out
             return
         await update()
 
-    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == written
+    assert json.loads(prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"]) == written
 
 
 @pytest.mark.asyncio
@@ -19429,7 +19444,7 @@ async def test_team_window_write_preserves_initialization_unless_a_reset_committ
     transaction.litellm_teamtable.update_many = AsyncMock(return_value=1)
     transaction.litellm_teamtable.find_unique = AsyncMock(return_value=team)
     await _write_team_update(
-        database, team.team_id, prepared, _MaxBudgetGuard(100.0, "org") if guarded else None, team.budget_limits,
+        database, team.team_id, prepared, _MaxBudgetGuard(100.0, "org") if guarded else None, team.budget_limits, None,
     )
     write: Final = transaction.litellm_teamtable.update_many if guarded else transaction.litellm_teamtable.update
     assert json.loads(write.call_args.kwargs["data"]["budget_limits"]) == [
@@ -20600,7 +20615,7 @@ async def test_team_duration_edits_use_the_writers_current_schedule(
     transaction.litellm_teamtable.update = AsyncMock(return_value=LiteLLM_TeamTable(team_id="scalar-team"))
     payload: Final = {"budget_duration": "45m", "budget_reset_at": datetime(2026, 7, 15, 10, 45, tzinfo=timezone.utc)}
     with time_machine.travel("2026-07-15T10:17:00Z", tick=False):
-        await _write_team_update(database, "scalar-team", payload, None, None)
+        await _write_team_update(database, "scalar-team", payload, None, None, None)
     persisted: Final = {**stored, **transaction.litellm_teamtable.update.call_args.kwargs["data"]}
     assert persisted["budget_duration"] == "45m"
     assert persisted["budget_reset_at"] == datetime.fromisoformat(expected)

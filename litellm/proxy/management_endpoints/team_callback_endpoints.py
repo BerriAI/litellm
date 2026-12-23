@@ -8,9 +8,15 @@ import asyncio
 import copy
 import json
 import traceback
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Annotated, Final, Protocol
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Final,
+    Protocol,
+    cast,  # noqa: TID251  # generated Prisma transactions need a structural protocol boundary
+)
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import TypeAdapter
@@ -61,11 +67,15 @@ from litellm.proxy.management_endpoints.team_endpoints import (  # noqa: F401  #
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
-from litellm.repositories.team_repository import TeamRepository
+from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction
+from litellm.repositories.metadata_rebase import lock_metadata
 from litellm.types.utils import OTEL_DESTINATION_VARS
 
 if TYPE_CHECKING:
+    from prisma import models as prisma_models
+
     from litellm.proxy.utils import PrismaClient
+    from litellm.repositories.prisma_protocols import TableActions
 
 router: Final = APIRouter()
 
@@ -78,14 +88,9 @@ def _decrypted_metadata(metadata: object) -> Mapping[str, object]:
     return as_str_mapping(_DECODED_JSON.validate_python(decrypt_callback_vars(metadata))) or {}
 
 
-class _TeamMetadata(Protocol):
-    def get(self, key: str, default: object = None, /) -> object: ...
-
-    def keys(self) -> Iterable[str]: ...
-
-    def __getitem__(self, key: str, /) -> object: ...
-
-    def __setitem__(self, key: str, value: object, /) -> None: ...
+class _TeamMetadataTx(BudgetLimitsTransaction, Protocol):
+    @property
+    def litellm_teamtable(self) -> "TableActions[prisma_models.LiteLLM_TeamTable]": ...
 
 
 class _TeamRow(Protocol):
@@ -100,10 +105,6 @@ async def _find_team_row(prisma_client: "PrismaClient", team_id: str) -> _TeamRo
     if found is None:
         return None
     return require_attributes(found, _TeamRow, "model_dump", "metadata")
-
-
-def _metadata_of(team_row: _TeamRow) -> _TeamMetadata:
-    return require_attributes(team_row.metadata, _TeamMetadata, "get", "keys", "__getitem__", "__setitem__")
 
 
 def _callback_config_error(message: str) -> HTTPException:
@@ -304,6 +305,108 @@ def _unknown_team_error(team_id: str, user_api_key_dict: UserAPIKeyAuth, status_
     )
 
 
+async def _write_team_metadata(
+    prisma_client: "PrismaClient",
+    team_id: str,
+    change: Callable[[Mapping[str, object]], Mapping[str, object]],
+) -> "tuple[Mapping[str, object], object, prisma_models.LiteLLM_TeamTable | None]":
+    """Apply ``change`` to the stored metadata with the team row locked, so concurrent edits build on each other."""
+    async with prisma_client.tx() as tx_ctx:
+        tx: Final = cast("_TeamMetadataTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+        before: Final = await lock_metadata(tx, "LiteLLM_TeamTable", team_id) or {}
+        encrypted: Final = _DECODED_JSON.validate_python(encrypt_callback_vars({**change(before)}))
+        updated: Final = await tx.litellm_teamtable.update(
+            where={"team_id": team_id},
+            data={"metadata": json.dumps(encrypted)},
+            # `object_permission` is included so `_refresh_cached_team` doesn't
+            # write a cached team with the relation nulled out — see
+            # team_model_add for the full rationale.
+            include={"object_permission": True},
+        )
+    return before, encrypted, updated
+
+
+def _with_team_callback(
+    team_metadata: Mapping[str, object], data: AddTeamCallback, team_id: str, user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    stored_logging: Final[object] = team_metadata.get("logging")  # will be dict of type AddTeamCallback
+    team_callback_settings: Final = stored_logging if isinstance(stored_logging, list) else ()
+
+    # Decrypted, because the checks compare the incoming values against
+    # the stored ones and the credentials are encrypted at rest.
+    decrypted_logging: Final = _decrypted_metadata(team_metadata).get("logging")
+    stored_callbacks: Final = stored_callback_entries(decrypted_logging)
+    stored_entries: Final = decrypted_logging if isinstance(decrypted_logging, list) else ()
+    stored_entry_vars: Final = [entry.get("callback_vars") or {} for entry in stored_entries]
+    scope_error: Final = conflicting_span_scope_error(data.callback_vars, stored_entry_vars)
+    if scope_error is not None:
+        raise _callback_config_error(scope_error)
+    destination_setting_error: Final = next(
+        (
+            error
+            for variable_name in OTEL_DESTINATION_VARS
+            if (
+                error := conflicting_callback_var_error(
+                    data.callback_name, variable_name, data.callback_vars, stored_callbacks
+                )
+            )
+            is not None
+        ),
+        None,
+    )
+    if destination_setting_error is not None:
+        raise _callback_config_error(destination_setting_error)
+    # One entry has to own a credential family end to end. The entries are
+    # flattened into one dict before a request reads them, so an entry
+    # naming only a destination would pair with a key written on another
+    # entry and carry it to that destination -- a key a team admin can read
+    # back nowhere. Repeating a value the owning entry already stores is
+    # fine, which is how one integration covers both events. Proxy admins
+    # are exempt: they already hold every credential the proxy has.
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        family_error: Final = cross_entry_family_error(data.callback_vars, stored_entry_vars)
+        if family_error is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=family_error,
+            )
+
+    ## check if it already exists, for the same callback event
+    for callback in team_callback_settings:
+        if callback.get("callback_name") == data.callback_name and callback.get("callback_type") == data.callback_type:
+            raise ProxyException(
+                message=f"callback_name = {data.callback_name} already exists in team_callback_settings, for team_id = {team_id} and event = {data.callback_type}",
+                code=status.HTTP_400_BAD_REQUEST,
+                type=ProxyErrorTypes.bad_request_error,
+                param="callback_name",
+            )
+
+    return {**team_metadata, "logging": [*team_callback_settings, data.model_dump()]}
+
+
+def _without_team_callback(
+    team_metadata: Mapping[str, object], callback_name: str, team_id: str
+) -> Mapping[str, object]:
+    registered_callbacks: Final = team_metadata.get("logging")
+    entries: Final = registered_callbacks if isinstance(registered_callbacks, list) else ()
+    remaining_callbacks: Final = [
+        entry for entry in entries if not (isinstance(entry, dict) and entry.get("callback_name") == callback_name)
+    ]
+    if len(remaining_callbacks) == len(entries):
+        raise _callback_error(404, f"callback_name = {callback_name} is not registered for team_id = {team_id}.")
+    return {**team_metadata, "logging": remaining_callbacks}
+
+
+def _with_logging_disabled(team_metadata: Mapping[str, object]) -> Mapping[str, object]:
+    stored_settings: Final = TeamCallbackMetadata.model_validate(
+        {**keyword_arguments(team_metadata.get("callback_settings", {}), TeamCallbackMetadata)}
+    )
+    disabled: Final = stored_settings.model_copy(update={"success_callback": [], "failure_callback": []})
+    # _get_dynamic_logging_metadata stops at metadata["logging"], where the API
+    # and Admin UI register callbacks, without ever reading callback_settings.
+    return {**team_metadata, "callback_settings": disabled.model_dump(), "logging": []}
+
+
 @router.post(
     "/team/{team_id:path}/callback",
     tags=["team management"],
@@ -400,77 +503,10 @@ async def add_team_callbacks(
 
         _validate_team_callback(data)
 
-        # store team callback settings in metadata
-        team_metadata: Final = _metadata_of(_existing_team)
-        stored_logging: Final[object] = team_metadata.get("logging")  # will be dict of type AddTeamCallback
-        team_callback_settings: list[dict] = stored_logging if isinstance(stored_logging, list) else []
-
-        # Decrypted, because the checks compare the incoming values against
-        # the stored ones and the credentials are encrypted at rest.
-        decrypted_logging: Final = _decrypted_metadata(team_metadata).get("logging")
-        stored_callbacks: Final = stored_callback_entries(decrypted_logging)
-        stored_entries: Final = decrypted_logging if isinstance(decrypted_logging, list) else ()
-        stored_entry_vars: Final = [entry.get("callback_vars") or {} for entry in stored_entries]
-        scope_error: Final = conflicting_span_scope_error(data.callback_vars, stored_entry_vars)
-        if scope_error is not None:
-            raise _callback_config_error(scope_error)
-        destination_setting_error: Final = next(
-            (
-                error
-                for variable_name in OTEL_DESTINATION_VARS
-                if (
-                    error := conflicting_callback_var_error(
-                        data.callback_name, variable_name, data.callback_vars, stored_callbacks
-                    )
-                )
-                is not None
-            ),
-            None,
-        )
-        if destination_setting_error is not None:
-            raise _callback_config_error(destination_setting_error)
-        # One entry has to own a credential family end to end. The entries are
-        # flattened into one dict before a request reads them, so an entry
-        # naming only a destination would pair with a key written on another
-        # entry and carry it to that destination -- a key a team admin can read
-        # back nowhere. Repeating a value the owning entry already stores is
-        # fine, which is how one integration covers both events. Proxy admins
-        # are exempt: they already hold every credential the proxy has.
-        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-            family_error: Final = cross_entry_family_error(data.callback_vars, stored_entry_vars)
-            if family_error is not None:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=family_error,
-                )
-
-        ## check if it already exists, for the same callback event
-        for callback in team_callback_settings:
-            if (
-                callback.get("callback_name") == data.callback_name
-                and callback.get("callback_type") == data.callback_type
-            ):
-                raise ProxyException(
-                    message=f"callback_name = {data.callback_name} already exists in team_callback_settings, for team_id = {team_id} and event = {data.callback_type}",
-                    code=status.HTTP_400_BAD_REQUEST,
-                    type=ProxyErrorTypes.bad_request_error,
-                    param="callback_name",
-                )
-
-        before_metadata: Final = copy.deepcopy(team_metadata)
-        team_callback_settings.append(data.model_dump())
-
-        team_metadata["logging"] = team_callback_settings
-        encrypted_metadata: Final = _DECODED_JSON.validate_python(encrypt_callback_vars(team_metadata))
-        team_metadata_json: Final = json.dumps(encrypted_metadata)
-
-        new_team_row: Final = await TeamRepository(prisma_client).table.update(
-            where={"team_id": team_id},
-            data={"metadata": team_metadata_json},
-            # `object_permission` is included so `_refresh_cached_team` doesn't
-            # write a cached team with the relation nulled out — see
-            # team_model_add for the full rationale.
-            include={"object_permission": True},
+        before_metadata, encrypted_metadata, new_team_row = await _write_team_metadata(
+            prisma_client,
+            team_id,
+            lambda team_metadata: _with_team_callback(team_metadata, data, team_id, user_api_key_dict),
         )
 
         if new_team_row is None:
@@ -578,26 +614,8 @@ async def delete_team_callback(
         ):
             team_access_denied()
 
-        team_metadata: Final = _metadata_of(_existing_team)
-        registered_callbacks: Final = team_metadata.get("logging")
-        entries: Final = registered_callbacks if isinstance(registered_callbacks, list) else ()
-
-        remaining_callbacks: Final = [
-            entry for entry in entries if not (isinstance(entry, dict) and entry.get("callback_name") == callback_name)
-        ]
-        if len(remaining_callbacks) == len(entries):
-            raise _callback_error(404, f"callback_name = {callback_name} is not registered for team_id = {team_id}.")
-
-        updated_metadata: Final = {**team_metadata, "logging": remaining_callbacks}
-        encrypted_metadata: Final = _DECODED_JSON.validate_python(encrypt_callback_vars(updated_metadata))
-        team_metadata_json: Final = json.dumps(encrypted_metadata)
-
-        updated_team: Final = await TeamRepository(prisma_client).table.update(
-            where={"team_id": team_id},
-            data={"metadata": team_metadata_json},
-            # `object_permission` is included so `_refresh_cached_team` doesn't write a
-            # cached team with the relation nulled out, see team_model_add for the rationale.
-            include={"object_permission": True},
+        before_metadata, encrypted_metadata, updated_team = await _write_team_metadata(
+            prisma_client, team_id, lambda team_metadata: _without_team_callback(team_metadata, callback_name, team_id)
         )
 
         if updated_team is None:
@@ -613,7 +631,7 @@ async def delete_team_callback(
 
         await _emit_team_callback_audit_log(
             team_id=team_id,
-            before_metadata=team_metadata,
+            before_metadata=before_metadata,
             after_metadata=encrypted_metadata,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=litellm_changed_by,
@@ -711,34 +729,8 @@ async def disable_team_logging(
         ):
             team_access_denied()
 
-        # Update team metadata to disable logging
-        team_metadata: Final = _metadata_of(_existing_team)
-        before_metadata: Final = copy.deepcopy(team_metadata)
-        team_callback_settings: Final = team_metadata.get("callback_settings", {})
-        team_callback_settings_obj: Final = TeamCallbackMetadata.model_validate(
-            {**keyword_arguments(team_callback_settings, TeamCallbackMetadata)}
-        )
-
-        # Reset callbacks
-        team_callback_settings_obj.success_callback = []
-        team_callback_settings_obj.failure_callback = []
-
-        # Update metadata
-        team_metadata["callback_settings"] = team_callback_settings_obj.model_dump()
-        # _get_dynamic_logging_metadata stops at metadata["logging"], where the API
-        # and Admin UI register callbacks, without ever reading callback_settings.
-        team_metadata["logging"] = []
-        encrypted_metadata: Final = _DECODED_JSON.validate_python(encrypt_callback_vars(team_metadata))
-        team_metadata_json: Final = json.dumps(encrypted_metadata)
-
-        # Update team in database
-        updated_team: Final = await TeamRepository(prisma_client).table.update(
-            where={"team_id": team_id},
-            data={"metadata": team_metadata_json},
-            # `object_permission` is included so `_refresh_cached_team` doesn't
-            # write a cached team with the relation nulled out — see
-            # team_model_add for the full rationale.
-            include={"object_permission": True},
+        before_metadata, encrypted_metadata, updated_team = await _write_team_metadata(
+            prisma_client, team_id, _with_logging_disabled
         )
 
         if updated_team is None:

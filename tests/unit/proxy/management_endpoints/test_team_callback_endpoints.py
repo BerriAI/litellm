@@ -65,9 +65,19 @@ def _team_row(
     return row
 
 
+def _run_transactions_on_the_mocked_db(mock_prisma: MagicMock) -> None:
+    async def lock_team_row(*_: object) -> list[dict[str, object]]:
+        return [{"metadata": (await mock_prisma.get_data()).metadata}]
+
+    mock_prisma.db.query_raw = AsyncMock(side_effect=lock_team_row)
+    mock_prisma.tx.return_value.__aenter__ = AsyncMock(return_value=mock_prisma.db)
+    mock_prisma.tx.return_value.__aexit__ = AsyncMock(return_value=False)
+
+
 def _patch_prisma(existing_team: MagicMock):
     mock_prisma = MagicMock()
     mock_prisma.get_data = AsyncMock(return_value=existing_team)
+    _run_transactions_on_the_mocked_db(mock_prisma)
 
     updated_row = MagicMock()
     updated_row.team_id = existing_team.team_id
@@ -120,6 +130,7 @@ def patched_prisma():
     ):
         mock_client.get_data = AsyncMock(return_value=_team_row())
         mock_client.db.litellm_teamtable.update = AsyncMock()
+        _run_transactions_on_the_mocked_db(mock_client)
         yield mock_client
 
 
@@ -1502,6 +1513,7 @@ async def test_unknown_team_is_indistinguishable_from_no_access(call_handler, un
     ):  # test-quality-ok: the handler imports prisma_client from proxy_server at call time, so there is no seam to inject through
         mock_client.get_data = AsyncMock(return_value=_team_row())
         mock_client.db.litellm_teamtable.update = AsyncMock()
+        _run_transactions_on_the_mocked_db(mock_client)
         with patch(  # test-quality-ok: the handler builds its TeamAccess through this module-level provider, so it is the seam to inject through
             "litellm.proxy.management_endpoints.team_callback_endpoints.get_team_access",
             return_value=NO_ORG_ADMINS,
