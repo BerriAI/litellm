@@ -1,4 +1,6 @@
+import os
 import sys
+from pathlib import Path
 from typing import Final
 from unittest.mock import patch
 
@@ -86,3 +88,21 @@ def test_python_encoding_loads_only_the_requested_vocabulary() -> None:
         encoding: Final = tokenizer._python_encoding("o200k_base")
 
     assert (encoding.name, loaded) == ("o200k_base", ["o200k_base"])
+
+
+def test_python_encoding_reads_a_non_default_vocabulary_from_the_configured_cache_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_dir: Final = str(tmp_path / "vocabularies")
+    monkeypatch.setenv("CUSTOM_TIKTOKEN_CACHE_DIR", cache_dir)
+    monkeypatch.delenv("TIKTOKEN_CACHE_DIR", raising=False)
+    cache_dirs_at_load: Final[list[str | None]] = []
+
+    def recording_get_encoding(name: str) -> str:
+        cache_dirs_at_load.append(os.environ.get("TIKTOKEN_CACHE_DIR"))
+        return name
+
+    with patch("tiktoken.get_encoding", recording_get_encoding):
+        tokenizer._python_encoding("o200k_base")
+
+    assert cache_dirs_at_load == [cache_dir]

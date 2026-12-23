@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # native class is
 
 import tiktoken
 
+from litellm.litellm_core_utils.tiktoken_cache_dir import use_litellm_tiktoken_cache_dir
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 from litellm.rust_bridge import runtime
 from litellm.rust_bridge.bindings import NativeBinding
@@ -65,6 +66,7 @@ def native_anthropic() -> NativeTokenizer | None:
 
 def _python_encoding(name: str) -> tiktoken.Encoding:
     if name != "cl100k_base":
+        use_litellm_tiktoken_cache_dir()
         return tiktoken.get_encoding(name)
     from litellm.litellm_core_utils.default_encoding import encoding
 
