@@ -74,12 +74,14 @@ _ENDPOINT_TOKEN: Final = "<end>"
 _FINALIZED_TOKEN: Final = "<fin>"
 _STARTED_STREAM_CHANGE: Final = "Soniox realtime can't change the session once the stream has started"
 _SONIOX_CONTEXT: Final = TypeAdapter(SonioxContext)
-# Soniox caps context at 8,000 tokens (https://soniox.com/docs/stt/concepts/context) and counts about one token
-# per character in dense scripts such as Chinese and about four per emoji, so an emoji counts as four characters here
-_MAX_CONTEXT_CHARACTERS: Final = 8_000
+# Soniox caps context at 8,000 tokens (https://soniox.com/docs/stt/concepts/context). Measured against its API, it
+# counts up to one token per character in any script, one more per separate string such as each term, about four and
+# a half per emoji, and a few for the request itself, so this estimate stays at or above Soniox's count
+_MAX_CONTEXT_TOKENS: Final = 8_000
+_CONTEXT_REQUEST_TOKENS: Final = 32
 _CONTEXT_DROPPED: Final = (
     f"Soniox realtime left out the session's prompt and context: joined with the deployment's context, they pass "
-    f"Soniox's limit of about {_MAX_CONTEXT_CHARACTERS} characters"
+    f"Soniox's limit of {_MAX_CONTEXT_TOKENS} tokens"
 )
 _SESSION_OPTION_KEYS: Final = frozenset(
     ("prompt", "context", "enable_speaker_diarization", "enable_language_identification")
@@ -241,26 +243,26 @@ def _merged_context(
     }
 
 
-def _string_characters(text: str) -> int:
-    return sum(4 if ord(character) > 0xFFFF else 1 for character in text)
+def _string_tokens(text: str) -> int:
+    return 1 + sum(5 if ord(character) > 0xFFFF else 1 for character in text)
 
 
-def _item_characters(item: JsonValue) -> int:
+def _item_tokens(item: JsonValue) -> int:
     if isinstance(item, str):
-        return _string_characters(item)
+        return _string_tokens(item)
     if isinstance(item, dict):
-        return sum(_string_characters(value) for value in item.values() if isinstance(value, str))
+        return sum(_string_tokens(value) for value in item.values() if isinstance(value, str))
     return 0
 
 
-def _section_characters(section: JsonValue) -> int:
+def _section_tokens(section: JsonValue) -> int:
     if isinstance(section, list):
-        return sum(_item_characters(item) for item in section)
-    return _item_characters(section)
+        return sum(_item_tokens(item) for item in section)
+    return _item_tokens(section)
 
 
-def _context_characters(context: Mapping[str, JsonValue]) -> int:
-    return sum(_section_characters(section) for section in context.values())
+def _estimated_context_tokens(context: Mapping[str, JsonValue]) -> int:
+    return _CONTEXT_REQUEST_TOKENS + sum(_section_tokens(section) for section in context.values())
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,18 +280,22 @@ class _SessionOverrides:
         }
         return {key: value for key, value in requested.items() if value is not None}
 
-    def changes(self, started: SonioxStartRequest) -> bool:
-        return (
-            (self.context is not None and self.context != started.context)
-            or (
-                self.enable_speaker_diarization is not None
-                and self.enable_speaker_diarization != bool(started.enable_speaker_diarization)
-            )
-            or (
-                self.enable_language_identification is not None
-                and self.enable_language_identification != bool(started.enable_language_identification)
-            )
+
+def _changes_session(
+    started_session: SonioxSessionOptions, session: SonioxSessionOptions, started: SonioxStartRequest
+) -> bool:
+    return (
+        _merged_context(session.prompt, session.context)
+        != _merged_context(started_session.prompt, started_session.context)
+        or (
+            session.enable_speaker_diarization is not None
+            and session.enable_speaker_diarization != bool(started.enable_speaker_diarization)
         )
+        or (
+            session.enable_language_identification is not None
+            and session.enable_language_identification != bool(started.enable_language_identification)
+        )
+    )
 
 
 def _updated_session(started: SonioxSessionOptions, later: SonioxSessionOptions) -> SonioxSessionOptions:
@@ -309,7 +315,7 @@ def _updated_session(started: SonioxSessionOptions, later: SonioxSessionOptions)
 def _session_overrides(session: SonioxSessionOptions, configured: SonioxRealtimeOptions) -> _SessionOverrides:
     session_context: Final = _merged_context(session.prompt, session.context)
     merged: Final = _merged_context(configured.context, session_context) if session_context else None
-    fits: Final = merged is None or _context_characters(merged) <= _MAX_CONTEXT_CHARACTERS
+    fits: Final = merged is None or _estimated_context_tokens(merged) <= _MAX_CONTEXT_TOKENS
     return _SessionOverrides(
         context=merged if fits else None,
         enable_speaker_diarization=session.enable_speaker_diarization,
@@ -766,7 +772,7 @@ class SonioxRealtimeConfig(BaseRealtimeConfig):
         if _changes_started_stream(update, started, self._drop_params):
             raise SonioxProtocolError(_STARTED_STREAM_CHANGE)
         session: Final = _updated_session(self._started_session, _session_options(update, self._drop_params))
-        if not _session_overrides(session, self._options).changes(started):
+        if not _changes_session(self._started_session, session, started):
             return ()
         if not self._drop_params:
             raise SonioxProtocolError(_STARTED_STREAM_CHANGE)

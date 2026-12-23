@@ -236,7 +236,7 @@ _TOO_LONG_FOR_SONIOX: Final = pytest.mark.parametrize(
     [
         (None, "p" * 60_000),
         (None, "中" * 9_500),
-        (None, "\U0001f600" * 2_500),
+        (None, "\U0001f600" * 1_900),
         ({"terms": ["Gaza"], "text": "d" * 9_000}, "UN briefing"),
     ],
     ids=["prompt_alone", "dense_script_prompt", "emoji_prompt", "short_prompt_on_long_deployment_context"],
@@ -285,13 +285,40 @@ def test_drop_params_leaves_out_a_session_context_too_long_for_soniox_without_an
     assert _types(tuple(_started_events(config))) == ["session.created"]
 
 
-def test_the_context_limit_counts_text_characters_not_the_json_around_them():
-    terms = [f"term{index:04d}" for index in range(900)]
+@pytest.mark.parametrize(
+    "context",
+    [
+        {"terms": [f"term{index:04d}" for index in range(700)]},
+        {"general": [{"key": "domain", "value": f"topic {index:04d}"} for index in range(300)]},
+        {"text": "中" * 7_900},
+    ],
+    ids=["700_terms", "300_general_entries", "dense_script_text_under_the_cap"],
+)
+def test_a_session_context_within_soniox_limit_is_sent_however_long_its_json(context):
     config = SonioxRealtimeConfig()
 
-    frames = config.transform_realtime_request(_session_update({"transcription": {"context": {"terms": terms}}}), MODEL)
+    frames = config.transform_realtime_request(_session_update({"transcription": {"context": context}}), MODEL)
 
-    assert _start_request(frames)["context"] == {"terms": terms}
+    assert _start_request(frames)["context"] == context
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        {"terms": [f"t{index:03d}" for index in range(1_600)]},
+        {"general": [{"key": f"k{index % 10}", "value": f"v{index:04d}"} for index in range(1_000)]},
+    ],
+    ids=["1600_short_terms", "1000_short_general_entries"],
+)
+def test_a_session_context_of_many_short_items_counts_a_token_per_item(context):
+    config = SonioxRealtimeConfig()
+
+    start = _start_request(
+        config.transform_realtime_request(_session_update({"transcription": {"context": context}}), MODEL)
+    )
+
+    assert "context" not in start
+    assert _types(tuple(_started_events(config))) == ["session.created", "error"]
 
 
 def test_a_deployment_context_past_the_limit_is_still_sent_when_the_session_adds_none():
@@ -301,6 +328,22 @@ def test_a_deployment_context_past_the_limit_is_still_sent_when_the_session_adds
     frames = config.transform_realtime_request(_session_update({"transcription": {"model": MODEL}}), MODEL)
 
     assert _start_request(frames)["context"] == deployment_context
+
+
+def test_a_later_session_update_with_a_prompt_too_long_for_soniox_is_still_a_change():
+    config = SonioxRealtimeConfig()
+    config.transform_realtime_request(_session_update({"transcription": {"prompt": "UN briefing"}}), MODEL)
+
+    with pytest.raises(SonioxProtocolError, match="once the stream has started"):
+        config.transform_realtime_request(_session_update({"transcription": {"prompt": "p" * 60_000}}), MODEL)
+
+
+def test_resending_a_prompt_that_was_left_out_for_its_size_is_not_a_change():
+    config = SonioxRealtimeConfig()
+    too_long: Final = _session_update({"transcription": {"prompt": "p" * 60_000}})
+    config.transform_realtime_request(too_long, MODEL)
+
+    assert config.transform_realtime_request(too_long, MODEL) == ()
 
 
 def test_a_later_session_update_leaves_the_settings_it_omits_unchanged():
