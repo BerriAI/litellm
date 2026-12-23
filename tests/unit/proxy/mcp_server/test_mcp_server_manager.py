@@ -3083,6 +3083,39 @@ class TestMCPServerManager:
         assert built.upstream_resource == "https://up.example.com/mcp"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("upstream_resource", "expected"),
+        [
+            ("https://api.example.com", "https://api.example.com"),
+            ("auto", "https://up.example.com/mcp"),
+            ("   ", None),
+        ],
+    )
+    async def test_token_exchange_resource_from_config(
+        self, upstream_resource: str, expected: str | None
+    ) -> None:
+        from litellm.proxy.mcp_server.outbound_credentials.adapter import to_server_spec
+        from litellm.proxy.mcp_server.outbound_credentials.types import TokenExchangeConfig
+
+        manager = MCPServerManager()
+        await manager.load_servers_from_config(
+            {
+                "records": {
+                    "url": "https://up.example.com/mcp",
+                    "transport": MCPTransport.http,
+                    "auth_type": MCPAuth.oauth2_token_exchange,
+                    "token_exchange_endpoint": "https://idp.example.com/token",
+                    "client_id": "cid",
+                    "client_secret": "csec",
+                    "upstream_resource": upstream_resource,
+                }
+            }
+        )
+        spec = to_server_spec(next(iter(manager.config_mcp_servers.values())))
+        assert spec is not None and isinstance(spec.config, TokenExchangeConfig)
+        assert spec.config.resource == expected
+
+    @pytest.mark.asyncio
     async def test_upstream_resource_loads_from_config(self):
         """The config.yaml arm of the same field: mcp_servers entries must carry the knob onto the
         registry entry, since a config-declared server never round-trips through the DB."""
