@@ -227,7 +227,7 @@ def claude_binding_thinking(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callabl
     """Starts a local Claude Messages API that rejects a thinking block another model signed, as Claude does
     for a block bound to a different conversation, unless the request lets it drop mismatched blocks."""
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "<API_KEY>")
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     litellm.in_memory_llm_clients_cache.flush_cache()
 
