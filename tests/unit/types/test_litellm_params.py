@@ -105,6 +105,7 @@ CONNECTION_NAMES: Final = (
     "fireworks_forward_user_id",
     "aws_batch_role_arn",
     "aws_bedrock_control_plane_endpoint",
+    "aws_bedrock_control_plane_regional_fallback",
     "s3_bucket_name",
     "s3_region_name",
     "s3_endpoint_url",
@@ -309,6 +310,7 @@ INTERNAL_STATE_NAMES: Final = (
 BEDROCK_BATCH_NAMES: Final = (
     "aws_batch_role_arn",
     "aws_bedrock_control_plane_endpoint",
+    "aws_bedrock_control_plane_regional_fallback",
     "s3_bucket_name",
     "s3_region_name",
     "s3_endpoint_url",
@@ -730,6 +732,7 @@ NAMES_SHARED_WITH_TYPED_MODELS: Final[Mapping[str, tuple[str, ...]]] = MappingPr
             "api_version",
             "aws_batch_role_arn",
             "aws_bedrock_control_plane_endpoint",
+            "aws_bedrock_control_plane_regional_fallback",
             "azure_password",
             "azure_scope",
             "azure_username",

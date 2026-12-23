@@ -87,15 +87,15 @@ class BedrockModelLister(BaseAWSLLM):
         configured_base_url: Final = bedrock_control_plane_base_url(
             deployment.get("aws_bedrock_control_plane_endpoint"), self._aws_region_name
         )
+        self._endpoint_configured: Final = configured_base_url != self._regional_base_url
+        self._regional_fallback: Final = deployment.get("aws_bedrock_control_plane_regional_fallback") is not False
         own_endpoint: Final = (
-            configured_base_url
-            if configured_base_url != self._regional_base_url and _is_absolute_http_url(configured_base_url)
-            else None
+            configured_base_url if self._endpoint_configured and _is_absolute_http_url(configured_base_url) else None
         )
         self._sigv4_endpoint_base_url: Final = None if self._bearer_token is not None else own_endpoint
         self._endpoint_skipped_for_api_key: Final = own_endpoint if self._bearer_token is not None else None
         self._sigv4_endpoint_is_malformed: Final = (
-            self._bearer_token is None and configured_base_url != self._regional_base_url and own_endpoint is None
+            self._bearer_token is None and self._endpoint_configured and own_endpoint is None
         )
         self._client: Final = client
         self._endpoint_failures: Final = endpoint_failures
@@ -104,6 +104,8 @@ class BedrockModelLister(BaseAWSLLM):
         ).hexdigest()
 
     def invocable_model_ids(self) -> frozenset[str]:
+        if self._endpoint_configured and not self._regional_fallback:
+            return self._configured_endpoint_model_ids()
         if self._sigv4_endpoint_is_malformed:
             self._warn_about_malformed_endpoint()
         endpoint: Final = self._sigv4_endpoint_base_url
@@ -112,6 +114,23 @@ class BedrockModelLister(BaseAWSLLM):
         if self._endpoint_failures.get_cache(self._deployment_key) is None:
             return self._list_through(endpoint, self._regional_base_url)
         return self._list_through(self._regional_base_url, endpoint)
+
+    def _configured_endpoint_model_ids(self) -> frozenset[str]:
+        endpoint: Final = self._sigv4_endpoint_base_url
+        if endpoint is not None:
+            return self._invocable_model_ids(endpoint)
+        reason: Final = (
+            "a deployment with a Bedrock API key lists only through the regional host"
+            if self._bearer_token is not None
+            else "aws_bedrock_control_plane_endpoint is not an absolute http(s) URL"
+        )
+        raise BedrockError(
+            status_code=400,
+            message=(
+                f"No Bedrock models are listed in {self._aws_region_name}, since {reason} and "
+                "aws_bedrock_control_plane_regional_fallback is false."
+            ),
+        )
 
     def _warn_about_malformed_endpoint(self) -> None:
         warned_key: Final = f"malformed-endpoint-warned:{self._deployment_key}"

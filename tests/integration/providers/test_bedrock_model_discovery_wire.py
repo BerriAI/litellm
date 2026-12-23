@@ -188,6 +188,38 @@ def test_endpoint_that_is_not_an_absolute_http_url_lists_through_the_regional_ho
         assert {request.host for request in mine(rig.plane, key)} == {control_plane_host("us-east-1")}
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "endpoint_requests"),
+    ((f"https://{CONFIGURED_CONTROL_PLANE_HOST}", {CONFIGURED_CONTROL_PLANE_HOST}), (CONFIGURED_CONTROL_PLANE_HOST, set())),
+    ids=("failing-endpoint", "no-scheme"),
+)
+def test_regional_fallback_off_never_lists_through_the_regional_host(
+    rig: Rig, endpoint: str, endpoint_requests: set[str]
+) -> None:
+    key, secret = credential()
+    marker: Final = stem()
+    catalog: Final = catalog_for(marker)
+    failures_before: Final = rig.log.read_text().count(LISTING_FAILURE_LOG)
+    with rig.gateway.scenario() as scenario, rig.plane.answering(key, _configured_endpoint_answering(403, catalog)):
+        sigv4_deployment(
+            scenario,
+            key,
+            secret,
+            "us-east-1",
+            litellm_params={
+                "aws_bedrock_control_plane_endpoint": endpoint,
+                "aws_bedrock_control_plane_regional_fallback": False,
+            },
+        )
+        listed: Final = eventually(
+            lambda: (listed_ids(rig.gateway), rig.log.read_text().count(LISTING_FAILURE_LOG)),
+            lambda attempt: attempt[1] > failures_before,
+            seconds=RELOAD_SECONDS * 4,
+        )[0]
+        assert from_stem(marker, listed) == frozenset() and CONTROL_MODEL in listed
+        assert {request.host for request in mine(rig.plane, key)} == endpoint_requests
+
+
 def test_bearer_token_deployment_never_sends_the_token_to_the_configured_endpoint(rig: Rig) -> None:
     token: Final = f"bearer-{uuid.uuid4().hex}"
     marker: Final = stem()
