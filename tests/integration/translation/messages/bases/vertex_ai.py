@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Final
 
 from integration.translation.case import TranslationTestCase
@@ -8,6 +9,7 @@ from integration.translation.templates.vertex_ai import (
     VERTEX_AI_GEMINI_GENERATE_CONTENT_REQUEST,
     VERTEX_AI_GEMINI_GENERATE_CONTENT_RESPONSE,
 )
+from pydantic import JsonValue
 
 GEMINI_3_5_FLASH_THOUGHT_SIGNATURE: Final = "AY89a1+kriNs9YsPegJQxgjTWsMlxsqPU/UkHDyz4EK+3FRrE52ygqPIHTvkblgKKiO5Fn8R9D3iu//i+YnuuZ+e7W0yxUoFScas89b5rn3vZHsihnUA7VTe3b7beth1IftteoTGZ3F8OSLrSIP8HKn4xTIx35eeNEt5oiD3K5rTQrdklqO277HvTDhu/LuZhZ0pzaWciGQEc61epIBBpC2ygu8V4L8TekUVZnz6qzSzxipdiQStQ8dZou43334hMnxOR6JjJCGxqt/1K+C0vXX6YP6f+Bph5VhPSnvy2Z1uApi3TUxAcsDDyVewIr+ha2G6DPhN1Oi5uZZNhmbvH01Uq5OOquF1uEICq2m/35LhJIbDNM9N7oI1Z6L94P9xdugeFXM2S7wdJfc8sdg09vEzNeA++GK25zRuB4hU7XyaG4XnWjmu2kswi4sf+EyrO/K0P2tb/ZCJu7kJTtWTiD1wgSIl1eqS8ORKKsXDN2hIbFrtsNR50WIvVzd6"
 CLAUDE_HAIKU_5_5_MESSAGES_THINKING_SIGNATURE: Final = "CAQS4wYKEggSEAIYAjgBQgh0aGlua2luZxIMgzBnOw4aYVVqPKRPGgyphQhlJ0pt7tgasWIiMOWM4ATud/TWad7qo/Eh9ZSXhK3IcgnwdgqVeXog9D1q/y69qnyrHdN3a8RYUrAgtyr+BYkQvRW/cF0vH0l86vIM95N77usMXdZKRX3I8XW68KpQedYwFoR12sS9q7A24CcN5UMyQljcF76GhmAFnvpk4yEs7pk8b7ZRSXzBsU6wJfMYCoGXC9r3hZN8m4sBHLJGJRv5ekzEVGVvGCYooE1fBZ8ik/j2DCNOyVdDs4/7xzkqRo7dgFsNJI9Nm7+HgwEdvb1rORObJWooeYb8tfofTFVO43qvNdvM2p2d1Dcf6lsQmvE5fgDFc0t75AuvSZUrgDNe2bMXd2USxxL9YtJ1I9ae96hZAnyOqYZlyiuZf5lZtQQSRouVIdZvFUNonOHLy/Uyw/BGF2bO1/5rIFJBDJC8C6BpbyfDQPpal4YkALulDdgeJWI6dmJYUiK+A+3zcVgQh7at5JPbG5n0tQgO2IFkayqLjCf67AaGS6Xq8J97F+FSwppKvS0TvRbTEvIK1iO3HZZRwcRIcFBn5Llvv6R9JFknXEtohUqvfTnZfuPQ104vxqm91G2rFK1R6C1md6Ze3pJWD0wgkgZyQ7PIKsAmBF1qNoniFi5GVRJx6XHSzr4ZAPDDO1aYABIRl5OWilrkQP3xedj5pcAjJqFuto3cXlhQSNUrocOpEV5IIXxSJc5g5VwYAybpMU4FVImzkCJGJaHLWQKRo0k4IcvXLxBPNXZhop2CkEeazZskF4de0jn1dJa3sQ9rT+7fNVEWPvP+lkBqu/lfObBPVh5jGeouDrRcJvyeYKNZ0NQBdznM5rv4rN8HczeYg1WaYuNOMBvkqT5Zg/UhLHhHV7NWBSa0zt9DPevU/S3OBR1E0YIzCtPFTa0Ia4gGTX40hEc+supCA3h4HpehqMqETGe++Ah+U10HRhlb6lVfRhkU0ypdPqtpodgw/OdUOy7f3/sc31xknudQMoEQqv48F4gR34ee18Op+w1MGn0FAzAFE95D2BuJObRqUhZ6N6nWtlWOqJjCPR+0OrwR3JlxWh19Vxps/ASL6HaJKjClVG2ffojvmVnY8aHjEfI8ifbHE6EYAQ=="
@@ -1131,5 +1133,103 @@ GEMINI_4_ARGON_TEST_CASE: Final = TranslationTestCase(
                 "provider_specific_fields": {"signature": GEMINI_4_ARGON_MESSAGES_THOUGHT_SIGNATURE_0},
             },
         ],
+    },
+)
+
+CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0: Final = (
+    "CAQShwgKEggkEAIYAjgBQgh0aGlua2luZxIMCbDTof3yMo5x+ersGgzbVuEgGieyxLlmmIgiMMvzxFMCtF16SBfUBJf4YArWWZ3K"
+    "yR7D9Ij1UoVlCNCzcRNw4ngHPQ0Wbv6fCSCvtyqiB4flazWyx/ju2Y+DBtq2ecgTAedcW9uTguPcfBA/UoWzg1giSKr9pIhlB7NN"
+    "8Z+9UF6xqxZ49s3UlxJ/pqcIN9YqUrLb447PDv86VaMaJ1x+ptmCLx/QHC5Si8/YbWItUMu/Yvyozu2Ms+h7cVySdeYDBj22e/PP"
+    "g7qjuQEYMpv/Dvik2tiyYVpXtiE4O848/k+OPWBLQWHGlJ7xrC7hewZAFwhpn7ev7Y4oBXkDwSf17t/IUA6/OOLw6r3r4YeYVR61"
+    "1I3TjZ4aGpSjfKAhJsZhY0h/t9kflk5/IbKffzHUwm6kSr+rXBkLTyU2tDAppw1n7Q3BWs9xiaFqlYvGb06UAYx/5/BiW+q21M0b"
+    "P65LH0NempzooV12Kq6BlYZeZU8MQixTwlUrbNjvR0eYSou4JnB4Hlq62/lpVoMdhRiCMjnNtNdoQVEGte+gSoloOwHkJfJ0tBy9"
+    "DcJVhba8ib0lyC4TM7vTcKnvWK6ZOKd0SL+DS0lYomK54QTt73YUvEuCaj5si/C3a5R8PYSxUO/eq15CZD/v+bEM6NJP/+zi8yfe"
+    "OBeIBEV8uJJIJECCAKswDWGE+UAvfS6wL03ojm2lJ/7I3f0mX3seKprHw9Dt4gxgnEoMrS4klNjHVtF/ge6uEEaGgHBz7qajV9Gz"
+    "vE2M/OPpMw0pvyYRe/D1oqKGEUy0HW2NOVgDQ107Rqgl+5tvn57nzfzvezzp74BMMN6dmGZJTO+XZ1omTXqqbpDkh2UtHFMWQsw5"
+    "1HF9RFz/Zsn58PSLMYXd3yuqewQkL98nU8OoztAL2VXlDJDMnRCcBPgTEIaqrHxDPgHJ6A9m8R6h2RBbBtb3kqSPEbv7tnx6vD2w"
+    "3Mn/wcJTx5tKTUcGu6OM2ooAi2KG0q/cYhUINrUUmcyZG60ufc09EV+RqibT90ix+IUU2v6ZBsSiskPWDM2VmDLDq+5fdMkLsELA"
+    "cHpqkIXT3aPNcPJG1O9h14xGzXVjSNZz3JCwziDrT8p6+YwnC+BaAv9yVTlGgpgPlemrYH7b4c7k0XC1apfP3sqAZnNn4yYQJ8F8"
+    "SiezFRjzSJ364iJ+g7BUxLgNmWLt8DqSW+YTTUJoUHx06RR9JruZ2rGrSrBCETLcVT00Xjh2/7yf7UkjmmtGbhJ28ike++FuLibv"
+    "LMI6YZ1ctJM6NYGY5pLPRUpmKsyRVVRUlHY3acWeHxzLz6P9hC6A2UlLI11J6xPrG9fy8wVODfT67Hnn2hgB"
+)
+
+CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1: Final = (
+    "CAQSswYKEwgkEAIYAjgBQgluYXJyYXRpb24SDIYhC0P6REfIHaUSVBoMcoy/c+FzT0TJWk8JIjCA3frKoW2V0cdwlqAF8inKhz0e"
+    "BY1jfel7XiqhWIYzgvg15VM5wvLXPeKgcFzZXEEqzQW572+TK9fCguT05F9uomWSovgZItculviMlLI+02Pz9bDqXhvvdvVmTR8z"
+    "J9JH7a+9SlRA8EU60grttjvKL05fWr/vQ9Rfz+RSOtvXoDt/+wPbHtz2L5nl1NEggxNRrNsA/ohvNDLfG5gVXl4DJvPHGBIs0srx"
+    "0LiJI3UWufQ0XndzPvxOS5+spFzuFnzx4CIyvdQf732sMtbFXLmsUa8HyXoazoxGRPD7FwQadOaWefQeod5Q/1viICdz9Q7WMaKf"
+    "pXW1vDFRJJQ6W1ecEgHKCFTlgpwIqTwjghIuPv8CAlyQnVqO+u90pcBnSCSMGlXB0BXxgbpC6HJoy+Tqdtli9rMujvRaEs0B+8Vh"
+    "IQ6YwmeXLG+QfVvCHyqumwDVKpb5Tr/sONI+jcmxBjilqWGBDUndD+y4hGHFjtTv71Wgjo0A7XdxbvgNxT0oBdlO9qW/REtaKMLt"
+    "zhcf2ywCNpKNd3z2OskCs030cEggO/cpmrxpdcy3phgThGlZ5OsvxQkUpmiBWe7pD1HUvRVCAI0qoZA/r9DugzE3Rsx+rLbRwpNG"
+    "JZ/jMFXJfU5A2IQ6i18nRuzEB2b5PZJZ5X5e9NXYuJlZpzN09ZWbeTK03isQIHeDZpau/9EevOdFY5tt5VQa59tqu819NYCQrlvr"
+    "GaBI2nYbwEq0GiPiuHctuqb834jyXdiswJaLkCndinZ9yL3wJOvTpdZlcLsHLeeb1mFMqzSROlYHTPCDH7D3mp1UjeFMDFLmNY7H"
+    "NOQlbg61MFBs5N5c8fMWkp7bH+h3sbXZbpBix6zWbUZNQbIwf/e7LxFQn6FU5sR1hbLlqGw0e+rbXwcgIGsici7Y1zDCL/cBUnRj"
+    "qyTWQlbNMqNp2xCoIm7ge7XA9cPN7pnh858ToZF8rUkyPfHqxAmiJcFrPMyZ41MtffiXBeOkfYrow7ZxPpCrNGyTbEW8pGCnllkY"
+    "AQ=="
+)
+
+CLAUDE_FABLE_5_2_RESPONSE_FIELDS: Final[Mapping[str, JsonValue]] = {
+    "id": "msg_vrtx_011CiJr9C9VSFSqLnTYktzen",
+    "content": [
+        {
+            "type": "thinking",
+            "thinking": "I'll read shop/validation.py first, starting with the range around line "
+            "18 where the function begins. I'm skipping the tests for now since the "
+            "user asked for the validation file first.\n"
+            "\n"
+            "The next piece just says to follow the user's instruction to read the "
+            "validation file first, so I'll stick with that and not branch off into "
+            "the tests.\n"
+            "\n",
+            "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_0,
+        },
+        {
+            "type": "thinking",
+            "thinking": "I'm opening shop/validation.py to read `validate_quantity` at line 18 "
+            "and check how it handles zero, negative, and non-integer inputs, along "
+            "with any imports or helpers it depends on.\n"
+            "\n",
+            "signature": CLAUDE_FABLE_5_2_THINKING_SIGNATURE_1,
+        },
+        {
+            "type": "tool_use",
+            "id": "toolu_vrtx_01VEbirS7zaE7Bs6Z5XiNkNg",
+            "name": "read_file",
+            "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 60},
+        },
+    ],
+    "usage": {
+        "input_tokens": 4,
+        "cache_creation_input_tokens": 873,
+        "cache_read_input_tokens": 0,
+        "cache_creation": {"ephemeral_5m_input_tokens": 873, "ephemeral_1h_input_tokens": 0},
+        "output_tokens": 343,
+        "output_tokens_details": {"thinking_tokens": 158},
+        "speed": "standard",
+    },
+}
+
+CLAUDE_FABLE_5_2_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/messages",
+    litellm_request={**MESSAGES_REQUEST, "model": "vertex_ai/claude-fable-5-2@default"},
+    expected_provider_endpoint="/v1/projects/synthetic-vertex-project/locations/global/publishers/anthropic/models/claude-fable-5-2@default:rawPredict",
+    expected_provider_headers={"content-type": "application/json", "authorization": "Bearer scripted-token"},
+    expected_provider_request={
+        **VERTEX_AI_ANTHROPIC_MESSAGES_REQUEST,
+        "messages": MESSAGES_REQUEST["messages"],
+        "system": [{"type": "text", "text": MESSAGES_REQUEST["system"]}],
+        "tools": MESSAGES_REQUEST["tools"],
+        "stream": False,
+    },
+    mock_provider_response={
+        **VERTEX_AI_ANTHROPIC_MESSAGES_RESPONSE,
+        **CLAUDE_FABLE_5_2_RESPONSE_FIELDS,
+        "model": "claude-fable-5-2",
+    },
+    expected_litellm_response={
+        **VERTEX_AI_ANTHROPIC_MESSAGES_RESPONSE,
+        **CLAUDE_FABLE_5_2_RESPONSE_FIELDS,
+        "model": "vertex_ai/claude-fable-5-2@default",
     },
 )

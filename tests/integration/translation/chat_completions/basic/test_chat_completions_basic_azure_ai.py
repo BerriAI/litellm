@@ -8,8 +8,10 @@ from integration.translation.chat_completions.bases.azure_ai import (
     CLAUDE_HAIKU_5_5_TEST_CASE,
     CLAUDE_OPUS_4_8_TEST_CASE,
     CLAUDE_OPUS_5_5_TEST_CASE,
+    CLAUDE_OPUS_5_6_TEST_CASE,
     CLAUDE_SONNET_4_6_TEST_CASE,
     CLAUDE_SONNET_5_5_TEST_CASE,
+    CLAUDE_SONNET_5_6_TEST_CASE,
     CLAUDE_SONNET_5_TEST_CASE,
 )
 from integration.translation.runner import assert_translation
@@ -23,7 +25,9 @@ from integration.translation.runner import assert_translation
         CLAUDE_SONNET_5_TEST_CASE,
         CLAUDE_OPUS_4_8_TEST_CASE,
         CLAUDE_SONNET_5_5_TEST_CASE,
+        CLAUDE_SONNET_5_6_TEST_CASE,
         CLAUDE_OPUS_5_5_TEST_CASE,
+        CLAUDE_OPUS_5_6_TEST_CASE,
         CLAUDE_HAIKU_5_5_TEST_CASE,
         CLAUDE_FABLE_5_1_TEST_CASE,
     ],
