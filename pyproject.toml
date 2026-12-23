@@ -1,6 +1,6 @@
 [project]
 name = "litellm"
-version = "1.108.34"
+version = "1.108.35"
 description = "Library to easily interface with LLM API providers"
 readme = "README.md"
 requires-python = ">=3.10, <3.15"
@@ -402,7 +402,7 @@ litellm-enterprise = { workspace = true }
 members = ["enterprise", "litellm-proxy-extras"]
 
 [tool.commitizen]
-version = "1.108.34"
+version = "1.108.35"
 version_files = [
     "pyproject.toml:^version",
 ]
