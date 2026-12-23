@@ -716,10 +716,50 @@ async def _run_model_health_check(model: dict):
     )
 
 
-async def _start_probe_then_yield(probe: Coroutine[object, object, object]) -> asyncio.Task[object]:
-    task: Final = asyncio.create_task(probe)
-    await asyncio.sleep(0)
-    return task
+_LOOP_TURN_BUDGET_SECONDS: Final = 0.01
+_INITIAL_PROBE_WINDOW: Final = 8
+_MIN_PROBE_WINDOW: Final = 4
+
+
+async def _run_health_checks_within_loop_turn_budget(models: Sequence[Mapping[str, object]]) -> tuple[list[object], int]:
+    """
+    Run every probe with no fixed concurrency cap, but only add in-flight probes while one event loop turn stays
+    under `_LOOP_TURN_BUDGET_SECONDS`. A slow turn halves the allowed in-flight count and a fast one raises it by
+    one, so probes waiting on slow upstreams still overlap freely while CPU-bound bursts cannot starve the worker.
+    """
+    loop: Final = asyncio.get_running_loop()
+    results: Final[list[object]] = [None] * len(models)
+    index_by_task: Final[dict[asyncio.Task[object], int]] = {}
+    finished: Final[list[asyncio.Task[object]]] = []
+    remaining: Final = iter(enumerate(models))
+    window = _INITIAL_PROBE_WINDOW
+    peak_in_flight = 0
+    all_started = False
+
+    while index_by_task or not all_started:
+        if not all_started and len(index_by_task) < window:
+            next_probe = next(remaining, None)
+            if next_probe is None:
+                all_started = True
+                continue
+            task = asyncio.create_task(_run_model_health_check(next_probe[1]))
+            task.add_done_callback(finished.append)
+            index_by_task[task] = next_probe[0]
+            peak_in_flight = max(peak_in_flight, len(index_by_task))
+            turn_started_at = loop.time()
+            await asyncio.sleep(0)
+            turn_was_fast = loop.time() - turn_started_at <= _LOOP_TURN_BUDGET_SECONDS
+            window = window + 1 if turn_was_fast else max(_MIN_PROBE_WINDOW, window // 2)
+        else:
+            await asyncio.wait(index_by_task, return_when=asyncio.FIRST_COMPLETED)
+        while finished:
+            done_task = finished.pop()
+            index = index_by_task.pop(done_task)
+            try:
+                results[index] = done_task.result()
+            except Exception as e:
+                results[index] = e
+    return results, peak_in_flight
 
 
 async def _run_health_checks_with_bounded_concurrency(models: list, concurrency_limit: int) -> tuple[list[object], int]:
@@ -785,9 +825,7 @@ async def _perform_health_check(
         dispatch_mode = "bounded"
         results, peak_in_flight = await _run_health_checks_with_bounded_concurrency(model_list, max_concurrency)
     else:
-        tasks: Final = tuple([await _start_probe_then_yield(_run_model_health_check(model)) for model in model_list])
-        peak_in_flight = len(tasks)
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        results, peak_in_flight = await _run_health_checks_within_loop_turn_budget(model_list)
 
     if instrumentation_enabled:
         logger.debug(
@@ -913,18 +951,22 @@ def _resolve_health_check_max_tokens(model_info: dict, litellm_params: dict[str,
     is_wildcard: Final = _health_check_deployment_is_wildcard(litellm_params)
     deployment_model: Final = _deployment_model_string_for_health_check(litellm_params)
 
-    if not is_wildcard:
+    tokens_reasoning: Final = model_info.get("health_check_max_tokens_reasoning", None)
+    tokens_non_reasoning: Final = model_info.get("health_check_max_tokens_non_reasoning", None)
+    reasoning_changes_max_tokens: Final = (
+        tokens_reasoning is not None
+        or tokens_non_reasoning is not None
+        or BACKGROUND_HEALTH_CHECK_MAX_TOKENS_REASONING is not None
+    )
+    if not is_wildcard and reasoning_changes_max_tokens:
         try:
             is_reasoning = litellm.supports_reasoning(deployment_model)
         except Exception:
             is_reasoning = False
-        tokens_reasoning: Final = model_info.get("health_check_max_tokens_reasoning", None)
-        tokens_non_reasoning: Final = model_info.get("health_check_max_tokens_non_reasoning", None)
-        if tokens_reasoning is not None or tokens_non_reasoning is not None:
-            if is_reasoning and tokens_reasoning is not None:
-                return int(tokens_reasoning)
-            if not is_reasoning and tokens_non_reasoning is not None:
-                return int(tokens_non_reasoning)
+        if is_reasoning and tokens_reasoning is not None:
+            return int(tokens_reasoning)
+        if not is_reasoning and tokens_non_reasoning is not None:
+            return int(tokens_non_reasoning)
         if is_reasoning and BACKGROUND_HEALTH_CHECK_MAX_TOKENS_REASONING is not None:
             return int(BACKGROUND_HEALTH_CHECK_MAX_TOKENS_REASONING)
 

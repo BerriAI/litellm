@@ -9,7 +9,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeVar
 
-from pydantic import TypeAdapter
 
 from litellm.llms.base_llm.ocr.transformation import DocumentType
 from litellm.rust_bridge import runtime
@@ -213,7 +212,7 @@ class HealthCheckHelpers:
         _metadata_variable_name: Final = "litellm_metadata"
         litellm_metadata: Final[Mapping[str, object]] = {
             **HealthCheckHelpers._get_metadata_for_health_check_call(),
-            "model_info": TypeAdapter(dict[str, object]).validate_python(model_params).get("model_info") or {},
+            "model_info": model_params.get("model_info") or {},
         }
         model_params[_metadata_variable_name] = litellm_metadata
         model_params = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(

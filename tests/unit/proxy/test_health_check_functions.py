@@ -1492,3 +1492,61 @@ async def test_unbounded_health_sweep_lets_other_requests_run_before_every_probe
         f"a request needing 3 event-loop turns waited behind {started_when_request_ran} of {len(deployments)} probes"
     )
     assert (len(healthy), len(unhealthy), len(probes_started)) == (50, 0, 50)
+
+
+def _deployments_for_sweep(count: int) -> list[dict[str, object]]:
+    return [
+        {"model_name": f"group-{i}", "litellm_params": {"model": "openai/gpt-4o-mini"}, "model_info": {"id": str(i)}}
+        for i in range(count)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unbounded_health_sweep_keeps_few_probes_in_flight_while_they_make_loop_turns_slow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop_clock: Final = [0.0]
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: loop_clock[0])
+    in_flight: Final[list[int]] = [0]
+    in_flight_at_each_start: Final[list[int]] = []
+
+    async def cpu_bound_probe(*args: object, **kwargs: object) -> dict[str, object]:
+        in_flight[0] += 1
+        in_flight_at_each_start.append(in_flight[0])
+        for _ in range(3):
+            loop_clock[0] += 0.05
+            await asyncio.sleep(0)
+        in_flight[0] -= 1
+        return {}
+
+    monkeypatch.setattr(litellm, "ahealth_check", cpu_bound_probe)
+
+    healthy, unhealthy, _ = await _perform_health_check(_deployments_for_sweep(100), max_concurrency=None)
+
+    assert (len(healthy), len(unhealthy)) == (100, 0)
+    assert max(in_flight_at_each_start[20:]) <= 4, (
+        f"probes that each hold the loop for 50 ms were stacked {max(in_flight_at_each_start[20:])} deep"
+    )
+
+
+@pytest.mark.asyncio
+async def test_unbounded_health_sweep_overlaps_every_probe_that_only_waits_on_its_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop_clock: Final = [0.0]
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: loop_clock[0])
+    probes_started: Final[list[object]] = []
+    every_upstream_answers: Final = asyncio.Event()
+
+    async def probe_waiting_on_upstream(*args: object, **kwargs: object) -> dict[str, object]:
+        probes_started.append(args)
+        if len(probes_started) == 100:
+            every_upstream_answers.set()
+        await every_upstream_answers.wait()
+        return {}
+
+    monkeypatch.setattr(litellm, "ahealth_check", probe_waiting_on_upstream)
+
+    healthy, unhealthy, _ = await _perform_health_check(_deployments_for_sweep(100), max_concurrency=None)
+
+    assert (len(healthy), len(unhealthy), len(probes_started)) == (100, 0, 100)
