@@ -11475,10 +11475,11 @@ class ProviderConfigManager:
         present_version_params: list[str],
     ) -> BaseRerankConfig:
         if litellm.LlmProviders.COHERE == provider or litellm.LlmProviders.COHERE_CHAT == provider:
-            if should_use_cohere_v1_client(api_base, present_version_params):
-                return litellm.CohereRerankConfig()
-            else:
-                return litellm.CohereRerankV2Config()
+            return (
+                litellm.CohereRerankConfig()
+                if should_use_cohere_v1_client(api_base, present_version_params)
+                else litellm.CohereRerankV2Config()
+            )
         elif litellm.LlmProviders.AZURE_AI == provider:
             return litellm.AzureAIRerankConfig()
         elif litellm.LlmProviders.INFINITY == provider:
@@ -11503,6 +11504,10 @@ class ProviderConfigManager:
             return get_nvidia_nim_rerank_config(model)
         elif litellm.LlmProviders.VERTEX_AI == provider:
             return ProviderConfigManager._get_vertex_ai_rerank_config_cached()
+        elif litellm.LlmProviders.SAGEMAKER == provider:
+            from litellm.llms.sagemaker.rerank.transformation import SagemakerRerankConfig
+
+            return SagemakerRerankConfig()
         elif litellm.LlmProviders.FIREWORKS_AI == provider:
             return litellm.FireworksAIRerankConfig()
         elif litellm.LlmProviders.VOYAGE == provider:
