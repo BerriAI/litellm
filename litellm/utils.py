@@ -12084,7 +12084,7 @@ class ProviderConfigManager:
             from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cloud_token_counter
 
             return anthropic_google_cloud_token_counter()
-        model_info: Final = ProviderConfigManager.get_provider_model_info(model=model, provider=provider)
+        model_info: Final = ProviderConfigManager.get_provider_token_counter_model_info(model=model, provider=provider)
         return None if model_info is None else model_info.get_token_counter()
 
     @staticmethod
@@ -12156,6 +12156,15 @@ class ProviderConfigManager:
 
             return OpenRouterModelInfo()
         return None
+
+    @staticmethod
+    def get_provider_token_counter_model_info(model: str, provider: LlmProviders) -> BaseLLMModelInfo | None:
+        if provider == LlmProviders.BEDROCK_MANTLE:
+            from litellm.llms.bedrock.common_utils import BedrockModelInfo
+            from litellm.llms.bedrock_mantle.common_utils import is_mantle_claude_model
+
+            return BedrockModelInfo() if is_mantle_claude_model(model) else None
+        return ProviderConfigManager.get_provider_model_info(model=model, provider=provider)
 
     @staticmethod
     def get_provider_passthrough_config(
