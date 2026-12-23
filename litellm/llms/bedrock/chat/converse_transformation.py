@@ -165,6 +165,7 @@ from litellm.utils import (
     token_counter,
 )
 
+from ..application_inference_profile import found_claude_profile_model, rejects_budget_thinking
 from ..common_utils import (
     DROP_DISABLED_REASONING_EFFORT_WARNING,
     BedrockError,
@@ -2176,8 +2177,8 @@ class AmazonConverseConfig(BaseConfig):
                 model=model, custom_llm_provider=self.custom_llm_provider
             ) and AnthropicModelInfo.response_format_tool_can_be_forced(model, "bedrock", request_params)
             schema_description: Final = description if isinstance(description, str) else None
-            instructs_unforced_tool: Final = not tool_is_forced and BedrockModelInfo.get_base_model(model).startswith(
-                "anthropic"
+            instructs_unforced_tool: Final = not tool_is_forced and (
+                BedrockModelInfo.get_base_model(model).startswith("anthropic") or rejects_budget_thinking(model)
             )
             _tool: Final = self._create_json_tool_call_for_response_format(
                 json_schema=json_schema,
@@ -2217,7 +2218,7 @@ class AmazonConverseConfig(BaseConfig):
         self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
     ) -> bool:
         return bedrock_native_output_retry_requested(
-            bedrock_capability_model(model, litellm_params.get("base_model")),
+            bedrock_capability_model(model, litellm_params.get("base_model") or found_claude_profile_model(model)),
             optional_params,
             self.custom_llm_provider or "bedrock_converse",
             deployment_model_info(litellm_params),
@@ -2884,10 +2885,9 @@ class AmazonConverseConfig(BaseConfig):
         thinking_betas: Final = AnthropicModelInfo().thinking_betas(
             additional_request_params.get("thinking"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
         )
+        fronts_claude: Final = base_model.startswith("anthropic") or rejects_budget_thinking(model)
         missing_thinking_betas: Final = (
-            tuple(beta for beta in thinking_betas if beta not in client_beta_list)
-            if base_model.startswith("anthropic")
-            else ()
+            tuple(beta for beta in thinking_betas if beta not in client_beta_list) if fronts_claude else ()
         )
         anthropic_beta_list: Final = [*client_beta_list, *eager_beta, *missing_thinking_betas]
 
@@ -3000,7 +3000,8 @@ class AmazonConverseConfig(BaseConfig):
 
         # Set anthropic_beta in additional_request_params if we have any beta features
         # ONLY apply to Anthropic/Claude models - other models (e.g., Qwen, Llama) don't support this field
-        if anthropic_beta_list and base_model.startswith("anthropic"):
+        sends_betas: Final = base_model.startswith("anthropic") or (fronts_claude and bool(thinking_betas))
+        if anthropic_beta_list and sends_betas:
             additional_request_params["anthropic_beta"] = anthropic_beta_list
 
         return bedrock_tools, anthropic_beta_list

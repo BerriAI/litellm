@@ -202,6 +202,35 @@ async def test_systemone_images_skip_names_the_caller_already_gave_an_asset(resp
     assert body["state"] == "The parcel: litellm_image_1\n\nlitellm_image_2"
 
 
+@pytest.mark.parametrize(
+    "state",
+    [
+        "The export was saved as litellm_image_1",
+        {"note": {"file": "litellm_image_1"}},
+        {"litellm_image_1": "the export"},
+        ["first", ["litellm_image_1"]],
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_systemone_image_is_named_once_when_the_caller_state_holds_a_position_name(
+    state: str | dict[str, object] | list[object], respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state=state,
+        questions=_QUESTIONS,
+        images=("data:image/png;base64,iVBO",),
+        api_key="caller-key",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    (image_name,) = body["assets"]
+    assert body["assets"][image_name] == {"type": "image", "format": "png", "data_base64": "iVBO"}
+    assert json.dumps(body["state"]).count(image_name) == 1, body["state"]
+
+
 @pytest.mark.asyncio
 async def test_ten_or_more_images_get_same_width_names_so_no_name_is_a_prefix_of_another(
     respx_mock: respx.MockRouter,

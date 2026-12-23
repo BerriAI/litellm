@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import posixpath
+import re
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
@@ -393,15 +394,32 @@ class _BatchInputLine:
 _BATCH_RECORD_CONVERSION_ERRORS: Final = (
     AttributeError,
     LookupError,
+    NotImplementedError,
     TypeError,
     ValueError,
-    BadRequestError,
     AnthropicError,
+    httpx.HTTPError,
+    httpx.InvalidURL,
 )
 
 
-def _batch_line_error(line_number: int, problem: str) -> BedrockError:
-    return _client_error(f"Batch input file line {line_number} {problem}")
+def _batch_line_message(line_number: int, problem: str) -> str:
+    return f"Batch input file line {line_number} {problem}"
+
+
+def _batch_line_error(line_number: int, problem: str, model: str | None = None) -> BadRequestError:
+    message: Final = _batch_line_message(line_number, problem)
+    error: Final = BadRequestError(message=message, model=model, llm_provider="bedrock")
+    error.message = message
+    return error
+
+
+_ERROR_NAME_PREFIXES: Final = re.compile(r"^(?:litellm\.\w+: )+")
+
+
+def _conversion_problem(error: Exception) -> str:
+    reason: Final = _ERROR_NAME_PREFIXES.sub("", str(error))
+    return f"could not be converted to a Bedrock batch record: {reason}"
 
 
 class _S3MediaInBatchRecord(ValueError):
@@ -459,7 +477,9 @@ def _load_batch_line(line_number: int, line: str) -> object:
     try:
         return _DECODED_JSON.validate_python(json.loads(line))
     except json.JSONDecodeError as e:
-        raise _batch_line_error(line_number, f"is not valid JSON: {e.msg} at column {e.colno}") from e
+        raise _batch_line_error(
+            line_number, f"is not valid JSON: {e.msg.removesuffix(' at')} at column {e.colno}"
+        ) from e
     except (ValueError, RecursionError) as e:
         raise _batch_line_error(line_number, f"could not be parsed: {e}") from e
 
@@ -1320,11 +1340,12 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
                 idx, batch_input_line.record, target_model, model_info, deployment_drop_params=deployment_drop_params
             )
         except _S3MediaInBatchRecord as e:
-            raise _batch_line_error(batch_input_line.line_number, str(e)) from e
+            raise _batch_line_error(batch_input_line.line_number, str(e), target_model) from e
+        except BadRequestError as e:
+            e.message = _batch_line_message(batch_input_line.line_number, _conversion_problem(e))
+            raise
         except _BATCH_RECORD_CONVERSION_ERRORS as e:
-            raise _batch_line_error(
-                batch_input_line.line_number, f"could not be converted to a Bedrock batch record: {e}"
-            ) from e
+            raise _batch_line_error(batch_input_line.line_number, _conversion_problem(e), target_model) from e
 
     def _transform_openai_batch_record(
         self,

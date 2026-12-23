@@ -3278,7 +3278,8 @@ class StandardLoggingMCPToolCall(TypedDict, total=False):
 
     mcp_server_id: ReadOnly[str | None]
     """
-    Id of the MCP server that the tool call was made to. Unlike the name, it never changes
+    Id of the MCP server that the tool call was made to. Unlike the name, it survives a rename, except
+    for a config.yaml server with no pinned server_id, whose id is derived from its name and url
     """
 
     mcp_server_logo_url: str | None
@@ -4435,6 +4436,8 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     regional_processing_uplift_multiplier_eu: float | None = None
     regional_processing_uplift_multiplier_us: float | None = None
     fedramp_uplift_multiplier: float | None = None
+    background_completion_window_discount_multiplier_2h: float | None = None
+    background_completion_window_discount_multiplier_8h: float | None = None
     regional_endpoint_uplift_multiplier: float | None = None
 
     @classmethod
@@ -5008,6 +5011,7 @@ class LlmProviders(str, Enum):
     WALLY = "wally"
     HUAWEI_MAAS = "huawei_maas"
     LYCEUM = "lyceum"
+    COREWEAVE = "coreweave"
     SARVAM = "sarvam"
     LITELLM_AGENT = "litellm_agent"
     CURSOR = "cursor"

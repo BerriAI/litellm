@@ -4503,6 +4503,10 @@ def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> N
         ("wild/claude-opus-4-8", "claude-opus-4-8"),
         ("bedrock-opus", "bedrock-opus"),
         ("claude-opus-4-8", "claude-opus-4-8"),
+        ("claude-opus-5-5", "claude-opus-5-5"),
+        ("claude-opus-4-6", "claude-opus-4-6"),
+        ("claude-opus-4-7", "claude-opus-4-6"),
+        ("claude-opus-5-unreleased", "claude-opus-4-7"),
         ("claude-not-in-the-router", "claude-not-in-the-router"),
     ],
 )
@@ -4520,8 +4524,14 @@ def test_body_params_send_an_advisor_tool_with_the_model_its_proxy_model_group_s
                 {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
                 {"model_name": "wild/*", "litellm_params": {"model": "anthropic/*"}},
                 {"model_name": "bedrock-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
+                {"model_name": "claude-opus-5*", "litellm_params": {"model": "anthropic/claude-opus-4-7"}},
+                {"model_name": "claude-opus-4-7", "litellm_params": {"model": "anthropic/claude-opus-4-6"}},
             ],
-            model_group_alias={"opus-alias": "code/claude-opus-4-8"},
+            model_group_alias={
+                "opus-alias": "code/claude-opus-4-8",
+                "claude-opus-4-6": "code/claude-opus-4-8",
+                "claude-opus-4-7": "code/claude-opus-4-8",
+            },
         ),
     )
     lookup_tool: Final = {"name": "lookup_record", "input_schema": {"type": "object", "properties": {}}}
@@ -4552,6 +4562,12 @@ def test_body_params_send_an_advisor_tool_with_the_model_its_proxy_model_group_s
         (None, "team-advisor", "team-advisor"),
         ("team-a", "shared-advisor", "claude-opus-4-7"),
         ("team-b", "shared-advisor", "claude-opus-4-8"),
+        ("team-a", "claude-opus-4-5", "claude-opus-4-7"),
+        ("team-b", "claude-opus-4-5", "claude-opus-4-5"),
+        ("team-a", "claude-opus-4-6", "claude-opus-4-8"),
+        ("team-b", "claude-opus-4-6", "claude-opus-4-8"),
+        ("team-a", "claude-opus-4-1", "claude-opus-4-1"),
+        ("team-a", "claude-opus-5-5", "claude-opus-5-5"),
     ],
 )
 def test_body_params_send_an_advisor_tool_with_the_model_the_callers_team_serves_under_that_name(
@@ -4586,7 +4602,20 @@ def test_body_params_send_an_advisor_tool_with_the_model_the_callers_team_serves
                     "litellm_params": {"model": "anthropic/claude-opus-4-7"},
                     "model_info": {"team_id": "team-a", "team_public_model_name": "shared-advisor"},
                 },
-            ]
+                {"model_name": "claude-opus-4-6", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {"model_name": "claude-opus-5*", "litellm_params": {"model": "anthropic/claude-opus-4-7"}},
+                {
+                    "model_name": "model_name_team-a_3",
+                    "litellm_params": {"model": "openai/gpt-4o"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "claude-opus-4-6"},
+                },
+                {
+                    "model_name": "model_name_team-a_4",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "claude-opus-4-5"},
+                },
+            ],
+            model_group_alias={"claude-opus-4-1": "shared-advisor"},
         ),
     )
     advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model}
