@@ -59,7 +59,8 @@ impl From<Vec<Value>> for Fallbacks {
 }
 
 /// One target of a chain: a group name, or a dict target that also overrides request params.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
+#[serde(untagged)]
 pub enum FallbackTarget {
     Name(String),
     Params(Map<String, Value>),

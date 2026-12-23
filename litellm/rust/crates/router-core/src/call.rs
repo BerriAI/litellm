@@ -146,8 +146,8 @@ enum Next {
 }
 
 /// An attempt the chain already made (`fallback_attempt_key`).
-#[derive(Clone, Debug, PartialEq)]
-enum Tried {
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Tried {
     Target(FallbackTarget),
     Order(String, i64),
     Failover(String, Vec<String>),
@@ -1527,6 +1527,7 @@ impl<H: RouterHost> Call<'_, H> {
             max_retries,
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: inputs.refused_ids.clone(),
+            attempted_targets: level.chain.attempted.clone(),
             provider_refused_window: level.chain.provider_refused_window,
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the
@@ -1634,7 +1635,7 @@ impl<H: RouterHost> Call<'_, H> {
                             ..target.clone()
                         },
                         Some(deployment.id.clone()),
-                        &attempt,
+                        attempt,
                     ),
                 })
             }
@@ -1812,6 +1813,7 @@ impl<H: RouterHost> Call<'_, H> {
             max_retries,
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: Vec::new(),
+            attempted_targets: level.chain.attempted.clone(),
             provider_refused_window: level.chain.provider_refused_window,
         };
         match self.host.attempt(&attempt).await {
@@ -1829,7 +1831,7 @@ impl<H: RouterHost> Call<'_, H> {
                         ..target.clone()
                     },
                     None,
-                    &attempt,
+                    attempt,
                 ),
             }),
             Err(failure) => Err(self.record_attempt_failure(failure, None).into()),

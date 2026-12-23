@@ -1814,10 +1814,14 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             model_group_size,
             shape,
             refused_ids,
+            attempted_targets,
             provider_refused_window,
         } => {
             dict.set_item("shape", AttemptShape::from(shape))?;
             dict.set_item("refused_ids", PyList::new(py, refused_ids)?)?;
+            if !attempted_targets.is_empty() {
+                dict.set_item("attempted_targets", to_py(py, &attempted_targets)?)?;
+            }
             dict.set_item("provider_refused_window", provider_refused_window)?;
             dict.set_item("routed", routed)?;
             dict.set_item("scope", scope)?;

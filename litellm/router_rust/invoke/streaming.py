@@ -180,6 +180,7 @@ class StreamAttempt:
     committed_budget: int | None = None
     # The group a pre-routing hook selected for ``group``, which a fallback lookup keys on first.
     routed: str | None = None
+    attempted_targets: tuple[object, ...] = ()
     refused_ids: tuple[str, ...] = ()
     provider_refused_window: bool = False
     slot: contextlib.ExitStack | None = None
@@ -239,6 +240,7 @@ class StreamAttempt:
             "attempted_retries": self.attempted_retries,
             "committed_budget": self.committed_budget,
             "routed": self.routed,
+            "attempted_targets": self.attempted_targets,
             "refused_ids": list(self.refused_ids),
             "provider_refused_window": self.provider_refused_window,
         }

@@ -4006,7 +4006,10 @@ async fn spent_stream_retries_hand_the_stream_over_to_the_fallbacks() {
         (
             "b1",
             1,
-            origin(json!({"group": "backup", "depth": 1, "level": 1, "deployment_id": "b1"})),
+            origin(json!({
+                "group": "backup", "depth": 1, "level": 1, "deployment_id": "b1",
+                "attempted_targets": [{"Target": "primary"}, {"Target": "backup"}]
+            })),
             1,
         )
     );
@@ -4130,13 +4133,60 @@ async fn served_by_the_fallback(num_retries: u32) -> (Hosted, RouterResponse<Str
     (router, response)
 }
 
+#[rstest]
+#[case::exhausted(json!(["backup", "context"]), None)]
+#[case::next_group(json!(["backup", "context", "unused"]), Some("unused"))]
+#[case::distinct_params(
+    json!([{"model": "backup", "temperature": 0}, "context", {"model": "backup", "temperature": 1}]),
+    Some("backup")
+)]
+#[tokio::test]
+async fn stream_recovery_resumes_after_every_target_already_tried(
+    #[case] targets: Value,
+    #[case] next: Option<&str>,
+) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![server_error()]));
+    let router = router(
+        tiers(false),
+        json!({"num_retries": 0, "fallbacks": [{"primary": targets}]}),
+        host,
+    );
+    let first = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(first.name, "backup");
+    let second = taken_response(
+        router
+            .take_over(request(), first.origin, server_error())
+            .await,
+    );
+    assert_eq!(second.name, "context");
+    assert_eq!(
+        router
+            .stream_policy(&request(), &second.origin, None)
+            .can_fall_back,
+        next.is_some()
+    );
+    let recovered = router
+        .take_over(request(), second.origin, server_error())
+        .await;
+    assert_eq!(
+        recovered.map(|result| result.unwrap().name).as_deref(),
+        next
+    );
+}
+
 #[tokio::test]
 async fn a_response_says_where_its_stream_came_from() {
     let (_, response) = served_by_the_fallback(1).await;
 
     assert_eq!(
         response.origin,
-        origin(json!({"group": "backup", "depth": 1, "level": 1, "deployment_id": "b1"}))
+        origin(json!({
+            "group": "backup", "depth": 1, "level": 1, "deployment_id": "b1",
+            "attempted_targets": [{"Target": "primary"}, {"Target": "backup"}]
+        }))
     );
 }
 
