@@ -56,7 +56,7 @@ def parse_scrape_request(accept: str, accept_encoding: str, metric_names: tuple[
 
 
 def _gzipped(chunks: Iterator[bytes]) -> Iterator[bytes]:
-    compressor: Final = zlib.compressobj(wbits=_GZIP_WBITS)
+    compressor: Final = zlib.compressobj(level=zlib.Z_BEST_COMPRESSION, wbits=_GZIP_WBITS)
     for chunk in chunks:
         yield compressor.compress(chunk)
     yield compressor.flush()
