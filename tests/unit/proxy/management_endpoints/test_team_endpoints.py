@@ -6643,6 +6643,42 @@ async def test_new_team_max_budget_exceeds_user_max_budget():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("license_data", "expected_counts", "expected_code", "expected_message"),
+    [
+        (None, 0, "400", "already exists"),
+        ({}, 0, "400", "already exists"),
+        ({"max_users": 1}, 0, "400", "already exists"),
+        ({"max_teams": 10_000}, 1, "400", "already exists"),
+        ({"max_teams": 9_999}, 1, "403", "License is over limit"),
+    ],
+)
+async def test_new_team_counts_teams_only_when_the_license_sets_a_team_limit(
+    license_data: dict[str, int] | None, expected_counts: int, expected_code: str, expected_message: str
+) -> None:
+    from litellm.proxy.auth.litellm_license import LicenseCheck
+
+    license_check: Final = LicenseCheck()
+    license_check.airgapped_license_data = license_data
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
+        patch("litellm.proxy.proxy_server._license_check", license_check),
+    ):
+        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=10_000)
+        mock_prisma.get_data = AsyncMock(return_value=MagicMock())
+
+        with pytest.raises(ProxyException) as rejected:
+            await new_team(
+                data=NewTeamRequest(team_id="taken-team-id"),
+                http_request=MagicMock(spec=Request),
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            )
+
+        assert (rejected.value.code, expected_message in str(rejected.value.message)) == (expected_code, True)
+        assert mock_prisma.db.litellm_teamtable.count.await_count == expected_counts
+
+
+@pytest.mark.asyncio
 async def test_new_team_max_budget_within_user_limit():
     """
     Test that /team/new succeeds when max_budget is within user's user_max_budget.

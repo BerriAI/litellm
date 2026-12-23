@@ -411,7 +411,7 @@ fn by_proxy_type(proxy_type: &str) -> Option<NormalizedError> {
 }
 
 static RELAYED_EXCEPTION_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:litellm\.\w+: )+\w+Exception - \{")
+    Regex::new(r"^(?:(?:litellm\.\w+: )+\w+Exception - )+\{")
         .expect("the relayed exception prefix compiles")
 });
 
@@ -764,6 +764,27 @@ mod tests {
         #[case] expected: NormalizedError,
     ) {
         assert_eq!(exception.normalized_error(), expected);
+    }
+
+    const ANTHROPIC_ROUTE_DENIAL: &str = r#"litellm.NotFoundError: AnthropicException - {"type":"error","error":{"type":"not_found_error","message":"denied","litellm_error_type":"key_model_access_denied"}}"#;
+
+    #[rstest]
+    #[case::raised_by_the_anthropic_provider("", true)]
+    #[case::relayed_through_the_openai_provider("litellm.NotFoundError: OpenAIException - ", true)]
+    #[case::relayed_through_the_azure_ai_provider(
+        "litellm.NotFoundError: Azure_aiException - ",
+        true
+    )]
+    #[case::quoted_inside_a_provider_message(
+        "litellm.NotFoundError: OpenAIException - The model `",
+        false
+    )]
+    fn a_model_denial_is_read_through_every_exception_prefix_a_proxy_adds(
+        #[case] outer_prefix: &str,
+        #[case] expected: bool,
+    ) {
+        let message = format!("{outer_prefix}{ANTHROPIC_ROUTE_DENIAL}");
+        assert_eq!(is_proxy_model_access_denial(&message), expected);
     }
 
     #[rstest]
