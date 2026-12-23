@@ -7,7 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
 import { AuthProvider } from "@/contexts/AuthContext";
 import { clearTokenCookies } from "@/utils/cookieUtils";
+import { useLensView } from "@/components/lens/lensView";
 import LensPage from "./page";
+
+const SidebarMode = () => <output aria-label="Sidebar mode">{useLensView()[0]}</output>;
 
 vi.unmock("@/app/(dashboard)/hooks/useAuthorized");
 vi.mock("next/font/google", () => ({ Hanken_Grotesk: () => ({ className: "hanken-grotesk" }) }));
@@ -177,6 +180,16 @@ describe("switching between Spend Insights and old mode", () => {
     await waitFor(() => expect(url()).toBe(""));
     expect(screen.getByTitle("Lens")).toBeVisible();
     expect(insightsHeading()).not.toBeInTheDocument();
+  });
+
+  it("gives the sidebar the saved mode again after leaving a trace link and coming back", async () => {
+    const sidebar = renderWithProviders(<SidebarMode />);
+    const linked = renderLens("?trace=trace-1");
+    expect(await oldLens()).toBeVisible();
+    linked.unmount();
+    window.history.replaceState(null, "", "/ui/lens/");
+    sidebar.rerender(<SidebarMode />);
+    await waitFor(() => expect(screen.getByLabelText("Sidebar mode")).toHaveTextContent("insights"));
   });
 
   it("marks Spend Insights as beta even when new badges are turned off", async () => {
