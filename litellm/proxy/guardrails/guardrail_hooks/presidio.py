@@ -76,6 +76,7 @@ from litellm.llms.anthropic.messages.stream_assembly import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
+    message_slot_texts,
     message_speech_styles,
     stream_item_field,
     stream_item_items,
@@ -622,6 +623,18 @@ def _segment_literal_tokens(segment: tuple[_TextSlot | _ToolCallSlot, str]) -> f
     if not tokens or not _is_json_or_cut_json(source, tokens):
         return _literal_tokens(source)
     return frozenset(chain.from_iterable(_literal_tokens(token.value) for token in tokens))
+
+
+def _texts_only_the_model_wrote(messages: Sequence[Mapping[str, object]]) -> frozenset[object]:
+    written_by_model: Final = chain.from_iterable(
+        (*message_slot_texts(message), message.get("reasoning_content"))
+        for message in messages
+        if message.get("role") == "assistant"
+    )
+    written_by_others: Final = chain.from_iterable(
+        message_slot_texts(message) for message in messages if message.get("role") != "assistant"
+    )
+    return frozenset(written_by_model) - frozenset(written_by_others)
 
 
 def _free_token(entity_type: str, numbers: Iterator[int], held: Mapping[str, str], reserved: frozenset[str]) -> str:
@@ -2672,12 +2685,29 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         segments: Final = tuple(
             _conversation_segments(texts, scanned_arguments, inputs.get("tool_call_text_offsets", ()))
         )
-        reserved: Final = frozenset(chain.from_iterable(map(_segment_literal_tokens, segments)))
-        masker: Final = self._pii_masker(self.output_parse_pii, None, request_data, reserved_tokens=reserved)
+        model_texts: Final = _texts_only_the_model_wrote(inputs.get("structured_messages") or ())
+        from_model: Final = tuple(isinstance(slot, _ToolCallSlot) or source in model_texts for slot, source in segments)
+        literals: Final = tuple(map(_segment_literal_tokens, segments))
+        reserved: Final = frozenset(
+            chain.from_iterable(tokens for tokens, by_model in zip(literals, from_model, strict=True) if not by_model)
+        )
+        replayed: Final = accumulate(
+            (tokens if by_model else frozenset() for tokens, by_model in zip(literals, from_model, strict=True)),
+            frozenset.union,
+        )
+
+        async def masked_segment(slot: _TextSlot | _ToolCallSlot, source: str, replayed_so_far: frozenset[str]) -> str:
+            # A token the model wrote after this request handed it out still stands for that value
+            foreign: Final = replayed_so_far - _metadata_pii_tokens(request_data.get("metadata")).keys()
+            masker: Final = self._pii_masker(
+                self.output_parse_pii, None, request_data, reserved_tokens=reserved | foreign
+            )
+            return await (masker.json(source) if isinstance(slot, _ToolCallSlot) else masker.text(source))
+
         rewritten: Final = tuple(
             [
-                await (masker.json(source) if isinstance(slot, _ToolCallSlot) else masker.text(source))
-                for slot, source in segments
+                await masked_segment(slot, source, replayed_so_far)
+                for (slot, source), replayed_so_far in zip(segments, replayed, strict=True)
             ]
         )
         by_slot: Final[Mapping[_TextSlot | _ToolCallSlot, str]] = MappingProxyType(

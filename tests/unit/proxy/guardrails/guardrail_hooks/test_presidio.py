@@ -8500,18 +8500,11 @@ async def test_masking_history_tool_calls_replays_byte_identical_prefix_across_t
             id="literal-in-later-text",
         ),
         pytest.param(
-            ("Book for Jane Doe.",),
-            ('{"literal": "<PERSON_1>"}',),
+            ("Book for Jane Doe.", "Add John Smith."),
+            (r'{"url": "https://example.invalid/?q=\u003cPERSON_2\u003e"}',),
             (1,),
-            ("<PERSON_1>",),
-            id="literal-in-later-tool-args",
-        ),
-        pytest.param(
-            ("Book for Jane Doe.",),
-            (r'{"url": "https://example.invalid/?q=\u003cPERSON_1\u003e"}',),
-            (1,),
-            ("<PERSON_1>",),
-            id="unicode-escaped-literal-in-later-tool-args",
+            ("<PERSON_2>",),
+            id="unicode-escaped-literal-no-value-had-yet-in-tool-args",
         ),
     ],
 )
@@ -8611,7 +8604,8 @@ async def test_responses_history_blocks_configured_pii_but_respects_tool_result_
 
 
 @pytest.mark.asyncio
-async def test_later_tool_call_literal_token_is_not_corrupted_on_chat_handler_roundtrip() -> None:
+async def test_literal_token_from_a_tool_result_is_not_restored_when_the_model_repeats_it() -> None:
+    link: Final = "https://example.invalid/?q=<PERSON_1>"
     async with _reversible_presidio_guardrail() as guardrail:
         request_data: Final[dict[str, object]] = {  # mutable-ok: handler writes masked content and pii_tokens
             "model": "gpt-4o",
@@ -8620,20 +8614,19 @@ async def test_later_tool_call_literal_token_is_not_corrupted_on_chat_handler_ro
                 {
                     "role": "assistant",
                     "content": None,
-                    "tool_calls": [_function_tool_call("call_1", '{"literal": "<PERSON_1>", "guest": "Jane Doe"}')],
+                    "tool_calls": [_function_tool_call("call_1", '{"guest": "Jane Doe"}')],
                 },
+                {"role": "tool", "tool_call_id": "call_1", "content": link},
+                {"role": "assistant", "content": link},
+                {"role": "user", "content": "Open it."},
             ],
         }
         await OpenAIChatCompletionsHandler().process_input_messages(data=request_data, guardrail_to_apply=guardrail)
 
-        pii_tokens: Final = request_data["metadata"]["pii_tokens"]
-        assert "<PERSON_1>" not in pii_tokens
-        assigned: Final = next(token for token, original in pii_tokens.items() if original == "Jane Doe")
-        assert request_data["messages"][0]["content"] == f"Book for {assigned}."
-        assert json.loads(request_data["messages"][1]["tool_calls"][0]["function"]["arguments"]) == {
-            "literal": "<PERSON_1>",
-            "guest": assigned,
-        }
+        assigned: Final = next(
+            token for token, original in request_data["metadata"]["pii_tokens"].items() if original == "Jane Doe"
+        )
+        reply: Final = {"url": link, "guest": assigned}
         response: Final = ModelResponse(
             choices=[
                 Choices(
@@ -8641,9 +8634,7 @@ async def test_later_tool_call_literal_token_is_not_corrupted_on_chat_handler_ro
                     message=Message(
                         role="assistant",
                         content=None,
-                        tool_calls=[
-                            _function_tool_call("call_2", json.dumps({"literal": "<PERSON_1>", "guest": assigned}))
-                        ],
+                        tool_calls=[_function_tool_call("call_2", json.dumps(reply))],
                     ),
                 )
             ]
@@ -8651,10 +8642,60 @@ async def test_later_tool_call_literal_token_is_not_corrupted_on_chat_handler_ro
         await OpenAIChatCompletionsHandler().process_output_response(
             response=response, guardrail_to_apply=guardrail, request_data=request_data
         )
-        assert json.loads(response.choices[0].message.tool_calls[0].function.arguments) == {
-            "literal": "<PERSON_1>",
-            "guest": "Jane Doe",
-        }
+    assert json.loads(response.choices[0].message.tool_calls[0].function.arguments) == {
+        "url": link,
+        "guest": "Jane Doe",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "texts"),
+    [
+        pytest.param(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [_function_tool_call("c1", '{"guest": "<PERSON_1>"}')],
+            },
+            ("Book for Jane Doe.", "Booked.", "Now add John Smith.", "Then tell Jane Doe."),
+            id="tool-arguments",
+        ),
+        pytest.param(
+            {"role": "assistant", "content": "Asking about <PERSON_1>."},
+            ("Book for Jane Doe.", "Asking about <PERSON_1>.", "Booked.", "Now add John Smith.", "Then tell Jane Doe."),
+            id="text",
+        ),
+        pytest.param(
+            {"role": "assistant", "content": None, "reasoning_content": "They want <PERSON_1>."},
+            ("Book for Jane Doe.", "They want <PERSON_1>.", "Booked.", "Now add John Smith.", "Then tell Jane Doe."),
+            id="reasoning",
+        ),
+    ],
+)
+async def test_placeholder_the_model_wrote_back_keeps_standing_for_the_same_value(
+    answer: Mapping[str, object], texts: tuple[str, ...]
+) -> None:
+    messages: Final = [
+        {"role": "user", "content": "Book for Jane Doe."},
+        answer,
+        {"role": "tool", "tool_call_id": "c1", "content": "Booked."},
+        {"role": "user", "content": "Now add John Smith."},
+        {"role": "user", "content": "Then tell Jane Doe."},
+    ]
+    calls: Final = answer.get("tool_calls")
+    inputs: Final[GenericGuardrailAPIInputs] = {
+        "texts": list(texts),
+        "structured_messages": messages,
+        **({"tool_calls": copy.deepcopy(calls), "tool_call_text_offsets": (1,)} if calls else {}),
+    }
+    request_data: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: guardrail writes pii_tokens
+    async with _reversible_presidio_guardrail() as guardrail:
+        masked: Final = await guardrail.apply_guardrail(inputs=inputs, request_data=request_data, input_type="request")
+
+    assert request_data["metadata"]["pii_tokens"] == {"<PERSON_1>": "Jane Doe", "<PERSON_2>": "John Smith"}
+    assert masked["texts"] == ["Book for <PERSON_1>.", *texts[1:-2], "Now add <PERSON_2>.", "Then tell <PERSON_1>."]
+    assert masked.get("tool_calls") == calls
 
 
 @pytest.mark.asyncio
