@@ -465,12 +465,28 @@ async def test_assemblyai_eu_host_client_keeps_the_env_key_when_only_a_us_deploy
     assert upstream_route.calls[0].request.headers["authorization"] == "env-key"
 
 
+@pytest.mark.parametrize(
+    ("host", "prefix", "env_key", "expected_key"),
+    [
+        ("testserver", "/eu.assemblyai/", None, "us-key"),
+        ("eu.assemblyai.com", "/assemblyai/", "env-key", "env-key"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_assemblyai_eu_route_logs_with_the_default_deployment_key_when_it_has_no_eu_one(
-    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+async def test_assemblyai_cost_lookup_uses_the_key_that_created_the_transcript(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    prefix: str,
+    env_key: str | None,
+    expected_key: str,
 ) -> None:
     recorder: Final = _install_recorder(monkeypatch, "tr_eu")
-    monkeypatch.delenv("ASSEMBLYAI_API_KEY", raising=False)
+    if env_key is None:
+        monkeypatch.delenv("ASSEMBLYAI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("ASSEMBLYAI_API_KEY", env_key)
     router: Final = litellm.Router(model_list=[_regional_deployment("us", "https://api.assemblyai.com")])
     monkeypatch.setattr(proxy_server, "llm_router", router)
     create_route: Final = respx_mock.post(_EU_UPSTREAM).mock(
@@ -482,11 +498,11 @@ async def test_assemblyai_eu_route_logs_with_the_default_deployment_key_when_it_
 
     await assemblyai_proxy_route(
         endpoint="v2/transcript",
-        request=_request("POST", "/eu.assemblyai/v2/transcript", json.dumps({"audio_url": _AUDIO_URL}).encode()),
+        request=_request("POST", f"{prefix}v2/transcript", json.dumps({"audio_url": _AUDIO_URL}).encode(), host=host),
         fastapi_response=Response(),
         user_api_key_dict=UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN),
     )
     await _wait_for_success_log(recorder)
 
-    assert create_route.calls[0].request.headers["authorization"] == "us-key"
-    assert poll_route.calls[0].request.headers["authorization"] == "Bearer us-key"
+    assert create_route.calls[0].request.headers["authorization"] == expected_key
+    assert poll_route.calls[0].request.headers["authorization"] == f"Bearer {expected_key}"

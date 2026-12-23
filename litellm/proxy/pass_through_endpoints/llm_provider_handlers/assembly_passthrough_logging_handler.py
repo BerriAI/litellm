@@ -112,7 +112,9 @@ class AssemblyAIPassthroughLoggingHandler:
         if transcript_id is None:
             raise ValueError("Transcript ID is required to log the cost of the transcription")
         transcript_response: Final = self._poll_assembly_for_transcript_response(
-            transcript_id=transcript_id, url_route=url_route
+            transcript_id=transcript_id,
+            url_route=url_route,
+            request_api_key=httpx_response.request.headers.get("authorization"),
         )
         verbose_proxy_logger.debug(
             "finished polling assembly for transcript response- got transcript response %s",
@@ -171,6 +173,7 @@ class AssemblyAIPassthroughLoggingHandler:
         self,
         transcript_id: str,
         request_region: Literal["eu"] | None = None,
+        request_api_key: str | None = None,
     ) -> dict | None:
         """
         Get the transcript details from AssemblyAI API
@@ -186,12 +189,9 @@ class AssemblyAIPassthroughLoggingHandler:
         )
 
         _base_url: Final = self.assembly_ai_eu_base_url if request_region == "eu" else self.assembly_ai_base_url
-        _api_key: Final = (
-            passthrough_endpoint_router.get_credentials(custom_llm_provider="assemblyai", region_name=None)
-            if request_region is None
-            else passthrough_endpoint_router.get_region_route_credentials(
-                custom_llm_provider="assemblyai", region_name=request_region
-            )
+        _api_key: Final = request_api_key or passthrough_endpoint_router.get_credentials(
+            custom_llm_provider="assemblyai",
+            region_name=request_region,
         )
         if _api_key is None:
             raise ValueError("AssemblyAI API key not found")
@@ -220,6 +220,7 @@ class AssemblyAIPassthroughLoggingHandler:
         self,
         transcript_id: str,
         url_route: str | None = None,
+        request_api_key: str | None = None,
     ) -> AssemblyAITranscriptResponse | None:
         """
         Poll the status of the transcript until it is completed or timeout (30 minutes)
@@ -228,6 +229,7 @@ class AssemblyAIPassthroughLoggingHandler:
             transcript = self._get_assembly_transcript(
                 request_region=AssemblyAIPassthroughLoggingHandler.get_assembly_region_from_url(url=url_route),
                 transcript_id=transcript_id,
+                request_api_key=request_api_key,
             )
             if transcript is None:
                 return None
