@@ -25,6 +25,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from httpx import Response
 from starlette.datastructures import URL
+from starlette.testclient import WebSocketTestSession
 
 import litellm
 from litellm.caching.base_cache import BaseCache
@@ -3079,7 +3080,7 @@ def _anthropic_turn(_request: httpx.Request) -> httpx.Response:
 _TURN_ENDINGS: Final = frozenset({"response.completed", "response.failed", "response.incomplete", "error"})
 
 
-def _turn_ending(websocket: Any, model: str, word: str) -> object:
+def _turn_ending(websocket: WebSocketTestSession, model: str, word: str) -> object:
     websocket.send_json({"type": "response.create", "model": model, "input": word})
     return next(kind for kind in iter(lambda: websocket.receive_json()["type"], None) if kind in _TURN_ENDINGS)
 
