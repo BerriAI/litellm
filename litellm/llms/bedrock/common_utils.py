@@ -2195,9 +2195,10 @@ def supports_bedrock_prompt_cache_ttl(model: str, model_info: Mapping[str, objec
     """
     Whether Bedrock accepts a ``ttl`` ("5m"/"1h") on prompt ``cache_control`` for this model.
 
-    The deployment's ``model_info`` decides when it has a verdict, then the model's cost-map entry, then its base
-    model's. An entry's verdict is its ``supports_prompt_cache_ttl`` bool, else yes when it prices the 1h cache write
-    (``cache_creation_input_token_cost_above_1hr``). With no verdict anywhere the ttl is not supported.
+    The deployment's ``model_info`` decides only through a ``bedrock_supports_prompt_cache_ttl`` bool. Otherwise the
+    model's cost-map entry decides, then its base model's: an entry's ``bedrock_supports_prompt_cache_ttl`` bool, else
+    yes when it prices the 1h cache write (``cache_creation_input_token_cost_above_1hr``). With no verdict anywhere the
+    ttl is not supported.
     """
     return _prompt_cache_ttl_supported((model,), model_info)
 
@@ -2210,22 +2211,33 @@ def bedrock_cache_point_ttl_supported(
     )
 
 
-_PROMPT_CACHE_TTL_FLAG: Final = "supports_prompt_cache_ttl"
+def declared_bedrock_prompt_cache_ttl(model_info: Mapping[str, object] | None) -> bool | None:
+    declared: Final = None if model_info is None else model_info.get(_PROMPT_CACHE_TTL_FLAG)
+    return declared if isinstance(declared, bool) else None
+
+
+def bedrock_one_hour_cache_write_priced(models: tuple[str, ...], model_info: Mapping[str, object] | None) -> bool:
+    entries: Final = chain((model_info,), _prompt_cache_ttl_map_entries(models))
+    return any(entry is not None and entry.get(_ONE_HOUR_CACHE_WRITE_PRICE) is not None for entry in entries)
+
+
+_PROMPT_CACHE_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
 _ONE_HOUR_CACHE_WRITE_PRICE: Final = "cache_creation_input_token_cost_above_1hr"
 
 
+def _prompt_cache_ttl_map_entries(models: tuple[str, ...]) -> Iterator[Mapping[str, object] | None]:
+    return map(_model_cost_entry, chain.from_iterable((model, get_bedrock_base_model(model)) for model in models))
+
+
 def _prompt_cache_ttl_supported(models: tuple[str, ...], model_info: Mapping[str, object] | None) -> bool:
-    map_keys: Final = chain.from_iterable((model, get_bedrock_base_model(model)) for model in models)
-    entries: Final = chain((model_info,), map(_model_cost_entry, map_keys))
-    verdicts: Final = (verdict for verdict in map(_prompt_cache_ttl_verdict, entries) if verdict is not None)
-    return next(verdicts, False)
+    map_verdicts: Final = map(_prompt_cache_ttl_verdict, _prompt_cache_ttl_map_entries(models))
+    verdicts: Final = chain((declared_bedrock_prompt_cache_ttl(model_info),), map_verdicts)
+    return next((verdict for verdict in verdicts if verdict is not None), False)
 
 
 def _prompt_cache_ttl_verdict(entry: Mapping[str, object] | None) -> bool | None:
-    if entry is None:
-        return None
-    declared: Final = entry.get(_PROMPT_CACHE_TTL_FLAG)
-    if isinstance(declared, bool):
+    declared: Final = declared_bedrock_prompt_cache_ttl(entry)
+    if declared is not None or entry is None:
         return declared
     return True if entry.get(_ONE_HOUR_CACHE_WRITE_PRICE) is not None else None
 

@@ -153,12 +153,16 @@ _HOUR: Final = {"type": "ephemeral", "ttl": "1h"}
 _FIVE_MINUTES: Final = {"type": "ephemeral", "ttl": "5m"}
 _UNTIMED: Final = {"type": "ephemeral"}
 _HOUR_PRICE: Final = {"cache_creation_input_token_cost_above_1hr": 6e-06}
+_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
 
 
 @pytest.fixture
-def hour_priced_ttl_probe(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(litellm.model_cost, _TTL_PROBE, {"litellm_provider": "bedrock", "mode": "chat", **_HOUR_PRICE})
-    model_cost_table.changed_in_place()
+def map_ttl_probe(monkeypatch: pytest.MonkeyPatch) -> Callable[[Mapping[str, object]], None]:
+    def write(fields: Mapping[str, object]) -> None:
+        monkeypatch.setitem(litellm.model_cost, _TTL_PROBE, {"litellm_provider": "bedrock", "mode": "chat", **fields})
+        model_cost_table.changed_in_place()
+
+    return write
 
 
 def _sent_cache_controls(body: object) -> tuple[object, ...]:
@@ -178,26 +182,26 @@ _STRIPPED_TTLS: Final = (_UNTIMED,) * 5
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model_info", "map_prices_the_hour", "sent"),
+    ("model_info", "map_row", "sent"),
     (
-        pytest.param(_HOUR_PRICE, False, _KEPT_TTLS, id="deployment-prices-the-hour"),
-        pytest.param({"supports_prompt_cache_ttl": True}, False, _KEPT_TTLS, id="deployment-declares-support"),
-        pytest.param(
-            {"supports_prompt_cache_ttl": False, **_HOUR_PRICE}, True, _STRIPPED_TTLS, id="deployment-declares-none"
-        ),
-        pytest.param(None, True, _KEPT_TTLS, id="map-prices-the-hour"),
-        pytest.param(None, False, _STRIPPED_TTLS, id="neither"),
+        pytest.param(_HOUR_PRICE, None, _STRIPPED_TTLS, id="deployment-hour-price-alone"),
+        pytest.param({_TTL_FLAG: True}, None, _KEPT_TTLS, id="deployment-declares-support"),
+        pytest.param({_TTL_FLAG: False, **_HOUR_PRICE}, _HOUR_PRICE, _STRIPPED_TTLS, id="deployment-declares-none"),
+        pytest.param(None, _HOUR_PRICE, _KEPT_TTLS, id="map-prices-the-hour"),
+        pytest.param(None, {_TTL_FLAG: True}, _KEPT_TTLS, id="map-flag-without-price"),
+        pytest.param(None, {_TTL_FLAG: False, **_HOUR_PRICE}, _STRIPPED_TTLS, id="map-flag-off-over-its-price"),
+        pytest.param(None, None, _STRIPPED_TTLS, id="neither"),
     ),
 )
 async def test_bedrock_invoke_keeps_cache_ttls_where_the_deployment_or_the_map_supports_them(
     server: RecordingServer,
-    request: pytest.FixtureRequest,
+    map_ttl_probe: Callable[[Mapping[str, object]], None],
     model_info: Mapping[str, object] | None,
-    map_prices_the_hour: bool,
+    map_row: Mapping[str, object] | None,
     sent: tuple[object, ...],
 ) -> None:
-    if map_prices_the_hour:
-        request.getfixturevalue("hour_priced_ttl_probe")
+    if map_row is not None:
+        map_ttl_probe(map_row)
     server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
 
     await _rust(

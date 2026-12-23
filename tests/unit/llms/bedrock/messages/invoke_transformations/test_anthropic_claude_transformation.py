@@ -525,20 +525,28 @@ _FIVE_MINUTES: Final = {"type": "ephemeral", "ttl": "5m"}
 _UNTIMED: Final = {"type": "ephemeral"}
 _KEPT_TTLS: Final = (_HOUR, _HOUR, _FIVE_MINUTES, _UNTIMED, _UNTIMED)
 _STRIPPED_TTLS: Final = (_UNTIMED,) * 5
+_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
 
 
 @pytest.mark.parametrize(
     ("model_info", "map_rows", "sent"),
     [
-        pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), {}, _KEPT_TTLS, id="deployment-prices-the-hour"),
-        pytest.param({"supports_prompt_cache_ttl": True}, {}, _KEPT_TTLS, id="deployment-declares-support"),
+        pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), {}, _STRIPPED_TTLS, id="deployment-hour-price-alone"),
+        pytest.param({_TTL_FLAG: True}, {}, _KEPT_TTLS, id="deployment-declares-support"),
         pytest.param(
-            {"supports_prompt_cache_ttl": False, **ONE_HOUR_CACHE_WRITE_PRICE},
+            {_TTL_FLAG: False, **ONE_HOUR_CACHE_WRITE_PRICE},
             {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
             _STRIPPED_TTLS,
             id="deployment-declares-none-over-the-map-price",
         ),
         pytest.param(None, {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE}, _KEPT_TTLS, id="map-prices-the-hour"),
+        pytest.param(None, {BEDROCK_TTL_PROBE: {_TTL_FLAG: True}}, _KEPT_TTLS, id="map-flag-without-price"),
+        pytest.param(
+            None,
+            {BEDROCK_TTL_PROBE: {_TTL_FLAG: False, **ONE_HOUR_CACHE_WRITE_PRICE}},
+            _STRIPPED_TTLS,
+            id="map-flag-off-over-its-price",
+        ),
         pytest.param(None, {}, _STRIPPED_TTLS, id="neither"),
     ],
 )

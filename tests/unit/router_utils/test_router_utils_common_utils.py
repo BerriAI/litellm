@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable, Mapping
 from itertools import chain
 from typing import Dict, Final, List, Optional, Union
 from unittest.mock import Mock
@@ -10,6 +11,7 @@ from litellm import Router
 from litellm.constants import ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.router_api import ChangeSet
 from litellm.litellm_core_utils.routing_common_utils import (
     _deployment_supports_web_search,
     add_model_file_id_mappings,
@@ -25,6 +27,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
 )
 from litellm.types.router import Deployment, FallbackSkipReason, LiteLLM_Params, ModelInfo, SkippedFallbackTarget
 from litellm.types.utils import ProviderSpecificModelInfo
+from tests.unit.conftest import BEDROCK_TTL_PROBE, ONE_HOUR_CACHE_WRITE_PRICE
 
 
 class TestFilterTeamBasedModels:
@@ -1041,3 +1044,90 @@ def test_router_registers_a_deployment_whose_nested_model_info_has_mixed_key_typ
     warnings: Final = _nested_model_info_warnings(caplog)
     assert len(warnings) == 1, warnings
     assert "['1', 'mode']" in warnings[0]
+
+
+_TTL_FLAG_ON: Final = {"bedrock_supports_prompt_cache_ttl": True}
+_HOUR_PRICED_BASE_MODEL: Final = "anthropic.claude-ttl-base-9"
+_HOUR_PRICED_MAPPED_MODEL: Final = "anthropic.claude-ttl-mapped-9"
+
+
+def _unpriced_ttl_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "sets bedrock_supports_prompt_cache_ttl" in r.getMessage()]
+
+
+def _bedrock_ttl_probe(name: str) -> str:
+    return f"bedrock/invoke/us.anthropic.claude-ttl-{name}-9"
+
+
+def test_router_warns_only_for_a_bedrock_ttl_flag_with_no_one_hour_cache_write_price(
+    caplog: pytest.LogCaptureFixture,
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+) -> None:
+    map_bedrock_rows(
+        {_HOUR_PRICED_BASE_MODEL: ONE_HOUR_CACHE_WRITE_PRICE, _HOUR_PRICED_MAPPED_MODEL: ONE_HOUR_CACHE_WRITE_PRICE}
+    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        Router(
+            model_list=[
+                {
+                    "model_name": "flag-without-price",
+                    "litellm_params": {"model": _bedrock_ttl_probe("unpriced")},
+                    "model_info": _TTL_FLAG_ON,
+                },
+                {
+                    "model_name": "priced-in-model-info",
+                    "litellm_params": {"model": _bedrock_ttl_probe("info-priced")},
+                    "model_info": {**_TTL_FLAG_ON, **ONE_HOUR_CACHE_WRITE_PRICE},
+                },
+                {
+                    "model_name": "priced-in-litellm-params",
+                    "litellm_params": {"model": _bedrock_ttl_probe("params-priced"), **ONE_HOUR_CACHE_WRITE_PRICE},
+                    "model_info": _TTL_FLAG_ON,
+                },
+                {
+                    "model_name": "priced-by-the-map",
+                    "litellm_params": {"model": f"bedrock/converse/us.{_HOUR_PRICED_MAPPED_MODEL}"},
+                    "model_info": _TTL_FLAG_ON,
+                },
+                {
+                    "model_name": "priced-by-its-base-model",
+                    "litellm_params": {"model": _bedrock_ttl_probe("based")},
+                    "model_info": {**_TTL_FLAG_ON, "base_model": f"bedrock/{_HOUR_PRICED_BASE_MODEL}"},
+                },
+                {
+                    "model_name": "flag-off",
+                    "litellm_params": {"model": _bedrock_ttl_probe("off")},
+                    "model_info": {"bedrock_supports_prompt_cache_ttl": False},
+                },
+                {"model_name": "no-flag", "litellm_params": {"model": _bedrock_ttl_probe("silent")}},
+                {
+                    "model_name": "not-bedrock",
+                    "litellm_params": {"model": "anthropic/claude-ttl-unpriced-9"},
+                    "model_info": _TTL_FLAG_ON,
+                },
+            ]
+        )
+
+    warnings: Final = _unpriced_ttl_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert "'flag-without-price'" in warnings[0]
+    assert "5-minute rate" in warnings[0]
+    assert "cache_creation_input_token_cost_above_1hr" in warnings[0]
+
+
+def test_router_warns_once_for_a_bedrock_ttl_flag_with_no_price_on_a_deployment_synced_from_the_db(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    router: Final = Router(model_list=[])
+    db_deployment: Final = Deployment(
+        model_name="db-ttl-model",
+        litellm_params=LiteLLM_Params(model=f"bedrock/us.{BEDROCK_TTL_PROBE}"),
+        model_info=ModelInfo(id="db-ttl-model-id", **_TTL_FLAG_ON),
+    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router.apply(ChangeSet(upsert=[db_deployment]))
+        router.apply(ChangeSet(upsert=[db_deployment]))
+
+    warnings: Final = _unpriced_ttl_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert "'db-ttl-model'" in warnings[0]

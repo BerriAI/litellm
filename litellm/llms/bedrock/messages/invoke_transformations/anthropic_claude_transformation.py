@@ -201,7 +201,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         Args:
             anthropic_messages_request: The request dictionary to modify in-place
             model: The model name to check if it supports ttl
-            model_info: The deployment's model_info, whose verdict on ttl support wins over the cost map's
+            model_info: The deployment's model_info, whose bedrock_supports_prompt_cache_ttl bool wins over the cost map
         """
         supports_ttl: Final = self._supports_prompt_cache_ttl(model, model_info) if model else False
 

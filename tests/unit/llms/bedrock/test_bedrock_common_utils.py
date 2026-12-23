@@ -497,28 +497,25 @@ _CONFIGURED_TTL_MODEL: Final = "anthropic.claude-ttl-configured-9"
     ("rows", "model_info", "deployment_model", "expected"),
     [
         pytest.param({}, None, None, False, id="no-verdict-anywhere"),
-        pytest.param({}, {"supports_prompt_cache_ttl": True}, None, True, id="deployment-declares-support"),
-        pytest.param({}, dict(ONE_HOUR_CACHE_WRITE_PRICE), None, True, id="deployment-prices-the-hour"),
-        pytest.param(
-            {}, {"cache_creation_input_token_cost_above_1hr": None}, None, False, id="deployment-null-price-is-silent"
-        ),
+        pytest.param({}, {"bedrock_supports_prompt_cache_ttl": True}, None, True, id="deployment-declares-support"),
+        pytest.param({}, dict(ONE_HOUR_CACHE_WRITE_PRICE), None, False, id="deployment-hour-price-is-silent"),
         pytest.param(
             {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
-            {"supports_prompt_cache_ttl": False},
+            {"bedrock_supports_prompt_cache_ttl": False},
             None,
             False,
             id="deployment-declares-none-over-the-map-price",
         ),
         pytest.param(
             {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
-            {"supports_prompt_cache_ttl": "false"},
+            {"bedrock_supports_prompt_cache_ttl": "false"},
             None,
             True,
             id="non-bool-deployment-flag-is-silent",
         ),
         pytest.param(
             {
-                f"us.{BEDROCK_TTL_PROBE}": {"supports_prompt_cache_ttl": False},
+                f"us.{BEDROCK_TTL_PROBE}": {"bedrock_supports_prompt_cache_ttl": False},
                 BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE,
             },
             None,
@@ -527,7 +524,25 @@ _CONFIGURED_TTL_MODEL: Final = "anthropic.claude-ttl-configured-9"
             id="model-row-declares-none-over-the-base-price",
         ),
         pytest.param(
-            {BEDROCK_TTL_PROBE: {"supports_prompt_cache_ttl": True}}, None, None, True, id="base-row-flag-without-price"
+            {BEDROCK_TTL_PROBE: {"bedrock_supports_prompt_cache_ttl": True}},
+            None,
+            None,
+            True,
+            id="base-row-flag-without-price",
+        ),
+        pytest.param(
+            {BEDROCK_TTL_PROBE: {"bedrock_supports_prompt_cache_ttl": False, **ONE_HOUR_CACHE_WRITE_PRICE}},
+            None,
+            None,
+            False,
+            id="row-flag-off-over-its-own-price",
+        ),
+        pytest.param(
+            {BEDROCK_TTL_PROBE: {"bedrock_supports_prompt_cache_ttl": False}},
+            dict(ONE_HOUR_CACHE_WRITE_PRICE),
+            None,
+            False,
+            id="deployment-hour-price-leaves-it-to-the-map",
         ),
         pytest.param(
             {_CONFIGURED_TTL_MODEL: ONE_HOUR_CACHE_WRITE_PRICE},
@@ -538,7 +553,7 @@ _CONFIGURED_TTL_MODEL: Final = "anthropic.claude-ttl-configured-9"
         ),
         pytest.param(
             {
-                BEDROCK_TTL_PROBE: {"supports_prompt_cache_ttl": False},
+                BEDROCK_TTL_PROBE: {"bedrock_supports_prompt_cache_ttl": False},
                 _CONFIGURED_TTL_MODEL: ONE_HOUR_CACHE_WRITE_PRICE,
             },
             None,

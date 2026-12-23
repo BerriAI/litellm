@@ -665,6 +665,38 @@ def warn_on_ignored_nested_model_info(model_name: str, litellm_params: Mapping[s
     return warning
 
 
+def warn_on_unpriced_bedrock_prompt_cache_ttl(deployment: Deployment) -> str | None:
+    from litellm.llms.bedrock.common_utils import (
+        bedrock_one_hour_cache_write_priced,
+        declared_bedrock_prompt_cache_ttl,
+        strip_bedrock_routing_prefix,
+    )
+
+    model_info: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True))
+    if declared_bedrock_prompt_cache_ttl(model_info) is not True:
+        return None
+    litellm_params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(
+        deployment.litellm_params.model_dump(exclude_none=True)
+    )
+    if provider_for_generic_call(litellm_params) != LlmProviders.BEDROCK.value:
+        return None
+    priced_models: Final = tuple(
+        strip_bedrock_routing_prefix(model)
+        for model in (litellm_params.get("model"), model_info.get("base_model"), litellm_params.get("base_model"))
+        if isinstance(model, str) and model
+    )
+    if bedrock_one_hour_cache_write_priced(priced_models, model_info):
+        return None
+    model_name: Final = deployment.model_info.team_public_model_name or deployment.model_name
+    warning: Final = (
+        f"Deployment '{model_name}' sets bedrock_supports_prompt_cache_ttl but has no 1-hour cache write price, so "
+        "litellm bills its 1-hour cache writes at the 5-minute rate. Set cache_creation_input_token_cost_above_1hr "
+        "in its model_info to bill them at the 1-hour rate."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
+
+
 def warn_on_provider_credential_mismatch(model_name: str, litellm_params: Mapping[str, object]) -> str | None:
     """
     Warn when a deployment carries one provider's credentials but resolves to another.

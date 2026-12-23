@@ -161,14 +161,15 @@ def test_bedrock_application_profile_uses_its_base_model_for_one_hour_ttl() -> N
 @pytest.mark.parametrize(
     ("model_info", "map_rows", "honored"),
     [
-        pytest.param({"supports_prompt_cache_ttl": True}, {}, True, id="deployment-declares-support"),
-        pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), {}, True, id="deployment-prices-the-hour"),
+        pytest.param({"bedrock_supports_prompt_cache_ttl": True}, {}, True, id="deployment-declares-support"),
+        pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), {}, False, id="deployment-hour-price-alone"),
         pytest.param(
-            {"supports_prompt_cache_ttl": False},
+            {"bedrock_supports_prompt_cache_ttl": False},
             {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
             False,
             id="deployment-declares-none-over-the-map-price",
         ),
+        pytest.param(None, {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE}, True, id="map-prices-the-hour"),
         pytest.param(None, {}, False, id="neither"),
     ],
 )

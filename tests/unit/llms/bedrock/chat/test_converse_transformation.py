@@ -9487,16 +9487,26 @@ _KEPT_CACHE_POINTS: Final = (
 )
 _UNTIMED_CACHE_POINTS: Final = ({"type": "default"},) * 3
 _CACHED_HOUR_PRICED_ROW: Final = {**ONE_HOUR_CACHE_WRITE_PRICE, "supports_prompt_caching": True}
+_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
 _TTL_SUPPORT_CASES: Final = (
-    pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), {}, True, id="deployment-prices-the-hour"),
-    pytest.param({"supports_prompt_cache_ttl": True}, {}, True, id="deployment-declares-support"),
+    pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), {}, False, id="deployment-hour-price-alone"),
+    pytest.param({_TTL_FLAG: True}, {}, True, id="deployment-declares-support"),
     pytest.param(
-        {"supports_prompt_cache_ttl": False},
+        {_TTL_FLAG: False},
         {BEDROCK_TTL_PROBE: _CACHED_HOUR_PRICED_ROW},
         False,
         id="deployment-declares-none-over-the-map-price",
     ),
     pytest.param(None, {BEDROCK_TTL_PROBE: _CACHED_HOUR_PRICED_ROW}, True, id="map-prices-the-hour"),
+    pytest.param(
+        None, {BEDROCK_TTL_PROBE: {_TTL_FLAG: True, "supports_prompt_caching": True}}, True, id="map-flag-without-price"
+    ),
+    pytest.param(
+        None,
+        {BEDROCK_TTL_PROBE: {**_CACHED_HOUR_PRICED_ROW, _TTL_FLAG: False}},
+        False,
+        id="map-flag-off-over-its-price",
+    ),
     pytest.param(None, {}, False, id="neither"),
 )
 _LOOKUP_TOOL: Final = {

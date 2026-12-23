@@ -30,7 +30,7 @@ const OUTPUT_CONFIG: &str = "supports_output_config";
 const PER_TURN_CONTROL: &str = "supports_per_turn_control";
 const PER_TURN_EFFORT: &str = "supports_per_turn_effort";
 const SERVER_SIDE_FALLBACK: &str = "supports_server_side_fallback";
-const PROMPT_CACHE_TTL: &str = "supports_prompt_cache_ttl";
+const PROMPT_CACHE_TTL: &str = "bedrock_supports_prompt_cache_ttl";
 const PROMPT_CACHE_TTL_PRICE: &str = "cache_creation_input_token_cost_above_1hr";
 const BACKSTOP_PREFIXES: [&str; 4] = [
     "bedrock/converse/",
@@ -262,19 +262,11 @@ pub fn bedrock_model_capabilities(
     }
 }
 
-/// A deployment `model_info`'s own verdict on `capability`: its bool of that name, except prompt
-/// cache `ttl` support, which [`prompt_cache_ttl_verdict`] reads.
-pub fn declared_capability(model_info: &Fields, capability: &str) -> Option<bool> {
-    match capability {
-        PROMPT_CACHE_TTL => prompt_cache_ttl_verdict(model_info),
-        _ => flag(Some(model_info), capability),
-    }
-}
-
-/// A cost map row's or a deployment `model_info`'s verdict on Bedrock taking a `ttl` on prompt
-/// `cache_control`: its `supports_prompt_cache_ttl` when that is a bool, else yes when it prices the
-/// 1h cache write, else none, so the next row decides.
-pub fn prompt_cache_ttl_verdict(fields: &Fields) -> Option<bool> {
+/// A cost map row's verdict on Bedrock taking a `ttl` on prompt `cache_control`: its
+/// `bedrock_supports_prompt_cache_ttl` when that is a bool, else yes when it prices the 1h cache
+/// write, else none, so the next row decides. A deployment's `model_info` decides only through the
+/// bool, which `declared` reads.
+fn prompt_cache_ttl_verdict(fields: &Fields) -> Option<bool> {
     flag(Some(fields), PROMPT_CACHE_TTL).or_else(|| {
         fields
             .get(PROMPT_CACHE_TTL_PRICE)
@@ -946,15 +938,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::declared_on(json!({"supports_prompt_cache_ttl": true}), Some(true))]
+    #[case::declared_on(json!({"bedrock_supports_prompt_cache_ttl": true}), Some(true))]
     #[case::declared_off_over_the_hour_price(
-        json!({"supports_prompt_cache_ttl": false, "cache_creation_input_token_cost_above_1hr": 6e-06}),
+        json!({"bedrock_supports_prompt_cache_ttl": false, "cache_creation_input_token_cost_above_1hr": 6e-06}),
         Some(false)
     )]
     #[case::hour_price(json!({"cache_creation_input_token_cost_above_1hr": 6e-06}), Some(true))]
     #[case::null_hour_price(json!({"cache_creation_input_token_cost_above_1hr": null}), None)]
     #[case::non_bool_flag_reads_the_hour_price(
-        json!({"supports_prompt_cache_ttl": "false", "cache_creation_input_token_cost_above_1hr": 6e-06}),
+        json!({"bedrock_supports_prompt_cache_ttl": "false", "cache_creation_input_token_cost_above_1hr": 6e-06}),
         Some(true)
     )]
     #[case::silent(json!({"cache_creation_input_token_cost": 3.75e-06}), None)]
@@ -974,9 +966,9 @@ mod tests {
             "mode": "chat",
             "cache_creation_input_token_cost_above_1hr": 6e-06
         },
-        "anthropic.claude-ttl-flagged-9": {"litellm_provider": "bedrock", "mode": "chat", "supports_prompt_cache_ttl": true},
+        "anthropic.claude-ttl-flagged-9": {"litellm_provider": "bedrock", "mode": "chat", "bedrock_supports_prompt_cache_ttl": true},
         "eu.anthropic.claude-ttl-probe-9": {"litellm_provider": "bedrock", "mode": "chat", "cache_creation_input_token_cost": 3.75e-06},
-        "us.anthropic.claude-ttl-probe-9": {"litellm_provider": "bedrock", "mode": "chat", "supports_prompt_cache_ttl": false}
+        "us.anthropic.claude-ttl-probe-9": {"litellm_provider": "bedrock", "mode": "chat", "bedrock_supports_prompt_cache_ttl": false}
     }"#;
 
     #[rstest]
@@ -989,6 +981,11 @@ mod tests {
     #[case::hour_price("bedrock/anthropic.claude-ttl-probe-9", None, true)]
     #[case::hour_price_declared_off("bedrock/anthropic.claude-ttl-probe-9", Some(false), false)]
     #[case::flag_without_price("bedrock/invoke/anthropic.claude-ttl-flagged-9", None, true)]
+    #[case::declared_off_wins_over_the_row_flag(
+        "bedrock/invoke/anthropic.claude-ttl-flagged-9",
+        Some(false),
+        false
+    )]
     #[case::silent_regional_row_reads_its_base(
         "bedrock/eu.anthropic.claude-ttl-probe-9",
         None,
@@ -1010,8 +1007,9 @@ mod tests {
         #[case] expected: bool,
     ) {
         let catalog = Catalog::parse(TTL_CATALOG.as_bytes()).unwrap().value;
-        let lookup =
-            |capability: &str| declared.filter(|_| capability == "supports_prompt_cache_ttl");
+        let lookup = |capability: &str| {
+            declared.filter(|_| capability == "bedrock_supports_prompt_cache_ttl")
+        };
 
         assert_eq!(
             bedrock_model_capabilities(&catalog, model, None, &lookup).supports_prompt_cache_ttl,

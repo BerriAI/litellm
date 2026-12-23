@@ -559,6 +559,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
 
 
 class CostMapCapabilityInfo(TypedDict, total=False):
+    bedrock_supports_prompt_cache_ttl: ReadOnly[bool | None]
     supported_modalities: ReadOnly[Sequence[str] | None]
     supported_output_modalities: ReadOnly[Sequence[str] | None]
     supported_regions: ReadOnly[Sequence[str] | None]

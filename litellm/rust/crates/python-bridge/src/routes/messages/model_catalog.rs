@@ -2,17 +2,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use litellm_host_python::json_from_py;
 use litellm_llms::{
-    anthropic::model_capabilities::{
-        bedrock_model_capabilities, declared_capability, messages_route_capabilities,
-    },
+    anthropic::model_capabilities::{bedrock_model_capabilities, messages_route_capabilities},
     base_llm::messages::context::{BedrockCapabilities, MessagesModelCapabilities},
     vertex_ai::common_utils::supported_regions,
 };
 use litellm_model_catalog::Catalog;
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyMapping};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyBool, PyMapping},
+};
 
 use super::host::MODEL_CAPABILITIES_MODULE;
-use crate::model_cost::row_fields;
 
 type Version = (usize, usize, u64);
 
@@ -46,12 +47,17 @@ pub(super) fn vertex_supported_regions(py: Python<'_>, model: &str) -> PyResult<
     Ok(supported_regions(&*live_catalog(py)?, model))
 }
 
-/// The deployment's own `model_info` verdict on each capability, read from its JSON values.
-fn declared_flags(model_info: Option<Bound<'_, PyAny>>) -> impl Fn(&str) -> Option<bool> + use<> {
-    let model_info = model_info
-        .and_then(|info| info.cast_into::<PyMapping>().ok())
-        .and_then(|info| row_fields(&info).ok());
-    move |name: &str| declared_capability(model_info.as_ref()?, name)
+fn declared_flags<'py>(
+    model_info: Option<Bound<'py, PyAny>>,
+) -> impl Fn(&str) -> Option<bool> + use<'py> {
+    let model_info = model_info.and_then(|info| info.cast_into::<PyMapping>().ok());
+    move |name: &str| {
+        model_info
+            .as_ref()
+            .and_then(|info| info.get_item(name).ok())
+            .and_then(|value| value.cast_into::<PyBool>().ok())
+            .map(|flag| flag.is_true())
+    }
 }
 
 /// The deployment's own `model_info` verdict on taking `output_config` on a message.
