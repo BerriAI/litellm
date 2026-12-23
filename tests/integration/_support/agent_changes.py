@@ -21,6 +21,7 @@ import psycopg
 import yaml
 from psycopg import sql
 from pydantic import JsonValue, TypeAdapter
+from redis import Redis
 
 from tests.integration._support.client import JSON_OBJECT, Gateway, object_value, string_value
 from tests.integration._support.database_relay import StatementFault, StatementFaultRelay, statement_fault_relay
@@ -226,14 +227,33 @@ class World:
         self.sent.append(response)
         return response
 
-    def raw(self, actor: str, path: str, content: bytes, content_type: str, site: Site = "on") -> httpx.Response:
+    def raw(
+        self,
+        actor: str,
+        path: str,
+        content: bytes,
+        content_type: str,
+        site: Site = "on",
+        headers: Mapping[str, str] | None = None,
+    ) -> httpx.Response:
         response: Final = self.fleet.at(site).client.post(
             path,
             content=content,
-            headers={"Authorization": f"Bearer {self.people[actor].key}", "Content-Type": content_type},
+            headers={
+                "Authorization": f"Bearer {self.people[actor].key}",
+                "Content-Type": content_type,
+                **(headers or {}),
+            },
         )
         self.sent.append(response)
         return response
+
+    def admin(
+        self, method: str, path: str, body: Mapping[str, JsonValue] | None = None, site: Site = "strict"
+    ) -> dict[str, JsonValue]:
+        response: Final = self.fleet.at(site).request(method, path, body)
+        assert response.status_code == 200, f"{method} {path}: {response.status_code} {response.text}"
+        return JSON_OBJECT.validate_json(response.content)
 
     def execute(self, query: str, *args: object) -> int:
         return self.db.execute(query, args).rowcount
@@ -242,6 +262,9 @@ class World:
         found: Final = self.db.execute(f"SELECT to_jsonb(t) FROM ({query}) AS t", args).fetchall()
         assert len(found) == 1, (query, args, found)
         return _ROW.validate_python(found[0][0])
+
+    def live(self) -> Row:
+        return self.row('SELECT * FROM "LiteLLM_AgentsTable" WHERE agent_id=%s', self.agent)
 
     def state(self) -> State:
         return State(
@@ -306,6 +329,22 @@ class World:
             self.db.execute(f'DROP TRIGGER contract_fault ON "{table}"')
 
     @contextmanager
+    def rewritten_card(self) -> Iterator[None]:
+        self.db.execute(
+            "CREATE OR REPLACE FUNCTION contract_rewrite() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            "IF NEW.agent_card_params <> OLD.agent_card_params THEN NEW.agent_card_params := "
+            "jsonb_set(NEW.agent_card_params, '{description}', '\"rewritten\"'); END IF; RETURN NEW; END $$"
+        )
+        self.db.execute(
+            'CREATE TRIGGER contract_rewrite BEFORE UPDATE ON "LiteLLM_AgentsTable" '
+            "FOR EACH ROW EXECUTE FUNCTION contract_rewrite()"
+        )
+        try:
+            yield
+        finally:
+            self.db.execute('DROP TRIGGER contract_rewrite ON "LiteLLM_AgentsTable"')
+
+    @contextmanager
     def failing_statement(self, *steps: bytes) -> Iterator[None]:
         self.fleet.relay.arm(StatementFault(steps))
         try:
@@ -313,6 +352,21 @@ class World:
             self.fleet.relay.wait()
         finally:
             self.fleet.relay.arm()
+
+    @contextmanager
+    def locked(self, query: str, *args: object) -> Iterator[psycopg.Connection[tuple[object, ...]]]:
+        with psycopg.connect(self.fleet.database) as holder:
+            holder.execute(query, args)
+            yield holder
+
+    @contextmanager
+    def failing_cache_deletes(self) -> Iterator[None]:
+        with Redis(host=self.fleet.cache["REDIS_HOST"], port=int(self.fleet.cache["REDIS_PORT"])) as cache:
+            cache.execute_command("ACL", "SETUSER", "default", "-del", "-unlink")
+            try:
+                yield
+            finally:
+                cache.execute_command("ACL", "SETUSER", "default", "+del", "+unlink")
 
 
 def _permission(world_db: psycopg.Connection[tuple[object, ...]], agents: tuple[str, ...]) -> str:

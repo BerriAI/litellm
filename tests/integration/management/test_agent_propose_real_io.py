@@ -202,7 +202,9 @@ async def test_an_edit_is_stored_encrypted_and_leaves_the_agent_alone(proxy: Pro
     status, body = await proxy.post(_edit(team, agent))
     assert status == 201, body
     assert isinstance(body, dict)
-    assert {name: body[name] for name in body if name not in ("id", "created_at")} == {
+    shown: Final = {"id", "created_at", "note", "config", "diff", "suggested_change", "current_version", "actions"}
+    assert (body["current_version"], body["actions"], body["diff"]) == (0, ["withdraw"], None)
+    assert {name: body[name] for name in body if name not in shown} == {
         "resource_type": "agent",
         "resource_id": agent,
         "team_id": team,
