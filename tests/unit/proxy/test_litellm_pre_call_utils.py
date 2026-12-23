@@ -11885,7 +11885,7 @@ async def _sibling_served(
             ],
         ),
         ("completions", ["ac8576eea06d6e8da222345c4426fd9b348ccbbbba0aa36eeff73a4e2abe28ea"]),
-        ("rerank", ["a0f5dbc0820a31802d529f5e00b27d0dd2f4c94e7a43029d374c5c589624989c"]),
+        ("rerank", ["18465a4e79fa99485db0be2e372749ac1ca8229b00bd856a189f62139a86b715"]),
         ("transcription", ["45142f31dc82dfe203bd0b05d8c499d344dffd75e5f6e543112f7a6442e5cf10"]),
         ("responses_bridged_to_chat", ["cdf7019c30849a7514cfb24b401e8c8442c441faf0177fdc71a7371e1e79a3e6"]),
     ],

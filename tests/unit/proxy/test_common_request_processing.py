@@ -7916,6 +7916,16 @@ async def test_raw_model_name_strips_the_provider_prefix_litellm_adds_to_the_req
             id="anthropic-messages-without-router",
         ),
         pytest.param(
+            "anthropic_messages",
+            "/v1/messages",
+            "databricks/dbx-endpoint",
+            {"messages": [{"role": "user", "content": "Say OK again."}], "max_tokens": 8},
+            {**_OPENAI_CHAT_REPLY, "model": _UPSTREAM_SERVED_MODEL},
+            _UPSTREAM_SERVED_MODEL,
+            False,
+            id="anthropic-messages-with-messages-before-max-tokens",
+        ),
+        pytest.param(
             "aembedding",
             "/v1/embeddings",
             "ollama/nomic-embed-text",

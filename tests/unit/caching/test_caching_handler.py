@@ -30,7 +30,7 @@ from litellm.caching.caching_handler import (
 )
 from litellm.caching import DualCache, InMemoryCache
 from litellm.caching.caching import LiteLLMCacheType
-from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
+from litellm.types.caching import CACHE_KEY_ENDPOINT_KWARG, CACHED_STREAM_EVENTS_KEY
 from litellm.types.utils import CallTypes
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
@@ -2759,8 +2759,9 @@ async def test_converted_stream_cache_hit_replayed_as_plain_object_logs_at_hit_t
         "role": "assistant",
         "content": [{"type": "text", "text": "hi"}],
     }
-    await litellm.cache.async_add_cache(cached_message, **kwargs)
     handler = LLMCachingHandler(original_function=aanthropic_messages, request_kwargs=kwargs, start_time=datetime.now())
+    await handler.async_set_cache(result=cached_message, original_function=aanthropic_messages, kwargs=kwargs)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
     logging_obj = _build_logging_obj(CallTypes.aanthropic_messages.value, stream=False)
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.handle_sync_success_callbacks_for_async_calls = MagicMock()
@@ -4534,3 +4535,447 @@ async def test_a_repeat_of_a_request_whose_max_tokens_was_clamped_is_served_from
     repeat: Final = await send({})
 
     assert repeat.id == first.id
+
+
+_MESSAGES_ENDPOINT_TEXT: Final = "from the messages endpoint"
+_MESSAGES_ENDPOINT_DELTA: Final = json.dumps(
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": _MESSAGES_ENDPOINT_TEXT}}
+)
+
+
+@pytest.mark.parametrize(
+    ("stream", "anthropic_entry"),
+    [
+        pytest.param(
+            False,
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "gpt-4o-mini",
+                "content": [{"type": "text", "text": _MESSAGES_ENDPOINT_TEXT}],
+            },
+            id="message",
+        ),
+        pytest.param(
+            True,
+            {CACHED_STREAM_EVENTS_KEY: [f"event: content_block_delta\ndata: {_MESSAGES_ENDPOINT_DELTA}\n\n"]},
+            id="streamed-events",
+        ),
+    ],
+)
+def test_chat_completion_does_not_serve_an_anthropic_messages_entry_stored_under_the_same_key(
+    stream: bool, anthropic_entry: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 8,
+        "stream": stream,
+    }
+    litellm.cache.add_cache(anthropic_entry, **request)
+
+    served: Final = completion(**request, caching=True, mock_response="from the chat endpoint")
+
+    chunks: Final = list(served) if stream else []
+    text: Final = "".join(c.choices[0].delta.content or "" for c in chunks) or served.choices[0].message.content
+    assert text == "from the chat endpoint"
+
+
+@pytest.mark.asyncio
+async def test_messages_and_chat_completion_calls_with_the_same_parameters_each_keep_their_own_cached_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {"model": "mistral-small", "messages": _unique_messages(), "max_tokens": 8, "stream": True}
+    messages_reply: Final = {
+        CACHED_STREAM_EVENTS_KEY: [f"event: content_block_delta\ndata: {_MESSAGES_ENDPOINT_DELTA}\n\n"]
+    }
+    chat_reply: Final = {"id": "chatcmpl-1", "choices": [{"message": {"role": "assistant", "content": "chat"}}]}
+    messages_call: Final = LLMCachingHandler(
+        original_function=litellm.anthropic_messages, request_kwargs={}, start_time=_FIXED_START
+    )
+    chat_call: Final = LLMCachingHandler(
+        original_function=litellm.acompletion, request_kwargs={}, start_time=_FIXED_START
+    )
+
+    async def lookup(call: LLMCachingHandler, call_type: CallTypes) -> object:
+        return await call._retrieve_from_cache(call_type=call_type.value, kwargs=dict(request), args=())
+
+    assert await lookup(messages_call, CallTypes.anthropic_messages) is None
+    assert await lookup(chat_call, CallTypes.acompletion) is None
+    await litellm.cache.async_add_cache(messages_reply, cache_key=messages_call.preset_cache_key)
+    await litellm.cache.async_add_cache(chat_reply, cache_key=chat_call.preset_cache_key)
+
+    assert await lookup(messages_call, CallTypes.anthropic_messages) == messages_reply
+    assert await lookup(chat_call, CallTypes.acompletion) == chat_reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cache_type", (LiteLLMCacheType.REDIS_SEMANTIC, LiteLLMCacheType.QDRANT_SEMANTIC, LiteLLMCacheType.VALKEY_SEMANTIC)
+)
+async def test_a_messages_call_after_a_chat_call_with_the_same_parameters_gets_a_message_from_a_semantic_cache(
+    cache_type: LiteLLMCacheType, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=cache_type, _backend=InMemoryCache()))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-upstream",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            },
+        )
+    )
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "resp_upstream",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "model": "gpt-4o-mini",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_upstream",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+            },
+        )
+    )
+    request: Final = {
+        "model": "openai/gpt-4o-mini",
+        "messages": _unique_messages(),
+        "max_tokens": 16,
+        "stream": False,
+        "api_key": "sk-test",
+    }
+
+    chat: Final = await litellm.acompletion(**request)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    message: Final = await litellm.anthropic.messages.acreate(**request)
+
+    assert chat.choices[0].message.content == "hello"
+    assert "choices" not in message
+    assert message["type"] == "message"
+    assert [block["text"] for block in message["content"]] == ["hello"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_type", (LiteLLMCacheType.REDIS_SEMANTIC, LiteLLMCacheType.VALKEY_SEMANTIC))
+@pytest.mark.parametrize("chat_first", (True, False), ids=("chat-first", "responses-first"))
+async def test_chat_and_responses_calls_with_the_same_settings_each_get_their_own_answer_from_a_semantic_cache(
+    cache_type: LiteLLMCacheType, chat_first: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=cache_type, _backend=InMemoryCache()))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-upstream",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            },
+        )
+    )
+    responses_route: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "resp_upstream",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "model": "gpt-4o-mini",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_upstream",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+            },
+        )
+    )
+    prompt: Final = _unique_messages()[0]["content"]
+    settings: Final = {"model": "openai/gpt-4o-mini", "temperature": 0, "top_p": 1, "api_key": "sk-test"}
+
+    async def chat_id() -> str:
+        reply: Final = await litellm.acompletion(**settings, messages=[{"role": "user", "content": prompt}])
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert reply.choices[0].message.content == "hello"
+        return reply.id
+
+    async def responses_id() -> str:
+        reply: Final = await litellm.aresponses(**settings, input=prompt)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert reply.object == "response"
+        assert [part.text for item in reply.output for part in item.content] == ["hello"]
+        return reply.id
+
+    calls: Final = (chat_id, responses_id) if chat_first else (responses_id, chat_id)
+    first_round: Final = [await call() for call in calls]
+    repeated_round: Final = [await call() for call in calls]
+
+    assert repeated_round == first_round
+    assert "chatcmpl-upstream" in first_round
+    assert (chat_route.call_count, responses_route.call_count) == (1, 1)
+
+
+def test_a_chat_call_that_sends_the_internal_endpoint_marker_still_gets_the_saved_chat_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {"model": "gpt-4o-mini", "messages": _unique_messages(), "max_tokens": 8}
+    completion(**request, caching=True, mock_response="saved answer")
+
+    served: Final = completion(
+        **request,
+        caching=True,
+        mock_response="fresh answer",
+        **{CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages.value},
+    )
+
+    assert served.choices[0].message.content == "saved answer"
+
+
+def _key_before_cache_keys_were_sorted(key_text: str) -> str:
+    return hashlib.sha256(key_text.encode()).hexdigest()
+
+
+_UNSORTED_CHAT_REQUEST: Final = {
+    "model": "gpt-4o-mini",
+    "messages": [{"role": "user", "content": "summarise ticket 4182"}],
+    "temperature": 0,
+    "max_tokens": 20,
+}
+_UNSORTED_CHAT_KEY_TEXT: Final = (
+    "model: gpt-4o-minimessages: [{'role': 'user', 'content': 'summarise ticket 4182'}]temperature: 0max_tokens: 20"
+)
+_UNSORTED_CHAT_KEY: Final = _key_before_cache_keys_were_sorted(_UNSORTED_CHAT_KEY_TEXT)
+_SAVED_BEFORE_UPGRADE: Final = {
+    "id": "chatcmpl-1",
+    "choices": [{"message": {"role": "assistant", "content": "saved before the upgrade"}}],
+}
+
+
+@pytest.fixture
+def upgraded_local_cache(monkeypatch: pytest.MonkeyPatch) -> Cache:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    monkeypatch.setattr(litellm, "cache", cache)
+    return cache
+
+
+@pytest.mark.parametrize("stream", (False, True))
+def test_a_chat_answer_saved_before_cache_keys_were_sorted_is_still_served(
+    stream: bool, upgraded_local_cache: Cache
+) -> None:
+    upgraded_local_cache.add_cache(
+        _SAVED_BEFORE_UPGRADE,
+        cache_key=_key_before_cache_keys_were_sorted(f"{_UNSORTED_CHAT_KEY_TEXT}stream: {stream}"),
+    )
+
+    served: Final = completion(**_UNSORTED_CHAT_REQUEST, stream=stream, caching=True, mock_response="billed again")
+
+    chunks: Final = list(served) if stream else []
+    text: Final = "".join(c.choices[0].delta.content or "" for c in chunks) or served.choices[0].message.content
+    assert text == "saved before the upgrade"
+
+
+@pytest.mark.asyncio
+async def test_an_async_chat_answer_saved_before_cache_keys_were_sorted_is_still_served(
+    upgraded_local_cache: Cache,
+) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+
+    served: Final = await litellm.acompletion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
+
+    assert served.choices[0].message.content == "saved before the upgrade"
+
+
+def test_an_answer_saved_after_the_upgrade_is_served_ahead_of_one_saved_before_it(upgraded_local_cache: Cache) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+    completion(**dict(sorted(_UNSORTED_CHAT_REQUEST.items())), caching=True, mock_response="saved after")
+
+    served: Final = completion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
+
+    assert served.choices[0].message.content == "saved after"
+
+
+def test_a_call_with_its_own_cache_key_never_reads_the_key_from_before_cache_keys_were_sorted(
+    upgraded_local_cache: Cache,
+) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+
+    served: Final = completion(
+        **_UNSORTED_CHAT_REQUEST, cache_key="the caller's own key", caching=True, mock_response="the caller's answer"
+    )
+
+    assert served.choices[0].message.content == "the caller's answer"
+
+
+@pytest.mark.asyncio
+async def test_an_embedding_saved_before_cache_keys_were_sorted_is_still_served(upgraded_local_cache: Cache) -> None:
+    request: Final = {"model": "text-embedding-3-small", "input": "ticket 4182", "encoding_format": "float"}
+    upgraded_local_cache.add_cache(
+        {
+            "embedding": [0.25, 0.5],
+            "index": 0,
+            "object": "embedding",
+            "model": "text-embedding-3-small",
+            "prompt_tokens": 10,
+            "prompt_tokens_details": None,
+            "format_version": EMBEDDING_CACHE_FORMAT_VERSION,
+        },
+        cache_key=_key_before_cache_keys_were_sorted(
+            "model: text-embedding-3-smallinput: ticket 4182encoding_format: float"
+        ),
+    )
+
+    served: Final = await litellm.aembedding(**request, caching=True, mock_response=[0.75, 1.0])
+
+    assert served.data[0]["embedding"] == [0.25, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_a_messages_call_never_reads_a_chat_answer_saved_before_cache_keys_were_sorted(
+    upgraded_local_cache: Cache,
+) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+    messages_call: Final = LLMCachingHandler(
+        original_function=litellm.anthropic_messages, request_kwargs={}, start_time=_FIXED_START
+    )
+
+    served: Final = await messages_call._retrieve_from_cache(
+        call_type=CallTypes.anthropic_messages.value, kwargs=dict(_UNSORTED_CHAT_REQUEST), args=()
+    )
+
+    assert served is None
+
+
+@pytest.mark.asyncio
+async def test_a_messages_answer_saved_before_cache_keys_were_sorted_is_still_served(
+    upgraded_local_cache: Cache,
+) -> None:
+    saved: Final = {CACHED_STREAM_EVENTS_KEY: [f"event: content_block_delta\ndata: {_MESSAGES_ENDPOINT_DELTA}\n\n"]}
+    upgraded_local_cache.add_cache(
+        saved, cache_key=_key_before_cache_keys_were_sorted(f"{_UNSORTED_CHAT_KEY_TEXT}stream: True")
+    )
+    messages_call: Final = LLMCachingHandler(
+        original_function=litellm.anthropic_messages, request_kwargs={}, start_time=_FIXED_START
+    )
+
+    served: Final = await messages_call._retrieve_from_cache(
+        call_type=CallTypes.anthropic_messages.value, kwargs={**_UNSORTED_CHAT_REQUEST, "stream": True}, args=()
+    )
+
+    assert served == saved
+
+
+def test_a_refreshed_answer_is_never_replaced_by_the_one_saved_before_cache_keys_were_sorted(
+    upgraded_local_cache: Cache,
+) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+    completion(**_UNSORTED_CHAT_REQUEST, caching=True, cache={"no-cache": True}, mock_response="refreshed")
+    upgraded_local_cache.cache.delete_cache(upgraded_local_cache.get_cache_key(**_UNSORTED_CHAT_REQUEST))
+
+    served: Final = completion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
+
+    assert served.choices[0].message.content == "billed again"
+
+
+@pytest.mark.asyncio
+async def test_an_async_refreshed_answer_is_never_replaced_by_the_one_saved_before_cache_keys_were_sorted(
+    upgraded_local_cache: Cache,
+) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+    await litellm.acompletion(
+        **_UNSORTED_CHAT_REQUEST, caching=True, cache={"no-cache": True}, mock_response="refreshed"
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    upgraded_local_cache.cache.delete_cache(upgraded_local_cache.get_cache_key(**_UNSORTED_CHAT_REQUEST))
+
+    served: Final = await litellm.acompletion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
+
+    assert served.choices[0].message.content == "billed again"
+
+
+@pytest.mark.asyncio
+async def test_a_refreshed_embedding_is_never_replaced_by_the_one_saved_before_cache_keys_were_sorted(
+    upgraded_local_cache: Cache,
+) -> None:
+    request: Final = {"model": "text-embedding-3-small", "input": "ticket 4182", "encoding_format": "float"}
+    upgraded_local_cache.add_cache(
+        {
+            "embedding": [0.25, 0.5],
+            "index": 0,
+            "object": "embedding",
+            "model": "text-embedding-3-small",
+            "prompt_tokens": 10,
+            "prompt_tokens_details": None,
+            "format_version": EMBEDDING_CACHE_FORMAT_VERSION,
+        },
+        cache_key=_key_before_cache_keys_were_sorted(
+            "model: text-embedding-3-smallinput: ticket 4182encoding_format: float"
+        ),
+    )
+    await litellm.aembedding(**request, caching=True, cache={"no-cache": True}, mock_response=[0.75, 1.0])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    upgraded_local_cache.cache.delete_cache(upgraded_local_cache.get_cache_key(**request))
+
+    served: Final = await litellm.aembedding(**request, caching=True, mock_response=[0.125, 0.375])
+
+    assert served.data[0]["embedding"] == [0.125, 0.375]
+
+
+def test_an_answer_saved_before_cache_keys_were_sorted_reports_the_key_that_deletes_it(
+    upgraded_local_cache: Cache,
+) -> None:
+    upgraded_local_cache.add_cache(_SAVED_BEFORE_UPGRADE, cache_key=_UNSORTED_CHAT_KEY)
+    hit: Final = completion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
+    upgraded_local_cache.cache.delete_cache(hit._hidden_params["cache_key"])
+
+    served: Final = completion(**_UNSORTED_CHAT_REQUEST, caching=True, mock_response="billed again")
+
+    assert served.choices[0].message.content == "billed again"
+
+
+def test_a_refresh_still_answers_when_the_entry_saved_before_cache_keys_were_sorted_cannot_be_deleted(
+    upgraded_local_cache: Cache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unreachable_cache(key: str) -> None:
+        raise ConnectionError(f"cache unreachable while deleting {key}")
+
+    monkeypatch.setattr(upgraded_local_cache.cache, "delete_cache", unreachable_cache)
+
+    refreshed: Final = completion(
+        **_UNSORTED_CHAT_REQUEST, caching=True, cache={"no-cache": True}, mock_response="refreshed"
+    )
+
+    assert refreshed.choices[0].message.content == "refreshed"

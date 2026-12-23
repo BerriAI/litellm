@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import json
 from collections.abc import AsyncIterator, Callable
 from typing import Final
 
@@ -9,7 +10,10 @@ import litellm
 from litellm.caching.caching import Cache, SerializedResponse
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.anthropic.messages.native.response_cache import AnthropicMessagesStreamCacheWriter
+from litellm.llms.anthropic.messages.native.response_cache import (
+    AnthropicMessagesStreamCacheWriter,
+    CachedAnthropicMessagesStreamIterator,
+)
 from litellm.rust_bridge.host.cache import (
     caching_handler,
     configured_cache,
@@ -19,7 +23,8 @@ from litellm.rust_bridge.host.cache import (
     stream_hit,
     wrap_stream,
 )
-from litellm.types.caching import LiteLLMCacheType
+from litellm.types.caching import CACHE_KEY_ENDPOINT_KWARG, CACHED_STREAM_EVENTS_KEY, LiteLLMCacheType
+from litellm.types.utils import CallTypes
 
 
 def test_configured_cache_preserves_identity_and_observes_runtime_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -36,13 +41,14 @@ def test_configured_cache_preserves_identity_and_observes_runtime_replacement(mo
 
 
 _REQUEST: Final = {"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}]}
+_MESSAGES_ENDPOINT: Final = {CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages}
 
 
 async def _stored(response: dict[str, object], store: Callable[..., None] = store_response) -> object:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
     store(cache, response, **_REQUEST)
     await asyncio.gather(*_PENDING_CACHE_WRITES)
-    return await cache.async_get_cache(**_REQUEST)
+    return await cache.async_get_cache(**_REQUEST, **_MESSAGES_ENDPOINT)
 
 
 @pytest.mark.asyncio
@@ -170,7 +176,8 @@ def test_caching_handler_is_the_one_the_logging_object_holds() -> None:
 async def test_a_hit_without_stream_events_is_not_replayed_as_a_stream(monkeypatch: pytest.MonkeyPatch) -> None:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
     monkeypatch.setattr(litellm, "cache", cache)
-    store_response(cache, {"id": "msg_5", "type": "message", "content": [{"type": "text", "text": "hi"}]}, **_REQUEST)
+    message: Final = {"id": "msg_5", "type": "message", "content": [{"type": "text", "text": "hi"}]}
+    store_response(cache, message, **_REQUEST, **_MESSAGES_ENDPOINT)
     await asyncio.gather(*_PENDING_CACHE_WRITES)
     logging_obj: Final = _logging()
 
@@ -190,8 +197,78 @@ async def test_a_hit_on_an_entry_a_bridged_provider_wrote_serves_the_message_wit
         "model": "databricks/meta-llama-3.3-70b-instruct",
         "content": [{"type": "text", "text": "OK"}],
     }
-    await cache.async_add_cache(SerializedResponse(response=message, model_prefix="databricks/"), **_REQUEST)
+    await cache.async_add_cache(
+        SerializedResponse(response=message, model_prefix="databricks/"), **_REQUEST, **_MESSAGES_ENDPOINT
+    )
     logging_obj: Final = _logging()
 
     assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=logging_obj) == message
     assert logging_obj.cached_model_prefix == "databricks/"
+
+
+def _answer(text: str) -> tuple[bytes, ...]:
+    delta: Final = json.dumps(
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}
+    )
+    return (f"event: content_block_delta\ndata: {delta}\n\n".encode(), b"event: message_stop\ndata: {}\n\n")
+
+
+async def _streamed(events: tuple[bytes, ...]) -> AsyncIterator[bytes]:
+    for event in events:
+        yield event
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_no_cache_answer_replaces_the_entry_later_requests_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    await cache.async_add_cache(
+        {CACHED_STREAM_EVENTS_KEY: [event.decode() for event in _answer("old")]}, **_REQUEST, **_MESSAGES_ENDPOINT
+    )
+    fresh: Final = _answer("fresh")
+    refresh: Final = wrap_stream(
+        cache,
+        anthropic_messages,
+        _streamed(fresh),
+        None,
+        **_REQUEST,
+        cache={"no-cache": True},
+        litellm_logging_obj=_logging(),
+    )
+    assert isinstance(refresh, AnthropicMessagesStreamCacheWriter)
+    assert [chunk async for chunk in refresh] == list(fresh)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    logging_obj: Final = _logging()
+
+    assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=logging_obj) is not None
+    replay: Final = stream_hit(logging_obj)
+    assert isinstance(replay, CachedAnthropicMessagesStreamIterator)
+    assert [chunk async for chunk in replay] == list(fresh)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_a_no_cache_answer_is_never_replaced_by_the_one_saved_before_cache_keys_were_sorted(
+    monkeypatch: pytest.MonkeyPatch, streamed: bool
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    sorted_key: Final = cache.get_cache_key(**_REQUEST, **_MESSAGES_ENDPOINT)
+    saved_before_upgrade: Final = {"id": "msg_old", "content": [{"type": "text", "text": "old"}]}
+    cache.add_cache(saved_before_upgrade, cache_key=cache.pre_sort_cache_key(sorted_key, _REQUEST))
+    assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=_logging()) == saved_before_upgrade
+    refresh: Final = {**_REQUEST, "cache": {"no-cache": True}, "litellm_logging_obj": _logging()}
+
+    if streamed:
+        writer: Final = wrap_stream(cache, anthropic_messages, _streamed(_answer("fresh")), None, **refresh)
+        assert isinstance(writer, AnthropicMessagesStreamCacheWriter)
+        assert [chunk async for chunk in writer]
+    else:
+        store_response(cache, {"id": "msg_fresh", "content": [{"type": "text", "text": "fresh"}]}, **refresh)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    cache.cache.delete_cache(sorted_key)
+
+    assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=_logging()) is None

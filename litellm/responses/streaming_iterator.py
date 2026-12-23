@@ -260,6 +260,17 @@ def _model_id_from_metadata(litellm_metadata: Mapping[str, object] | None) -> st
     return model_id if isinstance(model_id, str) else None
 
 
+def _forget_replaced_entries(caching_handler: object, cache: litellm.Cache, *, is_async: bool) -> None:
+    from litellm.caching.caching_handler import LLMCachingHandler
+
+    if not isinstance(caching_handler, LLMCachingHandler):
+        return
+    if is_async:
+        caching_handler.forget_replaced_entries_in_background(cache)
+    else:
+        caching_handler.forget_replaced_entries(cache)
+
+
 def _log_background_task_failure(task: asyncio.Task[object], *, task_name: str) -> None:
     if task.cancelled():
         return
@@ -1063,6 +1074,7 @@ class BaseResponsesAPIStreamingIterator:
         cached_response: Final = _dump_json_safely(self._response_for_cache(response_obj))
         if cached_response is None:
             return
+        _forget_replaced_entries(caching_handler, cache, is_async=is_async)
         if is_async:
             cache_write_task: Final = create_cache_write_task(
                 lambda: cache.async_add_cache(

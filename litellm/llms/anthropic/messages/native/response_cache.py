@@ -6,7 +6,11 @@ from typing import TYPE_CHECKING, Final, cast
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.caching.caching_handler import create_cache_write_task, is_response_without_output
+from litellm.caching.caching_handler import (
+    create_cache_write_task,
+    forget_pre_sort_entry_of_refresh,
+    is_response_without_output,
+)
 from litellm.litellm_core_utils.core_helpers import FinishEvidence, finish_evidence_of
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.llms.anthropic.messages.native.streaming_iterator import (
@@ -118,7 +122,9 @@ class AnthropicMessagesStreamCacheWriter:
             return
         preset_cache_key: Final = self.caching_handler.preset_cache_key
         cache_key_override: Final[Mapping[str, object]] = (
-            MappingProxyType({"cache_key": preset_cache_key}) if preset_cache_key is not None else _EMPTY_MAPPING
+            MappingProxyType({"cache_key": preset_cache_key})
+            if preset_cache_key is not None
+            else self.caching_handler.known_cache_key_kwargs(self.caching_handler.request_kwargs)
         )
         request_kwargs: Final[Mapping[str, object]] = MappingProxyType(
             {**self.caching_handler.request_kwargs, **cache_key_override}
@@ -134,6 +140,12 @@ class AnthropicMessagesStreamCacheWriter:
             verbose_logger.debug("LiteLLM Cache: not caching a stream with no output")
             return
         dual_cache: Final = self.caching_handler.dual_cache
+        forget_pre_sort_entry_of_refresh(
+            cache,
+            self.caching_handler.request_kwargs,
+            lambda: preset_cache_key if preset_cache_key is not None else cache.get_cache_key(**request_kwargs),
+            dual_cache,
+        )
 
         async def _write() -> None:
             try:
