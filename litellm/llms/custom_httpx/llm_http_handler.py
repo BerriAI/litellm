@@ -8558,12 +8558,13 @@ class BaseLLMHTTPHandler:
         else:
             async_httpx_client = client
 
-        headers: Final[dict[str, object]] = image_generation_provider_config.validate_environment(
+        headers: Final[dict[str, object]] = await asyncio.to_thread(
+            image_generation_provider_config.validate_environment,
             api_key=api_key,
             headers=image_generation_optional_request_params.get("extra_headers", {}) or {},
             model=model,
             messages=[],
-            optional_params=image_generation_optional_request_params,
+            optional_params=image_generation_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # legacy handler params are untyped dicts
             litellm_params=dict(litellm_params),
         )
 

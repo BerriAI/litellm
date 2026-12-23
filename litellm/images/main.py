@@ -90,7 +90,6 @@ _OPTIONAL_OBJECT_DICT_ADAPTER: Final = TypeAdapter[dict[str, object] | None](dic
 _OPTIONAL_STRING_DICT_ADAPTER: Final = TypeAdapter[dict[str, str] | None](dict[str, str] | None)
 _OBJECT_DICT_ADAPTER: Final = TypeAdapter[dict[str, object]](dict[str, object])
 _MAX_RETRIES: Final = TypeAdapter(int)
-_ASYNC_IMAGE_HANDLER_PROVIDERS: Final = frozenset({LlmProviders.REPLICATE.value, LlmProviders.VOLCENGINE.value})
 
 
 _UNSET_IMAGE_GENERATION_TIMEOUT: Final = 600.0
@@ -608,7 +607,7 @@ def image_generation(
                 logging_obj=litellm_logging_obj,
                 timeout=timeout_limit,
                 client=_image_http_handler(supplied_openai_client, call_kwargs.get("client")),
-                _is_async=aimg_generation is True and custom_llm_provider in _ASYNC_IMAGE_HANDLER_PROVIDERS,
+                _is_async=aimg_generation is True,
                 max_retries=(
                     _sdk_max_retries(max_retries, is_router_call)
                     if custom_llm_provider == litellm.LlmProviders.VOLCENGINE

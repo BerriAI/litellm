@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import threading
 from datetime import datetime
 from pathlib import Path
 from collections.abc import Generator, Sequence
@@ -597,8 +598,8 @@ async def test_aiml_image_generation_with_dynamic_api_key():
         mock_response.text = json.dumps(mock_aiml_response)
         return mock_response
 
-    # Mock the HTTP client that actually makes the request (sync version for image generation)
-    with patch("litellm.llms.custom_httpx.http_handler.HTTPHandler.post") as mock_post:
+    # Mock the HTTP client that actually makes the request
+    with patch("litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post") as mock_post:
         mock_post.side_effect = capture_post_call
 
         # Test with dynamic api_key
@@ -657,7 +658,7 @@ async def test_aiml_openai_gpt_image_2_request_uses_openai_param_shape():
         mock_response.text = _json.dumps(mock_aiml_response)
         return mock_response
 
-    with patch("litellm.llms.custom_httpx.http_handler.HTTPHandler.post") as mock_post:
+    with patch("litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post") as mock_post:
         mock_post.side_effect = capture_post_call
 
         await litellm.aimage_generation(
@@ -1174,3 +1175,34 @@ def test_image_generation_sends_only_the_caller_authorization_header_to_another_
     )
 
     assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "answer"),
+    (
+        (
+            "gemini/gemini-2.5-flash-image",
+            {"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}]},
+        ),
+        ("recraft/recraftv3", {"created": 1700000000, "data": [{"b64_json": "aW1n"}]}),
+    ),
+)
+async def test_aimage_generation_waits_for_the_provider_without_holding_a_thread(
+    model: str, answer: dict[str, JsonValue], monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream_threads: Final[SimpleQueue[threading.Thread]] = SimpleQueue()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        upstream_threads.put(threading.current_thread())
+        return httpx.Response(200, json=answer)
+
+    respx_mock.post(host="image.test").mock(side_effect=respond)
+    response: Final = await litellm.aimage_generation(
+        model=model, prompt="a red circle", api_key="synthetic-image-key", api_base="https://image.test"
+    )
+    images: Final = TypeAdapter(tuple[Image, ...]).validate_python(response.data)
+    assert images[0].b64_json == "aW1n"
+    assert upstream_threads.get_nowait() is threading.current_thread()
