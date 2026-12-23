@@ -42,7 +42,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_prompt_fields
 from litellm.llms import get_guardrail_translation_mapping, load_guardrail_translation_mappings
-from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
+from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, validated_object_mapping
 from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
@@ -196,16 +196,24 @@ _FIELDS_OF_ANY_CHUNK: Final = frozenset(
 
 def _with_tool_calls_of(held: ModelResponseStream, rewritten: object) -> ModelResponseStream:
     choices: Final = [
-        choice.model_copy(
-            update={"delta": Delta(content=None, tool_calls=getattr(getattr(after, "delta", None), "tool_calls", None))}
-        )
+        choice.model_copy(update={"delta": _passthrough_delta(getattr(after, "delta", None))})
         for choice, after in zip(held.choices, _chunk_choices(rewritten), strict=True)
     ]
     return held.model_copy(update={"choices": choices})
 
 
 def _delta_besides_answer(delta: Delta) -> Delta:
-    rest: Final = delta.model_copy(update={"role": None, "content": None, "refusal": None, "tool_calls": None})
+    server_calls: Final = anthropic_server_call_fields(delta)
+    provider_fields: Final = validated_object_mapping(getattr(delta, "provider_specific_fields", None)) or {}
+    rest: Final = delta.model_copy(
+        update={
+            "role": None,
+            "content": None,
+            "refusal": None,
+            "tool_calls": None,
+            "provider_specific_fields": {k: v for k, v in provider_fields.items() if k not in server_calls} or None,
+        }
+    )
     # The empty text keeps the proxy from dropping a chunk that holds only citations as a usage chunk
     return rest if any(rest.model_dump().values()) else Delta(content="")
 

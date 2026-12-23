@@ -4181,6 +4181,28 @@ class TestTokenMapReplies:
         assert not any(choice.logprobs for choice in choices)
 
     @pytest.mark.asyncio
+    async def test_a_streamed_search_claude_runs_itself_reaches_the_client_once_with_the_real_value(self) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+
+        def search(query: str) -> dict[str, object]:
+            function: Final = {"name": "web_search", "arguments": json.dumps({"query": query})}
+            return {"server_tool_calls": [{"id": "srvtoolu_1", "type": "function", "function": function}]}
+
+        out: Final = await _served_stream(
+            request,
+            [
+                _delta_chunk(role="assistant", content=""),
+                _delta_chunk(reasoning_content="I will search"),
+                _delta_chunk(provider_specific_fields={**search(PLACEHOLDER), "container": {"id": "c_1"}}),
+                _delta_chunk(content="Done"),
+                _delta_chunk("stop"),
+            ],
+        )
+
+        sent: Final = tuple(getattr(item.choices[0].delta, "provider_specific_fields", None) for item in out)
+        assert [fields for fields in sent if fields is not None] == [{"container": {"id": "c_1"}}, search(EMAIL)]
+
+    @pytest.mark.asyncio
     async def test_a_reply_that_streams_although_the_request_did_not_ask_for_it_is_still_restored(self) -> None:
         guardrail: Final = _pii_guardrail(SimpleQueue(), streaming_transform_mode="block_only")
         request: Final = await _through_the_proxy(guardrail, log=_request_log())
