@@ -466,6 +466,8 @@ describe("AddModelForm", () => {
     expect(screen.getByText("Select Team")).toBeInTheDocument();
 
     expect(screen.queryByText("Provider")).not.toBeInTheDocument();
+    expect(screen.getByTestId("test-connect-btn")).toBeDisabled();
+    expect(screen.getByTestId("add-model-btn")).toBeDisabled();
 
     const teamSelect = screen.getByRole("combobox");
     await userEvent.click(teamSelect);
@@ -474,6 +476,8 @@ describe("AddModelForm", () => {
     await waitFor(() => {
       expect(screen.getByText("Provider")).toBeInTheDocument();
     });
+    expect(screen.getByTestId("test-connect-btn")).toBeEnabled();
+    expect(screen.getByTestId("add-model-btn")).toBeEnabled();
   });
 
   it("should show team admin (not proxy admin) - should not see team-BYOK switch", async () => {

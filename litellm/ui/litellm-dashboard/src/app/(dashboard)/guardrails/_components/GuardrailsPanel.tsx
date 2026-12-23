@@ -30,13 +30,14 @@ import { TeamGuardrailsTab } from "./TeamGuardrailsTab";
 interface GuardrailsPanelProps {
   accessToken: string | null;
   userRole?: string;
+  isViewOnly?: boolean;
 }
 
 interface GuardrailsResponse {
   guardrails: Guardrail[];
 }
 
-const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole }) => {
+const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole, isViewOnly = false }) => {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
   const [activeTab, setActiveTab] = useState("guardrails");
@@ -50,9 +51,11 @@ const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole
     parseAsString.withOptions({ history: "push" }),
   );
   const isAdmin = userRole ? isAdminRole(userRole) : false;
+  const effectiveTab = isAdmin ? activeTab : "submitted";
+  const canCreateGuardrail = isAdmin && !isViewOnly && effectiveTab === "guardrails";
 
   const fetchGuardrails = async () => {
-    if (!accessToken) {
+    if (!accessToken || !isAdmin) {
       return;
     }
 
@@ -69,7 +72,7 @@ const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole
 
   useEffect(() => {
     fetchGuardrails();
-  }, [accessToken]);
+  }, [accessToken, isAdmin]);
 
   const closeGuardrailDetail = () => {
     void setSelectedGuardrailId(null, { history: "replace" });
@@ -107,7 +110,7 @@ const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole
 
   return (
     <PageContent>
-      <PageTabs value={activeTab} onValueChange={setActiveTab}>
+      <PageTabs value={effectiveTab} onValueChange={setActiveTab}>
         <PageHeader>
           <PageHeaderTitle>
             <Shield />
@@ -117,8 +120,7 @@ const GuardrailsPanel: React.FC<GuardrailsPanelProps> = ({ accessToken, userRole
           <PageHeaderControls>
             <PageTabsBar
               actions={
-                isAdmin &&
-                activeTab === "guardrails" && (
+                canCreateGuardrail && (
                   <DropdownMenu>
                     <DropdownMenuTrigger disabled={!accessToken} className={cn(buttonVariants({ variant: "default" }))}>
                       <Plus />

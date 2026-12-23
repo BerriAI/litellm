@@ -322,7 +322,13 @@ const menuGroups: MenuGroup[] = [
         icon: <Blocks {...ICON} />,
         roles: [...all_admin_roles, ...internalUserRoles, formatUserRole("org_admin")],
       },
-      { key: "guardrails", page: "guardrails", label: "shell.nav.items.guardrails", icon: <Shield {...ICON} /> },
+      {
+        key: "guardrails",
+        page: "guardrails",
+        label: "shell.nav.items.guardrails",
+        icon: <Shield {...ICON} />,
+        roles: rolesAllowedToViewWriteScopedPages,
+      },
       {
         key: "policies",
         page: "policies",
@@ -667,7 +673,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
   }
 
   const isTeamAdmin = useMemo(() => isUserTeamAdminForAnyTeam(teams ?? null, userId ?? ""), [teams, userId]);
-  const { hasGrant: hasAppGrant } = useGrantedApps();
+  const { hasGrant: hasAppGrant } = useGrantedApps({ enabled: pluginMode === "customer-portal" });
   const { data: lensService } = useLensService(!isAdminRole(userRole));
 
   const visibleGroups = useMemo(() => {

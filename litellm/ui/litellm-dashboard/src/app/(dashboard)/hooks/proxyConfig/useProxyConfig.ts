@@ -4,6 +4,7 @@ import { useQuery, useMutation, UseMutationResult, useQueryClient } from "@tanst
 import { createQueryKeys } from "../common/queryKeysFactory";
 import useAuthorized from "../useAuthorized";
 import { proxyBaseUrl, getGlobalLitellmHeaderName, deriveErrorMessage, handleError } from "@/components/networking";
+import { isProxyAdminTierRole } from "@/utils/roles";
 
 /**
  * Enum for config types that can be fetched from the proxy config endpoint.
@@ -153,7 +154,8 @@ export const deleteProxyConfigFieldCall = async (
  */
 export const useProxyConfig = (configType: ConfigType) => {
   const controlPlane = useControlPlane();
-  const { accessToken } = useAuthorized();
+  const { accessToken, userRole } = useAuthorized();
+  const canReadProxyConfig = isProxyAdminTierRole(userRole);
   return useQuery<ProxyConfigResponse>({
     queryKey: proxyConfigKeys.list({
       filters: {
@@ -161,7 +163,7 @@ export const useProxyConfig = (configType: ConfigType) => {
       },
     }),
     queryFn: async () => await getProxyConfigCall(accessToken!, configType),
-    enabled: !controlPlane && Boolean(accessToken),
+    enabled: !controlPlane && Boolean(accessToken) && canReadProxyConfig,
   });
 };
 

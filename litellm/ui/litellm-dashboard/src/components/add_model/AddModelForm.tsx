@@ -232,6 +232,7 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
     { teams, disabledForInternalUsers: false },
   );
   const requiresTeamScope = createScope === "team-required";
+  const isTeamSelectionMissing = requiresTeamScope && !teamAdminSelectedTeam;
 
   return (
     <>
@@ -552,13 +553,13 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
                           variant="outline"
                           data-testid="test-connect-btn"
                           onClick={handleTestConnection}
-                          disabled={isTestingConnection || Boolean(controlPlane)}
+                          disabled={isTestingConnection || Boolean(controlPlane) || isTeamSelectionMissing}
                           aria-busy={isTestingConnection}
                         >
                           {t("addModel.addModelForm.testConnect")}
                         </Button>
                       </ControlPlaneActionTooltip>
-                      <Button data-testid="add-model-btn" type="submit">
+                      <Button data-testid="add-model-btn" type="submit" disabled={isTeamSelectionMissing}>
                         {t("addModel.addModelForm.submit")}
                       </Button>
                     </div>

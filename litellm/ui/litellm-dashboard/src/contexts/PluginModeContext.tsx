@@ -85,8 +85,8 @@ export function PluginModeProvider({ children, accessToken }: PluginModeProvider
   // Once plugins have loaded, fall back to ai-gateway if the persisted mode is
   // no longer registered — including when the list came back empty (all plugins
   // removed).  Derived rather than setState-in-effect to avoid cascading renders.
-  const effectiveMode =
-    !BUILT_IN_MODES.has(mode) && loaded && !plugins.some((p) => p.name === mode) ? "ai-gateway" : mode;
+  const pluginMissing = !accessToken || (loaded && !plugins.some((p) => p.name === mode));
+  const effectiveMode = !BUILT_IN_MODES.has(mode) && pluginMissing ? "ai-gateway" : mode;
 
   const setMode = (m: PluginMode) => {
     setModeState(m);
