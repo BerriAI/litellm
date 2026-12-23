@@ -17,7 +17,7 @@ from litellm.types.utils import ModelInfo, PromptTokensDetailsWrapper, Usage
 from litellm.utils import cached_get_model_info_helper
 
 
-def _transcription_pricing_provider(model: str, custom_llm_provider: str | None) -> str | None:
+def transcription_pricing_provider(model: str, custom_llm_provider: str | None) -> str | None:
     if custom_llm_provider not in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS:
         return custom_llm_provider
     provider_info: Final = _cost_map_model_info(model, custom_llm_provider)
@@ -44,10 +44,10 @@ def _transcription_uses_token_pricing(
     ):
         return False
 
-    return _reports_tokens(usage_block)
+    return transcription_reports_tokens(usage_block)
 
 
-def _reports_tokens(usage_block: Usage) -> bool:
+def transcription_reports_tokens(usage_block: Usage) -> bool:
     prompt_tokens_val: Final = getattr(usage_block, "prompt_tokens", 0) or 0
     completion_tokens_val: Final = getattr(usage_block, "completion_tokens", 0) or 0
     prompt_details: Final[PromptTokensDetailsWrapper | None] = getattr(usage_block, "prompt_tokens_details", None)
@@ -72,7 +72,7 @@ def transcription_duration_for_cost(completion_response: object) -> float:
     return measured_duration if measured_duration is not None and measured_duration > 0 else 0.0
 
 
-def _transcription_addon_pricing_models_of(response: object) -> tuple[str, ...]:
+def transcription_addon_pricing_models_of(response: object) -> tuple[str, ...]:
     hidden_params: Final = as_str_mapping(attribute_or_none(response, "_hidden_params")) or {}
     try:
         return ADDON_PRICING_MODELS.validate_python(hidden_params.get(TRANSCRIPTION_ADDON_PRICING_MODELS_KEY, ()))
@@ -86,7 +86,7 @@ def _transcription_addon_cost(response: object, custom_llm_provider: str | None,
     return sum(
         (
             openai_cost_per_second(model=addon, custom_llm_provider=custom_llm_provider, duration=duration)[0]
-            for addon in _transcription_addon_pricing_models_of(response)
+            for addon in transcription_addon_pricing_models_of(response)
             if _raw_cost_map_entry(addon) is not None
         ),
         0.0,
@@ -112,7 +112,7 @@ def deployment_row_transcription_cost(
         _declared_transcription_rate(row, _TRANSCRIPTION_TOKEN_RATE_KEYS) is not None
         or row.get("tiered_pricing") is not None
     )
-    if prices_tokens and _reports_tokens(usage):
+    if prices_tokens and transcription_reports_tokens(usage):
         return generic_cost_per_token(
             model=model,
             usage=usage,
@@ -149,7 +149,7 @@ def calculate_transcription_cost(
     response: object | None,
     audio_transcription_file_duration: float,
 ) -> tuple[float, float]:
-    transcription_provider: Final = _transcription_pricing_provider(model_without_prefix, custom_llm_provider)
+    transcription_provider: Final = transcription_pricing_provider(model_without_prefix, custom_llm_provider)
     if _transcription_uses_token_pricing(model_without_prefix, transcription_provider, usage_block):
         return generic_cost_per_token(
             model=model,

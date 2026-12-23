@@ -439,6 +439,19 @@ impl ModelCostMap {
             .lookup(|lookup| cost::price(py, lookup, document, row))
     }
 
+    /// Prices a query of any kind (`kind` names it) from the facts in `document`, `None` when Python prices it the
+    /// old way. `rows` are price rows the caller passes for this call alone, by the key the query names them with
+    #[pyo3(signature = (document, rows=None))]
+    fn price_query(
+        &self,
+        py: Python<'_>,
+        document: &Bound<'_, PyAny>,
+        rows: Option<Vec<(String, Bound<'_, PyMapping>)>>,
+    ) -> PyResult<Option<RustReceipt>> {
+        self.cost_snapshot(py)?
+            .lookup(|lookup| cost::price_query(py, lookup, document, rows.unwrap_or_default()))
+    }
+
     /// The legacy budget hold and the input cost floor of a request. `rows` are the model info mappings its shapes
     /// read by index
     fn bound(

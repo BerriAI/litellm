@@ -5,7 +5,8 @@ mod query;
 mod shared;
 
 pub(crate) use query::{
-    AdjustedCost, RateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
+    AdjustedCost, RateCard, RoutePricing, adjust, adjustment_config, bound, price, price_query,
+    rates,
 };
 pub(crate) use shared::cost_per_second;
 

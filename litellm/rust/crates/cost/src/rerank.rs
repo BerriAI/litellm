@@ -61,6 +61,9 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &RerankQuery) -> PriceOutco
             let tokens = units.total_tokens.filter(|_| priced(&Meter::TEXT_INPUT))?;
             Some(Charge::prompt(Meter::TEXT_INPUT, Quantity::Count(tokens)))
         };
+        if provider.as_deref() == Some("fireworks_ai") && !priced(&QUERY) {
+            return Billed::NotPorted;
+        }
         let charge = match provider.as_deref() {
             Some("jina_ai" | "voyage" | "dashscope") => total_tokens(),
             Some("deepinfra") if priced(&QUERY) && units.search_units.is_some() => shared(),

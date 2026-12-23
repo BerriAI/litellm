@@ -24,6 +24,22 @@ from litellm.cost.decisions.calculator import decisions_cost
 from litellm.cost.ocr.calculator import OCRPricing, ocr_cost
 from litellm.cost.rerank.calculator import rerank_cost
 from litellm.cost.search.calculator import search_provider_cost_per_query
+from litellm.cost.search.calculator import search_pricing_model
+from litellm.cost.shared.rust_routes import (
+    rust_ocr_cost,
+    rust_rerank_cost,
+    rust_search_cost,
+    rust_speech_cost,
+    rust_token_kind_cost,
+    rust_transcription_cost,
+)
+from litellm.cost.transcription.calculator import (
+    transcription_addon_pricing_models_of,
+    transcription_pricing_provider,
+    transcription_reports_tokens,
+)
+from litellm.cost.transcription.providers.groq import transcription_billed_duration
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.cost.shared.constants import RERANK_CALL_TYPES as _RERANK_CALL_TYPES
 from litellm.cost.shared.constants import SPEECH_CALL_TYPES as _SPEECH_CALL_TYPES
 from litellm.cost.shared.constants import TRANSCRIPTION_CALL_TYPES as _TRANSCRIPTION_CALL_TYPES
@@ -511,6 +527,67 @@ def _resolved_cost_map_key(with_region: str | None, without_region: str, deduped
     return _CostMapKey(model=key, model_without_prefix=model_without_prefix, custom_llm_provider=provider)
 
 
+def _rust_call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
+    """The call types Rust prices from a typed query. None leaves the call to its Python calculator."""
+    match call.call_type:
+        case "speech" | "aspeech":
+            return rust_speech_cost(
+                call.model_without_prefix,
+                call.custom_llm_provider,
+                call.usage,
+                call.prompt_characters,
+                call.service_tier,
+                call.data_residency,
+            )
+        case "rerank" | "arerank":
+            return rust_rerank_cost(call.model, call.custom_llm_provider, call.rerank_billed_units)
+        case "ocr" | "aocr":
+            return rust_ocr_cost(call.model, call.custom_llm_provider, call.response, call.custom_model_info)
+        case "transcription" | "atranscription":
+            return _rust_transcription_cost(call)
+        case "search" | "asearch":
+            hidden_params: Final = as_str_mapping(getattr(call.response, "_hidden_params", None)) or {}
+            return rust_search_cost(
+                search_pricing_model(
+                    call.model,
+                    call.custom_llm_provider,
+                    hidden_params,
+                    call.response if isinstance(call.response, SearchResponse) else None,
+                ),
+                call.custom_llm_provider,
+                call.number_of_queries or 1,
+                hidden_params.get("max_results"),
+            )
+        case "retrieve_batch" | "aretrieve_batch":
+            return rust_token_kind_cost(
+                "batch_line",
+                call.model,
+                call.custom_llm_provider,
+                call.usage,
+                data_residency=call.data_residency,
+                vertex_location=call.vertex_location,
+            )
+        case _:
+            return None
+
+
+def _rust_transcription_cost(call: _PricedCall) -> tuple[float, float] | None:
+    if transcription_addon_pricing_models_of(call.response):
+        return None
+    pricing_provider: Final = transcription_pricing_provider(call.model_without_prefix, call.custom_llm_provider)
+    return rust_transcription_cost(
+        call.model_without_prefix,
+        pricing_provider,
+        call.usage,
+        transcription_reports_tokens(call.usage),
+        transcription_billed_duration(
+            call.model_without_prefix, call.custom_llm_provider, call.audio_transcription_file_duration
+        ),
+        call.service_tier,
+        call.data_residency,
+    )
+
+
 def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
     """Price a call whose call type has its own calculator. None sends the call on to provider token pricing."""
     if is_decisions_call_type(call.call_type):
@@ -525,6 +602,10 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
         )
         if decision_cost is not None:
             return decision_cost
+
+    rust_priced: Final = _rust_call_type_cost(call)
+    if rust_priced is not None:
+        return rust_priced
 
     match call.call_type:
         case "speech" | "aspeech":

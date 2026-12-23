@@ -101,7 +101,7 @@ def _search_context(size: str | None) -> SearchContextSize | None:
     return "high" if size == "high" else None
 
 
-def _billed_at(current_time: datetime | None) -> str:
+def billed_at(current_time: datetime | None) -> str:
     reference: Final = current_time if current_time is not None else current_billing_time()
     aware: Final = (
         reference.astimezone(timezone.utc) if reference.tzinfo is not None else reference.replace(tzinfo=timezone.utc)
@@ -127,7 +127,7 @@ def price(
         service_tier=service_tier,
         data_residency=data_residency,
         vertex_location=vertex_location,
-        at=_billed_at(current_time),
+        at=billed_at(current_time),
         adjust=adjust,
     )
     return model_cost_inputs.price(document, row)

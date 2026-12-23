@@ -65,7 +65,7 @@ def _priced_search_mode(provider: str | None, mode: object) -> object:
     return mode
 
 
-def _pricing_model(
+def search_pricing_model(
     model: str,
     custom_llm_provider: str | None,
     optional_params: Mapping[str, object] | None,
@@ -137,7 +137,7 @@ def search_provider_cost_per_query(
         return (litellm_proxy_search_cost(optional_params), 0.0)
 
     model_info: Final = get_model_info(
-        model=_pricing_model(model, custom_llm_provider, optional_params, search_response),
+        model=search_pricing_model(model, custom_llm_provider, optional_params, search_response),
         custom_llm_provider=custom_llm_provider,
     )
 

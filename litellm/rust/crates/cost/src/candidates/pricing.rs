@@ -5,7 +5,10 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use super::{CallIdentity, CandidateTable, RowProvenance, RowRef, Tried, candidates, priced_row};
+use super::{
+    CallIdentity, CandidateTable, ModelInfoLookup, RowProvenance, RowRef, Tried, candidates,
+    priced_row,
+};
 use crate::adjust::{CostConfig, Discounts, Margins};
 use crate::price::ServiceTier;
 use crate::query::{
@@ -194,7 +197,7 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
             source,
             basis: Basis {
                 service_tier: service_tier_named(call.service_tier.as_deref()),
-                data_residency: data_residency(call.data_residency.as_deref()),
+                data_residency: data_residency_named(call.data_residency.as_deref()),
                 vertex_location: call.vertex_location,
                 at: call.at,
             },
@@ -211,6 +214,98 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
         requested_model: call.requested_model,
     }));
     match crate::price(&rows, &query) {
+        PriceOutcome::Priced(receipt) => Some(*receipt),
+        PriceOutcome::Unpriced(_) => None,
+    }
+}
+
+/// How many times `price_query` reruns a query to fetch rows its handler asked for by a name the query did not carry
+const ROW_FETCH_ROUNDS: usize = 4;
+
+/// A `RowSource` that notes every candidate it could not resolve, so the rows a handler derives a name for (a search
+/// mode row, an add-on, a container) are fetched before the next run
+struct Recording<'a, R> {
+    rows: &'a PricingRows<R>,
+    missed: std::cell::RefCell<Vec<Candidate>>,
+}
+
+impl<R: LoweredRow> RowSource for Recording<'_, R> {
+    type Row = R;
+
+    fn resolve(&self, candidate: &Candidate) -> Option<PricedRef> {
+        let found = self.rows.resolve(candidate);
+        if found.is_none() {
+            self.missed.borrow_mut().push(candidate.clone());
+        }
+        found
+    }
+
+    fn row(&self, at: &PricedRef) -> Option<&R> {
+        self.rows.row(at)
+    }
+
+    fn discounts(&self) -> &Discounts {
+        self.rows.discounts()
+    }
+
+    fn margins(&self) -> &Margins {
+        self.rows.margins()
+    }
+}
+
+/// The receipt of a query of any kind, `None` when the core leaves it to the host. Each candidate reads the row
+/// `get_model_info` finds for its model and provider. `per_call` are rows the caller passed for this call alone, which
+/// the query names by key with `Provenance::PerCall`, built afresh for each run
+pub fn price_query<T: PricingTable + ?Sized>(
+    table: &T,
+    query: &PriceQuery,
+    per_call: impl Fn() -> Vec<(Box<str>, T::Row)>,
+) -> Option<Receipt> {
+    let found = |candidate: &Candidate| {
+        let provider = candidate.provider.to_string();
+        match table.lookup(&candidate.model, &provider) {
+            ModelInfoLookup::Row(key) => Some((
+                candidate.clone(),
+                RowRef {
+                    key,
+                    provider,
+                    provenance: RowProvenance::Catalog,
+                },
+            )),
+            ModelInfoLookup::Rule { .. } | ModelInfoLookup::Missing => None,
+        }
+    };
+    let rows_over = |named: &[(Candidate, RowRef)]| {
+        per_call().into_iter().fold(
+            pricing_rows(table, named.iter().cloned(), []),
+            |rows, (key, row)| rows.with_per_call(&key, row).0,
+        )
+    };
+    let mut named: Vec<(Candidate, RowRef)> =
+        query.header().candidates.iter().filter_map(found).collect();
+    let mut asked: Vec<Candidate> = query.header().candidates.clone();
+    let mut outcome = None;
+    for _ in 0..ROW_FETCH_ROUNDS {
+        let rows = rows_over(&named);
+        let recording = Recording {
+            rows: &rows,
+            missed: std::cell::RefCell::new(Vec::new()),
+        };
+        outcome = Some(crate::price(&recording, query));
+        let missed: Vec<Candidate> = recording
+            .missed
+            .into_inner()
+            .into_iter()
+            .filter(|candidate| !asked.contains(candidate))
+            .collect();
+        let fetched: Vec<(Candidate, RowRef)> = missed.iter().filter_map(found).collect();
+        asked.extend(missed);
+        if fetched.is_empty() {
+            break;
+        }
+        named.extend(fetched);
+    }
+    match outcome? {
         PriceOutcome::Priced(receipt) => Some(*receipt),
         PriceOutcome::Unpriced(_) => None,
     }
@@ -283,7 +378,7 @@ pub fn service_tier_named(name: Option<&str>) -> ServiceTier {
 }
 
 /// `data_residency` lowercased, as the uplift helpers compare it
-fn data_residency(written: Option<&str>) -> Option<DataResidency> {
+pub fn data_residency_named(written: Option<&str>) -> Option<DataResidency> {
     match written?.to_lowercase().as_str() {
         "eu" => Some(DataResidency::Eu),
         "us" => Some(DataResidency::Us),
@@ -324,6 +419,6 @@ mod tests {
         #[case] written: Option<&str>,
         #[case] expected: Option<DataResidency>,
     ) {
-        assert_eq!(data_residency(written), expected);
+        assert_eq!(data_residency_named(written), expected);
     }
 }

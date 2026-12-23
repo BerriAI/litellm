@@ -156,15 +156,45 @@ pub struct FlatRates {
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub struct Basis {
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, deserialize_with = "named::service_tier")
+    )]
     pub service_tier: ServiceTier,
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, deserialize_with = "named::data_residency")
+    )]
     pub data_residency: Option<DataResidency>,
     /// The Vertex AI location that served the call
     #[cfg_attr(feature = "serde", serde(default))]
     pub vertex_location: Option<Box<str>>,
     /// When the call was billed, for off-peak windows
     pub at: jiff::Timestamp,
+}
+
+/// The tier and residency of a call as the caller wrote them, in any case, read the way Python's uplift helpers do
+#[cfg(feature = "serde")]
+mod named {
+    use serde::{Deserialize, Deserializer};
+
+    use super::DataResidency;
+    use crate::candidates::{data_residency_named, service_tier_named};
+    use crate::price::ServiceTier;
+
+    pub(super) fn service_tier<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ServiceTier, D::Error> {
+        let written = Option::<String>::deserialize(deserializer)?;
+        Ok(service_tier_named(written.as_deref()))
+    }
+
+    pub(super) fn data_residency<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<DataResidency>, D::Error> {
+        let written = Option::<String>::deserialize(deserializer)?;
+        Ok(data_residency_named(written.as_deref()))
+    }
 }
 
 /// `data_residency`, lowercased by the caller
@@ -284,6 +314,25 @@ pub struct WebSearchUse {
 }
 
 impl PriceQuery {
+    pub fn header(&self) -> &Header {
+        match self {
+            Self::Tokens(query) | Self::Decisions(query) | Self::BatchLine(query) => &query.header,
+            Self::Image(query) => &query.header,
+            Self::Speech(query) => &query.header,
+            Self::Transcription(query) => &query.header,
+            Self::Ocr(query) => &query.header,
+            Self::Rerank(query) => &query.header,
+            Self::Search(query) => &query.header,
+            Self::VectorStoreSearch(query) => &query.header,
+            Self::AssistantTools(query) => &query.header,
+            Self::Video(query) => &query.header,
+            Self::Session(query) => &query.header,
+            Self::Guardrail(query) => &query.header,
+            Self::A2a(query) => &query.header,
+            Self::Mcp(query) => &query.header,
+        }
+    }
+
     pub fn kind(&self) -> Kind {
         match self {
             Self::Tokens(_) => Kind::Tokens,
