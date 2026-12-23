@@ -127,7 +127,7 @@ def router_embedder(
             "model": embedding_model,
             "input": list(texts),
             "metadata": _with_only_constraint_tag_routing(
-                embedding_spend_metadata(user_api_key_dict), router.tag_routing_prefix or ""
+                embedding_spend_metadata(user_api_key_dict), router.settings().tag_routing_prefix or ""
             ),
         }
         processed: Final = _EmbeddingRequest.model_validate(
