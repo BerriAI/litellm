@@ -4615,6 +4615,25 @@ class TestOpenAIPassthroughBackgroundResponseCreatorBilling:
         assert isinstance(resolving.exception(), (TimeoutError, asyncio.TimeoutError))
 
     @pytest.mark.asyncio
+    async def test_the_first_read_bills_the_creator_even_when_the_lookup_of_its_organization_hangs(
+        self, monkeypatch, local_model_cost_map
+    ):
+        rows: Final = _DispatchedSpendRows()
+        passthrough_logging: Final = _creator_billing_passthrough_logging(
+            rows, _SettlementTable(), _CreatorTable(), _ScriptedFetch(), polls=False
+        )
+        monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+        monkeypatch.setattr(proxy_server, "user_api_key_cache", _StalledKeyCache())
+        creator: Final = {**CREATOR_METADATA, "user_api_key_org_id": "org-creator"}
+        await _background_create(passthrough_logging, logging_obj=_identified_logging_obj(CREATE_CALL_ID, creator))
+
+        await asyncio.wait_for(_finished_read(passthrough_logging), timeout=10)
+        (bill,) = rows.billed()
+        _assert_billed_to_the_creator(bill, rows.spend_rows()[0], await _reader_paid_spend())
+        await asyncio.wait_for(_finished_read(passthrough_logging), timeout=10)
+        assert rows.billed() == (bill,)
+
+    @pytest.mark.asyncio
     async def test_the_creator_bill_ends_when_the_response_completed(self, local_model_cost_map):
         rows: Final = _DispatchedSpendRows()
         creators: Final = _CreatorTable()

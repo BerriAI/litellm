@@ -2,7 +2,6 @@
 Handles Authentication Errors
 """
 
-import asyncio
 import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
@@ -35,6 +34,7 @@ from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.common_utils.customer_budget_headers import customer_budget_headers
 from litellm.proxy.common_utils.openai_error_payload import openai_error_param
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.request_auth_context import with_log_destination
 from litellm.rust_bridge._rust import auth_database_unavailable_caller
 from litellm.types.services import ServiceTypes
 
@@ -54,33 +54,18 @@ else:
     Span = Any
 
 
-_ORGANIZATION_LOOKUP_TIMEOUT_SECONDS: Final = 1.0
-
-
 async def _with_org_s3_destination(identity: UserAPIKeyAuth) -> UserAPIKeyAuth:
     """A key whose team names its organization is refused before that organization's settings are loaded.
 
-    Only an organization with its own S3 destination gets them here, so every other refusal is logged as it was.
+    Only an organization with its own S3 destination gets them here, so every other refusal is logged as it was, and
+    so is one under custom auth that never loads them for an answered request either.
     """
-    from litellm.proxy.auth.user_api_key_auth import (
-        _inherit_org_identity,  # pyright: ignore[reportPrivateUsage]  # the lookup that answered requests use
-    )
-    from litellm.proxy.common_utils.callback_config_validation import usable_org_s3_entry
-    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+    from litellm.proxy.auth.user_api_key_auth import custom_auth_skips_common_checks
 
-    resolved: Final = identity.model_copy()
-    try:
-        await asyncio.wait_for(
-            _inherit_org_identity(resolved, None, prisma_client, user_api_key_cache, None, None),
-            timeout=_ORGANIZATION_LOOKUP_TIMEOUT_SECONDS,
-        )
-    except Exception as e:  # noqa: BLE001  # the caller gets the refusal, whatever this lookup raises
-        verbose_proxy_logger.warning(
-            "Logging a refused request without the settings of its organization, they failed to load: %s",
-            type(e).__name__,
-        )
+    if custom_auth_skips_common_checks():
         return identity
-    if usable_org_s3_entry(resolved.organization_metadata) is None:
+    resolved: Final = await with_log_destination(identity)
+    if resolved is None:
         return identity
     return identity.model_copy(update={"organization_metadata": resolved.organization_metadata})
 

@@ -70,6 +70,7 @@ from litellm.types.utils import CustomPricingLiteLLMParams
 if TYPE_CHECKING:
     from litellm.integrations.custom_logger import CustomLogger
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy._types import UserAPIKeyAuth
 
     DynamicCallback: TypeAlias = "str | Callable[..., object] | CustomLogger"
 
@@ -404,21 +405,16 @@ def rebuild_logging_obj(
 
 
 def _rebuild_logging_obj(create_context: BackgroundInteractionCreateContext) -> "LiteLLMLoggingObj":
-    from litellm.proxy.request_auth_context import log_destination_auth, logging_for
-
-    served: Final = log_destination_auth()
-    same_org: Final = served is not None and served.org_id == create_context.metadata.get("user_api_key_org_id")
-    with logging_for(served if same_org else None):
-        return rebuild_logging_obj(
-            model=create_context.model,
-            custom_llm_provider=create_context.custom_llm_provider,
-            call_type=create_context.call_type,
-            litellm_call_id=create_context.litellm_call_id,
-            function_id=create_context.function_id,
-            litellm_trace_id=create_context.litellm_trace_id,
-            start_time=create_context.start_time,
-            litellm_params={"metadata": dict(create_context.metadata), **create_context.custom_pricing},
-        )
+    return rebuild_logging_obj(
+        model=create_context.model,
+        custom_llm_provider=create_context.custom_llm_provider,
+        call_type=create_context.call_type,
+        litellm_call_id=create_context.litellm_call_id,
+        function_id=create_context.function_id,
+        litellm_trace_id=create_context.litellm_trace_id,
+        start_time=create_context.start_time,
+        litellm_params={"metadata": dict(create_context.metadata), **create_context.custom_pricing},
+    )
 
 
 async def _settled_elsewhere(context: BackgroundInteractionPollContext) -> bool:
@@ -788,6 +784,13 @@ async def maybe_schedule_background_interaction_cost_polling(
     return _track_poll(context, fetch_interaction)
 
 
+def _creator_org_id(logging_obj: "LiteLLMLoggingObj") -> object:
+    metadata: Final = _OBJECT_MAPPING.validate_python(
+        get_litellm_metadata_from_kwargs(kwargs=logging_obj.model_call_details)
+    )
+    return metadata.get("user_api_key_org_id")
+
+
 async def _pending(store: BackgroundSettlementStore, interaction_id: str) -> PendingBackgroundInteraction | None:
     try:
         return await store.pending(interaction_id)
@@ -822,30 +825,36 @@ async def maybe_settle_background_interaction_before_delete(
     fetch_interaction: FetchInteraction = fetch_background_interaction,
     store: BackgroundSettlementStore | None = None,
 ) -> SettlementOutcome | None:
+    from litellm.proxy.request_auth_context import logging_for, organization_log_destination
+
     entry: Final = _ACTIVE_POLLS.get(interaction_id)
     if entry is not None and not entry.context.resumed:
-        return await _settle_before_delete(entry.context, await _fetch_before_delete(entry.context, fetch_interaction))
+        with logging_for(await organization_log_destination(_creator_org_id(entry.context.logging_obj))):
+            return await _settle_before_delete(
+                entry.context, await _fetch_before_delete(entry.context, fetch_interaction)
+            )
     settlement_store: Final = store or _STORE.store
     pending: Final = await _pending(settlement_store, interaction_id)
     if pending is None:
         return None
-    context: Final = BackgroundInteractionPollContext(
-        interaction_id=interaction_id,
-        custom_llm_provider=pending.custom_llm_provider,
-        logging_obj=_rebuild_logging_obj(pending.create_context),
-        credentials=_fetch_credentials(delete_kwargs),
-        store=settlement_store,
-    )
-    try:
-        response: Final = await fetch_interaction(context)
-    except Exception:
-        verbose_logger.debug(
-            "Failing the delete of background interaction %s: this process could not fetch it with the delete's "
-            "credentials, so the poll that created it keeps the bill",
-            interaction_id,
+    with logging_for(await organization_log_destination(pending.create_context.metadata.get("user_api_key_org_id"))):
+        context: Final = BackgroundInteractionPollContext(
+            interaction_id=interaction_id,
+            custom_llm_provider=pending.custom_llm_provider,
+            logging_obj=_rebuild_logging_obj(pending.create_context),
+            credentials=_fetch_credentials(delete_kwargs),
+            store=settlement_store,
         )
-        raise
-    return await _settle_before_delete(context, response)
+        try:
+            response: Final = await fetch_interaction(context)
+        except Exception:
+            verbose_logger.debug(
+                "Failing the delete of background interaction %s: this process could not fetch it with the delete's "
+                "credentials, so the poll that created it keeps the bill",
+                interaction_id,
+            )
+            raise
+        return await _settle_before_delete(context, response)
 
 
 async def _unsettled(store: BackgroundSettlementStore) -> Sequence[PendingBackgroundInteraction]:
@@ -914,8 +923,18 @@ async def resume_unsettled_background_interactions(
     so a fetch that fails right after a late restart is retried rather than
     ending the row as unsettled.
     """
+    from litellm.proxy.request_auth_context import logging_for, organization_log_destinations
+
+    def resume(
+        row: PendingBackgroundInteraction, creator: "UserAPIKeyAuth | None"
+    ) -> "asyncio.Task[SettlementOutcome | None]":
+        with logging_for(creator):
+            return _track_poll(_resumed_context(row, store, schedule), fetch_interaction)
+
+    rows: Final = await _unsettled(store)
+    creators: Final = await organization_log_destinations(
+        tuple(row.create_context.metadata.get("user_api_key_org_id") for row in rows)
+    )
     return tuple(
-        _track_poll(_resumed_context(row, store, schedule), fetch_interaction)
-        for row in await _unsettled(store)
-        if row.interaction_id not in _ACTIVE_POLLS
+        resume(row, creator) for row, creator in zip(rows, creators) if row.interaction_id not in _ACTIVE_POLLS
     )

@@ -51,6 +51,7 @@ from litellm.constants import (
     TERMINAL_RESPONSE_STATUSES,
 )
 from litellm.proxy.hooks.responses_id_security import decrypted_response_id
+from litellm.proxy.request_auth_context import logging_for, organization_log_destination
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -192,6 +193,11 @@ def _creator_or_proxy_logging_obj(billed: BilledBackgroundResponse) -> "LiteLLML
 
 
 async def log_billed_background_response(billed: BilledBackgroundResponse) -> BilledCharge:
+    with logging_for(await organization_log_destination(billed.metadata.get("user_api_key_org_id"))):
+        return _log_billed_background_response(billed)
+
+
+def _log_billed_background_response(billed: BilledBackgroundResponse) -> BilledCharge:
     from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
     logging_obj: Final = _creator_or_proxy_logging_obj(billed)
@@ -525,7 +531,8 @@ class CheckResponsesCost:
         if job.status not in PENDING_RESPONSE_STATUSES:
             return None
         target: Final = self._poll_target(job)
-        response: Final = await self._fetch_unbilled(target)
+        with logging_for(await organization_log_destination(job.org_id)):
+            response: Final = await self._fetch_unbilled(target)
         if response.status not in TERMINAL_RESPONSE_STATUSES:
             return None
         return await self._bill_once(job, target, response)

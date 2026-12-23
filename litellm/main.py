@@ -8963,6 +8963,7 @@ async def ahealth_check(
     """
     from litellm.litellm_core_utils.cached_imports import get_litellm_logging_class
     from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers, default_health_check_mode
+    from litellm.proxy.request_auth_context import logging_for
     from litellm.types.utils import LIST_BATCHES_SUPPORTED_PROVIDERS, normalize_legacy_decisions_mode
 
     # Use cached import helper to lazy-load Logging class (only loads when function is called)
@@ -8972,16 +8973,17 @@ async def ahealth_check(
     #########################################################
     # Init request with tracking information
     #########################################################
-    litellm_logging_obj: Final = Logging(
-        model="",
-        messages=[],
-        stream=False,
-        call_type="acompletion",
-        litellm_call_id=str(uuid.uuid4()),
-        start_time=datetime.datetime.now(),
-        function_id=str(uuid.uuid4()),
-        log_raw_request_response=True,
-    )
+    with logging_for(None):
+        litellm_logging_obj: Final = Logging(
+            model="",
+            messages=[],
+            stream=False,
+            call_type="acompletion",
+            litellm_call_id=str(uuid.uuid4()),
+            start_time=datetime.datetime.now(),
+            function_id=str(uuid.uuid4()),
+            log_raw_request_response=True,
+        )
     model_params["litellm_logging_obj"] = litellm_logging_obj
     model_params = HealthCheckHelpers.update_model_params_with_health_check_tracking_information(
         model_params=model_params

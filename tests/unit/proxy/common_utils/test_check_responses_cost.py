@@ -18,6 +18,11 @@ from prisma.errors import UniqueViolationError
 from litellm_enterprise.proxy.common_utils.check_responses_cost import BilledBackgroundResponse, BilledCharge
 
 from litellm.constants import MAX_OBJECTS_PER_POLL_CYCLE
+from litellm.proxy import proxy_server
+from litellm.proxy._types import LiteLLM_OrganizationTable, UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.request_auth_context import log_destination_auth, logging_for
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
@@ -1733,6 +1738,37 @@ async def test_settling_from_the_deployment_bills_a_finished_response_once_from_
     (billed,) = billed_logger.billed
     assert billed.response.usage == fetched.usage
     assert table.statuses == {"job-settle": "completed"}
+
+
+@pytest.mark.asyncio
+async def test_settling_from_the_deployment_logs_its_fetch_for_the_organization_that_owns_the_response(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    entry: Final = {"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "owner-bucket"}}
+    owner: Final = LiteLLM_OrganizationTable(
+        organization_id="org-owner",
+        budget_id="budget",
+        models=[],
+        created_by="",
+        updated_by="",
+        metadata={"logging": [entry]},
+    )
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(AuthObject.org_with_budget("org-owner"), owner, model_type=LiteLLM_OrganizationTable)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    table: Final = _InMemoryManagedObjectTable(
+        rows=(_StoredResponse(id="job-owned", unified_object_id="resp_owned", status="queued", org_id="org-owner"),)
+    )
+
+    async def fetch(**_: object) -> ResponsesAPIResponse:
+        logged_for: Final = log_destination_auth()
+        assert logged_for is not None
+        assert (logged_for.org_id, logged_for.organization_metadata) == ("org-owner", owner.metadata)
+        return _terminal_response()
+
+    with logging_for(UserAPIKeyAuth(org_id="org-reader")), patch("litellm.aget_responses", side_effect=fetch):
+        assert await _poller_over(table, _RecordingBilledLogger()).bill_from_deployment("resp_owned") is not None
 
 
 @pytest.mark.asyncio

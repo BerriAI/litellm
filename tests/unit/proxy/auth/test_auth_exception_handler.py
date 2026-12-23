@@ -3,6 +3,7 @@ import copy
 import json
 import sys
 from collections.abc import Awaitable, Callable, Mapping
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1660,12 +1661,15 @@ class _OrgCache:
 
 
 async def _refuse(
-    monkeypatch: pytest.MonkeyPatch, identity: UserAPIKeyAuth | None, cache: _OrgCache
+    monkeypatch: pytest.MonkeyPatch,
+    identity: UserAPIKeyAuth | None,
+    cache: _OrgCache,
+    general_settings: Mapping[str, object] = MappingProxyType({}),
 ) -> tuple[ProxyException, UserAPIKeyAuth]:
     """The error a refused caller gets, and the identity its refusal is logged with."""
     hook: Final = AsyncMock(return_value=None)
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj.post_call_failure_hook", hook)
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", dict(general_settings))
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock(name="a database no test may read"))
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
     denied: Final = ProxyException(message="refused", type=ProxyErrorTypes.expired_key, param=None, code=401)
@@ -1742,3 +1746,19 @@ async def test_an_organization_lookup_never_changes_or_holds_up_a_refusal(
     refused, logged = await asyncio.wait_for(_refuse(monkeypatch, identity, _OrgCache(unusable)), timeout=30)
     assert (refused.message, refused.code, refused.type) == ("refused", "401", ProxyErrorTypes.expired_key)
     assert logged.organization_metadata is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runs_common_checks", [False, True])
+async def test_a_refusal_under_custom_auth_loads_the_organization_only_when_an_answered_request_does(
+    monkeypatch: pytest.MonkeyPatch, runs_common_checks: bool
+) -> None:
+    metadata: Final = {"logging": [_ORG_S3_ENTRY]}
+    cache: Final = _OrgCache(AsyncMock(return_value=_org(metadata)))
+    identity: Final = UserAPIKeyAuth(api_key="hashed", org_id="org-1")
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_custom_auth", AsyncMock(name="the operator's own auth"))
+    _, logged = await _refuse(
+        monkeypatch, identity, cache, general_settings={"custom_auth_run_common_checks": runs_common_checks}
+    )
+    assert (cache.reads > 0) is runs_common_checks
+    assert logged.organization_metadata == (metadata if runs_common_checks else None)

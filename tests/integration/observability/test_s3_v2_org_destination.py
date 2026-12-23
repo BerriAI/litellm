@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Final
 from urllib.parse import parse_qs, quote
 
@@ -39,6 +40,7 @@ DESTINATION_CACHE_SECONDS: Final = 3
 FAL_MODEL: Final = "tripo3d/h3.1/text-to-3d"
 FAL_JOBS: Final = "/tripo3d/h3.1/requests"
 STILL_RUNNING: Final = "still-running"
+LONGER_THAN_THE_TESTS_SECONDS: Final = "3600"
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +132,7 @@ class Rig:
     sink: BucketSink
     sts: RoleSts
     provider: Wire
+    config: Path
 
     @property
     def provider_url(self) -> str:
@@ -196,6 +199,38 @@ def _fal(request: Request) -> Reply:
     )
 
 
+def _background(request: Request) -> Reply:
+    """A provider of ``/v1/responses`` and Gemini interactions that run in the background and finish by the first read.
+
+    Each one is named by its input and says that name in its answer."""
+    asked: Final = object_value(json.loads(request.body)).get("input") if request.method == "POST" else None
+    name: Final = str(asked) if asked is not None else request.target.split("?", 1)[0].rsplit("/", 1)[1]
+    if request.method == "DELETE":
+        return Reply(body=json.dumps({"id": name, "object": "response", "deleted": True}).encode())
+    done: Final = asked is None
+    if "/interactions" in request.target:
+        steps: Final = [{"type": "content", "content": {"type": "text", "text": name}}]
+        usage: Final = {"total_input_tokens": 1000, "total_output_tokens": 500, "total_tokens": 1500}
+        interaction: Final = {"id": name, "object": "interaction", "model": "gemini-2.5-flash"}
+        finished: Final = {"status": "completed", "steps": steps, "usage": usage}
+        return Reply(body=json.dumps({**interaction, **(finished if done else {"status": "in_progress"})}).encode())
+    message: Final = {"id": f"msg_{name}", "type": "message", "status": "completed", "role": "assistant"}
+    response: Final = {
+        "id": name,
+        "object": "response",
+        "created_at": 1,
+        "background": True,
+        "model": "gpt-4o-mini",
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "status": "completed" if done else "queued",
+        "output": [{**message, "content": [{"type": "output_text", "text": name, "annotations": []}]}] if done else [],
+        "usage": {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500} if done else None,
+    }
+    return Reply(body=json.dumps(response).encode())
+
+
 @pytest.fixture(scope="module")
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
     directory: Final = tmp_path_factory.mktemp("org-s3")
@@ -207,25 +242,23 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         wire_server(_fal) as fal,
         wire_server(sink.respond) as store,
         wire_server(sts.respond) as sts_server,
-        owned_proxy(
-            shared,
-            directory,
-            {
-                "DEFAULT_S3_FLUSH_INTERVAL_SECONDS": "1",
-                "S3_TEST_PREFIX": "resolved-prefix",
-                "FAL_AI_QUEUE_API_BASE": fal.url,
-                "FAL_AI_API_KEY": "synthetic-fal-key",
-            },
-            config=s3_config(
-                directory,
-                store.url,
-                {"s3_aws_sts_endpoint": sts_server.url},
-                {"cold_storage_custom_logger": "s3_v2"},
-                {"user_api_key_cache_ttl": DESTINATION_CACHE_SECONDS},
-            ),
-        ) as proxy,
     ):
-        yield Rig(proxy=proxy, sink=sink, sts=sts, provider=provider)
+        config: Final = s3_config(
+            directory,
+            store.url,
+            {"s3_aws_sts_endpoint": sts_server.url},
+            {"cold_storage_custom_logger": "s3_v2"},
+            {"user_api_key_cache_ttl": DESTINATION_CACHE_SECONDS},
+        )
+        environment: Final = {
+            "DEFAULT_S3_FLUSH_INTERVAL_SECONDS": "1",
+            "S3_TEST_PREFIX": "resolved-prefix",
+            "FAL_AI_QUEUE_API_BASE": fal.url,
+            "FAL_AI_API_KEY": "synthetic-fal-key",
+            "BACKGROUND_INTERACTION_COST_POLL_INITIAL_INTERVAL_SECONDS": LONGER_THAN_THE_TESTS_SECONDS,
+        }
+        with owned_proxy(shared, directory, environment, config=config) as proxy:
+            yield Rig(proxy=proxy, sink=sink, sts=sts, provider=provider, config=config)
 
 
 def _s3_entry(bucket: str, callback_type: str = "success_and_failure", **callback_vars: str) -> dict[str, JsonValue]:
@@ -830,6 +863,148 @@ def test_the_bill_of_a_background_job_logs_to_the_bucket_of_its_submitters_organ
             bill = bill_of(call)
             assert bill > 0
             assert sorted(logs_of(call)) == [(bucket, 0), (bucket, pytest.approx(bill))]
+
+
+def _buckets_by_key(rig: Rig, marker: str, awaited: frozenset[str]) -> Mapping[str, frozenset[str]]:
+    """Where the logs with ``marker`` are, by the hashed key each one names, once every ``awaited`` key has one."""
+
+    def found() -> Mapping[str, frozenset[str]]:
+        named: Final = tuple(
+            (str(object_value(log.payload["metadata"]).get("user_api_key_hash")), log.path.split("/", 1)[0])
+            for log in rig.sink.logs_of(marker)
+        )
+        return {owner: frozenset(bucket for key, bucket in named if key == owner) for owner, _ in named}
+
+    return eventually(found, lambda buckets: awaited <= buckets.keys(), seconds=60)
+
+
+def _hashed(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def _bill(rig: Rig, marker: str) -> StoredLog:
+    (bill,) = eventually(
+        lambda: tuple(log for log in rig.sink.logs_of(marker) if log.payload["response_cost"]), bool, seconds=60
+    )
+    return bill
+
+
+@pytest.mark.parametrize("settled_by", ("GET", "DELETE"))
+def test_the_bill_of_a_background_response_logs_to_the_bucket_of_its_creators_organization(
+    rig: Rig, settled_by: str
+) -> None:
+    with rig.proxy.scenario() as scenario, wire_server(_background) as provider:
+        model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic-provider-key")
+        user: Final = scenario.user(user_role="proxy_admin")
+        owner, other = (
+            scenario.organization(models=[model], metadata={"logging": [_s3_entry(bucket)]})
+            for bucket in ("org-owner-bucket", "org-other-bucket")
+        )
+        reader: Final = scenario.key(organization_id=other, user_id=user)
+        read: Final = {_hashed(reader): {"org-other-bucket"}} if settled_by == "GET" else {}
+        for bucket, creator in (
+            ("org-owner-bucket", scenario.key(organization_id=owner, user_id=user)),
+            (BUCKET, scenario.key(user_id=user)),
+        ):
+            marker: Final = _marker()  # rebind-ok: one response per loop pass
+            created: Final = rig.proxy.request(  # rebind-ok: one response per loop pass
+                "POST", "/v1/responses", {"model": model, "input": marker, "background": True}, key=creator
+            )
+            assert created.status_code == 200, created.text
+            settled: Final = rig.proxy.request(  # rebind-ok: one response per loop pass
+                settled_by, f"/v1/responses/{created.json()['id']}", key=reader
+            )
+            assert settled.status_code == 200, settled.text
+            bill: Final = _bill(rig, marker)  # rebind-ok: one response per loop pass
+            assert object_value(bill.payload["metadata"])["user_api_key_hash"] == _hashed(creator)
+            landed: Final = _buckets_by_key(rig, marker, frozenset(read))  # rebind-ok: one response per loop pass
+            assert landed == {**{key: {bucket} for key in landed}, **read}
+
+
+def test_a_background_interaction_settled_after_a_restart_logs_to_the_bucket_of_its_creators_organization(
+    rig: Rig, tmp_path: Path
+) -> None:
+    with rig.proxy.scenario() as scenario, wire_server(_background) as provider:
+        gemini: Final[dict[str, JsonValue]] = {"api_base": provider.url, "api_key": "synthetic-provider-key"}
+        model: Final = scenario.model(model="gemini/gemini-2.5-flash", **gemini)
+        org: Final = scenario.organization(models=[model], metadata={"logging": [_s3_entry("org-owner-bucket")]})
+        created: Final = {
+            bucket: (key, _marker())
+            for bucket, key in (
+                ("org-owner-bucket", scenario.key(organization_id=org, models=[model])),
+                (BUCKET, scenario.key(models=[model])),
+            )
+        }
+        for key, marker in created.values():
+            answer: Final = rig.proxy.request(  # rebind-ok: one interaction per loop pass
+                "POST", "/v1beta/interactions", {"model": model, "input": marker, "background": True}, key=key
+            )
+            assert (answer.status_code, answer.json()["status"]) == (200, "in_progress"), answer.text
+        restarted: Final = {
+            "DATABASE_URL": str(rig.proxy.database_url),
+            "DEFAULT_S3_FLUSH_INTERVAL_SECONDS": "1",
+            "BACKGROUND_INTERACTION_COST_POLL_INITIAL_INTERVAL_SECONDS": "1",
+            "GEMINI_API_BASE": provider.url,
+            "GEMINI_API_KEY": "synthetic-provider-key",
+        }
+        with owned_proxy(rig.proxy, tmp_path, restarted, config=rig.config):
+            for bucket, (key, marker) in created.items():
+                bill: Final = _bill(rig, marker)  # rebind-ok: one interaction per loop pass
+                assert object_value(bill.payload["metadata"])["user_api_key_hash"] == _hashed(key)
+                assert bill.path.split("/", 1)[0] == bucket
+
+
+def test_a_replayed_log_goes_to_the_bucket_of_the_organization_it_names(rig: Rig) -> None:
+    marker: Final = _marker()
+    with rig.proxy.scenario() as scenario:
+        owner, other = (
+            scenario.organization(metadata={"logging": [_s3_entry(bucket)]})
+            for bucket in ("org-owner-bucket", "org-other-bucket")
+        )
+        admin: Final = scenario.key(organization_id=other, user_id=scenario.user(user_role="proxy_admin"))
+        owners: Final[Mapping[str, dict[str, JsonValue]]] = {
+            "org-owner-bucket": {"user_api_key_org_id": owner},
+            "org-other-bucket": {"user_api_key_org_id": other},
+            BUCKET: {"user_api_key_org_id": None},
+        }
+        payloads: Final[tuple[dict[str, JsonValue], ...]] = tuple(
+            {
+                "id": f"{marker}-{bucket}",
+                "model": "gpt-realtime",
+                "call_type": "_arealtime",
+                "startTime": time.time(),
+                "endTime": time.time(),
+                "response_cost": 0.01,
+                "metadata": {"user_api_key_hash": "a-key-of-the-owner", **metadata},
+            }
+            for bucket, metadata in owners.items()
+        )
+        replayed: Final = rig.proxy.request(
+            "POST",
+            "/v1/rust_control_plane/logs",
+            {"records": [{"status": "success", "standard_logging_payload": payload} for payload in payloads]},
+            key=admin,
+        )
+        assert (replayed.status_code, replayed.json().get("processed")) == (200, len(owners)), replayed.text
+        for bucket in owners:
+            _ = rig.lands_only_in(bucket, f"{marker}-{bucket}")
+
+
+def test_a_health_check_logs_to_the_proxy_wide_bucket_whoever_asks_for_it(rig: Rig) -> None:
+    probed: Final = f"openai/{_marker()}"
+    with rig.proxy.scenario() as scenario:
+        org: Final = scenario.organization(metadata={"logging": [_s3_entry("org-bucket")]})
+        admin: Final = scenario.key(organization_id=org, user_id=scenario.user(user_role="proxy_admin"))
+        params: Final[dict[str, JsonValue]] = {
+            "model": probed,
+            "api_base": rig.provider_url + "/v1",
+            "api_key": "synthetic-provider-key",
+        }
+        answer: Final = rig.proxy.request(
+            "POST", "/health/test_connection", {"litellm_params": params, "mode": "chat"}, key=admin
+        )
+        assert (answer.status_code, answer.json().get("status")) == (200, "success"), answer.text
+        _ = rig.lands_only_in(BUCKET, probed.removeprefix("openai/"))
 
 
 def _advised(rig: Rig, executor: str, advisor: str, key: str, text: str, **extra: JsonValue) -> int:
