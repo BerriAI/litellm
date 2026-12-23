@@ -100,6 +100,10 @@ def test_an_unusable_url_has_no_key(url: str | None) -> None:
         ({"self_hosted": True}, "needs a URL"),
         ({"transport": "sse"}, "uses sse"),
         ({"localhost_only": True}, "on localhost"),
+        ({"auth_type": "oauth2"}, None),
+        ({"auth_type": "none"}, None),
+        ({"auth_type": "bearer_token"}, "needs an API key or token"),
+        ({"auth_type": "api_key"}, "needs an API key or token"),
     ],
 )
 def test_only_a_vendor_hosted_http_server_is_added_by_name(changes: dict[str, object], reason: str | None) -> None:
