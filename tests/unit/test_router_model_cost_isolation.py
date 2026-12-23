@@ -34,8 +34,7 @@ import time_machine
 import litellm
 from litellm import Router
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES
-from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap, model_cost_inputs
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -51,6 +50,7 @@ from litellm.types.router import (
     ModelInfo,
 )
 from litellm.utils import (
+    get_model_cost_key,
     reapply_runtime_model_cost_registrations,
 )
 
@@ -1028,6 +1028,56 @@ async def test_openrouter_wildcard_listing_info_keeps_the_operator_limit(openrou
     assert listing_info == DeploymentModelListingInfo(cost_map_keys=(), max_input_tokens=4096, max_output_tokens=50)
 
 
+def _priced_deployment(model_id: str, provider: str | None) -> dict[str, object]:
+    return {
+        "model_name": "lit-priced-group",
+        "litellm_params": {"model": "openai/lit-priced-backend", "api_key": "fake-key"},
+        "model_info": {"id": model_id, "input_cost_per_token": 1e-6}
+        | ({} if provider is None else {"litellm_provider": provider}),
+    }
+
+
+def test_a_model_list_build_keeps_the_name_index_through_its_deployments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    removed, *_ = litellm.model_cost
+    register_model: Final = litellm.register_model
+    found_after_a_deployment_registers: Final[dict[str, str | None]] = {}
+
+    def swap_a_key_in_by_hand_after_the_first_deployment_registers(
+        model_cost: Mapping[str, object], **kwargs: object
+    ) -> object:
+        if "lit-build-first" in litellm.model_cost and removed in litellm.model_cost:
+            assert get_model_cost_key(removed.upper()) == removed
+            del litellm.model_cost[removed]
+            *_, last = litellm.model_cost
+            last_row: Final = litellm.model_cost.pop(last)
+            litellm.model_cost["Lit-Swapped-During-The-Build"] = {"litellm_provider": "openai", "mode": "chat"}
+            litellm.model_cost[last] = last_row
+        registered: Final = register_model(model_cost=model_cost, **kwargs)
+        found: Final = get_model_cost_key("lit-swapped-during-the-build")
+        found_after_a_deployment_registers.update({key: found for key in model_cost if key.startswith("lit-build-")})
+        return registered
+
+    monkeypatch.setattr(litellm, "register_model", swap_a_key_in_by_hand_after_the_first_deployment_registers)
+
+    Router(model_list=[_priced_deployment("lit-build-first", None), _priced_deployment("lit-build-second", None)])
+
+    assert get_model_cost_key("LIT-BUILD-SECOND") == "lit-build-second"
+    assert found_after_a_deployment_registers == {"lit-build-first": None, "lit-build-second": None}
+    register_model({"lit-registered-after-the-build": {"litellm_provider": "openai", "mode": "chat"}})
+    assert get_model_cost_key("lit-swapped-during-the-build") == "Lit-Swapped-During-The-Build"
+
+
+def test_a_deployment_that_drops_its_provider_on_a_model_list_replace_leaves_that_providers_keys() -> None:
+    registered_first: Final = _priced_deployment("lit-provider-kept", "azure")
+    router: Final = Router(model_list=[registered_first, _priced_deployment("lit-provider-dropped", "azure")])
+    assert "lit-provider-dropped" in model_cost_inputs.keys_in(litellm.model_cost, "azure")
+
+    router.set_model_list([registered_first, _priced_deployment("lit-provider-dropped", None)])
+
+    assert "lit-provider-dropped" not in model_cost_inputs.keys_in(litellm.model_cost, "azure")
+
+
 def test_should_not_pollute_shared_key_with_zero_cost_pricing():
     """
     When deployment A has input_cost_per_token=0 and deployment B has no
@@ -1263,7 +1313,7 @@ def test_a_sibling_box_questions_flag_reaches_the_shared_key_only_as_true(
     backend_model: Final = "perplexity/box-isolation-check"
     catalog_row: Final = {
         "litellm_provider": "perplexity",
-        "mode": "evaluation",
+        "mode": "decisions",
         **({} if catalog_flag is None else {"supports_box_questions": catalog_flag}),
     }
     model_keys: Final = {
@@ -3311,7 +3361,7 @@ def test_router_completion_uses_backend_ultrafast_long_context_rates() -> None:
 
 
 @pytest.mark.parametrize("ptu_enabled", (True, False))
-def test_ptu_service_tier_pricing_is_disabled_only_when_attribution_is_enabled(
+def test_ptu_service_tier_traffic_is_billed_per_token_only_when_attribution_is_off(
     monkeypatch: pytest.MonkeyPatch, ptu_enabled: bool
 ) -> None:
     model_id: Final = f"ptu-tier-deployment-{ptu_enabled}"
@@ -3336,15 +3386,6 @@ def test_ptu_service_tier_pricing_is_disabled_only_when_attribution_is_enabled(
                 }
             ]
         )
-        registered: Final = litellm.model_cost[model_id]
-        tier_fields: Final = tuple(
-            field for field in _TIER_BACKEND_ENTRY if field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES)
-        )
-        if ptu_enabled:
-            assert all(field not in registered for field in tier_fields)
-        else:
-            assert all(field in registered for field in tier_fields)
-
         response: Final = router.completion(
             model=f"ptu-tier-model-{ptu_enabled}",
             messages=[{"role": "user", "content": "ptu service tier pricing"}],
@@ -4340,7 +4381,10 @@ def test_a_custom_priced_chat_pin_request_leaves_its_unpinned_sibling_on_respons
     assert (chat_route.call_count, responses_route.call_count) == (1, 1)
 
 
-def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("provider", ["openai", "azure_ai"])
+def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
     """A deployment that names its provider twice, in ``custom_llm_provider`` and in the model, registers
     under its own key, so its ``max_input_tokens`` override stays off the row its siblings read."""
     _register_routing_test_row(monkeypatch, "responses")
@@ -4351,8 +4395,8 @@ def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monke
             {
                 "model_name": "small-window",
                 "litellm_params": {
-                    "model": "openai/routing-test-model",
-                    "custom_llm_provider": "openai",
+                    "model": f"{provider}/routing-test-model",
+                    "custom_llm_provider": provider,
                     "api_key": "sk-test",
                 },
                 "model_info": {"id": "small-window-id", "max_input_tokens": 10},
@@ -4361,6 +4405,53 @@ def test_a_prefixed_deployment_override_leaves_the_shared_row_limits_alone(monke
     )
 
     assert litellm.model_cost["routing-test-model"] == shared_before
+
+
+def test_a_served_id_deployments_window_stays_off_the_wildcard_request_for_that_id() -> None:
+    """An OpenAI-compatible server's own ``openai/`` id is what ``openai/*`` lists and routes, so a separate
+    deployment of that id capping its window keeps the cap to itself."""
+    catalog_window: Final = 1000
+    litellm.register_model(
+        {
+            "routing-test-model": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "max_input_tokens": catalog_window,
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+            }
+        }
+    )
+    served_id: Final = "openai/openai/routing-test-model"
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "<API_KEY>"},
+                "model_info": {"id": "wildcard-id"},
+            },
+            {
+                "model_name": "small-window",
+                "litellm_params": {"model": served_id, "api_key": "<API_KEY>"},
+                "model_info": {"id": "small-window-id", "max_input_tokens": 10},
+            },
+        ]
+    )
+
+    assert litellm.get_model_info(served_id)["max_input_tokens"] == catalog_window
+    assert (
+        router.get_router_model_info(id="wildcard-id", deployment=None, received_model_name=served_id)[
+            "max_input_tokens"
+        ]
+        == catalog_window
+    )
+    assert (
+        router.get_router_model_info(id="small-window-id", deployment=None, received_model_name="small-window")[
+            "max_input_tokens"
+        ]
+        == 10
+    )
 
 
 @pytest.mark.parametrize("pins", [("chat", "responses"), ("responses", "chat")], ids=["chat first", "responses first"])
@@ -4948,45 +5039,63 @@ def _ptu_router(model_info=None, litellm_params=None, ptu_enabled=True):
         )
 
 
-def test_a_config_ptu_deployment_bills_nothing_per_token():
-    """Reserved capacity is already billed by the hour, so charging its traffic bills the
-    same tokens twice. Left unset the rate falls back to the public cost map, which makes
-    the double charge the default rather than an opt-in."""
-    router = _ptu_router(litellm_params={"input_cost_per_token": 5e-06, "output_cost_per_token": 1.5e-05})
-    entry = router.model_list[0]
+@pytest.mark.parametrize(
+    ("ptu_enabled", "response_headers", "expected_cost"),
+    [
+        (True, {}, 0.0),
+        (True, {"x-ms-is-spilled-over": "true"}, 1000 * 5e-06),
+        (False, {}, 1000 * 5e-06),
+    ],
+    ids=["reserved-capacity-covers-it", "spillover-bills-per-token", "attribution-off-bills-per-token"],
+)
+def test_a_timed_out_request_on_a_priced_ptu_deployment_bills_its_prompt_only_outside_its_reservation(
+    monkeypatch, ptu_enabled, response_headers, expected_cost
+):
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "True" if ptu_enabled else "")
+    router = _ptu_router(litellm_params={"input_cost_per_token": 5e-06}, ptu_enabled=ptu_enabled)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
 
-    assert entry["litellm_params"]["input_cost_per_token"] == 0.0
-    assert entry["litellm_params"]["output_cost_per_token"] == 0.0
-    assert entry["model_info"]["input_cost_per_token"] == 0.0
-    assert litellm.model_cost[entry["model_info"]["id"]]["input_cost_per_token"] == 0.0
+    cost = _estimated_input_cost(
+        {
+            "model": "gpt-4o-ptu",
+            "call_type": "acompletion",
+            "litellm_params": {"metadata": {"model_group": "gpt-4o-ptu"}},
+        },
+        1000,
+        deployment_id=_PTU_MODEL_INFO["id"],
+        base_model=None,
+        response_headers=response_headers,
+    )
+
+    assert cost == pytest.approx(expected_cost)
 
 
 @pytest.mark.parametrize(
-    "backend",
-    ["anthropic/claude-sonnet-4-5-20250929", "azure/gpt-4o", "gemini/gemini-2.5-flash"],
+    ("ptu_enabled", "expected_cost"),
+    [(True, 0.0), (False, 1000 * 5e-06 + 100 * 1.5e-05)],
+    ids=["reserved-capacity-covers-it", "attribution-off-bills-per-token"],
 )
-def test_a_config_ptu_deployment_imports_no_cache_rate_from_its_backend(backend):
-    """The cache back-fill runs whenever input_cost_per_token is set, and 0.0 is set, so a
-    partially zeroed deployment would silently inherit the backend model's real cache rates.
-    Every backend here publishes non-zero ones, which is what makes the assertion mean
-    something."""
-    cache_fields = (
-        "cache_creation_input_token_cost",
-        "cache_creation_input_token_cost_above_1hr",
-        "cache_creation_input_token_cost_above_200k_tokens",
-        "cache_read_input_token_cost",
-        "cache_read_input_token_cost_above_200k_tokens",
-    )
-    builtin = litellm.get_model_info(model=backend)
-    assert any(builtin.get(field) for field in cache_fields), "backend publishes no cache pricing to leak"
+def test_a_config_ptu_deployment_bills_nothing_per_token(ptu_enabled, expected_cost):
+    """Reserved capacity is already billed by the hour, so charging its traffic bills the
+    same tokens twice. The deployment keeps the prices its operator wrote."""
+    params = {"input_cost_per_token": 5e-06, "output_cost_per_token": 1.5e-05}
+    with patch.dict(os.environ, {"LITELLM_ENABLE_PTU_COST_ATTRIBUTION": "True" if ptu_enabled else ""}, clear=False):
+        router = _ptu_router(litellm_params=params, ptu_enabled=ptu_enabled)
+        response = router.completion(
+            model="gpt-4o-ptu",
+            messages=[{"role": "user", "content": "ptu whole cost"}],
+            metadata={"user_api_key_team_id": _PTU_MODEL_INFO["team_id"]},
+            mock_response=litellm.ModelResponse(
+                model="gpt-4o", usage=litellm.Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100)
+            ),
+        )
 
-    router = _ptu_router(litellm_params={"model": backend})
-    priced = litellm.model_cost[router.model_list[0]["model_info"]["id"]]
+    assert response._hidden_params["response_cost"] == pytest.approx(expected_cost)
+    assert router.model_list[0]["litellm_params"]["input_cost_per_token"] == 5e-06
+    assert litellm.model_cost[router.model_list[0]["model_info"]["id"]]["input_cost_per_token"] == 5e-06
 
-    assert [field for field in cache_fields if priced.get(field)] == []
 
-
-def test_zeroing_a_ptu_deployment_leaves_its_backend_model_priced():
+def test_a_ptu_deployment_leaves_its_backend_model_priced():
     """A sibling deployment on the same backend must keep billing normally."""
     backend = "anthropic/claude-sonnet-4-5-20250929"
     builtin = litellm.get_model_info(model=backend)["input_cost_per_token"]
@@ -4998,32 +5107,13 @@ def test_zeroing_a_ptu_deployment_leaves_its_backend_model_priced():
 
 
 def test_the_registered_id_is_the_one_the_operator_declared():
-    """Registration must key the deployment by the declared id, not by a hash of params that
-    zeroing has just rewritten. The id keys cooldowns, budgets and every spend row already
-    written, so minting one here would move all of them.
-
-    A derived id is no longer reachable for a reservation: zeroing requires PTU terms and
-    PTU terms now require a declared id, so the two never combine."""
+    """The id keys cooldowns, budgets, and every spend row already written, so turning
+    attribution on must not mint a new one."""
     params = {"input_cost_per_token": 5e-06}
     priced = _ptu_router(litellm_params=params, ptu_enabled=False).model_list[0]["model_info"]["id"]
-    zeroed = _ptu_router(litellm_params=params).model_list[0]["model_info"]["id"]
+    attributed = _ptu_router(litellm_params=params).model_list[0]["model_info"]["id"]
 
-    assert priced == zeroed == "ptu-alpha-eastus"
-
-
-def test_a_database_backed_deployment_is_left_alone():
-    """The write endpoints already zero those, and they answer 400 rather than silently
-    rewriting a rate the caller sent."""
-    entry = _ptu_router(model_info={**_PTU_MODEL_INFO, "db_model": True}).model_list[0]
-
-    assert entry["litellm_params"].get("input_cost_per_token") is None
-
-
-def test_nothing_is_zeroed_while_the_feature_is_off():
-    """No flat cost accrues with the flag off, so zeroing would serve the traffic free."""
-    entry = _ptu_router(litellm_params={"input_cost_per_token": 5e-06}, ptu_enabled=False).model_list[0]
-
-    assert entry["litellm_params"]["input_cost_per_token"] == 5e-06
+    assert priced == attributed == "ptu-alpha-eastus"
 
 
 @pytest.mark.parametrize("dropped", ["team_id", "ptu_effective_from"], ids=["no team_id", "no ptu_effective_from"])
@@ -5100,7 +5190,6 @@ def test_a_complete_reservation_still_registers():
     entry = _ptu_router().model_list[0]
 
     assert entry["model_name"] == "gpt-4o-ptu"
-    assert entry["litellm_params"]["input_cost_per_token"] == 0.0
 
 
 def test_nested_custom_model_info_does_not_pollute_shared_backend():
@@ -6138,3 +6227,69 @@ def test_a_routers_cached_deployment_price_follows_a_scheduled_switch_of_its_bac
         after = shown()
 
     assert (before, after) == ((1.0, 1.0), (2.0, 2.0))
+
+
+def test_an_earlier_timed_out_attempt_on_a_ptu_deployment_is_not_billed_from_the_final_attempts_spillover(monkeypatch):
+    from litellm.proxy.utils import _billed_earlier_attempts
+
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "True")
+    router = _ptu_router(litellm_params={"input_cost_per_token": 5e-06})
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    deployment_id = _PTU_MODEL_INFO["id"]
+
+    attempts = _billed_earlier_attempts(
+        model_call_details={
+            "model": "gpt-4o-ptu",
+            "call_type": "acompletion",
+            "response_headers": {"x-ms-is-spilled-over": "true"},
+        },
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 1,
+                "previous_models": (
+                    {"deployment_id": deployment_id, "exception_type": "Timeout", "attempted_retries": 0},
+                    {"deployment_id": deployment_id, "exception_type": "Timeout", "attempted_retries": 1},
+                ),
+            }
+        },
+        estimated_usage=litellm.Usage(prompt_tokens=1000, completion_tokens=0, total_tokens=1000),
+        base_model=None,
+        deployment_id=deployment_id,
+    )
+
+    assert [attempt.attempted_retries for attempt in attempts] == [0]
+    assert attempts[0].response_cost == 0.0
+
+
+@pytest.mark.parametrize("price_source", ("litellm_params", "model_info"))
+def test_a_price_removed_from_a_deployment_is_not_billed_after_the_update(price_source: str) -> None:
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, Usage
+
+    model: Final = "openai/a-model-with-no-cost-map-row"
+    deployment_id: Final = f"removed-price-deployment-{price_source}"
+
+    def deployment(**prices: float) -> Deployment:
+        return Deployment(
+            model_name="removed-price",
+            litellm_params=LiteLLM_Params(model=model, **(prices if price_source == "litellm_params" else {})),
+            model_info=ModelInfo(id=deployment_id, **(prices if price_source == "model_info" else {})),
+        )
+
+    def billed() -> float:
+        return completion_cost(
+            model=model,
+            completion_response=ModelResponse(
+                model=model, usage=Usage(prompt_tokens=100, completion_tokens=3, total_tokens=103)
+            ),
+            custom_llm_provider="openai",
+            custom_pricing=True,
+            router_model_id=deployment_id,
+        )
+
+    router: Final = Router(model_list=[deployment(output_cost_per_token=0.02).to_json(exclude_none=True)])
+    with_the_output_price: Final = billed()
+    router.upsert_deployment(deployment(input_cost_per_token=0.01))
+
+    assert with_the_output_price == pytest.approx(3 * 0.02)
+    assert billed() == pytest.approx(100 * 0.01), "the removed output price is still billed"

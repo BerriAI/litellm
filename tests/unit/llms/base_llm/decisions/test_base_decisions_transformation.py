@@ -64,7 +64,7 @@ def test_decision_input_limits_use_only_positive_catalog_limits(
     monkeypatch.setitem(
         litellm.model_cost,
         "bespoke/test-input-limit",
-        {"litellm_provider": "bespoke", "mode": "evaluation", "max_input_tokens": declared},
+        {"litellm_provider": "bespoke", "mode": "decisions", "max_input_tokens": declared},
     )
 
     limits: Final = BaseDecisionsConfig().get_input_limits("test-input-limit", "bespoke", {})

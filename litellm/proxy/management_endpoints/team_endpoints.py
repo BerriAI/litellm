@@ -14,6 +14,7 @@ import copy
 import itertools
 import json
 import math
+import re
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -113,6 +114,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     await_inflight_team_membership_load,
     cache_team_object,
     can_org_access_model,
+    check_model_access_helper,
     delete_cache_key_objects,
     delete_cache_team_object,
     evict_budget_windows_absent_marker,
@@ -483,7 +485,9 @@ class _BudgetIdRow(Protocol):
 
 
 class _BudgetWriteCall(Protocol):
-    async def __call__(self, budget_obj: BudgetNewRequest, user_api_key_dict: UserAPIKeyAuth) -> _BudgetIdRow: ...
+    async def __call__(
+        self, budget_obj: BudgetNewRequest, user_api_key_dict: UserAPIKeyAuth
+    ) -> _BudgetIdRow | None: ...
 
 
 def _as_budget_write(fn: "_BudgetWriteCall") -> "_BudgetWriteCall":
@@ -922,21 +926,24 @@ class TeamMemberBudgetHandler:
             team_table.metadata = {}
 
         team_member_budget_id: Final = team_table.metadata.get("team_member_budget_id")
-        if team_member_budget_id is not None and isinstance(team_member_budget_id, str):
-            budget_request: Final = TeamMemberBudgetHandler._member_budget_patch(
-                team_member_budget_id,
-                explicitly_set_fields,
-                max_budget=team_member_budget,
-                rollover_max_budget=team_member_rollover_max_budget,
-                rpm_limit=team_member_rpm_limit,
-                tpm_limit=team_member_tpm_limit,
-                budget_duration=team_member_budget_duration,
-                model_max_budget=team_member_model_max_budget,
-            )
-            budget_row: Final = await _as_budget_write(update_budget)(
-                budget_obj=budget_request,
+        budget_row: Final = (
+            await _as_budget_write(update_budget)(
+                budget_obj=TeamMemberBudgetHandler._member_budget_patch(
+                    team_member_budget_id,
+                    explicitly_set_fields,
+                    max_budget=team_member_budget,
+                    rollover_max_budget=team_member_rollover_max_budget,
+                    rpm_limit=team_member_rpm_limit,
+                    tpm_limit=team_member_tpm_limit,
+                    budget_duration=team_member_budget_duration,
+                    model_max_budget=team_member_model_max_budget,
+                ),
                 user_api_key_dict=user_api_key_dict,
             )
+            if isinstance(team_member_budget_id, str)
+            else None
+        )
+        if budget_row is not None and isinstance(team_member_budget_id, str):
             await TeamMemberBudgetHandler._evict_default_budget_cache(
                 budget_id=team_member_budget_id,
                 user_api_key_cache=user_api_key_cache,
@@ -1374,6 +1381,7 @@ async def _check_org_team_limits(
     org_table: LiteLLM_OrganizationTable,
     data: NewTeamRequest | UpdateTeamRequest,
     prisma_client: PrismaClient,
+    llm_router: Router | None = None,
 ) -> None:
     """
     Check organization team limits including:
@@ -1403,7 +1411,19 @@ async def _check_org_team_limits(
             pass
         else:
             for m in data.models:
-                if m not in org_table.models:
+                if isinstance(m, str) and m in org_table.models:
+                    continue
+                is_allowed = False
+                if isinstance(m, str) and "*" not in m:
+                    try:
+                        is_allowed = check_model_access_helper(
+                            model=m,
+                            llm_router=llm_router,
+                            models=org_table.models,
+                        )
+                    except re.error:
+                        is_allowed = False
+                if not is_allowed:
                     raise HTTPException(
                         status_code=400,
                         detail={
@@ -1456,10 +1476,10 @@ async def _check_org_team_limits(
         where={"organization_id": org_table.organization_id},
     )
 
-    # Convert teams to LiteLLM_TeamTable objects
-    team_objs: Final[list[LiteLLM_TeamTable]] = []
-    for team in teams:
-        team_objs.append(LiteLLM_TeamTable.model_validate(team.model_dump()))
+    updated_team_id: Final = data.team_id if isinstance(data, UpdateTeamRequest) else None
+    team_objs: Final = [
+        LiteLLM_TeamTable.model_validate(team.model_dump()) for team in teams if team.team_id != updated_team_id
+    ]
 
     check_org_team_model_specific_limits(
         teams=team_objs,
@@ -2084,6 +2104,7 @@ async def new_team(
                 org_table=org_table,
                 data=data,
                 prisma_client=prisma_client,
+                llm_router=llm_router,
             )
 
         if (
@@ -2677,7 +2698,7 @@ async def update_team(
     - team_id: str - The team id of the user. Required param.
     - team_alias: Optional[str] - User defined team alias
     - team_member_permissions: Optional[List[str]] - A list of routes that non-admin team members can access. example: ["/key/generate", "/key/update", "/key/delete"]
-    - metadata: Optional[dict] - Metadata for team, store information for team. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+    - metadata: Optional[dict] - Metadata for team, store information for team. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
     - tpm_limit: Optional[int] - The TPM (Tokens Per Minute) limit for this team - all keys with this team_id will have at max this TPM limit
     - rpm_limit: Optional[int] - The RPM (Requests Per Minute) limit for this team - all keys associated with this team_id will have at max this RPM limit
     - tpd_limit: Optional[int] - The TPD (Tokens Per Day) limit for this team. Batch submissions are charged against it instead of tpm_limit/rpm_limit
@@ -3015,6 +3036,7 @@ async def update_team(
                     org_table=org_table,
                     data=data,
                     prisma_client=prisma_client,
+                    llm_router=llm_router,
                 )
 
         # A team admin grows its own team's spend ceiling only when granted raise_max_budget, and then
@@ -3249,6 +3271,11 @@ async def update_team(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
+        if existing_team.team_alias and existing_team.team_alias != team_row.team_alias:
+            await evict_and_broadcast(
+                cache_keys=(AuthObject.team_alias(existing_team.team_alias).key,),
+                user_api_key_cache=user_api_key_cache,
+            )
 
         if is_audit_logging_enabled():
             await _create_team_update_audit_log(
@@ -4086,7 +4113,7 @@ async def team_member_add(
     curl -X POST 'http://0.0.0.0:4000/team/member_add' \
     -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
     -H 'Content-Type: application/json' \
-    -d '{"team_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849", "member": {"role": "user", "user_id": "krrish247652@berri.ai"}}'
+    -d '{"team_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849", "member": {"role": "user", "user_id": "alice@example.com"}}'
 
     ```
     """
@@ -4279,7 +4306,7 @@ async def team_member_delete(
 
     -d '{
         "team_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849",
-        "user_id": "krrish247652@berri.ai"
+        "user_id": "alice@example.com"
     }'
     ```
     """
@@ -6813,11 +6840,15 @@ async def list_team_v2(
             {"team_id": "asc"},
         )
         if nullable_sort
+        else {"team_id": sort_direction}
+        if sort_by == "team_id"
         else ({sort_by: sort_direction}, {"team_id": "asc"})
-        if sort_by in ("spend", "updated_at")
+        if sort_by in ("spend", "updated_at") or (where_conditions and sort_by in valid_sort_columns)
         else {sort_by: sort_direction}
         if sort_by in valid_sort_columns
-        else None
+        else ({"created_at": "desc"}, {"team_id": "asc"})
+        if where_conditions
+        else {"created_at": "desc"}
     )
     computed_sort: Final = not use_deleted_table and sort_by in COMPUTED_TEAM_SORTS
     sorted_ids: Final = (
@@ -6843,7 +6874,7 @@ async def list_team_v2(
             where=where_conditions,
             skip=skip,
             take=page_size,
-            order=order_by if order_by else {"created_at": "desc"},  # Default sort
+            order=order_by,
         )
         # Get total count for pagination
         total_count = await _deleted_team_db(prisma_client).count(where=where_conditions)
@@ -6853,7 +6884,7 @@ async def list_team_v2(
             where={"AND": (where_conditions, {"team_id": {"in": sorted_ids}})} if computed_sort else where_conditions,
             skip=0 if computed_sort else skip,
             take=page_size,
-            order=order_by if order_by else {"created_at": "desc"},
+            order=order_by,
             include=_INCLUDE_MODEL_TABLE,
         )
         # Get total count for pagination
@@ -7165,7 +7196,7 @@ async def ui_view_teams(
             where=where_conditions,
             skip=skip,
             take=page_size,
-            order={"created_at": "desc"},
+            order=({"created_at": "desc"}, {"team_id": "asc"}) if where_conditions else {"created_at": "desc"},
         )
 
         if not teams:
