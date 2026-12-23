@@ -2788,7 +2788,9 @@ async def ui_view_spend_logs(
                     param=None,
                     code=status.HTTP_400_BAD_REQUEST,
                 )
-            formats: Final = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d"] if is_v2 else ["%Y-%m-%d %H:%M:%S"]
+            formats: Final = (
+                ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d"] if is_v2 else ["%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"]
+            )
 
             def parse_date(date_str: str) -> datetime:
                 date_str = date_str.strip()

@@ -54,12 +54,44 @@ interface RequestLogsPanelProps {
   isActive: boolean;
 }
 
+function mergeUrlFilters(
+  previous: ColumnFiltersState,
+  urlUserId: string | null,
+  urlStatus: string | null,
+): ColumnFiltersState {
+  const others = previous.filter(
+    (filter) => filter.id !== LOG_FILTER_IDS.USER_ID && filter.id !== LOG_FILTER_IDS.STATUS,
+  );
+  if (urlUserId) others.push({ id: LOG_FILTER_IDS.USER_ID, value: urlUserId });
+  if (urlStatus) others.push({ id: LOG_FILTER_IDS.STATUS, value: urlStatus });
+  return others;
+}
+
+function readSavedLiveTail(): boolean {
+  try {
+    const storedValue = sessionStorage.getItem("isLiveTail");
+    return storedValue !== null ? Boolean(JSON.parse(storedValue)) : true;
+  } catch {
+    return true;
+  }
+}
+
 export default function RequestLogsPanel({ accessToken, token, userRole, userID, isActive }: RequestLogsPanelProps) {
   const { t } = useTranslation();
   const [isExporting, setIsExporting] = useState(false);
   const resetDetailState = useResetDetailState();
-  const { initialFilters, initialTimeRange, hasCustomUrlWindow, syncUrlFilters, syncUrlTimeRange, clearUrlFilters } =
-    useLogFilterUrlState();
+  const {
+    initialFilters,
+    initialTimeRange,
+    hasCustomUrlWindow,
+    urlUserId,
+    urlStatus,
+    filterUrlKey,
+    windowUrlKey,
+    syncUrlFilters,
+    syncUrlTimeRange,
+    clearUrlFilters,
+  } = useLogFilterUrlState();
   const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: PAGE_SIZE });
   const [sorting, setSorting] = useState<SortingState>(DEFAULT_LOGS_SORTING);
   const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>(() => initialFilters);
@@ -83,9 +115,31 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
 
   const [isLiveTail, setIsLiveTail] = useState<boolean>(() => {
     if (hasCustomUrlWindow) return false;
-    const storedValue = sessionStorage.getItem("isLiveTail");
-    return storedValue !== null ? JSON.parse(storedValue) : true;
+    return readSavedLiveTail();
   });
+
+  const [prevFilterUrlKey, setPrevFilterUrlKey] = useState(filterUrlKey);
+  if (prevFilterUrlKey !== filterUrlKey) {
+    setPrevFilterUrlKey(filterUrlKey);
+    setColumnFilters((previous) => mergeUrlFilters(previous, urlUserId, urlStatus));
+    setSessionCursors({});
+    setPagination((previous) => ({ ...previous, pageIndex: 0 }));
+  }
+
+  const [prevWindowUrlKey, setPrevWindowUrlKey] = useState(windowUrlKey);
+  if (prevWindowUrlKey !== windowUrlKey) {
+    setPrevWindowUrlKey(windowUrlKey);
+    if (initialTimeRange) {
+      setTimeRange(initialTimeRange);
+      setTimeZone("UTC");
+      setIsLiveTail(false);
+    } else {
+      setTimeRange(defaultLogsTimeRange());
+      setIsLiveTail(readSavedLiveTail());
+    }
+    setSessionCursors({});
+    setPagination((previous) => ({ ...previous, pageIndex: 0 }));
+  }
 
   const handleLiveTailChange = useCallback((checked: boolean) => {
     setIsLiveTail(checked);
@@ -213,7 +267,7 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
     (updaterOrValue) => {
       const next = typeof updaterOrValue === "function" ? updaterOrValue(columnFilters) : updaterOrValue;
       setColumnFilters(next);
-      syncUrlFilters(next);
+      setPrevFilterUrlKey(syncUrlFilters(next));
       setSessionCursors({});
       setPagination((previous) => ({ ...previous, pageIndex: 0 }));
     },
@@ -260,7 +314,7 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   const handleTimeRangeChange = useCallback(
     (value: LogsTimeRange) => {
       setTimeRange(value);
-      syncUrlTimeRange(value);
+      setPrevWindowUrlKey(syncUrlTimeRange(value));
       resetToFirstPage();
     },
     [resetToFirstPage, syncUrlTimeRange],
@@ -269,6 +323,9 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
   const handleResetFilters = useCallback(() => {
     setColumnFilters([]);
     setTimeRange(defaultLogsTimeRange());
+    setIsLiveTail(readSavedLiveTail());
+    setPrevFilterUrlKey("|");
+    setPrevWindowUrlKey("|");
     clearUrlFilters();
     resetToFirstPage();
   }, [clearUrlFilters, resetToFirstPage]);

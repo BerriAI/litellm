@@ -99,7 +99,7 @@ function inclusiveLogEndTime(windowStart: string, windowEnd: string): string {
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
     return windowEnd;
   }
-  const inclusiveEndMs = Math.max(startMs, endMs - 1000);
+  const inclusiveEndMs = Math.max(startMs, endMs - 1);
   return new Date(inclusiveEndMs).toISOString().replace(/\.000Z$/, "Z");
 }
 

@@ -937,13 +937,13 @@ describe("RequestLogsPanel", () => {
       sessionStorage.setItem("isLiveTail", "true");
       respondWith([]);
       renderPanel(
-        "?user_id=user-tech1-alice&start_time=2026-12-20T00%3A00%3A00Z&end_time=2026-12-20T23%3A59%3A59Z&status=failure",
+        "?user_id=user-tech1-alice&start_time=2026-12-20T00%3A00%3A00Z&end_time=2026-12-20T23%3A59%3A59.999Z&status=failure",
       );
 
       await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalled());
       const call = lastCall();
       expect(call?.start_date).toBe("2026-12-20 00:00:00");
-      expect(call?.end_date).toBe("2026-12-20 23:59:59");
+      expect(call?.end_date).toBe("2026-12-20 23:59:59.999");
       expect(call?.params?.user_id).toBe("user-tech1-alice");
       expect(call?.params?.status_filter).toBe("failure");
       expect(call?.params?.group_by_session).toBe(true);
@@ -964,13 +964,14 @@ describe("RequestLogsPanel", () => {
         expect(resetCall?.params?.user_id).toBeUndefined();
         expect(resetCall?.params?.status_filter).toBeUndefined();
       });
+      expect(screen.getByRole("switch", { name: "Live Tail" })).toBeChecked();
     });
 
     it("removes cleared filter chips from the URL so reload does not restore them", async () => {
       const user = userEvent.setup();
       respondWith([]);
       renderPanel(
-        "?user_id=user-tech1-alice&start_time=2026-12-20T00%3A00%3A00Z&end_time=2026-12-20T23%3A59%3A59Z&status=failure",
+        "?user_id=user-tech1-alice&start_time=2026-12-20T00%3A00%3A00Z&end_time=2026-12-20T23%3A59%3A59.999Z&status=failure",
       );
 
       await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalled());
@@ -982,17 +983,16 @@ describe("RequestLogsPanel", () => {
       });
       expect(urlParams().get("user_id")).toBe("user-tech1-alice");
       expect(urlParams().get("start_time")).toBe("2026-12-20T00:00:00Z");
-      expect(urlParams().get("end_time")).toBe("2026-12-20T23:59:59Z");
+      expect(urlParams().get("end_time")).toBe("2026-12-20T23:59:59.999Z");
     });
 
-    it("normalizes browser-local custom date ranges to ISO instants in the URL and restores them on reload", async () => {
+    it("normalizes browser-local custom date edits on a URL window to ISO instants and keeps plain /logs URL clean", async () => {
       const user = userEvent.setup();
       respondWith([]);
-      const { unmount } = renderPanel();
+      const { unmount } = renderPanel("?start_time=2026-12-20T00%3A00%3A00Z&end_time=2026-12-20T23%3A59%3A59.999Z");
 
       await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalled());
-      await user.click(screen.getByRole("button", { name: /Last 24 Hours/i }));
-      await user.click(screen.getByRole("button", { name: "Custom Range" }));
+      await user.selectOptions(screen.getByLabelText("Time zone"), "local");
 
       const startInput = screen.getByLabelText(/Start Time/i);
       const endInput = screen.getByLabelText(/End Time/i);
@@ -1004,19 +1004,27 @@ describe("RequestLogsPanel", () => {
 
       await waitFor(() => {
         expect(urlParams().get("start_time")).toBe(expectedStart);
-        expect(urlParams().get("end_time")).toBe(expectedEnd);
       });
+      expect(urlParams().get("end_time")).toBe(expectedEnd);
 
       const savedQuery = `?${urlParams().toString()}`;
       unmount();
       vi.mocked(uiSpendLogsCall).mockClear();
 
-      renderPanel(savedQuery);
+      const { unmount: unmountRestored } = renderPanel(savedQuery);
 
       await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalled());
       const restoredCall = lastCall();
       expect(restoredCall?.start_date).toBe(expectedStart.slice(0, 19).replace("T", " "));
       expect(restoredCall?.end_date).toBe(expectedEnd.slice(0, 19).replace("T", " "));
+      unmountRestored();
+
+      onUrlUpdate.mockClear();
+      renderPanel();
+      await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalled());
+      await user.click(screen.getByRole("button", { name: /Last 24 Hours/i }));
+      await user.click(screen.getByRole("button", { name: "Custom Range" }));
+      expect(onUrlUpdate).not.toHaveBeenCalled();
     });
 
     it("ignores invalid status and reversed time window params", async () => {
