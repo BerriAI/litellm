@@ -202,6 +202,9 @@ class StreamAttempt:
     # The sync call's total_timeout, which still decides whether a fallback starts after the call has returned.
     total_deadline: TotalDeadline | None = None
     outcome_reported: bool = False
+    # A text-completion stream's provider error before its first chunk counts nothing, as it does when
+    # the client reads that chunk, so only the router's own first-output expiry is held against it.
+    first_read_error_counts_nothing: bool = False
     # The background recording of the stream's failure, which a same-group retry waits for so it
     # picks with the failed deployment already cooled down.
     failure_recording: "asyncio.Task[None] | None" = None
@@ -378,6 +381,8 @@ class StreamAttempt:
         """The stream failed before its attempt returned it. ``_dispatch_stream_failure`` logs that in
         a task of its own, so the record reads the error as the router left it by then, with its
         routing note when no real suspension came first. The attempt checked the logging object."""
+        if self.first_read_error_counts_nothing and not is_stream_ttft_expiry(error):
+            return
         _record_in_background(
             self.core.report_stream_failure(self.failure_logged(error), self._callbacks(sync=False), sent=self.request)
         )
@@ -725,7 +730,7 @@ def _next_wake_before(
     wakes: "queue.SimpleQueue[Callable[[], None] | None]", due: FirstOutputDue
 ) -> Callable[[], None] | None:
     try:
-        return wakes.get(timeout=max(0.0, due.at - time.monotonic()))
+        return wakes.get(timeout=min(threading.TIMEOUT_MAX, max(0.0, due.at - time.monotonic())))
     except queue.Empty:
         return None
 
@@ -3592,6 +3597,7 @@ async def _open_text_completion_stream(
     def expired() -> MidStreamFallbackError:
         return _first_output_expired(attempt, first_output.seconds, source)
 
+    attempt.first_read_error_counts_nothing = True  # rebind-ok: the attempt carries how its failure is counted
     try:
         first_chunk: Final = await _aread_first_chunk(chunks, first_output.at, expired)
     except BaseException:

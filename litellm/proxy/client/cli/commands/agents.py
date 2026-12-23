@@ -81,17 +81,27 @@ OPENCODE_CONFIG_CONTENT_ENV: Final = "OPENCODE_CONFIG_CONTENT"
 OPENCODE_PROVIDER_ID: Final = "litellm"
 OPENCODE_PROVIDER_NAME: Final = "LiteLLM"
 OPENCODE_PROVIDER_NPM: Final = "@ai-sdk/openai-compatible"
+COPILOT_PROVIDER_BASE_URL_ENV: Final = "COPILOT_PROVIDER_BASE_URL"
+COPILOT_PROVIDER_TYPE_ENV: Final = "COPILOT_PROVIDER_TYPE"
+COPILOT_PROVIDER_API_KEY_ENV: Final = "COPILOT_PROVIDER_API_KEY"
+COPILOT_PROVIDER_BEARER_TOKEN_ENV: Final = "COPILOT_PROVIDER_BEARER_TOKEN"
+COPILOT_MODEL_ENV: Final = "COPILOT_MODEL"
+COPILOT_PROVIDER_ANTHROPIC: Final = "anthropic"
+COPILOT_PROVIDER_OPENAI: Final = "openai"
+_COPILOT_SETTINGS_THAT_OUTRANK_THE_PROXY: Final = ("COPILOT_PROVIDER_API_KEY_COMMAND", "COPILOT_PROVIDERS_CONFIG")
 
 _SKIP_VERIFY_FLAG: Final = "--skip-verify"
 
 PROFILE_ANTHROPIC: Final = "anthropic"
 PROFILE_OPENAI: Final = "openai"
 PROFILE_LITELLM: Final = "litellm"
+PROFILE_COPILOT: Final = "copilot"
 
 _KNOWN_AGENTS: Final[dict[str, tuple[str, frozenset[str]]]] = {
     "claude": ("Claude Code", frozenset({PROFILE_ANTHROPIC})),
     "codex": ("Codex", frozenset({PROFILE_OPENAI})),
     "opencode": ("OpenCode", frozenset({PROFILE_OPENAI})),
+    "copilot": ("Copilot CLI", frozenset({PROFILE_COPILOT})),
     "pi": ("pi", frozenset({PROFILE_LITELLM})),
 }
 
@@ -99,6 +109,7 @@ _INSTALL_DOCS: Final[dict[str, str]] = {
     "claude": "https://docs.claude.com/en/docs/claude-code/setup",
     "codex": "https://developers.openai.com/codex/cli",
     "opencode": "https://opencode.ai/docs",
+    "copilot": "https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli",
     "pi": "https://pi.dev",
 }
 
@@ -172,6 +183,12 @@ def build_agent_env(
     LITELLM_PROXY_API_KEY, which Codex sends in the x-litellm-api-key header, and OPENAI_API_KEY and
     OPENAI_BASE_URL are left exactly as the caller had them, so the key is never offered to Codex as an
     OpenAI credential and a child process never pairs the caller's own OpenAI key with the proxy URL.
+    Copilot CLI takes the proxy as its COPILOT_PROVIDER_* provider, which needs no GitHub login. It speaks
+    chat completions at /v1 unless the caller exported COPILOT_PROVIDER_TYPE=anthropic, which keeps it on
+    /v1/messages from the bare proxy root. The key is exported as both the provider API key and its bearer
+    token, so it reaches the proxy in the Authorization header on either wire format. A key command or
+    providers file already in the environment is dropped, since Copilot CLI would use either one in place
+    of the proxy and its key.
     """
     env: Final = dict(base_env)
     root: Final = base_url.rstrip("/")
@@ -199,6 +216,14 @@ def build_agent_env(
             env[OPENAI_API_KEY_ENV] = api_key
     if PROFILE_LITELLM in profiles:
         env[LITELLM_PROXY_API_KEY_ENV] = api_key
+    if PROFILE_COPILOT in profiles:
+        speaks_anthropic: Final = env.get(COPILOT_PROVIDER_TYPE_ENV) == COPILOT_PROVIDER_ANTHROPIC
+        env[COPILOT_PROVIDER_TYPE_ENV] = COPILOT_PROVIDER_ANTHROPIC if speaks_anthropic else COPILOT_PROVIDER_OPENAI
+        env[COPILOT_PROVIDER_BASE_URL_ENV] = root if speaks_anthropic else root + "/v1"
+        env[COPILOT_PROVIDER_API_KEY_ENV] = api_key
+        env[COPILOT_PROVIDER_BEARER_TOKEN_ENV] = api_key
+        for outranking in _COPILOT_SETTINGS_THAT_OUTRANK_THE_PROXY:
+            env.pop(outranking, None)
     return env
 
 
@@ -894,6 +919,30 @@ def opencode_model_sync_env(
     return MappingProxyType({OPENCODE_CONFIG_CONTENT_ENV: opencode_provider_config(base_url, listing, groups)})
 
 
+def copilot_model_sync_env(
+    base_env: Mapping[str, str],
+    base_url: str,
+    api_key: str,
+    *,
+    get: Callable[..., requests.Response] = requests.get,
+) -> Mapping[str, str] | ModelSyncSkipped:
+    """COPILOT_MODEL set to the first chat model the key can see, or why it was not.
+
+    Copilot CLI refuses to start on a COPILOT_PROVIDER_* provider without a model, so a bare
+    `lite copilot` needs one. A COPILOT_MODEL already in the environment is left alone, and
+    `--model` on the command line wins over the variable.
+    """
+    if COPILOT_MODEL_ENV in base_env:
+        return _NO_EXTRA_ENV
+    listing: Final = _fetch_model_listing(base_url, api_key, get=get)
+    if isinstance(listing, ModelSyncSkipped):
+        return listing
+    chat_models: Final = _chat_models(listing)
+    if not chat_models:
+        return ModelSyncSkipped(f"{base_url.rstrip('/')}/v1/models lists no chat model for this key")
+    return MappingProxyType({COPILOT_MODEL_ENV: chat_models[0].id})
+
+
 def _codex_row(
     model: ListedModel,
     upstream: ModelUpstream | None,
@@ -1129,18 +1178,20 @@ def agent_model_sync_env(
 
     binary is the resolved path the launch will run (`codex.cmd` on a Windows
     npm install). OpenCode takes the list as env, Codex as a `-c` override that
-    binary has read back first; Claude Code discovers models itself through
-    CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY. skip_verify means the caller
+    binary has read back first, and Copilot CLI takes one starting model as env; Claude Code
+    discovers models itself through CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY. skip_verify means the caller
     wants no pre-launch proxy call at all, so the listing is skipped too rather
     than hanging on an offline proxy.
     """
     agent: Final = os.path.splitext(os.path.basename(binary))[0]
-    if agent not in ("opencode", "codex"):
+    if agent not in ("opencode", "codex", "copilot"):
         return _NO_EXTRA_ENV
     if skip_verify:
         return ModelSyncSkipped(f"{_SKIP_VERIFY_FLAG} was passed")
     if agent == "codex":
         return codex_model_sync_args(base_env, base_url, api_key, binary=binary, get=get, run=run)
+    if agent == "copilot":
+        return copilot_model_sync_env(base_env, base_url, api_key, get=get)
     return opencode_model_sync_env(base_env, base_url, api_key, get=get)
 
 
@@ -1493,6 +1544,7 @@ __all__ = [
     "agent_profile",
     "build_agent_env",
     "claude_settings_files",
+    "copilot_model_sync_env",
     "opencode_model_sync_env",
     "opencode_provider_config",
     "prepare_pi",
