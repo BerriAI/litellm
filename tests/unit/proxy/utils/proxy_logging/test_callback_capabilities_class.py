@@ -308,6 +308,65 @@ async def test_per_chunk_hook_assigned_on_a_guardrail_instance_gets_each_chunk(
     assert seen == ["hello"]
 
 
+async def _chunk_texts_seen_by_instance_hook(
+    proxy_logging: ProxyLogging,
+    monkeypatch: pytest.MonkeyPatch,
+    callback: CustomLogger,
+    others: list[CustomLogger],
+    chunks_before_assigning: int = 0,
+) -> list[str]:
+    seen: list[str] = []
+
+    async def record_chunk(user_api_key_dict: UserAPIKeyAuth, response: str) -> str:
+        seen.append(response)
+        return response
+
+    monkeypatch.setattr(litellm, "callbacks", [callback, *others])
+    ProxyLogging._callback_capabilities_cache.clear()
+    for _ in range(chunks_before_assigning):
+        await proxy_logging.async_post_call_streaming_hook(
+            data={}, response=_stream_chunk("early"), user_api_key_dict=UserAPIKeyAuth()
+        )
+    setattr(callback, "async_post_call_streaming_hook", record_chunk)
+    await proxy_logging.async_post_call_streaming_hook(
+        data={}, response=_stream_chunk("hello"), user_api_key_dict=UserAPIKeyAuth()
+    )
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_instance_assigned_per_chunk_hook_runs_exactly_when_a_guardrail_is_configured(
+    proxy_logging, monkeypatch, mock_callbacks_disabled
+):
+    unused_guardrail = CustomGuardrail(guardrail_name="scans-whole-stream")
+    seen = {
+        "plain_logger_beside_guardrail": await _chunk_texts_seen_by_instance_hook(
+            proxy_logging, monkeypatch, CustomLogger(), [unused_guardrail]
+        ),
+        "subclass_logger_beside_guardrail": await _chunk_texts_seen_by_instance_hook(
+            proxy_logging, monkeypatch, _PlainLogger(), [unused_guardrail]
+        ),
+        "assigned_after_first_chunk": await _chunk_texts_seen_by_instance_hook(
+            proxy_logging, monkeypatch, CustomLogger(), [unused_guardrail], chunks_before_assigning=1
+        ),
+        "plain_logger_without_guardrail": await _chunk_texts_seen_by_instance_hook(
+            proxy_logging, monkeypatch, CustomLogger(), []
+        ),
+        "subclass_logger_without_guardrail": await _chunk_texts_seen_by_instance_hook(
+            proxy_logging, monkeypatch, _PlainLogger(), []
+        ),
+    }
+    ProxyLogging._callback_capabilities_cache.clear()
+
+    assert seen == {
+        "plain_logger_beside_guardrail": ["hello"],
+        "subclass_logger_beside_guardrail": ["hello"],
+        "assigned_after_first_chunk": ["hello"],
+        "plain_logger_without_guardrail": [],
+        "subclass_logger_without_guardrail": [],
+    }
+
+
 @pytest.mark.asyncio
 async def test_guardrail_without_per_chunk_hook_never_builds_the_chunk_text(
     proxy_logging, monkeypatch, mock_callbacks_disabled

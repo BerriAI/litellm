@@ -845,7 +845,7 @@ def _drop_built_stream_token_ids(request_data: Mapping[str, object]) -> None:
 def _drop_token_ids_ahead_of_chunk_check(
     callback: CustomLogger, chunk: object, request_data: Mapping[str, object]
 ) -> object:
-    if not _overrides_stream_chunk_hook(callback):
+    if not _overrides_hook(callback, "async_post_call_streaming_hook"):
         return chunk
     kept: Final = _without_token_id_only_choices(chunk)
     _drop_stream_chunk_token_ids(chunk)
@@ -2594,9 +2594,8 @@ def _overrides_hook(callback: object, hook_name: str) -> bool:
     return subclass_overrides_hook(type(callback), hook_name)
 
 
-def _overrides_stream_chunk_hook(callback: object) -> bool:
-    hook_name: Final = "async_post_call_streaming_hook"
-    return _overrides_hook(callback, hook_name) or hook_name in getattr(callback, "__dict__", {})
+def _has_instance_stream_chunk_hook(callback: object) -> bool:
+    return "async_post_call_streaming_hook" in getattr(callback, "__dict__", {})
 
 
 def routes_through_apply_guardrail(callback: CustomGuardrail) -> bool:
@@ -4935,7 +4934,7 @@ class ProxyLogging:
                 iterator_overrides.append((resolved, "override"))
             elif isinstance(resolved, CustomGuardrail) and routes_through_apply_guardrail(resolved):
                 iterator_overrides.append((resolved, "apply_guardrail"))
-            if _overrides_stream_chunk_hook(resolved):
+            if _overrides_hook(resolved, "async_post_call_streaming_hook"):
                 has_streaming_chunk_override = True
             if _overrides_hook(resolved, "async_pre_call_hook"):
                 has_pre_call_override = True
@@ -4991,7 +4990,10 @@ class ProxyLogging:
     def has_streaming_chunk_hook_overrides() -> bool:
         """True iff any callback overrides ``async_post_call_streaming_hook``
         (the per-chunk hook, distinct from the iterator wrapper)."""
-        return ProxyLogging.callback_capabilities().has_streaming_chunk_override
+        caps: Final = ProxyLogging.callback_capabilities()
+        return caps.has_streaming_chunk_override or (
+            caps.has_guardrail and any(_has_instance_stream_chunk_hook(cb) for cb in caps.resolved_callbacks)
+        )
 
     def needs_iterator_wrap(self) -> bool:
         """Whether ``async_data_generator`` needs to wrap the upstream stream
@@ -5005,7 +5007,7 @@ class ProxyLogging:
         ``_apply_streaming_chunk_hooks`` for every emitted chunk. Instance
         method for the same reason as :py:meth:`needs_iterator_wrap`.
         """
-        return ProxyLogging.callback_capabilities().has_streaming_chunk_override
+        return ProxyLogging.has_streaming_chunk_hook_overrides()
 
     @staticmethod
     def has_during_call_guardrails() -> bool:
@@ -6187,7 +6189,7 @@ class ProxyLogging:
         # chunk so paying it per chunk for no-op callbacks dominated stream
         # CPU time even after the iterator-chain fix.
         caps: Final = ProxyLogging.callback_capabilities()
-        if not caps.has_streaming_chunk_override:
+        if not ProxyLogging.has_streaming_chunk_hook_overrides():
             return response
 
         from litellm.proxy.proxy_server import llm_router
