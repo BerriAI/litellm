@@ -1,10 +1,12 @@
 import asyncio
 import hashlib
 import sys
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from itertools import chain
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, NoReturn, Protocol
 
 import anyio
@@ -282,6 +284,24 @@ class _RelayStart:
             self.announce(SubscriptionFilter())
 
 
+_SILENT_UPSTREAM_TTL_SECONDS: Final = 60.0
+
+
+@dataclass
+class _SilentUpstreams:
+    seen_at: Mapping[tuple[str, str], float] = field(default_factory=lambda: MappingProxyType({}))
+
+    def remembers(self, upstream: tuple[str, str]) -> bool:
+        return time.monotonic() - self.seen_at.get(upstream, float("-inf")) < _SILENT_UPSTREAM_TTL_SECONDS
+
+    def remember(self, upstream: tuple[str, str], requested: SubscriptionFilter) -> None:
+        if not requested.resource_subscriptions:
+            self.seen_at = {**self.seen_at, upstream: time.monotonic()}
+
+    def forget(self, upstream: tuple[str, str]) -> None:
+        self.seen_at = {key: seen for key, seen in self.seen_at.items() if key != upstream}
+
+
 class UpstreamSessionLost(MCPError):
     pass
 
@@ -311,9 +331,13 @@ async def _run_relay(
         verbose_proxy_logger.warning("MCP subscription relay lost server %s: %r", target.server.name, error)
         start.skip()
     else:
-        ended[target.server.server_id].set()
-        if lost.is_set() and all(event.is_set() for event in ended.values()):
-            raise UpstreamSessionLost(code=-32001, message="Every MCP subscription upstream is lost")
+        _end_relay(target, ended, lost)
+
+
+def _end_relay(target: SubscriptionTarget, ended: Mapping[str, anyio.Event], lost: anyio.Event) -> None:
+    ended[target.server.server_id].set()
+    if lost.is_set() and all(event.is_set() for event in ended.values()):
+        raise UpstreamSessionLost(code=-32001, message="Every MCP subscription upstream is lost")
 
 
 class _AuthorizedSession(ServerSession):
@@ -576,6 +600,7 @@ class GatewaySubscriptions:
         self._resolve_targets = resolve_targets
         self._slots = anyio.CapacityLimiter(max_listeners)
         self._upstream_slots = anyio.CapacityLimiter(max_listeners)
+        self._silent_upstreams: Final = _SilentUpstreams()
         self._max_per_caller = max_per_caller
         self._owners: tuple[str, ...] = ()
         self._legacy: Mapping[int, LegacySubscriptionSession] = {}
@@ -715,6 +740,12 @@ class GatewaySubscriptions:
                 state.resources[uri].cancel()
                 state.resources = {resource: scope for resource, scope in state.resources.items() if resource != uri}
 
+    def _take_upstream_slot(self) -> None:
+        try:
+            self._upstream_slots.acquire_nowait()
+        except anyio.WouldBlock as error:
+            raise MCPError(code=-32603, message="Upstream subscription limit reached") from error
+
     async def _listen(
         self,
         ctx: ServerRequestContext,
@@ -752,6 +783,11 @@ class GatewaySubscriptions:
             legacy: Final = LegacyNotifications()
             reached: Final = anyio.Event()
             start: Final = _RelayStart(task_status)
+            upstream: Final = (configuration_identity(target.server), target.credential)
+            if ctx.protocol_version != "2026-07-28" and self._silent_upstreams.remembers(upstream):
+                start.announce(SubscriptionFilter())
+                _end_relay(target, ended, lost)
+                return
 
             async def connected(session: ClientSession) -> None:
                 reached.set()
@@ -761,8 +797,10 @@ class GatewaySubscriptions:
                     .model_dump()
                     .values()
                 ):
+                    self._silent_upstreams.remember(upstream, requested)
                     start.announce(SubscriptionFilter())
                     return
+                self._silent_upstreams.forget(upstream)
                 requested_events: Final = tuple(
                     event
                     for event in (ToolsListChanged(), PromptsListChanged(), ResourcesListChanged())
@@ -814,10 +852,7 @@ class GatewaySubscriptions:
                         await bus.publish(event)
                     raise MCPError(code=-32001, message="Upstream subscription ended; listen again and refresh")
 
-            try:
-                self._upstream_slots.acquire_nowait()
-            except anyio.WouldBlock as error:
-                raise MCPError(code=-32603, message="Upstream subscription limit reached") from error
+            self._take_upstream_slot()
             try:
                 await _run_relay(
                     target,
