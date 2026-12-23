@@ -14122,3 +14122,79 @@ def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_key
         name_map: {"strict": {"type": "object"}, "query": {"type": "string"}},
         "required": ["strict", "query"],
     }
+
+
+class TestValidateEnvironmentProviderKeys:
+    def test_sambanova_reports_key_present(self):
+        import os
+        from unittest.mock import patch
+        import litellm
+
+        with patch.dict(os.environ, {"SAMBANOVA_API_KEY": "test-key"}, clear=True):
+            result = litellm.validate_environment(
+                model="sambanova/Meta-Llama-3.1-8B-Instruct"
+            )
+        assert result["keys_in_environment"] is True
+        assert "SAMBANOVA_API_KEY" not in result["missing_keys"]
+
+    def test_sambanova_reports_key_missing(self):
+        import os
+        from unittest.mock import patch
+        import litellm
+
+        with patch.dict(os.environ, {}, clear=True):
+            result = litellm.validate_environment(
+                model="sambanova/Meta-Llama-3.1-8B-Instruct"
+            )
+        assert result["keys_in_environment"] is False
+        assert "SAMBANOVA_API_KEY" in result["missing_keys"]
+
+    def test_hyperbolic_reports_key_present(self):
+        import os
+        from unittest.mock import patch
+        import litellm
+
+        with patch.dict(
+            os.environ, {"HYPERBOLIC_API_KEY": "test-key"}, clear=True
+        ):
+            result = litellm.validate_environment(
+                model="hyperbolic/meta-llama/Meta-Llama-3.1-70B-Instruct"
+            )
+        assert result["keys_in_environment"] is True
+        assert "HYPERBOLIC_API_KEY" not in result["missing_keys"]
+
+    def test_hyperbolic_reports_key_missing(self):
+        import os
+        from unittest.mock import patch
+        import litellm
+
+        with patch.dict(os.environ, {}, clear=True):
+            result = litellm.validate_environment(
+                model="hyperbolic/meta-llama/Meta-Llama-3.1-70B-Instruct"
+            )
+        assert result["keys_in_environment"] is False
+        assert "HYPERBOLIC_API_KEY" in result["missing_keys"]
+
+    def test_lambda_ai_reports_key_present(self):
+        import os
+        from unittest.mock import patch
+        import litellm
+
+        with patch.dict(os.environ, {"LAMBDA_API_KEY": "test-key"}, clear=True):
+            result = litellm.validate_environment(
+                model="lambda_ai/llama3.1-70b-instruct-fp8"
+            )
+        assert result["keys_in_environment"] is True
+        assert "LAMBDA_API_KEY" not in result["missing_keys"]
+
+    def test_lambda_ai_reports_key_missing(self):
+        import os
+        from unittest.mock import patch
+        import litellm
+
+        with patch.dict(os.environ, {}, clear=True):
+            result = litellm.validate_environment(
+                model="lambda_ai/llama3.1-70b-instruct-fp8"
+            )
+        assert result["keys_in_environment"] is False
+        assert "LAMBDA_API_KEY" in result["missing_keys"]
