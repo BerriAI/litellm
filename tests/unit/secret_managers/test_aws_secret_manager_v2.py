@@ -782,3 +782,46 @@ def test_an_aws_error_other_than_not_found_is_retried_on_the_next_read(
 
     assert manager.sync_read_secret("THROTTLED") is None
     assert manager.sync_read_secret("THROTTLED") == "value"
+
+
+def test_a_fresh_read_asks_aws_again_for_a_primary_secret_it_reported_missing(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    manager = _manager_for_missing_secret_reads(monkeypatch)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(primary_secret_name="PRIMARY"))
+    route = respx_mock.post(_SECRETS_MANAGER_URL)
+    route.side_effect = [
+        httpx.Response(400, json=_NOT_FOUND),
+        httpx.Response(200, json={"SecretString": json.dumps({"CHILD": "added-later"})}),
+    ]
+
+    assert manager.sync_read_secret("CHILD", primary_secret_name="PRIMARY") is None
+    manager.forget_cached_secret("CHILD")
+    assert manager.sync_read_secret("CHILD", primary_secret_name="PRIMARY") == "added-later"
+
+
+def test_a_missing_secret_ttl_of_zero_makes_every_read_ask_aws(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr("litellm.secret_managers.aws_secret_manager_v2.SECRET_MANAGER_MISSING_SECRET_TTL", 0)
+    manager = _manager_for_missing_secret_reads(monkeypatch)
+    route = respx_mock.post(_SECRETS_MANAGER_URL).respond(400, json=_NOT_FOUND)
+    started_at = time.time()
+
+    assert manager.sync_read_secret("ABSENT") is None
+    monkeypatch.setattr(time, "time", lambda: started_at + 1)
+    assert manager.sync_read_secret("ABSENT") is None
+    assert route.call_count == 2
+
+
+def test_a_miss_in_the_default_region_does_not_hide_the_same_name_read_from_another_region(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    manager = _manager_for_missing_secret_reads(monkeypatch)
+    _ = respx_mock.post(_SECRETS_MANAGER_URL).respond(400, json=_NOT_FOUND)
+    other_region = respx_mock.post("https://secretsmanager.eu-west-1.amazonaws.com/")
+    other_region.side_effect = [httpx.Response(400, json=_NOT_FOUND), httpx.Response(200, json={"SecretString": "eu"})]
+
+    assert manager.sync_read_secret("SHARED_NAME") is None
+    assert manager.sync_read_secret("SHARED_NAME", optional_params={"aws_region_name": "eu-west-1"}) is None
+    assert manager.sync_read_secret("SHARED_NAME", optional_params={"aws_region_name": "eu-west-1"}) == "eu"

@@ -33,7 +33,7 @@ class CacheWriteGuard:
     ) -> None:
         with self._lock:
             if self._epochs.get(key) is epoch:
-                cache.set_cache(key, value, **({} if ttl is None else {"ttl": ttl}))
+                cache.set_cache(key, value, **({} if ttl is None else {"ttl": ttl, "replace_ttl": True}))
 
     def forget(self, cache: InMemoryCache, key: str) -> None:
         with self._lock:
