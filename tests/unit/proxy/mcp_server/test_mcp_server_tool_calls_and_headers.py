@@ -3822,7 +3822,6 @@ def _owner_of(
     authorization: str | None = None,
     client_ip: str | None = "10.0.0.1",
 ) -> str:
-    """Who may use a session opened by a request with these headers."""
     from litellm.proxy.mcp_server.server import _owner_fingerprint_for
 
     oauth2_headers: Final = {"Authorization": authorization} if authorization else {}
@@ -4014,7 +4013,6 @@ async def _send(
     authorization: str | None,
     client_ip: str,
 ) -> int:
-    """A ``tools/list`` (POST) or a DELETE on an existing session. Returns the status."""
     from litellm.proxy.mcp_server import server as mcp_server
 
     async def serve(scope: Scope, receive: Receive, send: Send) -> None:
@@ -4052,7 +4050,6 @@ async def _initialize(
     client_ip: str = "10.0.0.1",
     busy: bool = False,
 ) -> str | None:
-    """Sends ``initialize`` through the gateway's handler. The new session id, or None on a 429."""
     from litellm.proxy.mcp_server import server as mcp_server
 
     async def open_transport(scope: Scope, receive: Receive, send: Send) -> None:

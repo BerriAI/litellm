@@ -66,7 +66,6 @@ def alias(gateway: Gateway) -> Iterator[str]:
 
 
 def _caller() -> dict[str, str]:
-    """A caller whose only credential is an API key, so none of these requests carries a LiteLLM key."""
     return {"X-API-KEY": uuid.uuid4().hex}
 
 
@@ -91,7 +90,6 @@ def _rpc(
 
 @contextmanager
 def _sessions(gateway: Gateway, alias: str) -> Iterator[Callable[[dict[str, str]], str]]:
-    """Yields a session opener. Every session it opens is closed by its own caller on exit."""
     with ExitStack() as cleanup:
 
         def open_session(caller: dict[str, str]) -> str:
@@ -169,7 +167,6 @@ def test_changing_headers_keep_the_session(gateway: Gateway, alias: str, keyed: 
 
 @contextmanager
 def _sse_session(gateway: Gateway, alias: str, caller: dict[str, str]) -> Iterator[Callable[[dict[str, str]], int]]:
-    """An open SSE stream, as a function that posts to it as somebody and returns the status."""
     selected: Final = {"x-mcp-servers": alias}
     initialize: Final = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": INITIALIZE}
     with gateway.client.stream("GET", "/mcp/sse", headers={**caller, **selected}, timeout=30) as stream:
