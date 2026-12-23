@@ -3012,6 +3012,46 @@ async fn a_guardrail_block_on_a_retry_is_raised_to_the_caller(
 
 #[rstest]
 #[tokio::test]
+async fn a_guardrail_block_on_a_fallback_retry_is_raised_to_the_caller(mut config: RouterConfig) {
+    config.retry_policy = serde_json::from_value(json!({"InternalServerErrorRetries": 3})).unwrap();
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        ("primary", vec![server_error(); 4]),
+        ("backup", vec![server_error(), guardrail_block()]),
+    ]));
+    let router = router(
+        config,
+        json!({"num_retries": 3, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+    let blocked = router.call(Op::from("acompletion"), request()).await;
+    assert!(
+        matches!(blocked, Err(Error::Attempt { failure, .. }) if failure.kind == FailureKind::GuardrailIntervention)
+    );
+    assert_eq!(host.selected().last().map(String::as_str), Some("b1"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_sensitive_data_reroute_on_a_retry_ends_the_call(mut config: RouterConfig) {
+    config.retry_policy = serde_json::from_value(json!({"InternalServerErrorRetries": 3})).unwrap();
+    let reroute = AttemptError {
+        kind: FailureKind::GuardrailIntervention,
+        ..AttemptError::host_raised(&["SensitiveDataRouteException", "Exception"])
+    };
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![server_error(), reroute],
+    ));
+    let router = router(config, json!({"num_retries": 3}), host.clone());
+    let rerouted = router.call(Op::from("acompletion"), request()).await;
+    assert!(
+        matches!(rerouted, Err(Error::Attempt { failure, .. }) if failure.is_a("SensitiveDataRouteException"))
+    );
+    assert_eq!((host.retries(), host.selected().len()), (1, 2));
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_create_that_may_exist_is_neither_retried_nor_sent_to_a_fallback(config: RouterConfig) {
     let host = Arc::new(ScriptedHost::failing("primary", vec![create_may_exist()]));
     let router = router(

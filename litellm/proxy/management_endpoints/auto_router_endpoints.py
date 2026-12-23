@@ -9,6 +9,7 @@ import asyncio
 import math
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Protocol
@@ -566,11 +567,13 @@ async def preview_auto_router_routing(
     }
     ```
     """
+    from litellm.proxy.common_utils.model_listing_utils import dispatch
     from litellm.proxy.proxy_server import (
         general_settings,
         llm_router,
         prisma_client,
         proxy_logging_obj,
+        request_caller_aliases,
         user_api_key_cache,
         user_model,
     )
@@ -669,6 +672,7 @@ async def preview_auto_router_routing(
         proxy_logging_obj=proxy_logging_obj,
         team_id=data.team_id,
         user_api_key_cache=user_api_key_cache,
+        served_model=partial(dispatch, aliases=await request_caller_aliases(user_api_key_dict, data.team_id)),
     )
     return AutoRouterRoutingTestResponse(
         routed_model=hook_response.model,
