@@ -260,6 +260,8 @@ fn redact(
 }
 
 /// Proxy-internal calls skip the legacy success fan-out.
-pub fn is_internal_call(py: Python<'_>) -> PyResult<bool> {
-    Wrapper::IsInternalCall.call(py, ())?.extract()
+pub fn is_internal_call(py: Python<'_>, logger: &PythonLogger) -> PyResult<bool> {
+    Wrapper::IsInternalCall
+        .call(py, (logger.object(py),))?
+        .extract()
 }
