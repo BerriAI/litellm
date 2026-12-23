@@ -80,11 +80,14 @@ class _StdoutAuditLogWriter:
                 self._thread.start()
 
     def _run(self) -> None:
+        previous_write_failed = False
         while True:
             line: str = self._lines.get()
             try:
-                _write_stdout_line(line)
+                _write_stdout_line("\n" + line if previous_write_failed else line)
+                previous_write_failed = False
             except Exception:  # noqa: BLE001  # the writer thread must outlive any write error
+                previous_write_failed = True
                 verbose_proxy_logger.exception("Failed to write audit log to stdout")
             finally:
                 self._lines.task_done()
@@ -93,14 +96,31 @@ class _StdoutAuditLogWriter:
 _STDOUT_AUDIT_LOG_WRITER: Final = _StdoutAuditLogWriter()
 
 
-def _stdout_audit_value(value: str | None) -> str | None:
-    if value is None:
-        return None
+def _redact_json_string(value: str) -> str:
     try:
-        decoded: Final[object] = json.loads(value)
+        decoded: Final[JsonValue] = json.loads(value)
     except json.JSONDecodeError:
         return value
-    return json.dumps(redact_credentials_in_payload({"value": decoded}, _STDOUT_AUDIT_LOG_REDACTOR)["value"])
+    return json.dumps(_redact_json_values(decoded)) if isinstance(decoded, dict | list) else value
+
+
+def _redact_json_values(value: JsonValue) -> object:
+    """Redacts sensitive keys, including inside strings that hold a JSON object or array, such as team metadata."""
+    match value:
+        case dict():
+            return redact_credentials_in_payload(
+                {key: _redact_json_values(item) for key, item in value.items()}, _STDOUT_AUDIT_LOG_REDACTOR
+            )
+        case list():
+            return [_redact_json_values(item) for item in value]
+        case str():
+            return _redact_json_string(value)
+        case _:
+            return value
+
+
+def _stdout_audit_value(value: str | None) -> str | None:
+    return None if value is None else _redact_json_string(value)
 
 
 class _StdoutAuditLogger(CustomLogger):

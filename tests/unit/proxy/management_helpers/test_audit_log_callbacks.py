@@ -693,6 +693,17 @@ async def test_stdout_audit_callback_redacts_passwords_in_audited_rows(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_stdout_audit_callback_redacts_passwords_inside_json_encoded_fields(monkeypatch: pytest.MonkeyPatch):
+    stdout = _FlushedStdout()
+    updated_values = json.dumps({"team_id": "team-1", "metadata": json.dumps({"password": "p2", "region": "eu"})})
+    await _send_audit_logs(monkeypatch, stdout, ["stdout"], [_stdout_audit_log("audit-1", updated_values)])
+
+    printed = json.loads(json.loads(stdout.flushed)["updated_values"])
+    assert printed["team_id"] == "team-1"
+    assert json.loads(printed["metadata"]) == {"password": "REDACTED", "region": "eu"}
+
+
+@pytest.mark.asyncio
 async def test_stdout_audit_callback_drops_lines_once_the_queue_is_full(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
@@ -725,9 +736,12 @@ async def test_stdout_audit_callback_drops_lines_once_the_queue_is_full(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", (OSError("stdout pipe closed"), TypeError("unexpected stdout failure")))
-async def test_stdout_audit_writer_logs_a_failed_write_and_keeps_writing(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception
+@pytest.mark.parametrize(
+    ("error", "written_before_error"),
+    ((BlockingIOError(11, "stdout would block"), "lo"), (TypeError("unexpected stdout failure"), "")),
+)
+async def test_stdout_audit_writer_logs_a_failed_write_and_starts_the_next_line_on_its_own(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception, written_before_error: str
 ):
     class _FailsOnceStdout(_FlushedStdout):
         failed = False
@@ -735,6 +749,7 @@ async def test_stdout_audit_writer_logs_a_failed_write_and_keeps_writing(
         def write(self, text: str) -> int:
             if not self.failed:
                 self.failed = True
+                self.flushed += written_before_error
                 raise error
             return super().write(text)
 
@@ -746,5 +761,5 @@ async def test_stdout_audit_writer_logs_a_failed_write_and_keeps_writing(
     assert writer.submit("kept\n")
     await asyncio.wait_for(asyncio.to_thread(writer.join), 5)
 
-    assert stdout.flushed == "kept\n"
+    assert stdout.flushed == f"{written_before_error}\nkept\n"
     assert [r.getMessage() for r in caplog.records] == ["Failed to write audit log to stdout"]
