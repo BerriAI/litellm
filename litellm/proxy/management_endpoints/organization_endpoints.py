@@ -1061,10 +1061,11 @@ async def update_organization_v2(
             detail={"error": f"Organization not found for organization_id={organization_id}"},
         )
     _validate_org_logging_metadata(data.metadata, stored=existing_organization_row.metadata, status_code=422)
-    if "metadata" in data.model_fields_set:
-        _require_proxy_admin_for_s3_destination(
-            user_api_key_dict, stored=existing_organization_row.metadata, saved=data.metadata
-        )
+    _require_proxy_admin_for_s3_destination(
+        user_api_key_dict,
+        stored=existing_organization_row.metadata,
+        saved=data.metadata if "metadata" in data.model_fields_set else existing_organization_row.metadata,
+    )
 
     field_values: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(data.model_dump())
     present_fields: Final = data.model_fields_set
