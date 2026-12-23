@@ -6,7 +6,7 @@ import re
 import threading
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -35,7 +35,7 @@ from litellm.litellm_core_utils.litellm_logging import LOGGING_KEYS, V2_ASYNC_LO
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.bedrock import base_aws_llm
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.proxy.request_auth_context import LOG_DESTINATION_AUTH, REQUEST_AUTH
 from litellm.types.integrations.custom_logger_v2 import Outcome
 
 COMPARED_HEADERS: Final = (
@@ -1699,8 +1699,35 @@ async def test_a_call_recorded_under_another_org_does_not_log_to_the_callers_buc
     assert await _buckets_of_a_nested_and_a_later_call(bucket, monkeypatch, recorded) == ("logs", "logs")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("opened_by", "sent_by", "expected"),
+    [("org", "no org", "logs"), ("org", None, "logs"), ("no org", "org", "org-bucket")],
+    ids=["a caller without an org", "an anonymous caller", "an org's caller"],
+)
+async def test_a_call_made_for_an_mcp_message_logs_for_its_sender_not_for_who_opened_the_session(
+    bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch, opened_by: str, sent_by: str | None, expected: str
+) -> None:
+    callers: Final = {"org": _org_caller(), "no org": UserAPIKeyAuth(api_key="no-org")}
+
+    @contextmanager
+    def serving() -> Iterator[None]:
+        with _serving(callers[opened_by]):
+            token: Final = LOG_DESTINATION_AUTH.set(callers.get(sent_by))
+            try:
+                yield
+            finally:
+                LOG_DESTINATION_AUTH.reset(token)
+
+    written: Final = await _buckets_of_a_nested_and_a_later_call(bucket, monkeypatch, {}, serving())
+    assert written == (expected, "logs")
+
+
 async def _buckets_of_a_nested_and_a_later_call(
-    bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch, nested_kwargs: Mapping[str, object]
+    bucket: FakeBucket,
+    monkeypatch: pytest.MonkeyPatch,
+    nested_kwargs: Mapping[str, object],
+    serving: AbstractContextManager[None] | None = None,
 ) -> tuple[str, ...]:
     monkeypatch.setattr(litellm, "s3_callback_params", _params(bucket.url, {}))
     monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
@@ -1719,7 +1746,7 @@ async def _buckets_of_a_nested_and_a_later_call(
             for logger in tuple(cb for cb in litellm_logging._in_memory_loggers if isinstance(cb, S3Logger)):
                 await logger.flush_queue()
 
-    with _serving(_org_caller()):
+    with serving or _serving(_org_caller()):
         await call("nested", **nested_kwargs)
     await call("later")
     await asyncio.wait_for(both_written(), timeout=20)

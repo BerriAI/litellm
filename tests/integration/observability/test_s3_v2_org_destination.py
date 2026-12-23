@@ -799,3 +799,27 @@ def test_an_open_mcp_session_follows_its_organizations_current_destination(rig: 
         moved: Final = {"organization_id": org, "metadata": {"logging": [_s3_entry("mcp-second-bucket")]}}
         assert rig.proxy.request("PATCH", "/organization/update", moved).status_code == 200
         assert eventually(lambda: lists_into("mcp-second-bucket"), bool, seconds=60)
+
+
+def test_an_open_mcp_session_logs_to_the_proxy_wide_bucket_once_its_key_has_left_the_organization(rig: Rig) -> None:
+    with rig.proxy.scenario() as scenario, scripted_peer(echo_tool("lookup")) as peer:
+        alias: Final = f"orgs3{uuid.uuid4().hex[:8]}"
+        server: Final = register_mcp(scenario, peer, alias)
+        org: Final = scenario.organization(metadata={"logging": [_s3_entry("mcp-left-bucket")]})
+        key: Final = scenario.key(organization_id=org, object_permission={"mcp_servers": [server]})
+        opened: Final = McpCaller(rig.proxy, key, "mcp").rpc("initialize", INITIALIZE)
+        caller: Final = McpCaller(rig.proxy, key, "mcp", headers={"mcp-session-id": opened.headers["mcp-session-id"]})
+        hashed: Final = hashlib.sha256(key.encode()).hexdigest()
+
+        def calls_into(bucket: str) -> bool:
+            assert caller.call(f"{alias}-lookup", {}).ok
+            return bucket in rig.sink.buckets_of(hashed)
+
+        assert eventually(lambda: calls_into("mcp-left-bucket"), bool, seconds=60)
+        assert BUCKET not in rig.sink.buckets_of(hashed)
+        left: Final = rig.proxy.request("POST", "/key/update", {"key": key, "organization_id": None})
+        assert left.status_code == 200, left.text
+        assert eventually(lambda: calls_into(BUCKET), bool, seconds=60)
+        assert {log.path.split("/", 1)[0] for log in rig.sink.logs_of(hashed) if org not in json.dumps(log.payload)} == {
+            BUCKET
+        }

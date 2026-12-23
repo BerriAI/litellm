@@ -8,10 +8,12 @@ through the proxy router / guardrails, and the end-to-end
 """
 
 import asyncio
+from contextlib import suppress
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from mcp.types import CreateMessageResult, ErrorData
 
 from litellm.proxy.mcp_server.sampling_handler import (
@@ -19,7 +21,7 @@ from litellm.proxy.mcp_server.sampling_handler import (
     _run_guardrails_and_call_llm,
     handle_sampling_create_message,
 )
-from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.proxy.request_auth_context import REQUEST_AUTH, log_destination_auth
 
 
 def _params(**overrides):
@@ -182,23 +184,26 @@ class TestHandleSamplingCreateMessagePipeline:
         assert result.content.text == "the answer is 42"
         assert result.stop_reason== "endTurn"
 
-    async def test_should_run_as_the_operations_caller_on_a_session_opened_by_an_earlier_one(self):
+    @pytest.mark.parametrize("error", [ValueError("wrapped"), HTTPException(status_code=429)], ids=["wrapped", "raised"])
+    async def test_should_log_for_the_operations_caller_on_a_session_opened_by_an_earlier_one(self, error):
         """An upstream session's task keeps the context it was opened in, so a long-lived one would otherwise
-        make its later calls as the caller of the operation that opened it."""
+        log its later calls for the caller of the operation that opened it."""
         served_as = []
 
         async def answer(**_):
-            served_as.append(REQUEST_AUTH.get())
-            raise ValueError("no answer needed")
+            served_as.append((REQUEST_AUTH.get(), log_destination_auth()))
+            raise error
 
         module = "litellm.proxy.mcp_server.sampling_handler."
         opened_by, calling = SimpleNamespace(user_id="opened"), SimpleNamespace(user_id="calling")
 
         async def upstream_session():
             REQUEST_AUTH.set(opened_by)
-            return await handle_sampling_create_message(
-                context=MagicMock(), params=_params(), default_model="gpt-4o", user_api_key_auth=calling
-            )
+            with suppress(HTTPException):
+                await handle_sampling_create_message(
+                    context=MagicMock(), params=_params(), default_model="gpt-4o", user_api_key_auth=calling
+                )
+            served_as.append((REQUEST_AUTH.get(), log_destination_auth()))
 
         with (
             patch(module + "_check_model_access", new=AsyncMock(return_value=None)),
@@ -208,7 +213,7 @@ class TestHandleSamplingCreateMessagePipeline:
         ):
             await asyncio.create_task(upstream_session())
 
-        assert served_as == [calling]
+        assert served_as == [(opened_by, calling), (opened_by, opened_by)]
 
     async def test_should_reraise_known_proxy_exceptions(self):
         from litellm.exceptions import RateLimitError

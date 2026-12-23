@@ -111,7 +111,7 @@ from litellm.proxy.mcp_server.utils import (
     merge_mcp_headers,
     string_field,
 )
-from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.proxy.request_auth_context import LOG_DESTINATION_AUTH
 from litellm.types.mcp import (
     MCPAuth,
     MCPGatewaySession,
@@ -986,7 +986,7 @@ if MCP_AVAILABLE:
                 headers,
                 client_ip,
             ) = await get_or_extract_auth_context(request, getattr(ctx, "lifespan_context", None))
-            cleanup.callback(REQUEST_AUTH.reset, REQUEST_AUTH.set(auth))
+            cleanup.callback(LOG_DESTINATION_AUTH.reset, LOG_DESTINATION_AUTH.set(auth))
             yield operations.prepare_context(
                 auth,
                 token,

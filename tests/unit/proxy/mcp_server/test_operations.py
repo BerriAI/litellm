@@ -1042,6 +1042,28 @@ async def test_legacy_adapter_cleans_context_after_cancelled_operation():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [None, UserAPIKeyAuth(api_key="no-org")], ids=["anonymous", "a key without an org"])
+async def test_legacy_adapter_logs_for_the_messages_caller_and_leaves_the_requests_caller_alone(caller):
+    from types import SimpleNamespace
+
+    from litellm.proxy.mcp_server import server
+    from litellm.proxy.request_auth_context import REQUEST_AUTH, log_destination_auth
+
+    opened_by = UserAPIKeyAuth(org_id="org-1")
+    request = SimpleNamespace(session=object(), protocol_version="2025-06-18", method="tools/call")
+    auth = (caller, None, None, None, None, None, None)
+    token = REQUEST_AUTH.set(opened_by)
+    try:
+        with patch("litellm.proxy.mcp_server.server.get_or_extract_auth_context", AsyncMock(return_value=auth)):
+            async with server._legacy_operation_context(request, trace=False):
+                assert log_destination_auth() is caller
+                assert REQUEST_AUTH.get() is opened_by
+        assert log_destination_auth() is opened_by
+    finally:
+        REQUEST_AUTH.reset(token)
+
+
+@pytest.mark.asyncio
 async def test_legacy_adapter_cleans_context_when_trace_setup_fails():
     from types import SimpleNamespace
 

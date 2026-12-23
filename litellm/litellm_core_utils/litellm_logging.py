@@ -1794,9 +1794,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _inherit_org_s3_logging(self, kwargs: Mapping[str, object] | None) -> None:
         """A call made while the proxy serves an organization's request logs to that organization's S3 destination."""
-        from litellm.proxy.request_auth_context import REQUEST_AUTH
+        from litellm.proxy.request_auth_context import log_destination_auth
 
-        request_auth: Final = REQUEST_AUTH.get()
+        request_auth: Final = log_destination_auth()
         if request_auth is None or not request_auth.organization_metadata:
             return
         names: Final = (*(self.dynamic_success_callbacks or ()), *(self.dynamic_failure_callbacks or ()))
