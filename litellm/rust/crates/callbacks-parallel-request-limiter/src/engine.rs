@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use futures_util::future::join_all;
+use futures_util::future::{join, join_all};
 use litellm_python_compat::{
     BigInt,
     number::{self, PyNumber},
@@ -448,6 +448,10 @@ impl Engine {
             gauges,
         } = self.collect(descriptors, skip_tpm_check);
         let mut windowed = Response::ok(Vec::new());
+        let checks_gauges = !gauges.is_empty() && !skip_parallel_check;
+        let slot_id = parallel_slot_id
+            .map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_owned);
+        let mut same_trip_gauge = None;
         if !counters.is_empty() {
             let local =
                 Self::over_limit_list(&counters, &self.local_states(&counters), &metas, read_only);
@@ -455,9 +459,38 @@ impl Engine {
                 return Ok(local);
             }
             let states = if read_only {
-                self.read_without_incrementing(&counters, ctx).await?
+                let (states, gauge) = if checks_gauges {
+                    let (states, gauge) = join(
+                        self.read_without_incrementing(&counters, ctx),
+                        self.check_gauges(&gauges, &slot_id, true, ctx),
+                    )
+                    .await;
+                    (states, Some(gauge))
+                } else {
+                    (self.read_without_incrementing(&counters, ctx).await, None)
+                };
+                same_trip_gauge = gauge;
+                states?
             } else if self.store.has_redis() {
-                let states = self.sliding_window_redis(&counters, now_int, ctx).await?;
+                let states = if checks_gauges {
+                    let (states, gauge) = join(
+                        self.sliding_window_redis(&counters, now_int, ctx),
+                        self.check_gauges(&gauges, &slot_id, false, ctx),
+                    )
+                    .await;
+                    same_trip_gauge = Some(gauge);
+                    states
+                } else {
+                    self.sliding_window_redis(&counters, now_int, ctx).await
+                };
+                let states = match states {
+                    Ok(states) => states,
+                    Err(unverifiable) => {
+                        self.release_same_trip_slot(same_trip_gauge.as_ref(), &gauges, &slot_id)
+                            .await;
+                        return Err(unverifiable);
+                    }
+                };
                 let window = seconds(self.settings.window_size);
                 for (counter, state) in counters.iter().zip(&states) {
                     if let Some(count) = state.count {
@@ -482,15 +515,20 @@ impl Engine {
             };
             windowed = Self::over_limit_list(&counters, &states, &metas, read_only);
             if windowed.is_over() {
+                if !read_only {
+                    self.release_same_trip_slot(same_trip_gauge.as_ref(), &gauges, &slot_id)
+                        .await;
+                }
                 return Ok(windowed);
             }
         }
-        if gauges.is_empty() || skip_parallel_check {
+        if !checks_gauges {
             return Ok(windowed);
         }
-        let slot_id = parallel_slot_id
-            .map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_owned);
-        let gauge = self.check_gauges(&gauges, &slot_id, read_only, ctx).await?;
+        let gauge = match same_trip_gauge {
+            Some(gauge) => gauge?,
+            None => self.check_gauges(&gauges, &slot_id, read_only, ctx).await?,
+        };
         let mut statuses = windowed.statuses;
         statuses.extend(gauge.statuses);
         Ok(Response {
@@ -498,6 +536,23 @@ impl Engine {
             statuses,
             windows: None,
         })
+    }
+
+    async fn release_same_trip_slot(
+        &self,
+        gauge: Option<&Result<Response, Unverifiable>>,
+        gauges: &[GaugeSpec],
+        slot_id: &str,
+    ) {
+        if let Some(Ok(acquired)) = gauge
+            && !acquired.is_over()
+        {
+            self.release_slots(&SlotAcquisition {
+                slot_id: slot_id.to_owned(),
+                gauges: gauges.iter().map(|gauge| gauge.scope.clone()).collect(),
+            })
+            .await;
+        }
     }
 
     fn sliding_window_memory(

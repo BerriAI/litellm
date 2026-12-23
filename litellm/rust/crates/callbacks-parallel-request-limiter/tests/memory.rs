@@ -1104,3 +1104,47 @@ async fn a_slot_group_whose_script_fails_does_not_charge_the_groups_before_it_ag
         Some("100".to_owned())
     );
 }
+
+#[rstest]
+#[tokio::test]
+async fn a_request_another_pod_filled_the_window_against_holds_no_parallel_slot() {
+    let server = RedisServer::start().await.unwrap();
+    let client = client_of(&server);
+    let pod = || {
+        let remote = Remote {
+            client: client.clone(),
+            default_ttl: Duration::from_secs(60),
+        };
+        limiter_over(true, |_| RateLimits::new(Some(remote), None)).0
+    };
+    let limited = descriptors(json!([{
+        "key": "api_key",
+        "value": "k",
+        "rate_limit": {"requests_per_unit": 1, "max_parallel_requests": 5}
+    }]));
+    let admitted = LimiterState::default();
+    assert_eq!(
+        pod()
+            .pre_call(&admitted, facts(limited.clone(), None), None)
+            .await,
+        None
+    );
+
+    let refused = pod()
+        .pre_call(&LimiterState::default(), facts(limited, None), None)
+        .await
+        .unwrap();
+
+    assert_eq!(refused.headers["rate_limit_type"], "requests");
+    assert_eq!(
+        client
+            .send(commands::eval::<i64>(
+                &Script::new("return redis.call('ZCARD', KEYS[1])"),
+                &["{api_key:k}:max_parallel_requests"],
+                Vec::<String>::new(),
+            ))
+            .await
+            .unwrap(),
+        1
+    );
+}
