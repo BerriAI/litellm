@@ -140,7 +140,6 @@ import type {
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
 import { controlPlaneProxyOrigin, proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import {
-  ApiError,
   createApiClient,
   deriveErrorMessage,
   extractProxyErrorMessage,
@@ -161,7 +160,7 @@ import type {
 } from "./UsagePage/dailyActivityApi";
 import { fetchDailyActivityPages } from "./UsagePage/dailyActivityApi";
 import { resolveApiBase } from "@/lib/http/resolveApiBase";
-import { oauthClientMissingError } from "@/components/mcp_tools/types";
+import { isRefusal, oauthClientMissingError } from "@/components/mcp_tools/types";
 import {
   registerAuthHeaderNameGetter,
   registerAuthTokenGetter,
@@ -4671,7 +4670,7 @@ export const installMCPServers = async (
   try {
     return await apiClient.post(`/v1/mcp/server/install`, { accessToken, body: payload });
   } catch (error) {
-    if (error instanceof ApiError && [400, 401, 403, 422].includes(error.status)) {
+    if (isRefusal(error)) {
       return {
         imported: [],
         skipped: [],

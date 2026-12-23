@@ -2,10 +2,11 @@ from collections.abc import Iterator
 from hashlib import sha256
 from pathlib import Path
 from typing import Final
+from uuid import uuid4
 
 import pytest
 import yaml
-from integration._support.client import Gateway, gateway_from_environment
+from integration._support.client import JSON_OBJECT, Gateway, Scenario, gateway_from_environment, string_value
 from integration._support.database import write_rows
 from integration._support.mcp import McpPeer, call_tool, mcp_peer, tool_calls
 from integration._support.oauth_server import AuthorizationServer, oauth_server
@@ -76,6 +77,14 @@ def _permission(server: str, profile: str) -> dict[str, JsonValue]:
     return {"mcp_servers": [server], "mcp_auth_profiles": {server: profile}}
 
 
+def _access_group(gateway: Gateway, scenario: Scenario) -> str:
+    result: Final = gateway.request("POST", "/v1/access_group", {"access_group_name": uuid4().hex})
+    assert result.status_code == 201, result.text
+    group: Final = string_value(JSON_OBJECT.validate_json(result.content)["access_group_id"])
+    scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group}")
+    return group
+
+
 def _saved_grant(gateway: Gateway, key: str) -> list[dict[str, JsonValue]]:
     return gateway.rows(
         'SELECT p.mcp_auth_profiles, b.soft_budget FROM "LiteLLM_VerificationToken" k '
@@ -110,9 +119,9 @@ def test_each_key_selects_its_own_machine_on_the_interactive_server(
 ) -> None:
     gateway, peer, issuer = tickets
     with gateway.scenario() as scenario:
-        reader: Final = scenario.key(object_permission=_permission(_SERVER, "reader"))
+        reader: Final = scenario.key(object_permission=_permission(_SERVER, "reader"), soft_budget=17)
         writer: Final = scenario.key(object_permission=_permission(_SERVER, "Writer"))
-        assert _saved_grant(gateway, reader) == [{"mcp_auth_profiles": {_SERVER: "Reader"}, "soft_budget": None}]
+        assert _saved_grant(gateway, reader) == [{"mcp_auth_profiles": {_SERVER: "Reader"}, "soft_budget": 17}]
         assert _saved_grant(gateway, writer) == [{"mcp_auth_profiles": {_SERVER: "Writer"}, "soft_budget": None}]
         peer.drain()
         for key, expected in ((reader, "reader"), (writer, "writer"), (reader, "reader")):
@@ -141,7 +150,9 @@ def test_unknown_profile_leaves_no_key_permission_or_soft_budget(
 ) -> None:
     gateway, _, _ = tickets
     before: Final = _row_counts(gateway)
-    result: Final = gateway.request("POST", "/key/generate", {"object_permission": _permission(_SERVER, profile)})
+    result: Final = gateway.request(
+        "POST", "/key/generate", {"object_permission": _permission(_SERVER, profile), "soft_budget": 18}
+    )
     assert result.status_code == 400, result.text
     assert _row_counts(gateway) == before
 
@@ -155,7 +166,7 @@ def test_every_grant_requires_an_explicit_server_on_the_key(
         "mcp_servers": [_PLAIN],
         "mcp_auth_profiles": {_PLAIN: "Reader", _SERVER: "Writer"},
     }
-    response: Final = gateway.request("POST", "/key/generate", {"object_permission": permission})
+    response: Final = gateway.request("POST", "/key/generate", {"object_permission": permission, "soft_budget": 20})
     assert response.status_code == 400, response.text
     assert "mcp_servers" in response.text
     assert _row_counts(gateway) == before
@@ -273,23 +284,126 @@ def test_profile_grant_cannot_exceed_team_scope(tickets: tuple[Gateway, McpPeer,
         response: Final = gateway.request(
             "POST",
             "/key/generate",
-            {"team_id": team, "object_permission": _permission(_SERVER, "Reader")},
+            {"team_id": team, "object_permission": _permission(_SERVER, "Reader"), "soft_budget": 10},
         )
         assert response.status_code == 403, response.text
         assert _row_counts(gateway) == before
 
 
-@pytest.mark.parametrize("option", [{"soft_budget": 12}, {"access_group_ids": ["group"]}])
-def test_unsupported_options_leave_no_granted_key(
-    tickets: tuple[Gateway, McpPeer, AuthorizationServer], option: dict[str, JsonValue]
+def test_new_key_and_access_group_link_to_each_other(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
+    gateway, _, _ = tickets
+    with gateway.scenario() as scenario:
+        group: Final = _access_group(gateway, scenario)
+        key: Final = scenario.key(object_permission=_permission(_SERVER, "Reader"), access_group_ids=[group, group])
+        rows: Final = gateway.rows(
+            "SELECT k.access_group_ids, g.assigned_key_ids = ARRAY[k.token] AS linked "
+            'FROM "LiteLLM_VerificationToken" k JOIN "LiteLLM_AccessGroupTable" g '
+            "ON g.access_group_id = ANY(k.access_group_ids) WHERE k.token = %s",
+            (sha256(key.encode()).hexdigest(),),
+        )
+        assert rows == [{"access_group_ids": [group], "linked": True}]
+
+
+def test_missing_groups_are_named_and_nothing_is_saved(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
+    gateway, _, _ = tickets
+    with gateway.scenario() as scenario:
+        group: Final = _access_group(gateway, scenario)
+        missing: Final = sorted((uuid4().hex, uuid4().hex))
+        before: Final = _row_counts(gateway)
+        response: Final = gateway.request(
+            "POST",
+            "/key/generate",
+            {
+                "object_permission": _permission(_SERVER, "Reader"),
+                "access_group_ids": [missing[1], group, missing[0]],
+                "soft_budget": 12,
+            },
+        )
+        assert response.status_code == 400, response.text
+        assert f"Access group(s) not found: {missing[0]}, {missing[1]}" in response.text
+        assert _row_counts(gateway) == before
+
+
+def test_group_deleted_during_the_save_rolls_back_the_entire_granted_key(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer],
 ) -> None:
     gateway, _, _ = tickets
-    before: Final = _row_counts(gateway)
-    response: Final = gateway.request(
-        "POST", "/key/generate", {"object_permission": _permission(_SERVER, "Reader"), **option}
-    )
-    assert response.status_code == 400, response.text
-    assert _row_counts(gateway) == before
+    assert gateway.database_url is not None
+    with gateway.scenario() as scenario:
+        group: Final = _access_group(gateway, scenario)
+        before: Final = _row_counts(gateway)
+        write_rows(
+            "CREATE FUNCTION drop_groups() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            'DELETE FROM "LiteLLM_AccessGroupTable" WHERE access_group_id = ANY(NEW.access_group_ids); '
+            "RETURN NEW; END; $$",
+            (),
+            database_url=gateway.database_url,
+        )
+        try:
+            write_rows(
+                'CREATE TRIGGER drop_groups BEFORE INSERT ON "LiteLLM_VerificationToken" '
+                "FOR EACH ROW EXECUTE FUNCTION drop_groups()",
+                (),
+                database_url=gateway.database_url,
+            )
+            response: Final = gateway.request(
+                "POST",
+                "/key/generate",
+                {"object_permission": _permission(_SERVER, "Reader"), "access_group_ids": [group], "soft_budget": 12},
+            )
+            assert response.status_code == 409, response.text
+            assert _row_counts(gateway) == before
+        finally:
+            write_rows("DROP FUNCTION drop_groups() CASCADE", (), database_url=gateway.database_url)
+
+
+def test_a_group_that_still_lists_a_deleted_key_accepts_the_same_key_again(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer],
+) -> None:
+    gateway, _, _ = tickets
+    assert gateway.database_url is not None
+    with gateway.scenario() as scenario:
+        group: Final = _access_group(gateway, scenario)
+        value: Final = string_value(gateway.post("/key/generate", {})["key"])
+        gateway.post("/key/delete", {"keys": [value]})
+        token: Final = sha256(value.encode()).hexdigest()
+        write_rows(
+            'UPDATE "LiteLLM_AccessGroupTable" SET assigned_key_ids = ARRAY[%s] WHERE access_group_id = %s',
+            (token, group),
+            database_url=gateway.database_url,
+        )
+        scenario.key(key=value, object_permission=_permission(_SERVER, "Reader"), access_group_ids=[group])
+        assert gateway.rows(
+            'SELECT assigned_key_ids FROM "LiteLLM_AccessGroupTable" WHERE access_group_id = %s', (group,)
+        ) == [{"assigned_key_ids": [token]}]
+
+
+def test_transient_conflict_retries_the_entire_granted_key(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer],
+) -> None:
+    gateway, _, _ = tickets
+    assert gateway.database_url is not None
+    write_rows("CREATE SEQUENCE grant_attempt", (), database_url=gateway.database_url)
+    try:
+        write_rows(
+            "CREATE FUNCTION fail_first_grant() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            "IF nextval('grant_attempt') = 1 THEN RAISE serialization_failure; END IF; RETURN NEW; END; $$",
+            (),
+            database_url=gateway.database_url,
+        )
+        write_rows(
+            'CREATE TRIGGER fail_first_grant BEFORE INSERT ON "LiteLLM_VerificationToken" '
+            "FOR EACH ROW EXECUTE FUNCTION fail_first_grant()",
+            (),
+            database_url=gateway.database_url,
+        )
+        with gateway.scenario() as scenario:
+            key: Final = scenario.key(object_permission=_permission(_SERVER, "Reader"), soft_budget=12)
+            assert gateway.rows("SELECT last_value FROM grant_attempt", ()) == [{"last_value": 2}]
+            assert _saved_grant(gateway, key) == [{"mcp_auth_profiles": {_SERVER: "Reader"}, "soft_budget": 12}]
+    finally:
+        write_rows("DROP FUNCTION IF EXISTS fail_first_grant() CASCADE", (), database_url=gateway.database_url)
+        write_rows("DROP SEQUENCE grant_attempt", (), database_url=gateway.database_url)
 
 
 def test_skipped_grant_update_rolls_back_permission(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
@@ -309,7 +423,7 @@ def test_skipped_grant_update_rolls_back_permission(tickets: tuple[Gateway, McpP
             database_url=gateway.database_url,
         )
         response: Final = gateway.request(
-            "POST", "/key/generate", {"object_permission": _permission(_SERVER, "Writer")}
+            "POST", "/key/generate", {"object_permission": _permission(_SERVER, "Writer"), "soft_budget": 12}
         )
         assert response.status_code == 409, response.text
         assert _row_counts(gateway) == before
@@ -322,16 +436,16 @@ def test_duplicate_key_rolls_back_its_new_permission_and_budget(
 ) -> None:
     gateway, _, _ = tickets
     with gateway.scenario() as scenario:
-        original: Final = scenario.key(object_permission=_permission(_SERVER, "Reader"))
+        original: Final = scenario.key(object_permission=_permission(_SERVER, "Reader"), soft_budget=19)
         before: Final = _row_counts(gateway)
         duplicate: Final = gateway.request(
             "POST",
             "/key/generate",
-            {"key": original, "object_permission": _permission(_SERVER, "Writer")},
+            {"key": original, "object_permission": _permission(_SERVER, "Writer"), "soft_budget": 21},
         )
         assert duplicate.status_code == 409, duplicate.text
         assert _row_counts(gateway) == before
-        assert _saved_grant(gateway, original) == [{"mcp_auth_profiles": {_SERVER: "Reader"}, "soft_budget": None}]
+        assert _saved_grant(gateway, original) == [{"mcp_auth_profiles": {_SERVER: "Reader"}, "soft_budget": 19}]
 
 
 def test_missing_last_profile_stops_dispatch_even_when_the_server_has_a_working_default(

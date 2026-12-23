@@ -2313,6 +2313,7 @@ async def test_router_responses_call_with_client_credentials_and_no_rates_bills_
         pytest.param({"regional_processing_uplift_multiplier_eu": 1.1}, id="regional_processing_uplift_eu"),
         pytest.param({"regional_processing_uplift_multiplier_us": 1.1}, id="regional_processing_uplift_us"),
         pytest.param({"fedramp_uplift_multiplier": 1.1}, id="fedramp_uplift"),
+        pytest.param({"background_completion_window_discount_multiplier_2h": 0.7}, id="completion_window_discount"),
     ],
 )
 @pytest.mark.asyncio
@@ -2346,6 +2347,64 @@ async def test_router_responses_call_sending_no_rate_bills_the_providers_total(
     response: Final = await router.aresponses(model="openrouter-llama", input="hi", **not_a_rate)
 
     assert math.isclose(_response_cost(response), provider_total)
+
+
+@pytest.mark.asyncio
+async def test_responses_call_no_router_served_bills_the_providers_total_when_its_model_info_has_the_price_mark(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    provider_total: Final = 0.0000027
+    payload: Final = _minimal_responses_api_payload("resp_no_router", "meta-llama/llama-3.1-8b-instruct")
+    respx_mock.post("https://openrouter.ai/api/v1/responses").mock(
+        return_value=httpx.Response(200, json={**payload, "usage": {**payload["usage"], "cost": provider_total}})
+    )
+
+    response: Final = await litellm.aresponses(
+        model="openrouter/meta-llama/llama-3.1-8b-instruct",
+        input="hi",
+        api_key="fake-api-key",
+        model_info={"id": "abc123", "_request_set_prices": True},
+    )
+
+    assert math.isclose(_response_cost(response), provider_total)
+
+
+@pytest.mark.parametrize("region", ["eu", "us"])
+@pytest.mark.asyncio
+async def test_router_responses_call_bills_the_regional_uplift_its_request_sent(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, region: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "regional-gpt",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{region}.api.openai.com/v1",
+                    "api_key": "fake-api-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+                "model_info": {"id": f"regional-uplift-sent-{region}"},
+            }
+        ]
+    )
+    respx_mock.post(f"https://{region}.api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_uplift_sent", "gpt-4o-mini"))
+    )
+    uplift: Final = 2.0
+
+    without_uplift: Final = await router.aresponses(model="regional-gpt", input="hi")
+    with_uplift: Final = await router.aresponses(
+        model="regional-gpt", input="hi", **{f"regional_processing_uplift_multiplier_{region}": uplift}
+    )
+
+    assert _response_cost(without_uplift) > 0
+    assert math.isclose(_response_cost(with_uplift), uplift * _response_cost(without_uplift))
 
 
 def test_responses_with_a_call_id_that_is_not_a_string_still_sends_the_request(respx_mock: respx.MockRouter) -> None:
