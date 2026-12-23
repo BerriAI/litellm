@@ -288,14 +288,12 @@ class TestOllamaGetModelInfo:
             ("ollama_chat/key-probe", "api/chat", None, None, {}),
             ("ollama_chat/key-probe", "api/chat", "global-provider-key", None, {}),
             ("ollama_chat/key-probe", "api/chat", "global-provider-key", "module-ollama-key", {}),
-            ("ollama_chat/key-probe", "api/chat", None, "module-ollama-key", {"OLLAMA_API_KEY": "env-ollama-key"}),
             ("ollama/key-probe", "api/generate", None, "module-ollama-key", {"OLLAMA_API_KEY": "env-ollama-key"}),
         ],
         ids=[
             "openai-key-only",
             "global-key",
             "ollama-key-over-global-key",
-            "ollama-key-over-env-key",
             "ollama-route-keeps-the-env-key",
         ],
     )
@@ -483,6 +481,32 @@ class TestOllamaGetModelInfo:
         assert info["max_input_tokens"] == 8192
         assert models == ["ollama/key-probe"]
         assert (show.call_count, tags.call_count, global_server.call_count) == (1, 1, 0)
+
+    @pytest.mark.respx(assert_all_called=False)
+    def test_proxy_deployment_with_its_own_key_keeps_the_ollama_api_key_lookup(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        from litellm.proxy.auth.model_checks import deployment_model_info
+        from litellm.utils import cached_get_model_info_helper
+
+        monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
+        monkeypatch.setenv("OLLAMA_API_KEY", "env-ollama-key")
+        monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
+        show: Final = respx_mock.post("http://ollama-default.test:11434/api/show").respond(
+            200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+        )
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+        try:
+            info: Final = deployment_model_info(
+                "ollama_chat/key-probe", {"model": "ollama_chat/key-probe", "api_key": "deployment-key"}
+            )
+        finally:
+            litellm.get_model_info.cache_clear()
+            cached_get_model_info_helper.cache_clear()
+
+        assert info["max_input_tokens"] == 8192
+        assert {call.request.headers.get("authorization") for call in show.calls} == {"Bearer env-ollama-key"}
 
     def test_get_model_info_uses_explicit_api_key_for_provided_api_base(
         self, monkeypatch

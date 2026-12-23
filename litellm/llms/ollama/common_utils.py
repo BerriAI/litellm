@@ -150,14 +150,20 @@ class OllamaModelInfo(BaseLLMModelInfo):
         self.custom_llm_provider: Final = custom_llm_provider
 
     @staticmethod
-    def get_api_key(api_key: str | None = None) -> str | None:
+    def get_api_key(api_key: str | None = None, ollama_chat_key: str | None = None) -> str | None:
         """Get API key from environment variables or litellm configuration"""
         import os
 
         import litellm
         from litellm.secret_managers.main import get_secret_str
 
-        return api_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key or get_secret_str("OLLAMA_API_KEY")
+        return (
+            api_key
+            or os.environ.get("OLLAMA_API_KEY")
+            or ollama_chat_key
+            or litellm.api_key
+            or get_secret_str("OLLAMA_API_KEY")
+        )
 
     @staticmethod
     def get_api_base(api_base: str | None = None) -> str:
@@ -191,7 +197,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
         passed_api_base: Final = api_base
         default_base, route_key = self._ollama_chat_call_defaults(self.custom_llm_provider)
         base: Final = self.get_server_api_base(api_base or default_base)
-        api_key = self.get_api_key(api_key or route_key) if passed_api_base is None or api_key else None
+        api_key = self.get_api_key(api_key, route_key) if passed_api_base is None or api_key else None
         headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
         names: Final[set[str]] = set()
@@ -318,7 +324,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
         model = self._strip_ollama_model_prefix(model)
         passed_api_base: Final = api_base
         api_base = self.get_server_api_base(api_base or default_base)
-        api_key = self.get_api_key(api_key or route_key) if passed_api_base is None or api_key else None
+        api_key = self.get_api_key(api_key, route_key) if passed_api_base is None or api_key else None
         headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
         try:
