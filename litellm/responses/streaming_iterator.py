@@ -67,6 +67,7 @@ from litellm.litellm_core_utils.core_helpers import (
     stamp_litellm_bill_on_usage,
 )
 from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception, with_deployment_debug_info
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import (
     is_background_response,
     requests_background,
@@ -489,6 +490,9 @@ class UsageEstimator(Protocol):
         generated_reasoning: str,
         use_default_image_token_count: bool,
     ) -> ResponseAPIUsage | None: ...
+
+
+_RESPONSES_CALL_TYPES: Final = frozenset((CallTypes.responses.value, CallTypes.aresponses.value))
 
 
 class BaseResponsesAPIStreamingIterator:
@@ -1261,6 +1265,12 @@ class BaseResponsesAPIStreamingIterator:
         if self._failure_handled or self._reading_on_after_consumer_left:
             return
         self._failure_handled = True
+        if (
+            getattr(self.logging_obj, "call_type", None) in _RESPONSES_CALL_TYPES
+            and getattr(exception, "litellm_response_headers", None) is None
+        ):
+            request_ids: Final = provider_request_id_headers(self._raw_response_headers)
+            setattr(exception, "litellm_response_headers", request_ids)  # noqa: B010  # not declared on httpx errors
         self._record_partial_usage_for_failure()
 
         traceback_exception: Final = traceback.format_exc()
@@ -2171,6 +2181,15 @@ def partial_responses_incomplete_event_on_disconnect(stream: object) -> Response
         verbose_logger.debug("Failed to build partial Responses API response for disconnect billing: %s", e)
         return None
     return partial if isinstance(partial, ResponseIncompleteEvent) else None
+
+
+def provider_request_id_headers_of_responses_stream(stream: object) -> httpx.Headers | None:
+    if not isinstance(stream, BaseResponsesAPIStreamingIterator):
+        return None
+    headers: Final = as_str_mapping((get_hidden_params(stream) or {}).get("additional_headers"))
+    return provider_request_id_headers(
+        {name.removeprefix("llm_provider-"): value for name, value in (headers or {}).items()}
+    )
 
 
 @runtime_checkable
