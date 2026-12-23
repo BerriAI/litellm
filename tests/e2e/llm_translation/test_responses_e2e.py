@@ -55,6 +55,7 @@ class _OptionalResponsesBody(BaseModel):
 OPENAI_MINI_BACKEND: Final = "openai/gpt-6-luna"
 OPENAI_VISION_BACKEND: Final = "openai/gpt-6.1-sol"
 ANTHROPIC_BACKEND: Final = "anthropic/claude-haiku-4-5"
+ANTHROPIC_THINKING_BACKEND: Final = "anthropic/claude-opus-5-6"
 BEDROCK_CONVERSE_BACKEND: Final = "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0"
 VERTEX_BACKEND: Final = "vertex_ai/gemini-3.8-flash"
 GEMINI_BACKEND: Final = "gemini/gemini-3.8-flash"
@@ -161,6 +162,34 @@ class WeatherArguments(BaseModel):
     location: str
 
 
+INVENTORY_TOOL: Final[FunctionToolParam] = {
+    "type": "function",
+    "name": "get_inventory",
+    "description": "Look up the units in stock for one warehouse.",
+    "parameters": {
+        "type": "object",
+        "properties": {"warehouse": {"type": "string"}},
+        "required": ["warehouse"],
+    },
+    "strict": False,
+}
+THINK_TWICE_PROMPT: Final = (
+    "Before anything else, think about which warehouse to check first. Then write one sentence telling me your "
+    "plan. Then think again, carefully and at length, about whether Linz or Graz is the better first choice and "
+    "why. Only then call get_inventory for it."
+)
+THINK_TWICE_ATTEMPTS: Final = 4
+_THINKING_BLOCKS: Final = TypeAdapter(list[dict[str, object]])
+
+
+def _signed_thinking_block_count(response: Response) -> int:
+    return sum(
+        len(_THINKING_BLOCKS.validate_json(item.encrypted_content))
+        for item in response.output
+        if isinstance(item, ResponseReasoningItem) and item.encrypted_content
+    )
+
+
 class TestResponses:
     @pytest.mark.covers("llm.responses.openai.basic.nonstream.works")
     @meta(
@@ -210,12 +239,10 @@ class TestResponses:
         moderation: Final = TypeAdapter(dict[str, object]).validate_python(moderation_value)
         moderation_input: Final = TypeAdapter(dict[str, object]).validate_python(moderation["input"])
         moderation_output: Final = TypeAdapter(dict[str, object]).validate_python(moderation["output"])
-        assert moderation_input.get("type") == "moderation_result", (
-            f"unexpected input moderation: {moderation_input!r}"
+        assert moderation_input.get("type") == "moderation_result", f"unexpected input moderation: {moderation_input!r}"
+        assert moderation_output.get("type") == "moderation_result", (
+            f"unexpected output moderation: {moderation_output!r}"
         )
-        assert (
-            moderation_output.get("type") == "moderation_result"
-        ), f"unexpected output moderation: {moderation_output!r}"
 
         with pytest.raises(openai.BadRequestError) as exc_info:
             client.responses.create(
@@ -413,7 +440,9 @@ class TestResponses:
         )
         row = next((logged_row for logged_row in rows if (logged_row.spend or 0) > 0), None)
         assert row is not None, f"no costed spend row for response id {response.id}"
-        assert OPENAI_MINI_BACKEND.removeprefix("openai/") in (row.model or ""), f"unexpected spend row model: {row.model}"
+        assert OPENAI_MINI_BACKEND.removeprefix("openai/") in (row.model or ""), (
+            f"unexpected spend row model: {row.model}"
+        )
 
     @pytest.mark.covers("llm.responses.openai.tool_use.nonstream.works")
     @meta(
@@ -611,6 +640,71 @@ class TestResponses:
             extra_body=NO_PROXY_CACHE,
         )
         assert "47" in second.output_text, f"follow-up omitted tool result: {second.output_text!r}"
+
+    @meta(
+        Subject(
+            domain=Domain.LLM_TRANSLATION,
+            route=Route.RESPONSES,
+            providers=(Provider.ANTHROPIC,),
+            models=(ANTHROPIC_THINKING_BACKEND,),
+            capabilities=(Capability.FUNCTION_CALLING, Capability.REASONING),
+            mode=Mode.NONSTREAM,
+        )
+    )
+    def test_responses_anthropic_tool_output_continues_after_a_turn_with_two_thinking_blocks(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
+    ) -> None:
+        model: Final = _register(
+            proxy,
+            resources,
+            LiteLLMParamsBody(model=ANTHROPIC_THINKING_BACKEND, api_key="os.environ/ANTHROPIC_API_KEY"),
+        )
+        client: Final = sdk.openai(resources.key())
+        block_counts: Final[list[int]] = []  # mutable-ok: one entry per attempt, shown when no attempt qualifies
+
+        for _ in range(THINK_TWICE_ATTEMPTS):
+            first = client.responses.create(
+                model=model,
+                input=THINK_TWICE_PROMPT,
+                tools=[INVENTORY_TOOL],
+                reasoning={"effort": "high", "summary": "auto"},
+                include=["reasoning.encrypted_content"],
+                store=False,
+                max_output_tokens=16000,
+                extra_body=NO_PROXY_CACHE,
+            )
+            calls = _function_calls(first)
+            block_counts.append(_signed_thinking_block_count(first))
+            if block_counts[-1] < 2 or not calls:
+                continue
+            history: ResponseInputParam = [
+                {"role": "user", "content": THINK_TWICE_PROMPT},
+                *(cast(ResponseInputItemParam, item.model_dump(exclude_none=True)) for item in first.output),
+                *(
+                    cast(
+                        ResponseInputItemParam,
+                        {"type": "function_call_output", "call_id": call.call_id, "output": '{"units": 4711}'},
+                    )
+                    for call in calls
+                ),
+            ]
+            second = client.responses.create(
+                model=model,
+                input=history,
+                tools=[INVENTORY_TOOL],
+                reasoning={"effort": "high", "summary": "auto"},
+                include=["reasoning.encrypted_content"],
+                store=False,
+                max_output_tokens=16000,
+                extra_body=NO_PROXY_CACHE,
+            )
+            assert second.status == "completed", f"follow-up after a two-block turn did not complete: {second!r}"
+            return
+
+        pytest.fail(
+            f"Claude never wrote two thinking blocks before a function call in {THINK_TWICE_ATTEMPTS} attempts "
+            f"(blocks per attempt: {block_counts}), so the replay was never tested"
+        )
 
     @pytest.mark.covers("llm.responses.bedrock_converse.basic.nonstream.works")
     @meta(
