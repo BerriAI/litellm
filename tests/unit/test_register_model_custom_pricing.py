@@ -667,7 +667,11 @@ def test_register_model_keeps_a_catalog_rows_own_prices_when_the_lookup_fails(mo
     publish(litellm.model_cost)
 
     def lookup_tripped_by_a_concurrent_registration(
-        model: str, custom_llm_provider: str | None = None, *, catalog_only: bool = False
+        model: str,
+        custom_llm_provider: str | None = None,
+        *,
+        catalog_only: bool = False,
+        own_names_only: bool = False,
     ) -> NoReturn:
         raise RuntimeError("dictionary changed size during iteration")
 
@@ -710,11 +714,20 @@ def test_register_model_leaves_no_shadow_key_when_the_lookup_trips_once(
     lookups: Final = itertools.count()
 
     def lookup_tripped_once_by_a_concurrent_registration(
-        model: str, custom_llm_provider: str | None = None, *, catalog_only: bool = False
+        model: str,
+        custom_llm_provider: str | None = None,
+        *,
+        catalog_only: bool = False,
+        own_names_only: bool = False,
     ) -> object:
         if next(lookups) == 0:
             raise RuntimeError("dictionary changed size during iteration")
-        return real_lookup(model=model, custom_llm_provider=custom_llm_provider, catalog_only=catalog_only)
+        return real_lookup(
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            catalog_only=catalog_only,
+            own_names_only=own_names_only,
+        )
 
     with pytest.MonkeyPatch.context() as lookup_patch:
         lookup_patch.setattr(litellm.utils, "get_model_info_helper", lookup_tripped_once_by_a_concurrent_registration)
@@ -748,7 +761,11 @@ def test_register_model_bills_a_catalog_rows_tier_rates_the_same_when_the_lookup
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
     def lookup_tripped_by_a_concurrent_registration(
-        model: str, custom_llm_provider: str | None = None, *, catalog_only: bool = False
+        model: str,
+        custom_llm_provider: str | None = None,
+        *,
+        catalog_only: bool = False,
+        own_names_only: bool = False,
     ) -> NoReturn:
         raise RuntimeError("dictionary changed size during iteration")
 
@@ -805,7 +822,11 @@ def test_register_model_prices_a_provider_less_azure_ai_key_without_repricing_th
     publish(litellm.model_cost)
 
     def lookup_tripped_by_a_concurrent_registration(
-        model: str, custom_llm_provider: str | None = None, *, catalog_only: bool = False
+        model: str,
+        custom_llm_provider: str | None = None,
+        *,
+        catalog_only: bool = False,
+        own_names_only: bool = False,
     ) -> NoReturn:
         raise RuntimeError("dictionary changed size during iteration")
 
@@ -851,9 +872,18 @@ def test_register_model_keeps_the_prices_a_reload_adopts_while_it_registers(monk
     real_lookup: Final = litellm.utils.get_model_info_helper
 
     def lookup_racing_a_price_data_reload(
-        model: str, custom_llm_provider: str | None = None, *, catalog_only: bool = False
+        model: str,
+        custom_llm_provider: str | None = None,
+        *,
+        catalog_only: bool = False,
+        own_names_only: bool = False,
     ) -> object:
-        info: Final = real_lookup(model=model, custom_llm_provider=custom_llm_provider, catalog_only=catalog_only)
+        info: Final = real_lookup(
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            catalog_only=catalog_only,
+            own_names_only=own_names_only,
+        )
         if litellm.model_cost is not reloaded_cost_map:
             _publish(reloaded_cost_map)
         return info

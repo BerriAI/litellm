@@ -96,7 +96,18 @@ def _requests_recorded() -> float:
 
 
 @pytest.mark.parametrize(
-    "call_type", ["aget_interaction", "adelete_interaction", "avideo_content", "adelete_responses"]
+    "call_type",
+    [
+        "aget_interaction",
+        "adelete_interaction",
+        "avideo_content",
+        "adelete_responses",
+        "acreate_realtime_client_secret",
+        "acreate_realtime_transcription_session",
+        "arealtime_calls",
+        "acreate_realtime_translation_client_secret",
+        "arealtime_translation_calls",
+    ],
 )
 async def test_a_success_event_without_a_logging_payload_is_skipped(
     prometheus_logger: PrometheusLogger, call_type: str

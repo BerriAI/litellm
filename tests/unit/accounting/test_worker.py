@@ -4,7 +4,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain, repeat
 from types import MappingProxyType, SimpleNamespace
@@ -28,7 +28,7 @@ from litellm.proxy.common_utils.customer_usage import CustomerUsageAttribution
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, lock_teams
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner
-from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
+from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -120,13 +120,14 @@ def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMoc
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if '"LiteLLM_CronJob"' in statement:
             return ({"taken_at": "2026-01-01 00:00:00"},) if leader in (None, args[0]) else ()
-        if "set_config('statement_timeout'" in statement:
-            return ({"set_config": args[0]},)
         return await ledger.query(statement, *args)
+
+    async def execute(statement: str, *args: object) -> int:
+        return 0 if statement.startswith("SET LOCAL ") else await ledger.execute(statement, *args)
 
     transaction: Final = MagicMock()
     transaction.query_raw = AsyncMock(side_effect=query)
-    transaction.execute_raw = AsyncMock(side_effect=ledger.execute)
+    transaction.execute_raw = AsyncMock(side_effect=execute)
     return transaction
 
 
@@ -453,8 +454,8 @@ class _TeamLedger:
         return ({"batch_count": 0, "table_bytes": 0},)
 
     async def execute(self, query: str, *args: object) -> int:
-        if query == ROLLUP_LOCK_TIMEOUT_SQL:
-            self.lock_timeout_seconds = int(str(args[0]).removesuffix("ms")) / 1000
+        if query.startswith("SET LOCAL lock_timeout = "):
+            self.lock_timeout_seconds = int(query.removeprefix("SET LOCAL lock_timeout = ")) / 1000
         if "pg_advisory_xact_lock" in query:
             self.team_lock_waits += 1
         if "pg_advisory_xact_lock" in query and args[0] in self.held_teams:
@@ -722,6 +723,32 @@ async def test_a_failed_batch_of_retries_is_retried_whole_and_parks_whole_once_i
     assert (last.applied, last.failed, last.parked) == (0, 3, ("r1", "r2", "r3"))
     assert ledger.parked == {"r1", "r2", "r3"}, "every delivery of the batch parks, whatever failed it"
     assert ledger.pending == frozenset()
+
+
+async def _statement_limit_ms(seconds_left: float) -> int:
+    database: Final = _database_over(_RetryLedger("r1"))
+    repository: Final = AccountingDeliveryRepository(database, transaction_timeout=timedelta(seconds=seconds_left))
+    await repository.apply_pending(_raising_for("r1", ValueError("rejected")), retry_only=True, max_attempts=3)
+    transaction: Final = database.tx.return_value.__aenter__.return_value
+    (limit,) = {call.args[0] for call in transaction.execute_raw.await_args_list if "statement_timeout" in call.args[0]}
+    matched: Final = re.fullmatch(r"SET LOCAL statement_timeout = '(\d+)s'", limit)
+    assert matched is not None, limit
+    return int(matched[1]) * 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds_left", [0.4, 1.0, 44.012, 44.985])
+async def test_a_delivery_ends_its_statements_within_a_second_of_the_time_left(seconds_left: float) -> None:
+    assert 0 <= await _statement_limit_ms(seconds_left) - seconds_left * 1000 < 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("over_ms", [1, 300, 999])
+async def test_a_lock_wait_reaches_its_own_limit_before_the_statement_limit(over_ms: int) -> None:
+    """When both limits are equal Postgres reports a statement timeout, which charges the delivery an attempt that a
+    lock timeout would not."""
+    seconds_left: Final = (SPEND_ROLLUP_LOCK_TIMEOUT_MS + over_ms) / 1000
+    assert await _statement_limit_ms(seconds_left) > SPEND_ROLLUP_LOCK_TIMEOUT_MS
 
 
 class _RetryBacklog:

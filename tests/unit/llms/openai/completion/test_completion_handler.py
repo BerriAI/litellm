@@ -7,8 +7,11 @@ Regression tests for https://github.com/BerriAI/litellm/issues/27410
 
 
 import json
+import threading
+from collections.abc import Iterator
 from typing import Final
 
+import httpx
 import pytest
 import respx
 from httpx import Response
@@ -406,6 +409,47 @@ def test_text_completion_stream_forwards_stream_options_and_usage(monkeypatch):
     assert json.loads(route.calls[0].request.content)["stream_options"] == {
         "include_usage": True
     }
+
+
+class _ClosableBody(httpx.SyncByteStream):
+    def __init__(self, events: tuple[bytes, ...]) -> None:
+        self._events: Final = events
+        self.closed: Final = threading.Event()
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._events
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+@respx.mock
+def test_closing_a_text_completion_stream_after_its_first_chunk_closes_the_provider_response() -> None:
+    body: Final = _ClosableBody(
+        (
+            b'data: {"id":"cmpl-1","object":"text_completion","created":1,"model":"served",'
+            b'"choices":[{"index":0,"text":"Paris","finish_reason":null,"logprobs":null}]}\n\n',
+            b'data: {"id":"cmpl-1","object":"text_completion","created":1,"model":"served",'
+            b'"choices":[{"index":0,"text":" is","finish_reason":null,"logprobs":null}]}\n\n',
+            b"data: [DONE]\n\n",
+        )
+    )
+    respx.post("http://provider.test/v1/completions").mock(
+        return_value=Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+    )
+    stream: Final = litellm.completion(
+        model="text-completion-openai/served",
+        api_base="http://provider.test/v1",
+        api_key="<API_KEY>",
+        messages=[{"role": "user", "content": "The capital of France is"}],
+        stream=True,
+    )
+
+    _ = next(stream)
+    assert not body.closed.is_set()
+    stream.close()
+
+    assert body.closed.is_set()
 
 
 _TOOLS: Final = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
