@@ -3754,12 +3754,12 @@ fn a_stream_can_be_taken_over_on_a_context_window_error_only_by_a_fallback_the_w
 #[rstest]
 #[case::a_context_window_dict_target_for_the_order_the_hop_ran(
     json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
-    json!({"group": "primary", "order": 2, "depth": 1, "level": 1}),
+    json!({"group": "primary", "order": 2, "depth": 1, "level": 1, "attempted_targets": ["primary", {"model": "primary", "_target_order": 2}]}),
     false
 )]
 #[case::a_regular_dict_target_with_params_for_the_group_the_hop_ran(
     json!({"fallbacks": [{"primary": [{"model": "primary", "max_tokens": 16}]}]}),
-    json!({"group": "primary", "depth": 1, "level": 1}),
+    json!({"group": "primary", "depth": 1, "level": 1, "attempted_targets": ["primary", {"model": "primary", "max_tokens": 16}]}),
     false
 )]
 #[case::a_dict_target_for_another_group(
@@ -3769,7 +3769,12 @@ fn a_stream_can_be_taken_over_on_a_context_window_error_only_by_a_fallback_the_w
 )]
 #[case::a_dict_target_for_the_group_the_hop_ran_ahead_of_another_group(
     json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "max_tokens": 16}, "backup"]}]}),
-    json!({"group": "primary", "depth": 1, "level": 1}),
+    json!({"group": "primary", "depth": 1, "level": 1, "attempted_targets": ["primary", {"model": "primary", "max_tokens": 16}]}),
+    true
+)]
+#[case::a_chain_whose_every_group_was_tried(
+    json!({"context_window_fallbacks": [{"primary": ["backup", "other"]}]}),
+    json!({"group": "other", "depth": 2, "level": 2, "attempted_targets": ["primary", "backup", "other"]}),
     false
 )]
 #[case::another_group_after_the_bare_name_of_the_group_the_hop_ran(
@@ -3777,7 +3782,7 @@ fn a_stream_can_be_taken_over_on_a_context_window_error_only_by_a_fallback_the_w
     json!({"group": "primary", "depth": 1, "level": 1}),
     true
 )]
-fn a_fallback_hop_stream_is_not_taken_over_again_by_a_dict_target_of_its_own_group(
+fn a_fallback_hop_stream_is_taken_over_only_by_a_target_its_chain_has_not_tried(
     config: RouterConfig,
     #[case] settings: serde_json::Value,
     #[case] hop: serde_json::Value,
@@ -3786,6 +3791,69 @@ fn a_fallback_hop_stream_is_not_taken_over_again_by_a_dict_target_of_its_own_gro
     let router = router(config, settings, Arc::new(ScriptedHost::default()));
     let policy = router.stream_policy(&request(), &origin(hop), None);
     assert_eq!(policy.context_window_takeover, context_window_takeover);
+}
+
+#[rstest]
+#[case::past_a_dict_target_of_the_failed_group(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "max_tokens": 16}, "backup"]}]}),
+    &["primary", "backup"]
+)]
+#[case::once_through_groups_that_are_all_too_small(
+    json!({"context_window_fallbacks": [{"primary": ["backup", "other"]}]}),
+    &["backup", "other"]
+)]
+#[case::once_around_groups_that_point_at_each_other(
+    json!({"context_window_fallbacks": [{"primary": ["backup"]}, {"backup": ["other"]}, {"other": ["backup"]}]}),
+    &["backup", "other"]
+)]
+#[tokio::test]
+async fn streams_that_all_overflow_try_each_target_of_the_chain_once(
+    config: RouterConfig,
+    #[case] settings: serde_json::Value,
+    #[case] expected: &[&str],
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let hosted = router(with_other_group(config), settings, host.clone());
+    let served = overflow_until_nothing_takes_over(&hosted, &host, stream_origin(), Vec::new());
+    assert_eq!(served.await, expected);
+}
+
+fn with_other_group(config: RouterConfig) -> RouterConfig {
+    let other = serde_json::from_value(json!({
+        "model_name": "other", "litellm_params": {"model": "openai/d"}, "model_info": {"id": "o1"}
+    }))
+    .unwrap();
+    RouterConfig {
+        model_list: config.model_list.into_iter().chain([other]).collect(),
+        ..config
+    }
+}
+
+fn overflow_until_nothing_takes_over<'a>(
+    hosted: &'a Hosted,
+    host: &'a ScriptedHost,
+    origin: StreamOrigin,
+    served: Vec<String>,
+) -> std::pin::Pin<Box<dyn Future<Output = Vec<String>> + 'a>> {
+    Box::pin(async move {
+        let policy = hosted.router.stream_policy(&request(), &origin, None);
+        if !policy.context_window_takeover {
+            return served;
+        }
+        let response = hosted
+            .router
+            .fallback_stream(
+                host,
+                Op::ANTHROPIC_MESSAGES,
+                request(),
+                origin,
+                context_window(),
+            )
+            .await
+            .unwrap();
+        let served = served.into_iter().chain([response.name]).collect();
+        overflow_until_nothing_takes_over(hosted, host, response.origin, served).await
+    })
 }
 
 #[rstest]
@@ -4006,7 +4074,9 @@ async fn spent_stream_retries_hand_the_stream_over_to_the_fallbacks() {
         (
             "b1",
             1,
-            origin(json!({"group": "backup", "depth": 1, "level": 1, "deployment_id": "b1"})),
+            origin(
+                json!({"group": "backup", "depth": 1, "level": 1, "deployment_id": "b1", "attempted_targets": ["primary", "backup"]})
+            ),
             1,
         )
     );
@@ -4136,7 +4206,9 @@ async fn a_response_says_where_its_stream_came_from() {
 
     assert_eq!(
         response.origin,
-        origin(json!({"group": "backup", "depth": 1, "level": 1, "deployment_id": "b1"}))
+        origin(
+            json!({"group": "backup", "depth": 1, "level": 1, "deployment_id": "b1", "attempted_targets": ["primary", "backup"]})
+        )
     );
 }
 

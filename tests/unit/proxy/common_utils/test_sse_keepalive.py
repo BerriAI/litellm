@@ -90,6 +90,24 @@ async def test_ping_emitted_while_waiting_for_first_chunk():
 
 
 @pytest.mark.asyncio
+async def test_the_first_ping_waits_while_the_caller_holds_it_and_later_pings_do_not():
+    async def slow_stream() -> AsyncGenerator[str, None]:
+        await asyncio.sleep(0.2)
+        yield MESSAGE_START_CHUNK
+        await asyncio.sleep(0.2)
+        yield TEXT_DELTA_CHUNK
+
+    wrapped: Final = wrap_sse_stream_with_keepalive_pings(
+        stream=slow_stream(), ping_interval_seconds=0.05, holds_first_ping=lambda: True
+    )
+    collected: Final = [chunk async for chunk in wrapped]
+
+    assert collected[0] == MESSAGE_START_CHUNK
+    assert collected[1] == ANTHROPIC_PING_SSE_CHUNK
+    assert collected[-1] == TEXT_DELTA_CHUNK
+
+
+@pytest.mark.asyncio
 async def test_no_pings_when_chunks_arrive_faster_than_interval():
     async def fast_stream() -> AsyncGenerator[str, None]:
         yield MESSAGE_START_CHUNK
