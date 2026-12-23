@@ -1633,20 +1633,21 @@ def should_redact_message_logging(model_call_details: dict) -> bool:
 def mcp_tool_log_settings(request_log: object) -> Mapping[str, bool]:
     """How a tool call's log follows the request that ran it, and a failed call's spend row the call's own log.
 
-    Opting out of global redaction only keeps the tool's arguments, the rest of its log stays redacted. A guardrail
-    can add a litellm_metadata without the request's headers, so an opt-out header is looked up in metadata too."""
+    Opting out of global redaction only keeps the tool's arguments, the rest of its log stays redacted. The gateway
+    puts the request's headers in litellm_metadata on the APIs where metadata is the client's own, else in metadata,
+    where a guardrail can add a litellm_metadata without them."""
     details: Final = _as_mapping(attribute_or_none(request_log, "model_call_details")) or {}
-    if litellm.turn_off_message_logging is not True:
-        return {"turn_off_message_logging": True} if should_redact_message_logging({**details}) else {}
     params: Final = _as_mapping(details.get("litellm_params")) or {}
-    opts_out: Final = not all(
-        should_redact_message_logging({**details, "litellm_params": read})
-        for read in (params, {"metadata": params.get("metadata")})
-    )
+    litellm_metadata: Final = _as_mapping(params.get("litellm_metadata")) or {}
+    metadata: Final = litellm_metadata if "headers" in litellm_metadata else _as_mapping(params.get("metadata")) or {}
+    headers: Final = {**(_as_mapping(metadata.get("headers")) or {})}
+    redacts: Final = should_redact_message_logging({**details, "litellm_params": {"metadata": {"headers": headers}}})
+    if litellm.turn_off_message_logging is not True:
+        return {"turn_off_message_logging": True} if redacts else {}
     keeps_arguments: Final = keeps_mcp_tool_arguments(
         attribute_or_none(request_log, "standard_callback_dynamic_params")
     )
-    return {KEEP_MCP_TOOL_ARGUMENTS: True} if opts_out or keeps_arguments else {}
+    return {KEEP_MCP_TOOL_ARGUMENTS: True} if keeps_arguments or not redacts else {}
 
 
 def redact_message_input_output_from_logging(
