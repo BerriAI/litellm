@@ -11,7 +11,7 @@ released unchanged after moderation passes.
 """
 
 import json
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from typing import Any, Final, List, Literal, Optional
 
 import pytest
@@ -699,9 +699,10 @@ class _RewritingGuardrail(CustomGuardrail):
 
 
 @pytest.mark.asyncio
-async def test_buffered_mode_delivers_rewritten_anthropic_tool_use_and_text_chunks() -> None:
+async def test_buffered_rewrite_mode_delivers_rewritten_anthropic_tool_use_and_text_chunks() -> None:
     guardrail: Final = _RewritingGuardrail(guardrail_name="buffered-rewriter", event_hook="post_call")
     guardrail.streaming_buffer_until_moderated = True
+    guardrail.streaming_transform_mode = "buffered_rewrite"
 
     async def anthropic_stream() -> AsyncGenerator[bytes, None]:
         yield _sse_event(
@@ -781,17 +782,19 @@ async def test_buffered_mode_delivers_rewritten_anthropic_tool_use_and_text_chun
     ) == {"secret": "safe-arg"}
 
 
+async def _responses_stream_without_a_text_position() -> AsyncGenerator[Mapping[str, object], None]:
+    yield {"type": "response.output_text.delta", "delta": f"raw {ORIGINAL_MARKER}"}
+
+
 @pytest.mark.asyncio
-async def test_buffered_mode_withholds_every_chunk_when_rewrite_is_undeliverable() -> None:
+async def test_buffered_rewrite_mode_withholds_every_chunk_when_rewrite_is_undeliverable() -> None:
     guardrail: Final = _RewritingGuardrail(guardrail_name="buffered-undeliverable", event_hook="post_call")
     guardrail.streaming_buffer_until_moderated = True
-
-    async def unplaceable_responses_stream() -> AsyncGenerator[Mapping[str, object], None]:
-        yield {"type": "response.output_text.delta", "delta": f"raw {ORIGINAL_MARKER}"}
+    guardrail.streaming_transform_mode = "buffered_rewrite"
 
     stream: Final = UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
         user_api_key_dict=UserAPIKeyAuth(api_key="test", request_route="/v1/responses"),
-        response=unplaceable_responses_stream(),
+        response=_responses_stream_without_a_text_position(),
         request_data={
             "input": "hi",
             "guardrail_to_apply": guardrail,
@@ -802,3 +805,30 @@ async def test_buffered_mode_withholds_every_chunk_when_rewrite_is_undeliverable
         await anext(stream)
     assert failure.value.status_code == 500
     assert ORIGINAL_MARKER not in str(failure.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "stream"),
+    [("/v1/messages", _anthropic_stream), ("/v1/responses", _responses_stream_without_a_text_position)],
+    ids=["messages", "responses-text-without-a-position"],
+)
+async def test_buffered_stream_is_released_as_sent_when_the_guardrail_did_not_ask_for_rewrites(
+    route: str, stream: Callable[[], AsyncGenerator[object, None]]
+) -> None:
+    guardrail: Final = _RewritingGuardrail(guardrail_name="buffered-block-only", event_hook="post_call")
+    guardrail.streaming_buffer_until_moderated = True
+
+    received: Final = [
+        chunk
+        async for chunk in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test", request_route=route),
+            response=stream(),
+            request_data={
+                "guardrail_to_apply": guardrail,
+                "metadata": {"guardrails": [guardrail.guardrail_name]},
+            },
+        )
+    ]
+
+    assert received == [chunk async for chunk in stream()]

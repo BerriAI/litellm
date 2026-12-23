@@ -844,8 +844,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self.apply_to_output = apply_to_output
         self.mask_tool_calls: Final = mask_tool_calls
         self.callback_role: Final = _callback_role
-        if self.output_parse_pii and not self.apply_to_output and not hasattr(self, "streaming_buffer_until_moderated"):
-            self.streaming_buffer_until_moderated = True
+        if self.output_parse_pii and not self.apply_to_output:
+            self.streaming_transform_mode: Final = "buffered_rewrite"
 
         # When output_parse_pii or apply_to_output is enabled, the guardrail must
         # also run on post_call to unmask/mask the response.  Expand the event_hook
@@ -2310,7 +2310,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     async def _restore_chat_in_mixed_stream(
         self,
         chunks: Sequence[object],
-        guardrail: CustomGuardrail,
         request_data: dict[str, object],  # mutable-ok: guardrail handlers share the per-request state dict
         held_text: Mapping[int, str],
         streamed_tokens: Mapping[int, _TokenCounts],
@@ -2329,7 +2328,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             ended: Final = handler.released_stream_as_ended(chat_chunks)
             await handler.process_output_streaming_response(
                 responses_so_far=[chunk for chunk in ended if isinstance(chunk, ModelResponseStream)],
-                guardrail_to_apply=guardrail,
+                guardrail_to_apply=self,
                 request_data=request_data,
                 deliver_ended_stream_rewrites=True,
             )
@@ -2369,9 +2368,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             self._unmask_sse_bytes_chunk(chunk, pii_tokens) if isinstance(chunk, bytes) else chunk
             async for chunk in _prepended(first_event, rest)
         ]
-        guardrail: Final[CustomGuardrail] = self if self.callback_role != "scan" else _PresidioRestoreGuardrail(self)
         chunks: Final = await self._restore_chat_in_mixed_stream(
-            (*chat_prefix, *tail), guardrail, request_data, held_text, streamed_tokens, pii_tokens, reused
+            (*chat_prefix, *tail), request_data, held_text, streamed_tokens, pii_tokens, reused
         )
         events: Final = [chunk for chunk in chunks if _is_responses_stream_item(chunk)]
         if len(events) == 1 and stream_item_field(events[0], "type") in (
@@ -2385,7 +2383,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         try:
             await OpenAIResponsesHandler().process_output_streaming_response(
                 responses_so_far=rewritten,
-                guardrail_to_apply=guardrail,
+                guardrail_to_apply=self,
                 request_data=request_data,
                 deliver_ended_stream_rewrites=True,
             )
@@ -2722,24 +2720,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             self.presidio_analyze_chunk_size_bytes = self._coerce_analyze_chunk_size(
                 litellm_params.presidio_analyze_chunk_size_bytes
             )
-
-
-class _PresidioRestoreGuardrail(CustomGuardrail):
-    def __init__(self, presidio: _OPTIONAL_PresidioPIIMasking) -> None:
-        super().__init__(guardrail_name=presidio.guardrail_name)
-        self._presidio: Final = presidio
-
-    async def apply_guardrail(
-        self,
-        inputs: "GenericGuardrailAPIInputs",
-        request_data: dict[str, object],  # mutable-ok: CustomGuardrail.apply_guardrail passes a plain dict
-        input_type: Literal["request", "response"],
-        logging_obj: Optional["LiteLLMLoggingObj"] = None,
-    ) -> "GenericGuardrailAPIInputs":
-        metadata: Final = cast("Mapping[str, object]", request_data.get("metadata") or {})  # cast-ok: hook metadata
-        return await self._presidio.apply_exact_unmask(
-            inputs, _metadata_pii_tokens(metadata), _reused_pii_tokens(metadata)
-        )
 
 
 OPTIONAL_PresidioPIIMasking = _OPTIONAL_PresidioPIIMasking

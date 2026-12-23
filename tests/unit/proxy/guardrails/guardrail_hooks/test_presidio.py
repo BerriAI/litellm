@@ -8515,13 +8515,43 @@ async def test_literal_tokens_in_request_or_tool_arguments_are_reserved_and_neve
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("kind", "field"), [("function_call", "arguments"), ("custom_tool_call", "input")])
-async def test_responses_history_tool_masking_keeps_the_same_prefix_on_later_turns(kind: str, field: str) -> None:
-    history: Final = [
-        {"role": "user", "content": "call Ann Lee"},
-        {"type": kind, "call_id": "call_1", "name": "lookup", field: '{"guest":"Jane Doe"}'},
-        {"type": f"{kind}_output", "call_id": "call_1", "output": "done"},
-    ]
+@pytest.mark.parametrize(
+    ("calls", "field"),
+    [
+        (
+            (
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": '{"guest":"Jane Doe"}'},
+                {"type": "function_call_output", "call_id": "call_1", "output": "met Bob Ray"},
+            ),
+            "arguments",
+        ),
+        (
+            (
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "lookup", "input": '{"guest":"Jane Doe"}'},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "met Bob Ray"},
+            ),
+            "input",
+        ),
+        (
+            (
+                {
+                    "type": "mcp_call",
+                    "id": "mcp_1",
+                    "server_label": "guests",
+                    "name": "lookup",
+                    "arguments": '{"guest":"Jane Doe"}',
+                    "output": "met Bob Ray",
+                },
+            ),
+            "arguments",
+        ),
+    ],
+    ids=["function_call", "custom_tool_call", "mcp_call"],
+)
+async def test_responses_history_tool_masking_keeps_the_same_prefix_on_later_turns(
+    calls: tuple[Mapping[str, str], ...], field: str
+) -> None:
+    history: Final = [{"role": "user", "content": "call Ann Lee"}, *calls]
     first: Final = {"instructions": "ask Alice Jones", "input": copy.deepcopy(history)}
     later: Final = {
         "instructions": "ask Alice Jones",
@@ -8533,6 +8563,7 @@ async def test_responses_history_tool_masking_keeps_the_same_prefix_on_later_tur
     assert first["instructions"] == "ask <PERSON_1>"
     assert first["input"][0]["content"] == "call <PERSON_2>"
     assert json.loads(first["input"][1][field]) == {"guest": "<PERSON_3>"}
+    assert first["input"][-1]["output"] == "met <PERSON_4>"
     assert later["input"][: len(history)] == first["input"]
     assert later["input"][-1]["content"] == "call <PERSON_4>"
 
@@ -8763,6 +8794,7 @@ async def test_reversible_presidio_restores_anthropic_streaming_tool_use_via_uni
             user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/messages"),
             response=upstream(),
             request_data=request_data,
+            buffer_until_moderated_default=True,
         )
     ]
 
@@ -8832,6 +8864,45 @@ async def test_reversible_presidio_restores_anthropic_streaming_tool_use_via_pro
 
 
 @pytest.mark.asyncio
+async def test_reversible_presidio_relays_each_a2a_event_before_the_agent_sends_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm.logging_callback_manager, "add_litellm_callback", lambda _cb: None)
+    callbacks: Final = initialize_presidio(
+        LitellmParams(
+            guardrail="presidio",
+            mode="pre_call",
+            default_on=True,
+            presidio_filter_scope="input",
+            output_parse_pii=True,
+            presidio_analyzer_api_base="http://127.0.0.1:9",
+            presidio_anonymizer_api_base="http://127.0.0.1:9",
+            pii_entities_config={PiiEntityType.EMAIL_ADDRESS: PiiAction.MASK},
+        ),
+        {"guardrail_name": "presidio-a2a-stream"},
+    )
+    monkeypatch.setattr(litellm, "callbacks", list(callbacks))
+    sent: Final[list[str]] = []  # mutable-ok: records what the agent has produced so far
+
+    async def agent() -> AsyncIterator[Mapping[str, object]]:
+        for text in ("Mail ", "<EMAIL_ADDRESS_1>", " now"):
+            sent.append(text)
+            artifact = {"artifactId": "reply", "parts": [{"kind": "text", "text": text}]}
+            yield {"jsonrpc": "2.0", "id": "1", "result": {"kind": "artifact-update", "artifact": artifact}}
+
+    sent_when_received: Final = [
+        len(sent)
+        async for _ in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=agent(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/a2a/my-agent/message/stream"),
+            request_data={"metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": _REVERSIBLE_EMAIL}}},
+        )
+    ]
+
+    assert sent_when_received == [1, 2, 3]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("uses_unified_hook", (False, True), ids=("direct", "unified"))
 @pytest.mark.parametrize("has_delta", (False, True), ids=("item-only", "cut-argument-delta"))
 async def test_reversible_presidio_restores_finished_responses_tool_item_without_an_envelope(
@@ -8865,7 +8936,11 @@ async def test_reversible_presidio_restores_finished_responses_tool_item_without
     data: Final = {"metadata": {"pii_tokens": {token: original}}}
     stream: Final = (
         UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
-            user_api_key_dict=auth, response=upstream(), request_data=data, guardrail_to_apply=guardrail
+            user_api_key_dict=auth,
+            response=upstream(),
+            request_data=data,
+            guardrail_to_apply=guardrail,
+            buffer_until_moderated_default=True,
         )
         if uses_unified_hook
         else guardrail.async_post_call_streaming_iterator_hook(

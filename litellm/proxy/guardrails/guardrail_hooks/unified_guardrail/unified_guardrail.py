@@ -1353,7 +1353,8 @@ class UnifiedLLMGuardrails(CustomLogger):
         end_of_stream_only: object = _streaming_setting("streaming_end_of_stream_only", False)
         # "block_only" (default) drops guardrail text rewrites on the streaming
         # path; "incremental_diff" emits them as synthetic deltas (see
-        # _run_incremental_transform_stream).
+        # _run_incremental_transform_stream); "buffered_rewrite" writes them into
+        # the withheld chunks before a buffered stream is released.
         streaming_transform_mode: Final = _streaming_setting("streaming_transform_mode", "block_only")
         # Withhold every chunk until end-of-stream moderation passes, then
         # release the original chunks (clean) or only the block message
@@ -1755,7 +1756,8 @@ class UnifiedLLMGuardrails(CustomLogger):
                     return
 
                 deliver_rewrites: Final = (
-                    bool(buffer_until_moderated)
+                    streaming_transform_mode == "buffered_rewrite"
+                    and bool(buffer_until_moderated)
                     and not chunks_yielded
                     and not release_on_scan
                     and type(endpoint_translation).delivers_ended_stream_rewrites

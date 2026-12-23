@@ -1020,11 +1020,13 @@ def _has_content_position(event: object) -> bool:
     )
 
 
-def _released_stream_output(responses_so_far: Sequence[object]) -> tuple[Mapping[str, object], ...]:
+def _released_stream_output(
+    responses_so_far: Sequence[object], *, at_stream_positions: bool = False
+) -> tuple[Mapping[str, object], ...]:
     text_events: Final = _events_of_types(responses_so_far, _OUTPUT_TEXT_EVENT_TYPES)
     tool_items: Final = _released_tool_call_items(responses_so_far)
     reasoning_items: Final = _released_reasoning_items(responses_so_far)
-    if not reasoning_items and not all(_has_content_position(event) for event in text_events):
+    if not reasoning_items and not at_stream_positions:
         released_text: Final = "".join(_stream_part_texts(text_events).values())
         message_items: Final = (_released_message_item(released_text),) if released_text else ()
         return (*message_items, *tool_items)
@@ -1036,8 +1038,11 @@ def _released_stream_output(responses_so_far: Sequence[object]) -> tuple[Mapping
     return (*aligned_items, *tool_items)
 
 
-def _released_envelope(responses_so_far: Sequence[object]) -> Mapping[str, object]:
-    response: Final = {"status": "incomplete", "output": list(_released_stream_output(responses_so_far))}
+def _released_envelope(
+    responses_so_far: Sequence[object], *, at_stream_positions: bool = False
+) -> Mapping[str, object]:
+    output: Final = _released_stream_output(responses_so_far, at_stream_positions=at_stream_positions)
+    response: Final = {"status": "incomplete", "output": list(output)}
     return {"type": ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE.value, "response": response}
 
 
@@ -2336,7 +2341,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             and not _has_unplaceable_stream_text(responses_so_far)
         ):
             await self.process_output_streaming_response(
-                responses_so_far=[*responses_so_far, _released_envelope(responses_so_far)],
+                responses_so_far=[*responses_so_far, _released_envelope(responses_so_far, at_stream_positions=True)],
                 guardrail_to_apply=guardrail_to_apply,
                 litellm_logging_obj=litellm_logging_obj,
                 user_api_key_dict=user_api_key_dict,

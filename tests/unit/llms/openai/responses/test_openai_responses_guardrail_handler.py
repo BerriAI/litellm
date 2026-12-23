@@ -8211,17 +8211,18 @@ class TestReasoningOutputReachesOutputGuardrails:
 
         assert released[-1]["response"]["output"][0]["content"] == ({"type": "reasoning_text", "text": "a persimmon"},)
 
-    def test_released_stream_without_reasoning_text_holds_the_message_at_its_stream_position(self) -> None:
+    def test_released_stream_without_reasoning_text_keeps_the_flat_envelope(self) -> None:
         events: Final = [
             {"type": "response.output_item.added", "output_index": 0, "item": {"id": "rs_1", "type": "reasoning"}},
             {"type": "response.output_text.delta", "output_index": 3, "content_index": 0, "delta": "hello"},
             {"type": "response.output_item.done", "output_index": 3, "item": _message_item("hello")},
         ]
-        handler: Final = OpenAIResponsesHandler()
 
-        released: Final = handler.released_stream_as_ended(events)
+        released: Final = OpenAIResponsesHandler().released_stream_as_ended(events)
 
-        assert handler.message_part_texts(released[-1]["response"]) == {(3, 0): "hello"}
+        assert released[-1]["response"]["output"] == [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]}
+        ]
 
     def test_released_stream_mid_delta_without_reasoning_stays_unenveloped(self) -> None:
         events: Final = [{"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "hi"}]

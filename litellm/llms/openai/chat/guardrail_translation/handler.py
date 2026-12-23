@@ -1739,7 +1739,6 @@ def _function_call_of(message: object) -> object:
 def _legacy_function_call_tasks(
     messages: Iterable[object],
 ) -> tuple[tuple[int, dict[str, object]], ...]:  # mutable-ok: the dict shape guardrail tool_calls inputs take
-    """The deprecated `function_call` of each message, paired with its message index."""
     calls: Final = ((msg_idx, _function_call_of(message)) for msg_idx, message in enumerate(messages))
     return tuple((msg_idx, {"type": "function", "function": call}) for msg_idx, call in calls if call)
 
