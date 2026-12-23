@@ -16,7 +16,7 @@ import respx
 import litellm
 from litellm._internal_context import in_post_response_phase
 from litellm.caching.caching import Cache, LiteLLMCacheType
-from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler, in_memory_cache_obj
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.integrations.custom_logger import CustomLogger
@@ -1164,6 +1164,93 @@ async def test_a_chat_call_still_serves_its_own_entry_with_unparseable_tool_argu
     assert provider.call_count == 1
     assert isinstance(repeat, litellm.ModelResponse)
     assert repeat.choices[0].message.tool_calls[0].function.arguments == '{"city": paris}'
+
+
+@pytest.mark.usefixtures("router_redis")
+@pytest.mark.asyncio
+async def test_a_bridged_messages_call_on_a_worker_still_holding_a_replaced_unparseable_chat_entry_serves_the_new_one(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caller_cache_key: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.REDIS, url="redis://router-unit.example:6379/0"))
+    provider: Final = respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_UNPARSEABLE_TOOL_CALL_CHAT_BODY),
+            httpx.Response(200, json=dict(_CHAT_BODY)),
+            httpx.Response(200, json=dict(_CHAT_BODY)),
+        ]
+    )
+    await _chat_call(caller_cache_key)
+    await _await_cache_writes()
+    await _chat_call(caller_cache_key)
+    stale_worker_copy: Final = in_memory_cache_obj.get_cache(caller_cache_key)
+    await _bridged_messages_call(_SELF_HOSTED_MODEL, caller_cache_key)
+    in_memory_cache_obj.set_cache(caller_cache_key, stale_worker_copy)
+
+    repeat: Final = await _bridged_messages_call(_SELF_HOSTED_MODEL, caller_cache_key)
+
+    assert stale_worker_copy is not None
+    assert repeat["content"] == [{"type": "text", "text": "ALPHA"}]
+    assert provider.call_count == 2
+
+
+def _chat_reply(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content).get("stream") is True:
+        return httpx.Response(200, content=_CHAT_STREAM_BODY, headers={"content-type": "text/event-stream"})
+    return httpx.Response(200, json=dict(_CHAT_BODY))
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_bridged_messages_call_on_an_unparseable_chat_entry_streams_from_the_provider(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caller_cache_key: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    await _keyed_unparseable_chat_entry_on_an_exact_cache(monkeypatch, respx_mock, caller_cache_key)
+    provider: Final = respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(side_effect=_chat_reply)
+
+    text: Final = await _streamed_chat_bridge_text(caller_cache_key)
+
+    assert text == "BETA"
+    assert json.loads(provider.calls.last.request.content)["stream"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_retried_native_messages_call_leaves_a_chat_entry_with_unparseable_tool_arguments_to_the_chat_client(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caller_cache_key: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    chat_upstream: Final = await _keyed_unparseable_chat_entry_on_an_exact_cache(
+        monkeypatch, respx_mock, caller_cache_key
+    )
+    messages_upstream: Final = respx_mock.post(url__regex=_ANTHROPIC_URL).mock(side_effect=_anthropic_reply)
+    messages: Final = [{"role": "user", "content": "which greek letter?"}]
+    shared_logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-4-5",
+        messages=messages,
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 12, 23, 12, 0, 0),
+        litellm_call_id="retried-call",
+        function_id="retried-call",
+    )
+
+    replies: Final = [
+        await handler.anthropic_messages(
+            **_NATIVE_MODEL,
+            max_tokens=16,
+            messages=messages,
+            cache_key=caller_cache_key,
+            litellm_logging_obj=shared_logging_obj,
+        )
+        for _ in range(2)
+    ]
+    await _await_cache_writes()
+    chat_repeat: Final = await _chat_call(caller_cache_key)
+
+    assert [reply["type"] for reply in replies] == ["message", "message"]
+    assert messages_upstream.call_count == 2
+    assert chat_upstream.call_count == 1
+    assert chat_repeat.choices[0].message.tool_calls[0].function.arguments == '{"city": paris}'
 
 
 @pytest.mark.parametrize(

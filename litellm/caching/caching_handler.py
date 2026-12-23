@@ -402,9 +402,34 @@ class _UnservedEntry:
     entry: object
 
 
+@dataclass(frozen=True, slots=True)
+class _CallingContext:
+    entry: _UnservedEntry | None = None
+    serves_messages_call: bool = False
+    serves_chat_call: bool = False
+
+
 def _calling_handler(request_kwargs: Mapping[str, object]) -> "LLMCachingHandler | None":
     calling_handler: Final[object] = getattr(request_kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
     return calling_handler if isinstance(calling_handler, LLMCachingHandler) else None
+
+
+def _calling_context(request_kwargs: Mapping[str, object], original_function: Callable[..., object]) -> _CallingContext:
+    calling_handler: Final = _calling_handler(request_kwargs)
+    if calling_handler is None:
+        return _CallingContext()
+    calling_call_type: Final = str(calling_handler.original_function.__name__)
+    if calling_call_type == original_function.__name__:
+        return _CallingContext(
+            entry=calling_handler.entry_from_calling_handler,
+            serves_messages_call=calling_handler.serves_messages_call,
+            serves_chat_call=calling_handler.serves_chat_call,
+        )
+    return _CallingContext(
+        entry=calling_handler.unserved_entry,
+        serves_messages_call=calling_call_type in _MESSAGES_CALL_TYPES,
+        serves_chat_call=calling_call_type in _CHAT_CALL_TYPES,
+    )
 
 
 def _in_requested_stream_mode(call_type: str, kwargs: Mapping[str, object], cached_result: object) -> object:
@@ -657,11 +682,10 @@ class LLMCachingHandler:
         self.preset_cache_key: object = None
         self.bridged_call_stores_entry = False
         self.unserved_entry: _UnservedEntry | None = None
-        calling_handler: Final = _calling_handler(request_kwargs)
-        self.entry_from_calling_handler = None if calling_handler is None else calling_handler.unserved_entry
-        calling_call_type: Final = None if calling_handler is None else str(calling_handler.original_function.__name__)
-        self.serves_messages_call = calling_call_type in _MESSAGES_CALL_TYPES
-        self.serves_chat_call = calling_call_type in _CHAT_CALL_TYPES
+        calling_context: Final = _calling_context(request_kwargs, original_function)
+        self.entry_from_calling_handler = calling_context.entry
+        self.serves_messages_call = calling_context.serves_messages_call
+        self.serves_chat_call = calling_context.serves_chat_call
         self.original_function = original_function
         self.start_time = start_time
         if litellm.cache is not None and isinstance(litellm.cache.cache, RedisCache):
@@ -1437,13 +1461,18 @@ class LLMCachingHandler:
             if handed_over is not None and handed_over.cache_key == self.preset_cache_key
             else await self._read_cache_entry(request_kwargs, self.dual_cache)
         )
-        if self.dual_cache is None or not _cached_entry_does_not_fit(call_type, worker_entry):
+        if self.dual_cache is None or not self._cannot_serve(call_type, worker_entry):
             return worker_entry
         shared_entry: Final = await self._read_cache_entry(request_kwargs, None)
-        if shared_entry is None or _cached_entry_does_not_fit(call_type, shared_entry):
+        if shared_entry is None or self._cannot_serve(call_type, shared_entry):
             return worker_entry
         self._forget_worker_copy()
         return shared_entry
+
+    def _cannot_serve(self, call_type: str, entry: object) -> bool:
+        return _cached_entry_does_not_fit(call_type, entry) or (
+            self.serves_messages_call and _cannot_become_an_anthropic_message(entry)
+        )
 
     def _leave_unserved_entry(self, call_type: str, entry: object) -> None:
         if call_type in _MESSAGES_CALL_TYPES:
@@ -1819,6 +1848,7 @@ class LLMCachingHandler:
             self.bridged_call_stores_entry
             and handed_over is not None
             and not _cached_entry_does_not_fit(bridged_call_type, handed_over.entry)
+            and not _cannot_become_an_anthropic_message(handed_over.entry)
         )
 
     _should_store_result_in_cache = should_store_result_in_cache
