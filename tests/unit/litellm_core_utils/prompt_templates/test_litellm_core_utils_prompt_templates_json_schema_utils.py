@@ -541,6 +541,25 @@ class TestDropNonPythonRegexPatterns:
 
         assert drop_non_python_regex_patterns(schema) is schema
 
+    @pytest.mark.parametrize(
+        "unserializable",
+        [{1: "integer key"}, {"default": object()}, {"default": 2**70}, {"title": "\ud800"}],
+        ids=["integer_key", "arbitrary_object", "integer_past_64_bits", "lone_surrogate"],
+    )
+    def test_a_rejected_pattern_is_dropped_from_a_schema_that_is_not_plain_json(
+        self, unserializable: dict[object, object]
+    ):
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
+            drop_non_python_regex_patterns,
+        )
+
+        schema = {"type": "object", "properties": {"id": {"type": "string", "pattern": r"\p{L}+", **unserializable}}}
+
+        assert drop_non_python_regex_patterns(schema) == {
+            "type": "object",
+            "properties": {"id": {"type": "string", **unserializable}},
+        }
+
     def test_pattern_keys_inside_data_positions_are_not_regexes(self):
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
             drop_non_python_regex_patterns,

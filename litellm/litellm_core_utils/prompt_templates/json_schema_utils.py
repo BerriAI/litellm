@@ -9,6 +9,11 @@ from urllib.parse import unquote
 
 from pydantic import TypeAdapter
 
+try:
+    import meteorjson
+except ImportError:
+    meteorjson = None
+
 _TOP_LEVEL_SCHEMA_COMBINATORS: Final = ("allOf", "anyOf", "oneOf")
 _OPENAI_REJECTED_TOP_LEVEL_SCHEMA_KEYS: Final = ("enum", "const", "not")
 _LOCAL_SCHEMA_REF_PREFIXES: Final = (("#/$defs/", "$defs"), ("#/definitions/", "definitions"))
@@ -432,7 +437,20 @@ def with_sanitized_schema_at(
 def _schema_without_rejected_regex(
     schema: Mapping[str, object], rejected: Callable[[str], bool]
 ) -> Mapping[str, object]:
+    if not _may_hold_a_regex_keyword(schema):
+        return schema
     return _schema_rebuilt(schema, partial(_node_without_rejected_regex, rejected=rejected), _subschemas)
+
+
+def _may_hold_a_regex_keyword(schema: Mapping[str, object]) -> bool:
+    """A ``pattern`` or ``patternProperties`` key always serializes as ``"pattern...``, so a schema whose JSON lacks
+    those bytes has no regex to drop and skips the level-by-level rebuild."""
+    if meteorjson is None:
+        return True
+    try:
+        return b'"pattern' in meteorjson.dumps(schema)
+    except (TypeError, RecursionError):
+        return True
 
 
 def _schema_rebuilt(
