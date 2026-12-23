@@ -1,3 +1,4 @@
+import hashlib
 import json
 import threading
 import uuid
@@ -373,6 +374,38 @@ def test_team_and_key_writes_refuse_s3_destination_fields(rig: Rig) -> None:
             for path, body in refused
         }
         assert set(statuses.values()) <= {400, 422}, statuses
+
+
+def test_a_team_or_key_that_already_has_s3_destination_fields_can_still_be_edited(rig: Rig) -> None:
+    def fields(bucket: str) -> dict[str, JsonValue]:
+        settings: Final[JsonValue] = {"success_callback": ["s3_v2"], "callback_vars": {"s3_bucket_name": bucket}}
+        return {"logging": [_s3_entry(bucket)], "callback_settings": settings}
+
+    with rig.proxy.scenario() as scenario:
+        team: Final = scenario.team()
+        key: Final = scenario.key()
+        stored: Final = json.dumps({"cost_center": "cc-1", **fields("own-bucket")})
+        write_rows(
+            'UPDATE "LiteLLM_TeamTable" SET metadata = %s::jsonb WHERE team_id = %s',
+            (stored, team),
+            database_url=rig.proxy.database_url,
+        )
+        write_rows(
+            'UPDATE "LiteLLM_VerificationToken" SET metadata = %s::jsonb WHERE token = %s',
+            (stored, hashlib.sha256(key.encode()).hexdigest()),
+            database_url=rig.proxy.database_url,
+        )
+        for path, target, read in (
+            ("/team/update", {"team_id": team}, lambda: rig.proxy.get("/team/info", {"team_id": team})["team_info"]),
+            ("/key/update", {"key": key}, lambda: rig.proxy.get("/key/info", {"key": key})["info"]),
+        ):
+            shown: Final = object_value(object_value(read())["metadata"])
+            edited: Final = rig.proxy.request("POST", path, {**target, "metadata": {**shown, "cost_center": "cc-2"}})
+            assert edited.status_code == 200, edited.text
+            saved: Final = object_value(object_value(read())["metadata"])
+            assert saved == {**shown, "cost_center": "cc-2"}, saved
+            moved: Final = rig.proxy.request("POST", path, {**target, "metadata": {**saved, **fields("other-bucket")}})
+            assert moved.status_code == 400, moved.text
 
 
 def test_an_organization_entry_is_checked_when_it_is_saved(rig: Rig) -> None:

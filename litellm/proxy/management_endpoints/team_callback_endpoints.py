@@ -38,6 +38,7 @@ from litellm.proxy.common_utils.callback_config_validation import (
     conflicting_callback_var_error,
     conflicting_span_scope_error,
     cross_entry_family_error,
+    s3_destination_error,
     stored_callback_entries,
 )
 from litellm.proxy.common_utils.callback_utils import (  # noqa: F401  # legacy module exports
@@ -111,7 +112,9 @@ def _callback_config_error(message: str) -> HTTPException:
 
 
 def _validate_team_callback(data: "AddTeamCallback") -> None:
-    error: Final = callback_config_error(data.callback_name, data.callback_vars, data.callback_type)
+    error: Final = s3_destination_error(data.callback_vars) or callback_config_error(
+        data.callback_name, data.callback_vars, data.callback_type
+    )
     if error is not None:
         raise _callback_config_error(error)
 

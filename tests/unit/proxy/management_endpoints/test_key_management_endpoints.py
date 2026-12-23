@@ -25720,6 +25720,26 @@ def test_prepare_metadata_fields(monkeypatch: pytest.MonkeyPatch) -> None:
         ) == expected
 
 
+def test_a_key_update_accepts_s3_destination_fields_only_as_they_are_stored() -> None:
+    def updated(bucket: str) -> dict[str, JsonValue]:
+        metadata: Final[dict[str, JsonValue]] = {
+            "logging": [{"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": bucket}}]
+        }
+        return prepare_metadata_fields(
+            data=UpdateKeyRequest(key="sk-test", metadata=metadata),
+            non_default_values={"metadata": {**metadata, "cost_center": "cc-2"}},
+            existing_metadata={
+                "logging": [{"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "stored"}}],
+                "cost_center": "cc-1",
+            },
+        )["metadata"]
+
+    assert updated("stored")["cost_center"] == "cc-2"
+    with pytest.raises(HTTPException, match="s3_bucket_name") as refused:
+        updated("another")
+    assert refused.value.status_code == 400
+
+
 @pytest.mark.asyncio
 async def test_key_generate_reads_the_team_from_the_writer_database_not_the_cache(
     monkeypatch: pytest.MonkeyPatch,

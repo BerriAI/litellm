@@ -145,10 +145,9 @@ from litellm.proxy.common_utils.callback_config_validation import (
     InvalidLoggingMetadata,
     mixpanel_logging_metadata_error,
     normalize_logging_entries,
-    s3_destination_error,
     string_keyed,
 )
-from litellm.proxy.common_utils.callback_utils import encrypt_callback_vars
+from litellm.proxy.common_utils.callback_utils import encrypt_callback_vars, new_s3_destination_error
 from litellm.proxy.common_utils.json_merge_patch import apply_json_merge_patch
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import (
@@ -325,13 +324,12 @@ class _TeamIdGroupRow(TypedDict):
     _count: _TeamIdKeyCount
 
 
-def raise_on_invalid_team_logging_shape(metadata: object) -> None:
+def raise_on_invalid_team_logging_shape(metadata: object, stored: object = None) -> None:
     entries: Final = normalize_logging_entries(string_keyed(metadata).get("logging"))
     if isinstance(entries, InvalidLoggingMetadata):
         raise HTTPException(status_code=400, detail={"error": entries.message})
-    sources: Final = (*entries, string_keyed(string_keyed(metadata).get("callback_settings")))
-    s3_error: Final = next(
-        (error for source in sources if (error := s3_destination_error(source.get("callback_vars"))) is not None), None
+    s3_error: Final = new_s3_destination_error("logging", metadata, stored) or new_s3_destination_error(
+        "callback_settings", metadata, stored
     )
     if s3_error is not None:
         raise HTTPException(status_code=400, detail={"error": s3_error})
@@ -3077,7 +3075,7 @@ async def update_team(
             TeamMemberBudgetHandler.strip_system_managed_metadata_keys(metadata_update)
 
         if "metadata" in updated_kv:
-            raise_on_invalid_team_logging_shape(updated_kv.get("metadata"))
+            raise_on_invalid_team_logging_shape(updated_kv.get("metadata"), existing_team_row.metadata)
             stored_metadata: Final[Mapping[str, JsonValue] | None] = (
                 {
                     key: value

@@ -20777,3 +20777,4 @@ def test_team_metadata_refuses_s3_destination_fields(field: str, name: str) -> N
         raise_on_invalid_team_logging_shape(metadata)
     assert error.value.status_code == 400
     assert name in str(error.value.detail)
+    raise_on_invalid_team_logging_shape({**metadata, "cost_center": "cc-2"}, metadata)

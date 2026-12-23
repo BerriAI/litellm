@@ -41,6 +41,7 @@ from litellm.proxy.common_utils.callback_config_validation import (
     InvalidLoggingMetadata,
     normalize_logging_entries,
     object_sequence,
+    s3_destination_error,
     string_keyed,
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
@@ -818,6 +819,19 @@ def decrypt_callback_vars(metadata: object) -> Any:
 
 def decrypted_callback_metadata(metadata: object) -> object:
     return _transform_callback_vars(metadata, _decrypt_or_passthrough)
+
+
+def new_s3_destination_error(
+    field: Literal["logging", "callback_settings"], metadata: object, stored: object
+) -> str | None:
+    """Refuse S3 destination fields in a key's or team's ``metadata[field]``, unless the save leaves it as stored."""
+    sent: Final = string_keyed(decrypted_callback_metadata(metadata)).get(field)
+    if sent == string_keyed(decrypted_callback_metadata(stored)).get(field):
+        return None
+    entries: Final = (string_keyed(sent),) if field == "callback_settings" else normalize_logging_entries(sent)
+    if isinstance(entries, InvalidLoggingMetadata):
+        return None
+    return next((e for entry in entries if (e := s3_destination_error(entry.get("callback_vars"))) is not None), None)
 
 
 def decrypted_logging_entries(metadata: object) -> object:

@@ -117,6 +117,7 @@ from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
     decrypted_logging_entries,
     encrypt_callback_vars,
+    new_s3_destination_error,
 )
 from litellm.proxy.common_utils.config_sync_pubsub import (
     coordination_redis_cache,
@@ -1056,13 +1057,13 @@ def _caller_may_generate_key(
     )
 
 
-def raise_on_invalid_key_logging_config(metadata: Mapping[str, object] | None) -> None:
+def raise_on_invalid_key_logging_config(metadata: Mapping[str, object] | None, stored: object = None) -> None:
     """Key-level logging writes go through key metadata, not /team/callback.
 
     Without this the same New Relic config the team endpoint rejects would be
     accepted here and then silently ignored or misrouted at request time.
     """
-    error: Final = logging_metadata_config_error(metadata)
+    error: Final = logging_metadata_config_error(metadata) or new_s3_destination_error("logging", metadata, stored)
     if error is not None:
         raise HTTPException(status_code=400, detail={"error": error})
 
@@ -1074,9 +1075,9 @@ def raise_on_invalid_key_expiry_alert_days(metadata: Mapping[str, object] | None
         raise HTTPException(status_code=400, detail={"error": error})
 
 
-def raise_on_invalid_key_metadata(metadata: Mapping[str, object] | None) -> None:
+def raise_on_invalid_key_metadata(metadata: Mapping[str, object] | None, stored: object = None) -> None:
     """Every key metadata check that rejects a write: logging config and expiry alert days."""
-    raise_on_invalid_key_logging_config(metadata)
+    raise_on_invalid_key_logging_config(metadata, stored)
     raise_on_invalid_key_expiry_alert_days(metadata)
     error: Final = lens_logging_metadata_error(metadata)
     if error is not None:
@@ -3247,7 +3248,7 @@ def prepare_metadata_fields(
     """
     Check LiteLLM_ManagementEndpoint_MetadataFields (proxy/_types.py) for fields that are allowed to be updated
     """
-    raise_on_invalid_key_metadata(non_default_values.get("metadata"))
+    raise_on_invalid_key_metadata(non_default_values.get("metadata"), existing_metadata)
 
     if "metadata" not in non_default_values:  # allow user to set metadata to none
         non_default_values["metadata"] = existing_metadata.copy()

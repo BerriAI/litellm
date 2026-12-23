@@ -55,9 +55,6 @@ def callback_config_error(
         return mixpanel_v2_error
     if not callback_vars:
         return None
-    s3_error: Final = s3_destination_error(callback_vars)
-    if s3_error is not None:
-        return s3_error
     arize_error: Final = (
         _arize_sampling_rate_error(callback_name, callback_vars)
         or _arize_otlp_protocol_error(callback_name, callback_vars, callback_type)
