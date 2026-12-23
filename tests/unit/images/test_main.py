@@ -1206,3 +1206,39 @@ async def test_aimage_generation_waits_for_the_provider_without_holding_a_thread
     images: Final = TypeAdapter(tuple[Image, ...]).validate_python(response.data)
     assert images[0].b64_json == "aW1n"
     assert upstream_threads.get_nowait() is threading.current_thread()
+
+
+@pytest.mark.asyncio
+async def test_aimage_generation_keeps_serving_while_vertex_credentials_load(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    loading: Final = threading.Event()
+    other_request_served: Final = threading.Event()
+    served_while_loading: Final[SimpleQueue[bool]] = SimpleQueue()
+
+    def slow_token(*_args: object, **_kwargs: object) -> tuple[str, str]:
+        loading.set()
+        served_while_loading.put(other_request_served.wait(timeout=2))
+        return "vertex-token", "image-project"
+
+    async def serve_other_request() -> None:
+        while not loading.is_set():
+            await asyncio.sleep(0)
+        other_request_served.set()
+
+    respx_mock.post(host="us-central1-aiplatform.googleapis.com").respond(
+        json={"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}]}
+    )
+    with patch("litellm.llms.vertex_ai.vertex_llm_base.VertexBase._ensure_access_token", side_effect=slow_token):
+        await asyncio.gather(
+            litellm.aimage_generation(
+                model="vertex_ai/gemini-2.5-flash-image",
+                prompt="a red circle",
+                vertex_project="image-project",
+                vertex_location="us-central1",
+            ),
+            serve_other_request(),
+        )
+    assert served_while_loading.get_nowait()
