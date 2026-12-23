@@ -1149,6 +1149,10 @@ def routed_model_name(llm_router: Router, listed_name: str) -> str:
     return llm_router.registry().resolve(listed_name, kind="alias") or listed_name
 
 
+def non_empty_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mapping[str, object]:
     try:
         return get_catalog_model_info(model, custom_llm_provider)
@@ -1156,21 +1160,34 @@ def _catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mappin
         return MappingProxyType({})
 
 
-def model_info_cost_map_entry(model: str) -> Mapping[str, object]:
+def model_info_cost_map_entry(model: str, custom_llm_provider: str | None = None) -> Mapping[str, object]:
     provider, _, _ = model.partition("/")
+    if custom_llm_provider:
+        return _catalog_entry(model, custom_llm_provider=custom_llm_provider) or (
+            _catalog_entry(model.rsplit("/", 1)[-1], custom_llm_provider=custom_llm_provider)
+            if provider == custom_llm_provider
+            else MappingProxyType({})
+        )
     return _catalog_entry(model) or _catalog_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
 
 
 _OLLAMA_PROVIDERS: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OLLAMA_CHAT.value})
 
 
-def deployment_model_info(model: str, litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+def deployment_model_info(
+    model: str, litellm_params: Mapping[str, object], custom_llm_provider: str | None = None
+) -> Mapping[str, object]:
     """``get_model_info`` for a deployment, asking the server it is served from when the provider has to be asked."""
-    if not looks_up_model_info_at_runtime(model, None):
-        return litellm.get_model_info(model)
+    provider: Final = custom_llm_provider or None
+    if not looks_up_model_info_at_runtime(model, provider):
+        return (
+            litellm.get_model_info(model, custom_llm_provider=provider)
+            if provider is not None
+            else litellm.get_model_info(model)
+        )
     server: Final = deployment_server(litellm_params)
-    model_info: Final = with_batch_rates(get_model_info_for_call(model, None, *server))
-    if model.partition("/")[0] not in _OLLAMA_PROVIDERS:
+    model_info: Final = with_batch_rates(get_model_info_for_call(model, provider, *server))
+    if (provider or model.partition("/")[0]) not in _OLLAMA_PROVIDERS:
         return model_info
     reported: Final = server_reported_model_info(model, server.api_base, server.api_key if server.api_base else None)
     return {**model_info, **{name: value for name, value in reported.items() if model_info.get(name) is None}}

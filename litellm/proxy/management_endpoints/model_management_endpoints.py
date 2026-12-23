@@ -85,6 +85,7 @@ from litellm.proxy.auth.model_checks import (
     WildcardDeployment,
     deployment_model_info,
     model_info_cost_map_entry,
+    non_empty_str,
     wildcard_deployment_priced_model,
     wildcard_row_filled_model,
 )
@@ -1528,7 +1529,14 @@ def _cost_map_entry(
     db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow = _NO_LISTED_ROW
 ) -> Mapping[str, object]:
     lookup: Final = _looked_up_model(db_model, incoming_model_info, listed_row)
-    return MappingProxyType({}) if lookup is None else model_info_cost_map_entry(lookup)
+    if lookup is None:
+        return MappingProxyType({})
+    custom_llm_provider: Final = (
+        None
+        if isinstance(incoming_model_info.get("base_model"), str)
+        else non_empty_str(db_model.litellm_params.custom_llm_provider)
+    )
+    return model_info_cost_map_entry(lookup, custom_llm_provider=custom_llm_provider)
 
 
 def _displayed_entry(
@@ -1538,8 +1546,14 @@ def _displayed_entry(
     lookup: Final = _looked_up_model(db_model, incoming_model_info, listed_row)
     if lookup is None or COST_MAP_LOOKUP_KEY not in incoming_model_info:
         return MappingProxyType({})
+    served_params: Final = _served_litellm_params(db_model, listed_row.llm_router)
+    custom_llm_provider: Final = (
+        None
+        if isinstance(incoming_model_info.get("base_model"), str)
+        else non_empty_str(served_params.get("custom_llm_provider"))
+    )
     try:
-        return deployment_model_info(lookup, _served_litellm_params(db_model, listed_row.llm_router))
+        return deployment_model_info(lookup, served_params, custom_llm_provider=custom_llm_provider)
     except Exception:  # noqa: BLE001  # the lookup raises bare Exception for unmapped models
         return MappingProxyType({})
 
@@ -1595,7 +1609,12 @@ def _unlisted_wildcard_entries(
 def _requested_model_entry(litellm_params: BaseModel | None) -> Mapping[str, object]:
     """The cost map entry of a model the same request moves the deployment to, whose prices a client also shows."""
     model: Final = getattr(litellm_params, "model", None)
-    return model_info_cost_map_entry(model) if isinstance(model, str) and "*" not in model else MappingProxyType({})
+    custom_llm_provider: Final = non_empty_str(getattr(litellm_params, "custom_llm_provider", None))
+    return (
+        model_info_cost_map_entry(model, custom_llm_provider=custom_llm_provider)
+        if isinstance(model, str) and "*" not in model
+        else MappingProxyType({})
+    )
 
 
 def _prices_typed_on_model_info(
