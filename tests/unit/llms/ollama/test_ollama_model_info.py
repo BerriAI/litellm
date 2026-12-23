@@ -846,7 +846,7 @@ def test_proxy_model_info_reads_the_ollama_server_when_no_row_of_the_model_provi
     asked_about: Callable[[str, str], Mapping[str, str]],
     deployed: tuple[Callable[[str, str], Mapping[str, str]], ...],
 ) -> None:
-    from litellm.proxy.auth.model_checks import deployment_model_info
+    from litellm.proxy.proxy_server import get_litellm_model_info
 
     name: Final = pick_name()
     litellm_params: Final = asked_about(provider, name)
@@ -871,7 +871,7 @@ def test_proxy_model_info_reads_the_ollama_server_when_no_row_of_the_model_provi
     )
     litellm.get_model_info.cache_clear()
     try:
-        model_info: Final = deployment_model_info(litellm_params["model"], litellm_params)
+        model_info: Final = get_litellm_model_info({"litellm_params": litellm_params, "model_info": {}})
     finally:
         litellm.get_model_info.cache_clear()
 
@@ -891,7 +891,7 @@ def test_proxy_model_info_reads_the_ollama_server_when_no_row_of_the_model_provi
 def test_a_deployed_ollama_model_asks_the_server_only_for_proxy_model_info_never_on_the_call_path(
     monkeypatch: pytest.MonkeyPatch, deployment: Callable[[str, str], Mapping[str, str]]
 ) -> None:
-    from litellm.proxy.auth.model_checks import deployment_model_info
+    from litellm.proxy.proxy_server import get_litellm_model_info
 
     name: Final = _bare_name_another_provider_prices()
     litellm_params: Final = deployment("ollama_chat", name)
@@ -914,7 +914,7 @@ def test_a_deployed_ollama_model_asks_the_server_only_for_proxy_model_info_never
             api_base=litellm_params["api_base"],
         )
         asked_on_the_call_path: Final = tuple(asked)
-        model_info: Final = deployment_model_info(litellm_params["model"], litellm_params)
+        model_info: Final = get_litellm_model_info({"litellm_params": litellm_params, "model_info": {}})
     finally:
         litellm.get_model_info.cache_clear()
 
@@ -965,10 +965,11 @@ def test_an_ollama_model_is_never_priced_at_the_rates_of_another_provider_with_t
     assert (model_info["litellm_provider"], model_info["max_input_tokens"]) == (provider, 8192)
 
 
+@pytest.mark.parametrize("same_name", [False, True], ids=["other-name", "same-name"])
 def test_proxy_model_info_for_an_ollama_deployment_priced_as_a_base_model_reads_that_base_model(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, same_name: bool
 ) -> None:
-    from litellm.proxy.auth.model_checks import deployment_model_info
+    from litellm.proxy.proxy_server import get_litellm_model_info
 
     base_model: Final = _bare_name_another_provider_prices()
     asked: Final[list[str]] = []  # mutable-ok: the stub records each lookup
@@ -976,11 +977,20 @@ def test_proxy_model_info_for_an_ollama_deployment_priced_as_a_base_model_reads_
         "litellm.module_level_client.post",
         lambda url, json, headers=None, timeout=None: asked.append(json["name"]) or DummyResponse({}, status_code=200),
     )
-    litellm_params: Final = {"model": "my-llama", "custom_llm_provider": "ollama", "api_base": "https://ollama.test"}
-    litellm.Router(model_list=[{"model_name": "priced", "litellm_params": litellm_params}])
+    litellm_params: Final = {
+        "model": base_model if same_name else "my-llama",
+        "custom_llm_provider": "ollama",
+        "api_base": "https://ollama.test",
+    }
+    deployment: Final = {
+        "model_name": "priced",
+        "litellm_params": litellm_params,
+        "model_info": {"base_model": base_model},
+    }
+    litellm.Router(model_list=[deployment])
     litellm.get_model_info.cache_clear()
     try:
-        model_info: Final = deployment_model_info(base_model, litellm_params)
+        model_info: Final = get_litellm_model_info(deployment)
     finally:
         litellm.get_model_info.cache_clear()
 
@@ -989,6 +999,118 @@ def test_proxy_model_info_for_an_ollama_deployment_priced_as_a_base_model_reads_
         litellm.model_cost[base_model]["input_cost_per_token"],
     )
     assert asked == []
+
+
+@pytest.mark.parametrize(
+    "deployment", [_config_file_deployment, _dashboard_deployment], ids=["config-file", "dashboard"]
+)
+def test_a_chat_on_an_ollama_deployment_priced_as_a_base_model_never_asks_the_server_about_the_base_model(
+    monkeypatch: pytest.MonkeyPatch, deployment: Callable[[str, str], Mapping[str, str]]
+) -> None:
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    base_model: Final = _bare_name_another_provider_prices()
+    asked: Final[list[str]] = []  # mutable-ok: the transport records each lookup it serves
+    logged_rows: Final[list[object]] = []  # mutable-ok: the callback records each logged model map value
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/show":
+            asked.append(json.loads(request.content)["name"])
+            return httpx.Response(404, json={"error": "model not found"})
+        return httpx.Response(
+            200,
+            json={
+                "model": "my-llama",
+                "done": True,
+                "prompt_eval_count": 3,
+                "eval_count": 2,
+                "message": {"role": "assistant", "content": "hi"},
+            },
+        )
+
+    class ModelMapRecorder(CustomLogger):
+        def log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged: Final = kwargs["standard_logging_object"]
+            assert isinstance(logged, dict)
+            logged_rows.append(logged["model_map_information"]["model_map_value"])
+
+    transport: Final = httpx.MockTransport(respond)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=transport)))
+    monkeypatch.setattr(litellm, "callbacks", [ModelMapRecorder()])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced",
+                "litellm_params": deployment("ollama_chat", "my-llama"),
+                "model_info": {"base_model": base_model},
+            }
+        ]
+    )
+    litellm.get_model_info.cache_clear()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as success_logging:
+            monkeypatch.setattr("litellm.utils.executor", success_logging)
+            router.completion(
+                model="priced",
+                messages=[{"role": "user", "content": "hi"}],
+                client=HTTPHandler(client=httpx.Client(transport=transport)),
+            )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert base_model not in asked
+    assert len(logged_rows) == 1
+    assert all(row is None or row["litellm_provider"] != "ollama_chat" for row in logged_rows)
+
+
+def _bare_row_of_another_provider(declares: Callable[[Mapping[str, object]], bool]) -> str:
+    ollama_names: Final = frozenset(name.partition("/")[2] for name in litellm.model_cost if name.startswith("ollama"))
+    return next(
+        name
+        for name, row in litellm.model_cost.items()
+        if "/" not in name
+        and row.get("litellm_provider") not in (None, "ollama", "ollama_chat")
+        and name not in ollama_names
+        and declares(row)
+    )
+
+
+def test_an_ollama_model_claims_no_capability_from_another_providers_row_but_keeps_its_opt_outs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.utils import is_explicitly_disabled_factory, supports_factory
+
+    web_search_name: Final = _bare_row_of_another_provider(lambda row: row.get("supports_web_search") is True)
+    no_vision_name: Final = _bare_row_of_another_provider(lambda row: row.get("supports_vision") is False)
+    show_response: Final = {"capabilities": ["completion"], "model_info": {"llama.context_length": 8192}}
+    monkeypatch.setattr(
+        "litellm.module_level_client.post",
+        lambda url, json, headers=None, timeout=None: DummyResponse(show_response, status_code=200),
+    )
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "cloud",
+                "litellm_params": {"model": f"ollama_chat/{no_vision_name}", "api_base": "https://ollama.test"},
+            }
+        ]
+    )
+    litellm.get_model_info.cache_clear()
+    try:
+        claims_web_search: Final = supports_factory(f"ollama_chat/{web_search_name}", None, "supports_web_search")
+        keeps_vision_opt_out: Final = is_explicitly_disabled_factory(
+            f"ollama_chat/{no_vision_name}", None, "supports_vision"
+        )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert (claims_web_search, keeps_vision_opt_out) == (False, True)
 
 
 def test_a_registered_ollama_row_without_a_provider_answers_without_asking_the_server(

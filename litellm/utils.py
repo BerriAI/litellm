@@ -83,6 +83,7 @@ from litellm.constants import (
     MAX_TOKEN_TRIMMING_ATTEMPTS,
     MINIMUM_PROMPT_CACHE_TOKEN_COUNT_OVERRIDE,
     NON_INFERENCE_CALL_TYPES,
+    OLLAMA_PROVIDERS,
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
@@ -4119,7 +4120,7 @@ def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> b
             # field, check the bare model-name entry (e.g. "deepseek-chat")
             # which may carry the complete metadata.  See #20885.
             bare_model_key: Final = get_model_cost_key(model)
-            if bare_model_key is not None:
+            if bare_model_key is not None and custom_llm_provider not in OLLAMA_PROVIDERS:
                 bare_entry: Final = _get_model_info_from_model_cost(bare_model_key)
                 if with_row_configs(bare_entry, registered=_registered_fields(bare_entry)).get(key, False) is True:
                     return True
@@ -8782,11 +8783,8 @@ def looks_up_model_info_at_runtime(model: str | None, custom_llm_provider: str |
     return provider in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS
 
 
-_OLLAMA_ROUTES: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OLLAMA_CHAT.value})
-
-
 def ollama_routed_model(model: str, custom_llm_provider: object) -> str:
-    if custom_llm_provider not in _OLLAMA_ROUTES or model.partition("/")[0] in _OLLAMA_ROUTES:
+    if custom_llm_provider not in OLLAMA_PROVIDERS or model.partition("/")[0] in OLLAMA_PROVIDERS:
         return model
     return f"{custom_llm_provider}/{model}"
 
@@ -8949,6 +8947,14 @@ def get_model_info_for_call(
     if not looks_up_model_info_at_runtime(model, custom_llm_provider):
         return _cached_get_model_info(model, custom_llm_provider)
     return _cached_server_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
+
+
+def get_base_model_info_for_call(
+    model: str, custom_llm_provider: str | None, api_base: str | None, api_key: str | None
+) -> ModelInfo:
+    if custom_llm_provider in OLLAMA_PROVIDERS:
+        return _cached_server_model_info(model, custom_llm_provider, catalog_only=True)
+    return get_model_info_for_call(model, custom_llm_provider, api_base, api_key)
 
 
 def _clear_model_info_caches() -> None:

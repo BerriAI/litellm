@@ -254,6 +254,7 @@ from litellm.utils import (
     cost_map_omits_token_price,
     model_cost_registration_batch,
     native_structured_output_support,
+    ollama_routed_model,
     with_named_credential,
 )
 
@@ -11205,7 +11206,7 @@ def get_litellm_model_info(model: Mapping[str, object] = MappingProxyType({})) -
         provider_base_model_key(priced_base_model, own_model, litellm_params.get("custom_llm_provider"))
         or priced_base_model
         if "azure" in own_model or priced_base_model
-        else own_model
+        else ollama_routed_model(own_model, litellm_params.get("custom_llm_provider"))
     )
     if model_to_lookup is None:
         return {}

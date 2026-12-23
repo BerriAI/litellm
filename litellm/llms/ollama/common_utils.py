@@ -11,6 +11,7 @@ import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import (
+    OLLAMA_PROVIDERS,
     RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
     RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS,
     RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS,
@@ -29,8 +30,7 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _MODEL_INFO_LOOKUP_TIMEOUT: Final = httpx.Timeout(
     RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS, connect=RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS
 )
-_OLLAMA_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
-_STATIC_ROW_PROVIDERS: Final = frozenset({None, *_OLLAMA_PROVIDERS})
+_STATIC_ROW_PROVIDERS: Final = frozenset({None, *OLLAMA_PROVIDERS})
 _ROW_IDENTITY_FIELDS: Final = frozenset({"key", "litellm_provider"})
 
 

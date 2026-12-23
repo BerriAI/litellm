@@ -1,20 +1,28 @@
+from collections.abc import Callable
 from typing import Final
 
 import litellm
 from litellm.types.utils import ModelInfo
-from litellm.utils import get_model_info_for_call
+from litellm.utils import get_base_model_info_for_call, get_model_info_for_call
 
 
 def model_info_for_cost(
-    model: str, custom_llm_provider: str | None, api_base: str | None = None, api_key: str | None = None
+    model: str,
+    custom_llm_provider: str | None,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    *,
+    look_up: Callable[[str, str | None, str | None, str | None], ModelInfo] = get_model_info_for_call,
 ) -> ModelInfo | None:
     try:
-        return get_model_info_for_call(
-            model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key
-        )
+        return look_up(model, custom_llm_provider, api_base, api_key)
     except Exception as error:
         litellm.verbose_logger.debug("Model pricing lookup failed for %s, %s", model, error)
         return None
+
+
+def base_model_info_for_cost(base_model: str, custom_llm_provider: str | None) -> ModelInfo | None:
+    return model_info_for_cost(base_model, custom_llm_provider, look_up=get_base_model_info_for_call)
 
 
 def lookup_model_info_or_none(model: str, custom_llm_provider: str | None) -> ModelInfo | None:
