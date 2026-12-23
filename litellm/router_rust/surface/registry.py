@@ -472,12 +472,8 @@ def _tiers_billing_set_cache_rates(entry: Mapping[str, object], declared: Mappin
     inherited_tiers: Final = None if declared.get("tiered_pricing") is not None else entry.get("tiered_pricing")
     if not set_cache_rates or inherited_tiers is None:
         return {}
-    superseded: Final = base_fields_replaced_by(declared)
     return {
-        "tiered_pricing": [
-            {**{field: rate for field, rate in tier.items() if field not in superseded}, **set_cache_rates}
-            for tier in _RATE_TIERS_ADAPTER.validate_python(inherited_tiers)
-        ]
+        "tiered_pricing": [{**tier, **set_cache_rates} for tier in _RATE_TIERS_ADAPTER.validate_python(inherited_tiers)]
     }
 
 

@@ -1922,7 +1922,6 @@ def test_tiered_deployment_bills_cached_tokens_at_its_cache_rate(prices_in: str,
         del router
 
 
-
 @pytest.mark.parametrize(
     "cache_prices",
     [
@@ -1968,6 +1967,55 @@ def test_tiered_deployment_bills_explicit_cache_reads_at_its_explicit_cache_rate
     finally:
         _restore_model_cost_entries(original_entries)
         del router
+
+@pytest.mark.parametrize("prompt_tokens", [pytest.param(100000, id="first-tier"), pytest.param(300000, id="second-tier")])
+def test_tiered_deployment_cache_read_price_leaves_explicit_cache_reads_at_the_tier_rate(prompt_tokens: int) -> None:
+    from litellm import Router
+    from litellm.types.utils import ModelResponse, Usage
+
+    deployments: Final = (
+        ("tiered-cache-read-price", {"cache_read_input_token_cost": 1e-9}),
+        ("tiered-input-price-only", {}),
+    )
+    original_entries: Final = _snapshot_model_cost_entries(
+        ["qwen-plus", "dashscope/qwen-plus", *(deployment_id for deployment_id, _ in deployments)]
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": deployment_id,
+                "litellm_params": {"model": "dashscope/qwen-plus", "api_key": "unused"},
+                "model_info": {"id": deployment_id, "input_cost_per_token": _CUSTOM_INPUT_RATE, **cache_price},
+            }
+            for deployment_id, cache_price in deployments
+        ]
+    )
+
+    def explicit_cache_read_cost(deployment_id: str) -> float:
+        return litellm.completion_cost(
+            completion_response=ModelResponse(
+                model="qwen-plus",
+                usage=Usage(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=0,
+                    total_tokens=prompt_tokens,
+                    prompt_tokens_details={"cached_tokens": prompt_tokens - 10000, "cache_type": "ephemeral"},
+                ),
+            ),
+            model="dashscope/qwen-plus",
+            custom_llm_provider="dashscope",
+            custom_pricing=True,
+            router_model_id=deployment_id,
+        )
+
+    try:
+        assert explicit_cache_read_cost("tiered-cache-read-price") == pytest.approx(
+            explicit_cache_read_cost("tiered-input-price-only")
+        )
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
 
 _REAL_TIME_CACHE_RATE_ONLY: Final = {"cache_read_input_token_cost": 1e-5}
 _FREE_REAL_TIME_CACHE_RATE_ONLY: Final = {"cache_read_input_token_cost": 0}
