@@ -522,7 +522,7 @@ def test_lakera_v2_backend_error_is_a_guardrail_failure(
         assert response.status_code == (429 if lakera_status == 429 else 400), response.text
         error: Final = object_value(_JSON_OBJECT.validate_json(response.content)["error"])
         assert guardrail in str(error["message"]), response.text
-        assert "project-stub" not in response.text
+        assert "project-stub" in str(error["message"]), response.text
         assert "lakera-request-id" not in response.headers.values(), response.headers
         assert mode != "pre_call" or provider.drain() == ()
 
