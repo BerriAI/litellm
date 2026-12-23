@@ -10,7 +10,6 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import ClassVar, Final, Protocol, TypeAlias
@@ -136,7 +135,6 @@ class _ProcessLookupPool:
 PROFILE_LOOKUPS: Final = InMemoryCache(max_size_in_memory=PROFILE_CACHE_CAP)
 FOUND_PROFILE_MODELS: Final = InMemoryCache(max_size_in_memory=PROFILE_CACHE_CAP)
 PROFILES_REJECTING_BUDGET_THINKING: Final = InMemoryCache(max_size_in_memory=PROFILE_CACHE_CAP)
-_ASSUMED_REJECTING_PROFILE: Final[ContextVar[str | None]] = ContextVar("assumed_rejecting_profile", default=None)
 PROFILE_LOOKUP_POOL: Final = _ProcessLookupPool()
 
 
@@ -272,24 +270,10 @@ def remember_budget_thinking_rejection(
     rejecting_profiles.set_cache(strip_bedrock_routing_prefix(model), True, ttl=math.inf)
 
 
-class AssumedBudgetThinkingRejection:
-    def __init__(self, model: str) -> None:
-        self._profile: Final = strip_bedrock_routing_prefix(model)
-        self._token: Token[str | None] | None = None
-
-    def __enter__(self) -> None:
-        self._token = _ASSUMED_REJECTING_PROFILE.set(self._profile)
-
-    def __exit__(self, *_: object) -> None:
-        if self._token is not None:
-            _ASSUMED_REJECTING_PROFILE.reset(self._token)
-
-
 def rejects_budget_thinking(
     model: str, rejecting_profiles: ProfileLookupCache = PROFILES_REJECTING_BUDGET_THINKING
 ) -> bool:
-    profile: Final = strip_bedrock_routing_prefix(model)
-    return _ASSUMED_REJECTING_PROFILE.get() == profile or rejecting_profiles.get_cache(profile) is True
+    return rejecting_profiles.get_cache(strip_bedrock_routing_prefix(model)) is True
 
 
 def claude_model_behind_profile(

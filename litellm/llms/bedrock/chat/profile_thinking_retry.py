@@ -14,17 +14,13 @@ from litellm.llms.anthropic.common_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.application_inference_profile import (
-    AssumedBudgetThinkingRejection,
     aclaude_model_behind_profile,
     claude_model_behind_profile,
     rejects_budget_thinking,
     remember_budget_thinking_rejection,
 )
 from litellm.llms.bedrock.chat.native_output_fallback import NativeOutputAttemptResult, NativeOutputResponse
-from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import (
-    is_bedrock_enabled_thinking_rejection,
-    is_bedrock_unexplained_rejection,
-)
+from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import is_bedrock_enabled_thinking_rejection
 from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     deployment_model_info,
@@ -54,12 +50,10 @@ def complete_with_profile_thinking_retry(
     try:
         first: Final = attempt(ctx)
     except BaseLLMException as error:
-        if is_bedrock_enabled_thinking_rejection(error):
-            remember_budget_thinking_rejection(profile)
-            return _retry_for(unsent, attempt, profile, lookup_params)
-        if not _may_reject_budget_thinking(error, unsent):
+        if not is_bedrock_enabled_thinking_rejection(error):
             raise
-        return _retry_unexplained_rejection(error, unsent, attempt, profile, lookup_params)
+        remember_budget_thinking_rejection(profile)
+        return _retry_for(unsent, attempt, profile, lookup_params)
     if isinstance(first, Coroutine):
         return _await_or_retry(first, unsent, attempt, profile, lookup_params)
     return first
@@ -122,62 +116,10 @@ async def _await_or_retry(
     try:
         return await first
     except BaseLLMException as error:
-        if is_bedrock_enabled_thinking_rejection(error):
-            remember_budget_thinking_rejection(profile)
-            return await _aretry(ctx, attempt, profile, lookup_params)
-        if not _may_reject_budget_thinking(error, ctx):
+        if not is_bedrock_enabled_thinking_rejection(error):
             raise
-        return await _aretry_unexplained_rejection(error, ctx, attempt, profile, lookup_params)
-
-
-def _may_reject_budget_thinking(error: BaseLLMException, ctx: CompletionDispatchContext) -> bool:
-    return is_bedrock_unexplained_rejection(error) and _sends_budget_thinking(ctx.optional_params)
-
-
-def _retry_unexplained_rejection(
-    error: BaseLLMException,
-    ctx: CompletionDispatchContext,
-    attempt: BedrockAttempt,
-    profile: str,
-    lookup_params: Mapping[str, object],
-) -> NativeOutputAttemptResult:
-    if ctx.acompletion:
-        return _aretry_unexplained_rejection(error, ctx, attempt, profile, lookup_params)
-    claude_model: Final = claude_model_behind_profile(profile, lookup_params)
-    try:
-        with AssumedBudgetThinkingRejection(profile):
-            retried: Final = attempt(_adaptive_retry_context(error, ctx, profile, claude_model))
-    except BaseLLMException:
-        raise error from None
     remember_budget_thinking_rejection(profile)
-    return retried
-
-
-async def _aretry_unexplained_rejection(
-    error: BaseLLMException,
-    ctx: CompletionDispatchContext,
-    attempt: BedrockAttempt,
-    profile: str,
-    lookup_params: Mapping[str, object],
-) -> NativeOutputResponse:
-    claude_model: Final = await aclaude_model_behind_profile(profile, lookup_params)
-    try:
-        with AssumedBudgetThinkingRejection(profile):
-            retried: Final = attempt(_adaptive_retry_context(error, ctx, profile, claude_model))
-            answered: Final = await retried if isinstance(retried, Coroutine) else retried
-    except BaseLLMException:
-        raise error from None
-    remember_budget_thinking_rejection(profile)
-    return answered
-
-
-def _adaptive_retry_context(
-    error: BaseLLMException, ctx: CompletionDispatchContext, profile: str, claude_model: str | None
-) -> CompletionDispatchContext:
-    retry_ctx: Final = _retry_context(ctx, profile, claude_model)
-    if _sends_budget_thinking(retry_ctx.optional_params):
-        raise error
-    return retry_ctx
+    return await _aretry(ctx, attempt, profile, lookup_params)
 
 
 def _retry_context(ctx: CompletionDispatchContext, profile: str, claude_model: str | None) -> CompletionDispatchContext:

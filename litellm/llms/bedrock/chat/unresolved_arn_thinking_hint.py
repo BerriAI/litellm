@@ -59,7 +59,3 @@ def call_with_unresolved_arn_thinking_hint(
     if not is_bedrock_application_inference_profile_arn(bedrock_capability_model(model, base_model)):
         return attempt()
     return _with_unresolved_arn_thinking_hint(attempt)
-
-
-def is_bedrock_unexplained_rejection(error: BaseLLMException) -> bool:
-    return error.status_code == 400 and "The provided request is not valid" in error.message
