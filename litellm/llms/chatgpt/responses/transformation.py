@@ -176,12 +176,10 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
         json_instructions: Final = _json_object_instructions_missing_from_input(untyped_request, base_instructions)
         if json_instructions is not None:
             request["input"] = [{"role": "developer", "content": json_instructions}, *request["input"]]
+        if not existing_instructions:
             request["instructions"] = base_instructions
-        elif existing_instructions:
-            if base_instructions not in existing_instructions:
-                request["instructions"] = f"{base_instructions}\n\n{existing_instructions}"
-        else:
-            request["instructions"] = base_instructions
+        elif base_instructions not in existing_instructions:
+            request["instructions"] = f"{base_instructions}\n\n{existing_instructions}"
         request["store"] = False
         request["stream"] = True
         include: Final = list(request.get("include") or [])

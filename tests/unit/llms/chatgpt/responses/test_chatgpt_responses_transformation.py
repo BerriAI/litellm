@@ -907,10 +907,17 @@ def _send_responses_with_instructions(
                 },
             ),
         ),
+        (
+            _JSON_INSTRUCTION,
+            (
+                {"type": "function_call", "call_id": "call_city", "name": "lookup_city", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_city", "output": "Answer as json."},
+            ),
+        ),
     ],
-    ids=["caller_only", "with_codex_base", "only_assistant_turn_says_json"],
+    ids=["caller_only", "with_codex_base", "only_assistant_output_text_says_json", "only_tool_output_says_json"],
 )
-def test_json_object_instructions_reach_the_codex_backend_as_an_input_message(
+def test_json_object_instructions_are_copied_into_a_leading_input_message(
     instructions: str, earlier_turns: tuple[dict[str, object], ...]
 ) -> None:
     forwarded: Final = _send_responses_with_instructions(
@@ -918,7 +925,7 @@ def test_json_object_instructions_reach_the_codex_backend_as_an_input_message(
     )
 
     assert forwarded["input"][0] == {"role": "developer", "content": _JSON_INSTRUCTION}
-    assert forwarded["instructions"] == get_chatgpt_default_instructions()
+    assert forwarded["instructions"] == f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}"
 
 
 @pytest.mark.usefixtures("chatgpt_token_dir")
@@ -931,7 +938,7 @@ def test_json_object_instructions_reach_the_codex_backend_as_an_input_message(
     ],
     ids=["input_says_json", "input_part_says_json", "instructions_lack_json"],
 )
-def test_json_object_instructions_stay_in_the_codex_instructions_when_moving_them_cannot_help(
+def test_json_object_instructions_get_no_input_copy_when_the_input_already_says_json_or_they_do_not(
     instructions: str, user_content: str | list[dict[str, str]]
 ) -> None:
     forwarded: Final = _send_responses_with_instructions(instructions, {"type": "json_object"}, user_content)
