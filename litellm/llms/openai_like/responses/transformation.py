@@ -81,6 +81,9 @@ class OpenAILikeResponsesConfig(OpenAIResponsesAPIConfig):
             raise ValueError("api_base is required for openai_like provider")
         return join_api_base(api_base, "responses")
 
+    def supports_native_websocket(self) -> bool:
+        return False
+
     def transform_streaming_response(
         self,
         model: str,

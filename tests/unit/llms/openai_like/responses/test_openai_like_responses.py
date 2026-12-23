@@ -5,6 +5,7 @@ Tests for OpenAI-like Responses API support in the JSON provider system.
 import os
 import sys
 from collections.abc import Mapping
+from typing import Final
 from unittest.mock import patch
 
 import pytest
@@ -461,3 +462,33 @@ class TestStreamedOutputItemRequiredFields:
         sent = self._sent_event(item, "response.output_item.done")
 
         assert field not in sent.model_dump(exclude_none=True)["item"]
+
+
+class TestResponsesWebSocketSession:
+    async def test_a_cysuo_websocket_turn_is_served_by_litellm_without_opening_a_socket_to_cysuo(self):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+        from litellm.utils import ProviderConfigManager
+
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        websocket.receive_text = AsyncMock(side_effect=ConnectionError("client left"))
+
+        await BaseLLMHTTPHandler().async_responses_websocket(
+            model="glm-5.3",
+            websocket=websocket,
+            logging_obj=MagicMock(),
+            responses_api_provider_config=ProviderConfigManager.get_provider_responses_api_config(
+                provider="cysuo", model="glm-5.3"
+            ),
+            api_base="https://api.cysuo.com/v1",
+            api_key="sk-test",
+            custom_llm_provider="cysuo",
+            first_message=json.dumps({"type": "response.create", "input": "say hi"}),
+            frame_guard=AsyncMock(side_effect=ValueError("blocked by guardrail")),
+        )
+
+        error_event: Final = json.loads(websocket.send_text.await_args.args[0])
+        assert error_event["error"]["message"] == "blocked by guardrail"
