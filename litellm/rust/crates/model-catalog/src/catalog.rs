@@ -585,7 +585,7 @@ fn read_row(fields: &Fields) -> RowRead {
 }
 
 /// The Python host applies due entries in time order over the row, a later one over an earlier one, and a null
-/// removes the price, so each entry is checked on the row as it leaves it
+/// removes the price, so the entries due at each instant are checked together on the row as they leave it
 fn scheduled_clashes(fields: &Fields) -> Vec<Error> {
     let Some(schedule) = fields.get("scheduled_pricing").and_then(Value::as_array) else {
         return Vec::new();
@@ -606,20 +606,22 @@ fn scheduled_clashes(fields: &Fields) -> Vec<Error> {
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let seen = described(&priced_row_problems(&row));
-    let (_, _, clashes) = in_time_order.into_iter().fold(
-        (row, seen, Vec::new()),
-        |(row, seen, clashes), (_, index, change)| {
-            let row = applied(row, change);
+    let (_, _, clashes) = in_time_order
+        .chunk_by(|(earlier, _, _), (later, _, _)| earlier == later)
+        .fold((row, seen, Vec::new()), |(row, seen, clashes), at_once| {
+            let row = at_once
+                .iter()
+                .fold(row, |row, (_, _, change)| applied(row, change));
             let problems = priced_row_problems(&row);
             let now = described(&problems);
-            let path = pointer_child(&pointer_for_key("scheduled_pricing"), &index.to_string());
+            let (_, first, _) = at_once[0];
+            let path = pointer_child(&pointer_for_key("scheduled_pricing"), &first.to_string());
             let new = problems
                 .into_iter()
                 .filter(|problem| !seen.contains(&describe(problem)))
                 .map(|problem| Error::new(path.clone(), Repr::ClashesWithRow(problem)));
             (row, now, clashes.into_iter().chain(new).collect())
-        },
-    );
+        });
     clashes
 }
 
@@ -842,6 +844,18 @@ mod tests {
     )]
     #[case::scheduled_clash_a_later_entry_removes(
         format!(r#"{{{RULES},"m":{{"litellm_provider":"test","input_cost_per_token":1e-6,"input_cost_per_token_above_200k_tokens":2e-6,"scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","tiered_pricing":[{{"range":[0,200000],"input_cost_per_token":1e-6}},{{"range":[200000,1000000],"input_cost_per_token":2e-6}}]}},{{"effective_at":"2027-02-01T00:00:00Z","input_cost_per_token_above_200k_tokens":null}}]}}}}"#),
+        vec![("/m/scheduled_pricing/0", "clashes_with_row")]
+    )]
+    #[case::scheduled_tiers_and_band_removal_due_at_once(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","input_cost_per_token":1e-6,"input_cost_per_token_above_200k_tokens":2e-6,"scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","tiered_pricing":[{{"range":[0,200000],"input_cost_per_token":1e-6}},{{"range":[200000,1000000],"input_cost_per_token":2e-6}}]}},{{"effective_at":"2027-01-01T00:00:00Z","input_cost_per_token_above_200k_tokens":null}}]}}}}"#),
+        vec![]
+    )]
+    #[case::scheduled_tiers_and_band_removal_due_at_once_in_two_offsets(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","input_cost_per_token":1e-6,"input_cost_per_token_above_200k_tokens":2e-6,"scheduled_pricing":[{{"effective_at":"2027-01-01T08:00:00Z","tiered_pricing":[{{"range":[0,200000],"input_cost_per_token":1e-6}},{{"range":[200000,1000000],"input_cost_per_token":2e-6}}]}},{{"effective_at":"2027-01-01T00:00:00-08:00","input_cost_per_token_above_200k_tokens":null}}]}}}}"#),
+        vec![]
+    )]
+    #[case::scheduled_tiers_and_an_unrelated_price_due_at_once(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","input_cost_per_token":1e-6,"input_cost_per_token_above_200k_tokens":2e-6,"scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","tiered_pricing":[{{"range":[0,200000],"input_cost_per_token":1e-6}},{{"range":[200000,1000000],"input_cost_per_token":2e-6}}]}},{{"effective_at":"2027-01-01T00:00:00Z","output_cost_per_token":3e-6}}]}}}}"#),
         vec![("/m/scheduled_pricing/0", "clashes_with_row")]
     )]
     #[case::web_search_tool_price_on_an_openai_row(

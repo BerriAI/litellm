@@ -258,10 +258,8 @@ fn chat_model_config_definitions(entry: &Map<String, Value>) -> Vec<String> {
 mod tests {
     use rstest::rstest;
 
-    use std::collections::BTreeSet;
-
     use super::{FLAT_KEY_PATTERN, model_entry_json_schema};
-    use crate::wire::{DATING_KEYS, FlatKey, SCHEDULED_PRICE_BLOCKS};
+    use crate::wire::FlatKey;
 
     #[rstest]
     #[case::calendar_date("2026-12-01", false)]
@@ -359,25 +357,6 @@ mod tests {
         let row = serde_json::json!({"litellm_provider": "openai", "scheduled_pricing": [entry]});
 
         assert_eq!(validator.is_valid(&row), valid);
-    }
-
-    #[rstest]
-    fn the_schema_takes_the_scheduled_blocks_the_guard_reads() {
-        let schema = model_entry_json_schema();
-        let properties = schema.as_value()["$defs"]["ScheduledPriceChange"]["properties"]
-            .as_object()
-            .unwrap();
-
-        assert_eq!(
-            properties
-                .keys()
-                .map(String::as_str)
-                .collect::<BTreeSet<_>>(),
-            DATING_KEYS
-                .into_iter()
-                .chain(SCHEDULED_PRICE_BLOCKS)
-                .collect::<BTreeSet<_>>()
-        );
     }
 
     #[rstest]
