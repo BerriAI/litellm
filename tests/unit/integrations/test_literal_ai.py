@@ -107,16 +107,11 @@ class _HeldTimer:
         self.daemon = False
         self._function: Final = function
         self._args: Final = args
-        self._waiting = False
 
     def start(self) -> None:
-        self._waiting = True
-
-    def is_alive(self) -> bool:
-        return self._waiting
+        pass
 
     def fire(self) -> None:
-        self._waiting = False
         self._function(*self._args)
 
 
@@ -208,6 +203,22 @@ def test_literal_ai_sync_logging_uploads_a_partial_batch_when_no_further_call_ar
 
     held_timers[1].fire()
     assert uploaded == ["a", "b"]
+    assert logger.log_queue == []
+
+
+def test_literal_ai_sync_logging_retries_a_failed_full_batch_when_no_further_call_arrives(
+    monkeypatch: pytest.MonkeyPatch, held_timers: list[_HeldTimer]
+) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "1")
+    uploaded: Final[list[str]] = []
+    logger: Final = _recording_logger(uploaded, statuses=[500])
+    logger.log_success_event(_logged_call({}, "a"), None, START, START)
+    assert uploaded == []
+
+    for timer in held_timers:
+        timer.fire()
+
+    assert uploaded == ["a"]
     assert logger.log_queue == []
 
 

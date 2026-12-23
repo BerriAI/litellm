@@ -105,7 +105,7 @@ class LiteralAILogger(CustomBatchLogger):
             )
             if self._sync_batch_is_due():
                 self._send_batch()
-            else:
+            if self.log_queue:
                 self._schedule_flush()
         except Exception:
             verbose_logger.exception("Literal AI Layer Error - error logging success event.")
@@ -124,7 +124,7 @@ class LiteralAILogger(CustomBatchLogger):
             )
             if self._sync_batch_is_due():
                 self._send_batch()
-            else:
+            if self.log_queue:
                 self._schedule_flush()
         except Exception:
             verbose_logger.exception("Literal AI Layer Error - error logging failure event.")
@@ -143,13 +143,15 @@ class LiteralAILogger(CustomBatchLogger):
         logger: Final = logger_ref()
         if logger is not None:
             logger._send_batch()
+            with logger._queue_lock:
+                logger._flush_timer = None
             if logger.log_queue:
                 logger._schedule_flush()
 
     def _schedule_flush(self) -> None:
         """Send a partial batch after flush_interval even when no further sync event arrives."""
         with self._queue_lock:
-            if self._flush_timer is not None and self._flush_timer.is_alive():
+            if self._flush_timer is not None:
                 return
             self._flush_timer = threading.Timer(
                 self.flush_interval, LiteralAILogger._send_steps_left_waiting, args=(weakref.ref(self),)
