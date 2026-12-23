@@ -260,6 +260,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
         if self.is_in_loaded_cost_map(model):
             return {}
+        if not self._is_static_ollama_model(model):  # get_model_info asks the server about a model with no row
+            return {}
         looked_up: Final = self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
         if isinstance(looked_up, FailedLookup):
             return FailedLookup({})

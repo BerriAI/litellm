@@ -1966,7 +1966,7 @@ async def test_model_info_asks_each_of_a_hundred_servers_once_and_remembers_the_
         ({"model": "ollama_chat/unlisted-tune"}, None),
     ],
 )
-async def test_model_info_reads_ollama_limits_when_the_deployment_uses_ollamas_openai_endpoint(
+async def test_model_info_asks_ollama_once_when_the_deployment_uses_ollamas_openai_endpoint(
     monkeypatch: pytest.MonkeyPatch,
     model_servers: ModelServers,
     own_params: dict[str, str],
@@ -1990,6 +1990,9 @@ async def test_model_info_reads_ollama_limits_when_the_deployment_uses_ollamas_o
     )
 
     assert await _listed_limits() == [8192]
+    assert [str(request.url) for request in model_servers.requests if request.url.host == "ollama.test"] == [
+        "http://ollama.test:11434/api/show"
+    ]
 
 
 # ---------------------------------------------------------------------------
