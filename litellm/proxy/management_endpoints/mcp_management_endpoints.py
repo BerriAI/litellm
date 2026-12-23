@@ -24,6 +24,7 @@ from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence, Set
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -293,6 +294,12 @@ if MCP_AVAILABLE:
         ResolvedMCPServer,
         authorize_mcp_server,
         resolve_mcp_server,
+    )
+    from litellm.proxy.mcp_server.tool_call_logs import (
+        ServerSpellings,
+        ToolCallFilters,
+        ToolCallPage,
+        read_tool_calls,
     )
     from litellm.proxy.mcp_server.ui_session_utils import (
         admitted_user_context,
@@ -2074,6 +2081,49 @@ if MCP_AVAILABLE:
         )
         redacted: Final = _redact_mcp_credentials(server.model_copy(update=health))
         return _shown_to(redacted, caller, by_role=True, today=False)
+
+    @role_route(Permission.MCP_LOGS_READ)
+    @management_endpoint_wrapper
+    async def fetch_mcp_tool_calls(
+        filters: Annotated[ToolCallFilters, Query()],
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> ToolCallPage:
+        if _is_restricted_virtual_key_request(user_api_key_dict):
+            raise HTTPException(status_code=403, detail={"error": "Restricted keys cannot read MCP tool calls."})
+        if not (user_api_key_has_admin_view(user_api_key_dict) or may(user_api_key_dict, Permission.MCP_LOGS_READ)):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "You do not have permission to view MCP tool calls."},
+            )
+        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        from litellm.proxy.utils import query_raw_within_statement_timeout
+
+        asked: Final = filters.server
+        named: Final = (
+            global_mcp_server_manager.get_mcp_server_by_id(asked)
+            or global_mcp_server_manager.get_mcp_server_by_name(asked)
+            if asked
+            else None
+        )
+        return await read_tool_calls(
+            filters,
+            partial(query_raw_within_statement_timeout, prisma_client, what="Reading tool calls"),
+            ServerSpellings(named.server_id, named.name, named.server_name) if named else ServerSpellings(),
+            tuple(
+                chain.from_iterable(
+                    (server.url, server.spec_path) for server in global_mcp_server_manager.get_registry().values()
+                )
+            ),
+        )
+
+    router.add_api_route(
+        "/logs",
+        fetch_mcp_tool_calls,
+        methods=["GET"],
+        description="Everyone's MCP tool calls, newest first, without arguments or results",
+        dependencies=[Depends(user_api_key_auth)],
+        route_class_override=RolesGatedRoute,
+    )
 
     @role_route(Permission.MCP_SERVER_READ)
     @catalog_operation(lambda: global_mcp_server_manager)
