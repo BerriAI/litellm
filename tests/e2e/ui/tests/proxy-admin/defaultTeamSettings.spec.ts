@@ -40,4 +40,27 @@ test.describe("Proxy Admin - Default team settings", () => {
       await writeProxySettings(request, SETTINGS, before);
     }
   });
+
+  test("The spend logs permission can be picked as a default and is saved", async ({ page, request }) => {
+    const before = await storedSettings(page);
+    try {
+      await navigateToPage(page, Page.Teams);
+      await page.getByRole("tab", { name: "Default Team Settings" }).click();
+      await page.getByRole("button", { name: "Edit Settings" }).click();
+      await page.getByRole("combobox", { name: "Team Member Permissions" }).click();
+      await page.getByRole("option", { name: "/spend/logs", exact: true }).click();
+      await page.keyboard.press("Escape");
+
+      const body = await captureRequestBody<DefaultTeamSettings>(
+        page,
+        { method: "PATCH", urlIncludes: `/update/${SETTINGS}` },
+        () => page.getByRole("button", { name: "Save Changes" }).click(),
+      );
+      expect(body.team_member_permissions).toContain("/spend/logs");
+      await expect(page.getByRole("button", { name: "Edit Settings" })).toBeVisible();
+      await expect(page.getByText("/spend/logs", { exact: true })).toBeVisible();
+    } finally {
+      await writeProxySettings(request, SETTINGS, before);
+    }
+  });
 });
