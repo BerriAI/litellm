@@ -8,7 +8,13 @@ from typing import Annotated, Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    PersistentReasoningItemType,
+    persistent_reasoning_items,
+)
+
 REPLAY_FIELD: Final = "openai_responses_replay"
+PERSISTENT_REASONING_ITEMS_FIELD: Final = "persistent_reasoning_items"
 PHASE_FIELD: Final = "phase"
 
 Phase: TypeAlias = Literal["commentary", "final_answer"]
@@ -45,8 +51,13 @@ class _OutputToolSearch(_Frozen):
     type: Literal["tool_search_call", "tool_search_output"]
 
 
+class _OutputPersistentReasoning(_Frozen):
+    type: PersistentReasoningItemType
+
+
 _OutputItem: TypeAlias = Annotated[
-    _OutputMessage | _OutputReasoning | _OutputToolCall | _OutputToolSearch, Field(discriminator="type")
+    _OutputMessage | _OutputReasoning | _OutputToolCall | _OutputToolSearch | _OutputPersistentReasoning,
+    Field(discriminator="type"),
 ]
 _OUTPUT_ITEM: Final[TypeAdapter[_OutputItem]] = TypeAdapter(_OutputItem)
 
@@ -66,7 +77,13 @@ class _IndexedEntry(_Frozen):
     index: Annotated[int, Field(ge=0)]
 
 
-_Entry: TypeAlias = Annotated[_MessageEntry | _IndexedEntry, Field(discriminator="type")]
+class _PersistentReasoningEntry(_Frozen):
+    type: PersistentReasoningItemType
+    index: Annotated[int, Field(ge=0)]
+
+
+_Entry: TypeAlias = Annotated[_MessageEntry | _IndexedEntry | _PersistentReasoningEntry, Field(discriminator="type")]
+_AnyEntry: TypeAlias = _MessageEntry | _IndexedEntry | _PersistentReasoningEntry
 
 
 class _Replay(_Frozen):
@@ -105,6 +122,7 @@ class _Reasoning(_Frozen):
 class _ProviderFields(_Frozen):
     phase: Phase | None = None
     tool_search_items: tuple[Mapping[str, object], ...] | None = None
+    persistent_reasoning_items: tuple[Mapping[str, object], ...] | None = None
     openai_responses_replay: object = None
 
 
@@ -225,8 +243,19 @@ def _tool_search_entries(message: _ChatMessage) -> tuple[Mapping[str, object], .
     return tuple(item for item in items if item.get("type") in ("tool_search_call", "tool_search_output"))
 
 
-def _checksum(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedEntry]) -> str:
+def _persistent_entries(message: _ChatMessage) -> tuple[Mapping[str, object], ...]:
     fields: Final = message.provider_specific_fields
+    return persistent_reasoning_items((fields.persistent_reasoning_items if fields else None) or ())
+
+
+def persistent_reasoning_fields(output_items: Sequence[object]) -> Mapping[str, object]:
+    carried: Final = tuple(dict(item) for item in persistent_reasoning_items(map(_as_json, output_items)))
+    return MappingProxyType({PERSISTENT_REASONING_ITEMS_FIELD: list(carried)} if carried else {})
+
+
+def _checksum(message: _ChatMessage, entries: Sequence[_AnyEntry]) -> str:
+    fields: Final = message.provider_specific_fields
+    persistent: Final = _persistent_entries(message)
     bound: Final = {
         "content": message.content or "",
         "tool_calls": [[call.id, call.function.name, call.function.arguments] for call in message.tool_calls or ()],
@@ -237,6 +266,7 @@ def _checksum(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedE
         "tool_search_items": list((fields.tool_search_items if fields else None) or ()),
         "phase": message.phase or (fields.phase if fields else None),
         "items": [entry.model_dump(mode="json", exclude_none=True) for entry in entries],
+        **({PERSISTENT_REASONING_ITEMS_FIELD: [dict(item) for item in persistent]} if persistent else {}),
     }
     encoded: Final = json.dumps(bound, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode("utf-8", "surrogatepass")).hexdigest()
@@ -248,15 +278,19 @@ def _kind(item: _OutputItem) -> str:
             return "tool_call"
         case _OutputToolSearch():
             return "tool_search"
+        case _OutputPersistentReasoning():
+            return "persistent_reasoning"
         case _OutputMessage() | _OutputReasoning():
             return item.type
 
 
-def _entry(items: Sequence[_OutputItem], position: int) -> _MessageEntry | _IndexedEntry:
+def _entry(items: Sequence[_OutputItem], position: int) -> _AnyEntry:
     item: Final = items[position]
     if isinstance(item, _OutputMessage):
         return _MessageEntry(type="message", parts=tuple(len(part.text) for part in item.content), phase=item.phase)
     ordinal: Final = sum(1 for earlier in items[:position] if _kind(earlier) == _kind(item))
+    if isinstance(item, _OutputPersistentReasoning):
+        return _PersistentReasoningEntry(type=item.type, index=ordinal)
     return _IndexedEntry(type=item.type, index=ordinal)
 
 
@@ -271,12 +305,14 @@ def _matches(items: Sequence[_OutputItem], message: _ChatMessage) -> bool:
     calls: Final = tuple(item for item in items if isinstance(item, _OutputToolCall))
     tool_calls: Final = message.tool_calls or ()
     searches: Final = sum(1 for item in items if isinstance(item, _OutputToolSearch))
+    persistent: Final = sum(1 for item in items if isinstance(item, _OutputPersistentReasoning))
     return (
         "".join(_texts(items)) == (message.content or "")
         and reasoning_ids == tuple(item.id for item in message.reasoning_items or ())
         and len(calls) == len(tool_calls)
         and all(chat.id in (call.call_id, call.id) for call, chat in zip(calls, tool_calls))
         and searches == len(_tool_search_entries(message))
+        and persistent == len(_persistent_entries(message))
     )
 
 
@@ -390,11 +426,14 @@ class _Resolved:
     message: _ChatMessage
     texts: Mapping[int, tuple[str, ...]]
     tool_searches: tuple[Mapping[str, object], ...]
+    persistent_reasoning: tuple[Mapping[str, object], ...]
 
 
-def _input_item(resolved: _Resolved, position: int, entry: _MessageEntry | _IndexedEntry) -> Mapping[str, object]:
+def _input_item(resolved: _Resolved, position: int, entry: _AnyEntry) -> Mapping[str, object]:
     if isinstance(entry, _MessageEntry):
         return _message_item(resolved.texts[position], entry.phase)
+    if isinstance(entry, _PersistentReasoningEntry):
+        return dict(resolved.persistent_reasoning[entry.index])
     tool_calls: Final = resolved.message.tool_calls or ()
     match entry.type:
         case "reasoning":
@@ -407,7 +446,7 @@ def _input_item(resolved: _Resolved, position: int, entry: _MessageEntry | _Inde
             return dict(resolved.tool_searches[entry.index])
 
 
-def _fits(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedEntry]) -> bool:
+def _fits(message: _ChatMessage, entries: Sequence[_AnyEntry]) -> bool:
     tool_calls: Final = len(message.tool_calls or ())
     tool_searches: Final = len(_tool_search_entries(message))
     sizes: Final = MappingProxyType(
@@ -421,12 +460,15 @@ def _fits(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedEntry
     )
     parts: Final = chain.from_iterable(entry.parts for entry in entries if isinstance(entry, _MessageEntry))
     indexed: Final = (entry for entry in entries if isinstance(entry, _IndexedEntry))
-    return sum(parts) == len(message.content or "") and all(entry.index < sizes[entry.type] for entry in indexed)
+    persistent: Final = len(_persistent_entries(message))
+    return (
+        sum(parts) == len(message.content or "")
+        and all(entry.index < sizes[entry.type] for entry in indexed)
+        and all(entry.index < persistent for entry in entries if isinstance(entry, _PersistentReasoningEntry))
+    )
 
 
-def _resolve(
-    message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedEntry], replay_tool_search: bool
-) -> ReplayedTurn | None:
+def _resolve(message: _ChatMessage, entries: Sequence[_AnyEntry], replay_tool_search: bool) -> ReplayedTurn | None:
     indexed: Final = tuple(entry for entry in entries if isinstance(entry, _IndexedEntry))
     if not replay_tool_search and any(entry.type in ("tool_search_call", "tool_search_output") for entry in indexed):
         return None
@@ -438,6 +480,7 @@ def _resolve(
         message=message,
         texts=MappingProxyType(dict(zip(positions, texts, strict=True))),
         tool_searches=_tool_search_entries(message),
+        persistent_reasoning=_persistent_entries(message),
     )
     tool_calls: Final = message.tool_calls or ()
     return ReplayedTurn(

@@ -16,9 +16,9 @@ mod value;
 use serde::Deserialize;
 
 pub use auth::{
-    ClaimPath, JwtAuthSettings, JwtIssuerConfig, JwtLitellmRoleMap, JwtRoutingOverride,
-    LitellmRole, OneOrMany, RbacRole, RoleMapping, RolePermissions, RoutingPath, ScopeMapping,
-    UnregisteredJwtClientBehavior,
+    AgentIdentityProvider, ClaimPath, JwtAuthSettings, JwtIssuerConfig, JwtLitellmRoleMap,
+    JwtRoutingOverride, LitellmRole, OneOrMany, RbacRole, RoleMapping, RolePermissions,
+    RoutingPath, ScopeMapping, UnregisteredJwtClientBehavior,
 };
 pub use environment::{Environment, Flag};
 pub use error::Error;
@@ -38,8 +38,9 @@ pub use redis::{CacheSettings, RedisSettings};
 pub use response_cache::{CacheMode, ResponseCacheSettings, Unread};
 pub use routes::{AddressList, RouteList};
 pub use settings::{
-    ClickHouseStoreSettings, GeneralSettings, IsTrueFlag, LiteLlmSettings, RetentionPeriod,
-    StorageSize, TracingSettings, TracingStoreSettings, UserHeaderMapping,
+    AccountingMode, ClickHouseStoreSettings, GeneralSettings, IsTrueFlag, LiteLlmSettings,
+    RetentionPeriod, SpendSettings, StorageSize, TracingSettings, TracingStoreSettings,
+    UserHeaderMapping,
 };
 pub use value::{AdditionalFields, Object, Value};
 

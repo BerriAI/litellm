@@ -15,7 +15,11 @@ from typing_extensions import TypeIs  # noqa: TID251  # the guards narrow hook v
 
 from litellm._logging import redact_internal_details_from_client_message
 from litellm._uuid import uuid
-from litellm.exceptions import MidStreamFallbackError, UnresolvablePreviousResponseError
+from litellm.exceptions import (
+    MidStreamFallbackError,
+    MissingResponsesMessageRoleError,
+    UnresolvablePreviousResponseError,
+)
 from litellm.litellm_core_utils.routing_common_utils import carries_fallback_failure
 from litellm.proxy.common_utils.openai_error_payload import relayed_provider_specific_fields
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -256,7 +260,7 @@ def responses_failure_error(exception: Exception) -> Mapping[str, object]:
 
 
 def background_failure_error(exception: Exception) -> Mapping[str, object]:
-    if isinstance(_original_failure(exception), UnresolvablePreviousResponseError):
+    if isinstance(_original_failure(exception), (UnresolvablePreviousResponseError, MissingResponsesMessageRoleError)):
         return responses_failure_error(exception)
     return {"type": "internal_error", "message": str(exception), "code": "background_streaming_error"}
 
@@ -367,6 +371,10 @@ class ResponsesStreamErrorState:
         self.sequence_number = -1
         self.terminal_emitted = False
         self._pending_event: _StreamEvent | None = None
+
+    @property
+    def started(self) -> bool:
+        return self.sequence_number >= 0 or self.response_id is not None
 
     def observe_chunk(self, chunk: object) -> None:
         self._pending_event = _observed_event(chunk)

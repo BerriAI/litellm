@@ -25,9 +25,10 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 
 import litellm
+from litellm.a2a_protocol.providers.bedrock_agentcore import handler as _agentcore_handler  # noqa: F401  # binds the real get_async_httpx_client before tests here patch it
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
-from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_ObjectPermissionTable, ProxyException, UserAPIKeyAuth
 from litellm.types.agents import AgentCaller, AgentResponse
 
 AddLiteLLMData = Callable[..., Awaitable[dict[str, object]]]
@@ -294,6 +295,158 @@ async def test_invoke_agent_a2a_handles_none_agent_card_params():
         assert body["jsonrpc"] == "2.0"
         assert body["error"]["code"] == -32000
         assert "no URL configured" in body["error"]["message"]
+
+
+def test_a_jsonrpc_refusal_answers_its_status_without_the_headers_http_cannot_carry() -> None:
+    from fastapi import APIRouter, FastAPI
+
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.agent_endpoints.a2a_endpoints import (
+        _JsonRpcRefusalRoute,  # pyright: ignore[reportPrivateUsage]  # the JSON-RPC refusal shape is only reachable through this route class
+    )
+
+    router: Final = APIRouter(route_class=_JsonRpcRefusalRoute)
+
+    @router.post("/a2a/busy")
+    async def busy() -> None:
+        raise ProxyException(
+            message="busy",
+            type="rate_limit_error",
+            param=None,
+            code=429,
+            headers={"Retry-After": "3", "X-Busy-Reason": "queue full \u2192 retry"},
+        )
+
+    app: Final = FastAPI()
+    app.include_router(router)
+
+    response: Final = TestClient(app).post("/a2a/busy", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"})
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "3"
+    assert "x-busy-reason" not in response.headers
+    assert response.json()["error"]["code"] == -32000
+
+
+def test_a_jsonrpc_refusal_raised_without_a_status_answers_500() -> None:
+    from fastapi import APIRouter, FastAPI
+
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.agent_endpoints.a2a_endpoints import (
+        _JsonRpcRefusalRoute,  # pyright: ignore[reportPrivateUsage]  # the JSON-RPC refusal shape is only reachable through this route class
+    )
+
+    router: Final = APIRouter(route_class=_JsonRpcRefusalRoute)
+
+    @router.post("/a2a/guarded")
+    async def guarded() -> None:
+        raise ProxyException(message="guardrail backend unavailable", type="guardrail_error", param=None)
+
+    app: Final = FastAPI()
+    app.include_router(router)
+
+    response: Final = TestClient(app).post(
+        "/a2a/guarded", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"}
+    )
+
+    assert response.status_code == 500
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "error": {
+            "code": -32000,
+            "message": "guardrail backend unavailable",
+            "data": {"type": "guardrail_error", "param": None, "code": "500"},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/a2a/agent-1",
+        "/a2a/agent-1/message/send",
+        "/v1/a2a/agent-1/message/send",
+        "/a2a/agent-1/message/stream",
+        "/v1/a2a/agent-1/message/stream",
+    ],
+)
+def test_a_form_labelled_jsonrpc_body_auth_already_read_answers_a_415_naming_the_json_header(path: str) -> None:
+    from fastapi import FastAPI, Request
+
+    from litellm.proxy.agent_endpoints.a2a_endpoints import router
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return UserAPIKeyAuth()
+
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[user_api_key_auth] = auth_that_reads_the_body
+
+    response: Final = TestClient(app, raise_server_exceptions=False).post(
+        path,
+        content=json.dumps({"jsonrpc": "2.0", "id": "req-1", "method": "message/send"}),
+        headers={"content-type": "application/x-www-form-urlencoded"},
+    )
+
+    assert response.status_code == 415, response.text
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {
+            "code": -32000,
+            "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
+            "data": {"type": "invalid_request_error", "param": "content-type", "code": "415"},
+        },
+    }
+
+
+def _jsonrpc_refusal_to(raised: ProxyException) -> httpx.Response:
+    from fastapi import APIRouter, FastAPI
+
+    from litellm.proxy.agent_endpoints.a2a_endpoints import (
+        _JsonRpcRefusalRoute,  # pyright: ignore[reportPrivateUsage]  # the JSON-RPC refusal shape is only reachable through this route class
+    )
+
+    router: Final = APIRouter(route_class=_JsonRpcRefusalRoute)
+
+    @router.post("/a2a/guarded")
+    async def guarded() -> None:
+        raise raised
+
+    app: Final = FastAPI()
+    app.include_router(router)
+    return TestClient(app, follow_redirects=False).post(
+        "/a2a/guarded", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"}
+    )
+
+
+def test_a_jsonrpc_refusal_keeps_a_redirect_custom_auth_raised() -> None:
+    response: Final = _jsonrpc_refusal_to(
+        ProxyException(
+            message="sign in first",
+            type="auth_error",
+            param=None,
+            code=302,
+            headers={"location": "https://sso.example.com/login"},
+        )
+    )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://sso.example.com/login"
+    assert response.json()["error"]["data"]["code"] == "302"
+
+
+def test_a_jsonrpc_refusal_echoes_the_raised_code_like_chat_does() -> None:
+    response: Final = _jsonrpc_refusal_to(
+        ProxyException(message="slow down", type="rate_limit_error", param=None, code=" 429")
+    )
+
+    assert response.status_code == 429
+    assert response.json()["error"]["data"]["code"] == " 429"
 
 
 @pytest.mark.parametrize(
@@ -1271,19 +1424,22 @@ async def test_subscribe_to_task_streaming_hook_sees_the_reply_so_far(event_resu
     assert guardrail.seen == ("Agatha", "Agatha Christie")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("event_result", [_v03_message_result, _v1_artifact_update_result], ids=["v0.3", "v1.0"])
-async def test_subscribe_to_task_ends_with_a_jsonrpc_error_when_a_streaming_hook_blocks_mid_reply(
-    event_result: Callable[[str], object],
-):
+async def _frames_after_a_mid_reply_block(
+    detail: Mapping[str, object], event_result: Callable[[str], object]
+) -> list[Mapping[str, object]]:
     from litellm.integrations.custom_guardrail import CustomGuardrail
 
     class _KumquatBlocker(CustomGuardrail):
         async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
             if "kumquat" in response:
-                raise HTTPException(status_code=400, detail={"error": "Keyword banned. Keyword=kumquat"})
+                raise HTTPException(status_code=400, detail=detail)
 
-    guardrail: Final = _KumquatBlocker(guardrail_name="no-kumquat", default_on=True, event_hook="post_call")
+    return await _resubscribe_frames(
+        _KumquatBlocker(guardrail_name="no-kumquat", default_on=True, event_hook="post_call"), event_result
+    )
+
+
+async def _resubscribe_frames(guardrail: CustomLogger, event_result: Callable[[str], object]) -> list[Mapping[str, object]]:
     agent_events: Final = tuple(
         {"jsonrpc": "2.0", "id": "req-1", "result": event_result(text)} for text in ("I love kum", "quat", " pizza")
     )
@@ -1311,7 +1467,15 @@ async def test_subscribe_to_task_ends_with_a_jsonrpc_error_when_a_streaming_hook
             fastapi_response=MagicMock(),
             user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="u1", team_id="t1"),
         )
-        served: Final = [json.loads(frame.removeprefix("data: ")) async for frame in response.body_iterator]
+        return [json.loads(frame.removeprefix("data: ")) async for frame in response.body_iterator]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_result", [_v03_message_result, _v1_artifact_update_result], ids=["v0.3", "v1.0"])
+async def test_subscribe_to_task_ends_with_a_jsonrpc_error_when_a_streaming_hook_blocks_mid_reply(
+    event_result: Callable[[str], object],
+):
+    served: Final = await _frames_after_a_mid_reply_block({"error": "Keyword banned. Keyword=kumquat"}, event_result)
 
     assert len(served) == 2
     assert "I love kum" in json.dumps(served[0]["result"])
@@ -1319,6 +1483,86 @@ async def test_subscribe_to_task_ends_with_a_jsonrpc_error_when_a_streaming_hook
         "jsonrpc": "2.0",
         "id": "req-1",
         "error": {"code": -32000, "message": "Keyword banned. Keyword=kumquat", "data": {}},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_error_chunk_holding_a_datetime_reaches_a_resubscribed_client():
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import a2a_jsonrpc_error_chunk
+
+    blocked_at: Final = datetime(2026, 12, 17, 21, 0, 0)
+    refusal: Final = HTTPException(
+        status_code=400, detail={"error": {"message": "Keyword banned", "blocked_at": blocked_at}}
+    )
+
+    class _ErrorChunkEmitter(CustomGuardrail):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+                yield a2a_jsonrpc_error_chunk(refusal, "req-1")
+                return
+
+    served: Final = await _resubscribe_frames(
+        _ErrorChunkEmitter(guardrail_name="error-chunk", default_on=True, event_hook="post_call"), _v03_message_result
+    )
+
+    assert len(served) == 2
+    error: Final = served[1]["error"]
+    assert error["message"] == "Keyword banned"
+    assert datetime.fromisoformat(error["data"]["error"]["blocked_at"]) == blocked_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail_type", [dict, MappingProxyType], ids=["dict", "read-only"])
+async def test_a_mid_reply_block_whose_detail_holds_a_datetime_still_ends_with_a_jsonrpc_error(
+    detail_type: Callable[[Mapping[str, object]], Mapping[str, object]],
+):
+    blocked_at: Final = datetime(2026, 12, 17, 21, 0, 0)
+    served: Final = await _frames_after_a_mid_reply_block(
+        detail_type({"error": {"message": "Keyword banned", "blocked_at": blocked_at}}), _v03_message_result
+    )
+
+    assert len(served) == 2
+    error: Final = served[1]["error"]
+    assert error["message"] == "Keyword banned"
+    assert datetime.fromisoformat(error["data"]["error"]["blocked_at"]) == blocked_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_message", "served_message"),
+    [
+        pytest.param({"message": "Keyword banned"}, "Keyword banned", id="with-message"),
+        pytest.param(
+            {},
+            '{"error": {"categories": {"fruit": 0.97}}, "details": {"rule": "no-fruit"}, "findings": [{"span": "kumquat"}]}',
+            id="without-message",
+        ),
+    ],
+)
+async def test_a_mid_reply_block_sends_read_only_mappings_at_any_depth_as_json_objects(
+    error_message: Mapping[str, object], served_message: str
+):
+    served: Final = await _frames_after_a_mid_reply_block(
+        MappingProxyType(
+            {
+                "error": MappingProxyType({**error_message, "categories": MappingProxyType({"fruit": 0.97})}),
+                "details": MappingProxyType({"rule": "no-fruit"}),
+                "findings": (MappingProxyType({"span": "kumquat"}),),
+            }
+        ),
+        _v03_message_result,
+    )
+
+    assert len(served) == 2
+    assert served[1]["error"]["message"] == served_message
+    assert served[1]["error"]["data"] == {
+        "details": {"rule": "no-fruit"},
+        "findings": [{"span": "kumquat"}],
+        "error": {"categories": {"fruit": 0.97}},
     }
 
 

@@ -406,6 +406,8 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         )
 
         call_type: Final = ctx.call.kind.call_type if ctx.call is not None else ""
+        if call_type == CallTypes.call_mcp_tool.value and "proxy_server_request" in data:
+            return None  # the HTTP request carrying an MCP tool call, which the tool's own pre_call limits
         if _member(view, Field.key_limits.value) is None:
             if call_type in MCP_GUARDRAIL_CALL_TYPES:
                 return None  # the proxy runs an MCP call's pre_call hooks without auth, and no limit keys on it
@@ -417,9 +419,11 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         _raise_rejected(view, data, auth)
         held: Final = get_request_stash()
         shared: Final = None if held is None else limiter_state(held.native_state)
+        lender: Final = None if held is None else limiter_state(held.slot_lender)
+        own_state: Final = held is not None and held.keeps_own_limiter_state
         state: Final = (
             shared
-            or (limiter_state(ctx.state.handle) if isinstance(ctx.state, RustState) else None)
+            or (limiter_state(ctx.state.handle) if not own_state and isinstance(ctx.state, RustState) else None)
             or self.bridge.request_state()
         )
         limiter: Final = self.limiter
@@ -430,11 +434,18 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             and self.bridge.holds_parallel_slot(shared)
         ):
             stash.parallel_slot_reused_at = current_time(limiter)
+        takes_over_request_slot: Final = (
+            call_type == CallTypes.arealtime.value and stash.parallel_slot_passes_to_realtime_session
+        )
+        if takes_over_request_slot:
+            stash.parallel_slot_passes_to_realtime_session = False
         common: Final = {
             "call_id": _call_id(data),
+            "takes_over_request_slot": takes_over_request_slot,
             # A nested call without an id keeps the outer request's identity, which the native holds already.
             "identity": request_identity(data) or (None if shared is not None else uuid.uuid4().hex),
             "nested": shared is not None,
+            "borrows_request_slot": lender is not None and self.bridge.holds_parallel_slot(lender),
             "policy": limiter_policy(limiter),
         }
         batch_limiter: Final = get_rate_limiter_for_call_type(limiter, call_type)

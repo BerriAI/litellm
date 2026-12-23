@@ -40,14 +40,6 @@ jobs:
         timeout-minutes: 2
         uses: ./.github/actions/detect-changes
 
-      - name: Detect a cost-map-only change
-        id: cost-map-only
-        if: steps.changes.outputs.decision != 'skip' && github.event_name == 'pull_request'
-        timeout-minutes: 2
-        uses: ./.github/actions/detect-changes
-        with:
-          category: cost-map-only
-
       - name: Build or restore the Rust bridge
         id: bridge
         if: steps.changes.outputs.decision != 'skip'
@@ -56,7 +48,6 @@ jobs:
         with:
           gateway: "true"
           save-cache: ${{ github.ref == 'refs/heads/main' }}
-          stale-cost-map: ${{ steps.cost-map-only.outputs.decision == 'run' }}
   plan:
     name: plan
     permissions:
@@ -243,8 +234,9 @@ jobs:
             dist: loadscope
 
           - shard: llms-anthropic
-            test-path: >-
+            test-path: |-
               tests/unit/llms/anthropic
+              tests/unit/llms/anthropic_google_cloud
             python-version: "3.12"
             workers: 4
             reruns: 0
@@ -276,6 +268,7 @@ jobs:
               tests/unit/llms/test_polling_url_origin_match.py
               tests/unit/llms/test_predibase_transformation.py
               tests/unit/llms/test_subscription_accounts.py
+              tests/unit/llms/test_claude_subscription.py
               tests/unit/llms/a2a
               tests/unit/llms/aiml
               tests/unit/llms/aiohttp_openai
@@ -286,6 +279,7 @@ jobs:
               tests/unit/llms/base_llm
               tests/unit/llms/baseten
               tests/unit/llms/bigmodel
+              tests/unit/llms/bivia
               tests/unit/llms/black_forest_labs
               tests/unit/llms/brave
               tests/unit/llms/bytez
@@ -325,6 +319,7 @@ jobs:
               tests/unit/llms/duckduckgo
               tests/unit/llms/e2b
               tests/unit/llms/edenai
+              tests/unit/llms/eevo
               tests/unit/llms/elevenlabs
               tests/unit/llms/empiriolabs
               tests/unit/llms/exa_ai
@@ -410,6 +405,7 @@ jobs:
               tests/unit/llms/searchapi
               tests/unit/llms/searxng
               tests/unit/llms/serper
+              tests/unit/llms/seltz
               tests/unit/llms/snowflake
               tests/unit/llms/soniox
               tests/unit/llms/stability
@@ -521,6 +517,7 @@ jobs:
               tests/unit/a2a_protocol
               tests/unit/anthropic_interface
               tests/unit/batches
+              tests/unit/chat
               tests/unit/chat_completions
               tests/unit/completion_extras
               tests/unit/containers
@@ -640,6 +637,7 @@ jobs:
               tests/unit/proxy/alerting_endpoints
               tests/unit/proxy/decisions_endpoints
               tests/unit/proxy/memory
+              tests/unit/proxy/artifacts
               tests/unit/proxy/agent_endpoints
               tests/unit/proxy/openai_files_endpoint
               tests/unit/proxy/health_endpoints
@@ -750,7 +748,7 @@ jobs:
               tests/unit/proxy/middleware
               --ignore=tests/unit/proxy/middleware/test_request_size_limit_middleware.py
               tests/unit/proxy/pass_through_endpoints
-              tests/unit/proxy/mcp_server/test_tool_registry.py
+              --ignore=tests/unit/proxy/pass_through_endpoints/test_llm_passthrough_endpoints.py
               tests/unit/proxy/enterprise_billing
               tests/unit/proxy/types_utils
               tests/unit/proxy/logging_endpoints
@@ -768,6 +766,7 @@ jobs:
           - shard: proxy-infra-root-a-p
             test-path: |-
               tests/unit/proxy/test_[_a-p]*.py
+              --deselect=tests/unit/proxy/test__lazy_features.py
               --deselect=tests/unit/proxy/test_aproxy_startup.py
               --deselect=tests/unit/proxy/test_component_allowlists.py
               --deselect=tests/unit/proxy/test_credential_slot_registry.py
@@ -786,6 +785,8 @@ jobs:
               --deselect=tests/unit/proxy/test_proxy_custom_auth.py
               --deselect=tests/unit/proxy/test_proxy_reject_logging.py
               --deselect=tests/unit/proxy/test_proxy_server.py
+              --deselect=tests/unit/proxy/test_proxy_server_custom_logger.py
+              --deselect=tests/unit/proxy/test_proxy_server_exception_mapping.py
               --deselect=tests/unit/proxy/test_proxy_setting_guardrails.py
               --deselect=tests/unit/proxy/test_proxy_token_counter.py
               --deselect=tests/unit/proxy/test_proxy_utils.py
@@ -980,7 +981,6 @@ jobs:
           - shard: mcp-oauth
             test-path: |-
               tests/unit/proxy/mcp_server/test_discoverable_endpoints.py
-              tests/unit/proxy/mcp_server/test_mcp_server_manager.py
               tests/unit/proxy/mcp_server/test_db_credentials.py
               tests/unit/proxy/mcp_server/test_gateway_dcr_flow.py
               tests/unit/proxy/mcp_server/test_mcp_oauth_passthrough_tools.py
@@ -1011,6 +1011,10 @@ jobs:
               --ignore=tests/unit/proxy/mcp_server/test_discoverable_endpoints.py
               --ignore=tests/unit/proxy/mcp_server/test_db_credentials.py
               --ignore=tests/unit/proxy/mcp_server/outbound_credentials
+              --ignore=tests/unit/proxy/mcp_server/test_gateway_dcr_flow.py
+              --ignore=tests/unit/proxy/mcp_server/test_mcp_oauth_passthrough_tools.py
+              --ignore=tests/unit/proxy/mcp_server/test_mcp_max_concurrent_requests.py
+              --ignore=tests/unit/proxy/mcp_server/faults/test_list_outcomes.py
             python-version: "3.12"
             workers: 4
             reruns: 0
@@ -1278,6 +1282,7 @@ jobs:
               tests/unit/proxy/db/test_prisma_engine.py
               tests/unit/proxy/db/test_prisma_planned_engine_restart.py
               tests/unit/integrations/custom_logger_v2/test_dispatcher.py
+              tests/unit/proxy/common_utils/test_rerank_shortlist.py
             python-version: "3.10"
             prisma-version: "0.15.0"
             workers: 0

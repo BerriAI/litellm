@@ -635,6 +635,73 @@ async def test_a_caller_that_handed_off_accounting_still_leaves_the_marker_alone
     assert data["status"] == "complete"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported_status", "poller_owns", "expect_status_written"),
+    (
+        ("cancelled", True, False),
+        ("failed", True, False),
+        ("expired", True, False),
+        ("completed", True, True),
+        ("cancelled", False, True),
+        ("failed", False, True),
+    ),
+    ids=(
+        "cancelled_preserves_stored_status_for_poller",
+        "failed_preserves_stored_status_for_poller",
+        "expired_preserves_stored_status_for_poller",
+        "completed_writes_complete_status_for_poller",
+        "cancelled_writes_status_without_poller",
+        "failed_writes_status_without_poller",
+    ),
+)
+async def test_update_batch_in_database_preserves_stored_status_when_poller_owns_unpolled_terminal_batch(
+    monkeypatch, reported_status: str, poller_owns: bool, expect_status_written: bool
+):
+    import json
+    import litellm.proxy.openai_files_endpoints.common_utils as cu
+
+    monkeypatch.setattr(cu, "ensure_batch_response_managed_file_ids", AsyncMock())
+
+    prisma_client = MagicMock()
+    update_mock = AsyncMock()
+    prisma_client.db.litellm_managedobjecttable.update = update_mock
+
+    db_batch_object = MagicMock()
+    db_batch_object.status = "in_progress"
+
+    batch = LiteLLMBatch(
+        id="unified-batch-id",
+        object="batch",
+        status=reported_status,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-in",
+        output_file_id="file-out",
+        completion_window="24h",
+        created_at=1234567890,
+    )
+
+    await cu.update_batch_in_database(
+        batch_id="unified-batch-id",
+        unified_batch_id="unified-batch-id",
+        response=batch,
+        managed_files_obj=MagicMock(),
+        prisma_client=prisma_client,
+        verbose_proxy_logger=MagicMock(),
+        db_batch_object=db_batch_object,
+        operation="retrieve",
+        poller_owns_accounting=poller_owns,
+    )
+
+    data = update_mock.await_args.kwargs["data"]
+    assert json.loads(data["file_object"])["status"] == reported_status
+    if expect_status_written:
+        expected = "complete" if reported_status == "completed" else reported_status
+        assert data["status"] == expected
+    else:
+        assert "status" not in data
+
+
 from openai.types.batch import BatchRequestCounts
 
 from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -954,9 +1021,7 @@ async def test_a_wildcard_key_resolves_the_team_wildcard_deployment_serving_a_mo
 async def test_a_wildcard_key_never_resolves_a_team_wildcard_deployment_of_another_provider(
     key_provider_models: set[str], team_provider: str
 ):
-    assert (
-        await _team_wildcard_credentials(team_provider, _family_wildcard_of_a_model_in(key_provider_models)) is None
-    )
+    assert await _team_wildcard_credentials(team_provider, _family_wildcard_of_a_model_in(key_provider_models)) is None
 
 
 @pytest.fixture
@@ -964,7 +1029,10 @@ def family_only_a_routing_rule_maps_to_anthropic() -> Iterator[str]:
     previous_rules: Final = get_fallback_generalization_rules()
     family: Final = "lit-unlisted-family"
     set_fallback_generalizations(
-        [*previous_rules, {"name": family, "pattern": rf"^{family}-\d+$", "model_info": {"litellm_provider": "anthropic"}}]
+        [
+            *previous_rules,
+            {"name": family, "pattern": rf"^{family}-\d+$", "model_info": {"litellm_provider": "anthropic"}},
+        ]
     )
     yield family
     set_fallback_generalizations(previous_rules)
@@ -974,7 +1042,9 @@ def family_only_a_routing_rule_maps_to_anthropic() -> Iterator[str]:
 async def test_a_wildcard_key_resolves_the_team_wildcard_deployment_for_a_family_the_cost_map_does_not_list(
     family_only_a_routing_rule_maps_to_anthropic: str,
 ):
-    credentials: Final = await _team_wildcard_credentials("anthropic", f"{family_only_a_routing_rule_maps_to_anthropic}-9*")
+    credentials: Final = await _team_wildcard_credentials(
+        "anthropic", f"{family_only_a_routing_rule_maps_to_anthropic}-9*"
+    )
 
     assert credentials is not None
     assert credentials["api_key"] == "team-anthropic-key"
@@ -1062,9 +1132,7 @@ async def test_a_wildcard_key_gets_the_team_key_only_when_its_team_allows_the_mo
 
 
 def _a_family_with_several_models(known_models: set[str]) -> tuple[str, tuple[str, ...]]:
-    families: Final = sorted(
-        {model.partition("-")[0] for model in known_models if "-" in model and "/" not in model}
-    )
+    families: Final = sorted({model.partition("-")[0] for model in known_models if "-" in model and "/" not in model})
     family_models: Final = (
         (family, tuple(sorted(model for model in known_models if model.startswith(f"{family}-") and "/" not in model)))
         for family in families
@@ -1107,7 +1175,11 @@ async def test_a_wildcard_key_gets_the_team_key_through_the_one_model_its_projec
         await _apply_team_a_openai_credentials(
             data,
             UserAPIKeyAuth(
-                api_key="test-key", team_id="team-a", team_models=["openai/*"], models=[key_wildcard], project_id="proj-1"
+                api_key="test-key",
+                team_id="team-a",
+                team_models=["openai/*"],
+                models=[key_wildcard],
+                project_id="proj-1",
             ),
         )
 
@@ -1289,7 +1361,10 @@ async def test_a_team_keeps_its_first_config_file_openai_deployment_over_older_d
 
 @pytest.mark.parametrize(
     ("custom_llm_provider", "openrouter_key", "api_key"),
-    [("openai", "sk-or-files-openai", "openai-key"), ("openrouter", "sk-or-files-openrouter", "sk-or-files-openrouter")],
+    [
+        ("openai", "sk-or-files-openai", "openai-key"),
+        ("openrouter", "sk-or-files-openrouter", "sk-or-files-openrouter"),
+    ],
 )
 @pytest.mark.asyncio
 async def test_a_provider_credential_lookup_never_lists_an_openrouter_wildcards_live_catalog(
@@ -1332,8 +1407,18 @@ async def test_a_provider_credential_lookup_never_lists_an_openrouter_wildcards_
             "anthropic",
             "anthropic-narrow-key",
         ),
-        (["anthropic/claude-3*"], (("anthropic/*", "anthropic/*", "anthropic-wide-key"),), "anthropic", "anthropic-wide-key"),
-        (["openrouter/*"], (("openrouter/openai/*", "openrouter/openai/*", "sk-or-narrow"),), "openrouter", "sk-or-narrow"),
+        (
+            ["anthropic/claude-3*"],
+            (("anthropic/*", "anthropic/*", "anthropic-wide-key"),),
+            "anthropic",
+            "anthropic-wide-key",
+        ),
+        (
+            ["openrouter/*"],
+            (("openrouter/openai/*", "openrouter/openai/*", "sk-or-narrow"),),
+            "openrouter",
+            "sk-or-narrow",
+        ),
         (
             ["team/*"],
             (("team/*", "openrouter/*", "sk-or-team"), ("team/openai/*", "openai/*", "openai-team-key")),
@@ -1497,3 +1582,130 @@ def test_provider_file_id_spellings_unwraps_a_model_encoded_id_and_covers_the_st
 )
 def test_provider_file_id_spellings_reduce_any_scheme_the_way_gemini_does(respelling: str):
     assert "batch-out1" in provider_file_id_spellings(respelling)
+
+
+def _cost_row(
+    spend: float,
+    status: str = "success",
+    call_type: str = "aretrieve_batch",
+    model: str = "gemini-2.5-flash",
+    total_tokens: int = 38,
+    metadata: Mapping[str, object] | None = None,
+    team_id: str | None = None,
+) -> MagicMock:
+    return MagicMock(
+        spend=spend,
+        status=status,
+        call_type=call_type,
+        model=model,
+        prompt_tokens=20,
+        completion_tokens=18,
+        total_tokens=total_tokens,
+        metadata=metadata,
+        team_id=team_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_unmanaged_batch_cost_keeps_the_usage_details_its_cost_row_stored():
+    from litellm.proxy.openai_files_endpoints.common_utils import recorded_unmanaged_batch_cost
+
+    stored_usage: Final = {
+        "prompt_tokens": 20,
+        "completion_tokens": 18,
+        "total_tokens": 38,
+        "prompt_tokens_details": {"cached_tokens": 12},
+        "completion_tokens_details": {"reasoning_tokens": 7},
+    }
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_spendlogs.find_unique = AsyncMock(
+        return_value=_cost_row(
+            0.42,
+            metadata={
+                "usage_object": stored_usage,
+                "batch_successful_requests": 3,
+                "batch_failed_requests": 1,
+                "cost_breakdown": {"input_cost": 0.1, "output_cost": 0.32, "total_cost": 0.42},
+            },
+        )
+    )
+
+    recorded: Final = await recorded_unmanaged_batch_cost("8823717160934178816", prisma_client, None)
+
+    assert recorded is not None
+    usage: Final = recorded.usage
+    assert (usage.prompt_tokens_details.cached_tokens, usage.completion_tokens_details.reasoning_tokens) == (12, 7)
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (20, 18, 38)
+    assert (recorded.successful_requests, recorded.failed_requests) == (3, 1)
+    assert (recorded.prompt_cost, recorded.completion_cost) == (0.1, 0.32)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("find_unique", "recorded_cost"),
+    (
+        (AsyncMock(return_value=_cost_row(0.42)), 0.42),
+        (
+            AsyncMock(return_value=_cost_row(0.5, metadata={"cost_breakdown": {"customer_margin_amount": 0.08}})),
+            0.42,
+        ),
+        (
+            AsyncMock(
+                return_value=_cost_row(
+                    0.45, metadata={"guardrail_information": [{"guardrail_name": "pii", "guardrail_cost": 0.03}]}
+                )
+            ),
+            0.42,
+        ),
+        (
+            AsyncMock(return_value=_cost_row(0.08, metadata={"cost_breakdown": {"customer_margin_amount": 0.08}})),
+            None,
+        ),
+        (AsyncMock(return_value=_cost_row(0.0)), None),
+        (AsyncMock(return_value=_cost_row(0.42, status="failure")), None),
+        (AsyncMock(return_value=_cost_row(0.42, call_type="acompletion")), None),
+        (AsyncMock(return_value=_cost_row(0.42, model="")), None),
+        (AsyncMock(return_value=_cost_row(0.42, total_tokens=0)), None),
+        (AsyncMock(return_value=_cost_row(0.42, team_id="team-that-ran-the-batch")), None),
+        (AsyncMock(return_value=_cost_row(0.42, metadata={"usage_object": "not a usage object"})), None),
+        (AsyncMock(return_value=_cost_row(0.42, metadata={"usage_object": {"prompt_tokens": "many"}})), None),
+        (AsyncMock(return_value=None), None),
+        (AsyncMock(side_effect=RuntimeError("database unavailable")), None),
+    ),
+    ids=(
+        "charged_cost_row",
+        "charged_cost_row_with_a_customer_margin",
+        "charged_cost_row_with_the_guardrail_cost_of_its_retrieve",
+        "row_whose_whole_spend_is_a_surcharge",
+        "free_row_of_a_poll_that_saw_the_batch_running",
+        "failed_poll",
+        "row_of_another_request",
+        "charge_written_without_its_model",
+        "charge_written_without_its_usage",
+        "charge_of_another_team",
+        "charge_with_unreadable_metadata",
+        "charge_with_unreadable_usage",
+        "no_cost_row",
+        "unreadable_spend_logs",
+    ),
+)
+async def test_an_unmanaged_batch_cost_is_recorded_only_once_its_cost_row_carries_a_charge(
+    find_unique: AsyncMock, recorded_cost: float | None
+):
+    from litellm.batches.batch_utils import RecordedBatchCost
+    from litellm.proxy.openai_files_endpoints.common_utils import recorded_unmanaged_batch_cost
+
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_spendlogs.find_unique = find_unique
+
+    recorded: Final = await recorded_unmanaged_batch_cost("8823717160934178816", prisma_client, None)
+
+    assert (None if recorded is None else recorded.model_copy(update={"cost": round(recorded.cost, 9)})) == (
+        None
+        if recorded_cost is None
+        else RecordedBatchCost(
+            cost=recorded_cost, model="gemini-2.5-flash", prompt_tokens=20, completion_tokens=18, total_tokens=38
+        )
+    )
+    assert find_unique.await_args.kwargs == {"where": {"request_id": "8823717160934178816_batch_cost"}}
+    assert await recorded_unmanaged_batch_cost("8823717160934178816", None, None) is None

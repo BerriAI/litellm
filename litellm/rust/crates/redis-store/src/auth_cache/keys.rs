@@ -1,4 +1,7 @@
 use litellm_python_compat::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub(super) const LENS_PRIVACY_PREFIX: &str = "lens_user_privacy:\0";
 
 /// One object the auth cache holds. `key` writes the bytes Python writes for it. Some of
 /// those spellings are ambiguous (a bare user id, `{team_id}_{user_id}`, a JWT claim value holding
@@ -9,6 +12,7 @@ pub enum AuthObject {
     /// A virtual key, cached under its bare `hash_token` digest.
     Key(String),
     User(String),
+    LensUserPrivacy(String),
     Team(String),
     TeamAlias(String),
     /// The admission check's `LiteLLM_TeamMembership` row.
@@ -75,6 +79,11 @@ impl AuthObject {
         match self {
             Self::Key(hashed_token) => hashed_token.clone(),
             Self::User(user_id) => user_id.clone(),
+            // Bare Postgres user IDs cannot contain NUL. A digest also keeps Redis hash tags out of the ID.
+            Self::LensUserPrivacy(user_id) => format!(
+                "{LENS_PRIVACY_PREFIX}{:x}",
+                Sha256::digest(user_id.as_bytes())
+            ),
             Self::Team(id) => format!("team_id:{id}"),
             Self::TeamAlias(alias) => format!("team_alias:{alias}"),
             Self::TeamMembership { team_id, user_id } => format!("{team_id}_{user_id}"),

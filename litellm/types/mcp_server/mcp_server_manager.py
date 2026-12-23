@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Any, Final, Literal, TypeAlias
@@ -70,6 +71,27 @@ def _validate_event_callback_base(value: str) -> str:
 MCPEventCallbackBase: TypeAlias = Annotated[str, AfterValidator(_validate_event_callback_base)]
 
 
+def _blank_claim_name_to_none(value: str | None) -> str | None:
+    return (value or "").strip() or None
+
+
+JwtClaimPath: TypeAlias = Annotated[str | None, AfterValidator(_blank_claim_name_to_none)]
+
+_OAUTH_SCOPE_TOKEN: Final = re.compile(r"[\x21\x23-\x5B\x5D-\x7E]+")
+
+
+def validate_oauth_scope_token(value: str) -> str:
+    if not _OAUTH_SCOPE_TOKEN.fullmatch(value):
+        raise ValueError(
+            "OAuth scope names must be non-empty RFC 6749 scope-token values "
+            "(printable ASCII without spaces, quotes, or backslashes)."
+        )
+    return value
+
+
+OAuthScopeToken: TypeAlias = Annotated[str, AfterValidator(validate_oauth_scope_token)]
+
+
 class MCPOAuthMetadata(LiteLLMBaseModel):
     authorization_server_metadata: Mapping[str, object] | None = Field(default=None, exclude=True)
     scopes: list[str] | None = None
@@ -95,6 +117,25 @@ class MCPOAuthMetadata(LiteLLMBaseModel):
     usable in memory but must never be persisted as configuration."""
 
 
+def resolve_configured_oauth2_flow(
+    *,
+    auth_type: MCPAuthType | None,
+    oauth2_flow: str | None,
+    token_url: str | None,
+    authorization_url: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+) -> Literal["client_credentials", "authorization_code"] | None:
+    """Resolve a configured or legacy OAuth grant for write validation and request handling."""
+    if oauth2_flow in ("client_credentials", "authorization_code"):
+        return oauth2_flow
+    if oauth2_flow or auth_type != MCPAuth.oauth2 or authorization_url:
+        return None
+    if token_url and client_id and client_secret:
+        return "client_credentials"
+    return None
+
+
 class MCPOAuthIdentityBinding(LiteLLMBaseModel):
     """Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.
 
@@ -113,6 +154,11 @@ class MCPOAuthIdentityBinding(LiteLLMBaseModel):
     principal_claim: str = "email"
     caller_field: Literal["user_email", "user_id"] = "user_email"
     require_email_verified: bool = True
+
+    def flow_error(self, *, per_user: bool, delegated: bool) -> str | None:
+        if self.mode != "disabled" and (not per_user or delegated):
+            return "oauth_identity_binding requires gateway-managed per-user OAuth2 credentials"
+        return None
 
 
 class MCPServerEventsConfig(LiteLLMBaseModel):
@@ -163,6 +209,7 @@ class MCPServer(LiteLLMBaseModel):
     authentication_token: str | None = None
     instructions: str | None = None
     mcp_info: MCPInfo | None = None
+    description: str | None = None
     extra_headers: list[str] | None = (
         None  # allow admin to specify which headers to forward from client to the MCP server
     )
@@ -171,6 +218,7 @@ class MCPServer(LiteLLMBaseModel):
     tool_name_to_display_name: dict[str, str] | None = None
     tool_name_to_description: dict[str, str] | None = None
     pinned_tools: dict[str, PinnedMCPTool] | None = None
+    guardrails: tuple[str, ...] | None = None
     allowed_params: dict[str, list[str]] | None = None  # map of tool names to allowed parameter lists
     static_headers: dict[str, str] | None = None  # static headers to forward to the MCP server
     # Admin-configured env vars. Each entry is {name, value, scope, description}.
@@ -197,15 +245,14 @@ class MCPServer(LiteLLMBaseModel):
     configured_authorization_url: str | None = None
     configured_token_url: str | None = None
     configured_registration_url: str | None = None
+    oauth_endpoints_from_config: bool = Field(default=False, frozen=True, exclude=True)
+    admin_trusted_oauth_urls: Mapping[str, str] = Field(default_factory=dict, frozen=True, exclude=True)
     configured_scopes: tuple[str, ...] | None = None
     # How the gateway authenticates to the upstream token endpoint. When
     # "client_secret_basic" the credentials go in an HTTP Basic Authorization
     # header (omitted from the body); None defaults to "client_secret_post".
     token_endpoint_auth_method: MCPTokenEndpointAuthMethod | None = None
-    # RFC 8707 resource indicator sent on this server's upstream oauth2 legs (authorize, both
-    # token grants, and the client_credentials fetch). None omits it, which is the default and
-    # today's behavior; "auto" derives the canonical URI from ``url``; any other value is sent
-    # verbatim. Resolved by ``oauth_utils.resolve_upstream_resource``.
+    # RFC 8707 resource for upstream OAuth and RFC 8693. "auto" derives it from the server URL.
     upstream_resource: str | None = None
     # Which upstream header carries the credential LiteLLM resolves for this server (the minted
     # OAuth token, or the static key). None keeps RFC 6750's default, ``Authorization``. An ESB or
@@ -286,7 +333,19 @@ class MCPServer(LiteLLMBaseModel):
     # ``Authorization`` for non-OAuth reasons (e.g. static bearer tokens). Must
     # be set explicitly to avoid regressing servers that did not opt in.
     oauth_passthrough: bool = False
+    # Opt-in: copy the client's custom ``params._meta`` keys onto the upstream
+    # ``tools/call`` (#51171). Keys the protocol or the gateway own are never
+    # forwarded; see ``client_meta_for_upstream``.
+    forward_client_meta: bool = False
     dcr_bridge: bool | None = None
+    upstream_resource_metadata_url: str | None = Field(default=None, exclude=True)
+    registration_checked: bool = Field(default=False, exclude=True)
+    use_litellm_resource_url: bool = Field(default=False, exclude=True)
+    resource_metadata_cache_ttl_seconds: int | None = Field(default=None, exclude=True)
+    accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
+    accepted_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    required_scopes: tuple[str, ...] = Field(default_factory=tuple)
+    scopes_jwt_field: JwtClaimPath = None
     per_server_oauth_discovery: bool = False
     is_byok: bool = False
     byok_description: list[str] = Field(default=[])
@@ -352,6 +411,11 @@ class MCPServer(LiteLLMBaseModel):
         return self.registration_url or self.configured_registration_url
 
     @property
+    def needs_registration_discovery(self) -> bool:
+        pending: Final = self.upstream_resource_metadata_url is not None and not self.registration_checked
+        return not self.client_id and self.effective_registration_url is None and (self.is_dcr_bridge or pending)
+
+    @property
     def has_client_credentials(self) -> bool:
         """True if this server should use the OAuth2 client_credentials (M2M) flow.
 
@@ -396,9 +460,10 @@ class MCPServer(LiteLLMBaseModel):
     @model_validator(mode="after")
     def validate_identity_binding_mode(self) -> Self:
         binding: Final = self.oauth_identity_binding
-        if binding is not None and binding.mode != "disabled":
-            if not self.needs_user_oauth_token or self.delegate_auth_to_upstream:
-                raise ValueError("oauth_identity_binding requires gateway-managed per-user OAuth2 credentials")
+        if binding is not None and (
+            error := binding.flow_error(per_user=self.needs_user_oauth_token, delegated=self.delegate_auth_to_upstream)
+        ):
+            raise ValueError(error)
         return self
 
     @property
@@ -539,3 +604,9 @@ class MCPServer(LiteLLMBaseModel):
         if self.oauth_passthrough is not True:
             return False
         return any(h.lower() == "authorization" for h in self.extra_headers)
+
+
+class BuiltinToolServer(MCPServer):
+    """A gateway-hosted, tools-only server with no upstream connection."""
+
+    model_config = ConfigDict(frozen=True)

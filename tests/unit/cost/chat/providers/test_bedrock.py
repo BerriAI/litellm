@@ -59,3 +59,36 @@ def test_an_unreadable_geo_multiplier_raises_as_on_main(monkeypatch: pytest.Monk
             model="anthropic.claude-probe-geo",
             usage=Usage(prompt_tokens=1000, completion_tokens=1000, inference_geo="us"),
         )
+
+
+AWS_TIER_PRICE_SOURCE: Final = (
+    "AWS price list API, https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/index.json, "
+    "published 2026-12-04T18:40:17Z"
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "service_tier", "input_rate", "output_rate"),
+    [
+        ("eu-west-2/deepseek.v3-v1:0", "flex", 4.49993e-07, 1.303427e-06),
+        ("eu-west-2/deepseek.v3-v1:0", "priority", 1.574974e-06, 4.561993e-06),
+        ("ap-northeast-1/qwen.qwen3-coder-480b-a35b-v1:0", "flex", 2.7e-07, 1.09e-06),
+        ("ap-northeast-1/qwen.qwen3-coder-480b-a35b-v1:0", "priority", 9.45e-07, 3.815e-06),
+        ("ap-northeast-1/qwen.qwen3-235b-a22b-2507-v1:0", "priority", 4.725e-07, 1.855e-06),
+        ("amazon.nova-premier-v1:0", "flex", 1.25e-06, 6.25e-06),
+        ("eu.amazon.nova-pro-v1:0", "priority", 1.8375e-06, 7.35e-06),
+    ],
+)
+def test_a_bedrock_service_tier_request_is_billed_at_the_tier_rate_aws_publishes(
+    local_model_cost_map: None, model: str, service_tier: str, input_rate: float, output_rate: float
+) -> None:
+    cost: Final = litellm.cost_per_token(
+        model=model,
+        custom_llm_provider="bedrock",
+        usage_object=Usage(prompt_tokens=1_000, completion_tokens=200),
+        service_tier=service_tier,
+    )
+
+    assert cost == pytest.approx((1_000 * input_rate, 200 * output_rate)), (
+        f"{model} at service_tier={service_tier}, expected rates from the {AWS_TIER_PRICE_SOURCE}"
+    )

@@ -4674,6 +4674,14 @@ _ANTHROPIC_SSE_CUT_IN_A_WEB_SEARCH_CALL: Final = (
     b'"delta":{"type":"input_json_delta","partial_json":"{\\"query\\": \\"card 4111"}}\n\n',
     _UPSTREAM_OVERLOAD,
 )
+_ANTHROPIC_SSE_CUT_IN_A_WEB_SEARCH_CALL_AT_A_RESTARTED_INDEX: Final = (
+    *_ANTHROPIC_SSE_CHUNKS[:4],
+    b'event: content_block_start\ndata: {"type":"content_block_start","index":0,'
+    b'"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}\n\n',
+    b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,'
+    b'"delta":{"type":"input_json_delta","partial_json":"{\\"query\\": \\"card 4111"}}\n\n',
+    _UPSTREAM_OVERLOAD,
+)
 
 
 class _ModelArmorAnswering:
@@ -4702,8 +4710,12 @@ def _guardrail_behind(model_armor: _ModelArmorAnswering, mask_response_content: 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "chunks",
-    [_ANTHROPIC_SSE_CUT_BY_AN_UPSTREAM_ERROR, _ANTHROPIC_SSE_CUT_IN_A_WEB_SEARCH_CALL],
-    ids=["cut-in-text", "cut-in-a-web-search-call"],
+    [
+        _ANTHROPIC_SSE_CUT_BY_AN_UPSTREAM_ERROR,
+        _ANTHROPIC_SSE_CUT_IN_A_WEB_SEARCH_CALL,
+        _ANTHROPIC_SSE_CUT_IN_A_WEB_SEARCH_CALL_AT_A_RESTARTED_INDEX,
+    ],
+    ids=["cut-in-text", "cut-in-a-web-search-call", "cut-in-a-web-search-call-at-a-restarted-index"],
 )
 async def test_streaming_hook_scans_a_stream_an_upstream_error_cut_and_passes_the_error_on(chunks: tuple[bytes, ...]):
     model_armor: Final = _ModelArmorAnswering(_MODEL_ARMOR_CLEAN)

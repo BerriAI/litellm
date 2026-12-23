@@ -574,10 +574,13 @@ def scim_test_client():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("endpoint", ["Users", "Groups"])
+@pytest.mark.parametrize(
+    ("endpoint", "id_column"),
+    [("Users", "user_id"), ("Groups", "team_id")],
+)
 @pytest.mark.parametrize(("requested_count", "effective_count"), [(0, 0), (200, 100), (1000, 100)])
 async def test_scim_collection_endpoints_clamp_requested_page_size(
-    scim_test_client, endpoint, requested_count, effective_count, mocker
+    scim_test_client, endpoint, id_column, requested_count, effective_count, mocker
 ):
     """SCIM list endpoints accept zero and cap larger client page requests."""
     mock_prisma_client = MagicMock()
@@ -600,7 +603,7 @@ async def test_scim_collection_endpoints_clamp_requested_page_size(
         where={},
         skip=0,
         take=effective_count,
-        order={"created_at": "desc"},
+        order=({"created_at": "desc"}, {id_column: "asc"}),
     )
     assert response.json()["itemsPerPage"] == 0
 
@@ -658,7 +661,7 @@ async def test_get_users_filters_username_by_exposed_scim_username_for_okta(mock
         where=expected_where,
         skip=0,
         take=10,
-        order={"created_at": "desc"},
+        order=({"created_at": "desc"}, {"user_id": "asc"}),
     )
     mock_prisma_client.db.litellm_usertable.count.assert_awaited_once_with(where=expected_where)
     assert response.totalResults == 1
@@ -712,7 +715,7 @@ async def test_get_users_filters_email_value_by_user_email(mocker):
         where=expected_where,
         skip=0,
         take=10,
-        order={"created_at": "desc"},
+        order=({"created_at": "desc"}, {"user_id": "asc"}),
     )
     mock_prisma_client.db.litellm_usertable.count.assert_awaited_once_with(where=expected_where)
     assert response.totalResults == 1
@@ -7766,3 +7769,205 @@ async def test_a_refused_placeholder_merge_keeps_the_proxy_error_shape(
         "404",
     )
     assert "User not found with ID: ghost-user" in error["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_email", "expected_emails"),
+    [
+        ("jane.doe@example.com", [{"value": "jane.doe@example.com", "type": None, "primary": True}]),
+        (None, []),
+    ],
+    ids=["with-email", "without-email"],
+)
+async def test_get_users_matched_by_user_id_returns_matching_username(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+    user_email: str | None,
+    expected_emails: list[dict[str, object]],
+):
+    object_id: Final = "1b2c-object-id"
+    existing: Final = LiteLLM_UserTable(
+        user_id=object_id,
+        user_email=user_email,
+        user_alias="Jane Doe",
+        teams=[],
+        metadata={},
+    )
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=[existing])
+    users.count = AsyncMock(return_value=1)
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get("/scim/v2/Users", params={"filter": f'userName eq "{object_id}"'})
+
+    assert response.status_code == 200
+    payload: Final = response.json()
+    assert payload["totalResults"] == 1
+    resource: Final = payload["Resources"][0]
+    assert resource["id"] == object_id
+    assert resource["userName"] == object_id
+    assert resource["emails"] == expected_emails
+
+
+@pytest.mark.asyncio
+async def test_get_users_matched_by_email_keeps_email_as_username(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    existing: Final = LiteLLM_UserTable(
+        user_id="1b2c-object-id",
+        user_email="jane.doe@example.com",
+        user_alias="Jane Doe",
+        teams=[],
+        metadata={},
+    )
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=[existing])
+    users.count = AsyncMock(return_value=1)
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get("/scim/v2/Users", params={"filter": 'userName eq "jane.doe@example.com"'})
+
+    assert response.status_code == 200
+    resource: Final = response.json()["Resources"][0]
+    assert resource["id"] == "1b2c-object-id"
+    assert resource["userName"] == "jane.doe@example.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page_size", (1, 2))
+async def test_get_users_preserves_usernames_when_email_and_id_match_different_users(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+    page_size: int,
+) -> None:
+    alias: Final = "shared@example.com"
+    id_match: Final = LiteLLM_UserTable(user_id=alias, user_email="other@example.com", teams=[])
+    email_match: Final = LiteLLM_UserTable(user_id="email-match-id", user_email=alias, teams=[])
+    matches: Final = (id_match, email_match)
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=matches[:page_size])
+    users.count = AsyncMock(return_value=len(matches))
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get(
+            "/scim/v2/Users", params={"filter": f'userName eq "{alias}"', "count": page_size}
+        )
+
+    assert response.status_code == 200, response.text
+    payload: Final = response.json()
+    assert payload["totalResults"] == 2
+    assert [(row["id"], row["userName"]) for row in payload["Resources"]] == [
+        (alias, "other@example.com"),
+        ("email-match-id", alias),
+    ][:page_size]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_filter",
+    [
+        'emails[type eq "work"].value eq "jane.doe@example.com"',
+        'externalId eq "ext-1"',
+        'userName eq "a" and active eq true',
+        'userName sw "jane"',
+        'userName eq "unterminated',
+        "not a filter",
+        "userName eq Jane Doe",
+    ],
+    ids=[
+        "path-filter",
+        "unsupported-attribute",
+        "compound-and",
+        "unsupported-operator",
+        "unmatched-quote",
+        "malformed",
+        "unquoted-multiword",
+    ],
+)
+async def test_get_users_rejects_unparseable_and_unsupported_filters_with_invalid_filter(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_filter: str,
+):
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=[])
+    users.count = AsyncMock(return_value=0)
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get("/scim/v2/Users", params={"filter": bad_filter})
+
+    assert response.status_code == 400
+    assert response.headers["content-type"] == "application/scim+json"
+    body: Final = response.json()
+    assert body["schemas"] == [_SCIM_ERROR_URN]
+    assert body["status"] == "400"
+    assert body["scimType"] == "invalidFilter"
+    assert body["detail"]
+    users.find_many.assert_not_awaited()
+    users.count.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank_filter", ("", " \t "))
+async def test_get_users_lists_users_for_blank_filters(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+    blank_filter: str,
+) -> None:
+    existing: Final = LiteLLM_UserTable(user_id="existing-user", user_email="existing@example.com", teams=[])
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=[existing])
+    users.count = AsyncMock(return_value=1)
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get("/scim/v2/Users", params={"filter": blank_filter})
+
+    assert response.status_code == 200, response.text
+    body: Final = response.json()
+    assert body["totalResults"] == 1
+    assert [(user["id"], user["userName"]) for user in body["Resources"]] == [("existing-user", "existing@example.com")]
+    assert users.find_many.call_args.kwargs["where"] == {}
+    assert users.count.call_args.kwargs["where"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "status_code"),
+    [
+        ("/scim/v2/ServiceProviderConfig", 200),
+        ("/scim/v2/ResourceTypes", 200),
+        ("/scim/v2/Schemas", 200),
+        ("/scim/v2/Users", 200),
+        ("/scim/v2/Groups", 200),
+        ("/scim/v2/Schemas/urn:unknown:schema", 404),
+    ],
+)
+async def test_scim_responses_carry_a_single_scim_content_type(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    status_code: int,
+) -> None:
+    table: Final = MagicMock()
+    table.find_many = AsyncMock(return_value=[])
+    table.count = AsyncMock(return_value=0)
+    _proxy_database(monkeypatch, users=table, teams=table)
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get(path)
+
+    assert response.status_code == status_code, response.text
+    assert response.headers.get_list("content-type") == ["application/scim+json"]
