@@ -27,6 +27,8 @@ const NATIVE_OUTPUT: &str = "supports_native_structured_output";
 const BEDROCK_NATIVE_OUTPUT: &str = "supports_bedrock_native_structured_output";
 const NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_bedrock_native_structured_output_by_default";
 const NATIVE_OUTPUT_BY_DEFAULT_V2: &str = "supports_bedrock_native_structured_output_by_default_v2";
+const BEDROCK_PROVIDER_CONFIG: &str = "bedrock_provider_config";
+const CONFIG_NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_native_structured_output_by_default";
 const OUTPUT_CONFIG: &str = "supports_output_config";
 const PER_TURN_CONTROL: &str = "supports_per_turn_control";
 const PER_TURN_EFFORT: &str = "supports_per_turn_effort";
@@ -343,8 +345,13 @@ fn model_info_flag(info: &Fields, capability: &str) -> Option<bool> {
 }
 
 fn native_output_by_default(info: &Fields) -> bool {
-    info.get(NATIVE_OUTPUT_BY_DEFAULT)
+    info.get(BEDROCK_PROVIDER_CONFIG)
+        .and_then(|config| config.get(CONFIG_NATIVE_OUTPUT_BY_DEFAULT))
         .filter(|value| value.is_boolean())
+        .or_else(|| {
+            info.get(NATIVE_OUTPUT_BY_DEFAULT)
+                .filter(|value| value.is_boolean())
+        })
         .or_else(|| info.get(NATIVE_OUTPUT_BY_DEFAULT_V2))
         .is_some_and(|value| truthy(&from_json(value.clone())))
 }
@@ -532,6 +539,17 @@ mod tests {
             "supports_bedrock_native_structured_output_by_default": true,
             "supports_bedrock_native_structured_output_by_default_v2": false
         },
+        "anthropic.claude-native-config-on-5": {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "bedrock_provider_config": {"supports_native_structured_output_by_default": true}
+        },
+        "anthropic.claude-native-config-off-5": {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "supports_bedrock_native_structured_output_by_default": true,
+            "bedrock_provider_config": {"supports_native_structured_output_by_default": false}
+        },
         "vertex_ai/claude-test-5": {
             "litellm_provider": "vertex_ai-anthropic_models",
             "mode": "chat",
@@ -646,7 +664,9 @@ mod tests {
     #[case::v2_only("bedrock/anthropic.claude-native-v2-5", true)]
     #[case::legacy_off_beats_v2("bedrock/anthropic.claude-native-legacy-off-5", false)]
     #[case::legacy_on_beats_v2("bedrock/anthropic.claude-native-legacy-on-5", true)]
-    fn native_output_default_reads_the_legacy_key_before_v2(
+    #[case::bedrock_config_only("bedrock/anthropic.claude-native-config-on-5", true)]
+    #[case::bedrock_config_beats_legacy("bedrock/anthropic.claude-native-config-off-5", false)]
+    fn native_output_default_reads_the_bedrock_config_then_the_legacy_key_then_v2(
         catalog: Catalog,
         #[case] model: &str,
         #[case] expected: bool,
