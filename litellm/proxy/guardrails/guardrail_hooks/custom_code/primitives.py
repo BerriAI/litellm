@@ -5,19 +5,25 @@ These functions are injected into the custom code execution environment
 and provide safe, sandboxed functionality for common guardrail operations.
 """
 
+import asyncio
 import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any, Final
+from types import MappingProxyType
+from typing import Final, Literal
 from urllib.parse import urlparse
 
 import httpx
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
+import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_get, validate_url
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client
 from litellm.types.llms.custom_http import httpxSpecialProvider
+
+_DECODED_JSON: Final = TypeAdapter(object)
 
 # =============================================================================
 # Result Types - Used by Starlark code to return guardrail decisions
@@ -48,6 +54,31 @@ def block(reason: str, detection_info: Mapping[str, object] | None = None) -> di
     result: Final[dict[str, object]] = {"action": "block", "reason": reason}
     if detection_info:
         result["detection_info"] = detection_info
+    return result
+
+
+class FlagResult(TypedDict):
+    action: ReadOnly[Literal["flag"]]
+    reason: ReadOnly[str]
+    metadata: ReadOnly[Mapping[str, object]]
+
+
+def flag(reason: str, metadata: Mapping[str, object] | None = None) -> FlagResult:
+    """
+    Let the request/response proceed unchanged but record a non-blocking violation.
+
+    Args:
+        reason: Human-readable reason for flagging
+        metadata: Optional structured metadata stored alongside the reason
+
+    Returns:
+        Dict indicating the request should be flagged but allowed
+    """
+    result: Final[FlagResult] = {
+        "action": "flag",
+        "reason": reason,
+        "metadata": metadata if metadata is not None else {},
+    }
     return result
 
 
@@ -82,45 +113,72 @@ def modify(
 # =============================================================================
 
 
-def regex_match(text: str, pattern: str, flags: int = 0) -> bool:
+_REGEX_FLAG_LETTERS: Final = MappingProxyType(
+    {
+        "a": re.ASCII,
+        "g": re.RegexFlag(0),
+        "i": re.IGNORECASE,
+        "m": re.MULTILINE,
+        "s": re.DOTALL,
+        "u": re.RegexFlag(0),
+        "x": re.VERBOSE,
+    }
+)
+
+
+def _regex_flags(flags: object) -> int:
+    if isinstance(flags, int):
+        return flags
+    if not isinstance(flags, str):
+        raise TypeError(f"regex flags must be an int or letters from 'agimsux', got {type(flags).__name__}")
+    letters: Final = frozenset(flags.lower())
+    unknown: Final = letters - _REGEX_FLAG_LETTERS.keys()
+    if unknown:
+        raise ValueError(f"unknown regex flags {''.join(sorted(unknown))!r}, expected letters from 'agimsux'")
+    if letters >= {"a", "u"}:
+        raise ValueError("regex flags 'a' and 'u' cannot be combined")
+    return sum(_REGEX_FLAG_LETTERS[letter] for letter in letters)
+
+
+def regex_match(text: str, pattern: str, flags: int | str = 0) -> bool:
     """
     Check if a regex pattern matches anywhere in the text.
 
     Args:
         text: The text to search in
         pattern: The regex pattern to match
-        flags: Optional regex flags (default: 0)
+        flags: Optional regex flags, as an int or letters from "agimsux" such as "i" (default: 0)
 
     Returns:
         True if pattern matches, False otherwise
     """
     try:
-        return bool(re.search(pattern, text, flags))
+        return bool(re.search(pattern, text, _regex_flags(flags)))
     except re.error as e:
         verbose_proxy_logger.warning("Starlark regex_match error: %s", e)
         return False
 
 
-def regex_match_all(text: str, pattern: str, flags: int = 0) -> bool:
+def regex_match_all(text: str, pattern: str, flags: int | str = 0) -> bool:
     """
     Check if a regex pattern matches the entire text.
 
     Args:
         text: The text to match
         pattern: The regex pattern
-        flags: Optional regex flags
+        flags: Optional regex flags, as an int or letters from "agimsux" such as "i"
 
     Returns:
         True if pattern matches entire text, False otherwise
     """
     try:
-        return bool(re.fullmatch(pattern, text, flags))
+        return bool(re.fullmatch(pattern, text, _regex_flags(flags)))
     except re.error as e:
         verbose_proxy_logger.warning("Starlark regex_match_all error: %s", e)
         return False
 
 
-def regex_replace(text: str, pattern: str, replacement: str, flags: int = 0) -> str:
+def regex_replace(text: str, pattern: str, replacement: str, flags: int | str = 0) -> str:
     """
     Replace all occurrences of a pattern in text.
 
@@ -128,32 +186,32 @@ def regex_replace(text: str, pattern: str, replacement: str, flags: int = 0) -> 
         text: The text to modify
         pattern: The regex pattern to find
         replacement: The replacement string
-        flags: Optional regex flags
+        flags: Optional regex flags, as an int or letters from "agimsux" such as "i"
 
     Returns:
         The text with replacements applied
     """
     try:
-        return re.sub(pattern, replacement, text, flags=flags)
+        return re.sub(pattern, replacement, text, flags=_regex_flags(flags))
     except re.error as e:
         verbose_proxy_logger.warning("Starlark regex_replace error: %s", e)
         return text
 
 
-def regex_find_all(text: str, pattern: str, flags: int = 0) -> list[str]:
+def regex_find_all(text: str, pattern: str, flags: int | str = 0) -> list[str]:
     """
     Find all occurrences of a pattern in text.
 
     Args:
         text: The text to search
         pattern: The regex pattern to find
-        flags: Optional regex flags
+        flags: Optional regex flags, as an int or letters from "agimsux" such as "i"
 
     Returns:
         List of all matches
     """
     try:
-        return re.findall(pattern, text, flags)
+        return re.findall(pattern, text, _regex_flags(flags))
     except re.error as e:
         verbose_proxy_logger.warning("Starlark regex_find_all error: %s", e)
         return []
@@ -172,7 +230,7 @@ class JsonSchemaNode(TypedDict, total=False):
     properties: ReadOnly[Mapping[str, "JsonSchemaNode"]]
 
 
-def json_parse(text: str) -> JsonValue:
+def json_parse(text: str) -> object:
     """
     Parse a JSON string into a Python object.
 
@@ -183,7 +241,7 @@ def json_parse(text: str) -> JsonValue:
         Parsed Python object, or None if parsing fails
     """
     try:
-        return json.loads(text)
+        return _DECODED_JSON.validate_python(json.loads(text))
     except (json.JSONDecodeError, TypeError) as e:
         verbose_proxy_logger.debug("Starlark json_parse error: %s", e)
         return None
@@ -368,12 +426,14 @@ _HTTP_DEFAULT_TIMEOUT: Final = 30.0
 # Maximum allowed timeout (in seconds)
 _HTTP_MAX_TIMEOUT: Final = 60.0
 
+_HTTP_ALLOWED_METHODS: Final = ("GET", "POST", "PUT", "DELETE", "PATCH")
+
 
 class HttpResponseResult(TypedDict):
     """Outcome of an HTTP primitive call, as handed back to custom code."""
 
     status_code: ReadOnly[int]
-    body: ReadOnly[JsonValue]
+    body: ReadOnly[object]
     headers: ReadOnly[Mapping[str, str]]
     success: ReadOnly[bool]
     error: ReadOnly[str | None]
@@ -392,9 +452,9 @@ def _http_error_response(error: str) -> HttpResponseResult:
 
 def _http_success_response(response: httpx.Response) -> HttpResponseResult:
     """Create a standardized success response from an httpx Response."""
-    parsed_body: JsonValue
+    parsed_body: object
     try:
-        parsed_body = response.json()
+        parsed_body = _DECODED_JSON.validate_python(response.json())
     except (json.JSONDecodeError, ValueError):
         parsed_body = response.text
 
@@ -438,6 +498,11 @@ async def http_request(
     Uses LiteLLM's global cached AsyncHTTPHandler for connection pooling
     and better performance.
 
+    Destinations go through LiteLLM's SSRF validation: private, link-local,
+    loopback and cloud-metadata addresses are refused (every redirect hop
+    included) unless the host is listed in ``litellm_settings.user_url_allowed_hosts``
+    or ``litellm_settings.user_url_validation`` is turned off.
+
     Args:
         url: The URL to request
         method: HTTP method (GET, POST, PUT, DELETE, PATCH). Defaults to GET.
@@ -467,35 +532,35 @@ async def http_request(
             body={"text": "content to check"}
         )
     """
-    # Validate URL
     if not is_valid_url(url):
         return _http_error_response(f"Invalid URL: {url}")
 
-    # Validate and normalize method
-    method = method.upper()
-    allowed_methods: Final = {"GET", "POST", "PUT", "DELETE", "PATCH"}
-    if method not in allowed_methods:
-        return _http_error_response(f"Invalid HTTP method: {method}. Allowed: {', '.join(allowed_methods)}")
+    normalized_method: Final = method.upper()
+    if normalized_method not in _HTTP_ALLOWED_METHODS:
+        return _http_error_response(
+            f"Invalid HTTP method: {normalized_method}. Allowed: {', '.join(_HTTP_ALLOWED_METHODS)}"
+        )
 
-    # Apply timeout limits
-    if timeout is None:
-        timeout = _HTTP_DEFAULT_TIMEOUT
-    else:
-        timeout = min(max(0.1, timeout), _HTTP_MAX_TIMEOUT)
+    effective_timeout: Final = _HTTP_DEFAULT_TIMEOUT if timeout is None else min(max(0.1, timeout), _HTTP_MAX_TIMEOUT)
 
-    # Get the global cached async HTTP client
     client: Final = get_async_httpx_client(
         llm_provider=httpxSpecialProvider.GuardrailCallback,
-        params={"timeout": httpx.Timeout(timeout=timeout, connect=5.0)},
+        params={
+            "timeout": httpx.Timeout(timeout=effective_timeout, connect=5.0),
+            "follow_redirects": not litellm.user_url_validation,
+        },
     )
 
     try:
-        response: Final = await _execute_http_request(client, method, url, headers, body, timeout)
+        response: Final = await _execute_http_request(client, normalized_method, url, headers, body, effective_timeout)
         return _http_success_response(response)
 
+    except SSRFError as e:
+        verbose_proxy_logger.warning("Custom code http_request blocked: %s", e)
+        return _http_error_response(f"Blocked URL: {e}")
     except httpx.TimeoutException as e:
         verbose_proxy_logger.warning("Custom code http_request timeout: %s", e)
-        return _http_error_response(f"Request timeout after {timeout}s")
+        return _http_error_response(f"Request timeout after {effective_timeout}s")
     except httpx.HTTPStatusError as e:
         # Return the response even for non-2xx status codes
         return _http_success_response(e.response)
@@ -508,7 +573,7 @@ async def http_request(
 
 
 async def _execute_http_request(
-    client: Any,
+    client: AsyncHTTPHandler,
     method: str,
     url: str,
     headers: dict[str, str] | None,
@@ -517,19 +582,45 @@ async def _execute_http_request(
 ) -> httpx.Response:
     """Execute the HTTP request using the appropriate client method."""
     json_body, data_body = _prepare_http_body(body)
+    outbound_headers: Final = _caller_headers(headers)
 
     if method == "GET":
-        return await client.get(url=url, headers=headers)
-    elif method == "POST":
-        return await client.post(url=url, headers=headers, json=json_body, data=data_body, timeout=timeout)
+        return await async_safe_get(client, url, headers=outbound_headers)
+
+    destination_url, destination_headers = await _validated_destination(url, outbound_headers)
+    if method == "POST":
+        return await client.post(
+            url=destination_url, headers=destination_headers, json=json_body, data=data_body, timeout=timeout
+        )
     elif method == "PUT":
-        return await client.put(url=url, headers=headers, json=json_body, data=data_body, timeout=timeout)
+        return await client.put(
+            url=destination_url, headers=destination_headers, json=json_body, data=data_body, timeout=timeout
+        )
     elif method == "DELETE":
-        return await client.delete(url=url, headers=headers, json=json_body, data=data_body, timeout=timeout)
+        return await client.delete(
+            url=destination_url, headers=destination_headers, json=json_body, data=data_body, timeout=timeout
+        )
     elif method == "PATCH":
-        return await client.patch(url=url, headers=headers, json=json_body, data=data_body, timeout=timeout)
+        return await client.patch(
+            url=destination_url, headers=destination_headers, json=json_body, data=data_body, timeout=timeout
+        )
     else:
         raise ValueError(f"Unsupported HTTP method: {method}")
+
+
+def _caller_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    if headers is None:
+        return {}
+    if not litellm.user_url_validation:
+        return headers
+    return {name: value for name, value in headers.items() if name.lower() != "host"}
+
+
+async def _validated_destination(url: str, headers: dict[str, str]) -> tuple[str, dict[str, str]]:
+    if not litellm.user_url_validation:
+        return url, headers
+    destination_url, host_header = await asyncio.to_thread(validate_url, url)
+    return destination_url, {**headers, "Host": host_header}
 
 
 async def http_get(
@@ -656,7 +747,7 @@ def detect_code_languages(text: str) -> list[str]:
     Returns:
         List of detected language names
     """
-    detected: Final = []
+    detected: Final[list[str]] = []
     for lang, patterns in _CODE_PATTERNS.items():
         for pattern in patterns:
             try:
@@ -787,6 +878,7 @@ def get_custom_code_primitives() -> dict[str, object]:
         # Result types
         "allow": allow,
         "block": block,
+        "flag": flag,
         "modify": modify,
         # Regex
         "regex_match": regex_match,

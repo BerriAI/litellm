@@ -19,11 +19,15 @@ Scoping:
 
 import json
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Annotated, Final
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel
+from typing_extensions import ReadOnly, TypedDict
 
+import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm._uuid import uuid
 from litellm.proxy._types import (
     CommonProxyErrors,
     LitellmUserRoles,
@@ -31,6 +35,9 @@ from litellm.proxy._types import (
     user_api_key_has_admin_view,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN
+from litellm.proxy.management.teams.dependencies import get_team_access
+from litellm.proxy.memory import scoped
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import MemoryRepository
 from litellm.repositories.team_repository import TeamRepository
@@ -48,6 +55,29 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 router: Final = APIRouter()
+settings_router: Final = APIRouter()
+
+
+class MemorySettings(BaseModel, frozen=True):
+    enabled: bool
+    embedding_model: str | None
+    s3_vector_index: str | None
+
+
+@settings_router.get("/memory/settings", tags=["memory management"])
+async def memory_settings(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) -> MemorySettings:
+    if not _is_admin(auth):
+        raise HTTPException(403, "Memory settings require a gateway administrator.")
+    return MemorySettings(
+        enabled=litellm.beta_memory_features_enabled,
+        embedding_model=litellm.memory_embedding_model,
+        s3_vector_index=litellm.memory_s3_vector_index,
+    )
+
+
+def _require_legacy_access(request: Request) -> None:
+    if getattr(request.state, "scoped_memory_only", False):
+        raise HTTPException(403, "This credential cannot access key-value entries.")
 
 
 def _memory_table(prisma_client: "PrismaClient") -> TableActions["prisma_models.LiteLLM_MemoryTable"]:
@@ -89,6 +119,36 @@ def _visibility_filter(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object
         # Caller has neither user_id nor team_id — match nothing.
         return {"memory_id": "__no_match__"}
     return {"OR": ors}
+
+
+class _StartsWith(TypedDict):
+    startsWith: ReadOnly[str]
+
+
+class _MemoryKeyWhere(TypedDict):
+    key: ReadOnly[str | _StartsWith]
+
+
+class _MemoryIdWhere(TypedDict):
+    memory_id: ReadOnly[str]
+
+
+class _MemorySearchWhere(TypedDict):
+    OR: ReadOnly[tuple[_MemoryKeyWhere, _MemoryIdWhere]]
+
+
+def _key_filter(search: str | None, key_prefix: str | None, key: str | None) -> Mapping[str, object] | None:
+    """`search` matches a key prefix or an exact memory_id; otherwise `key_prefix` wins over `key`."""
+    if search is not None:
+        search_where: Final[_MemorySearchWhere] = {"OR": ({"key": {"startsWith": search}}, {"memory_id": search})}
+        return search_where
+    if key_prefix is not None:
+        prefix_where: Final[_MemoryKeyWhere] = {"key": {"startsWith": key_prefix}}
+        return prefix_where
+    if key is not None:
+        exact_where: Final[_MemoryKeyWhere] = {"key": key}
+        return exact_where
+    return None
 
 
 def _row_to_model(row: "prisma_models.LiteLLM_MemoryTable") -> LiteLLM_MemoryRow:
@@ -148,8 +208,8 @@ async def _assert_write_access(
     """
     if _is_admin(user_api_key_dict):
         return
-    row_user_id: Final = getattr(row, "user_id", None)
-    row_team_id: Final = getattr(row, "team_id", None)
+    row_user_id: Final = row.user_id
+    row_team_id: Final = row.team_id
 
     # Personal ownership.
     if row_user_id and row_user_id == user_api_key_dict.user_id:
@@ -169,17 +229,9 @@ async def _assert_write_access(
 async def _is_team_admin_for(prisma_client: "PrismaClient", user_api_key_dict: UserAPIKeyAuth, team_id: str) -> bool:
     """
     True if the caller is a team admin of `team_id`, or an org admin for the
-    team's organization. Mirrors the auth pattern used by team-management
-    endpoints (`_is_user_team_admin` + `_is_user_org_admin_for_team`).
-
-    Imported lazily to avoid a circular import with proxy_server during the
-    memory router's module load.
+    team's organization, asked through the same ``TeamAccess.allows`` the
+    team-management endpoints use.
     """
-    from litellm.proxy.management_endpoints.common_utils import (
-        _is_user_org_admin_for_team,
-        _is_user_team_admin,
-    )
-
     try:
         team_obj: Final = await TeamRepository(prisma_client).find_by_id(team_id, id_field="team_id")
     except Exception as e:
@@ -188,19 +240,11 @@ async def _is_team_admin_for(prisma_client: "PrismaClient", user_api_key_dict: U
     if team_obj is None:
         return False
 
-    if _is_user_team_admin(user_api_key_dict=user_api_key_dict, team_obj=team_obj):
-        return True
-
-    # Org-admin path is best-effort: it pulls from the user cache via
-    # `get_user_object` which depends on the proxy_server module being
-    # initialized. In tests / non-proxy contexts that import path may fail —
-    # treat any error as "not an org admin" rather than crashing the request.
     try:
-        if await _is_user_org_admin_for_team(user_api_key_dict=user_api_key_dict, team_obj=team_obj):
-            return True
+        return await get_team_access().allows(user_api_key_dict, team_obj, TEAM_OR_ORG_ADMIN)
     except Exception as e:
         verbose_proxy_logger.debug("Org-admin check skipped during write-auth (team_id=%s): %s", team_id, e)
-    return False
+        return False
 
 
 def _is_unique_violation(exc: Exception) -> bool:
@@ -269,13 +313,18 @@ def _resolve_scope(
     "/v1/memory",
     tags=["memory management"],
     dependencies=[Depends(user_api_key_auth)],
-    response_model=LiteLLM_MemoryRow,
+    response_model=scoped.MemoryFact | LiteLLM_MemoryRow,
 )
 async def create_memory(
-    body: MemoryCreateRequest,
+    request: Request,
+    body: scoped.SaveMemory | MemoryCreateRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """Create a new memory entry for the caller (or, for admins, any scope)."""
+    if isinstance(body, scoped.SaveMemory):
+        store: Final = await scoped.store_for(user_api_key_dict)
+        return await store.save(body, str(uuid.uuid4()))
+    _require_legacy_access(request)
     prisma_client: Final = _require_prisma()
     user_id, team_id = _resolve_scope(user_api_key_dict, body.user_id, body.team_id)
 
@@ -315,9 +364,10 @@ async def create_memory(
     "/v1/memory",
     tags=["memory management"],
     dependencies=[Depends(user_api_key_auth)],
-    response_model=MemoryListResponse,
+    response_model=scoped.MemorySearchResponse | MemoryListResponse,
 )
 async def list_memory(
+    request: Request,
     key: str | None = Query(None, description="Filter by exact key match."),
     key_prefix: str | None = Query(
         None,
@@ -326,32 +376,40 @@ async def list_memory(
             "Mutually exclusive with `key`; if both are provided, `key_prefix` wins."
         ),
     ),
+    search: str | None = Query(
+        None,
+        description=(
+            "Match entries whose key starts with this value or whose memory_id equals it. "
+            "Takes precedence over `key_prefix` and `key` when provided."
+        ),
+    ),
+    query: str | None = Query(
+        None, max_length=300, description="Search memory content. An empty query lists recent memories."
+    ),
+    scope: scoped.Scope | None = None,
+    scope_id: str | None = Query(None, min_length=1, max_length=256),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=500),
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """List memory entries visible to the caller."""
+    if query is not None or scope is not None or scope_id is not None:
+        if search is not None or key is not None or key_prefix is not None:
+            raise HTTPException(400, "Use query for content search or search for key lookup.")
+        store: Final = await scoped.store_for(user_api_key_dict)
+        return await store.search(
+            scoped.SearchMemory(query=query or "", scope=scope, scope_id=scope_id, page=page, page_size=page_size),
+        )
+    _require_legacy_access(request)
     prisma_client: Final = _require_prisma()
 
-    # Build the key filter first (prefix wins if both `key` and `key_prefix`
-    # are passed). Then AND it with the visibility filter via an explicit
-    # top-level "AND" — safer than `dict.update` since future visibility
-    # filters could grow an "OR" key that would clobber this one if merged
-    # by key.
-    key_filter: Final[dict[str, object]] = {}
-    if key_prefix is not None:
-        key_filter["key"] = {"startsWith": key_prefix}
-    elif key is not None:
-        key_filter["key"] = key
+    # AND the key filter with the visibility filter via an explicit top-level
+    # "AND": both sides can carry an "OR" key (`search`, non-admin visibility),
+    # so merging them by key would let one clobber the other and leak rows.
+    key_filter: Final = _key_filter(search=search, key_prefix=key_prefix, key=key)
 
-    vis: Final = _visibility_filter(user_api_key_dict)
-    where: Mapping[str, object]
-    if vis is None:
-        where = key_filter
-    elif not key_filter:
-        where = vis
-    else:
-        where = {"AND": [key_filter, vis]}
+    vis: Final = {"scope": None, **(_visibility_filter(user_api_key_dict) or {})}
+    where: Final[Mapping[str, object]] = vis if key_filter is None else {"AND": [key_filter, vis]}
 
     try:
         total: Final = await _memory_table(prisma_client).count(where=where)
@@ -372,8 +430,8 @@ async def _find_memory_for_caller(
 ) -> "prisma_models.LiteLLM_MemoryTable":
     """Look up a memory row by key, scoped to the caller's visibility."""
     key_filter: Final[Mapping[str, object]] = {"key": key}
-    vis: Final = _visibility_filter(user_api_key_dict)
-    where: Final[Mapping[str, object]] = key_filter if vis is None else {"AND": [key_filter, vis]}
+    vis: Final = {"scope": None, **(_visibility_filter(user_api_key_dict) or {})}
+    where: Final[Mapping[str, object]] = {"AND": [key_filter, vis]}
     rows = await _memory_table(prisma_client).find_many(where=where, take=1, order={"updated_at": "desc"})
     if not rows:
         raise HTTPException(status_code=404, detail=f"Memory with key '{key}' not found")
@@ -396,13 +454,19 @@ async def _find_visible_memory_or_none(
     "/v1/memory/{key:path}",
     tags=["memory management"],
     dependencies=[Depends(user_api_key_auth)],
-    response_model=LiteLLM_MemoryRow,
+    response_model=scoped.MemoryFact | LiteLLM_MemoryRow,
 )
 async def get_memory(
+    request: Request,
     key: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """Get a single memory entry by key, scoped to the caller."""
+    if key.startswith("fact/") and litellm.beta_memory_features_enabled and scoped.has_identity(user_api_key_dict):
+        store: Final = await scoped.store_for(user_api_key_dict)
+        if fact := await store.get(key):
+            return fact
+    _require_legacy_access(request)
     prisma_client: Final = _require_prisma()
     row: Final = await _find_memory_for_caller(prisma_client, key, user_api_key_dict)
     return _row_to_model(row)
@@ -412,11 +476,12 @@ async def get_memory(
     "/v1/memory/{key:path}",
     tags=["memory management"],
     dependencies=[Depends(user_api_key_auth)],
-    response_model=LiteLLM_MemoryRow,
+    response_model=scoped.MemoryFact | LiteLLM_MemoryRow,
 )
 async def upsert_memory(
+    request: Request,
     key: str,
-    body: MemoryUpdateRequest,
+    body: scoped.EditMemory | MemoryUpdateRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
@@ -425,6 +490,12 @@ async def upsert_memory(
     If no row exists for (key, caller.user_id, caller.team_id), create one.
     If one exists, update the value/metadata fields that were provided.
     """
+    if isinstance(body, scoped.EditMemory):
+        if not key.startswith("fact/"):
+            raise HTTPException(404, "Memory not found.")
+        store: Final = await scoped.store_for(user_api_key_dict)
+        return await store.save(body, key.removeprefix("fact/"))
+    _require_legacy_access(request)
     prisma_client: Final = _require_prisma()
 
     # `metadata` is a `Json?` column. prisma-client-python has no
@@ -526,10 +597,16 @@ async def upsert_memory(
     response_model=MemoryDeleteResponse,
 )
 async def delete_memory(
+    request: Request,
     key: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """Delete a memory entry by key, scoped to the caller."""
+    if key.startswith("fact/") and litellm.beta_memory_features_enabled and scoped.has_identity(user_api_key_dict):
+        store: Final = await scoped.store_for(user_api_key_dict)
+        if await store.get(key):
+            return await store.delete(key)
+    _require_legacy_access(request)
     prisma_client: Final = _require_prisma()
     row: Final = await _find_memory_for_caller(prisma_client, key, user_api_key_dict)
     # Visibility != write authority — see the upsert handler for the rationale.

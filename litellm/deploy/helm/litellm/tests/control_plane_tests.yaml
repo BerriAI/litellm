@@ -1,0 +1,329 @@
+suite: Global Control Plane deployment
+templates:
+  - control-plane/deployment.yaml
+  - control-plane/service.yaml
+  - migrations-job.yaml
+  - backend/deployment.yaml
+  - gateway/configmap.yaml
+tests:
+  - it: does not deploy the control plane or reject the default image when disabled
+    values:
+      - ./values/required.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: control-plane/deployment.yaml
+      - hasDocuments:
+          count: 0
+        template: control-plane/service.yaml
+
+  - it: preserves a numeric release name as a string in labels and selectors
+    release:
+      name: "123"
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: "1.112.0"
+      controlPlane.masterKeySecretName: fleet-admin
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: "123"
+        template: control-plane/deployment.yaml
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: "123"
+        template: control-plane/service.yaml
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/instance"]
+          value: "123"
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/instance"]
+          value: "123"
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.selector["app.kubernetes.io/instance"]
+          value: "123"
+        template: control-plane/service.yaml
+
+  - it: preserves a boolean-like release name as a string in metadata labels
+    release:
+      name: "true"
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: "1.112.0"
+      controlPlane.masterKeySecretName: fleet-admin
+    asserts:
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: "true"
+        template: control-plane/deployment.yaml
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: "true"
+        template: control-plane/service.yaml
+
+  - it: rejects the default image tag when the control plane is enabled
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: 'controlPlane.enabled requires LiteLLM 1\.112\.0 or later; set image.tag to 1\.112\.0 or later'
+        template: control-plane/deployment.yaml
+
+  - it: rejects an older version with a v prefix and suffix
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: v1.111.1-stable
+    asserts:
+      - failedTemplate:
+          errorPattern: 'controlPlane.enabled requires LiteLLM 1\.112\.0 or later; set image.tag to 1\.112\.0 or later'
+        template: control-plane/deployment.yaml
+
+  - it: deploys the control plane with a compatible version tag
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: v1.112.0-stable
+      controlPlane.masterKeySecretName: fleet-admin
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/berriai/litellm:v1.112.0-stable
+        template: control-plane/deployment.yaml
+
+  - it: deploys the control plane with a non-version tag
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: main-latest
+      controlPlane.masterKeySecretName: fleet-admin
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/berriai/litellm:main-latest
+        template: control-plane/deployment.yaml
+
+  - it: deploys the control plane with a tag outside the semver parser's numeric range
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: 0.0.18446744073709551616
+      controlPlane.masterKeySecretName: fleet-admin
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/berriai/litellm:0.0.18446744073709551616
+        template: control-plane/deployment.yaml
+
+  - it: deploys the control plane with a pinned digest and the default tag
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      controlPlane.masterKeySecretName: fleet-admin
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].image
+          pattern: '^ghcr\.io/berriai/litellm:[^@]+@sha256:a{64}$'
+        template: control-plane/deployment.yaml
+
+  - it: serves the Secret-backed static registry without data-plane storage or migrations
+    set:
+      controlPlane.enabled: true
+      image.tag: "1.112.0"
+      controlPlane.dataplanesSecretName: existing-dataplanes
+      controlPlane.envSecrets: [existing-license]
+      controlPlane.service.port: 4400
+      gateway.enabled: false
+      gateway.config.create: false
+      backend.enabled: false
+      ui.enabled: false
+      monolith.enabled: false
+      migrationJob.enabled: false
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [proxy, --control-plane, --host, 0.0.0.0, --port, "4000", --num_workers, "1"]
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe
+          value:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+            failureThreshold: 18
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.template.spec.volumes[0].secret
+          value:
+            secretName: existing-dataplanes
+            items:
+              - key: dataplanes.yaml
+                path: dataplanes.yaml
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: dataplanes
+            mountPath: /app/control-plane
+            readOnly: true
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CONTROL_PLANE_DATAPLANES_FILE
+            value: /app/control-plane/dataplanes.yaml
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: LITELLM_MASTER_KEY
+            valueFrom:
+              secretKeyRef:
+                name: litellm-master-key-secret
+                key: master-key
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].envFrom
+          content:
+            secretRef:
+              name: existing-license
+        template: control-plane/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DATABASE_URL
+          any: true
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.selector["app.kubernetes.io/component"]
+          value: control-plane
+        template: control-plane/service.yaml
+      - equal:
+          path: spec.ports[0]
+          value: {port: 4400, targetPort: http, protocol: TCP, name: http}
+        template: control-plane/service.yaml
+      - hasDocuments:
+          count: 0
+        template: migrations-job.yaml
+
+  - it: requires a separate master key Secret when deployed with the data plane
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: "1.112.0"
+    asserts:
+      - failedTemplate:
+          errorMessage: controlPlane.masterKeySecretName must name a different Secret than the proxy master key
+        template: control-plane/deployment.yaml
+
+  - it: rejects the proxy master key Secret when explicitly selected
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: "1.112.0"
+      controlPlane.masterKeySecretName: litellm-master-key-secret
+    asserts:
+      - failedTemplate:
+          errorMessage: controlPlane.masterKeySecretName must name a different Secret than the proxy master key
+        template: control-plane/deployment.yaml
+
+  - it: reads the control plane and backend master keys from different Secrets
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: "1.112.0"
+      controlPlane.masterKeySecretName: fleet-admin
+      controlPlane.masterKeySecretKey: fleet-key
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: LITELLM_MASTER_KEY
+            valueFrom:
+              secretKeyRef:
+                name: fleet-admin
+                key: fleet-key
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: LITELLM_MASTER_KEY
+            valueFrom:
+              secretKeyRef:
+                name: litellm-master-key-secret
+                key: master-key
+        template: backend/deployment.yaml
+
+  - it: refuses an externally exposed service without listener TLS
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: "1.112.0"
+      controlPlane.masterKeySecretName: fleet-admin
+      controlPlane.service.type: LoadBalancer
+    asserts:
+      - failedTemplate:
+          errorMessage: controlPlane.tlsSecretName is required when controlPlane.service.type is not ClusterIP
+        template: control-plane/service.yaml
+
+  - it: mounts the TLS Secret and switches HTTP probes to HTTPS for external exposure
+    values:
+      - ./values/required.yaml
+    set:
+      controlPlane.enabled: true
+      image.tag: "1.112.0"
+      controlPlane.masterKeySecretName: fleet-admin
+      controlPlane.service.type: NodePort
+      controlPlane.tlsSecretName: fleet-tls
+    asserts:
+      - equal:
+          path: spec.type
+          value: NodePort
+        template: control-plane/service.yaml
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [proxy, --control-plane, --host, 0.0.0.0, --port, "4000", --num_workers, "1", --ssl_certfile_path, /app/control-plane-tls/tls.crt, --ssl_keyfile_path, /app/control-plane-tls/tls.key]
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: tls
+            mountPath: /app/control-plane-tls
+            readOnly: true
+        template: control-plane/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: tls
+            secret:
+              secretName: fleet-tls
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.httpGet
+          value: {path: /healthz, port: http, scheme: HTTPS}
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet
+          value: {path: /healthz, port: http, scheme: HTTPS}
+        template: control-plane/deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value: {path: /readyz, port: http, scheme: HTTPS}
+        template: control-plane/deployment.yaml

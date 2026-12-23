@@ -1,16 +1,19 @@
 """Provider-agnostic SRT/WebVTT subtitle synthesis from timestamped transcription tokens."""
 
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate, groupby
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
+
+from litellm.types.llms.base import LiteLLMBaseModel
 
 CUE_MAX_CHARS: Final = 84
 CUE_MAX_DURATION_MS: Final = 7000
 CUE_GAP_MS: Final = 700
+SEGMENT_MAX_DURATION_MS: Final = 30_000
 
 SRT_RESPONSE_FORMAT: Final = "srt"
 VTT_RESPONSE_FORMAT: Final = "vtt"
@@ -45,6 +48,18 @@ class SubtitleCue:
     start_ms: int
     end_ms: int
     text: str
+    speaker: str | int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _CueLimits:
+    max_duration_ms: int
+    max_chars: int | None = None
+    gap_ms: int | None = None
+
+
+_SUBTITLE_LIMITS: Final = _CueLimits(max_duration_ms=CUE_MAX_DURATION_MS, max_chars=CUE_MAX_CHARS, gap_ms=CUE_GAP_MS)
+_SEGMENT_LIMITS: Final = _CueLimits(max_duration_ms=SEGMENT_MAX_DURATION_MS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,26 +133,33 @@ def _cue_text(ws: Sequence[_Word]) -> str:
     return "".join(w.text for w in ws).strip()
 
 
-def _should_break(cue: Sequence[_Word], word: _Word) -> bool:
+def _should_break(cue: Sequence[_Word], word: _Word, limits: _CueLimits) -> bool:
     speaker_changed: Final = word.speaker is not None and any(
         w.speaker is not None and w.speaker != word.speaker for w in cue
     )
     cue_start: Final = _cue_start(cue)
     cue_end: Final = _cue_end(cue)
-    gap_exceeded: Final = word.start_ms is not None and cue_end is not None and (word.start_ms - cue_end) >= CUE_GAP_MS
-    chars_exceeded: Final = _text_width(_cue_text(cue)) + _text_width(word.text) > CUE_MAX_CHARS
+    gap_exceeded: Final = (
+        limits.gap_ms is not None
+        and word.start_ms is not None
+        and cue_end is not None
+        and (word.start_ms - cue_end) >= limits.gap_ms
+    )
+    chars_exceeded: Final = (
+        limits.max_chars is not None and _text_width(_cue_text(cue)) + _text_width(word.text) > limits.max_chars
+    )
     word_end: Final = word.end_ms if word.end_ms is not None else word.start_ms
     duration_exceeded: Final = (
-        word_end is not None and cue_start is not None and (word_end - cue_start) > CUE_MAX_DURATION_MS
+        word_end is not None and cue_start is not None and (word_end - cue_start) > limits.max_duration_ms
     )
     return speaker_changed or gap_exceeded or chars_exceeded or duration_exceeded
 
 
-def _cue_start_indices(words: Sequence[_Word]) -> tuple[int, ...]:
+def _cue_start_indices(words: Sequence[_Word], limits: _CueLimits) -> tuple[int, ...]:
     def next_start(start: int, index: int) -> int:
         if words[index - 1].text.rstrip().endswith(_SENTENCE_END_CHARS):
             return index
-        if _should_break(words[start:index], words[index]):
+        if _should_break(words[start:index], words[index], limits):
             return index
         return start
 
@@ -152,7 +174,22 @@ def _build_cue(ws: Sequence[_Word]) -> SubtitleCue | None:
     if not text or start is None:
         return None
     end: Final = _cue_end(ws)
-    return SubtitleCue(start_ms=start, end_ms=end if end is not None else start, text=text)
+    return SubtitleCue(
+        start_ms=start,
+        end_ms=end if end is not None else start,
+        text=text,
+        speaker=next((w.speaker for w in ws if w.speaker is not None), None),
+    )
+
+
+def _group_tokens(tokens: Sequence[SubtitleToken], limits: _CueLimits) -> tuple[SubtitleCue, ...]:
+    words: Final = _merge_tokens_into_words(tokens)
+    starts: Final = _cue_start_indices(words, limits)
+    return tuple(
+        cue
+        for begin, end in zip(starts, (*starts[1:], len(words)))
+        if (cue := _build_cue(words[begin:end])) is not None
+    )
 
 
 def group_subtitle_tokens_into_cues(tokens: Sequence[SubtitleToken]) -> tuple[SubtitleCue, ...]:
@@ -173,13 +210,7 @@ def group_subtitle_tokens_into_cues(tokens: Sequence[SubtitleToken]) -> tuple[Su
     words without timestamps stay attached to the surrounding cue, and a cue
     whose words carry no timestamps at all is dropped.
     """
-    words: Final = _merge_tokens_into_words(tokens)
-    starts: Final = _cue_start_indices(words)
-    return tuple(
-        cue
-        for begin, end in zip(starts, (*starts[1:], len(words)))
-        if (cue := _build_cue(words[begin:end])) is not None
-    )
+    return _group_tokens(tokens, _SUBTITLE_LIMITS)
 
 
 def _format_timestamp(total_ms: int, millis_separator: str) -> str:
@@ -230,7 +261,7 @@ def render_subtitle_tokens_as_vtt(tokens: Sequence[SubtitleToken]) -> str:
     return _render_vtt(group_subtitle_tokens_into_cues(tokens))
 
 
-class TranscriptionWordTiming(BaseModel):
+class TranscriptionWordTiming(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     word: str = ""
@@ -277,3 +308,24 @@ def synthesize_subtitle_document(words: object, response_format: str) -> str | N
     if not cues:
         return None
     return _render_srt(cues) if response_format == SRT_RESPONSE_FORMAT else _render_vtt(cues)
+
+
+def _segment(index: int, cue: SubtitleCue) -> Mapping[str, int | float | str]:
+    timed: Final[Mapping[str, int | float | str]] = {
+        "id": index,
+        "start": cue.start_ms / 1000,
+        "end": cue.end_ms / 1000,
+        "text": cue.text,
+    }
+    return timed if cue.speaker is None else {**timed, "speaker": cue.speaker}
+
+
+def synthesize_transcription_segments(words: object) -> tuple[Mapping[str, int | float | str], ...]:
+    """
+    Build OpenAI verbose_json-style segments (id, start and end in float seconds, text, and the
+    speaker when known) from verbose_json-style word dicts, for providers that return word
+    timings only. A segment ends at sentence-final punctuation, at a speaker change, or once it
+    spans SEGMENT_MAX_DURATION_MS.
+    """
+    tokens: Final = tuple(_word_to_subtitle_token(word) for word in _parse_word_timings(words))
+    return tuple(_segment(index, cue) for index, cue in enumerate(_group_tokens(tokens, _SEGMENT_LIMITS)))

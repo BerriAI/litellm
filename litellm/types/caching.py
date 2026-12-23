@@ -1,9 +1,11 @@
 from collections.abc import Sequence
 from enum import Enum
-from typing import Any, Final, Literal, Optional, Union
+from typing import Final, Literal, Optional, Union
 
-from pydantic import BaseModel
-from typing_extensions import TypedDict
+from pydantic import BaseModel, ConfigDict, Field
+from typing_extensions import NotRequired, ReadOnly, TypedDict
+
+from litellm.types.llms.base import LiteLLMBaseModel
 
 
 class LiteLLMCacheType(str, Enum):
@@ -12,10 +14,22 @@ class LiteLLMCacheType(str, Enum):
     REDIS_SEMANTIC = "redis-semantic"
     VALKEY_SEMANTIC = "valkey-semantic"
     S3 = "s3"
-    DISK = "disk"
     QDRANT_SEMANTIC = "qdrant-semantic"
     AZURE_BLOB = "azure-blob"
     GCS = "gcs"
+
+
+class SemanticCacheScope(str, Enum):
+    KEY = "key"
+    END_USER = "end_user"
+
+
+class ExactCacheScope(str, Enum):
+    KEY = "key"
+    TEAM = "team"
+
+
+EXACT_CACHE_SCOPE_PARAM: Final = "exact_cache_scope"
 
 
 CachingSupportedCallTypes = Literal[
@@ -53,6 +67,12 @@ DEFAULT_CACHING_SUPPORTED_CALL_TYPES: tuple[CachingSupportedCallTypes, ...] = (
 )
 
 
+class CallerMessageCount(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    count: int = Field(ge=0)
+
+
 class RedisPipelineIncrementOperation(TypedDict):
     """
     TypeDict for 1 Redis Pipeline Increment Operation
@@ -69,7 +89,7 @@ class RedisPipelineSetOperation(TypedDict):
     """
 
     key: str
-    value: Any
+    value: object
     ttl: int | None
 
 
@@ -79,7 +99,9 @@ class RedisPipelineRpushOperation(TypedDict):
     """
 
     key: str
-    values: Sequence[Any]
+    values: ReadOnly[Sequence[str]]
+    max_len: NotRequired[ReadOnly[int | None]]
+    ttl: NotRequired[ReadOnly[int | None]]
 
 
 class RedisPipelineLpopOperation(TypedDict):
@@ -109,7 +131,7 @@ DynamicCacheControl = TypedDict(
 )
 
 
-class CachePingResponse(BaseModel):
+class CachePingResponse(LiteLLMBaseModel):
     status: str
     cache_type: str
     ping_response: bool | None = None
@@ -120,24 +142,31 @@ class CachePingResponse(BaseModel):
     health_check_cache_params: dict | None = None
 
 
-class HealthCheckCacheParams(BaseModel):
+class HealthCheckCacheParams(LiteLLMBaseModel):
     """
     Cache Params returned on /cache/ping call
     """
 
     host: str | None = None
     port: str | int | None = None
-    redis_kwargs: dict[str, Any] | None = None
+    redis_kwargs: dict[str, object] | None = None
     namespace: str | None = None
     redis_version: str | int | float | None = None
+
+
+EMBEDDING_CACHE_FORMAT_VERSION: Final = 2
+
+CACHED_STREAM_EVENTS_KEY: Final = "litellm_cached_anthropic_sse_events"
 
 
 class CachedEmbedding(TypedDict):
     """Type definition for cached embedding objects"""
 
-    embedding: list[float] | None
-    index: int | None
-    object: str | None
-    model: str | None
-    prompt_tokens: int | None
-    prompt_tokens_details: dict | None
+    embedding: ReadOnly[list[float] | str | None]
+    index: ReadOnly[int | None]
+    object: ReadOnly[str | None]
+    model: ReadOnly[str | None]
+    prompt_tokens: ReadOnly[int | None]
+    prompt_tokens_details: ReadOnly[dict | None]
+    format_version: ReadOnly[int]
+    litellm_model_prefix: ReadOnly[str | None]

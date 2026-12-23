@@ -1,12 +1,15 @@
-from typing import Any, Literal
+from collections.abc import Mapping
+from typing import Literal
 
 from pydantic import BaseModel
 from typing_extensions import (
+    NotRequired,
+    ReadOnly,
     Required,
     TypedDict,
 )
 
-from .openai import ChatCompletionUsageBlock
+from .openai import ChatCompletionUsageBlock, ImageURLObject
 
 
 class GenericStreamingChunk(TypedDict, total=False):
@@ -21,7 +24,7 @@ class GenericStreamingChunk(TypedDict, total=False):
 class DatabricksTextContent(TypedDict, total=False):
     type: Literal["text"]
     text: Required[str]
-    citations: list[dict[str, Any]] | None
+    citations: list[dict[str, object]] | None
 
 
 class DatabricksReasoningSummary(TypedDict):
@@ -33,10 +36,15 @@ class DatabricksReasoningSummary(TypedDict):
 class DatabricksReasoningContent(TypedDict, total=False):
     type: Literal["reasoning"]
     summary: Required[list[DatabricksReasoningSummary]]
-    citations: list[dict[str, Any]] | None
+    citations: list[dict[str, object]] | None
 
 
-AllDatabricksContentListValues = DatabricksTextContent | DatabricksReasoningContent
+class DatabricksImageContent(TypedDict):
+    type: ReadOnly[Literal["image_url"]]
+    image_url: ReadOnly[ImageURLObject]
+
+
+AllDatabricksContentListValues = DatabricksTextContent | DatabricksReasoningContent | DatabricksImageContent
 
 AllDatabricksContentValues = str | list[AllDatabricksContentListValues]
 
@@ -55,14 +63,23 @@ class DatabricksTool(TypedDict):
 
 class DatabricksMessage(TypedDict, total=False):
     role: Required[str]
-    content: Required[AllDatabricksContentValues]
+    content: ReadOnly[AllDatabricksContentValues | None]
     tool_calls: list[DatabricksTool] | None
+    reasoning_content: ReadOnly[str | None]
+    reasoning: ReadOnly[str | None]
+
+
+class DatabricksDelta(TypedDict, total=False):
+    role: ReadOnly[str]
+    content: ReadOnly[AllDatabricksContentValues | None]
+    reasoning_content: ReadOnly[str | None]
 
 
 class DatabricksChoice(TypedDict, total=False):
     index: Required[int]
     message: Required[DatabricksMessage]
     finish_reason: Required[str | None]
+    logprobs: ReadOnly[Mapping[str, object] | None]
     extra_fields: str
 
 
@@ -73,3 +90,4 @@ class DatabricksResponse(TypedDict):
     model: str
     choices: list[DatabricksChoice]
     usage: ChatCompletionUsageBlock
+    system_fingerprint: NotRequired[ReadOnly[str | None]]

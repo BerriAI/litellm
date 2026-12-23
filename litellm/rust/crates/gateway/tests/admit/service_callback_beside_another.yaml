@@ -1,0 +1,19 @@
+# A service callback the Rust gateway does not record leaves the config to Python.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    service_callback: [prometheus_system, datadog]
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: prometheus system beside datadog
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: settings
+    over: litellm_settings.service_callback
