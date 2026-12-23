@@ -566,6 +566,7 @@ class _ModelListing(LiteLLMBaseModel):
 
 _MODEL_LISTING: Final = TypeAdapter(_ModelListing)
 _CHAT_MODES: Final[frozenset[str]] = frozenset({"chat", "responses"})
+_ALL_PROXY_MODELS: Final = "all-proxy-models"
 _NO_EXTRA_ENV: Final[Mapping[str, str]] = MappingProxyType({})
 
 
@@ -605,7 +606,7 @@ def _fetch_model_listing(
         listing: Final = _MODEL_LISTING.validate_json(resp.content)
     except ValidationError:
         return ModelSyncSkipped(f"{url} returned an unexpected body")
-    return listing.data
+    return tuple(m for m in listing.data if m.id != _ALL_PROXY_MODELS)
 
 
 class _DeploymentParams(LiteLLMBaseModel):
@@ -662,7 +663,6 @@ class ConfiguredModelInfo:
 
 _UNCONFIGURED: Final = ConfiguredModelInfo()
 _NO_CONFIGURED: Final[Mapping[str, ConfiguredModelInfo]] = MappingProxyType({})
-_ALL_PROXY_MODELS: Final = "all-proxy-models"
 _Pinned = TypeVar("_Pinned", bound=Hashable)
 _Fetched = TypeVar("_Fetched", bound=LiteLLMBaseModel)
 
@@ -769,9 +769,7 @@ def _fetch_configured(
         return _NO_CONFIGURED
     named: Final = _configured_names(deployments, lambda info: info.display_name)
     tiered: Final = _configured_names(deployments, lambda info: info.service_tiers)
-    undeployed: Final = frozenset(m.id for m in models if m.id != _ALL_PROXY_MODELS) - frozenset(
-        _public_name(d) for d in deployments
-    )
+    undeployed: Final = frozenset(m.id for m in models) - frozenset(_public_name(d) for d in deployments)
     if not named | tiered | undeployed:
         return _NO_CONFIGURED
     if client_version is None:

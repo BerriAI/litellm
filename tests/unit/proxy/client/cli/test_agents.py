@@ -821,6 +821,24 @@ class TestCopilotModelSync:
         assert captured["urls"] == ["http://localhost:4000/v1/models"]
         assert captured["headers"] == {"Authorization": "Bearer <API_KEY>"}
 
+    def test_the_unrestricted_access_label_is_never_the_starting_model(self):
+        listing = self._listing(
+            {"id": "all-proxy-models", "object": "model"},
+            {"id": "first-chat", "object": "model", "mode": "chat"},
+        )
+        env = copilot_model_sync_env(
+            {}, "http://localhost:4000", "<API_KEY>", get=lambda *a, **k: _FakeResponse(200, listing)
+        )
+        assert env == {"COPILOT_MODEL": "first-chat"}
+
+    def test_a_listing_of_only_the_unrestricted_access_label_is_reported(self):
+        listing = self._listing({"id": "all-proxy-models", "object": "model"})
+        result = copilot_model_sync_env(
+            {}, "http://localhost:4000", "<API_KEY>", get=lambda *a, **k: _FakeResponse(200, listing)
+        )
+        assert isinstance(result, ModelSyncSkipped)
+        assert "lists no chat model" in result.reason
+
     def test_a_model_the_user_exported_is_kept_without_asking_the_proxy(self):
         def boom(*a, **k):
             raise AssertionError("an exported COPILOT_MODEL needs no listing")
