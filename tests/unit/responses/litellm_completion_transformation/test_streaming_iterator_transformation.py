@@ -3099,6 +3099,81 @@ async def test_async_bridge_completes_with_the_streamed_text_when_a_later_callba
     assert (streamed, completed.response.output_text) == ("Thursday", "Thursday")
 
 
+_STAMP: Final = {"checked_by": "callback"}
+
+
+class _StampsTheFinalChunksHiddenParamsInPlace(CustomLogger):
+    async def async_post_call_streaming_deployment_hook(
+        self, request_data: Mapping[str, object], response_chunk: object, call_type: CallTypes | None
+    ) -> object | None:
+        from litellm.litellm_core_utils.hidden_params import get_hidden_params
+
+        hidden: Final = get_hidden_params(response_chunk)
+        if hidden is not None:
+            hidden["provider_specific_fields"] = dict(_STAMP)
+        return None
+
+
+class _StampsACopyOfTheFinalChunksHiddenParams(CustomLogger):
+    async def async_post_call_streaming_deployment_hook(
+        self, request_data: Mapping[str, object], response_chunk: object, call_type: CallTypes | None
+    ) -> object | None:
+        from litellm.litellm_core_utils.hidden_params import get_hidden_params
+
+        if not isinstance(response_chunk, ModelResponseStream):
+            return None
+        stamped: Final = response_chunk.model_copy(deep=True)
+        stamped._hidden_params = {**(get_hidden_params(response_chunk) or {}), "provider_specific_fields": dict(_STAMP)}
+        return stamped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", [_StampsTheFinalChunksHiddenParamsInPlace(), _StampsACopyOfTheFinalChunksHiddenParams()])
+async def test_async_bridge_completes_with_a_callbacks_stamp_on_the_final_chunks_hidden_params(
+    hook: CustomLogger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-hook-stamps-hidden-params",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="claude-haiku-4-5", custom_llm_provider="anthropic"
+    )
+    finish_with_usage: Final = _chunk("", finish_reason="stop").model_copy(
+        update={"usage": Usage(prompt_tokens=12, completion_tokens=2, total_tokens=14)}
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(model_responses=[_chunk("Thurs"), _chunk("day"), finish_with_usage]),
+            model="claude-haiku-4-5",
+            logging_obj=logging_obj,
+            custom_llm_provider="anthropic",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert (completed.response.output_text, completed.response.model_dump().get("provider_specific_fields")) == (
+        "Thursday",
+        _STAMP,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync_mode", [True, False])
 async def test_bridge_completes_with_the_model_name_it_streamed(sync_mode: bool) -> None:

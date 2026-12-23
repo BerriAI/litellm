@@ -1,6 +1,7 @@
 import asyncio
 import collections.abc
 import contextvars
+import copy
 import datetime
 import inspect
 import json
@@ -3534,10 +3535,10 @@ class CustomStreamWrapper:
             return usage_chunk
         return usage_chunk.model_copy(update={"usage": usage.model_copy(deep=True)})
 
-    def _retained_chunk_dump(self, chunk: object) -> Mapping[str, object] | None:
+    def _retained_chunk_dump(self, chunk: object) -> tuple[Mapping[str, object], object] | None:
         if not self._retains_complete_streaming_response or not isinstance(chunk, BaseModel):
             return None
-        return chunk.model_dump()
+        return chunk.model_dump(), copy.deepcopy(get_hidden_params(chunk))
 
     def _retained_copy(self, response: _CompleteStreamingResponse) -> _CompleteStreamingResponse:
         if not self._retains_complete_streaming_response or response is None:
