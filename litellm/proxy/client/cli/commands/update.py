@@ -11,7 +11,6 @@ import sysconfig
 import time
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
-from types import FrameType
 from typing import Final, TextIO
 
 import click
@@ -53,9 +52,8 @@ ROOT_UPGRADE_REFUSAL: Final = (
     "root-owned files it would leave. Run `lite update` without sudo"
 )
 UPGRADE_STILL_RUNNING: Final = (
-    f"A lite upgrade has been running for over {UPGRADE_TIMEOUT_SECONDS // 60} minutes, most likely on a slow "
-    "download, and carries on in the background. Try again later, or stop it with "
-    "`pkill -f 'uv tool upgrade litellm'`"
+    f"Another lite upgrade has been running for over {UPGRADE_TIMEOUT_SECONDS // 60} minutes and is still going, "
+    "try again later"
 )
 
 
@@ -463,15 +461,14 @@ def background_update(
             run(compile_files, _without_proxy_credentials(environ), state_dir, compile_timeout)
 
 
-def _interrupt(_signum: int, _frame: FrameType | None) -> None:
-    raise KeyboardInterrupt
-
-
-def _interrupt_on_hangup() -> None:
-    """The bytecode step runs in its own session, out of reach of a terminal that closes, so lite stops it itself,
-    as it does on Ctrl-C"""
-    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
-        signal.signal(signal.SIGHUP, _interrupt)
+def _compile_past_a_closed_terminal(compile_files: tuple[str, ...], cwd: Path) -> None:
+    """Ignores the hangup of a terminal that closes during the bytecode step, so lite finishes the step under the
+    upgrade lock instead of leaving it running unlocked or the install partly compiled"""
+    hangup: Final = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        run_quietly(compile_files, _without_proxy_credentials(os.environ), cwd=cwd, timeout=COMPILE_TIMEOUT_SECONDS)
+    finally:
+        signal.signal(signal.SIGHUP, signal.SIG_DFL if hangup is None else hangup)
 
 
 @click.command()
@@ -494,10 +491,7 @@ def update() -> None:
         compile_files: Final = compile_command(prefix, os.environ) if returncode == 0 else None
         if compile_files is not None:
             ensure_private_dir(state_dir)
-            _interrupt_on_hangup()
-            run_quietly(
-                compile_files, _without_proxy_credentials(os.environ), cwd=state_dir, timeout=COMPILE_TIMEOUT_SECONDS
-            )
+            _compile_past_a_closed_terminal(compile_files, state_dir)
     finally:
         lock.release()
     sys.exit(returncode)
