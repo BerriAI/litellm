@@ -2,6 +2,7 @@ import asyncio
 import contextvars
 import gc
 import json
+import socket
 import weakref
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -462,15 +463,19 @@ async def test_listing_continues_on_another_replica_and_cursor_is_reusable(monke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "changes",
+    ("changes", "logged"),
     [
-        {"caller_scope": "other-caller"},
-        {"snapshot": "new-registry-generation"},
-        {"servers": ("b",)},
-        {"now": 1000},
+        ({"caller_scope": "other-caller"}, ("failed checks: caller_scope;", "caller_scope caller-a -> other-ca")),
+        ({"snapshot": "new-registry-generation"}, ("failed checks: snapshot;", "snapshot registry -> new-regi")),
+        ({"servers": ("b", "c")}, ("failed checks: server_ids;", "server_ids removed ['a'] added ['c']")),
+        ({"now": 1000}, ("failed checks: expired",)),
+        (
+            {"caller_scope": "other-caller", "snapshot": "new-registry-generation", "servers": ("b",)},
+            ("failed checks: caller_scope, snapshot, server_ids;", "server_ids removed ['a'] added []"),
+        ),
     ],
 )
-async def test_continuation_rejects_changed_binding_before_upstream_dispatch(monkeypatch, changes):
+async def test_continuation_rejects_changed_binding_before_upstream_dispatch(monkeypatch, caplog, changes, logged):
     monkeypatch.setenv("LITELLM_SALT_KEY", "shared-test-key")
 
     async def first_page(server_id: str, cursor: str | None) -> ListToolsResult:
@@ -480,8 +485,15 @@ async def test_continuation_rejects_changed_binding_before_upstream_dispatch(mon
         pytest.fail("Rejected continuation must not contact upstream")
 
     first = await listing(first_page)
-    with pytest.raises(MCPError, match=r"fresh listing|expired"):
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(MCPError, match=r"fresh listing|expired"):
         await listing(forbidden_dispatch, first.next_cursor, **changes)
+    (rejection,) = (record.getMessage() for record in caplog.records if "cursor rejected" in record.getMessage())
+    assert socket.gethostname() in rejection
+    assert "tools/list" in rejection
+    assert all(part in rejection for part in logged)
+    assert first.next_cursor not in rejection
+    assert not any(full in rejection for full in ("caller-and-scope", "registry-generation", "other-caller"))
 
 
 @pytest.mark.asyncio
@@ -573,7 +585,7 @@ async def test_cursor_cannot_be_reused_for_a_different_catalog_kind(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_authenticated_state_with_invalid_catalog_schema_is_rejected(monkeypatch):
+async def test_authenticated_state_with_invalid_catalog_schema_is_rejected(monkeypatch, caplog):
     from litellm.proxy.mcp_server.outbound_credentials.result import Ok
     from litellm.proxy.mcp_server.state_tokens import seal_state
 
@@ -584,8 +596,9 @@ async def test_authenticated_state_with_invalid_catalog_schema_is_rejected(monke
     async def forbidden_dispatch(server_id, cursor):
         pytest.fail("Malformed catalog state must not dispatch")
 
-    with pytest.raises(MCPError, match="Invalid pagination state"):
+    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(MCPError, match="Invalid pagination state"):
         await listing(forbidden_dispatch, token.ok)
+    assert "failed checks: state_schema" in caplog.text
 
 
 @pytest.mark.asyncio

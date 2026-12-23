@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import socket
 import time
 from collections import UserDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Mapping, MutableMapping, Sequence
@@ -672,6 +673,31 @@ def _page_has_failure(result: PaginatedResult, outcomes_key: str) -> bool:
     return any(isinstance(value, dict) and value.get("tag") != "ok" for value in outcomes.values())
 
 
+def _warn_cursor_rejected(method: str, reason: str) -> None:
+    verbose_logger.warning("MCP pagination cursor rejected on %s for %s: %s", socket.gethostname(), method, reason)
+
+
+def _cursor_binding_changed(
+    method: str, state: _ListingState, *, caller_scope: str, snapshot: str, server_ids: tuple[str, ...], now: int
+) -> bool:
+    cursor_ids: Final = tuple(position.server_id for position in state.positions)
+    checks: Final = (
+        ("caller_scope", state.caller_scope != caller_scope),
+        ("snapshot", state.snapshot != snapshot),
+        ("server_ids", cursor_ids != server_ids),
+        ("expired", state.expires_at <= now),
+    )
+    failed: Final = ", ".join(name for name, rejected in checks if rejected)
+    if failed:
+        _warn_cursor_rejected(
+            method,
+            f"failed checks: {failed}; caller_scope {state.caller_scope[:8]} -> {caller_scope[:8]}, "
+            f"snapshot {state.snapshot[:8]} -> {snapshot[:8]}, "
+            f"server_ids removed {sorted({*cursor_ids} - {*server_ids})} added {sorted({*server_ids} - {*cursor_ids})}",
+        )
+    return bool(failed)
+
+
 async def paginate_catalog(
     *,
     method: str,
@@ -703,16 +729,15 @@ async def paginate_catalog(
     else:
         opened: Final = open_state(cursor, purpose=purpose, now=now)
         if isinstance(opened, Error):
+            _warn_cursor_rejected(method, f"failed checks: {opened.error.name.lower()}")
             raise MCPError(code=INVALID_PARAMS, message=opened.error.value)
         try:
             state = _ListingState.model_validate_json(json.dumps(opened.ok))
         except ValidationError as error:
+            _warn_cursor_rejected(method, "failed checks: state_schema")
             raise MCPError(code=INVALID_PARAMS, message="Invalid pagination state; start a fresh listing") from error
-        if (
-            state.caller_scope != caller_scope
-            or state.snapshot != snapshot
-            or tuple(position.server_id for position in state.positions) != ordered
-            or state.expires_at <= now
+        if _cursor_binding_changed(
+            method, state, caller_scope=caller_scope, snapshot=snapshot, server_ids=ordered, now=now
         ):
             raise MCPError(code=INVALID_PARAMS, message="Pagination scope or snapshot changed; start a fresh listing")
 
