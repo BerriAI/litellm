@@ -4253,15 +4253,6 @@ class StandardCallbackDynamicParams(TypedDict, total=False):
     mixpanel_project_token: str | None  # writable-ok: initialize_standard_callback_dynamic_params assigns it
     mixpanel_region: str | None  # writable-ok: initialize_standard_callback_dynamic_params assigns it
 
-    # S3 per-organization destination (proxy-stamped org callback vars only; request-supplied
-    # values are not read, and key/team entries carrying these are rejected). The per-destination
-    # S3 sink reads them through the trusted-vars channel, so they never enter standard_callback_dynamic_params.
-    s3_bucket_name: ReadOnly[str | None]
-    s3_region_name: ReadOnly[str | None]
-    s3_path: ReadOnly[str | None]
-    s3_aws_role_name: ReadOnly[str | None]
-    s3_aws_session_name: ReadOnly[str | None]
-
     # Logging settings
     turn_off_message_logging: bool | None  # when true will not log messages
     litellm_disabled_callbacks: list[str] | None

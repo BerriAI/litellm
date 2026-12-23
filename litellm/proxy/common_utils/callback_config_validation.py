@@ -40,6 +40,11 @@ _ARIZE_SAMPLING_RATE_VARS: Final[frozenset[str]] = frozenset(
 )
 
 
+def s3_destination_error(callback_vars: object) -> str | None:
+    name: Final = next((name for name in string_keyed(callback_vars) if name in S3_DESTINATION_CALLBACK_VARS), None)
+    return None if name is None else f"{name} can only be set in an organization's metadata.logging, not on a key or team"
+
+
 def callback_config_error(
     callback_name: str | None, callback_vars: Mapping[str, str] | None, callback_type: str | None = None
 ) -> str | None:
@@ -48,12 +53,9 @@ def callback_config_error(
         return mixpanel_v2_error
     if not callback_vars:
         return None
-    s3_destination_var: Final = next((name for name in S3_DESTINATION_CALLBACK_VARS if name in callback_vars), None)
-    if s3_destination_var is not None:
-        return (
-            f"{s3_destination_var} can only be set on an organization's logging callback, not on a key or team entry. "
-            "Configure a per-organization S3 destination through /organization/update instead."
-        )
+    s3_error: Final = s3_destination_error(callback_vars)
+    if s3_error is not None:
+        return s3_error
     arize_error: Final = (
         _arize_sampling_rate_error(callback_name, callback_vars)
         or _arize_otlp_protocol_error(callback_name, callback_vars, callback_type)

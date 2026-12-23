@@ -1,24 +1,59 @@
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final, Literal
 
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing_extensions import ReadOnly, TypedDict
 
 S3PartitionGranularity = Literal["day", "hour"]
 
-S3_DESTINATION_CALLBACK_VARS: Final[frozenset[str]] = frozenset(
-    {
-        "s3_bucket_name",
-        "s3_region_name",
-        "s3_path",
-        "s3_aws_role_name",
-        "s3_aws_session_name",
-    }
-)
-"""The S3 destination fields an organization may set on its logging callback.
 
-These are the only ``s3_callback_params`` keys that route an org's request logs to its own
-bucket and account. The object layout, encryption, endpoint, and base credentials always come
-from the proxy's ``s3_callback_params``, and a key or team entry may not set any of these.
-"""
+class OrgS3Destination(BaseModel):
+    """The ``s3_callback_params`` an organization may set for its own request logs.
+
+    Object layout, encryption, endpoint, and base credentials always come from the proxy's own
+    ``s3_callback_params``. The bucket and region become part of the upload host.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    s3_bucket_name: str = Field(pattern=r"^[a-zA-Z0-9.\-_]{1,255}$")
+    s3_region_name: str | None = Field(default=None, pattern=r"^[a-z0-9-]*$")
+    s3_path: str | None = None
+    s3_aws_role_name: str | None = None
+    s3_aws_session_name: str | None = None
+
+    @field_validator("s3_path", "s3_aws_role_name", "s3_aws_session_name")
+    @classmethod
+    def _is_a_literal(cls, value: str | None) -> str | None:
+        if value is not None and "os.environ/" in value:
+            raise ValueError("environment references are not allowed")
+        return value
+
+    @field_validator("s3_path")
+    @classmethod
+    def _stays_in_the_bucket(cls, value: str | None) -> str | None:
+        if value is not None and ".." in value.split("/"):
+            raise ValueError("'..' is not allowed in the prefix")
+        return value
+
+    def params(self) -> Mapping[str, str]:
+        fields: Final[Mapping[str, str | None]] = self.model_dump()
+        return MappingProxyType({name: value for name, value in fields.items() if value})
+
+
+class OrgS3LoggingEntry(BaseModel):
+    """The one entry an organization's ``metadata.logging`` takes."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    callback_name: Literal["s3_v2"]
+    callback_type: Literal["success", "failure", "success_and_failure"] | None = "success_and_failure"
+    callback_vars: OrgS3Destination
+
+
+S3_DESTINATION_CALLBACK_VARS: Final[frozenset[str]] = frozenset(OrgS3Destination.model_fields)
+NO_S3_DESTINATION: Final[Mapping[str, str]] = MappingProxyType({})
 
 
 class S3LoggerSettings(TypedDict, total=False):

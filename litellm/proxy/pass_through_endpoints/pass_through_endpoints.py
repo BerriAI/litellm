@@ -190,6 +190,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     prepare_custom_guardrail_billing,
     redact_credential_headers,
     resolve_customer_request_usage,
+    stamped_callback_vars,
     strip_client_guardrail_information,
 )
 from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
@@ -226,7 +227,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 )
 from litellm.types.proxy.auth.user_api_key_auth import COMMITTED_BUDGET_SPEND_PARAM
 from litellm.types.proxy.carried_budget_state import CommittedBudgetSpend
-from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, CallTypes, Usage
+from litellm.types.utils import CallTypes, Usage
 
 from .llm_provider_handlers.gemini_passthrough_logging_handler import is_code_assist_generation
 from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
@@ -1256,8 +1257,7 @@ def resolve_team_callback_wiring(
         None
         if not callback_vars
         else {
-            **callback_vars,
-            TRUSTED_CALLBACK_VARS_FIELD: callback_vars,
+            **stamped_callback_vars(callback_vars),
             "metadata": {},
             "model_info": {},
         }

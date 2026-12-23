@@ -463,12 +463,13 @@ class LoggingCallbackManager:
     def without_custom_logger_keys(
         self, callbacks: Iterable[str | Callable[..., object] | CustomLogger], keys: frozenset[str]
     ) -> Iterator[str | Callable[..., object] | CustomLogger]:
-        def _replaced(callback: object) -> bool:
-            return (
+        return (
+            callback
+            for callback in callbacks
+            if not (
                 isinstance(callback, (CustomLogger, CustomLoggerV2)) and self._get_custom_logger_key(callback) in keys
             )
-
-        return (callback for callback in callbacks if not _replaced(callback))
+        )
 
     def _reset_all_callbacks(self):
         """
