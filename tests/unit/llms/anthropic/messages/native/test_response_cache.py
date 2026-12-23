@@ -23,6 +23,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.messages.native import handler
 from litellm.llms.anthropic.messages.native.response_cache import (
     AnthropicMessagesStreamCacheWriter,
@@ -1047,6 +1048,136 @@ async def test_on_a_semantic_cache_a_streamed_call_near_a_chat_entry_replays_it_
     assert text == "ALPHA"
     assert provider.call_count == 0
     assert stored_points.call_count == 0
+
+
+_LONG_TOOL_NAME: Final = "mcp__weather__" + "get_the_forecast_" * 4
+_TOOL_SEARCH_ENTRY: Final = {
+    **_RESPONSES_BODY,
+    "output": [
+        {
+            "type": "tool_search_call",
+            "id": "tsc_1",
+            "call_id": "call_search",
+            "execution": "client",
+            "arguments": {"query": "weather"},
+            "status": "completed",
+        }
+    ],
+}
+_WEB_SEARCH_ENTRY: Final = {
+    **_RESPONSES_BODY,
+    "output": [
+        {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "which greek letter?",
+                "sources": [{"type": "url", "url": "https://en.wikipedia.org/wiki/Alpha"}],
+            },
+        },
+        *_RESPONSES_BODY["output"],
+    ],
+}
+_LONG_TOOL_NAME_CHAT_ENTRY: Final = {
+    **_CHAT_BODY,
+    "choices": [
+        {
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": truncate_tool_name(_LONG_TOOL_NAME), "arguments": "{}"},
+                    }
+                ],
+            },
+            "finish_reason": "tool_calls",
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "model_params, entry, tools, expected_blocks, expected_stop_reason",
+    [
+        pytest.param(
+            {**_OPENAI_MODEL, "model_info": {"deferred_tools": "native"}},
+            _TOOL_SEARCH_ENTRY,
+            [{"name": "ToolSearch", "input_schema": {"type": "object"}}],
+            [("tool_use", "ToolSearch")],
+            "tool_use",
+            id="tool-search",
+        ),
+        pytest.param(
+            {
+                "model": "my-gpt",
+                "custom_llm_provider": "openai",
+                "api_key": "fake-key",
+                "model_info": {"deferred_tools": "native"},
+            },
+            _TOOL_SEARCH_ENTRY,
+            [{"name": "ToolSearch", "input_schema": {"type": "object"}}],
+            [("tool_use", "ToolSearch")],
+            "tool_use",
+            id="tool-search-on-a-named-provider",
+        ),
+        pytest.param(
+            _OPENAI_MODEL,
+            _WEB_SEARCH_ENTRY,
+            [{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}],
+            [("server_tool_use", "web_search"), ("web_search_tool_result", None), ("text", None)],
+            "end_turn",
+            id="web-search",
+        ),
+        pytest.param(
+            _SELF_HOSTED_MODEL,
+            _LONG_TOOL_NAME_CHAT_ENTRY,
+            [{"name": _LONG_TOOL_NAME, "input_schema": {"type": "object"}}],
+            [("tool_use", _LONG_TOOL_NAME)],
+            "tool_use",
+            id="long-tool-name",
+        ),
+    ],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_on_a_semantic_cache_a_near_entry_keeps_the_tool_calls_the_request_asked_for(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    entry: Mapping[str, object],
+    tools: Sequence[Mapping[str, object]],
+    expected_blocks: Sequence[tuple[str, str | None]],
+    expected_stop_reason: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    near_entry: Final = {
+        "score": 0.99,
+        "payload": {"litellm_cache_key": caller_cache_key, "text": "which greek letter?", "response": json.dumps(entry)},
+    }
+    _qdrant_semantic_cache(monkeypatch, respx_mock, search_results=[near_entry])
+    providers: Final = (
+        respx_mock.post(url__regex=_RESPONSES_URL).mock(return_value=httpx.Response(200, json=_RESPONSES_BODY)),
+        respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(return_value=httpx.Response(200, json=dict(_CHAT_BODY))),
+    )
+
+    response: Final = await handler.anthropic_messages(
+        **model_params,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "which greek letter?"}],
+        tools=tools,
+        cache_key=caller_cache_key,
+    )
+
+    assert [(block["type"], block.get("name")) for block in response["content"]] == expected_blocks
+    assert response["stop_reason"] == expected_stop_reason
+    assert [provider.call_count for provider in providers] == [0, 0]
 
 
 async def _responses_call(cache_key: str) -> object:

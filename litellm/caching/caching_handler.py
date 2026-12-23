@@ -42,6 +42,7 @@ from litellm.constants import (
     CACHE_ENTRY_PROMPT_FOLLOWS_KEY,
     CACHE_HIT_MAY_KEEP_PROMPT_FIELDS,
     CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+    EMPTY_MAPPING,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_CACHE_EXCLUDED_PROVIDERS,
 )
@@ -344,23 +345,52 @@ def _messages_call_stays_native(kwargs: Mapping[str, object]) -> bool:
     ) in (Target.MESSAGES, Target.MESSAGES_PASSTHROUGH)
 
 
-def _anthropic_message_from_entry(entry: Mapping[str, object]) -> Mapping[str, object] | None:
+def _request_tools(request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    tools: Final = (as_str_mapping(tool) for tool in as_object_list(request.get("tools")) or ())
+    return tuple(tool for tool in tools if tool is not None)
+
+
+def _request_provider(request: Mapping[str, object]) -> str | None:
+    from litellm.messages.dispatch import messages_provider
+
+    model: Final = request.get("model")
+    provider: Final = request.get("custom_llm_provider")
+    if not isinstance(model, str):
+        return None
+    return messages_provider(model, provider if isinstance(provider, str) else None)
+
+
+def _anthropic_message_from_entry(
+    entry: Mapping[str, object], request: Mapping[str, object]
+) -> Mapping[str, object] | None:
     try:
-        return _translated_anthropic_message(entry)
+        return _translated_anthropic_message(entry, request)
     except ValueError:
         return None
 
 
-def _translated_anthropic_message(entry: Mapping[str, object]) -> Mapping[str, object] | None:
+def _translated_anthropic_message(
+    entry: Mapping[str, object], request: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    tools: Final = _request_tools(request)
     if entry.get("object") == "response":
+        from litellm.llms.anthropic.messages.deferred_tools import native_tool_search_name
         from litellm.llms.anthropic.messages.responses_adapters.transformation import (
             LiteLLMAnthropicToResponsesAPIAdapter,
+            requests_web_search,
         )
 
-        return LiteLLMAnthropicToResponsesAPIAdapter().translate_response(ResponsesAPIResponse.model_validate(entry))
+        return LiteLLMAnthropicToResponsesAPIAdapter().translate_response(
+            ResponsesAPIResponse.model_validate(entry),
+            native_tool_search_name(request.get("model_info"), _request_provider(request), tools),
+            requests_web_search(tools),
+        )
     if not _is_chat_completion_cached_dict(entry):
         return None
-    from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
+    from litellm.llms.anthropic.messages.adapters.transformation import (
+        LiteLLMAnthropicMessagesAdapter,
+        create_tool_name_mapping,
+    )
     from litellm.utils import convert_to_model_response_object
 
     chat_response: Final = convert_to_model_response_object(
@@ -368,7 +398,9 @@ def _translated_anthropic_message(entry: Mapping[str, object]) -> Mapping[str, o
     )
     if not isinstance(chat_response, ModelResponse):
         return None
-    return LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(chat_response)
+    return LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(
+        chat_response, create_tool_name_mapping(tools)
+    )
 
 
 def _message_from_another_endpoints_entry(
@@ -381,7 +413,7 @@ def _message_from_another_endpoints_entry(
     if not cache.is_semantic_cache() and not _messages_call_stays_native(kwargs):
         return None
     message: Final = _anthropic_message_from_entry(
-        {key: value for key, value in cached.items() if key not in _STORED_ENTRY_FIELDS}
+        {key: value for key, value in cached.items() if key not in _STORED_ENTRY_FIELDS}, kwargs
     )
     stored: Final = {key: value for key, value in cached.items() if key in _STORED_ENTRY_FIELDS}
     return None if message is None else {**message, **stored}
@@ -392,7 +424,7 @@ def _cannot_become_an_anthropic_message(cached_result: object) -> bool:
     return (
         entry is not None
         and (entry.get("object") == "response" or _is_chat_completion_cached_dict(entry))
-        and _anthropic_message_from_entry(entry) is None
+        and _anthropic_message_from_entry(entry, EMPTY_MAPPING) is None
     )
 
 
