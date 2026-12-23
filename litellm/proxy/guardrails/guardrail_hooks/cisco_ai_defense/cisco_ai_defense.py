@@ -1720,15 +1720,16 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return True
 
     @staticmethod
-    def _clear_arguments_field(obj: object) -> None:
-        """Set ``obj.arguments`` (or ``obj["arguments"]``) to ``"{}"``."""
+    def _clear_arguments_field(obj: object, key: str = "arguments") -> None:
+        """Clear a tool call's text: JSON ``arguments`` become ``"{}"``, a custom tool's ``input`` becomes empty."""
         if obj is None:
             return
+        cleared: Final = "{}" if key == "arguments" else ""
         if isinstance(obj, dict):
-            obj["arguments"] = "{}"
+            obj[key] = cleared
             return
         try:
-            setattr(obj, "arguments", "{}")
+            setattr(obj, key, cleared)
         except (AttributeError, TypeError, ValueError):
             pass
 
@@ -1795,9 +1796,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                                 applied = True
                             except (AttributeError, TypeError, ValueError):
                                 continue
-            args = item.get("arguments") if isinstance(item, dict) else getattr(item, "arguments", None)
+            args_key = "input" if self._field(item, "type") == "custom_tool_call" else "arguments"
+            args = self._field(item, args_key)
             if isinstance(args, str) and args:
-                self._clear_arguments_field(item)
+                self._clear_arguments_field(item, args_key)
                 applied = True
         return applied
 
@@ -2133,7 +2135,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                     value = pget(key)
                     if isinstance(value, str) and value:
                         output_parts.append(value)
-            args = get("arguments")
+            args = get("input" if get("type") == "custom_tool_call" else "arguments")
             if isinstance(args, str) and args:
                 output_parts.append(args)
             direct = get("text")

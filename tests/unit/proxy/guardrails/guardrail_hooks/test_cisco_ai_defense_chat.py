@@ -982,6 +982,30 @@ class TestCiscoAIDefenseRedactionEdgeCases:
         )
 
     @pytest.mark.asyncio
+    async def test_redact_scans_and_clears_a_responses_api_custom_tool_call_input(self) -> None:
+        from litellm.types.llms.openai import ResponsesAPIResponse
+
+        g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
+        call: Final = {
+            "type": "custom_tool_call",
+            "id": "ctc_1",
+            "call_id": "call_1",
+            "name": "exec",
+            "input": "echo 123-45-6789",
+        }
+        post_mock: Final = AsyncMock(return_value=_redact_response(sanitized_text="echo [REDACTED]"))
+        with _patch_inspection_post(g, post_mock):
+            result: Final = await g.async_post_call_success_hook(
+                data={"input": [{"role": "user", "content": "run it"}]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=ResponsesAPIResponse(id="resp_1", created_at=0, output=[call]),
+            )
+
+        sent: Final = post_mock.call_args.kwargs["json"]["messages"]
+        assert sent[-1] == {"role": "assistant", "content": "echo 123-45-6789"}
+        assert result.model_dump()["output"][0]["input"] == ""
+
+    @pytest.mark.asyncio
     async def test_redact_applies_to_all_choices_for_n_gt_1(self):
         from litellm.types.utils import ChatCompletionMessageToolCall, Function
 
