@@ -34805,6 +34805,13 @@ export interface components {
              */
             mcp_trusted_proxy_ranges?: string[] | null;
             /**
+             * Mcp User Permissions Mode
+             * @description How the MCP servers and tools granted on an internal user combine with the grants of the user's team for that user's virtual keys. restrictive, the default, treats the user's grants as a ceiling, so a key reaches only what the user and the key or team both grant. additive unions the user's grants with the team's, so granting a server on a user never removes a server the team grants. In both modes a key's own MCP scope, the end user, the agent, and the organization still narrow the result.
+             * @default restrictive
+             * @enum {string}
+             */
+            mcp_user_permissions_mode: "additive" | "restrictive";
+            /**
              * Mcp Xff Num Trusted Hops
              * @description Number of trusted reverse proxies/load balancers in front of the gateway that append to X-Forwarded-For. When set (and mcp_trusted_proxy_ranges validates the direct peer), the client IP for MCP access control is read this many entries from the right of the chain instead of the spoofable leftmost value, defeating append-style X-Forwarded-For forgery.
              */
