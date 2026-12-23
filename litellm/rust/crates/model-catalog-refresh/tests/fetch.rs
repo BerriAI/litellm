@@ -886,22 +886,24 @@ fn a_file_read_that_never_returns_fails_at_the_fetch_timeout_without_holding_up_
 #[cfg(unix)]
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_read_that_never_returns_gives_up_after_a_second_under_a_longer_fetch_timeout() {
+async fn a_file_read_slower_than_a_second_loads_within_a_longer_fetch_timeout() {
     let directory = tempfile::tempdir().unwrap();
     let fifo = fifo_in(directory.path());
     let url = file_url(&fifo);
     let policy = RetryPolicy {
-        timeout: Duration::from_secs(30),
+        timeout: Duration::from_secs(10),
         ..POLICY
     };
-    let outcome = tokio::time::timeout(Duration::from_secs(3), fetched(&url, policy)).await;
-    release_the_reader(&fifo);
-    let failed = outcome
-        .expect("the read waited out the fetch timeout")
-        .unwrap_err();
+    let path = fifo.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::write(path, br#"{"pinned": {"litellm_provider": "openai"}}"#)
+    });
+    let outcome = fetched(&url, policy).await;
+    writer.join().unwrap().unwrap();
     assert_eq!(
-        failed.reason,
-        format!("error fetching {url}: could not read the cost map file: timed out")
+        outcome.unwrap().body,
+        br#"{"pinned": {"litellm_provider": "openai"}}"#
     );
 }
 

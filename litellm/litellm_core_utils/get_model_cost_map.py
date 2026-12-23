@@ -64,6 +64,8 @@ _BUNDLED_DOCUMENT_ADAPTER: Final = TypeAdapter(dict[str, object])
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"
 RESERVED_TOP_LEVEL_KEYS: Final = frozenset({"sample_spec", FALLBACK_GENERALIZATIONS_KEY})
 RETRYABLE_FETCH_STATUS_CODES: Final = frozenset({429, 500, 502, 503, 504})
+# Every uvicorn worker reads the file while importing litellm, before it answers uvicorn's 5 second worker healthcheck
+_IMPORT_FILE_READ_TIMEOUT_SECONDS: Final = 1.0
 _litellm_import_complete = threading.Event()
 
 model_cost_inputs: Final = ModelCostMap.from_bundled(
@@ -523,10 +525,11 @@ def get_model_cost_map(
 def load_model_cost_map_for_import(url: str) -> dict:  # mutable-ok: live model_cost
     """``litellm.model_cost`` at import: the bundled map, while a background thread fetches ``url`` and installs it.
     uWSGI forks its workers without that thread, and a local file needs no network, so there the import waits for one
-    attempt instead."""
+    attempt instead, a second at most for a local file outside uWSGI."""
     source: Final = None if _is_cli_process() or _is_uwsgi_process() else _remote(url, use_http_settings=False)
     if source is None or source.reads_a_local_file:
-        return get_model_cost_map(url, max_attempts=1)
+        import_timeout: Final = None if source is None else _IMPORT_FILE_READ_TIMEOUT_SECONDS
+        return get_model_cost_map(url, timeout=import_timeout, max_attempts=1)
     started: Final = datetime.now(timezone.utc)
     _mark_rows_with_rules_set("local", source.shown_url, False, None, started)
     bundled: Final = model_cost_inputs.install_bundled()

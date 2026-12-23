@@ -28,10 +28,6 @@ const OBJECT_NAME_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 
 pub(crate) const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
 
-/// Every uvicorn worker reads the file while importing litellm, before it can answer uvicorn's 5 second worker
-/// healthcheck, so a read stuck for the fetch timeout would get each worker killed and replaced forever
-const FILE_READ_TIMEOUT: Duration = Duration::from_secs(1);
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetched {
     pub body: Vec<u8>,
@@ -237,8 +233,8 @@ impl StuckReads {
 static STUCK_READS: LazyLock<StuckReads> = LazyLock::new(StuckReads::default);
 
 /// A missing or unreadable file stays that way, so no failure is retried. A read the OS has not
-/// returned after `timeout`, or a second if that is shorter, keeps its thread until it does, so until
-/// then another read of the same file in the same process fails at once instead of parking one more thread
+/// returned after `timeout` keeps its thread until it does, so until then another read of the same
+/// file in the same process fails at once instead of parking one more thread
 pub(crate) async fn file(path: &Path, timeout: Duration) -> Result<Fetched, Rejected> {
     let pid = std::process::id();
     if STUCK_READS.holds(pid, path) {
@@ -246,7 +242,7 @@ pub(crate) async fn file(path: &Path, timeout: Duration) -> Result<Fetched, Reje
     }
     let returned = Arc::new(AtomicBool::new(false));
     let body = tokio::time::timeout(
-        timeout.min(FILE_READ_TIMEOUT),
+        timeout,
         read_off_the_runtime(path.to_owned(), returned.clone()),
     )
     .await

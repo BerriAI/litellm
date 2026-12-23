@@ -6,9 +6,11 @@ The Python host of the native model cost map: installing a document as ``litellm
 import asyncio
 import json
 import logging
+import os
 import re
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Final
@@ -793,12 +795,38 @@ def test_the_import_returns_a_file_url_map_without_waiting_for_a_background_refr
 
 
 @pytest.mark.usefixtures("cost_map_url_honored")
+def test_the_import_gives_up_on_a_local_file_that_never_returns_within_a_second(tmp_path: Path):
+    fifo: Final = tmp_path / "map.json"
+    os.mkfifo(fifo)
+
+    started: Final = time.monotonic()
+    rows: Final = load_model_cost_map_for_import(fifo.as_uri())
+    elapsed: Final = time.monotonic() - started
+    os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+
+    source: Final = get_model_cost_map_source_info()
+    assert elapsed < 3, f"the import waited {elapsed:.1f}s on the file"
+    assert (source["source"], source["url"], source["source_revision"]) == (
+        "local",
+        fifo.as_uri(),
+        git_blob_id(_BUNDLED),
+    )
+    assert str(source["fallback_reason"]).endswith("could not read the cost map file: timed out"), source[
+        "fallback_reason"
+    ]
+    assert rows.keys() == json.loads(_BUNDLED).keys() - {FALLBACK_GENERALIZATIONS_KEY}
+
+
+@pytest.mark.usefixtures("cost_map_url_honored")
 @pytest.mark.parametrize(
     ("body", "reason"),
     [
         (None, "Remote fetch failed: error fetching {url}: could not read the cost map file: "),
         (b"not json", "Remote fetch failed: invalid JSON from {url}: "),
-        (b'{"lit-only": {"litellm_provider": "openai"}}', "Remote data failed integrity validation"),
+        (
+            b'{"lit-only": {"litellm_provider": "openai"}}',
+            "Cost map file failed integrity validation (catalog: has 1 models, ",
+        ),
     ],
     ids=["missing", "invalid-json", "too-few-models"],
 )

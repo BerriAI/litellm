@@ -63,7 +63,7 @@ general_settings:
             base = provider.uri()
         ))
         .unwrap();
-        let config = config.with_environment(&move |name: &str| {
+        let config = config.with_process_environment(&move |name: &str| {
             (name == "LITELLM_MODEL_COST_MAP_URL").then(|| url.clone())
         });
         let resources = Resources::over(&config, Arc::new(|_: &str| None::<String>)).unwrap();

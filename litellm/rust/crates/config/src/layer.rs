@@ -5,13 +5,13 @@
 //! One rule for every such key: the config's own value first, then `LITELLM_<KEY>`, then the
 //! default. `general_settings.proxy_config_reload_interval_seconds` follows it with
 //! `PROXY_CONFIG_RELOAD_INTERVAL_SECONDS`, the name the proxy reads. A flag is read by the one
-//! flag rule, `lax_bool`, whichever of the two wrote it, and leaves this crate as a `bool`. Two
+//! flag rule, `lax_bool`, whichever of the two wrote it, and leaves this crate as a `bool`. Three
 //! keys are read as the proxy reads them instead. `reasoning_auto_summary` is on when the config's
 //! value is truthy or its variable is `true` in any case, even under a config that sets it to
 //! `false`. `request_timeout` is read from `REQUEST_TIMEOUT`, the name the proxy reads it by, as
-//! `float()` reads its text, and only from the process's own environment, since the proxy reads it
-//! once when `litellm` is imported, before the config's `environment_variables` are exported, so a
-//! timeout the config exports times nothing out there.
+//! `float()` reads its text. It and `model_cost_map_url` are read only from the process's own
+//! environment, since the proxy reads both once when `litellm` is imported, before the config's
+//! `environment_variables` are exported, so a value the config exports does nothing there.
 //!
 //! The proxy differs in two places, and neither is kept. It reads some of the `LITELLM_<KEY>`
 //! variables only when it starts too, where the variable here is read from whatever `environment`
@@ -170,7 +170,6 @@ impl Config {
                 route_all_chat_openai_to_responses,
                 gemini_live_defer_setup,
                 anthropic_prompt_caching_ttl,
-                model_cost_map_url,
                 blog_posts_url,
                 anthropic_beta_headers_url,
                 autorouter_presets_url,
@@ -215,12 +214,26 @@ impl Config {
             "litellm_settings.request_timeout",
             "REQUEST_TIMEOUT".to_owned(),
         );
+        let (model_cost_map_url, priced) = fill_from_env(
+            self.litellm_settings.model_cost_map_url,
+            process,
+            "litellm_settings.model_cost_map_url",
+            "LITELLM_MODEL_COST_MAP_URL".to_owned(),
+        );
         Self {
             litellm_settings: LiteLlmSettings {
                 request_timeout,
+                model_cost_map_url,
                 ..self.litellm_settings
             },
-            origins: Origins(self.origins.0.into_iter().chain(timed).collect()),
+            origins: Origins(
+                self.origins
+                    .0
+                    .into_iter()
+                    .chain(timed)
+                    .chain(priced)
+                    .collect(),
+            ),
             ..self
         }
     }
@@ -384,6 +397,66 @@ mod tests {
         );
     }
 
+    const COST_MAP_URL_VARIABLE: &str = "LITELLM_MODEL_COST_MAP_URL";
+
+    fn holding_cost_map_url(written: Option<&str>) -> impl Fn(&str) -> Option<String> + '_ {
+        move |name: &str| {
+            (name == COST_MAP_URL_VARIABLE)
+                .then_some(written)
+                .flatten()
+                .map(str::to_owned)
+        }
+    }
+
+    #[rstest]
+    #[case::only_the_config_environment_leaves_it_unset(
+        "model_list: []\n",
+        Some("file:///exported.json"),
+        None,
+        None,
+        None
+    )]
+    #[case::the_process_environment_sets_it(
+        "model_list: []\n",
+        None,
+        Some("file:///process.json"),
+        Some("file:///process.json"),
+        Some(COST_MAP_URL_VARIABLE)
+    )]
+    #[case::the_config_wins_over_both(
+        "litellm_settings:\n  model_cost_map_url: file:///config.json\n",
+        Some("file:///exported.json"),
+        Some("file:///process.json"),
+        Some("file:///config.json"),
+        None
+    )]
+    fn the_cost_map_url_is_read_from_the_config_first_and_the_process_environment_alone_second(
+        #[case] yaml: &str,
+        #[case] exported: Option<&str>,
+        #[case] process: Option<&str>,
+        #[case] url: Option<&str>,
+        #[case] variable: Option<&str>,
+    ) {
+        let config = Config::from_yaml(yaml)
+            .unwrap()
+            .with_environment(&holding_cost_map_url(exported))
+            .with_process_environment(&holding_cost_map_url(process));
+
+        assert_eq!(
+            (
+                config
+                    .litellm_settings
+                    .model_cost_map_url
+                    .as_ref()
+                    .map(SecretValue::expose),
+                config
+                    .origins
+                    .variable("litellm_settings.model_cost_map_url")
+            ),
+            (url, variable)
+        );
+    }
+
     #[rstest]
     #[case::the_config_when_both_set_it(
         "general_settings:\n  proxy_config_reload_interval_seconds: 5\n",
@@ -484,7 +557,9 @@ mod tests {
                 .map(str::to_owned)
         };
 
-        let config = Config::from_yaml(yaml).unwrap().with_environment(&lookup);
+        let config = Config::from_yaml(yaml)
+            .unwrap()
+            .with_process_environment(&lookup);
         let debug = format!("{:?}", config.litellm_settings);
 
         assert!(!debug.contains("credential-value"), "{debug}");
