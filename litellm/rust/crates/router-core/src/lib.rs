@@ -159,7 +159,10 @@ pub use crate::{
     settings::Settings,
 };
 use crate::{
-    health::{GroupShape, routing_group_has_alternatives, team_model_has_alternatives},
+    health::{
+        CooldownRule, GroupShape, cooldown_rule, routing_group_has_alternatives,
+        should_retry_status, team_model_has_alternatives,
+    },
     select::SelectInputs,
 };
 
@@ -366,11 +369,12 @@ impl Core {
                 .as_deref()
                 .unwrap_or(&deployment.model_name)])
             .is_some();
+        let own_group = snapshot
+            .registry
+            .group(&deployment.model_name)
+            .unwrap_or_default();
         let shape = GroupShape::of_failure(report.batch_api, has_fallback_group, |batch_call| {
-            snapshot
-                .registry
-                .group(&deployment.model_name)
-                .is_some_and(|group| deployment.peers_in(&group, batch_call) == 1)
+            deployment.peers_in(&own_group, batch_call) == 1
                 && !report.requested_group.as_deref().is_some_and(|group| {
                     routing_group_has_alternatives(
                         &snapshot.registry,
@@ -381,6 +385,27 @@ impl Core {
                 })
                 && !team_model_has_alternatives(&snapshot.registry, &deployment, batch_call)
         });
+        let shape = GroupShape {
+            last_available_deployment: !report.uncounted
+                && !shape.single_deployment
+                && should_retry_status(failure.cooldown_status())
+                && matches!(
+                    cooldown_rule(&snapshot.settings, &deployment, shape, failure, cooldown),
+                    CooldownRule::Ratio { .. }
+                )
+                && health
+                    .last_available_deployment(
+                        &snapshot.registry,
+                        &deployment,
+                        &own_group,
+                        report.requested_group.as_deref(),
+                        deployment.model_info.team_id.as_deref(),
+                        report.batch_api,
+                    )
+                    .await
+                    .unwrap_or(false),
+            ..shape
+        };
         health
             .cool_down_after(&snapshot.settings, &deployment, shape, failure, cooldown)
             .await

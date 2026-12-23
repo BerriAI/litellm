@@ -6,6 +6,7 @@
 //! `deployment_callback_on_failure` in `router.py`.
 
 use std::{
+    collections::BTreeSet,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -144,6 +145,8 @@ pub fn deployment_allowed_fails(
 pub struct GroupShape {
     /// The deployment is the only one in its model group that could take the failed call.
     pub single_deployment: bool,
+    /// Every other deployment that could take the failed call is already in cooldown.
+    pub last_available_deployment: bool,
     /// The requested group has a fallback configured.
     pub has_fallback_group: bool,
     /// The failed batch or file call had other deployments to go to, while the deployment alone
@@ -168,6 +171,7 @@ impl GroupShape {
         };
         Self {
             single_deployment,
+            last_available_deployment: false,
             has_fallback_group,
             batch_calls_only: alone_outside_batches && !single_deployment,
         }
@@ -352,7 +356,7 @@ pub(crate) fn cooldown_rule(
     if settings.allowed_fails_policy.is_none() && !settings.allowed_fails_set() {
         return CooldownRule::Ratio {
             status,
-            single_deployment: shape.single_deployment,
+            single_deployment: shape.single_deployment || shape.last_available_deployment,
         };
     }
     if lone && policy_fails.is_none() {
@@ -450,6 +454,41 @@ impl<'a, C: RouterCache> Health<'a, C> {
                     .map(|(_, value)| (id.clone(), value.clone()))
             })
             .collect())
+    }
+
+    pub(crate) async fn last_available_deployment(
+        &self,
+        registry: &Registry,
+        deployment: &Deployment,
+        own_group: &[Arc<Deployment>],
+        requested_group: Option<&str>,
+        team_id: Option<&str>,
+        batch_call: bool,
+    ) -> Result<bool, Error> {
+        let team_id = team_id.or(deployment.model_info.team_id.as_deref());
+        let routing_peers = requested_group
+            .map(|name| registry.alias_of(name).unwrap_or(name))
+            .and_then(|name| registry.routing_group_named(name))
+            .into_iter()
+            .flat_map(|group| &group.models)
+            .filter_map(|name| registry.core_deployments_named(name))
+            .flatten();
+        let team_peers = team_id
+            .zip(deployment.model_info.team_public_model_name.as_deref())
+            .and_then(|(team, name)| registry.team_named(team, name))
+            .unwrap_or_default();
+        let ids: BTreeSet<String> = own_group
+            .iter()
+            .cloned()
+            .chain(routing_peers)
+            .chain(team_peers)
+            .filter(|peer| peer.id != deployment.id && !peer.model_info.blocked)
+            .filter(|peer| peer.usable_by_team(team_id))
+            .filter(|peer| deployment.shares_calls_with(peer, batch_call))
+            .map(|peer| peer.id.clone())
+            .collect();
+        let ids: Vec<String> = ids.into_iter().collect();
+        Ok(ids.is_empty() || self.cooling(&ids, batch_call).await?.len() == ids.len())
     }
 
     /// `add_deployment_to_cooldown`.
@@ -892,16 +931,19 @@ mod tests {
 
     const ALONE: GroupShape = GroupShape {
         single_deployment: true,
+        last_available_deployment: false,
         has_fallback_group: false,
         batch_calls_only: false,
     };
     const ALONE_WITH_A_FALLBACK: GroupShape = GroupShape {
         single_deployment: true,
+        last_available_deployment: false,
         has_fallback_group: true,
         batch_calls_only: false,
     };
     const AMONG_OTHERS: GroupShape = GroupShape {
         single_deployment: false,
+        last_available_deployment: false,
         has_fallback_group: false,
         batch_calls_only: false,
     };

@@ -8,6 +8,7 @@ import random
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -20,7 +21,9 @@ from litellm import Router
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
+from litellm.constants import DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS
 from litellm.exceptions import MidStreamFallbackError, is_stream_ttft_expiry
+from litellm.litellm_core_utils.batch_utils import batch_create_routing
 from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_cooldowns import RouterCooldowns, RouterCooldownStore
@@ -2231,6 +2234,7 @@ def test_single_deployment_no_cooldowns(num_deployments: int):
             litellm_params=LiteLLMParamsTypedDict(
                 model="gpt-3.5-turbo",
             ),
+            model_info={"id": f"deployment-{i}"},
         )
         model_list.append(model)
 
@@ -3406,3 +3410,289 @@ def test_is_response_lookup_not_found(status_code: int, call_type: str, expected
     error.status_code = status_code
 
     assert is_response_lookup_not_found(error, {"call_type": call_type}) is expected
+
+
+@pytest.mark.parametrize("status_code", (429, 503))
+@pytest.mark.parametrize("peer_state", ("active", "available", "expired"))
+@pytest.mark.parametrize(
+    ("peer_group", "member_info", "routing_options", "requested_group"),
+    [
+        ("test-model", {}, {}, "test-model"),
+        (
+            "other-model",
+            {},
+            {
+                "routing_groups": [
+                    {
+                        "group_name": "routed",
+                        "models": ["test-model", "other-model"],
+                        "routing_strategy": "simple-shuffle",
+                    }
+                ],
+                "model_group_alias": {"routed-alias": "routed"},
+            },
+            "routed-alias",
+        ),
+        ("other-model", {"team_id": "T1", "team_public_model_name": "public"}, {}, "public"),
+    ],
+    ids=("model-group", "aliased-routing-group", "team-public-name"),
+)
+@pytest.mark.parametrize(
+    ("router_kwargs", "deployment_policy", "explicit_policy"),
+    [
+        ({}, {}, False),
+        ({"allowed_fails": 0}, {}, True),
+        (
+            {
+                "allowed_fails_policy": AllowedFailsPolicy(
+                    RateLimitErrorAllowedFails=0, ServiceUnavailableErrorAllowedFails=0
+                )
+            },
+            {},
+            True,
+        ),
+        ({}, {"allowed_fails": 0}, True),
+        (
+            {},
+            {"allowed_fails_policy": {"RateLimitErrorAllowedFails": 0, "ServiceUnavailableErrorAllowedFails": 0}},
+            True,
+        ),
+    ],
+    ids=("default", "router-count", "router-policy", "deployment-count", "deployment-policy"),
+)
+@pytest.mark.asyncio
+async def test_default_cooldown_keeps_the_last_available_deployment_but_honors_explicit_policies(
+    status_code: int,
+    peer_state: str,
+    router_kwargs: Mapping[str, object],
+    deployment_policy: Mapping[str, object],
+    explicit_policy: bool,
+    peer_group: str,
+    member_info: Mapping[str, object],
+    routing_options: Mapping[str, object],
+    requested_group: str,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "openai/test-model", "api_key": "synthetic-key"},
+                "model_info": {"id": "last", **member_info, **deployment_policy},
+            },
+            {
+                "model_name": peer_group,
+                "litellm_params": {"model": "openai/peer", "api_key": "synthetic-key"},
+                "model_info": {"id": "peer", **member_info},
+            },
+            {
+                "model_name": "other-team-model",
+                "litellm_params": {"model": "openai/other-team", "api_key": "synthetic-key"},
+                "model_info": {"id": "other-team", "team_id": "T2", "team_public_model_name": "public"},
+            },
+        ],
+        num_retries=0,
+        **router_kwargs,
+        **routing_options,
+    )
+    ctx: Final = RoutingContext(router)
+    error: Final = (
+        litellm.RateLimitError(message="limited", llm_provider="openai", model="test-model")
+        if status_code == 429
+        else litellm.ServiceUnavailableError(message="down", llm_provider="openai", model="test-model")
+    )
+    if peer_state != "available":
+        peer_cache: Final = CooldownCache(
+            ctx.health().cooldowns.cooldown_store,
+            default_cooldown_time=300,
+            clock=time.time if peer_state == "active" else lambda: 0.0,
+        )
+        peer_cache.add_deployment_to_cooldown("peer", error, status_code, 300)
+    assert get_cooldown_deployments(ctx, parent_otel_span=None) == (["peer"] if peer_state == "active" else [])
+    for _ in range(DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS):
+        increment_deployment_failures_for_current_minute(ctx, "last")
+
+    cooled: Final = set_cooldown_deployments(ctx, error, status_code, "last", requested_model_group=requested_group)
+
+    expected: Final = explicit_policy or peer_state != "active"
+    assert cooled is expected
+    assert ("last" in get_cooldown_deployments(ctx, parent_otel_span=None)) is expected
+    await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("status_code", (429, 503))
+@pytest.mark.parametrize("metadata_bucket", ("metadata", "litellm_metadata"))
+@pytest.mark.parametrize("peer_cooling", (False, True))
+@pytest.mark.asyncio
+async def test_last_available_global_deployment_counts_calling_team_public_name_peers(
+    status_code: int, metadata_bucket: str, peer_cooling: bool
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "openai/last", "api_key": "synthetic-key"},
+                "model_info": {"id": "last", "team_public_model_name": "public-model"},
+            },
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "openai/own-peer", "api_key": "synthetic-key"},
+                "model_info": {"id": "own-peer", "team_id": "T1"},
+            },
+            {
+                "model_name": "team-model",
+                "litellm_params": {"model": "openai/team-peer", "api_key": "synthetic-key"},
+                "model_info": {"id": "team-peer", "team_id": "T1", "team_public_model_name": "public-model"},
+            },
+        ],
+        num_retries=0,
+    )
+    ctx: Final = RoutingContext(router)
+    error: Final = (
+        litellm.RateLimitError(message="limited", llm_provider="openai", model="test-model")
+        if status_code == 429
+        else litellm.ServiceUnavailableError(message="down", llm_provider="openai", model="test-model")
+    )
+    ctx.health().cooldowns.add_deployment_to_cooldown("own-peer", error, status_code, 300)
+    if peer_cooling:
+        ctx.health().cooldowns.add_deployment_to_cooldown("team-peer", error, status_code, 300)
+    for _ in range(DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS):
+        increment_deployment_failures_for_current_minute(ctx, "last")
+
+    assert set_cooldown_deployments(
+        ctx,
+        error,
+        status_code,
+        "last",
+        requested_model_group="public-model",
+        request_kwargs={metadata_bucket: {"user_api_key_team_id": "T1"}},
+    ) is (not peer_cooling)
+    assert ("last" in get_cooldown_deployments(ctx, parent_otel_span=None)) is (not peer_cooling)
+    await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize(
+    ("peer_model", "peer_info", "batch_call", "cooldown_key", "expected"),
+    [
+        ("openai/peer", {"blocked": True}, False, None, False),
+        ("azure/peer", {"mode": "batch"}, False, None, False),
+        ("azure_ai/peer", {"mode": "batch"}, False, None, False),
+        ("openai/peer", {"mode": "batch"}, False, None, True),
+        ("openai/peer", {}, False, "peer:batch-calls", True),
+        ("azure/peer", {"mode": "batch"}, True, None, True),
+        ("openai/peer", {}, True, "peer:batch-calls", False),
+        ("openai/peer", {}, True, "peer", False),
+    ],
+)
+@pytest.mark.parametrize("use_context", (False, True), ids=("request-call-type", "routing-context"))
+@pytest.mark.asyncio
+async def test_last_available_deployment_only_counts_peers_that_can_serve_the_call(
+    peer_model: str,
+    peer_info: Mapping[str, object],
+    batch_call: bool,
+    cooldown_key: str | None,
+    expected: bool,
+    use_context: bool,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "openai/last", "api_key": "synthetic-key"},
+                "model_info": {"id": "last"},
+            },
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": peer_model,
+                    "api_key": "synthetic-key",
+                    "api_base": "https://synthetic.example",
+                    "api_version": "2024-10-21",
+                },
+                "model_info": {"id": "peer", **peer_info},
+            },
+        ],
+        num_retries=0,
+    )
+    ctx: Final = RoutingContext(router)
+    error: Final = litellm.RateLimitError(message="limited", llm_provider="openai", model="test-model")
+    if cooldown_key is not None:
+        ctx.health().cooldowns.add_deployment_to_cooldown(cooldown_key, error, 429, 300)
+
+    with batch_create_routing() if batch_call and use_context else nullcontext():
+        assert (
+            set_cooldown_deployments(
+                ctx,
+                error,
+                429,
+                "last",
+                requested_model_group="test-model",
+                request_kwargs=None if use_context else {"call_type": "acreate_batch" if batch_call else "acompletion"},
+            )
+            is expected
+        )
+    await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("status_code", (429, 503))
+@pytest.mark.parametrize(
+    ("selected_team", "request_kwargs", "other_team", "expected"),
+    [
+        ("T1", None, "T2", False),
+        ("T1", {"metadata": {"user_api_key_team_id": "T1"}}, "T2", False),
+        ("T1", {"litellm_metadata": {"user_api_key_team_id": "T1"}}, "T2", False),
+        (None, {"metadata": {"user_api_key_team_id": "T1"}}, "T2", False),
+        (None, {"litellm_metadata": {"user_api_key_team_id": "T1"}}, "T1", True),
+        ("T1", {"metadata": {"user_api_key_team_id": "T1"}}, None, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_last_available_deployment_only_counts_peers_the_calling_team_can_use(
+    status_code: int,
+    selected_team: str | None,
+    request_kwargs: Mapping[str, object] | None,
+    other_team: str | None,
+    expected: bool,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "openai/last", "api_key": "synthetic-key"},
+                "model_info": {"id": "last", "team_id": selected_team},
+            },
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "openai/peer", "api_key": "synthetic-key"},
+                "model_info": {"id": "peer", "team_id": "T1"},
+            },
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "openai/other", "api_key": "synthetic-key"},
+                "model_info": {"id": "other", "team_id": other_team},
+            },
+        ],
+        num_retries=0,
+    )
+    ctx: Final = RoutingContext(router)
+    error: Final = (
+        litellm.RateLimitError(message="limited", llm_provider="openai", model="test-model")
+        if status_code == 429
+        else litellm.ServiceUnavailableError(message="down", llm_provider="openai", model="test-model")
+    )
+    ctx.health().cooldowns.add_deployment_to_cooldown("peer", error, status_code, 300)
+    for _ in range(DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS):
+        increment_deployment_failures_for_current_minute(ctx, "last")
+
+    assert (
+        set_cooldown_deployments(
+            ctx,
+            error,
+            status_code,
+            "last",
+            requested_model_group="test-model",
+            request_kwargs=request_kwargs,
+        )
+        is expected
+    )
+    assert ("last" in get_cooldown_deployments(ctx, parent_otel_span=None)) is expected
+    await asyncio.sleep(0)

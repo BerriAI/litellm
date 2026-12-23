@@ -1256,6 +1256,329 @@ fn stopped_router(config: RouterConfig, dynamic: Value, host: Arc<ScriptedHost>)
 }
 
 #[rstest]
+#[case::overloaded_with_a_cooling_peer(FailureKind::ServiceUnavailable, 503, Some(0.0), "a1")]
+#[case::rate_limited_with_a_cooling_peer(FailureKind::RateLimit, 429, Some(0.0), "a1")]
+#[case::overloaded_with_an_available_peer(FailureKind::ServiceUnavailable, 503, None, "a2")]
+#[case::rate_limited_with_an_available_peer(FailureKind::RateLimit, 429, None, "a2")]
+#[case::overloaded_with_an_expired_peer_cooldown(
+    FailureKind::ServiceUnavailable,
+    503,
+    Some(61.0),
+    "a2"
+)]
+#[case::rate_limited_with_an_expired_peer_cooldown(FailureKind::RateLimit, 429, Some(61.0), "a2")]
+#[tokio::test]
+async fn default_cooldowns_keep_the_last_available_deployment_after_an_overload(
+    config: RouterConfig,
+    #[case] kind: FailureKind,
+    #[case] status: u16,
+    #[case] peer_cooldown_age: Option<f64>,
+    #[case] expected: &str,
+) {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![failure(kind, status)],
+    ));
+    let router = stopped_router(config, json!({"num_retries": 0}), host.clone());
+    if let Some(age) = peer_cooldown_age {
+        host.cache.hold_cooldown("a2", stopped_now() - age, 60.0);
+    }
+    let health = router.health();
+    health.count_success("a1").await.unwrap();
+    health.count_failure("a1").await.unwrap();
+    health.count_failure("a1").await.unwrap();
+    health.count_failure("a1").await.unwrap();
+    let pinned = RouterRequest {
+        pinned_deployment_id: Some("a1".to_owned()),
+        ..request()
+    };
+
+    let failed = router
+        .call(Op::from("acompletion"), pinned)
+        .await
+        .unwrap_err();
+    assert_eq!(failed.attempt().map(|failure| failure.kind), Some(kind));
+    let next = router.call(Op::from("acompletion"), request()).await;
+
+    assert!(
+        matches!(&next, Ok(response) if response.deployment_id == expected),
+        "the next independent request should select {expected}, got {next:?}"
+    );
+    assert_eq!(host.selected(), ["a1", expected]);
+}
+
+#[rstest]
+#[case::overloaded_with_a_cooling_peer(FailureKind::ServiceUnavailable, 503, Some(0.0), "a1")]
+#[case::rate_limited_with_a_cooling_peer(FailureKind::RateLimit, 429, Some(0.0), "a1")]
+#[case::overloaded_with_an_available_peer(FailureKind::ServiceUnavailable, 503, None, "a2")]
+#[case::rate_limited_with_an_available_peer(FailureKind::RateLimit, 429, None, "a2")]
+#[case::overloaded_with_an_expired_peer_cooldown(
+    FailureKind::ServiceUnavailable,
+    503,
+    Some(61.0),
+    "a2"
+)]
+#[case::rate_limited_with_an_expired_peer_cooldown(FailureKind::RateLimit, 429, Some(61.0), "a2")]
+#[tokio::test]
+async fn reported_default_cooldowns_keep_the_last_available_deployment_after_an_overload(
+    config: RouterConfig,
+    #[case] kind: FailureKind,
+    #[case] status: u16,
+    #[case] peer_cooldown_age: Option<f64>,
+    #[case] expected: &str,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let router = stopped_router(config, json!({}), host.clone());
+    if let Some(age) = peer_cooldown_age {
+        host.cache.hold_cooldown("a2", stopped_now() - age, 60.0);
+    }
+    let health = router.health();
+    health.count_success("a1").await.unwrap();
+    health.count_failure("a1").await.unwrap();
+    health.count_failure("a1").await.unwrap();
+    health.count_failure("a1").await.unwrap();
+
+    router
+        .report_failure(
+            "a1",
+            &failure(kind, status),
+            FailureReport {
+                requested_group: Some("primary".to_owned()),
+                ..FailureReport::default()
+            },
+        )
+        .await
+        .unwrap();
+    let next = router.call(Op::from("acompletion"), request()).await;
+
+    assert!(
+        matches!(&next, Ok(response) if response.deployment_id == expected),
+        "the next independent request should select {expected}, got {next:?}"
+    );
+}
+
+#[rstest]
+#[case::rejected_credentials(FailureKind::Authentication, 401, json!({}))]
+#[case::missing_model(FailureKind::NotFound, 404, json!({}))]
+#[case::payment_required(FailureKind::Other, 402, json!({}))]
+#[case::explicit_failure_limit(FailureKind::ServiceUnavailable, 503, json!({"allowed_fails": 0}))]
+#[case::explicit_error_policy(
+    FailureKind::RateLimit,
+    429,
+    json!({"allowed_fails_policy": {"RateLimitErrorAllowedFails": 0}})
+)]
+#[tokio::test]
+async fn explicit_policies_and_hard_failures_still_cool_the_last_available_deployment(
+    config: RouterConfig,
+    #[case] kind: FailureKind,
+    #[case] status: u16,
+    #[case] settings: Value,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let config = RouterConfig {
+        model_list: config.model_list,
+        ..serde_json::from_value(settings.clone()).unwrap()
+    };
+    let router = stopped_router(config, settings, host.clone());
+    host.cache.hold_cooldown("a2", stopped_now(), 60.0);
+
+    let cooldown = router
+        .report_failure(
+            "a1",
+            &failure(kind, status),
+            FailureReport {
+                requested_group: Some("primary".to_owned()),
+                ..FailureReport::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(cooldown.is_some());
+}
+
+#[fixture]
+fn cooldown_peer_groups() -> RouterConfig {
+    serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "a2"}},
+            {"model_name": "route_a", "litellm_params": {"model": "openai/c"}, "model_info": {"id": "r1"}},
+            {"model_name": "route_b", "litellm_params": {"model": "openai/d"}, "model_info": {"id": "r2"}},
+            {"model_name": "team_a", "litellm_params": {"model": "openai/e"},
+             "model_info": {"id": "t1", "team_id": "T1", "team_public_model_name": "tp"}},
+            {"model_name": "team_b", "litellm_params": {"model": "openai/f"},
+             "model_info": {"id": "t2", "team_id": "T1", "team_public_model_name": "tp"}},
+            {"model_name": "blocked", "litellm_params": {"model": "openai/g"}, "model_info": {"id": "b1"}},
+            {"model_name": "blocked", "litellm_params": {"model": "openai/h"}, "model_info": {"id": "b2", "blocked": true}},
+        ],
+        "routing_groups": [
+            {"group_name": "pool", "models": ["route_a", "route_b"], "routing_strategy": "simple-shuffle"},
+        ],
+    }))
+    .unwrap()
+}
+
+#[rstest]
+#[case::a_call_through_a_routing_alias_with_a_cooling_peer("routed", None, "r1", Some(("r2", 0.0)), (false, false), "r1")]
+#[case::a_report_through_a_routing_alias_with_a_cooling_peer("routed", None, "r1", Some(("r2", 0.0)), (false, true), "r1")]
+#[case::a_call_through_a_routing_alias_with_an_expired_peer_cooldown("routed", None, "r1", Some(("r2", 61.0)), (false, false), "r2")]
+#[case::a_report_through_a_routing_alias_with_an_expired_peer_cooldown("routed", None, "r1", Some(("r2", 61.0)), (false, true), "r2")]
+#[case::a_call_under_a_team_name_with_a_cooling_peer("tp", Some("T1"), "t1", Some(("t2", 0.0)), (false, false), "t1")]
+#[case::a_report_under_a_team_name_with_a_cooling_peer("tp", Some("T1"), "t1", Some(("t2", 0.0)), (false, true), "t1")]
+#[case::a_call_under_a_team_name_with_an_expired_peer_cooldown("tp", Some("T1"), "t1", Some(("t2", 61.0)), (false, false), "t2")]
+#[case::a_report_under_a_team_name_with_an_expired_peer_cooldown("tp", Some("T1"), "t1", Some(("t2", 61.0)), (false, true), "t2")]
+#[case::a_call_beside_a_blocked_peer("blocked", None, "b1", None, (false, false), "b1")]
+#[case::a_report_beside_a_blocked_peer("blocked", None, "b1", None, (false, true), "b1")]
+#[case::a_chat_call_beside_a_peer_with_only_batch_calls_cooling("primary", None, "a1", Some(("a2:batch-calls", 0.0)), (false, false), "a2")]
+#[case::a_chat_report_beside_a_peer_with_only_batch_calls_cooling("primary", None, "a1", Some(("a2:batch-calls", 0.0)), (false, true), "a2")]
+#[case::a_batch_call_beside_a_peer_with_only_batch_calls_cooling("primary", None, "a1", Some(("a2:batch-calls", 0.0)), (true, false), "a1")]
+#[case::a_batch_report_beside_a_peer_with_only_batch_calls_cooling("primary", None, "a1", Some(("a2:batch-calls", 0.0)), (true, true), "a1")]
+#[tokio::test]
+async fn last_available_deployment_is_scoped_to_routable_peers(
+    cooldown_peer_groups: RouterConfig,
+    #[case] model: &str,
+    #[case] team: Option<&str>,
+    #[case] failed_id: &str,
+    #[case] peer_cooldown: Option<(&str, f64)>,
+    #[case] entrypoint: (bool, bool),
+    #[case] expected: &str,
+) {
+    let (batch_api, reported) = entrypoint;
+    let host = Arc::new(ScriptedHost::default());
+    let router = stopped_router(
+        cooldown_peer_groups,
+        json!({"num_retries": 0, "model_group_alias": {"routed": "pool"}}),
+        host.clone(),
+    );
+    if let Some((id, age)) = peer_cooldown {
+        host.cache.hold_cooldown(id, stopped_now() - age, 60.0);
+    }
+    let request = RouterRequest {
+        model: model.to_owned(),
+        team_id: team.map(str::to_owned),
+        listing_team_id: team.map(str::to_owned),
+        batch_api,
+        ..request()
+    };
+    let rate_limit = failure(FailureKind::RateLimit, 429);
+
+    if reported {
+        router
+            .report_failure(
+                failed_id,
+                &rate_limit,
+                FailureReport {
+                    requested_group: Some(model.to_owned()),
+                    batch_api,
+                    ..FailureReport::default()
+                },
+            )
+            .await
+            .unwrap();
+    } else {
+        *host.first_failure.lock() = Some(rate_limit);
+        let pinned = RouterRequest {
+            pinned_deployment_id: Some(failed_id.to_owned()),
+            ..request.clone()
+        };
+        let failed = router
+            .call(Op::from("acompletion"), pinned)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failed.attempt().map(|failure| failure.kind),
+            Some(FailureKind::RateLimit)
+        );
+    }
+    let next = router.call(Op::from("acompletion"), request).await;
+
+    assert!(
+        matches!(&next, Ok(response) if response.deployment_id == expected),
+        "the next independent request should select {expected}, got {next:?}"
+    );
+}
+
+#[rstest]
+#[case::a_call_beside_another_teams_peer(Some("T1"), (Some("T1"), false), Some("T2"), false, "a1")]
+#[case::a_report_beside_another_teams_peer(Some("T1"), (Some("T1"), false), Some("T2"), true, "a1")]
+#[case::a_call_beside_the_same_teams_available_peer(Some("T1"), (Some("T1"), false), Some("T1"), false, "a3")]
+#[case::a_report_beside_the_same_teams_available_peer(Some("T1"), (Some("T1"), false), Some("T1"), true, "a3")]
+#[case::a_call_beside_an_available_shared_peer(Some("T1"), (Some("T1"), false), None, false, "a3")]
+#[case::a_report_beside_an_available_shared_peer(Some("T1"), (Some("T1"), false), None, true, "a3")]
+#[case::an_anonymous_call_beside_a_team_owned_peer(None, (None, false), Some("T1"), false, "a1")]
+#[case::an_anonymous_report_beside_a_team_owned_peer(None, (None, false), Some("T1"), true, "a1")]
+#[case::an_admin_call_beside_the_same_teams_available_peer(Some("T1"), (None, true), Some("T1"), false, "a3")]
+#[case::an_admin_report_beside_the_same_teams_available_peer(Some("T1"), (None, true), Some("T1"), true, "a3")]
+#[case::a_team_call_on_a_shared_deployment_beside_its_teams_peer(None, (Some("T1"), false), Some("T1"), false, "a3")]
+#[tokio::test]
+async fn last_available_deployment_only_counts_peers_the_callers_team_can_use(
+    #[case] selected_team: Option<&str>,
+    #[case] caller: (Option<&str>, bool),
+    #[case] available_peer_team: Option<&str>,
+    #[case] reported: bool,
+    #[case] expected: &str,
+) {
+    let (team_id, proxy_admin) = caller;
+    let config = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/a"},
+             "model_info": {"id": "a1", "team_id": selected_team}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/b"},
+             "model_info": {"id": "a2", "team_id": selected_team}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/c"},
+             "model_info": {"id": "a3", "team_id": available_peer_team}},
+        ]
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::default());
+    let router = stopped_router(config, json!({"num_retries": 0}), host.clone());
+    host.cache.hold_cooldown("a2", stopped_now(), 60.0);
+    let request = RouterRequest {
+        team_id: team_id.map(str::to_owned),
+        listing_team_id: team_id.map(str::to_owned),
+        proxy_admin,
+        admin_model: proxy_admin.then(|| "primary".to_owned()),
+        ..request()
+    };
+    let rate_limit = failure(FailureKind::RateLimit, 429);
+
+    if reported {
+        router
+            .report_failure(
+                "a1",
+                &rate_limit,
+                FailureReport {
+                    requested_group: Some("primary".to_owned()),
+                    ..FailureReport::default()
+                },
+            )
+            .await
+            .unwrap();
+    } else {
+        *host.first_failure.lock() = Some(rate_limit);
+        let pinned = RouterRequest {
+            pinned_deployment_id: Some("a1".to_owned()),
+            ..request.clone()
+        };
+        let failed = router
+            .call(Op::from("acompletion"), pinned)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failed.attempt().map(|failure| failure.kind),
+            Some(FailureKind::RateLimit)
+        );
+    }
+    let next = router.call(Op::from("acompletion"), request).await;
+
+    assert!(
+        matches!(&next, Ok(response) if response.deployment_id == expected),
+        "the next independent request should select {expected}, got {next:?}"
+    );
+}
+
+#[rstest]
 #[case::a_group(primary_and_backup(), json!({}), "primary", None, &["a1", "a2"])]
 #[case::an_alias(
     json!([
@@ -5940,9 +6263,10 @@ async fn every_event_of_a_retried_and_fallen_back_call_serializes_tagged_by_its_
         "primary",
         vec![failure(FailureKind::RateLimit, 429); 3],
     ));
+    // An explicit counter policy gives this event serialization fixture two cooldowns.
     let router = router(
         config,
-        json!({"num_retries": 1, "fallbacks": [{"primary": ["backup"]}]}),
+        json!({"num_retries": 1, "allowed_fails": 0, "fallbacks": [{"primary": ["backup"]}]}),
         host.clone(),
     );
     router
