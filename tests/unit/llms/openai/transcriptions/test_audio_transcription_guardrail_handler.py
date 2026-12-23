@@ -5373,6 +5373,16 @@ class TestCopiesTheGuardrailReturnedNothingFor:
                 2,
                 id="value_that_only_matches_once_the_copy_drops_its_marks",
             ),
+            pytest.param(
+                "first",
+                "One two three four five six, then 415, 555.",
+                None,
+                None,
+                "one two three four five six then 415 555",
+                {"text": "One two three four five six, then [NUMBER].", "words": [""] * 9},
+                2,
+                id="copy_whose_scan_and_carried_masks_each_hide_what_the_other_shows_is_blanked",
+            ),
         ],
     )
     async def test_every_copy_shows_only_what_the_guardrail_allows(

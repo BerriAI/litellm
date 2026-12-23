@@ -1637,20 +1637,17 @@ def _says_the_same(copy: str, scanned: str) -> bool:
     return len(copied) == len(worded) and all(map(_drops_only, copied, worded))
 
 
-def _masked_words(sent: str, returned: str) -> tuple[str, ...]:
+def _masked_words(sent: str, returned: str) -> tuple[bool, ...]:
     originals: Final = _tokens(sent)
     changes: Final = _aligned_texts(originals, _tokens(returned), keep_added=False)
-    return tuple(
-        filter(
-            None, (_letters_and_digits((word,)) for word, change in zip(originals, changes) if _changed(word, change))
-        )
+    return tuple(_changed(word, change) for word, change in zip(originals, changes) if word.strip(_WORD_END_MARKS))
+
+
+def _hides_all(sent: str, shown: str, other: str) -> bool:
+    """True when every word of the sent copy that the other text hides is hidden in the shown text too"""
+    return not any(
+        mask and not kept for kept, mask in zip(_masked_words(sent, shown), _masked_words(sent, other), strict=True)
     )
-
-
-def _masks_nothing_new(sent: str, own: str, sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> bool:
-    """True when every word the guardrail masked in this copy it also masked in the text it returned"""
-    scanned: Final = sent_texts[_source_index(sent_texts, returned_texts)]
-    return not Counter(_masked_words(sent, own)) - Counter(_masked_words(scanned, returned_texts[0]))
 
 
 def _carried_texts(
@@ -1787,21 +1784,23 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                 )
                 return tuple(guardrailed_inputs.get("texts") or ())
 
+            async def hides_all(index: int, shown: str, other: str) -> bool:
+                return await asyncio.to_thread(_hides_all, sent_texts[index], shown, other)
+
             async def rescanned(text: str) -> str:
                 replies: Final = await scan((text,)) or (text,)
                 return replies[0] if len(replies) == 1 else ""
 
-            returned_texts: Final = await scan(sent_texts)
-
             async def confirmed(index: int, carried_text: str) -> str:
-                replies: Final = await scan((sent_texts[index],))
-                if len(replies) != 1:
-                    return "" if replies else carried_text
-                same: Final = await asyncio.to_thread(
-                    _masks_nothing_new, sent_texts[index], replies[0], sent_texts, returned_texts
-                )
-                return carried_text if same else replies[0]
+                """A copy in another form keeps what it carried unless its own scan hides more"""
+                own: Final = await scan((sent_texts[index],))
+                if len(own) != 1:
+                    return "" if own else carried_text
+                if await hides_all(index, carried_text, own[0]):
+                    return carried_text
+                return own[0] if await hides_all(index, own[0], carried_text) else ""
 
+            returned_texts: Final = await scan(sent_texts)
             carried, unscanned, reformed = await asyncio.to_thread(_carried_texts, response, sent_texts, returned_texts)
             applied: Final = tuple(
                 [
