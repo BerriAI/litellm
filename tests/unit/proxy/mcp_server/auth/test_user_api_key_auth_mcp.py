@@ -1334,7 +1334,7 @@ class TestMCPRequestHandler:
         )
         rows = [
             LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_tool_permissions={"server-a": tools})
-            for tools in (["add"], ["sub"])
+            for tools in (["add"], ["sub"], ["sub"], ["sub"])
         ]
         row_read = AsyncMock(side_effect=rows)
         manager = self._real_manager_with_toolsets({})
@@ -1343,7 +1343,8 @@ class TestMCPRequestHandler:
         @catalog_operation(lambda: manager)
         async def call_a_tool():
             with patch("litellm.proxy.proxy_server.prisma_client", MagicMock()):
-                return await MCPRequestHandler.get_allowed_tools_for_server("server-a", key)
+                servers = await MCPRequestHandler.get_allowed_mcp_servers(key)
+                return servers, await MCPRequestHandler.get_allowed_tools_for_server("server-a", key)
 
         async def session():
             await session_resumes.wait()
@@ -1362,7 +1363,8 @@ class TestMCPRequestHandler:
             session_resumes.set()
             first, second = await running
 
-        assert (first, second) == (["add"], ["sub"])
+        assert (first, second) == ((["server-a"], ["add"]), (["server-a"], ["sub"]))
+        assert row_read.await_count == 2, "each later operation reads the key row once"
 
     async def test_org_toolset_restricts_tools_on_granted_server(self):
         """An org's toolset must act as the org tool ceiling, unioned with the
