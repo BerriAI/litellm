@@ -4147,7 +4147,7 @@ async def _execute_mcp_server_tool_call(
             else None
         )
         if guardrail_auth is not None:
-            data = await add_litellm_data_to_request(
+            with_request_data: Final = await add_litellm_data_to_request(
                 data=body_data,
                 request=request,
                 # Bill a team-derived call to the team that granted it. A keyless admitted
@@ -4161,7 +4161,7 @@ async def _execute_mcp_server_tool_call(
                 user_api_key_dict=guardrail_auth,
                 proxy_config=proxy_config,
             )
-            data.update(_sent_session_param(raw_headers, chain_id))
+            data = {**with_request_data, **_sent_session_param(raw_headers, chain_id)}
         else:
             data = body_data
 

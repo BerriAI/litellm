@@ -176,7 +176,7 @@ def with_private_sent_session_id(litellm_params: Mapping[str, object]) -> Mappin
     cleaned: Final = {
         name: {key: value for key, value in metadata.items() if key != SENT_SESSION_ID_METADATA_KEY}
         for name in ("metadata", "litellm_metadata")
-        if isinstance(metadata := litellm_params.get(name), Mapping) and SENT_SESSION_ID_METADATA_KEY in metadata
+        if (metadata := as_str_mapping(litellm_params.get(name))) and SENT_SESSION_ID_METADATA_KEY in metadata
     }
     return {**litellm_params, **cleaned, SENT_SESSION_ID_PARAM_KEY: kept}
 
