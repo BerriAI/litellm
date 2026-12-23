@@ -318,13 +318,6 @@ async def test_call_with_valid_model_using_all_models(prisma_client):
         pytest.fail(f"An exception occurred - {str(e)}")
 
 
-def test_end_user_cache_write_unit_test():
-    """
-    assert end user object is being written to cache as expected
-    """
-    pass
-
-
 @pytest.mark.skip(reason="Requires reliable external DB connection (prisma).")
 def test_call_with_user_over_budget_stream(prisma_client):
     # 6. Make a call with a key over budget, expect to fail

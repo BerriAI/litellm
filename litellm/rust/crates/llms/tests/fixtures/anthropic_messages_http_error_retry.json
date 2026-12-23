@@ -176,6 +176,15 @@
           ]
         },
         {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "redacted_thinking",
+              "data": "opaque"
+            }
+          ]
+        },
+        {
           "role": "user",
           "content": "again"
         }
@@ -190,6 +199,18 @@
           "type": "enabled",
           "budget_tokens": 2048
         },
+        "retried": true,
+        "stripped": true
+      },
+      {
+        "name": "the_first_invalid_signature_on_the_final_retry_stays_targeted",
+        "status": 400,
+        "error_text": "messages.1.content.0: Invalid `signature` in `thinking` block",
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 2048
+        },
+        "final_retry": true,
         "retried": true,
         "stripped": true
       },
@@ -233,8 +254,8 @@
         "thinking": {
           "type": "adaptive"
         },
-        "retried": true,
-        "stripped": true
+        "retried": false,
+        "stripped": false
       },
       {
         "name": "caller_pinned_binding",
@@ -247,7 +268,7 @@
           }
         },
         "retried": false,
-        "stripped": true
+        "stripped": false
       },
       {
         "name": "caller_pinned_binding_other_signature_error",
@@ -295,7 +316,30 @@
         "retried": false,
         "stripped": false
       }
-    ]
+    ],
+    "fully_stripped_request": {
+      "model": "claude-sonnet-4-5",
+      "max_tokens": 4096,
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "hello"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "again"
+        }
+      ]
+    }
   },
   "leading_thinking_retry": {
     "request": {
@@ -1260,7 +1304,7 @@
         "retried": true
       },
       {
-        "name": "other_edits_drop_thinking",
+        "name": "other_edits_keep_thinking",
         "context_management": {
           "edits": [
             {
@@ -1268,18 +1312,18 @@
             }
           ]
         },
-        "keeps_thinking": false,
+        "keeps_thinking": true,
         "thinking_blocks": true,
         "retried": true
       },
       {
-        "name": "edits_not_a_list_drop_thinking",
+        "name": "edits_not_a_list_keep_thinking",
         "context_management": {
           "edits": {
             "type": "clear_thinking_20251015"
           }
         },
-        "keeps_thinking": false,
+        "keeps_thinking": true,
         "thinking_blocks": true,
         "retried": true
       },
@@ -1306,9 +1350,9 @@
             }
           ]
         },
-        "keeps_thinking": false,
+        "keeps_thinking": true,
         "thinking_blocks": false,
-        "retried": true
+        "retried": false
       }
     ]
   },
@@ -1663,7 +1707,7 @@
         },
         "drops_unsupported_params": true,
         "retried": true,
-        "stripped": true,
+        "stripped": false,
         "strict_dropped": true
       },
       {
@@ -1678,7 +1722,7 @@
         },
         "drops_unsupported_params": false,
         "retried": false,
-        "stripped": true,
+        "stripped": false,
         "strict_dropped": true
       }
     ]

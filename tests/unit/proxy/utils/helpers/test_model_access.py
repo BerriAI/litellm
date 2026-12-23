@@ -14,6 +14,7 @@ import litellm
 from litellm import ModelResponse, Router
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver
+from litellm.proxy.auth.model_checks import ModelListing
 from litellm.types.router import RouterModelGroupAliasItem
 from litellm.proxy.utils import (
     create_model_info_response,
@@ -309,8 +310,8 @@ async def test_get_available_models_for_user_happy_path_returns_complete_list(
         lambda **_k: ["claude-haiku"],
     )
     monkeypatch.setattr(
-        "litellm.proxy.auth.model_checks.get_complete_model_list",
-        lambda **_k: ["gpt-4o", "claude-haiku", "gemini"],
+        "litellm.proxy.auth.model_checks.get_complete_model_listing",
+        lambda **_k: ModelListing(("gpt-4o", "claude-haiku", "gemini")),
     )
     router = _router_with_models(["gpt-4o", "claude-haiku", "gemini"])
     user_api_key_dict = UserAPIKeyAuth(
@@ -350,8 +351,8 @@ async def test_get_available_models_for_user_with_none_router(monkeypatch):
         lambda **_k: [],
     )
     monkeypatch.setattr(
-        "litellm.proxy.auth.model_checks.get_complete_model_list",
-        lambda **_k: ["user-model"],
+        "litellm.proxy.auth.model_checks.get_complete_model_listing",
+        lambda **_k: ModelListing(("user-model",)),
     )
     user_api_key_dict = UserAPIKeyAuth(
         api_key="sk-test-key",
@@ -395,7 +396,7 @@ async def test_get_available_models_for_user_error_path_complete_list_raises(
     def _boom(**_kwargs):
         raise RuntimeError("downstream failure")
 
-    monkeypatch.setattr("litellm.proxy.auth.model_checks.get_complete_model_list", _boom)
+    monkeypatch.setattr("litellm.proxy.auth.model_checks.get_complete_model_listing", _boom)
     user_api_key_dict = UserAPIKeyAuth(
         api_key="sk-test-key",
         user_id="user-1",

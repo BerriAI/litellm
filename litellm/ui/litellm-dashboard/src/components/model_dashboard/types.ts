@@ -15,6 +15,7 @@ export interface ModelInfo {
   blocked?: boolean;
   team_public_model_name?: string;
   key?: string;
+  mode?: string | null;
   pricing_overrides?: string[];
 }
 
@@ -62,6 +63,7 @@ export interface ModelData {
   litellm_model_name: string;
   input_cost: string | null;
   output_cost: string | null;
+  input_cost_per_second?: number | null;
   output_cost_per_second?: number | null;
   output_cost_per_second_tiers?: PerSecondCostTier[];
   max_tokens?: number;
