@@ -19,6 +19,7 @@ from litellm.proxy.auth import core as auth_core
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.proxy.auth.auth_checks import (
     _check_agent_caller_model_access,
+    can_agent_call_model,
     can_customer_access_model,
     can_team_access_model,
 )
@@ -867,10 +868,11 @@ async def test_a_jwt_request_for_a_name_the_proxy_aliases_to_a_latest_name_is_au
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("requested", ["my-chain", ["my-chain"]], ids=["one model", "model list"])
 @pytest.mark.parametrize("caller_team_id", [None, "team-2"], ids=["teamless user", "another team"])
 @pytest.mark.parametrize(("caller_models", "authorized"), [((VERSIONED,), False), ((ALIAS,), True)])
 async def test_an_agent_callers_access_is_checked_on_the_model_the_agent_keys_team_serves_an_alias_with(
-    caller_team_id: str | None, caller_models: tuple[str, ...], authorized: bool
+    requested: str | list[str], caller_team_id: str | None, caller_models: tuple[str, ...], authorized: bool
 ) -> None:
     agent_key: Final = UserAPIKeyAuth(
         token="agent-token", agent_id="agent-1", team_id="team-1", aliases={"my-chain": ALIAS}
@@ -894,7 +896,7 @@ async def test_an_agent_callers_access_is_checked_on_the_model_the_agent_keys_te
         return caller_user
 
     check: Final = _check_agent_caller_model_access(
-        model="my-chain",
+        model=requested,
         valid_token=agent_key,
         llm_router=litellm.Router(model_list=[OURS, _team_model("team-1", ALIAS)]),
         prisma_client=None,
@@ -902,6 +904,35 @@ async def test_an_agent_callers_access_is_checked_on_the_model_the_agent_keys_te
         proxy_logging_obj=MagicMock(),
         load_team=load_team,
         load_user=load_user,
+    )
+    if authorized:
+        await check
+        return
+    with pytest.raises(ProxyException):
+        await check
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("models", "authorized"), [((VERSIONED,), False), (("ours",), True)], ids=["versioned", "ours"])
+async def test_an_agent_request_for_a_model_list_checks_each_team_alias_on_the_model_it_is_served_by(
+    models: tuple[str, ...], authorized: bool
+) -> None:
+    key: Final = UserAPIKeyAuth(
+        token="t", team_id="team-1", team_model_aliases={"my-chain": ALIAS}, aliases={ALIAS: "ours"}, agent_id="agent-1"
+    ).model_copy(
+        update={
+            "managed_agent_policy": AgentResponse(
+                agent_id="agent-1", agent_name="agent", agent_card_params={}, object_permission={"models": list(models)}
+            )
+        }
+    )
+    check: Final = can_agent_call_model(
+        model=["my-chain"],
+        valid_token=key,
+        llm_router=litellm.Router(model_list=[OURS]),
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
     )
     if authorized:
         await check
