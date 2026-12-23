@@ -1942,6 +1942,11 @@ def bedrock_converse_accepts_redacted_thinking(model: str, base_model: str | Non
     return _is_claude(_converse_target_model(model, base_model))
 
 
+def bedrock_converse_reads_tool_result_status(model: str, base_model: str | None) -> bool:
+    target: Final = _converse_target_model(model, base_model)
+    return _is_claude(target) or _is_nova(target)
+
+
 def bedrock_converse_rejects_signed_thinking(model: str, base_model: str | None) -> bool:
     if base_model is None and "." not in get_bedrock_base_model(model):
         return False

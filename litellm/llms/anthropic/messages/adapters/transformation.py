@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.core_helpers import (
     normalize_drop_params,
     require_attributes,
 )
+from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
@@ -51,11 +52,14 @@ from litellm.llms.anthropic.messages.utils import (
     unset_reasoning_effort,
 )
 from litellm.llms.bedrock.common_utils import (
+    BedrockModelInfo,
     bedrock_capability_model,
+    bedrock_converse_reads_tool_result_status,
     get_bedrock_base_model,
     is_bedrock_application_inference_profile_arn,
     strip_bedrock_routing_prefix,
 )
+from litellm.llms.opencode.common_utils import go_endpoint
 from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_ai_model_route
 from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
 from litellm.responses.utils import auto_reasoning_summary
@@ -432,6 +436,20 @@ def _chat_tool_param(
     return tool_param
 
 
+def _completion_caller_tool_errors(route_params: Mapping[str, object]) -> ToolErrorCarry:
+    model: Final = route_params.get("model")
+    named_provider: Final = route_params.get("custom_llm_provider")
+    api_base: Final = route_params.get("api_base")
+    if uses_fallbacks(route_params) or not isinstance(model, str):
+        return "text"
+    provider: Final = named_provider if isinstance(named_provider, str) else _inferred_provider(model)
+    return (
+        "flag"
+        if _reads_tool_error_flag(model, provider, None, api_base if isinstance(api_base, str) else None)
+        else "text"
+    )
+
+
 class AnthropicAdapter:
     def __init__(self) -> None:
         pass
@@ -454,6 +472,7 @@ class AnthropicAdapter:
         result, _ = self.translate_completion_input_params_with_tool_mapping(
             kwargs,
             drop_params=litellm.drop_params is True or normalize_drop_params(kwargs.get("drop_params")) is True,
+            tool_errors=_completion_caller_tool_errors(route_params),
         )
         if result is None:
             return None
@@ -628,8 +647,20 @@ def _reads_tool_error_flag(
                 )
                 is VertexAIModelRoute.GEMINI
             )
+        case "opencode_go":
+            return model is not None and go_endpoint(model) == "/v1beta/models"
+        case "bedrock":
+            return model is not None and _bedrock_converse_reads_tool_result_status(
+                local_model_name(model, custom_llm_provider)
+            )
         case _:
             return False
+
+
+def _bedrock_converse_reads_tool_result_status(model: str) -> bool:
+    return BedrockModelInfo.get_bedrock_route(model) == "converse" and bedrock_converse_reads_tool_result_status(
+        model, None
+    )
 
 
 def _tool_error_content(content: ToolResultContent) -> ToolResultContent:
@@ -644,10 +675,13 @@ class LiteLLMAnthropicMessagesAdapter:
         *,
         keep_cache_control: bool = False,
         tool_errors: ToolErrorCarry = "for_target",
+        keep_tool_errors: bool | None = None,
         only_claude_code_billing_fields: bool = False,
     ) -> None:
         self.keep_cache_control: Final = keep_cache_control
-        self.tool_errors: Final = tool_errors
+        self.tool_errors: Final[ToolErrorCarry] = (
+            tool_errors if keep_tool_errors is None else ("flag" if keep_tool_errors else "drop")
+        )
         self.only_claude_code_billing_fields: Final = only_claude_code_billing_fields
 
     ### FOR [BETA] `/v1/messages` endpoint support

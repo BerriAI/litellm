@@ -7839,9 +7839,14 @@ def _translated_tool_messages(
             "release-notes-tuned", "vertex_ai", None, {"base_model": "gemini-3.8-flash"}, id="vertex_gemini_base_model"
         ),
         pytest.param("gemini/gemini-3.8-flash", "gemini", None, None, id="ai_studio"),
+        pytest.param("opencode_go/gemini-4-argon", "opencode_go", None, None, id="opencode_go_gemini"),
+        pytest.param("us.amazon.nova-2-lite-v1:0", "bedrock", None, None, id="bedrock_converse_nova"),
+        pytest.param(
+            "bedrock/converse/us.anthropic.claude-haiku-5-5", "bedrock", None, None, id="bedrock_converse_claude"
+        ),
     ],
 )
-def test_a_gemini_target_gets_the_failure_flag_for_its_function_response(
+def test_a_target_with_a_failure_field_gets_the_failure_flag(
     model: str, custom_llm_provider: str, api_base: str | None, deployment_model_info: Mapping[str, object] | None
 ) -> None:
     assert _translated_tool_messages(model, custom_llm_provider, api_base, deployment_model_info) == [
@@ -7855,7 +7860,14 @@ def test_a_gemini_target_gets_the_failure_flag_for_its_function_response(
         pytest.param("meta/llama-4-maverick-17b-128e-instruct-maas", "vertex_ai", id="vertex_partner"),
         pytest.param("chat-bison", "vertex_ai", id="vertex_legacy_palm"),
         pytest.param("openai/gpt-oss-120b", "groq", id="groq"),
-        pytest.param("amazon.nova-pro-v1:0", "bedrock", id="bedrock_converse"),
+        pytest.param("us.meta.llama4-maverick-17b-instruct-v1:0", "bedrock", id="bedrock_converse_llama"),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/deploy",
+            "bedrock",
+            id="bedrock_application_inference_profile",
+        ),
+        pytest.param("bedrock/invoke/us.amazon.nova-2-lite-v1:0", "bedrock", id="bedrock_invoke_nova"),
+        pytest.param("opencode_go/glm-5.3", "opencode_go", id="opencode_go_chat"),
     ],
 )
 def test_a_target_without_a_failure_field_gets_the_failure_in_the_text(model: str, custom_llm_provider: str) -> None:
@@ -7896,6 +7908,34 @@ def test_the_adapter_called_directly_keeps_the_failure_for_its_target(
     assert [message for message in request["messages"] if message["role"] == "tool"] == [tool_message]
 
 
+@pytest.mark.parametrize(
+    ("keep_tool_errors", "tool_message"),
+    [
+        pytest.param(
+            True,
+            {"role": "tool", "tool_call_id": "toolu_deploy", "content": _FAILED_DEPLOY, "is_error": True},
+            id="kept",
+        ),
+        pytest.param(
+            False,
+            {"role": "tool", "tool_call_id": "toolu_deploy", "content": _FAILED_DEPLOY},
+            id="dropped",
+        ),
+    ],
+)
+def test_the_adapter_still_takes_keep_tool_errors(keep_tool_errors: bool, tool_message: Mapping[str, object]) -> None:
+    request, _ = LiteLLMAnthropicMessagesAdapter(keep_tool_errors=keep_tool_errors).translate_anthropic_to_openai(
+        AnthropicMessagesRequest(
+            model="openai/gpt-oss-120b",
+            max_tokens=64,
+            messages=_deploy_turns({"content": _FAILED_DEPLOY, "is_error": True}),  # pyright: ignore[reportArgumentType]  # plain dict turns are the wire shape
+        ),
+        custom_llm_provider="groq",
+    )
+
+    assert [message for message in request["messages"] if message["role"] == "tool"] == [tool_message]
+
+
 _GROQ_URL: Final = r"https://api\.groq\.com/openai/v1/chat/completions"
 _GEMINI_OVERLOADED: Final = {"error": {"code": 503, "message": "overloaded", "status": "UNAVAILABLE"}}
 
@@ -7922,3 +7962,42 @@ async def test_a_failed_tool_result_reaches_a_fallback_without_a_failure_field_m
     assert _sent_tool_messages(groq) == [
         {"role": "tool", "tool_call_id": "toolu_deploy", "content": f"[tool error] {_FAILED_DEPLOY}"}
     ]
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "tool_message"),
+    [
+        pytest.param(
+            {"model": "gemini/gemini-3.8-flash"},
+            {"role": "tool", "tool_call_id": "toolu_deploy", "content": _FAILED_DEPLOY, "is_error": True},
+            id="provider_in_model",
+        ),
+        pytest.param(
+            {"model": "gemini-3.8-flash", "custom_llm_provider": "gemini"},
+            {"role": "tool", "tool_call_id": "toolu_deploy", "content": _FAILED_DEPLOY, "is_error": True},
+            id="provider_named",
+        ),
+        pytest.param(
+            {"model": "gemini/gemini-3.8-flash", "fallbacks": ["groq/openai/gpt-oss-120b"]},
+            {"role": "tool", "tool_call_id": "toolu_deploy", "content": f"[tool error] {_FAILED_DEPLOY}"},
+            id="with_fallbacks",
+        ),
+        pytest.param(
+            {"model": "groq/openai/gpt-oss-120b"},
+            {"role": "tool", "tool_call_id": "toolu_deploy", "content": f"[tool error] {_FAILED_DEPLOY}"},
+            id="chat_target",
+        ),
+    ],
+)
+def test_adapter_completion_keeps_the_failure_for_its_target(
+    request_fields: Mapping[str, object], tool_message: Mapping[str, object]
+) -> None:
+    request: Final = AnthropicAdapter().translate_completion_input_params(
+        {
+            **request_fields,
+            "max_tokens": 64,
+            "messages": _deploy_turns({"content": _FAILED_DEPLOY, "is_error": True}),
+        }
+    )
+
+    assert [message for message in (request or {}).get("messages", []) if message["role"] == "tool"] == [tool_message]
