@@ -2725,8 +2725,10 @@ def test_v2_model_info_enriches_the_returned_page_unless_the_sort_reads_enriched
 
     monkeypatch.setattr(proxy_server, "_enrich_model_info_with_litellm_data", enrich)
     with auth_as():
-        payload = client.get("/v2/model/info", params=params).json()
-    assert [row.get("enriched") for row in payload["data"]] == [True], payload
+        payload: Final[Mapping[str, list[dict[str, object]] | int]] = client.get("/v2/model/info", params=params).json()
+    rows: Final = payload["data"]
+    assert isinstance(rows, list)
+    assert [row.get("enriched") for row in rows] == [True], payload
     assert payload["total_count"] == 3
     assert seen == enriched_ids, "cost-map enrichment must run for the returned page only, not every deployment"
 
@@ -2740,11 +2742,15 @@ def test_v2_model_info_debug_log_omits_credentials_of_rows_outside_the_page(
     header_value: Final = "-".join(["opaque", "upstream", "token"])
     proxy_server.llm_model_list[0]["litellm_params"]["extra_headers"] = {"X-Auth-Token": header_value}
     logged: Final[list[str]] = []
-    monkeypatch.setattr(
-        proxy_server.verbose_proxy_logger, "debug", lambda msg, *args, **kw: logged.append(str(msg) % args)
-    )
+
+    def record(msg: str, *args: object, **kw: object) -> None:
+        logged.append(msg % args)
+
+    monkeypatch.setattr(proxy_server.verbose_proxy_logger, "debug", record)
     with auth_as():
-        payload = client.get("/v2/model/info", params={"page": 2, "size": 1}).json()
+        payload: Final[dict[str, list[dict[str, dict[str, str]]]]] = client.get(
+            "/v2/model/info", params={"page": 2, "size": 1}
+        ).json()
     assert [row["model_info"]["id"] for row in payload["data"]] == ["sales-wildcard"], payload
     assert header_value not in "\n".join(logged), "rows left unmasked for a later page must not reach the debug log"
 
