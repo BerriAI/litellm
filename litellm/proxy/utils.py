@@ -417,6 +417,7 @@ from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams
 from litellm.utils import (
     add_configured_callback_to_specific_event,
     get_base_model_from_metadata,
+    looks_up_model_info_at_runtime,
     without_huggingface_tokenizer_downloads,
 )
 
@@ -2008,7 +2009,7 @@ def _pricing_candidates(
 def _candidate_pricing_provider(
     pricing_model: str, base_model: str | None, custom_llm_provider: str | None
 ) -> str | None:
-    if pricing_model != base_model:
+    if pricing_model != base_model or looks_up_model_info_at_runtime(pricing_model, None):
         return custom_llm_provider
     return base_model_pricing_provider(pricing_model, custom_llm_provider) or custom_llm_provider
 

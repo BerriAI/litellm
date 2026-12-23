@@ -3831,6 +3831,24 @@ def test_a_failed_chat_keeps_the_deployment_providers_rate_for_a_base_model_both
     assert cost == pytest.approx(1_000 * 0.25)
 
 
+@pytest.mark.parametrize("call_type", ["acompletion", "arerank"])
+def test_a_failure_on_a_base_model_whose_provider_serves_model_info_sends_that_server_no_request(
+    monkeypatch: pytest.MonkeyPatch, call_type: str
+) -> None:
+    import respx
+
+    monkeypatch.setenv("LEMONADE_API_BASE", "http://lemonade.invalid/api/v1")
+    base_model: Final = f"lemonade/failure-pricing-probe-{call_type}"
+
+    with respx.mock(assert_all_called=False) as lemonade:
+        model_info_lookup: Final = lemonade.route(url__startswith="http://lemonade.invalid/").respond(
+            200, json={"id": base_model.removeprefix("lemonade/"), "max_input_tokens": 8_192}
+        )
+        _azure_ai_alias_failure_input_cost(monkeypatch, call_type, base_model, 36, "azure-ai-alias")
+
+    assert not model_info_lookup.called
+
+
 @pytest.mark.parametrize(
     "deployment_model, base_model, logged_model",
     [
