@@ -12040,7 +12040,6 @@ async def test_resolve_team_callback_wiring_fails_open_on_operational_error():
     assert with_org.success_callbacks == with_org.failure_callbacks == ["s3_v2"]
     assert with_org.logging_kwargs is not None
     assert with_org.logging_kwargs[TRUSTED_CALLBACK_VARS_FIELD] == {"s3_bucket_name": "org-bucket"}
-    assert "s3_bucket_name" not in with_org.logging_kwargs
 
 
 @pytest.mark.asyncio

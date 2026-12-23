@@ -3,6 +3,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from typing import Final
 from urllib.parse import parse_qs
 
@@ -17,8 +18,9 @@ UPSTREAM_FAILURE: Final = "upstream-failure"
 UPSTREAM_ABORT: Final = "upstream-abort"
 UNREACHABLE_BUCKET: Final = "unreachable-bucket"
 ORG_ROLE: Final = "arn:aws:iam::123456789012:role/org-logs"
+SHORT_LIVED_ROLE: Final = "arn:aws:iam::123456789012:role/short-lived"
 DENIED_ROLE: Final = "arn:aws:iam::123456789012:role/denied"
-ASSUMED_KEY_ID: Final = "ASIAORGLOGSEXAMPLE"
+ASSUMED_KEY_PREFIX: Final = "EXAMPLE-ASSUMED-"
 DESTINATION_CACHE_SECONDS: Final = 3
 
 
@@ -67,7 +69,7 @@ class BucketSink:
 
 @dataclass(slots=True)
 class RoleSts:
-    """Assumes every role except ``DENIED_ROLE`` and keeps each request's form."""
+    """Assumes every role except ``DENIED_ROLE`` with new keys each time, and keeps each request's form."""
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     forms: list[Mapping[str, list[str]]] = field(default_factory=list)  # mutable-ok: appended under lock
@@ -76,17 +78,20 @@ class RoleSts:
         form: Final = parse_qs(request.body.decode())
         with self.lock:
             self.forms.append(form)
+            key_id: Final = f"{ASSUMED_KEY_PREFIX}{len(self.forms)}"
         if form["RoleArn"] == [DENIED_ROLE]:
             return Reply(
                 status=403,
                 body=b"<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>",
                 content_type="text/xml",
             )
+        lifetime: Final = timedelta(seconds=2) if form["RoleArn"] == [SHORT_LIVED_ROLE] else timedelta(hours=1)
+        expiration: Final = (datetime.now(timezone.utc) + lifetime).strftime("%Y-%m-%dT%H:%M:%SZ")
         return Reply(
             body=(
                 '<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials>'
-                f"<AccessKeyId>{ASSUMED_KEY_ID}</AccessKeyId><SecretAccessKey>assumed</SecretAccessKey>"
-                "<SessionToken>assumed</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials>"
+                f"<AccessKeyId>{key_id}</AccessKeyId><SecretAccessKey>assumed</SecretAccessKey>"
+                f"<SessionToken>assumed</SessionToken><Expiration>{expiration}</Expiration></Credentials>"
                 f"<AssumedRoleUser><Arn>{ORG_ROLE}</Arn><AssumedRoleId>AROA:org</AssumedRoleId></AssumedRoleUser>"
                 "</AssumeRoleResult></AssumeRoleResponse>"
             ).encode(),
@@ -220,8 +225,25 @@ def test_an_organizations_role_is_assumed_to_write_its_logs(rig: Rig) -> None:
         org: Final = scenario.organization(models=[model], metadata={"logging": [entry]})
         assert _chat(rig, model, scenario.key(organization_id=org, models=[model]), marker)[0] == 200
         log: Final = rig.lands_only_in("org-role-bucket", marker)
-        assert f"Credential={ASSUMED_KEY_ID}/" in log.authorization, log.authorization
+        assert f"Credential={ASSUMED_KEY_PREFIX}" in log.authorization, log.authorization
         assert rig.sts.sessions_of(ORG_ROLE)[0] == "org-session"
+
+
+def test_an_organizations_role_credentials_are_renewed(rig: Rig) -> None:
+    entry: Final = _s3_entry("org-role-bucket", s3_aws_role_name=SHORT_LIVED_ROLE)
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.provider_url + "/v1", api_key="synthetic-provider-key")
+        org: Final = scenario.organization(models=[model], metadata={"logging": [entry]})
+        key: Final = scenario.key(organization_id=org, models=[model])
+
+        def signing_key_of_a_new_log() -> str:
+            marker: Final = _marker()
+            assert _chat(rig, model, key, marker)[0] == 200
+            authorization: Final = rig.lands_only_in("org-role-bucket", marker).authorization
+            return authorization.split("Credential=", 1)[1].split("/", 1)[0]
+
+        first: Final = signing_key_of_a_new_log()
+        _ = eventually(signing_key_of_a_new_log, lambda key_id: key_id != first, seconds=60)
 
 
 @pytest.mark.parametrize("unreachable", ("bucket", "role"))
@@ -374,6 +396,29 @@ def test_an_organization_entry_is_checked_when_it_is_saved(rig: Rig) -> None:
             assert [response.status_code for response in statuses] == [400, 400, 422], (logging, statuses)
         stored: Final = object_value(rig.proxy.get("/organization/info", {"organization_id": org})["metadata"])
         assert stored["logging"] == [entry], stored
+
+
+def test_an_organizations_own_data_under_logging_stays_saveable_and_is_not_a_destination(rig: Rig) -> None:
+    marker: Final = _marker()
+    own: Final[dict[str, JsonValue]] = {"level": "debug", "owner": "platform"}
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.provider_url + "/v1", api_key="synthetic-provider-key")
+        org: Final = scenario.organization(models=[model])
+        write_rows(
+            'UPDATE "LiteLLM_OrganizationTable" SET metadata = %s::jsonb WHERE organization_id = %s',
+            (json.dumps({"cost_center": "cc-0", "logging": own}), org),
+            database_url=rig.proxy.database_url,
+        )
+        for cost_center, path, body in (
+            ("cc-1", "/organization/update", {"organization_id": org}),
+            ("cc-2", f"/v2/organization/{org}", {}),
+        ):
+            metadata: Final = {"cost_center": cost_center, "logging": own}
+            response: Final = rig.proxy.request("PATCH", path, {**body, "metadata": metadata})
+            assert response.status_code == 200, response.text
+            assert rig.proxy.get("/organization/info", {"organization_id": org})["metadata"] == metadata
+        assert _chat(rig, model, scenario.key(organization_id=org, models=[model]), marker)[0] == 200
+        _ = rig.lands_only_in(BUCKET, marker)
 
 
 def test_an_org_admin_cannot_set_the_destination_of_their_organization(rig: Rig) -> None:
