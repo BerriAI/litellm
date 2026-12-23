@@ -841,6 +841,49 @@ def test_stored_custom_tool_call_without_input_is_replayed_with_its_content_wrap
     assert replayed == {"apply_patch": {"content": ""}, "list_files": {}}
 
 
+@pytest.mark.parametrize(
+    ("tool_calls", "replays_thinking"),
+    [
+        pytest.param(None, False, id="text_answer"),
+        pytest.param(
+            [{"id": "toolu_1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}],
+            True,
+            id="client_tool_call",
+        ),
+    ],
+)
+def test_stored_multi_block_answer_replays_thinking_only_where_it_can_be_placed(
+    tool_calls: list[dict[str, object]] | None, replays_thinking: bool
+) -> None:
+    blocks: Final = [{"type": "thinking", "thinking": "", "signature": f"sig-part-{part}"} for part in range(2)]
+    history: Final = []
+
+    ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={
+            "response": {
+                "id": "chatcmpl-stored",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls" if tool_calls else "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Part 1: no. Part 2: 97 x 103.",
+                            "thinking_blocks": blocks,
+                            "tool_calls": tool_calls,
+                        },
+                    }
+                ],
+            }
+        },
+        proxy_server_request_dict={"input": "Answer in two parts"},
+        chat_completion_message_history=history,
+    )
+
+    assert history[-1].content == "Part 1: no. Part 2: 97 x 103."
+    assert (history[-1].thinking_blocks or []) == (blocks if replays_thinking else [])
+
+
 @pytest.mark.asyncio
 async def test_message_history_normalizes_redacted_tool_call_arguments():
     """Sessions stored with turn_off_message_logging hold the bare sentinel

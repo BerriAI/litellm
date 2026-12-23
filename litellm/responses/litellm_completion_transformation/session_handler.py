@@ -95,6 +95,18 @@ def _normalize_redacted_function_arguments(tool_call: object, custom_tool_names:
     carrier.arguments = _replayable_arguments(carrier.arguments, attribute_or_none(function, "name"), custom_tool_names)
 
 
+def _without_unplaceable_thinking(message: Message) -> Message:
+    """
+    A stored answer with plain text, no tool calls, and more than one signed
+    thinking block replays without them, since its text parts were joined and
+    Claude rejects a block put back after text it was not written after.
+    """
+    thinking_blocks: Final = getattr(message, "thinking_blocks", None) or ()
+    if getattr(message, "tool_calls", None) or not isinstance(message.content, str) or len(thinking_blocks) < 2:
+        return message
+    return message.model_copy(update={"thinking_blocks": None})
+
+
 def _normalize_redacted_tool_call_arguments(message: Message, custom_tool_names: frozenset[str] = frozenset()) -> None:
     """Redaction stores the bare sentinel in tool-call arguments, and a call without arguments is stored with an
     empty string. Neither is JSON, so normalize replayed history to "{}" for providers that parse it, or to an empty
@@ -1027,7 +1039,7 @@ class ResponsesSessionHandler:
         )
         for message in chat_completion_messages:
             _normalize_redacted_tool_call_arguments(message, custom_tool_names)
-        return chat_completion_messages
+        return tuple(map(_without_unplaceable_thinking, chat_completion_messages))
 
     @staticmethod
     async def get_proxy_server_request_from_spend_log(
