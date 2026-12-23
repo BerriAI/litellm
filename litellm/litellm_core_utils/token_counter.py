@@ -1617,28 +1617,40 @@ _MemoEntry: TypeAlias = tuple[object, int]
 
 
 class TokenCountMemo:
-    """Least recently used token counts of long texts, so a conversation resent with one more turn only tokenizes
+    """Least recently used token counts of texts, so a conversation resent with one more turn only tokenizes
     the new turn. Entries are keyed by the tokenizer's id and the text's length and hash, never the text itself, and
-    hold their tokenizer so that id cannot be reused by another one while the entry lives."""
+    hold their tokenizer so that id cannot be reused by another one while the entry lives.
+
+    A hit never waits: it reads without the lock and skips its recency update when the lock is taken, because every
+    wait and every tokenizer call hands the GIL to another counting thread, and offloaded counts of many short
+    messages then cost several times their serial time."""
 
     __slots__ = ("_counts", "_lock", "_max_entries", "_min_chars")
 
-    def __init__(self, max_entries: int = 16_384, min_chars: int = 1024) -> None:
+    def __init__(self, max_entries: int = 65_536, min_chars: int = 1) -> None:
         self._counts: Final[OrderedDict[_MemoKey, _MemoEntry]] = OrderedDict()  # mutable-ok: an LRU evicts in place
         self._lock: Final = threading.Lock()
         self._max_entries: Final = max_entries
         self._min_chars: Final = min_chars
+
+    def _touch(self, key: _MemoKey) -> None:
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if key in self._counts:
+                self._counts.move_to_end(key)
+        finally:
+            self._lock.release()
 
     def wrap(self, tokenizer: object, count: TokenCounterFunction) -> TokenCounterFunction:
         def count_tokens(text: str) -> int:
             if len(text) < self._min_chars:
                 return count(text)
             key: Final = (id(tokenizer), len(text), hash(text))
-            with self._lock:
-                cached: Final = self._counts.get(key)
-                if cached is not None:
-                    self._counts.move_to_end(key)
-                    return cached[1]
+            cached: Final = self._counts.get(key)
+            if cached is not None:
+                self._touch(key)
+                return cached[1]
             counted: Final = count(text)
             with self._lock:
                 self._counts[key] = (tokenizer, counted)

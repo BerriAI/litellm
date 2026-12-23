@@ -5072,6 +5072,15 @@ def test_token_count_memo_counts_a_repeated_long_text_once():
     assert counter.calls == 1
 
 
+def test_token_count_memo_counts_a_repeated_short_text_once():
+    counter: Final = _CallCountingCounter()
+    count: Final = TokenCountMemo().wrap(object(), counter)
+    short_turn: Final = "user"
+
+    assert count(short_turn) == count(short_turn) == len(short_turn) // 4
+    assert counter.calls == 1
+
+
 def test_token_count_memo_counts_text_below_the_threshold_every_time():
     counter: Final = _CallCountingCounter()
     count: Final = TokenCountMemo(min_chars=1024).wrap(object(), counter)
