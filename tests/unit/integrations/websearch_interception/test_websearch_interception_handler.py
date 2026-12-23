@@ -410,7 +410,7 @@ async def test_execute_search_inherits_parent_request_session_and_trace(
     )
 
 
-TRACE_HEADER_METADATA = {
+TRACE_HEADER_METADATA: Final = {
     "user_api_key_auth": UserAPIKeyAuth(api_key="sk"),
     "session_id": "trace-abc",
     "headers": {"x-litellm-trace-id": "trace-abc"},
