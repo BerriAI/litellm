@@ -162,9 +162,9 @@ def get_sent_session_id(litellm_params: Mapping[str, object]) -> str | None:
         if continues_response and (metadata := as_str_mapping(litellm_params.get(key))) is not None
     }
     own_params: Final = {**litellm_params, **own_metadata}
-    return get_caller_session_id(own_params) or next(
-        filter(None, (_header(metadata, "x-litellm-session-id") for metadata in _metadata_values(own_params))), None
-    )
+    header_sessions: Final = (_header(metadata, "x-litellm-session-id") for metadata in _metadata_values(own_params))
+    body: Final = _get_value(litellm_params.get("proxy_server_request"), "body") if continues_response else None
+    return get_caller_session_id(own_params) or next(filter(None, header_sessions), None) or get_caller_session_id(body)
 
 
 ANTHROPIC_MESSAGES_PROTOCOL_HEADERS: Final = frozenset({"anthropic-beta", "anthropic-version"})

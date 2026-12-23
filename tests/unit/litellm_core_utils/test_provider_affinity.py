@@ -56,9 +56,13 @@ def test_a_sub_call_does_not_take_its_parents_trace_header_for_a_session(
         ({}, None),
         ({"litellm_session_id": "trace"}, None),
         ({"litellm_session_id": "own-session"}, "own-session"),
+        (
+            {"litellm_session_id": "trace", "proxy_server_request": {"body": {"metadata": {"session_id": "in-body"}}}},
+            "in-body",
+        ),
     ],
 )
-def test_a_continued_response_does_not_send_its_first_turns_session(own: dict[str, str], expected: str | None) -> None:
+def test_a_continued_response_does_not_send_its_first_turns_session(own: dict[str, object], expected: str | None) -> None:
     turn: Final = {
         **own,
         "litellm_metadata": {
