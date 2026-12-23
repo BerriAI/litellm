@@ -56,7 +56,7 @@ from litellm.llms.bedrock.common_utils import (
 from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
 from litellm.responses.utils import auto_reasoning_summary
 
-PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND: Final = frozenset({"litellm_proxy"})
+PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND: Final = frozenset({"litellm_proxy", "custom_openai"})
 PROVIDERS_SERVED_BY_THE_MISTRAL_CHAT_CONFIG: Final = frozenset({"mistral", "codestral"})
 _COMPACTION_BLOCK: Final = TypeAdapter(dict[str, JsonValue])
 

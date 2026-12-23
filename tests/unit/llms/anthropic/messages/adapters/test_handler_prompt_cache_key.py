@@ -64,6 +64,12 @@ def test_prepare_completion_kwargs_skips_prompt_cache_key_for_chained_litellm_pr
     assert "prompt_cache_key" not in completion_kwargs
 
 
+def test_prepare_completion_kwargs_skips_prompt_cache_key_for_custom_openai_endpoint():
+    completion_kwargs = _prepare("custom_openai/openai/gpt-oss-120b", {"custom_llm_provider": "custom_openai"})
+    assert completion_kwargs["user"] == CLAUDE_CODE_USER_ID
+    assert "prompt_cache_key" not in completion_kwargs
+
+
 def test_prepare_completion_kwargs_keeps_prompt_cache_key_through_responses_reroute():
     completion_kwargs = _prepare(
         "openai/gpt-5.6-luna",

@@ -52,11 +52,13 @@ class TestGroqRejectedOpenAIParams:
                 model="openai/gpt-oss-120b", custom_llm_provider="groq", drop_params=False, **{param: value}
             )
 
-    def test_store_which_groq_accepts_is_still_sent(self):
+    # Groq answers 200 for these values (checked 2026-12-23), though it refuses logprobs=true and a non-empty logit_bias
+    @pytest.mark.parametrize("param, value", [("store", False), ("logprobs", False), ("logit_bias", {})])
+    def test_values_groq_accepts_are_still_sent(self, param: str, value: object):
         optional_params = get_optional_params(
-            model="openai/gpt-oss-120b", custom_llm_provider="groq", store=False, drop_params=True
+            model="openai/gpt-oss-120b", custom_llm_provider="groq", drop_params=True, **{param: value}
         )
-        assert optional_params["store"] is False
+        assert optional_params[param] == value
 
 
 class TestGroqWebSearchOptions:

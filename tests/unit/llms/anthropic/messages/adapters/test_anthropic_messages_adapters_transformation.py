@@ -1654,6 +1654,17 @@ def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_chained_litell
     assert "prompt_cache_key" not in openai_request
 
 
+def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_custom_openai_endpoint():
+    assert "prompt_cache_key" in litellm.get_supported_openai_params(
+        model="openai/gpt-oss-120b", custom_llm_provider="custom_openai"
+    )
+    openai_request = _translate_with_metadata(
+        "custom_openai/openai/gpt-oss-120b", {"user_id": CLAUDE_CODE_USER_ID}, "custom_openai"
+    )
+    assert openai_request["user"] == CLAUDE_CODE_USER_ID
+    assert "prompt_cache_key" not in openai_request
+
+
 def test_translate_anthropic_to_openai_skips_prompt_cache_key_without_provider():
     openai_request = _translate_with_metadata("openai/gpt-5.6-luna", {"user_id": CLAUDE_CODE_USER_ID}, None)
     assert openai_request["user"] == CLAUDE_CODE_USER_ID
