@@ -8,12 +8,12 @@
 use std::num::NonZeroU64;
 
 use crate::metered::{self, Billed, Charge};
-use crate::money::UnitPrice;
-use crate::price::{Feature, InputUnit, Meter, Prices};
+use crate::money::{UnitPrice, Usd};
+use crate::price::{Feature, InputUnit, Meter, Price, Prices, When};
 use crate::priced::Quantity;
-use crate::query::{Candidate, Header, Kind};
-use crate::receipt::PriceOutcome;
-use crate::row::{Provenance, RowSource};
+use crate::query::{Candidate, Header, Kind, Provider};
+use crate::receipt::{PriceOutcome, Unpriced};
+use crate::row::{LoweredRow, Provenance, RowSource};
 
 const QUERY: Meter = Meter::Input(InputUnit::Query { over_results: None });
 const ADDITIONAL_RESULT: Meter = Meter::Feature(Feature::AdditionalResult);
@@ -39,6 +39,9 @@ pub struct SearchQuery {
     /// The mode the request asked for, or the depth Tavily picked when the request named none
     #[cfg_attr(feature = "serde", serde(default))]
     pub mode: Option<Box<str>>,
+    /// `PARALLEL_AI_ADDITIONAL_RESULT_COST`, which Parallel AI bills each additional result at
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub additional_result_default: Option<UnitPrice>,
 }
 
 /// `_pricing_model`: the generic `<provider>/search` name becomes `<provider>/search-<mode>` when that row exists,
@@ -78,7 +81,43 @@ fn mode_candidate<S: RowSource>(
     (!generic_registered || mode_registered).then_some(moded)
 }
 
+/// `parallel_ai_search_cost`: the row is picked by mode alone, whatever model the call names, and `queries` and
+/// `additional_results` are the `sku_search` and `sku_search_additional_results` counts when the response had usage
+fn parallel_ai<S: RowSource>(source: &S, query: &SearchQuery) -> PriceOutcome {
+    let model = match query.mode.as_deref() {
+        Some("fast") => "parallel_ai/search-fast",
+        Some("turbo") => "parallel_ai/search-turbo",
+        _ => "parallel_ai/search",
+    };
+    let candidate = Candidate {
+        model: model.into(),
+        provider: Provider::Other("parallel_ai".into()),
+    };
+    let Some(row) = source.resolve(&candidate).and_then(|at| source.row(&at)) else {
+        return Unpriced::NotPorted(Kind::Search).into();
+    };
+    let rate = |price: Option<UnitPrice>| price.map_or(0.0, UnitPrice::get);
+    let listed = row
+        .prices()
+        .flat()
+        .get(&Price::online(QUERY, When::default()));
+    let total = query.queries as f64 * rate(listed)
+        + query.additional_results as f64 * rate(query.additional_result_default);
+    match Usd::new(total) {
+        Some(cost) => metered::stated(source, &query.header, cost),
+        None => Unpriced::NotPorted(Kind::Search).into(),
+    }
+}
+
 pub(crate) fn price<S: RowSource>(source: &S, query: &SearchQuery) -> PriceOutcome {
+    if query
+        .header
+        .candidates
+        .first()
+        .is_some_and(|candidate| candidate.provider == Provider::Other("parallel_ai".into()))
+    {
+        return parallel_ai(source, query);
+    }
     if let Some(rate) = query.configured_cost_per_query {
         return metered::stated(source, &query.header, rate * Quantity::Count(query.queries));
     }
@@ -172,6 +211,7 @@ mod tests {
             queries,
             max_results,
             additional_results,
+            additional_result_default: None,
             configured_cost_per_query: None,
             mode: None,
         }

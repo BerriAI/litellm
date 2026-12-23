@@ -121,7 +121,10 @@ mod parity {
                 mode: case["mode"].as_str().map(Into::into),
                 queries: case["queries"].as_u64().unwrap(),
                 max_results: case["max_results"].as_u64(),
-                additional_results: 0,
+                additional_results: case["additional_results"].as_u64().unwrap_or(0),
+                additional_result_default: case["additional_result_default"]
+                    .as_f64()
+                    .and_then(UnitPrice::new),
                 configured_cost_per_query: None,
             })),
             "rerank" => PriceQuery::Rerank(Box::new(RerankQuery {
@@ -492,6 +495,19 @@ mod parity {
         "seltz_tier_is_trimmed_and_lowercased"
     )]
     #[case::search_mode_on_a_named_model_is_ignored("search", "mode_on_a_named_model_is_ignored")]
+    #[case::search_parallel_ai_basic("search", "parallel_ai_basic")]
+    #[case::search_parallel_ai_fast_mode("search", "parallel_ai_fast_mode")]
+    #[case::search_parallel_ai_turbo_mode("search", "parallel_ai_turbo_mode")]
+    #[case::search_parallel_ai_pro_processor("search", "parallel_ai_pro_processor")]
+    #[case::search_parallel_ai_max_results_past_the_included(
+        "search",
+        "parallel_ai_max_results_past_the_included"
+    )]
+    #[case::search_parallel_ai_usage_skus("search", "parallel_ai_usage_skus")]
+    #[case::search_parallel_ai_usage_without_additional_results(
+        "search",
+        "parallel_ai_usage_without_additional_results"
+    )]
     #[case::rerank_search_units("rerank", "search_units")]
     #[case::rerank_search_units_and_tokens("rerank", "search_units_and_tokens")]
     #[case::rerank_no_billed_units("rerank", "no_billed_units")]

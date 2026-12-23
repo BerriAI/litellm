@@ -5872,6 +5872,258 @@
    "expected": {
     "total": 0.0
    }
+  },
+  {
+   "kind": "search",
+   "name": "parallel_ai_basic",
+   "row_key": "parallel_ai/search",
+   "row": {
+    "input_cost_per_query": 0.005,
+    "litellm_provider": "parallel_ai",
+    "mode": "search"
+   },
+   "provider": "parallel_ai",
+   "queries": 1,
+   "max_results": null,
+   "mode": null,
+   "additional_results": 0,
+   "additional_result_default": 0.001,
+   "extra_rows": {
+    "parallel_ai/search": {
+     "input_cost_per_query": 0.005,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-fast": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-turbo": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    }
+   },
+   "expected": {
+    "total": 0.005
+   }
+  },
+  {
+   "kind": "search",
+   "name": "parallel_ai_fast_mode",
+   "row_key": "parallel_ai/search",
+   "row": {
+    "input_cost_per_query": 0.005,
+    "litellm_provider": "parallel_ai",
+    "mode": "search"
+   },
+   "provider": "parallel_ai",
+   "queries": 1,
+   "max_results": null,
+   "mode": "fast",
+   "additional_results": 0,
+   "additional_result_default": 0.001,
+   "extra_rows": {
+    "parallel_ai/search": {
+     "input_cost_per_query": 0.005,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-fast": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-turbo": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    }
+   },
+   "expected": {
+    "total": 0.001
+   }
+  },
+  {
+   "kind": "search",
+   "name": "parallel_ai_turbo_mode",
+   "row_key": "parallel_ai/search",
+   "row": {
+    "input_cost_per_query": 0.005,
+    "litellm_provider": "parallel_ai",
+    "mode": "search"
+   },
+   "provider": "parallel_ai",
+   "queries": 1,
+   "max_results": null,
+   "mode": "turbo",
+   "additional_results": 0,
+   "additional_result_default": 0.001,
+   "extra_rows": {
+    "parallel_ai/search": {
+     "input_cost_per_query": 0.005,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-fast": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-turbo": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    }
+   },
+   "expected": {
+    "total": 0.001
+   }
+  },
+  {
+   "kind": "search",
+   "name": "parallel_ai_pro_processor",
+   "row_key": "parallel_ai/search",
+   "row": {
+    "input_cost_per_query": 0.005,
+    "litellm_provider": "parallel_ai",
+    "mode": "search"
+   },
+   "provider": "parallel_ai",
+   "queries": 1,
+   "max_results": null,
+   "mode": "advanced",
+   "additional_results": 0,
+   "additional_result_default": 0.001,
+   "extra_rows": {
+    "parallel_ai/search": {
+     "input_cost_per_query": 0.005,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-fast": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-turbo": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    }
+   },
+   "expected": {
+    "total": 0.005
+   }
+  },
+  {
+   "kind": "search",
+   "name": "parallel_ai_max_results_past_the_included",
+   "row_key": "parallel_ai/search",
+   "row": {
+    "input_cost_per_query": 0.005,
+    "litellm_provider": "parallel_ai",
+    "mode": "search"
+   },
+   "provider": "parallel_ai",
+   "queries": 1,
+   "max_results": null,
+   "mode": null,
+   "additional_results": 15,
+   "additional_result_default": 0.001,
+   "extra_rows": {
+    "parallel_ai/search": {
+     "input_cost_per_query": 0.005,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-fast": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-turbo": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    }
+   },
+   "expected": {
+    "total": 0.02
+   }
+  },
+  {
+   "kind": "search",
+   "name": "parallel_ai_usage_skus",
+   "row_key": "parallel_ai/search",
+   "row": {
+    "input_cost_per_query": 0.005,
+    "litellm_provider": "parallel_ai",
+    "mode": "search"
+   },
+   "provider": "parallel_ai",
+   "queries": 3,
+   "max_results": null,
+   "mode": "fast",
+   "additional_results": 7,
+   "additional_result_default": 0.001,
+   "extra_rows": {
+    "parallel_ai/search": {
+     "input_cost_per_query": 0.005,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-fast": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-turbo": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    }
+   },
+   "expected": {
+    "total": 0.01
+   }
+  },
+  {
+   "kind": "search",
+   "name": "parallel_ai_usage_without_additional_results",
+   "row_key": "parallel_ai/search",
+   "row": {
+    "input_cost_per_query": 0.005,
+    "litellm_provider": "parallel_ai",
+    "mode": "search"
+   },
+   "provider": "parallel_ai",
+   "queries": 2,
+   "max_results": null,
+   "mode": null,
+   "additional_results": 0,
+   "additional_result_default": 0.001,
+   "extra_rows": {
+    "parallel_ai/search": {
+     "input_cost_per_query": 0.005,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-fast": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    },
+    "parallel_ai/search-turbo": {
+     "input_cost_per_query": 0.001,
+     "litellm_provider": "parallel_ai",
+     "mode": "search"
+    }
+   },
+   "expected": {
+    "total": 0.01
+   }
   }
  ]
 }
