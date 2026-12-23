@@ -556,6 +556,14 @@ def _embedding_request_without_sdk_transform(
     return _request_without_sdk_transform(data, timeout)
 
 
+def _with_request_options(
+    client: OpenAI | AsyncOpenAI, timeout: float | httpx.Timeout | None, max_retries: int
+) -> OpenAI | AsyncOpenAI:
+    if client.timeout == timeout and client.max_retries == max_retries:
+        return client
+    return client.with_options(timeout=timeout, max_retries=max_retries)
+
+
 class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
     def __init__(self) -> None:
         super().__init__()
@@ -590,7 +598,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         keepalive_timeout: Final = (
             normalize_keepalive_timeout(litellm_params.get("keepalive_timeout")) if litellm_params is not None else None
         )
-        client_initialization_params: Final[dict[str, object]] = locals()
+        client_initialization_params: Final[dict[str, object]] = {**locals(), "timeout": None, "max_retries": None}
         if client is None:
             if not isinstance(max_retries, int):
                 raise OpenAIError(
@@ -604,7 +612,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
 
             if cached_client:
                 if isinstance(cached_client, OpenAI) or isinstance(cached_client, AsyncOpenAI):
-                    return cached_client
+                    return _with_request_options(cached_client, timeout=timeout, max_retries=max_retries)
             if is_async:
                 async_http_client: Final = OpenAIChatCompletion._get_async_http_client(
                     shared_session=shared_session,
@@ -660,7 +668,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 client_type="openai",
                 litellm_owned_client=self.owns_wrapped_http_client(http_client),
             )
-            return _new_client
+            return _with_request_options(_new_client, timeout=timeout, max_retries=max_retries)
 
         else:
             self._set_dynamic_params_on_client(

@@ -30,6 +30,7 @@ from pydantic import BaseModel, TypeAdapter
 import litellm
 from litellm import ModelResponse, completion, embedding, image_generation
 from litellm._logging import verbose_logger
+from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
 from litellm.cost.batch.calculator import batch_cost_calculator
 from litellm.cost.shared.token_cost import generic_cost_per_token
@@ -15152,3 +15153,34 @@ async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unst
     assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
     assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
     assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)
+
+
+@pytest.mark.asyncio
+async def test_gemini_acompletion_shares_one_http_client_across_request_timeouts(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "Answer"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+            },
+        )
+    )
+
+    for timeout in (30.0, 31.0):
+        await litellm.acompletion(
+            model="gemini/gemini-2.5-flash",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key=os.environ.get("GEMINI_API_KEY", "unit-test"),
+            timeout=timeout,
+        )
+
+    handlers: Final = [
+        value for value in litellm.in_memory_llm_clients_cache.cache_dict.values() if isinstance(value, AsyncHTTPHandler)
+    ]
+    assert len(handlers) == 1
+    assert [call.request.extensions["timeout"]["read"] for call in route.calls] == [30.0, 31.0]

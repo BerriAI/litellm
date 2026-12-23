@@ -20,6 +20,7 @@ from openai._types import Response as SDKResponse
 from pydantic import BaseModel, ConfigDict, JsonValue
 
 import litellm
+from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.caching.caching import Cache, LiteLLMCacheType
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
@@ -3258,3 +3259,22 @@ def test_openai_sync_completion_retries_when_messages_contain_uncopyable_model(
     assert response.choices[0].message.content == "ok"
     assert len(logging_obj.model_call_details["recovered_provider_errors"]) == 1
     assert "seed" not in logging_obj.model_call_details["retried_request_body"]
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+def test_openai_client_reuses_connection_pool_across_timeout_and_max_retries(is_async, monkeypatch):
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    handler = OpenAIChatCompletion()
+    clients = [
+        handler._get_openai_client(
+            is_async=is_async,
+            api_key=os.environ.get("OPENAI_API_KEY", "unit-test"),
+            api_base="https://example.com/v1",
+            timeout=timeout,
+            max_retries=max_retries,
+        )
+        for timeout, max_retries in [(30.0, 2), (31.0, 2), (30.0, 0), (30.0, 2)]
+    ]
+
+    assert all(client._client is clients[0]._client for client in clients)
+    assert [(client.timeout, client.max_retries) for client in clients] == [(30.0, 2), (31.0, 2), (30.0, 0), (30.0, 2)]
