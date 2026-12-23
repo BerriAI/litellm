@@ -1622,8 +1622,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self.standard_callback_dynamic_params: StandardCallbackDynamicParams = (
             self.initialize_standard_callback_dynamic_params(kwargs)
         )
-        self._trusted_callback_vars: tuple[tuple[str, str], ...] = get_trusted_callback_params(kwargs)
-        self._inherit_org_s3_logging(kwargs)
+        call_kwargs: Final = as_str_mapping(kwargs)
+        self._trusted_callback_vars: tuple[tuple[str, str], ...] = get_trusted_callback_params(call_kwargs)
+        self._inherit_org_s3_logging(call_kwargs)
 
         # Process dynamic callbacks (after standard_callback_dynamic_params is initialized,
         # so team-scoped credentials are available for callback initialization)
