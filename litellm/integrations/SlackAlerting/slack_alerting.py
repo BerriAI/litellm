@@ -115,6 +115,7 @@ def _destination_digest(value: str) -> str:
 
 _SPACED_COMMA_BEFORE_URL: Final = re.compile(r",\s+(?=https?://)")
 _COMMA_BEFORE_URL: Final = re.compile(r",(?=https?://)")
+_TRAILING_SEPARATORS: Final = ", \t\r\n\f\v"
 
 
 def _split_before_query(text: str) -> tuple[str, ...]:
@@ -124,7 +125,8 @@ def _split_before_query(text: str) -> tuple[str, ...]:
 
 
 def _split_joined_webhooks(text: str) -> tuple[str, ...]:
-    return tuple(chain.from_iterable(_split_before_query(piece) for piece in _SPACED_COMMA_BEFORE_URL.split(text)))
+    pieces: Final = _SPACED_COMMA_BEFORE_URL.split(text.rstrip(_TRAILING_SEPARATORS))
+    return tuple(chain.from_iterable(_split_before_query(piece) for piece in pieces))
 
 
 def _is_http_url(url: str) -> bool:

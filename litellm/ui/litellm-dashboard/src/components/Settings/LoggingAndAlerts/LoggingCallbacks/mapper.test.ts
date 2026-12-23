@@ -52,6 +52,16 @@ describe("slackToPayload", () => {
     ).toEqual({ general_settings: {} });
   });
 
+  it("saves a saved webhook whose trailing comma was removed", () => {
+    expect(
+      slackToPayload(
+        { activeAlerts: ["llm_exceptions"], llm_exceptions: "https://example.invalid/trail" },
+        ["llm_exceptions"],
+        { ...savedWithOneWebhook, webhooks: { llm_exceptions: "https://example.invalid/trail," } },
+      ),
+    ).toEqual({ general_settings: { alert_to_webhook_url: { llm_exceptions: "https://example.invalid/trail" } } });
+  });
+
   it("keeps every URL of a saved list whose first URL has a query string when that row is edited", () => {
     const saved = ["https://example.invalid/a?thread=1", "https://example.invalid/b"];
     const { general_settings } = slackToPayload(

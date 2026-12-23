@@ -69,7 +69,8 @@ const toWebhook = (text: string): SlackWebhook => {
   return urls.length > 1 ? urls : urls[0];
 };
 
-const shownText = (text: string): string => webhookText(toWebhook(text));
+const sameWebhook = (text: string, saved: unknown): boolean =>
+  Array.isArray(saved) ? webhookText(toWebhook(text)) === webhookText(saved) : text === webhookText(saved);
 
 const sameAlertTypes = (left: readonly AlertType[], right: readonly AlertType[]): boolean => {
   const leftSet = new Set(left);
@@ -86,7 +87,7 @@ const changedWebhooks = (
     const url = webhookUrls[key];
     return typeof url === "string" && url !== catchAllWebhook ? url : "";
   };
-  const changed = rows.filter((key) => shownText(typed(key)) !== shownText(webhookText(webhooks[key])));
+  const changed = rows.filter((key) => !sameWebhook(typed(key), webhooks[key]));
   if (changed.length === 0) {
     return undefined;
   }
