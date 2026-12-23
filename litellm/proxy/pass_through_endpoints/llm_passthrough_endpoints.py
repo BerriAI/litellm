@@ -1606,7 +1606,9 @@ async def anthropic_proxy_route(
         from litellm.proxy.credential_endpoints.claude_code import relay_claude_code
 
         return await relay_claude_code(endpoint, request, user_api_key_dict)
-    if "x-litellm-claude-connection-token" in request.headers:
+    if "x-litellm-claude-connection-token" in request.headers and is_anthropic_oauth_key(
+        request.headers.get("authorization")
+    ):
         raise HTTPException(400, "Invalid personal Claude Code route.")
     base_target_url = anthropic_pass_through_api_base()
     encoded_endpoint = httpx.URL(endpoint).path

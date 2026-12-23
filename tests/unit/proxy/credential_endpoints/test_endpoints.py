@@ -3941,7 +3941,7 @@ def test_claude_connection_is_personal_and_never_accepts_provider_secrets(monkey
     assert _call_as("POST", "/credentials/copilot-cred/user_connection", auth=_as_user()).status_code == 404
     assert _call_as("POST", path, auth=_as_admin).status_code == 403
     table.upsert.assert_not_awaited()
-    response = _call_as("POST", path, auth=_as_user())
+    response = _call_as("POST", path, json_body={}, auth=_as_user())
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     token = response.json()["connection_token"]

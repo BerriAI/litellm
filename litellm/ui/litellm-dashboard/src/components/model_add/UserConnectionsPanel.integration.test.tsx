@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { v4 as uuidv4 } from "uuid";
 import { describe, expect, it, vi } from "vitest";
 
 import { claudeCodeConnectCall, userConnectionsListCall } from "@/components/networking";
@@ -62,7 +63,7 @@ it("issues a gateway token once and keeps Claude sign-in in the client", async (
   vi.mocked(userConnectionsListCall)
     .mockResolvedValueOnce({ connections: [route] })
     .mockResolvedValue({ connections: [{ ...route, connected: true }] });
-  const token = crypto.randomUUID();
+  const token = uuidv4();
   vi.mocked(claudeCodeConnectCall).mockResolvedValue({
     connection_token: token,
     base_path: "/anthropic/claude-code/personal",

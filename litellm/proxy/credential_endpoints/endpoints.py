@@ -3,6 +3,7 @@ CRUD endpoints for storing reusable credentials.
 """
 
 import asyncio
+import re
 import secrets
 import time
 import unicodedata
@@ -672,7 +673,14 @@ def _per_user_credential_names() -> tuple[str, ...]:
 
 @router.post(
     "/credentials/{credential_name:path}/user_connection",
-    openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
+    openapi_extra={
+        **route_category(RouteCategory.USER_CREDENTIALS),
+        "requestBody": {
+            "required": False,
+            "description": "Omit the body or send an empty object. No user ID or OAuth credentials are accepted.",
+            "content": {"application/json": {"schema": {"type": "object", "additionalProperties": False}}},
+        },
+    },
     dependencies=[Depends(user_api_key_auth)],
     tags=["credential management"],
     response_model=ClaudeCodeGrant,
@@ -688,7 +696,8 @@ async def connect_claude_code(
 
     user_id: Final = claude_owner(user_api_key_dict)
     require_claude_marker(credential_name)
-    if request.query_params or await request.body():
+    body: Final = await request.body()
+    if request.query_params or (body and not re.fullmatch(rb"\s*\{\s*\}\s*", body)):
         raise HTTPException(400, "This operation takes no user ID, credentials, or parameters.")
     if prisma_client is None:
         raise HTTPException(503, "Connection storage is unavailable.")

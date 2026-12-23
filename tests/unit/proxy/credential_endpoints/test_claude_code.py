@@ -106,6 +106,7 @@ def test_no_gateway_api_key_fallback_when_a_personal_header_is_missing(connected
 def test_no_fallback_with_override_revocation_or_unsupported_route(connected):
     client, headers, _, table, upstream = connected
     assert client.post(_AREA + "/extra", headers=headers, json={}).status_code == 404
+    assert client.post("/anthropic/v1/messages", headers=headers, json={}).status_code == 400
     assert client.post(_AREA, headers={**headers, "x-api-key": "override"}, json={}).status_code == 401
     assert client.post(_AREA, headers={**headers, _GRANT: secrets.token_urlsafe(32)}, json={}).status_code == 403
     assert client.post(_AREA + "?key=override", headers=headers, json={}).status_code == 400
