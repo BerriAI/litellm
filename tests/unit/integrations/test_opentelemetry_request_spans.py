@@ -64,9 +64,9 @@ _LITELLM_REQUEST_ATTRIBUTES: Final = (
     "gen_ai.usage.total_tokens",
     "gen_ai.usage.output_tokens",
     "gen_ai.usage.input_tokens",
+    "gen_ai.input.messages",
 )
 _RAW_STREAMING_ATTRIBUTES: Final = (
-    "llm.openai.messages",
     "llm.openai.temperature",
     "llm.openai.user",
     "llm.openai.extra_body",
@@ -158,6 +158,7 @@ async def test_otel_callback_emits_the_request_and_raw_provider_spans(
     raw_attributes: Final = spans["raw_gen_ai_request"].attributes or {}
     expected_raw: Final = _RAW_STREAMING_ATTRIBUTES if streaming else _RAW_NON_STREAMING_ATTRIBUTES
     assert all(raw_attributes.get(name) is not None for name in expected_raw)
+    assert "llm.openai.messages" not in raw_attributes
 
 
 @pytest.mark.asyncio
