@@ -111,6 +111,7 @@ _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
 
 
 _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
+_OWN_CREDENTIAL_FIELDS: Final = frozenset((*CredentialLiteLLMParams.model_fields, "litellm_credential_name"))
 
 _MODEL_LISTING_POOL: Final = ThreadPoolExecutor(thread_name_prefix="litellm-model-listing")
 
@@ -154,23 +155,38 @@ def get_provider_models(provider: str, litellm_params: LiteLLM_Params | None = N
     """
     Returns the list of known models by provider
     """
-    listing_provider: Final = _listing_provider(provider, litellm_params)
-    if listing_provider == "*":
+    if provider == "*":
         return get_valid_models(litellm_params=_env_credentials_listing_params(litellm_params))
 
-    if listing_provider not in litellm.models_by_provider and _provider_model_info(listing_provider) is None:
+    if provider not in litellm.models_by_provider and _provider_model_info(provider) is None:
         return None
     return get_valid_models(
-        check_provider_endpoint=True if listing_provider == LlmProviders.LITELLM_PROXY.value else None,
-        custom_llm_provider=listing_provider,
+        check_provider_endpoint=True if provider == LlmProviders.LITELLM_PROXY.value else None,
+        custom_llm_provider=provider,
         litellm_params=litellm_params,
     )
 
 
-def _listing_provider(provider: str, litellm_params: LiteLLM_Params | None) -> str:
-    if provider != "*" or litellm_params is None or not litellm_params.custom_llm_provider:
-        return provider
-    return litellm_params.custom_llm_provider if resolve_check_provider_endpoint(None, litellm_params) else provider
+def _carries_own_credentials(litellm_params: LiteLLM_Params) -> bool:
+    return bool(litellm_params.model_dump(exclude_none=True).keys() & _OWN_CREDENTIAL_FIELDS)
+
+
+def _unpinned_catch_all_listing_provider(name_pattern: str, litellm_params: LiteLLM_Params) -> str | None:
+    if not (_carries_own_credentials(litellm_params) and resolve_check_provider_endpoint(None, litellm_params)):
+        return "*"
+    name_provider, has_provider_prefix, _ = name_pattern.partition("/")
+    return name_provider if has_provider_prefix and name_provider in LLM_PROVIDER_PREFIXES else None
+
+
+def _listing_provider(name_pattern: str, name_provider: str, litellm_params: LiteLLM_Params | None) -> str | None:
+    if litellm_params is None:
+        return name_provider
+    if litellm_params.model != "*":
+        return litellm_params.model.split("/", 1)[0]
+    pinned_provider: Final = litellm_params.custom_llm_provider
+    if pinned_provider is None:
+        return _unpinned_catch_all_listing_provider(name_pattern, litellm_params)
+    return pinned_provider if resolve_check_provider_endpoint(None, litellm_params) else "*"
 
 
 def _env_credentials_listing_params(litellm_params: LiteLLM_Params | None) -> LiteLLM_Params | None:
@@ -681,9 +697,14 @@ def _ids_routing_through_catch_all(
     return tuple(dict.fromkeys(listed_ids))
 
 
-def _catch_all_catalog(litellm_params: LiteLLM_Params | None) -> Sequence[str]:
+def _catch_all_catalog(name_pattern: str, litellm_params: LiteLLM_Params | None) -> Sequence[str]:
     pinned_provider: Final = litellm_params.custom_llm_provider if litellm_params is not None else None
-    catalog_ids: Final = get_provider_models(provider=pinned_provider or "*", litellm_params=litellm_params) or ()
+    listing_provider: Final = pinned_provider or (
+        _unpinned_catch_all_listing_provider(name_pattern, litellm_params) if litellm_params is not None else "*"
+    )
+    if listing_provider is None:
+        return ()
+    catalog_ids: Final = get_provider_models(provider=listing_provider, litellm_params=litellm_params) or ()
     if pinned_provider is None or not _lists_served_model_ids(pinned_provider, litellm_params):
         return catalog_ids
     provider_id_prefix: Final = f"{pinned_provider}/"
@@ -897,13 +918,9 @@ def _known_models_from_wildcard(
 
     # Use provider from litellm_params when available, otherwise from wildcard prefix
     # (e.g., "openai" from "openai/*" - needed for BYOK where wildcard isn't in router)
-    if litellm_params is not None:
-        try:
-            provider = litellm_params.model.split("/", 1)[0]
-        except ValueError:
-            provider = wildcard_provider_prefix
-    else:
-        provider = wildcard_provider_prefix
+    provider: Final = _listing_provider(wildcard_model, wildcard_provider_prefix, litellm_params)
+    if provider is None:
+        return ()
 
     litellm_params = _hydrate_litellm_credential_name(litellm_params)
 
@@ -914,7 +931,7 @@ def _known_models_from_wildcard(
     )
     if routes_through_catch_all is not None and (pins_a_catch_all or not _names_whole_models(wildcard_model)):
         return _ids_routing_through_catch_all(
-            wildcard_model, _catch_all_catalog(litellm_params), routes_through_catch_all
+            wildcard_model, _catch_all_catalog(wildcard_model, litellm_params), routes_through_catch_all
         )
 
     provider_models: Final = get_provider_models(provider=provider, litellm_params=litellm_params)
