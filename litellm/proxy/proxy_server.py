@@ -5756,8 +5756,19 @@ def _db_sync_registers_callback_change(previous: object, current: object) -> boo
     )
 
 
+def _upload_turns_jwt_auth_off(key: str, uploaded: object) -> bool:
+    """
+    Turning JWT auth on waits for the restart that loads litellm_jwtauth, turning it off must not wait.
+
+    Without a master key the flag is all that keeps the proxy out of no-auth mode, so it stays as started.
+    """
+    return key == "enable_jwt_auth" and not uploaded and master_key is not None
+
+
 def _change_applies_live(section: str, key: str, previous: object, current: object, *, callbacks_synced: bool) -> bool:
     if _setting_reloads(section, key):
+        return True
+    if section == "general_settings" and _upload_turns_jwt_auth_off(key, current):
         return True
     return (
         callbacks_synced
@@ -9547,7 +9558,12 @@ class ProxyConfig:
         running: Final = _str_keyed(at_start.get("general_settings")) or {}
         in_use: Final = {
             **{key: value for key, value in uploaded.items() if _setting_reloads("general_settings", key)},
-            **{key: value for key, value in running.items() if not _setting_reloads("general_settings", key)},
+            **{
+                key: value
+                for key, value in running.items()
+                if not _setting_reloads("general_settings", key)
+                and not _upload_turns_jwt_auth_off(key, uploaded.get(key))
+            },
         }
         return {**content, "general_settings": in_use} if in_use or "general_settings" in content else content
 
