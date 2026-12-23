@@ -45,34 +45,38 @@ export const calculateCacheHitRate = (cacheReadInputTokens: number, promptTokens
 };
 
 export const aggregateCacheHitRate = (entries: readonly CacheMetricInput[]): number | null => {
-  let totalCacheRead = 0;
-  let totalPromptTokens = 0;
-  for (const entry of entries) {
-    totalCacheRead += nonNegativeTokens(entry.cache_read_input_tokens);
-    totalPromptTokens += nonNegativeTokens(entry.prompt_tokens);
-  }
-  return calculateCacheHitRate(totalCacheRead, totalPromptTokens);
+  const totals = entries.reduce(
+    (acc, entry) => ({
+      cacheRead: acc.cacheRead + nonNegativeTokens(entry.cache_read_input_tokens),
+      promptTokens: acc.promptTokens + nonNegativeTokens(entry.prompt_tokens),
+    }),
+    { cacheRead: 0, promptTokens: 0 },
+  );
+  return calculateCacheHitRate(totals.cacheRead, totals.promptTokens);
 };
 
 export const buildDailyCacheHitRateSeries = (dailyData: readonly DailyCacheMetricEntry[]): DailyCacheHitRatePoint[] => {
-  const buckets = new Map<
-    string,
-    { cache_read_input_tokens: number; cache_creation_input_tokens: number; prompt_tokens: number }
-  >();
-
-  for (const entry of dailyData) {
-    const existing = buckets.get(entry.date) ?? {
+  const buckets = dailyData.reduce<
+    Record<string, { cache_read_input_tokens: number; cache_creation_input_tokens: number; prompt_tokens: number }>
+  >((acc, entry) => {
+    const existing = acc[entry.date] ?? {
       cache_read_input_tokens: 0,
       cache_creation_input_tokens: 0,
       prompt_tokens: 0,
     };
-    existing.cache_read_input_tokens += nonNegativeTokens(entry.metrics.cache_read_input_tokens);
-    existing.cache_creation_input_tokens += nonNegativeTokens(entry.metrics.cache_creation_input_tokens);
-    existing.prompt_tokens += nonNegativeTokens(entry.metrics.prompt_tokens);
-    buckets.set(entry.date, existing);
-  }
+    return {
+      ...acc,
+      [entry.date]: {
+        cache_read_input_tokens:
+          existing.cache_read_input_tokens + nonNegativeTokens(entry.metrics.cache_read_input_tokens),
+        cache_creation_input_tokens:
+          existing.cache_creation_input_tokens + nonNegativeTokens(entry.metrics.cache_creation_input_tokens),
+        prompt_tokens: existing.prompt_tokens + nonNegativeTokens(entry.metrics.prompt_tokens),
+      },
+    };
+  }, {});
 
-  return Array.from(buckets.entries())
+  return Object.entries(buckets)
     .sort(([dateA], [dateB]) => dateA.localeCompare(dateB))
     .map(([date, totals]) => ({
       date,
