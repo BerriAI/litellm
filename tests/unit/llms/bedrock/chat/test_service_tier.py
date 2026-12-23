@@ -352,6 +352,39 @@ def test_completion_refuses_unmapped_service_tier_before_calling_bedrock(model: 
     client.post.assert_not_called()
 
 
+def test_converse_drops_ultrafast_even_when_native_chat_completions_supports_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonConverseConfig()
+
+    result: Final = config.map_openai_params(
+        non_default_params={"service_tier": "ultrafast"},
+        optional_params={},
+        model="global.openai.gpt-6.2-astra",
+        drop_params=True,
+    )
+
+    assert "serviceTier" not in result
+
+
+def test_converse_rejects_ultrafast_even_when_native_chat_completions_supports_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonConverseConfig()
+
+    with pytest.raises(litellm.UnsupportedParamsError) as error:
+        config.map_openai_params(
+            non_default_params={"service_tier": "ultrafast"},
+            optional_params={},
+            model="global.openai.gpt-6.2-astra",
+            drop_params=False,
+        )
+
+    assert error.value.status_code == 400
+
+
 # Tests for service_tier in response
 
 

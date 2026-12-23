@@ -77509,6 +77509,7 @@
         }
     },
     "global.openai.gpt-6-astra": {
+        "bedrock_supports_runtime_chat_completions_ultrafast": true,
         "supports_bedrock_runtime_chat_completions_response_format": true,
         "input_cost_per_token": 1e-05,
         "input_cost_per_token_above_272k_tokens": 2e-05,
@@ -98985,6 +98986,7 @@
         "alias_of": "gpt-6.2-sol"
     },
     "global.openai.gpt-6.1-sol": {
+        "bedrock_supports_runtime_chat_completions_ultrafast": true,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
         "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 3e-05,
@@ -127951,6 +127953,7 @@
         ]
     },
     "global.openai.gpt-6.2-astra": {
+        "bedrock_supports_runtime_chat_completions_ultrafast": true,
         "cache_creation_input_token_cost": 1e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 2e-05,
         "cache_creation_input_token_cost_above_272k_tokens_ultrafast": 6e-05,

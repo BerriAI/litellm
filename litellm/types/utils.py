@@ -559,6 +559,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
 
 
 class CostMapCapabilityInfo(TypedDict, total=False):
+    bedrock_supports_runtime_chat_completions_ultrafast: ReadOnly[bool | None]
     supported_modalities: ReadOnly[Sequence[str] | None]
     supported_output_modalities: ReadOnly[Sequence[str] | None]
     supported_regions: ReadOnly[Sequence[str] | None]

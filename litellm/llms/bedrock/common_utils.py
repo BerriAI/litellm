@@ -1599,6 +1599,10 @@ def bedrock_runtime_chat_completions_serves_reasoning_inline(model: str) -> bool
     return _bedrock_price_map_flag(model, "supports_bedrock_runtime_chat_completions_inline_reasoning")
 
 
+def bedrock_runtime_chat_completions_supports_ultrafast(model: str) -> bool:
+    return _bedrock_price_map_flag(model, "bedrock_supports_runtime_chat_completions_ultrafast")
+
+
 BEDROCK_CONVERSE_ONLY_REQUEST_KEYS: Final = frozenset(
     (
         "guardrailConfig",
@@ -1781,19 +1785,33 @@ def bedrock_service_tier_name(requested_tier: str) -> str:
     return _BEDROCK_SERVICE_TIER_ALIASES.get(tier, tier)
 
 
-def resolve_bedrock_service_tier(value: object, model: str, drop_params: bool) -> str | None:
+def resolve_bedrock_service_tier(
+    value: object,
+    model: str,
+    drop_params: bool,
+    *,
+    additional_tiers: tuple[str, ...] = (),
+) -> str | None:
+    """Resolve a service tier using the default Bedrock tiers
+    and any additional tiers supported by the calling API route.
+    """
+    allowed_tiers: Final = BEDROCK_SERVICE_TIERS + additional_tiers
     tier: Final = bedrock_service_tier_name(value) if isinstance(value, str) else None
     if value is None or tier == "auto":
         return None
-    if tier is not None and tier in BEDROCK_SERVICE_TIERS:
+    if tier is not None and tier in allowed_tiers:
         return tier
     if not (litellm.drop_params or drop_params):
         raise litellm.utils.UnsupportedParamsError(
             message=f"{model} does not support service_tier={value!r} on this Bedrock route, which takes "
-            f"auto, standard, or one of {', '.join(BEDROCK_SERVICE_TIERS)}. {DROP_UNSUPPORTED_PARAMS_HINT}",
+            f"auto, standard, or one of {', '.join(allowed_tiers)}. {DROP_UNSUPPORTED_PARAMS_HINT}",
             status_code=400,
         )
-    verbose_logger.warning("Dropping service_tier=%r for %s, since this Bedrock route does not serve it.", value, model)
+    verbose_logger.warning(
+        "Dropping service_tier=%r for %s because it is not supported for this model on this Bedrock route.",
+        value,
+        model,
+    )
     return None
 
 

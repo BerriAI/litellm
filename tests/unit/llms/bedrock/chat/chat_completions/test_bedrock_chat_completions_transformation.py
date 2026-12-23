@@ -12,6 +12,7 @@ import pytest
 from pydantic import BaseModel
 
 import litellm
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.bedrock.chat.chat_completions.transformation import (
     AmazonBedrockRuntimeChatCompletionsConfig,
     BedrockRuntimeChatCompletionsStreamingHandler,
@@ -2410,3 +2411,75 @@ def test_native_chat_completions_keeps_default_service_tier(
     )
 
     assert result["service_tier"] == "default"
+
+
+@pytest.fixture
+def ultrafast_cost_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Read the source JSON rather than the map embedded in the installed Rust extension.
+    monkeypatch.setattr(litellm, "model_cost", GetModelCostMap.load_local_model_cost_map())
+
+
+# Model support reported in https://github.com/BerriAI/litellm/issues/60746 (2026-12-22).
+@pytest.mark.parametrize(
+    "model",
+    [
+        "global.openai.gpt-6-astra",
+        "global.openai.gpt-6.1-sol",
+        "global.openai.gpt-6.2-astra",
+        "chat_completions/global.openai.gpt-6.2-astra",
+        "bedrock/chat_completions/us-east-2/global.openai.gpt-6.2-astra",
+    ],
+)
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_native_chat_completions_keeps_ultrafast_service_tier(
+    ultrafast_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    drop_params: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+
+    result: Final = config.map_openai_params(
+        non_default_params={"service_tier": "ultrafast"},
+        optional_params={},
+        model=model,
+        drop_params=drop_params,
+    )
+
+    assert result.get("service_tier") == "ultrafast"
+
+
+@pytest.mark.parametrize("model", ["global.openai.gpt-6.3-astra", "global.openai.gpt-6.2-sol", "us.openai.gpt-5.6-terra"])
+def test_native_chat_completions_drops_unsupported_ultrafast(
+    ultrafast_cost_map: None, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+
+    result: Final = config.map_openai_params(
+        non_default_params={"service_tier": "ultrafast"},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+
+    assert "service_tier" not in result
+
+
+@pytest.mark.parametrize("model", ["global.openai.gpt-6.3-astra", "global.openai.gpt-6.2-sol", "us.openai.gpt-5.6-terra"])
+def test_native_chat_completions_rejects_unsupported_ultrafast(
+    ultrafast_cost_map: None, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonBedrockRuntimeChatCompletionsConfig()
+
+    with pytest.raises(litellm.UnsupportedParamsError) as error:
+        config.map_openai_params(
+            non_default_params={"service_tier": "ultrafast"},
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )
+
+    assert error.value.status_code == 400
