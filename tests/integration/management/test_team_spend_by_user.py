@@ -680,12 +680,12 @@ def test_spend_on_a_shared_key_outside_the_team_is_never_shown_as_the_teams(
 
 
 @pytest.mark.parametrize(
-    "requests_of_user,requests_of_another_user",
-    [(3, 1), (3, 0), (4, 1)],
+    "requests_of_each_user",
+    [(3, 1), (3,), (4, 1)],
     ids=["both_rollups_agree", "user_rollup_lags", "user_rollup_holds_more"],
 )
 def test_spend_of_a_shared_key_with_no_team_is_taken_off_each_user(
-    gateway: Gateway, scenario: Scenario, requests_of_user: int, requests_of_another_user: int
+    gateway: Gateway, scenario: Scenario, requests_of_each_user: tuple[int, ...]
 ) -> None:
     team, _ = _team_with_rollup_rows(scenario, 0)
     owner: Final = _member(scenario, team)
@@ -693,7 +693,9 @@ def test_spend_of_a_shared_key_with_no_team_is_taken_off_each_user(
     another: Final = _member(scenario, team)
     rows_of_key: Final = (
         *_requests_of_teams(owner.stored_key, {team: 3, "": 1}),
-        *_requests_of_users(owner.stored_key, {user.user: requests_of_user, another.user: requests_of_another_user}),
+        *_requests_of_users(
+            owner.stored_key, dict(zip((user.user, another.user), requests_of_each_user, strict=False))
+        ),
     )
     with daily_rows(rows_of_key):
         rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
