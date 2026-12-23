@@ -1,3 +1,4 @@
+import asyncio
 import dataclasses
 import datetime
 import json
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.cohere.embed.transformation import CohereEmbeddingConfig
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
@@ -474,6 +476,35 @@ async def test_cohere_embed_v4_sends_a_mixed_image_and_text_list_as_inputs_in_or
         "inputs": [{"content": [content]} for content in expected_contents],
         "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
     }
+
+
+class _OptedOutOfMessageLogging(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__(message_logging=False)
+        self.logged: asyncio.Queue[str] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        await self.logged.put(json.dumps(kwargs, default=str))
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+async def test_a_logger_opted_out_of_message_logging_never_sees_the_mixed_list_litellm_sent(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    respx_mock.post(COHERE_V2_EMBED_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS, []))
+    )
+    opted_out: Final = _OptedOutOfMessageLogging()
+    monkeypatch.setattr(litellm, "callbacks", [opted_out])
+
+    await _embed(False, input=[ONE_PIXEL_PNG, "a red pixel"])
+    logged: Final = await asyncio.wait_for(opted_out.logged.get(), timeout=5)
+
+    image_base64: Final = ONE_PIXEL_PNG.split(",", 1)[1]
+    assert [secret for secret in (image_base64, "a red pixel") if secret in logged] == []
 
 
 OCTET_STREAM_PNG: Final = ONE_PIXEL_PNG.replace("data:image/png", "data:application/octet-stream", 1)
