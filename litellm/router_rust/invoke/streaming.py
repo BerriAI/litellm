@@ -1546,6 +1546,11 @@ _RETRY_OUTPUT_FRAME_TYPES: Final = frozenset(
         "message_stop",
     )
 )
+_RETRY_OUTPUT_FRAME_TYPE_NAMES: Final = tuple(frame_type.encode() for frame_type in _RETRY_OUTPUT_FRAME_TYPES)
+
+
+def _names_no_retry_output(frame: bytes) -> bool:
+    return not any(name in frame for name in _RETRY_OUTPUT_FRAME_TYPE_NAMES)
 
 
 def _dispatches_no_sse_event(frame: bytes) -> bool:
@@ -1555,7 +1560,7 @@ def _dispatches_no_sse_event(frame: bytes) -> bool:
 def _awaited_frame_type(chunk: object) -> str | None:
     if isinstance(chunk, (bytes, bytearray)):
         frame: Final = bytes(chunk)
-        if _dispatches_no_sse_event(frame):
+        if _names_no_retry_output(frame) or _dispatches_no_sse_event(frame):
             return None
         data_type: Final = _sse_data_type(frame)
         return "message_start" if data_type == "message_start" else _sse_named_event(frame) or data_type
