@@ -179,7 +179,7 @@ THINK_TWICE_PROMPT: Final = (
     "plan. Then think again, carefully and at length, about whether Linz or Graz is the better first choice and "
     "why. Only then call get_inventory for it."
 )
-THINK_TWICE_ATTEMPTS: Final = 4
+THINK_TWICE_ATTEMPTS: Final = 8
 _THINKING_BLOCKS: Final = TypeAdapter(list[dict[str, object]])
 
 
