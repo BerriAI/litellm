@@ -487,6 +487,7 @@
 {"path": "/mcp-rest/tools/call", "methods": ["POST"], "category": "inference"},
 {"path": "/mcp-rest/tools/list", "methods": ["GET"], "category": "inference"},
 {"path": "/mcp/proxy", "methods": ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"], "category": "inference"},
+{"path": "/mcp/proxy/{search_mode}", "methods": ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"], "category": "inference"},
 {"path": "/memory-usage-in-mem-cache", "methods": ["GET"], "category": "dataplane_local"},
 {"path": "/memory-usage-in-mem-cache-items", "methods": ["GET"], "category": "dataplane_local"},
 {"path": "/memory/settings", "methods": ["GET"], "category": "management"},
