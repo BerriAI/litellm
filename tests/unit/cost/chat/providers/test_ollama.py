@@ -11,6 +11,7 @@ from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
 PROVIDERS: Final = ("ollama", "ollama_chat")
 FLAT_RATE_MODELS: Final = ("glm-5.3-flash", "glm-5.4", "kimi-k3.1-pro")
 OFF_PEAK_MODELS: Final = ("deepseek-v4-pro", "deepseek-v4.1-flash")
+# https://ollama.com/pricing on 2026-12-23: off-peak is outside 12:00 to 18:00 UTC on weekdays, and all weekend
 PEAK_MOMENTS: Final = (
     pytest.param(datetime(2026, 9, 22, 12, 0, tzinfo=timezone.utc), id="tuesday-12:00"),
     pytest.param(datetime(2026, 9, 25, 17, 59, tzinfo=timezone.utc), id="friday-17:59"),
@@ -69,8 +70,15 @@ def test_ollama_cloud_bills_cached_and_uncached_tokens_at_the_listed_rates(provi
 @pytest.mark.parametrize("provider", PROVIDERS)
 @pytest.mark.parametrize("model", OFF_PEAK_MODELS)
 @pytest.mark.parametrize("moment", OFF_PEAK_MOMENTS)
-def test_ollama_cloud_deepseek_bills_half_the_listed_rate_off_peak(provider: str, model: str, moment: datetime):
-    assert ollama_cost_at(provider, model, moment) == pytest.approx(listed_cost(provider, model) / 2)
+def test_ollama_cloud_deepseek_bills_its_off_peak_rate_outside_peak_hours(provider: str, model: str, moment: datetime):
+    off_peak: Final = litellm.model_cost[f"{provider}/{model}"]["off_peak_pricing"]
+    off_peak_cost: Final = (
+        600_000 * off_peak["input_cost_per_token"]
+        + 400_000 * off_peak["cache_read_input_token_cost"]
+        + 1_000_000 * off_peak["output_cost_per_token"]
+    )
+    assert 0 < off_peak_cost < listed_cost(provider, model)
+    assert ollama_cost_at(provider, model, moment) == pytest.approx(off_peak_cost)
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
