@@ -3391,6 +3391,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             (f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=falcon;", "falcon"),
             (f"{CLAUDE_CODE_BILLING_HEADER} cch=decaf;", "decaf"),
             (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload=the falcon project;", "falcon"),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cc_prev_msg=msg_01 the falcon project;", "falcon"),
             (CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", "cc_entrypoint=the falcon project"), "falcon"),
             (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={'a' * 65};", "a" * 65),
             *(
@@ -3536,19 +3537,25 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("counter_field", CLAUDE_CODE_COUNTER_FIELDS)
-    async def test_billing_header_counter_of_nine_digits_is_scanned(self, counter_field: str):
-        nine_digits: Final = "123456789"
+    @pytest.mark.parametrize(
+        "counter",
+        ["123456789", "\u0661\u0662\u0663\u0664\u0665\u0666\u0667", "1\u0662"],
+        ids=["nine-digits", "arabic-indic-digits", "ascii-then-arabic-indic-digit"],
+    )
+    async def test_billing_header_counter_that_is_no_short_ascii_number_is_scanned(
+        self, counter_field: str, counter: str
+    ):
         data: Final = {
             "model": "claude-sonnet-4-5",
             "system": [
-                {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={nine_digits};"},
+                {"type": "text", "text": f"{CLAUDE_CODE_BILLING_HEADER} {counter_field}={counter};"},
                 {"type": "text", "text": "Be concise."},
             ],
             "messages": [{"role": "user", "content": "hello"}],
         }
 
         await AnthropicMessagesHandler().process_input_messages(
-            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=nine_digits)
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary=counter)
         )
 
         assert data["system"] == [

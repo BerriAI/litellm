@@ -177,7 +177,7 @@ _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
-_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,8}")
+_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"[0-9]{1,8}")
 _CLAUDE_CODE_TAG_WORD: Final = r"[A-Za-z]{1,16}[0-9]{0,3}"
 _CLAUDE_CODE_TAG_PATTERN: Final = rf"(?=.{{1,32}}\Z){_CLAUDE_CODE_TAG_WORD}(?:[_.-]{_CLAUDE_CODE_TAG_WORD})*"
 _CLAUDE_CODE_TAG_RE: Final = re.compile(_CLAUDE_CODE_TAG_PATTERN)
