@@ -27,6 +27,8 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     require_attributes,
 )
+from litellm.litellm_core_utils.prompt_templates.factory import text_split_at_thinking_blocks
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.litellm_core_utils.tool_fields import (
     SentToolNames,
     chat_member_name,
@@ -99,13 +101,16 @@ def _normalize_redacted_function_arguments(tool_call: object, custom_tool_names:
 def _without_unplaceable_thinking(message: Message) -> Message:
     """
     A stored answer with plain text, no tool calls or Claude server tool state,
-    and more than one signed thinking block replays without them, since its text parts were joined and
+    and more than one signed thinking block with no recorded text offsets
+    replays without them, since its text parts were joined and
     Claude rejects a block put back after text it was not written after.
     """
-    if getattr(message, "tool_calls", None) or carries_anthropic_server_state(message):
+    if attribute_or_none(message, "tool_calls") or carries_anthropic_server_state(message):
         return message
-    thinking_blocks: Final = getattr(message, "thinking_blocks", None) or ()
+    thinking_blocks: Final = parts_of(attribute_or_none(message, "thinking_blocks"))
     if not isinstance(message.content, str) or len(thinking_blocks) < 2:
+        return message
+    if text_split_at_thinking_blocks(message.content, thinking_blocks) is not None:
         return message
     return message.model_copy(update={"thinking_blocks": None})
 

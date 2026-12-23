@@ -322,6 +322,20 @@ class TestEncryptedReasoningRoundTrip:
         ]
         assert kept == (["older"] if reasoning_after_answer else ["newer"])
 
+    def test_merge_keeps_every_block_whose_place_in_the_answer_was_recorded(self) -> None:
+        blocks: Final = [
+            {"type": "thinking", "thinking": "first", "signature": "a"},
+            {"type": "thinking", "thinking": "second", "signature": "b", "text_offset": len("Part 1. ")},
+        ]
+        messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
+            [
+                {"role": "assistant", "content": None, "thinking_blocks": blocks},
+                {"role": "assistant", "content": "Part 1. Part 2."},
+            ]
+        )
+        assert len(messages) == 1
+        assert messages[0]["thinking_blocks"] == blocks
+
     def test_merge_drops_every_block_on_a_multi_block_text_answer(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
             [
@@ -837,3 +851,113 @@ async def test_a_follow_up_after_a_streamed_answer_that_opened_with_text_reaches
     assert isinstance(wire_messages, list)
     assert [m["role"] for m in wire_messages] == ["user", "assistant", "user"]
     assert wire_messages[1]["content"] == [{"type": "text", "text": answer}]
+
+
+def test_a_turn_with_thinking_after_text_goes_back_to_anthropic_in_the_order_it_was_written() -> None:
+    plan: Final = "I will check Linz first. "
+    first_thinking: Final = {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"}
+    second_thinking: Final = {"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-over-the-plan"}
+    turn: Final = litellm.ModelResponse(
+        choices=[
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": plan + "Checking Linz now.",
+                    "thinking_blocks": [first_thinking, {**second_thinking, "text_offset": len(plan)}],
+                    "reasoning_content": "Which warehouse first?Linz or Graz? Linz.",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_linz",
+                            "type": "function",
+                            "function": {"name": "get_inventory", "arguments": '{"warehouse": "Linz"}'},
+                        }
+                    ],
+                },
+            }
+        ]
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Check a warehouse", responses_api_request={}, chat_completion_response=turn
+    ).output
+    follow_up: Final = [
+        {"role": "user", "content": "Check a warehouse"},
+        *(item.model_dump(exclude_none=True) for item in output),
+        {"type": "function_call_output", "call_id": "toolu_linz", "output": "42 units"},
+    ]
+    replayed: Final = litellm.AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=_transform_input(follow_up),
+        optional_params={"thinking": {"type": "adaptive"}},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert [item.type for item in output] == ["reasoning", "message", "reasoning", "message", "function_call"]
+    assert replayed[1]["content"] == [
+        first_thinking,
+        {"type": "text", "text": plan},
+        second_thinking,
+        {"type": "text", "text": "Checking Linz now."},
+        {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
+    ]
+
+
+def test_two_thinking_blocks_before_the_text_both_go_back_when_thinking_follows_that_text() -> None:
+    plan: Final = "I will check Linz first. "
+    opening_thinking: Final = {"type": "thinking", "thinking": "A warehouse question.", "signature": "sig-opening"}
+    first_thinking: Final = {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"}
+    second_thinking: Final = {"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-over-the-plan"}
+    turn: Final = litellm.ModelResponse(
+        choices=[
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": plan + "Checking Linz now.",
+                    "thinking_blocks": [
+                        opening_thinking,
+                        first_thinking,
+                        {**second_thinking, "text_offset": len(plan)},
+                    ],
+                    "reasoning_content": "A warehouse question.Which warehouse first?Linz or Graz? Linz.",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_linz",
+                            "type": "function",
+                            "function": {"name": "get_inventory", "arguments": '{"warehouse": "Linz"}'},
+                        }
+                    ],
+                },
+            }
+        ]
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Check a warehouse", responses_api_request={}, chat_completion_response=turn
+    ).output
+    replayed: Final = litellm.AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=_transform_input(
+            [
+                {"role": "user", "content": "Check a warehouse"},
+                *(item.model_dump(exclude_none=True) for item in output),
+                {"type": "function_call_output", "call_id": "toolu_linz", "output": "42 units"},
+            ]
+        ),
+        optional_params={"thinking": {"type": "adaptive"}},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert replayed[1]["content"] == [
+        opening_thinking,
+        first_thinking,
+        {"type": "text", "text": plan},
+        second_thinking,
+        {"type": "text", "text": "Checking Linz now."},
+        {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
+    ]

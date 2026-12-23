@@ -872,7 +872,32 @@ def test_stored_multi_block_answer_replays_thinking_only_where_it_can_be_placed(
     provider_specific_fields: dict[str, object] | None,
     replays_thinking: bool,
 ) -> None:
-    blocks: Final = [{"type": "thinking", "thinking": "", "signature": f"sig-part-{part}"} for part in range(2)]
+    _assert_stored_answer_replays(
+        [{"type": "thinking", "thinking": "", "signature": f"sig-part-{part}"} for part in range(2)],
+        tool_calls,
+        provider_specific_fields,
+        replays_thinking,
+    )
+
+
+def test_stored_text_answer_keeps_thinking_whose_place_in_the_text_was_recorded() -> None:
+    _assert_stored_answer_replays(
+        [
+            {"type": "thinking", "thinking": "", "signature": "sig-part-0"},
+            {"type": "thinking", "thinking": "", "signature": "sig-part-1", "text_offset": len("Part 1: no. ")},
+        ],
+        None,
+        None,
+        True,
+    )
+
+
+def _assert_stored_answer_replays(
+    blocks: list[dict[str, object]],
+    tool_calls: list[dict[str, object]] | None,
+    provider_specific_fields: dict[str, object] | None,
+    replays_thinking: bool,
+) -> None:
     history: Final = []
 
     ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(

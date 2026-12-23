@@ -1,6 +1,7 @@
 package litellm
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -24,6 +26,7 @@ func TestTeamMemberAddCreateSendsMemberSettings(t *testing.T) {
 			addPayload = payload
 		case "/team/member_update":
 			updatePayloads = append(updatePayloads, payload)
+		case endpointTeamInfo:
 		default:
 			t.Errorf("unexpected request path: %s", r.URL.Path)
 		}
@@ -192,6 +195,10 @@ func runTeamMemberUpdate(t *testing.T, d *schema.ResourceData) []map[string]inte
 	t.Helper()
 	var updatePayloads []map[string]interface{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == endpointTeamInfo {
+			w.Write([]byte(`{}`))
+			return
+		}
 		if r.URL.Path != "/team/member_update" {
 			t.Errorf("unexpected request path: %s", r.URL.Path)
 		}
@@ -273,6 +280,191 @@ func TestTeamMemberAddUpdateLeavesUnchangedSettingsAlone(t *testing.T) {
 	}
 }
 
+func TestTeamMemberAddUpdateRewritesMembersThatDriftedApart(t *testing.T) {
+	d := newTeamMemberUpdateResourceData(t,
+		map[string]string{memberBudgetConfiguredAttr: "true", memberSettingsInSyncAttr: "false"},
+		map[string]string{memberBudgetConfiguredAttr: "true", memberSettingsInSyncAttr: "true"},
+	)
+
+	update := runTeamMemberUpdate(t, d)[0]
+	if update["user_id"] != "user-1" || update["max_budget_in_team"] != float64(25) {
+		t.Fatalf("member_update payload = %v, want user-1 written back to the configured budget 25", update)
+	}
+}
+
+func readTeamMemberAdd(t *testing.T, status int, body string, members []interface{}, settings map[string]interface{}) *schema.ResourceData {
+	t.Helper()
+	srv := newTeamInfoServer(t, "team-1", status, body)
+	defer srv.Close()
+
+	raw := map[string]interface{}{"team_id": "team-1", "member": members}
+	for k, v := range settings {
+		raw[k] = v
+	}
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMTeamMemberAdd().Schema, raw)
+	d.SetId("team-1")
+	if err := resourceLiteLLMTeamMemberAddRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	return d
+}
+
+func TestTeamMemberAddReadKeepsOnlyMembersStillOnTheTeam(t *testing.T) {
+	d := readTeamMemberAdd(t, http.StatusOK, `{"team_id":"team-1","team_info":{"members_with_roles":[
+		{"user_id":"user-kept","user_email":null,"role":"admin"},
+		{"user_id":"generated-id","user_email":"Kept@Example.com","role":"user"},
+		{"user_id":"stored-id","user_email":"both@example.com","role":"user"},
+		{"user_id":"user-unmanaged","user_email":"unmanaged@example.com","role":"user"}
+	]},"team_memberships":[]}`, []interface{}{
+		map[string]interface{}{"user_id": "user-kept", "role": "user"},
+		map[string]interface{}{"user_id": "user-removed", "user_email": "removed@example.com", "role": "user"},
+		map[string]interface{}{"user_id": "configured-id", "user_email": "both@example.com", "role": "user"},
+		map[string]interface{}{"user_email": "kept@example.com", "role": "user"},
+		map[string]interface{}{"user_email": "gone@example.com", "role": "user"},
+	}, nil)
+
+	got := map[string]string{}
+	for _, raw := range d.Get("member").(*schema.Set).List() {
+		member := raw.(map[string]interface{})
+		got[getMemberKey(member)] = member["role"].(string)
+	}
+	want := map[string]string{"id:user-kept": "admin", "email:kept@example.com": "user"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("members in state after read = %v, want %v", got, want)
+	}
+}
+
+func TestTeamMemberAddReadRemovesResourceWhenTeamIsGone(t *testing.T) {
+	d := readTeamMemberAdd(t, http.StatusNotFound, `{"detail":{"error":"Team not found, passed team id: team-1."}}`, []interface{}{
+		map[string]interface{}{"user_id": "user-1", "role": "user"},
+	}, nil)
+	if d.Id() != "" {
+		t.Fatalf("resource ID = %q after the team was deleted, want it removed from state", d.Id())
+	}
+}
+
+func TestTeamMemberAddReadRefreshesMemberSettings(t *testing.T) {
+	configured := map[string]interface{}{
+		"max_budget_in_team": 25.0,
+		"tpm_limit":          1000,
+		"rpm_limit":          10,
+		"budget_duration":    "30d",
+		"allowed_models":     []interface{}{"gpt-5.2"},
+	}
+	members := []interface{}{
+		map[string]interface{}{"user_id": "user-1", "role": "user"},
+		map[string]interface{}{"user_id": "user-2", "role": "user"},
+	}
+	inSync := `{"max_budget":25,"tpm_limit":1000,"rpm_limit":10,"budget_duration":"30d","allowed_models":["gpt-5.2"]}`
+	roster := func(secondMembership string) string {
+		return `{"team_id":"team-1","team_info":{"members_with_roles":[
+			{"user_id":"user-1","role":"user"},{"user_id":"user-2","role":"user"}
+		]},"team_memberships":[{"user_id":"user-1","litellm_budget_table":` + inSync + `}` + secondMembership + `]}`
+	}
+	cases := []struct {
+		name             string
+		secondMembership string
+		want             map[string]interface{}
+	}{
+		{"every member matches", `,{"user_id":"user-2","litellm_budget_table":` + inSync + `}`, configured},
+		{
+			"one member was changed on the proxy",
+			`,{"user_id":"user-2","litellm_budget_table":{"max_budget":5,"tpm_limit":null,"rpm_limit":3,"budget_duration":"7d","allowed_models":[]}}`,
+			map[string]interface{}{"max_budget_in_team": 5.0, "tpm_limit": 0, "rpm_limit": 3, "budget_duration": "7d", "allowed_models": []interface{}{}},
+		},
+		{
+			"one member lost its budget row",
+			`,{"user_id":"user-2","litellm_budget_table":null}`,
+			map[string]interface{}{"max_budget_in_team": 0.0, "tpm_limit": 0, "rpm_limit": 0, "budget_duration": "", "allowed_models": []interface{}{}},
+		},
+		{
+			"one member has no membership",
+			``,
+			map[string]interface{}{"max_budget_in_team": 0.0, "tpm_limit": 0, "rpm_limit": 0, "budget_duration": "", "allowed_models": []interface{}{}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := readTeamMemberAdd(t, http.StatusOK, roster(tc.secondMembership), members, configured)
+			for key, want := range tc.want {
+				if got := d.Get(key); !reflect.DeepEqual(got, want) {
+					t.Errorf("%s after read = %#v, want %#v", key, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestTeamMemberAddReadLeavesUnconfiguredSettingsUnset(t *testing.T) {
+	d := readTeamMemberAdd(t, http.StatusOK, `{"team_id":"team-1","team_info":{"members_with_roles":[{"user_id":"user-1","role":"user"}]},
+		"team_memberships":[{"user_id":"user-1","litellm_budget_table":
+			{"max_budget":50,"tpm_limit":500,"rpm_limit":5,"budget_duration":"1d","allowed_models":["inherited-model"]}}]}`,
+		[]interface{}{map[string]interface{}{"user_id": "user-1", "role": "user"}},
+		map[string]interface{}{"max_budget_in_team": 25.0})
+
+	if got := d.Get("max_budget_in_team"); got != 50.0 {
+		t.Errorf("max_budget_in_team after read = %v, want the configured setting refreshed to 50", got)
+	}
+	for _, key := range []string{"tpm_limit", "rpm_limit", "budget_duration", "allowed_models"} {
+		if got, ok := d.GetOk(key); ok {
+			t.Errorf("%s after read = %#v, want it left unset because the configuration omits it", key, got)
+		}
+	}
+}
+
+func TestTeamMemberAddReadFindsDriftBehindAnInheritedSetting(t *testing.T) {
+	d := readTeamMemberAdd(t, http.StatusOK, `{"team_id":"team-1","team_info":{"members_with_roles":[
+		{"user_id":"user-1","role":"user"},{"user_id":"user-2","role":"user"}
+	]},"team_memberships":[
+		{"user_id":"user-1","litellm_budget_table":{"max_budget":25,"rpm_limit":9}},
+		{"user_id":"user-2","litellm_budget_table":{"max_budget":5,"rpm_limit":9}}
+	]}`, []interface{}{
+		map[string]interface{}{"user_id": "user-1", "role": "user"},
+		map[string]interface{}{"user_id": "user-2", "role": "user"},
+	}, map[string]interface{}{"max_budget_in_team": 25.0})
+
+	if got := d.Get("max_budget_in_team"); got != 5.0 {
+		t.Errorf("max_budget_in_team after read = %v, want the second member's changed budget of 5", got)
+	}
+	if got, ok := d.GetOk("rpm_limit"); ok {
+		t.Errorf("rpm_limit after read = %v, want it left unset because the configuration omits it", got)
+	}
+}
+
+func TestTeamMemberAddReadFlagsMembersWithDifferentSettings(t *testing.T) {
+	members := []interface{}{
+		map[string]interface{}{"user_id": "user-1", "role": "user"},
+		map[string]interface{}{"user_id": "user-2", "role": "user"},
+	}
+	roster := func(secondBudget string) string {
+		return `{"team_id":"team-1","team_info":{"members_with_roles":[
+			{"user_id":"user-1","role":"user"},{"user_id":"user-2","role":"user"}
+		]},"team_memberships":[
+			{"user_id":"user-1","litellm_budget_table":{"max_budget":25}},
+			{"user_id":"user-2","litellm_budget_table":{"max_budget":` + secondBudget + `}}
+		]}`
+	}
+	cases := []struct {
+		name         string
+		secondBudget string
+		stateBudget  float64
+		wantInSync   bool
+	}{
+		{"members agree", "25", 25, true},
+		{"one member drifted", "5", 25, false},
+		{"state already refreshed to the drifted member", "5", 5, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := readTeamMemberAdd(t, http.StatusOK, roster(tc.secondBudget), members,
+				map[string]interface{}{"max_budget_in_team": tc.stateBudget})
+			if got := d.Get(memberSettingsInSyncAttr); got != tc.wantInSync {
+				t.Errorf("%s = %v, want %v", memberSettingsInSyncAttr, got, tc.wantInSync)
+			}
+		})
+	}
+}
+
 func TestTeamMemberAddSendsBudgetOnlyAsConfigured(t *testing.T) {
 	res := resourceLiteLLMTeamMemberAdd()
 	client, requests := newTeamMemberRecordingClient(t)
@@ -311,4 +503,50 @@ func TestTeamMemberAddSendsBudgetOnlyAsConfigured(t *testing.T) {
 
 	planAndApplyTeamMember(t, res, client, nil, config([]string{"user-1"}, 0))
 	assertMemberBudget(t, "create with an explicit zero", lastTeamMemberPayload(t, requests, "/team/member_add"), true, float64(0))
+}
+
+func TestTeamMemberAddPlansSettingsInSyncOnlyOnceRefreshHasSetIt(t *testing.T) {
+	res := resourceLiteLLMTeamMemberAdd()
+	members := []interface{}{map[string]interface{}{"user_id": "user-1", "role": "user"}}
+	cfg := terraform.NewResourceConfigRaw(map[string]interface{}{"team_id": "team-1", "member": members})
+
+	cases := []struct {
+		name     string
+		inSync   cty.Value
+		wantPlan bool
+	}{
+		{"state from before the attribute existed", cty.NullVal(cty.Bool), false},
+		{"refresh found members that differ", cty.False, true},
+		{"refresh found members in sync", cty.True, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{"team_id": "team-1", "member": members})
+			d.SetId("team-1")
+			if !tc.inSync.IsNull() {
+				if err := d.Set(memberSettingsInSyncAttr, tc.inSync.True()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state := d.State()
+			raw := map[string]cty.Value{}
+			for name, ty := range res.CoreConfigSchema().ImpliedType().AttributeTypes() {
+				raw[name] = cty.NullVal(ty)
+			}
+			raw[memberSettingsInSyncAttr] = tc.inSync
+			state.RawState = cty.ObjectVal(raw)
+
+			diff, err := res.Diff(context.Background(), state, cfg, nil)
+			if err != nil {
+				t.Fatalf("diff failed: %v", err)
+			}
+			planned := false
+			if diff != nil {
+				_, planned = diff.Attributes[memberSettingsInSyncAttr]
+			}
+			if planned != tc.wantPlan {
+				t.Errorf("planned %s = %v, want %v (diff %+v)", memberSettingsInSyncAttr, planned, tc.wantPlan, diff)
+			}
+		})
+	}
 }

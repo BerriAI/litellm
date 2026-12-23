@@ -2313,6 +2313,7 @@ async def test_router_responses_call_with_client_credentials_and_no_rates_bills_
         pytest.param({"regional_processing_uplift_multiplier_eu": 1.1}, id="regional_processing_uplift_eu"),
         pytest.param({"regional_processing_uplift_multiplier_us": 1.1}, id="regional_processing_uplift_us"),
         pytest.param({"fedramp_uplift_multiplier": 1.1}, id="fedramp_uplift"),
+        pytest.param({"background_completion_window_discount_multiplier_2h": 0.7}, id="completion_window_discount"),
     ],
 )
 @pytest.mark.asyncio

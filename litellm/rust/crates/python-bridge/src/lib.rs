@@ -75,11 +75,11 @@ mod _rust {
         claude_code_read_back,
     };
     #[pymodule_export]
-    use crate::cost::billable_service_tier;
-    #[pymodule_export]
     use crate::cost::{
         AdjustedCost, RateCard, RustCallContext, RustPriced, RustPrices, RustQuote, RustTokenUsage,
     };
+    #[pymodule_export]
+    use crate::cost::{billable_service_tier, cost_per_second};
     #[pymodule_export]
     use crate::db::{DatabaseEndpoint, RustDatabase, RustDatabaseFailure};
     #[pymodule_export]
@@ -354,6 +354,7 @@ mod tests {
                 "claude_code_looks_listed",
                 "claude_code_picker_accepts",
                 "claude_code_read_back",
+                "cost_per_second",
                 "budget_check_decision",
                 "ModelCapacity",
                 "ModelCapacityState",
