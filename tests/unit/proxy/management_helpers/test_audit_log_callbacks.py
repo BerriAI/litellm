@@ -679,9 +679,8 @@ async def test_stdout_audit_callback_redacts_passwords_in_audited_rows(monkeypat
     stdout = _FlushedStdout()
     before_value = json.dumps({"user_id": "user-1", "password": "scrypt$hash", "nested": [{"db_password": "pw", "client_secret": "cs"}]})
 
-    audit_log = _stdout_audit_log("audit-1", json.dumps({"user_email": "alice@example.com"})).model_copy(
-        update={"before_value": before_value}
-    )
+    updated_values = json.dumps({"user_email": "alice@example.com", "password": "scrypt$new-hash"})
+    audit_log = _stdout_audit_log("audit-1", updated_values).model_copy(update={"before_value": before_value})
     await _send_audit_logs(monkeypatch, stdout, ["stdout"], [audit_log])
 
     printed = json.loads(stdout.flushed)
@@ -690,7 +689,7 @@ async def test_stdout_audit_callback_redacts_passwords_in_audited_rows(monkeypat
         "password": "REDACTED",
         "nested": [{"db_password": "REDACTED", "client_secret": "REDACTED"}],
     }
-    assert json.loads(printed["updated_values"]) == {"user_email": "alice@example.com"}
+    assert json.loads(printed["updated_values"]) == {"user_email": "alice@example.com", "password": "REDACTED"}
 
 
 @pytest.mark.asyncio
@@ -733,12 +732,43 @@ async def test_stdout_audit_writer_logs_a_failed_write_and_keeps_writing(
     monkeypatch.setattr(sys, "stdout", _BrokenStdout())
     assert writer.submit("lost\n")
     await asyncio.to_thread(writer.join)
-    first_thread = writer._thread
 
     monkeypatch.setattr(sys, "stdout", _FlushedStdout())
     assert writer.submit("kept\n")
     await asyncio.to_thread(writer.join)
 
     assert sys.stdout.flushed == "kept\n"
-    assert writer._thread is first_thread
     assert [r.getMessage() for r in caplog.records] == ["Failed to write audit log to stdout"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+async def test_stdout_audit_writer_restarts_after_an_unexpected_error_kills_its_thread(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    killed_threads: list[threading.Thread] = []
+    written = threading.Event()
+
+    class _CrashingStdout(_FlushedStdout):
+        def write(self, text: str) -> int:
+            killed_threads.append(threading.current_thread())
+            raise TypeError("unexpected stdout failure")
+
+    class _SignallingStdout(_FlushedStdout):
+        def flush(self) -> None:
+            super().flush()
+            written.set()
+
+    writer = audit_logs_module._StdoutAuditLogWriter()
+    monkeypatch.setattr(sys, "stdout", _CrashingStdout())
+    assert writer.submit("lost\n")
+    await asyncio.to_thread(writer.join)
+    await asyncio.to_thread(killed_threads[0].join, 5)
+    assert not killed_threads[0].is_alive()
+
+    stdout = _SignallingStdout()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    assert writer.submit("kept\n")
+
+    assert await asyncio.to_thread(written.wait, 5)
+    assert stdout.flushed == "kept\n"
