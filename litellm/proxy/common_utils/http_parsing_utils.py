@@ -193,9 +193,20 @@ def _url_model_dispatch(request: object) -> tuple[_UrlModelDispatch, str] | None
     return (dispatch, url_model) if isinstance(url_model, str) and url_model else None
 
 
-def handler_url_model(request: object) -> str | None:
+@dataclass(frozen=True, slots=True)
+class HandlerUrlModel:
+    name: str
+    group_alias: GroupAliasAtDispatch
+
+
+def handler_url_model_dispatch(request: object) -> HandlerUrlModel | None:
     dispatched: Final = _url_model_dispatch(request)
-    return dispatched[1] if dispatched is not None else None
+    return HandlerUrlModel(dispatched[1], dispatched[0].group_alias) if dispatched is not None else None
+
+
+def handler_url_model(request: object) -> str | None:
+    dispatched: Final = handler_url_model_dispatch(request)
+    return dispatched.name if dispatched is not None else None
 
 
 def dispatched_url_model(request: object, body_model: object) -> DispatchedUrlModel | None:

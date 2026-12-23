@@ -5837,9 +5837,9 @@ def _pinned_bedrock_router(configurable_clientside_auth_params: tuple[str, ...])
                 "model_name": "pinned-bedrock",
                 "litellm_params": {
                     "model": "bedrock/us.anthropic.claude-haiku-5-5",
-                    "aws_access_key_id": "AKIA-config",
-                    "aws_secret_access_key": "config-secret",
-                    "aws_session_token": "config-session-token",
+                    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                    "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+                    "aws_session_token": "<AWS_SESSION_TOKEN>",
                     "aws_region_name": "us-east-1",
                     "configurable_clientside_auth_params": list(configurable_clientside_auth_params),
                 },
@@ -5944,8 +5944,8 @@ def test_a_model_group_named_with_a_comma_keeps_its_opt_in_where_the_name_is_nev
 ) -> None:
     opted_in_params: Final = {
         "model": "bedrock/us.anthropic.claude-haiku-5-5",
-        "aws_access_key_id": "AKIA-config",
-        "aws_secret_access_key": "config-secret",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
         "aws_region_name": "us-east-1",
         "configurable_clientside_auth_params": ["api_base", "aws_region_name"],
     }

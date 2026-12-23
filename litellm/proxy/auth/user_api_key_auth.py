@@ -180,6 +180,7 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
+    HandlerUrlModel,
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -188,7 +189,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     can_rewrite_request_model,
     dispatched_url_model,
     get_tags_from_request_body,
-    handler_url_model,
+    handler_url_model_dispatch,
     is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
@@ -450,8 +451,19 @@ class BodyCheckServedModels:
     fallback_models: tuple[str, ...]
 
 
+def _served_url_model(url_model: HandlerUrlModel, valid_token: UserAPIKeyAuth, group_alias: object) -> str:
+    match url_model.group_alias:
+        case "applied":
+            return pre_call_served_model(url_model.name, valid_token, group_alias)
+        case "ignored":
+            return url_model.name
+
+
 async def body_check_served_models(
-    request_data: Mapping[str, object], valid_token: UserAPIKeyAuth, llm_router: litellm.Router | None
+    request_data: Mapping[str, object],
+    valid_token: UserAPIKeyAuth,
+    llm_router: litellm.Router | None,
+    url_model: HandlerUrlModel | None = None,
 ) -> BodyCheckServedModels:
     from litellm.proxy import proxy_server as proxy
 
@@ -470,8 +482,9 @@ async def body_check_served_models(
         for name in selected
         if isinstance(name, str) and name
     )
+    served_url: Final = (_served_url_model(url_model, valid_token, group_alias),) if url_model is not None else ()
     return BodyCheckServedModels(
-        models=tuple(dict.fromkeys(served)),
+        models=tuple(dict.fromkeys((*served, *served_url))),
         fallback_models=tuple(
             dict.fromkeys(
                 (
@@ -3061,8 +3074,11 @@ async def _recheck_request_body_after_key_lookup(
     if not carries_aws and getattr(request.state, "deferred_model_body_check", False) is not True:
         return
     body_model: Final = request_data.get("model")
+    url_model: Final = handler_url_model_dispatch(request)
     served: Final = (
-        await body_check_served_models(request_data, user_api_key_auth_obj, llm_router) if carries_aws else None
+        await body_check_served_models(request_data, user_api_key_auth_obj, llm_router, url_model)
+        if carries_aws
+        else None
     )
     is_request_body_safe(
         request_body=body,
@@ -3075,7 +3091,7 @@ async def _recheck_request_body_after_key_lookup(
         served_models=served.models if served is not None else None,
         served_fallback_models=served.fallback_models if served is not None else (),
         body_skips_batch=parsed_body_skips_comma_batch(request),
-        url_model=handler_url_model(request),
+        url_model=url_model.name if url_model is not None else None,
     )
 
 

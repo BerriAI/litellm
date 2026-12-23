@@ -3719,10 +3719,10 @@ async def test_body_aws_fields_are_checked_against_every_model_the_key_can_be_se
         ),
     )
     if is_allowed:
-        assert (await user_api_key_auth(request=request, api_key="Bearer external-token")).api_key is not None
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
         return
     with pytest.raises(ProxyException) as rejection:
-        await user_api_key_auth(request=request, api_key="Bearer external-token")
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
     assert int(rejection.value.code) == 401
     assert field in str(rejection.value)
 
@@ -3731,8 +3731,8 @@ async def test_body_aws_fields_are_checked_against_every_model_the_key_can_be_se
 @pytest.mark.parametrize(
     "query_string, body_fields, body_model, is_allowed",
     [
-        (b"api_key=sk-caller", (), "openai/gpt-5.6,pinned-bedrock", False),
-        (b"", (("api_key", "sk-caller"),), "haiku,us", True),
+        (b"api_key=<API_KEY>", (), "openai/gpt-5.6,pinned-bedrock", False),
+        (b"", (("api_key", "<API_KEY>"),), "haiku,us", True),
         (b"", (("api_base", "https://caller.example.com/v1"),), "haiku,us", True),
     ],
     ids=[
@@ -3755,8 +3755,8 @@ async def test_the_comma_batch_judgement_follows_the_request_body_the_router_rea
 
     bedrock_params: Final = {
         "model": "bedrock/us.anthropic.claude-haiku-5-5",
-        "aws_access_key_id": "AKIA-config",
-        "aws_secret_access_key": "config-secret",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
         "aws_region_name": "us-east-1",
     }
     key_cache: Final = UserApiKeyCache()
@@ -3807,23 +3807,24 @@ async def test_the_comma_batch_judgement_follows_the_request_body_the_router_rea
         ),
     )
     if is_allowed:
-        assert (await user_api_key_auth(request=request, api_key="Bearer external-token")).api_key is not None
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
         return
     with pytest.raises(ProxyException) as rejection:
-        await user_api_key_auth(request=request, api_key="Bearer external-token")
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
     assert int(rejection.value.code) == 401
     assert "aws_region_name" in str(rejection.value)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "route_template, path, path_params, query_string, is_allowed",
+    "route_template, path, path_params, query_string, key_aliases, is_allowed",
     [
         (
             "/engines/{model:path}/chat/completions",
             "/engines/pinned-bedrock/chat/completions",
             {"model": "pinned-bedrock"},
             b"",
+            {},
             False,
         ),
         (
@@ -3831,6 +3832,7 @@ async def test_the_comma_batch_judgement_follows_the_request_body_the_router_rea
             "/engines/pinned-bedrock/completions",
             {"model": "pinned-bedrock"},
             b"",
+            {},
             False,
         ),
         (
@@ -3838,6 +3840,7 @@ async def test_the_comma_batch_judgement_follows_the_request_body_the_router_rea
             "/engines/pinned-bedrock/embeddings",
             {"model": "pinned-bedrock"},
             b"",
+            {},
             False,
         ),
         (
@@ -3845,15 +3848,41 @@ async def test_the_comma_batch_judgement_follows_the_request_body_the_router_rea
             "/engines/region-optin,pinned-bedrock/chat/completions",
             {"model": "region-optin,pinned-bedrock"},
             b"",
+            {},
             False,
         ),
-        ("/queue/chat/completions", "/queue/chat/completions", {}, b"model=pinned-bedrock", False),
+        ("/queue/chat/completions", "/queue/chat/completions", {}, b"model=pinned-bedrock", {}, False),
         (
             "/engines/{model:path}/chat/completions",
             "/engines/region-optin/chat/completions",
             {"model": "region-optin"},
             b"",
+            {},
             True,
+        ),
+        (
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            {},
+            b"model=key-alias",
+            {"key-alias": "region-optin"},
+            True,
+        ),
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/key-alias/chat/completions",
+            {"model": "key-alias"},
+            b"",
+            {"key-alias": "region-optin"},
+            True,
+        ),
+        (
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            {},
+            b"model=key-alias",
+            {"key-alias": "pinned-bedrock"},
+            False,
         ),
     ],
     ids=[
@@ -3863,6 +3892,9 @@ async def test_the_comma_batch_judgement_follows_the_request_body_the_router_rea
         "engines_chat_comma_batch",
         "queue_query_model",
         "engines_url_model_opted_in",
+        "query_model_key_alias_to_opted_in",
+        "engines_key_alias_to_opted_in",
+        "query_model_key_alias_to_pinned",
     ],
 )
 async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serves(
@@ -3871,18 +3903,19 @@ async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serv
     path: str,
     path_params: Mapping[str, str],
     query_string: bytes,
+    key_aliases: Mapping[str, str],
     is_allowed: bool,
 ) -> None:
     from litellm.proxy.proxy_server import app
     from litellm.proxy.utils import ProxyLogging
 
     async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
-        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER, aliases=dict(key_aliases))
 
     bedrock_params: Final = {
         "model": "bedrock/us.anthropic.claude-haiku-5-5",
-        "aws_access_key_id": "AKIA-config",
-        "aws_secret_access_key": "config-secret",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
         "aws_region_name": "us-east-1",
     }
     key_cache: Final = UserApiKeyCache()
@@ -3931,10 +3964,10 @@ async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serv
         ),
     )
     if is_allowed:
-        assert (await user_api_key_auth(request=request, api_key="Bearer external-token")).api_key is not None
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
         return
     with pytest.raises(ProxyException) as rejection:
-        await user_api_key_auth(request=request, api_key="Bearer external-token")
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
     assert int(rejection.value.code) == 401
     assert "aws_region_name" in str(rejection.value)
 
@@ -5192,7 +5225,7 @@ async def test_centralized_common_checks_judges_body_aws_fields_against_the_team
     ):
         await run_centralized_common_checks(
             user_api_key_auth_obj=UserAPIKeyAuth(
-                api_key="sk-test",
+                api_key="<API_KEY>",
                 token="hashed",
                 user_id="u1",
                 team_id="t1",

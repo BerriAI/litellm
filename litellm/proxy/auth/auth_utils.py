@@ -1304,7 +1304,7 @@ def is_request_body_safe(
             request_fallback_model_names(root_body),
             llm_router,
             team_id,
-            served_models=None if served_models is None else (*served_models, *route_models),
+            served_models=None if served_models is None else (*served_models, *(() if url_model else route_models)),
             served_fallback_models=served_fallback_models,
             unresolved=unresolved,
             aws_fields_reach_provider=aws_fields_reach_provider,
