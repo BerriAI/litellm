@@ -316,7 +316,12 @@ class _UnsentGoogleFields:
 
 
 def _sent_systemone_fields(fields: SystemOneRequestFields) -> Mapping[str, object]:
-    media: Final = (("images", fields.images), ("audio", fields.audio), ("videos", fields.videos))
+    media: Final = (
+        ("images", fields.images),
+        ("audio", fields.audio),
+        ("videos", fields.videos),
+        ("documents", fields.documents),
+    )
     return {
         "state": fields.state,
         "questions": fields.questions,

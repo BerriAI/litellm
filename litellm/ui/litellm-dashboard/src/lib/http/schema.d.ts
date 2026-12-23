@@ -99583,7 +99583,7 @@ export interface operations {
                         type: "image" | "audio" | "video" | "document";
                         /**
                          * Uri
-                         * @description A URL. Other providers than Gemini take it for images only
+                         * @description A URL. Other providers than Gemini take it for images and documents only
                          */
                         uri?: string | null;
                     } & {
@@ -99613,7 +99613,7 @@ export interface operations {
                         type: "image" | "audio" | "video" | "document";
                         /**
                          * Uri
-                         * @description A URL. Other providers than Gemini take it for images only
+                         * @description A URL. Other providers than Gemini take it for images and documents only
                          */
                         uri?: string | null;
                     } & {

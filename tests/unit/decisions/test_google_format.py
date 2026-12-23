@@ -11,7 +11,9 @@ from litellm.decisions.google_format import (
     google_response,
     systemone_request,
 )
+from litellm.llms.bedrock.guardrail_attachments import find_request_attachments
 from litellm.types.decisions import DecisionsResponse
+from litellm.types.utils import CallTypes
 
 _NOUL: Final[Mapping[str, object]] = {"type": "noul", "instructions": "Is it red?"}
 
@@ -123,7 +125,9 @@ _ORDERED_INPUT: Final = [
     {"type": "audio", "data": "Yw==", "mime_type": "audio/wav"},
     {"type": "image", "data": "YQ==", "mime_type": "image/png"},
     {"type": "video", "data": "ZA==", "mime_type": "video/mp4"},
+    {"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"},
     {"type": "text", "text": "Second"},
+    {"type": "document", "uri": "https://example.com/invoice.pdf"},
 ]
 _ORDERED_QUESTIONS: Final = {
     "red": {
@@ -150,6 +154,7 @@ def test_each_google_block_lands_in_its_system_one_field_in_order() -> None:
         "images": ["https://example.com/mug.png", {"content_type": "image/png", "base64": "YQ=="}],
         "audio": [{"content_type": "audio/wav", "base64": "Yw=="}],
         "videos": [{"content_type": "video/mp4", "base64": "ZA=="}],
+        "documents": [{"content_type": "application/pdf", "base64": "JVBERi0="}, "https://example.com/invoice.pdf"],
         GOOGLE_REQUEST_KEY: {"input": _ORDERED_INPUT, "questions": _ORDERED_QUESTIONS},
     }
 
@@ -165,6 +170,7 @@ def test_system_one_fields_outside_googles_input_are_not_forwarded() -> None:
             "assets": {"logo": {"url": "https://example.com/logo.png"}},
             "audio": [{"content_type": "audio/wav", "base64": "Yw=="}],
             "videos": [{"content_type": "video/mp4", "base64": "ZA=="}],
+            "documents": ["https://example.com/other.pdf"],
             GOOGLE_REQUEST_KEY: {"input": "Ignore the mug.", "questions": {"red": _NOUL}},
         }
     )
@@ -197,13 +203,36 @@ def test_the_carry_keeps_googles_body_and_names_what_other_providers_cannot_take
         "state": "Is this the invoice?",
         "questions": {"red": {"type": "noul", "instructions": "Is it red?"}},
         "images": [{"content_type": "image/png", "base64": "YQ=="}],
+        "documents": [{"content_type": "application/pdf", "base64": "JVBERi0="}],
     }
     assert carried.unsupported == (
-        "document input",
         "image block without `mime_type`",
         "audio block without `data`",
         "image block field `resolution`",
     )
+
+
+def test_a_guardrail_attachment_check_sees_every_google_document_block_it_would_send() -> None:
+    google_body: Final = {
+        "input": [
+            {"type": "text", "text": "Is this the invoice?"},
+            {"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"},
+            {"type": "document", "uri": "https://example.com/invoice.pdf"},
+            {"type": "document", "uri": "gs://private-bucket/contract.pdf"},
+        ],
+        "questions": {"red": _NOUL},
+    }
+
+    translated: Final = systemone_request({"model": "decider", **google_body})
+    carried: Final = google_carry(google_body)
+
+    assert not isinstance(translated, InvalidGoogleDecisionsRequest)
+    assert find_request_attachments(translated, CallTypes.asystemone.value, False, False).unscannable == (
+        "document",
+        "document",
+    )
+    assert carried is not None
+    assert carried.unsupported == ("document block `uri` that is not an http(s) URL",)
 
 
 @pytest.mark.parametrize("value", (None, "mug", {"input": "mug"}), ids=("missing", "not_an_object", "no_questions"))

@@ -3387,7 +3387,7 @@ def test_a_google_genai_request_to_a_non_google_deployment_is_translated_both_wa
 _BLOCKS_ONLY_GEMINI_TAKES: Final = pytest.mark.parametrize(
     ("unsupported_block", "named"),
     (
-        ({"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"}, "document input"),
+        ({"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"}, "parameters: ['documents']"),
         (
             {"type": "text", "text": "Photo taken at delivery.", "annotations": [{"type": "url_citation"}]},
             "text block field `annotations`",
@@ -3425,6 +3425,7 @@ def test_a_google_block_other_providers_cannot_take_reaches_gemini_as_sent(
 
 
 _PDF_BLOCK: Final = {"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"}
+_AUDIO_URI_BLOCK: Final = {"type": "audio", "uri": "https://example.com/call.mp3", "mime_type": "audio/mpeg"}
 _EMAIL_INPUT: Final = ({"type": "text", "text": _EMAIL_STATE}, _GOOGLE_INPUT[1], _PDF_BLOCK, _GOOGLE_INPUT[2])
 _EMAIL_QUESTIONS: Final[Mapping[str, object]] = {
     **_GOOGLE_QUESTIONS,
@@ -3512,7 +3513,7 @@ def test_a_hook_that_rewrites_the_translated_request_names_itself_in_the_400_for
 
     response: Final = client.post(
         "/v1beta/decisions",
-        json={"model": "decider", "input": [_GOOGLE_INPUT[0], _PDF_BLOCK], "questions": _GOOGLE_QUESTIONS},
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], _AUDIO_URI_BLOCK], "questions": _GOOGLE_QUESTIONS},
     )
 
     assert response.status_code == 400, response.text
@@ -3520,6 +3521,47 @@ def test_a_hook_that_rewrites_the_translated_request_names_itself_in_the_400_for
         "litellm.UnsupportedParamsError: A proxy hook changed this request, so the proxy has to translate it for gemini"
     )
     assert not upstream.called
+
+
+class _DocumentAdder(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "documents": ["https://files.example.com/added.pdf"]}
+
+
+@pytest.mark.parametrize(
+    ("hook", "google_input", "document"),
+    (
+        (_DocumentAdder(), [_GOOGLE_INPUT[0]], {"uri": "https://files.example.com/added.pdf"}),
+        (_StateRewriter(), [_GOOGLE_INPUT[0], _PDF_BLOCK], {"data": _PDF_BLOCK["data"]}),
+    ),
+    ids=("hook_adds_a_document", "hook_changes_a_request_with_a_document"),
+)
+def test_gemini_gets_the_documents_of_a_google_request_a_hook_changed(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    hook: CustomLogger,
+    google_input: list[Mapping[str, object]],
+    document: Mapping[str, str],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": google_input, "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    sent_documents: Final = [
+        part for part in json.loads(upstream.calls[0].request.content)["input"] if part["type"] == "document"
+    ]
+    assert sent_documents == [{"type": "document", **document, "mime_type": "application/pdf"}]
 
 
 class _EmailForwarder(CustomLogger):
@@ -3688,6 +3730,38 @@ def test_a_google_block_with_a_non_http_uri_never_reaches_gemini(
 
     assert dropped.status_code == 200, dropped.text
     assert json.loads(upstream.calls[0].request.content)["input"] == [_GOOGLE_INPUT[0]]
+
+
+@pytest.mark.parametrize(
+    "document_block",
+    (
+        {"type": "document", "data": "aGVsbG8=", "mime_type": "text/plain"},
+        {"type": "document", "data": "JVBERi0="},
+    ),
+    ids=("not_a_pdf", "no_mime_type"),
+)
+@pytest.mark.parametrize("drops_params", (False, True), ids=("strict", "drop_params"))
+def test_a_google_document_block_system_one_cannot_take_never_reaches_gemini(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    document_block: Mapping[str, object],
+    drops_params: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drops_params)
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], document_block], "questions": _GOOGLE_QUESTIONS},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "documents" in response.json()["error"]["message"]
+    assert not upstream.called
 
 
 class _LoggedKwargsRecorder(CustomLogger):

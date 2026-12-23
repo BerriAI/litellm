@@ -16970,7 +16970,7 @@
                                       "type": "null"
                                     }
                                   ],
-                                  "description": "A URL. Other providers than Gemini take it for images only",
+                                  "description": "A URL. Other providers than Gemini take it for images and documents only",
                                   "title": "Uri"
                                 }
                               },
@@ -17053,7 +17053,7 @@
                                         "type": "null"
                                       }
                                     ],
-                                    "description": "A URL. Other providers than Gemini take it for images only",
+                                    "description": "A URL. Other providers than Gemini take it for images and documents only",
                                     "title": "Uri"
                                   }
                                 },

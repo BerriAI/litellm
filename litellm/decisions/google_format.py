@@ -31,7 +31,9 @@ class GoogleDecisionsText(LiteLLMPydanticObjectBase):
 class GoogleDecisionsMedia(LiteLLMPydanticObjectBase):
     type: Literal["image", "audio", "video", "document"]
     data: Annotated[str | None, Field(description="Base64-encoded bytes")] = None
-    uri: Annotated[str | None, Field(description="A URL. Other providers than Gemini take it for images only")] = None
+    uri: Annotated[
+        str | None, Field(description="A URL. Other providers than Gemini take it for images and documents only")
+    ] = None
     mime_type: str | None = None
 
     model_config = ConfigDict(extra="allow", frozen=True)
@@ -132,7 +134,7 @@ GOOGLE_REQUEST_KEY: Final = GOOGLE_DECISIONS_REQUEST_KWARG
 _REQUEST_ADAPTER: Final[TypeAdapter[GoogleDecisionsRequestBody]] = TypeAdapter(GoogleDecisionsRequestBody)
 _JSON_OBJECT: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
 _GOOGLE_FIELDS: Final = frozenset({"input", "questions"})
-_SYSTEMONE_MEDIA_FIELDS: Final = ("images", "audio", "videos")
+_SYSTEMONE_MEDIA_FIELDS: Final = ("images", "audio", "videos", "documents")
 _NOT_FORWARDED_FIELDS: Final = _GOOGLE_FIELDS | {"state", "assets", *_SYSTEMONE_MEDIA_FIELDS, GOOGLE_REQUEST_KEY}
 _STATE_SEPARATOR: Final = "\n\n"
 _HTTP_URL: Final = re.compile(r"(?i)https?://\S+")
@@ -162,16 +164,18 @@ def _instruction_blocks(instructions: GoogleDecisionsInstructions | None) -> tup
             assert_never(instructions)
 
 
-def _missing_field(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | None:
-    if not isinstance(block, GoogleDecisionsMedia) or block.type == "document":
+def _untranslatable(block: GoogleDecisionsText | GoogleDecisionsMedia) -> str | None:
+    if not isinstance(block, GoogleDecisionsMedia):
         return None
+    if block.type == "document":
+        return "document block `uri` that is not an http(s) URL" if _has_non_http_uri(block) else None
     if block.data is None:
         return None if block.type == "image" and block.uri is not None else f"{block.type} block without `data`"
     return None if block.mime_type is not None else f"{block.type} block without `mime_type`"
 
 
 def _carried(block: GoogleDecisionsText | GoogleDecisionsMedia) -> bool:
-    return _missing_field(block) is None
+    return _untranslatable(block) is None
 
 
 def _has_non_http_uri(block: GoogleDecisionsText | GoogleDecisionsMedia) -> bool:
@@ -211,8 +215,7 @@ def _unsupported(body: GoogleDecisionsRequestBody) -> tuple[str, ...]:
     return tuple(
         dict.fromkeys(
             (
-                *(("document input",) if any(block.type == "document" for block in blocks) else ()),
-                *(missing for missing in map(_missing_field, blocks) if missing is not None),
+                *(missing for missing in map(_untranslatable, blocks) if missing is not None),
                 *chain.from_iterable(_extra_fields(f"{block.type} block", block) for block in blocks),
                 *chain.from_iterable(_extra_fields("text block", block) for block in instruction_blocks),
                 *chain.from_iterable(_extra_fields("question", question) for question in body.questions.values()),
@@ -268,7 +271,9 @@ def _media(block: GoogleDecisionsMedia) -> JsonValue:
 
 
 def _media_field(
-    field: str, kind: Literal["image", "audio", "video"], blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]
+    field: str,
+    kind: Literal["image", "audio", "video", "document"],
+    blocks: tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...],
 ) -> Mapping[str, JsonValue]:
     entries: Final = [
         _media(block)
@@ -286,6 +291,7 @@ def _systemone_fields(body: GoogleDecisionsRequestBody) -> Mapping[str, JsonValu
         **_media_field("images", "image", blocks),
         **_media_field("audio", "audio", blocks),
         **_media_field("videos", "video", blocks),
+        **_media_field("documents", "document", blocks),
     }
 
 
