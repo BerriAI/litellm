@@ -7,7 +7,7 @@ import os
 import queue
 import threading
 import unittest
-from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, List, Literal, Optional, Tuple, cast, get_args
@@ -3011,11 +3011,12 @@ class _ThreadRecordingEstimator:
         )
 
 
-class _ProviderStreamThatSendsItsWholeAnswerAtOnce(httpx.AsyncByteStream):
+class _ProviderStreamThatSendsItsWholeAnswerAtOnce(httpx.SyncByteStream, httpx.AsyncByteStream):
     def __init__(self) -> None:
         self.closed = False
 
-    async def __aiter__(self) -> AsyncIterator[bytes]:
+    @staticmethod
+    def _frames() -> tuple[bytes, ...]:
         created: Final = {
             "type": "response.created",
             "sequence_number": 0,
@@ -3042,35 +3043,48 @@ class _ProviderStreamThatSendsItsWholeAnswerAtOnce(httpx.AsyncByteStream):
             }
             for sequence_number in range(1, 50)
         )
-        for event in (created, *deltas):
-            yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+        return tuple(
+            f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in (created, *deltas)
+        )
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._frames()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for frame in self._frames():
+            yield frame
+
+    def close(self) -> None:
+        self.closed = True
 
     async def aclose(self) -> None:
         self.closed = True
 
 
-@pytest.mark.asyncio
-async def test_closing_a_bridged_chat_stream_mid_answer_closes_the_provider_stream_it_relays() -> None:
+def _bridged_chat_stream(provider_stream: _ProviderStreamThatSendsItsWholeAnswerAtOnce, sync: bool) -> CustomStreamWrapper:
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,
     )
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
     from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
-    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+    from litellm.responses.streaming_iterator import (
+        ResponsesAPIStreamingIterator,
+        SyncResponsesAPIStreamingIterator,
+    )
 
     logging_obj: Final = LitellmLogging(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": "tell me a story"}],
         stream=True,
-        call_type="acompletion",
+        call_type="completion" if sync else "acompletion",
         start_time=datetime.datetime(2026, 1, 1),
         litellm_call_id="bridged-chat-cut",
         function_id="bridged-chat-cut",
     )
-    provider_stream: Final = _ProviderStreamThatSendsItsWholeAnswerAtOnce()
-    chat_stream: Final = CustomStreamWrapper(
+    responses_stream_type: Final = SyncResponsesAPIStreamingIterator if sync else ResponsesAPIStreamingIterator
+    return CustomStreamWrapper(
         completion_stream=OpenAiResponsesToChatCompletionStreamIterator(
-            streaming_response=ResponsesAPIStreamingIterator(
+            streaming_response=responses_stream_type(
                 response=httpx.Response(200, stream=provider_stream),
                 model="gpt-4o-mini",
                 responses_api_provider_config=OpenAIResponsesAPIConfig(),
@@ -3078,15 +3092,32 @@ async def test_closing_a_bridged_chat_stream_mid_answer_closes_the_provider_stre
                 request_data={"model": "gpt-4o-mini", "input": "tell me a story"},
                 custom_llm_provider="openai",
             ),
-            sync_stream=False,
+            sync_stream=sync,
         ),
         model="gpt-4o-mini",
         custom_llm_provider="openai",
         logging_obj=logging_obj,
     )
 
+
+@pytest.mark.asyncio
+async def test_closing_a_bridged_chat_stream_mid_answer_closes_the_provider_stream_it_relays() -> None:
+    provider_stream: Final = _ProviderStreamThatSendsItsWholeAnswerAtOnce()
+    chat_stream: Final = _bridged_chat_stream(provider_stream, sync=False)
+
     first_chunk: Final = await chat_stream.__anext__()
     await chat_stream.aclose()
+
+    assert first_chunk.choices[0].delta.content == "word 1 "
+    assert provider_stream.closed is True
+
+
+def test_closing_a_sync_bridged_chat_stream_mid_answer_closes_the_provider_stream_it_relays() -> None:
+    provider_stream: Final = _ProviderStreamThatSendsItsWholeAnswerAtOnce()
+    chat_stream: Final = _bridged_chat_stream(provider_stream, sync=True)
+
+    first_chunk: Final = next(chat_stream)
+    chat_stream.close()
 
     assert first_chunk.choices[0].delta.content == "word 1 "
     assert provider_stream.closed is True
