@@ -111,6 +111,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_shaped_proxy_exception,
     with_litellm_call_id,
 )
+from litellm.proxy.spend_tracking.spend_log_drop_metrics import record_dropped_spend_logs
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
@@ -10392,11 +10393,13 @@ async def enqueue_spend_logs(
         prisma_client.spend_log_transactions[:] = (*rescued, *kept)
         PrismaClient.spend_log_queue_bytes = kept_bytes + sum(spend_log_row_bytes(row) for row in rescued)
     if len(kept) < len(queued):
+        dropped_count: Final = len(queued) - len(kept)
         verbose_proxy_logger.error(
             "Spend tracking - spend log queue is at its %d byte budget; dropped the %d oldest spend logs",
             max_bytes,
-            len(queued) - len(kept),
+            dropped_count,
         )
+        record_dropped_spend_logs(dropped_count, reason="queue_budget_exceeded")
 
 
 def request_spend_log_flush(prisma_client: PrismaClient) -> None:
@@ -10438,6 +10441,18 @@ async def dequeue_spend_logs(prisma_client: PrismaClient, limit: int) -> list[di
             0, PrismaClient.spend_log_queue_bytes - sum(spend_log_row_bytes(row) for row in popped)
         )
     return popped
+
+
+def _record_non_retryable_spend_log_drop(logs_to_process: Sequence[Mapping[str, object]], exc: Exception) -> None:
+    if len(logs_to_process) <= 0:
+        return
+    spend_log_error(
+        "Spend tracking - dropping %d spend log rows after non-retryable write error: %s",
+        len(logs_to_process),
+        str(exc),
+        exc=exc,
+    )
+    record_dropped_spend_logs(len(logs_to_process), reason="non_retryable_write_error")
 
 
 class ProxyUpdateSpend:
@@ -10580,6 +10595,8 @@ class ProxyUpdateSpend:
                                 len(logs_to_process),
                                 str(e),
                             )
+                        else:
+                            _record_non_retryable_spend_log_drop(logs_to_process, e)
                         raise
                     verbose_proxy_logger.warning(
                         "Spend tracking - transient DB error writing spend logs, retry %d/%d. logs_count=%d, error=%s",
@@ -11074,6 +11091,7 @@ async def _park_remaining_spend_logs(prisma_client: PrismaClient, proxy_logging_
         "Spend tracking - %d spend log rows could not be written or parked in Redis and will be lost on exit",
         len(rows),
     )
+    record_dropped_spend_logs(len(rows), reason="shutdown_unparked")
 
 
 async def monitor_spend_logs_queue(
@@ -11268,6 +11286,7 @@ async def _create_spend_logs_with_poison_isolation(
                 str(e),
                 exc=e,
             )
+            record_dropped_spend_logs(1, reason="rejected_row")
             await _keep_charges_of_dropped_logs(repo, rows)
             return budget_left
         if budget_left <= 0:
@@ -11276,6 +11295,7 @@ async def _create_spend_logs_with_poison_isolation(
                 "isolation failure budget exhausted for this flush",
                 len(rows),
             )
+            record_dropped_spend_logs(len(rows), reason="isolation_budget_exhausted")
             await _keep_charges_of_dropped_logs(repo, rows)
             return 0
         mid: Final = len(rows) // 2
@@ -11286,6 +11306,7 @@ async def _create_spend_logs_with_poison_isolation(
                 "isolation failure budget exhausted for this flush",
                 len(rows) - mid,
             )
+            record_dropped_spend_logs(len(rows) - mid, reason="isolation_budget_exhausted")
             await _keep_charges_of_dropped_logs(repo, rows[mid:])
             return 0
         return await _create_spend_logs_with_poison_isolation(repo, rows[mid:], remaining)

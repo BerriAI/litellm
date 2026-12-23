@@ -462,8 +462,10 @@ class PrismaWrapper:
 
         # Background token refresh task management
         self._token_refresh_task: asyncio.Task[None] | None = None
+        self._fallback_refresh_task: asyncio.Task[None] | None = None
         self._reconnection_lock = asyncio.Lock()
         self._last_refresh_time: datetime | None = None
+        self._last_refresh_failure_monotonic: float | None = None
         self._active_drain_tracker = self._instrument_prisma_client(original_prisma)
         self._retirement_tasks: frozenset[asyncio.Task[None]] = frozenset()
 
@@ -619,7 +621,13 @@ class PrismaWrapper:
                 await prisma_client.connect(timeout)
         except (Exception, asyncio.CancelledError):
             if new_connection:
-                await prisma_client.disconnect()
+                try:
+                    await prisma_client.disconnect()
+                except Exception as disconnect_error:  # noqa: BLE001  # preserve the connect failure if cleanup fails
+                    verbose_proxy_logger.debug(
+                        "Ignoring disconnect failure during failed Prisma connect cleanup: %s",
+                        disconnect_error,
+                    )
             raise
 
     @staticmethod
@@ -896,7 +904,11 @@ class PrismaWrapper:
             self._expected_engine_deaths.add(old_engine_pid)
             await self._kill_engine_process(old_engine_pid)
 
-        datasource: Final = DatasourceOverride(url=new_db_url) if self._recreate_uses_datasource else None
+        previous_db_url: Final = os.getenv(self._db_url_env_var)
+        minted_db_url: Final = self._mint_fresh_token_for_recreate(new_db_url)
+        effective_db_url: Final = minted_db_url or new_db_url
+
+        datasource: Final = DatasourceOverride(url=effective_db_url) if self._recreate_uses_datasource else None
         if http_client is not None and datasource is not None:
             self._original_prisma = Prisma(http=http_client, datasource=datasource)
         elif http_client is not None:
@@ -906,8 +918,14 @@ class PrismaWrapper:
         else:
             self._original_prisma = Prisma()
 
-        await self._connect_prisma(self._original_prisma)
-        self._engine_db_url = new_db_url
+        try:
+            await self._connect_prisma(self._original_prisma)
+        except (Exception, asyncio.CancelledError):
+            if minted_db_url is not None:
+                self._restore_db_url_env(previous_db_url)
+            raise
+        self._engine_db_url = effective_db_url
+        self._last_refresh_failure_monotonic = None
         self._active_drain_tracker = self._instrument_prisma_client(self._original_prisma)
         self._engine_generation += 1
 
@@ -982,12 +1000,46 @@ class PrismaWrapper:
             self.token_label,
         )
 
+    def _restore_db_url_env(self, previous_db_url: str | None) -> None:
+        if previous_db_url is None:
+            os.environ.pop(self._db_url_env_var, None)
+        else:
+            os.environ[self._db_url_env_var] = previous_db_url
+
+    def _mint_fresh_token_for_recreate(self, new_db_url: str) -> str | None:
+        if (
+            self._token_auth is None
+            or self._recreate_uses_datasource
+            or self._token_refresh_not_needed(new_db_url)
+        ):
+            return None
+        try:
+            return self.get_rds_iam_token()
+        except Exception as e:  # noqa: BLE001  # fall back to the caller-supplied URL if minting fails
+            verbose_proxy_logger.warning(
+                "%sCould not mint a fresh %s before recreating Prisma client; using existing URL: %s",
+                self._log_prefix,
+                self.token_label,
+                e,
+            )
+            return None
+
     async def stop_token_refresh_task(self) -> None:
         """
         Stop the background token refresh task gracefully.
 
         Should be called during application shutdown to clean up resources.
         """
+        if self._fallback_refresh_task is not None:
+            fallback_task: Final = self._fallback_refresh_task
+            self._fallback_refresh_task = None
+            if not fallback_task.done():
+                fallback_task.cancel()
+                try:
+                    await fallback_task
+                except asyncio.CancelledError:
+                    pass
+
         if self._token_refresh_task is None:
             return
 
@@ -1018,17 +1070,19 @@ class PrismaWrapper:
             self.TOKEN_REFRESH_BUFFER_SECONDS,
         )
 
+        consecutive_failures = 0  # rebind-ok: tracks exponential backoff across failed refresh attempts
         while True:
             try:
-                # Calculate exactly how long to sleep until next refresh
-                sleep_seconds = self._calculate_seconds_until_refresh()
+                if consecutive_failures == 0:
+                    # Calculate exactly how long to sleep until next refresh
+                    sleep_seconds = self._calculate_seconds_until_refresh()
 
-                if sleep_seconds > 0:
-                    verbose_proxy_logger.info(
-                        f"{self._log_prefix}{self.token_label} refresh scheduled in "
-                        f"{sleep_seconds:.0f} seconds ({sleep_seconds / 60:.1f} minutes)"
-                    )
-                    await asyncio.sleep(sleep_seconds)
+                    if sleep_seconds > 0:
+                        verbose_proxy_logger.info(
+                            f"{self._log_prefix}{self.token_label} refresh scheduled in "
+                            f"{sleep_seconds:.0f} seconds ({sleep_seconds / 60:.1f} minutes)"
+                        )
+                        await asyncio.sleep(sleep_seconds)
 
                 # Refresh the token
                 verbose_proxy_logger.info(
@@ -1037,6 +1091,7 @@ class PrismaWrapper:
                     self.token_label,
                 )
                 await self._safe_refresh_token()
+                consecutive_failures = 0
 
             except asyncio.CancelledError:
                 verbose_proxy_logger.info(
@@ -1046,16 +1101,21 @@ class PrismaWrapper:
                 )
                 break
             except Exception as e:
+                retry_delay = min(
+                    self.TOKEN_REFRESH_MIN_SLEEP_SECONDS * (1 << min(consecutive_failures, 10)),
+                    self.FALLBACK_REFRESH_INTERVAL_SECONDS,
+                )
+                consecutive_failures += 1
                 verbose_proxy_logger.error(
                     "%sError in %s refresh loop: %s. Retrying in %ss...",
                     self._log_prefix,
                     self.token_label,
                     e,
-                    self.FALLBACK_REFRESH_INTERVAL_SECONDS,
+                    retry_delay,
                 )
-                # On error, wait before retrying to avoid tight error loops
+                # Back off exponentially on consecutive failures to retry before expiry without spinning
                 try:
-                    await asyncio.sleep(self.FALLBACK_REFRESH_INTERVAL_SECONDS)
+                    await asyncio.sleep(retry_delay)
                 except asyncio.CancelledError:
                     break
 
@@ -1073,6 +1133,7 @@ class PrismaWrapper:
             # the engine that refresh just spawned (issue #29176), so coalesce
             # by skipping when the current token still has comfortable runway.
             if self._token_refresh_not_needed(self._engine_token_url()):
+                self._last_refresh_failure_monotonic = None
                 verbose_proxy_logger.debug(
                     "%s%s still fresh; skipping redundant refresh.",
                     self._log_prefix,
@@ -1081,23 +1142,30 @@ class PrismaWrapper:
                 return
 
             previous_db_url: Final = os.getenv(self._db_url_env_var)
-            new_db_url: Final = self.get_rds_iam_token()
+            try:
+                new_db_url: Final = self.get_rds_iam_token()
+            except Exception:
+                self._last_refresh_failure_monotonic = time.monotonic()
+                raise
             if new_db_url:
                 try:
                     await self._replace_prisma_client_for_token_refresh_locked(new_db_url)
-                except (Exception, asyncio.CancelledError):
-                    if previous_db_url is None:
-                        os.environ.pop(self._db_url_env_var, None)
-                    else:
-                        os.environ[self._db_url_env_var] = previous_db_url
+                except asyncio.CancelledError:
+                    self._restore_db_url_env(previous_db_url)
+                    raise
+                except Exception:
+                    self._restore_db_url_env(previous_db_url)
+                    self._last_refresh_failure_monotonic = time.monotonic()
                     raise
                 self._last_refresh_time = datetime.utcnow()
+                self._last_refresh_failure_monotonic = None
                 verbose_proxy_logger.info(
                     "%s%s refreshed successfully.",
                     self._log_prefix,
                     self.token_label,
                 )
             else:
+                self._last_refresh_failure_monotonic = time.monotonic()
                 verbose_proxy_logger.error(
                     "%sFailed to generate new %s during proactive refresh",
                     self._log_prefix,
@@ -1148,6 +1216,39 @@ class PrismaWrapper:
         @property
         def litellm_shadowevaljob(self) -> TableActions[prisma_models.LiteLLM_ShadowEvalJob]: ...
 
+    def _on_fallback_refresh_done(self, task: asyncio.Task[None]) -> None:
+        if self._fallback_refresh_task is task:
+            self._fallback_refresh_task = None
+        if task.cancelled():
+            return
+        exc: Final = task.exception()
+        if exc is not None:
+            verbose_proxy_logger.error(
+                "%sFallback %s refresh task failed: %s",
+                self._log_prefix,
+                self.token_label,
+                exc,
+            )
+
+    def _schedule_fallback_refresh(self, running_loop: asyncio.AbstractEventLoop) -> None:
+        if self._fallback_refresh_task is not None and not self._fallback_refresh_task.done():
+            return
+        if self._reconnection_lock.locked():
+            return
+        last_failure: Final = self._last_refresh_failure_monotonic
+        if last_failure is not None and (time.monotonic() - last_failure) < self.TOKEN_REFRESH_MIN_SLEEP_SECONDS:
+            return
+        verbose_proxy_logger.warning(
+            "%s%s expired in __getattr__ - proactive refresh "
+            "may have failed. Scheduling async refresh; the current "
+            "request may fail and be retried with the fresh token.",
+            self._log_prefix,
+            self.token_label,
+        )
+        task: Final = running_loop.create_task(self._safe_refresh_token())
+        self._fallback_refresh_task = task
+        task.add_done_callback(self._on_fallback_refresh_done)
+
     def __getattr__(self, name: str):
         """
         Proxy attribute access to the underlying Prisma client.
@@ -1181,17 +1282,7 @@ class PrismaWrapper:
                     running_loop = None
 
                 if running_loop is not None:
-                    verbose_proxy_logger.warning(
-                        "%s%s expired in __getattr__ - proactive refresh "
-                        "may have failed. Scheduling async refresh; the current "
-                        "request may fail and be retried with the fresh token.",
-                        self._log_prefix,
-                        self.token_label,
-                    )
-                    # Non-blocking: schedule the locked refresh on the
-                    # running loop. The reconnection lock inside
-                    # `_safe_refresh_token` coalesces concurrent triggers.
-                    running_loop.create_task(self._safe_refresh_token())
+                    self._schedule_fallback_refresh(running_loop)
                 else:
                     verbose_proxy_logger.warning(
                         "%s%s expired in __getattr__ - proactive refresh "

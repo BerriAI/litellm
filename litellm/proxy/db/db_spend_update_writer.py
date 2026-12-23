@@ -2061,6 +2061,14 @@ class DBSpendUpdateWriter:
                 exc=e,
             )
 
+    @staticmethod
+    def _is_database_configured() -> bool:
+        if os.getenv("DATABASE_URL") or os.getenv("DATABASE_HOST"):
+            return True
+        from litellm.proxy.proxy_server import current_general_settings
+
+        return bool(current_general_settings().get("database_url"))
+
     async def _insert_spend_log_to_db(
         self,
         payload: Mapping[str, object],
@@ -2079,6 +2087,15 @@ class DBSpendUpdateWriter:
             await enqueue_spend_logs(prisma_client, (payload,))
             if _turn_chains_through_the_db(_SPEND_METADATA_ADAPTER.validate_python(payload), llm_router):
                 request_spend_log_flush(prisma_client)
+        elif PrismaDBExceptionHandler.should_allow_request_on_db_unavailable() and self._is_database_configured():
+            from litellm.proxy.spend_tracking.spend_log_drop_metrics import record_dropped_spend_logs
+
+            verbose_proxy_logger.error(
+                "Spend tracking - dropping spend log because prisma_client is None while "
+                "allow_requests_on_db_unavailable is enabled. request_id=%s",
+                payload.get("request_id"),
+            )
+            record_dropped_spend_logs(1, reason="db_unavailable_no_client")
         else:
             verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
 

@@ -901,3 +901,207 @@ def test_migration_dry_run_summary_needs_database_url(unset_database_url):
     from litellm.proxy.db.prisma_client import PrismaManager
 
     assert PrismaManager.migration_dry_run_summary(use_migrate=True) == (False, "DATABASE_URL is not set.")
+
+
+@pytest.mark.asyncio
+async def test_getattr_deduplicates_fallback_refresh_and_cools_down_after_enomem(
+    azure_env: None,
+    frozen_clock: time_machine.Coordinates,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_prisma_binary: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Issue #61012: once a token expires, repeated __getattr__ calls must not storm
+    concurrent refresh tasks or leak unretrieved task exceptions after ENOMEM."""
+    import errno
+
+    import litellm.proxy.db.prisma_client as prisma_client_mod
+
+    monotonic_now = 100.0
+    monkeypatch.setattr(prisma_client_mod.time, "monotonic", lambda: monotonic_now)
+
+    expired_url: Final = _db_url_with_token(_entra_jwt(-60))
+    monkeypatch.setenv("DATABASE_URL", expired_url)
+    wrapper: Final = _azure_wrapper(_entra_jwt(3600))
+    wrapper._engine_db_url = expired_url
+
+    release_connect: Final = asyncio.Event()
+
+    async def _failing_connect() -> None:
+        await release_connect.wait()
+        raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+    failing_replacement: Final = MagicMock(
+        connect=AsyncMock(side_effect=_failing_connect),
+        disconnect=AsyncMock(),
+        is_connected=MagicMock(return_value=False),
+    )
+    mock_prisma_binary.Prisma.return_value = failing_replacement
+
+    with _capturing_proxy_logs(caplog, logging.ERROR):
+        for _ in range(5):
+            _ = wrapper.litellm_usertable
+
+        in_flight: Final = [
+            task
+            for task in asyncio.all_tasks()
+            if getattr(task.get_coro(), "__qualname__", "") == "PrismaWrapper._safe_refresh_token"
+        ]
+        assert len(in_flight) == 1
+        assert wrapper._fallback_refresh_task is in_flight[0]
+
+        release_connect.set()
+        results: Final = await asyncio.gather(*in_flight, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    assert len(results) == 1
+    assert isinstance(results[0], OSError)
+    assert results[0].errno == errno.ENOMEM
+    assert wrapper._fallback_refresh_task is None
+    assert wrapper._last_refresh_failure_monotonic == 100.0
+    assert any("Fallback Azure Entra token refresh task failed" in r.getMessage() for r in caplog.records)
+
+    # Inside the failure cooldown window, attribute access must not spawn another task.
+    _ = wrapper.litellm_usertable
+    assert wrapper._fallback_refresh_task is None
+
+    # Once cooldown passes and memory pressure clears, the next access schedules recovery.
+    monotonic_now = 100.0 + PrismaWrapper.TOKEN_REFRESH_MIN_SLEEP_SECONDS + 1.0
+    healthy_replacement: Final = MagicMock(
+        connect=AsyncMock(),
+        disconnect=AsyncMock(),
+        is_connected=MagicMock(return_value=False),
+    )
+    mock_prisma_binary.Prisma.return_value = healthy_replacement
+
+    _ = wrapper.litellm_usertable
+    recovery_task: Final = wrapper._fallback_refresh_task
+    assert recovery_task is not None
+    await recovery_task
+    await asyncio.sleep(0)
+
+    assert wrapper._original_prisma is healthy_replacement
+    assert wrapper._fallback_refresh_task is None
+    assert wrapper._last_refresh_failure_monotonic is None
+
+
+@pytest.mark.asyncio
+async def test_token_refresh_loop_backs_off_exponentially_on_enomem_and_resets_after_success(
+    azure_env: None,
+    frozen_clock: time_machine.Coordinates,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_prisma_binary: MagicMock,
+) -> None:
+    """Proactive refresh failures must back off from TOKEN_REFRESH_MIN_SLEEP_SECONDS up to
+    FALLBACK_REFRESH_INTERVAL_SECONDS so transient ENOMEM retries before token expiry."""
+    import errno
+
+    expired_url: Final = _db_url_with_token(_entra_jwt(-60))
+    monkeypatch.setenv("DATABASE_URL", expired_url)
+    wrapper: Final = _azure_wrapper(_entra_jwt(3600))
+    wrapper._engine_db_url = expired_url
+
+    attempts = 0
+    healthy_replacement: Final = MagicMock(
+        connect=AsyncMock(),
+        disconnect=AsyncMock(),
+        is_connected=MagicMock(return_value=False),
+    )
+
+    def _build_prisma() -> MagicMock:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3:
+            return MagicMock(
+                connect=AsyncMock(side_effect=OSError(errno.ENOMEM, "Cannot allocate memory")),
+                disconnect=AsyncMock(),
+                is_connected=MagicMock(return_value=False),
+            )
+        return healthy_replacement
+
+    mock_prisma_binary.Prisma.side_effect = _build_prisma
+
+    sleeps: Final[list[float]] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) >= 5:
+            raise asyncio.CancelledError
+
+    with patch("asyncio.sleep", _record_sleep):
+        await wrapper._token_refresh_loop()
+
+    assert sleeps == [
+        PrismaWrapper.TOKEN_REFRESH_MIN_SLEEP_SECONDS,
+        PrismaWrapper.TOKEN_REFRESH_MIN_SLEEP_SECONDS,
+        PrismaWrapper.TOKEN_REFRESH_MIN_SLEEP_SECONDS * 2,
+        PrismaWrapper.TOKEN_REFRESH_MIN_SLEEP_SECONDS * 4,
+        3600 - PrismaWrapper.TOKEN_REFRESH_BUFFER_SECONDS,
+    ]
+    assert wrapper._original_prisma is healthy_replacement
+
+
+@pytest.mark.asyncio
+async def test_recreate_prisma_client_mints_fresh_token_when_existing_url_expired(
+    azure_env: None,
+    frozen_clock: time_machine.Coordinates,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_prisma_binary: MagicMock,
+) -> None:
+    """Reconnect paths calling recreate_prisma_client(DATABASE_URL) must mint a fresh
+    token when the existing URL token is expired instead of spawning an engine with it."""
+    expired_url: Final = _db_url_with_token(_entra_jwt(-60))
+    monkeypatch.setenv("DATABASE_URL", expired_url)
+    fresh_token: Final = _entra_jwt(3600)
+    wrapper: Final = _azure_wrapper(fresh_token)
+    wrapper._engine_db_url = expired_url
+
+    seen_urls: Final[list[str | None]] = []
+
+    async def _capture_connect() -> None:
+        seen_urls.append(os.environ.get("DATABASE_URL"))
+
+    replacement: Final = MagicMock(
+        connect=AsyncMock(side_effect=_capture_connect),
+        disconnect=AsyncMock(),
+        is_connected=MagicMock(return_value=False),
+    )
+    mock_prisma_binary.Prisma.return_value = replacement
+
+    recreated: Final = await wrapper.recreate_prisma_client(expired_url)
+
+    assert recreated is True
+    expected_url: Final = _entra_minted_db_url(fresh_token)
+    assert seen_urls == [expected_url]
+    assert os.environ["DATABASE_URL"] == expected_url
+    assert wrapper._calculate_seconds_until_refresh() == 3600 - PrismaWrapper.TOKEN_REFRESH_BUFFER_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_recreate_prisma_client_restores_url_and_preserves_enomem_when_cleanup_disconnect_fails(
+    azure_env: None,
+    frozen_clock: time_machine.Coordinates,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_prisma_binary: MagicMock,
+) -> None:
+    """If spawning the replacement engine fails with ENOMEM and cleanup disconnect() raises,
+    the original OSError(ENOMEM) must propagate and DATABASE_URL must be restored."""
+    import errno
+
+    expired_url: Final = _db_url_with_token(_entra_jwt(-60))
+    monkeypatch.setenv("DATABASE_URL", expired_url)
+    wrapper: Final = _azure_wrapper(_entra_jwt(3600))
+    wrapper._engine_db_url = expired_url
+
+    replacement: Final = MagicMock(
+        connect=AsyncMock(side_effect=OSError(errno.ENOMEM, "Cannot allocate memory")),
+        disconnect=AsyncMock(side_effect=RuntimeError("engine process never spawned")),
+        is_connected=MagicMock(return_value=False),
+    )
+    mock_prisma_binary.Prisma.return_value = replacement
+
+    with pytest.raises(OSError) as exc_info:
+        await wrapper.recreate_prisma_client(expired_url)
+
+    assert exc_info.value.errno == errno.ENOMEM
+    assert os.environ["DATABASE_URL"] == expired_url
