@@ -175,11 +175,18 @@ function McpGrantView({
 
 function McpServerBadge({ server }: { server: ResolvedMcpServer }) {
   const { t } = useTranslation();
-  const tools = server.allowedTools ?? [];
-  if (tools.length === 0 || mcpGrantsAllTools(server.allowedTools)) {
+  if (server.allowedTools === undefined || mcpGrantsAllTools(server.allowedTools)) {
     return (
       <Badge variant="secondary" title={server.identifier}>
         {server.name}
+      </Badge>
+    );
+  }
+  const tools = server.allowedTools;
+  if (tools.length === 0) {
+    return (
+      <Badge variant="destructive" title={server.identifier}>
+        {t("keyDetail.overview.access.serverNoTools", { name: server.name })}
       </Badge>
     );
   }
