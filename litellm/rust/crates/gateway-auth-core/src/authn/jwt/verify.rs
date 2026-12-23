@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     iter,
     sync::{LazyLock, Mutex},
     time::Duration,
@@ -43,7 +43,9 @@ static WILDCARD_DISCOVERY_LIMITER: LazyLock<WildcardDiscoveryLimiter> = LazyLock
 });
 
 struct WildcardDiscoveryState {
-    in_flight: usize,
+    /// Active in-flight fetches keyed by cache key, tracking how many callers share each URL so
+    /// concurrent startup requests for the same AWS issuer coalesce under one permit.
+    in_flight_keys: HashMap<String, usize>,
     window_start_secs: Option<i64>,
     window_count: usize,
 }
@@ -55,16 +57,25 @@ struct WildcardDiscoveryLimiter {
     state: Mutex<WildcardDiscoveryState>,
 }
 
-struct WildcardDiscoveryPermit<'a>(&'a WildcardDiscoveryLimiter);
+struct WildcardDiscoveryPermit<'a> {
+    limiter: &'a WildcardDiscoveryLimiter,
+    cache_key: String,
+}
 
 impl Drop for WildcardDiscoveryPermit<'_> {
     fn drop(&mut self) {
         let mut state = self
-            .0
+            .limiter
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.in_flight = state.in_flight.saturating_sub(1);
+        if let Some(waiters) = state.in_flight_keys.get_mut(&self.cache_key) {
+            if *waiters <= 1 {
+                state.in_flight_keys.remove(&self.cache_key);
+            } else {
+                *waiters -= 1;
+            }
+        }
     }
 }
 
@@ -74,19 +85,26 @@ impl WildcardDiscoveryLimiter {
             max_concurrent,
             max_per_window,
             state: Mutex::new(WildcardDiscoveryState {
-                in_flight: 0,
+                in_flight_keys: HashMap::new(),
                 window_start_secs: None,
                 window_count: 0,
             }),
         }
     }
 
-    fn try_acquire(&self, now: Timestamp) -> Option<WildcardDiscoveryPermit<'_>> {
+    fn try_acquire(&self, cache_key: &str, now: Timestamp) -> Option<WildcardDiscoveryPermit<'_>> {
         let now_secs = now.as_second();
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(waiters) = state.in_flight_keys.get_mut(cache_key) {
+            *waiters += 1;
+            return Some(WildcardDiscoveryPermit {
+                limiter: self,
+                cache_key: cache_key.to_owned(),
+            });
+        }
         let expired = state
             .window_start_secs
             .is_none_or(|start| now_secs.saturating_sub(start) >= WILDCARD_DISCOVERY_WINDOW_SECS);
@@ -94,12 +112,17 @@ impl WildcardDiscoveryLimiter {
             state.window_start_secs = Some(now_secs);
             state.window_count = 0;
         }
-        if state.in_flight >= self.max_concurrent || state.window_count >= self.max_per_window {
+        if state.in_flight_keys.len() >= self.max_concurrent
+            || state.window_count >= self.max_per_window
+        {
             return None;
         }
-        state.in_flight += 1;
+        state.in_flight_keys.insert(cache_key.to_owned(), 1);
         state.window_count += 1;
-        Some(WildcardDiscoveryPermit(self))
+        Some(WildcardDiscoveryPermit {
+            limiter: self,
+            cache_key: cache_key.to_owned(),
+        })
     }
 }
 /// JWT-SVID 2.1: RS, ES and PS. ES512 is absent only because `verifier` cannot check it.
@@ -735,7 +758,7 @@ async fn refresh_or_record_outage(
         }));
     }
     let _permit = match discovery_limiter {
-        Some(limiter) => match limiter.try_acquire(now) {
+        Some(limiter) => match limiter.try_acquire(cache_key, now) {
             Some(permit) => Some(permit),
             None => {
                 return Ok(Err(KeyFailure::Unreachable {
@@ -3270,22 +3293,27 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     fn wildcard_discovery_limiter_bounds_concurrency_and_window_rate() {
         let limiter = WildcardDiscoveryLimiter::new(1, 2);
 
-        let first = limiter.try_acquire(AT);
+        let first = limiter.try_acquire("key-a", AT);
         assert!(first.is_some());
-        // Concurrency cap blocks a second concurrent acquisition until the first permit drops.
-        assert!(limiter.try_acquire(AT).is_none());
+        // Concurrent callers for the same in-flight key coalesce under the first permit.
+        let coalesced = limiter.try_acquire("key-a", AT);
+        assert!(coalesced.is_some());
+        // A different uncached key is blocked by the concurrency cap until all permits for key-a drop.
+        assert!(limiter.try_acquire("key-b", AT).is_none());
         drop(first);
+        assert!(limiter.try_acquire("key-b", AT).is_none());
+        drop(coalesced);
 
-        let second = limiter.try_acquire(AT);
+        let second = limiter.try_acquire("key-b", AT);
         assert!(second.is_some());
         drop(second);
 
-        // Window budget (2) is now exhausted until 60 seconds elapse.
-        assert!(limiter.try_acquire(AT).is_none());
+        // Window budget (2 distinct uncached fetches) is now exhausted until 60 seconds elapse.
+        assert!(limiter.try_acquire("key-c", AT).is_none());
         let after_window = AT
             .checked_add(SignedDuration::from_secs(WILDCARD_DISCOVERY_WINDOW_SECS))
             .unwrap();
-        assert!(limiter.try_acquire(after_window).is_some());
+        assert!(limiter.try_acquire("key-c", after_window).is_some());
     }
 
     #[rstest]
