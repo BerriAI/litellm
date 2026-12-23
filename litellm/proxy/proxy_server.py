@@ -28,6 +28,7 @@ from collections.abc import (
     Coroutine,
     Generator,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     Sequence,
@@ -398,6 +399,7 @@ from litellm.constants import (
     DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL,
     DEFAULT_MAX_LRU_CACHE_SIZE,
     DEFAULT_MODEL_CREATED_AT_TIME,
+    JWT_SESSION_KEY_PREFIX,
     LITELLM_PROXY_ADMIN_NAME,
     LITELLM_PROXY_BUDGET_NAME,
     MONTHLY_SPEND_REPORT_JOB_ID,
@@ -653,7 +655,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
 from litellm.proxy.common_utils.load_config_utils import BucketReadErrorLog, get_config_from_bucket
-from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse, rendered_model_response
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
     CallerAliases,
@@ -3977,6 +3979,8 @@ async def _accounting_scope_windows(
 async def _stored_budget_limits(entity_type: Litellm_EntityType, entity_id: str) -> object:
     """Read only: caching the row here could race a delete and put a just-deleted key back into the auth cache."""
     if prisma_client is None:
+        return None
+    if entity_type == Litellm_EntityType.KEY and entity_id.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
         return None
     absent_key: Final = budget_windows_absent_cache_key(entity_type.value, entity_id)
     if _budget_windows_absent_marker(absent_key) is True:
@@ -15155,7 +15159,7 @@ async def embeddings(
             version=version,
         )
 
-        return response
+        return rendered_model_response(response, fastapi_response)
     except Exception as e:
         raise await base_llm_response_processor.handle_llm_api_exception(
             e=_embedding_block_exception(e) if isinstance(e, ModifyResponseException) else e,
@@ -18266,6 +18270,14 @@ async def non_admin_all_models(
     return unique_models
 
 
+def _ids_and_owning_teams(deployments: Iterable[DeploymentTypedDict]) -> Iterator[tuple[str, str | None]]:
+    for deployment in deployments:
+        model_id: object = deployment.get("model_info", {}).get("id")
+        owning_team: object = deployment.get("model_info", {}).get("team_id")
+        if isinstance(model_id, str):
+            yield model_id, owning_team if isinstance(owning_team, str) else None
+
+
 def _add_team_models_to_all_models(
     team_db_objects_typed: list[LiteLLM_TeamTable],
     llm_router: Router,
@@ -18276,32 +18288,29 @@ def _add_team_models_to_all_models(
     team_models: Final[dict[str, set[str]]] = {}
     registry: Final = llm_router.registry()
     proxy_model_list: Final = registry.names()
+    deployed_model_names: Final = frozenset(proxy_model_list)
     model_access_groups: Final = registry.access_groups()
+    any_team_reaches_every_model: Final = any(
+        not team.models or SpecialModelNames.all_proxy_models.value in team.models for team in team_db_objects_typed
+    )
+    deployment_ids_and_owning_teams: Final = tuple(
+        _ids_and_owning_teams((registry.deployments() or ()) if any_team_reaches_every_model else ())
+    )
 
     for team_object in team_db_objects_typed:
         if (
             not team_object.models  # None or empty list = all model access
             or SpecialModelNames.all_proxy_models.value in team_object.models
         ):
-            model_list = registry.deployments()
-            if model_list is not None:
-                for model in model_list:
-                    model_id = model.get("model_info", {}).get("id", None)
-                    if model_id is None:
-                        continue
-                    # if team model id set, check if team id in user_teams
-                    team_model_id = model.get("model_info", {}).get("team_id", None)
-                    can_add_model = False
-                    if team_model_id is None or team_model_id in team_object.team_id:
-                        can_add_model = True
-
-                    if can_add_model:
-                        team_models.setdefault(model_id, set()).add(team_object.team_id)
+            for model_id, team_model_id in deployment_ids_and_owning_teams:
+                if team_model_id is None or team_model_id in team_object.team_id:
+                    team_models.setdefault(model_id, set()).add(team_object.team_id)
         else:
             resolved_model_names = get_team_models(
                 team_models=team_object.models,
                 proxy_model_list=proxy_model_list,
                 model_access_groups=model_access_groups,
+                deployed_model_names=deployed_model_names,
             )
             for model_name in resolved_model_names:
                 _models = registry.deployments(model_name=model_name, team_id=team_object.team_id)
@@ -21887,7 +21896,7 @@ async def onboarding(invite_link: str, request: Request):
         master_key,
         algorithm="HS256",
     )
-    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(user_obj.user_role)
 
     returned_ui_token_object: Final = ReturnedUITokenObject(
         user_id=user_obj.user_id,
@@ -21999,7 +22008,7 @@ async def _generate_onboarding_ui_session_token(user_obj: _UserTableRow) -> str:
 
     from litellm.types.proxy.ui_sso import ReturnedUITokenObject
 
-    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(user_obj.user_role)
     returned_ui_token_object: Final = ReturnedUITokenObject(
         user_id=user_obj.user_id,
         key=key,

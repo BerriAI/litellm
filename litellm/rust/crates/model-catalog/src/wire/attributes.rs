@@ -362,6 +362,7 @@ provider_config! {
         supports_converse_cache_point: bool,
         supports_converse_reasoning_effort_block: bool,
         supports_converse_tool_result_images: bool,
+        supports_converse_ultrafast_service_tier: bool,
         supports_embedding_image_input: bool,
         supports_image_input: bool,
         supports_invoke_messages: bool,
