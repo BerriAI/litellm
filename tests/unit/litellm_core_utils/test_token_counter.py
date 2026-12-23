@@ -5081,6 +5081,18 @@ def test_token_count_memo_counts_a_repeated_short_text_once():
     assert counter.calls == 1
 
 
+def test_token_count_memo_returns_a_cached_count_while_another_thread_holds_its_lock():
+    memo: Final = TokenCountMemo()
+    count: Final = memo.wrap(object(), _CallCountingCounter())
+    expected: Final = count(_MEMOIZED_TEXT)
+
+    with ThreadPoolExecutor(max_workers=1) as pool, memo._lock:
+        hit: Final = pool.submit(count, _MEMOIZED_TEXT)
+        wait((hit,), timeout=5)
+        assert hit.done(), "a memo hit waited for the lock another thread holds"
+    assert hit.result() == expected
+
+
 def test_token_count_memo_counts_text_below_the_threshold_every_time():
     counter: Final = _CallCountingCounter()
     count: Final = TokenCountMemo(min_chars=1024).wrap(object(), counter)
