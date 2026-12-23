@@ -155,6 +155,21 @@ resource "litellm_mcp_server" "crm" {
 
 The proxy encrypts the credentials at rest and never returns them on read, so the only copy outside the proxy is the variable you pass in.
 
+### AWS SigV4 MCP Server with Allowed Tools
+
+```terraform
+resource "litellm_mcp_server" "agentcore" {
+  server_name = "agentcore_gateway"
+  url         = "https://<gateway-id>.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"
+  transport   = "http"
+  auth_type   = "aws_sigv4"
+
+  aws_region_name  = "us-east-1"
+  aws_service_name = "bedrock-agentcore"
+  allowed_tools    = ["ws___WebSearch"]
+}
+```
+
 ## Argument Reference
 
 The following arguments are supported:
@@ -203,7 +218,19 @@ When the upstream URL, issuer, or authentication type changes, Terraform resends
 * `client_id` - (Optional) OAuth 2.0 client id the proxy presents to the server's token endpoint (`oauth2` auth types). Not a secret, stored in state.
 * `client_secret_wo` - (Optional, Write-only, Sensitive) OAuth 2.0 client secret paired with `client_id`. Never written to plan or state. Requires Terraform 1.11 or later, `client_id` and `client_secret_wo_version`.
 * `client_secret_wo_version` - (Optional) Integer that triggers an update when `client_secret_wo` changes. Bump it whenever you rotate the secret.
+* `aws_access_key_id` - (Optional, Sensitive) AWS access key ID for `aws_sigv4` authentication.
+* `aws_secret_access_key_wo` - (Optional, Write-only, Sensitive) AWS secret access key for `aws_sigv4` authentication. Sent on creation, when switching to `aws_sigv4`, or when `aws_secret_access_key_wo_version` changes. Never written to plan or state. Requires Terraform 1.11 or later and `aws_secret_access_key_wo_version`.
+* `aws_secret_access_key_wo_version` - (Optional) Integer that triggers an update when `aws_secret_access_key_wo` changes. Bump it whenever you rotate the key.
+* `aws_session_token_wo` - (Optional, Write-only, Sensitive) Temporary AWS session token for `aws_sigv4` authentication. Sent on creation, when switching to `aws_sigv4`, or when `aws_session_token_wo_version` changes. Never written to plan or state. Requires Terraform 1.11 or later and `aws_session_token_wo_version`.
+* `aws_session_token_wo_version` - (Optional) Integer that triggers an update when `aws_session_token_wo` changes. Bump it whenever you rotate the token.
+* `aws_region_name` - (Optional) AWS region name used for `aws_sigv4` request signing. Defaults to `us-east-1` on the proxy when omitted.
+* `aws_service_name` - (Optional) AWS service name used for `aws_sigv4` request signing. Defaults to `bedrock-agentcore` on the proxy when omitted.
+* `aws_role_name` - (Optional) AWS IAM role ARN to assume via STS for `aws_sigv4` authentication.
+* `aws_session_name` - (Optional) Session name passed to STS AssumeRole when `aws_role_name` is set.
 * `mcp_access_groups` - (Optional) List of access groups that can use this MCP server.
+* `allowed_tools` - (Optional) List of tool names exposed by this MCP server. Returned by the proxy and tracked for drift. When omitted, values already stored on the proxy are preserved across updates and provider upgrades. Set `allowed_tools = []` to clear the allowlist on the proxy.
+* `extra_headers` - (Optional) List of client request header names forwarded to this MCP server. Returned by the proxy and tracked for drift. When omitted, values already stored on the proxy are preserved across updates and provider upgrades. Set `extra_headers = []` to clear forwarded headers on the proxy.
+* `allow_all_keys` - (Optional) Whether all virtual keys are allowed to access this MCP server without explicit MCP grants. Defaults to `false` on the proxy when omitted on create. Returned by the proxy and tracked for drift when configured. When omitted, the stored value on the proxy is preserved across updates and provider upgrades; set `allow_all_keys = false` explicitly to disable access for all keys.
 * `command` - (Optional) Command to run for stdio transport.
 * `args` - (Optional) List of arguments for the command (stdio transport only). Do not pass secrets as arguments; args are shown in plans, stored unencrypted in state, and visible in the server's process list.
 * `env` - (Optional, Sensitive) Map of environment variables for the command (stdio transport only). Hidden from plan output but still stored unencrypted in state; secure your state backend when configuring tokens here.
@@ -263,7 +290,17 @@ terraform import litellm_mcp_server.example server-id-here
 
 ## Access Control
 
-Use `mcp_access_groups` to control which teams or users can access the MCP server tools. This integrates with LiteLLM's permission management system.
+Use `mcp_access_groups` to control which teams or users can access the MCP server tools, or set `allow_all_keys = true` to make the server available to every virtual key without explicit MCP grants. Use `extra_headers` to forward specific client request headers to the upstream MCP server:
+
+```terraform
+resource "litellm_mcp_server" "shared_tools" {
+  server_name    = "shared-tools"
+  url            = "https://mcp.example.com/mcp"
+  transport      = "http"
+  allow_all_keys = true
+  extra_headers  = ["x-tenant-id", "x-request-id"]
+}
+```
 
 ## Cost Tracking
 

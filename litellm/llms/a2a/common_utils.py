@@ -7,7 +7,7 @@ from typing import Final
 
 from pydantic import BaseModel
 
-from litellm.litellm_core_utils.core_helpers import decoded_json_object, iter_items
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, decoded_json_object, iter_items
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
@@ -30,6 +30,25 @@ class A2AError(BaseLLMException):
             message=message,
             headers=headers,
         )
+
+
+A2A_V1_STREAM_ENVELOPE_KEYS: Final = frozenset({"message", "task", "statusUpdate", "artifactUpdate"})
+
+
+def is_a2a_text_part(part: Mapping[str, object]) -> bool:
+    if "kind" in part:
+        return part["kind"] == "text"
+    return isinstance(part.get("text"), str)
+
+
+def unwrap_a2a_v1_envelope(result: Mapping[str, object]) -> tuple[tuple[str, ...], Mapping[str, object]]:
+    envelope_key: Final = (
+        None if "kind" in result else next((key for key in result if key in A2A_V1_STREAM_ENVELOPE_KEYS), None)
+    )
+    body: Final = None if envelope_key is None else as_str_mapping(result[envelope_key])
+    if envelope_key is None or body is None:
+        return (), result
+    return (envelope_key,), body
 
 
 def _message_role(message: Mapping[str, object]) -> object:
@@ -96,7 +115,7 @@ def extract_text_from_a2a_message(message: object, depth: int = 0, max_depth: in
 
     for part in parts:
         part_fields = decoded_json_object(part)
-        if part_fields.get("kind") == "text":
+        if is_a2a_text_part(part_fields):
             text_parts.append(part_fields.get("text", ""))
         # Handle nested parts if they exist
         elif "parts" in part_fields:
@@ -118,9 +137,10 @@ def extract_text_from_a2a_response(response_dict: Mapping[str, object], max_dept
     Returns:
         Text from response message parts
     """
-    result: Final = response_dict.get("result", {})
-    if not isinstance(result, dict):
+    raw_result: Final = as_str_mapping(response_dict.get("result"))
+    if raw_result is None:
         return ""
+    _, result = unwrap_a2a_v1_envelope(raw_result)
 
     # A2A response can have different formats:
     # 1. Direct message: {"result": {"kind": "message", "parts": [...]}}
@@ -151,10 +171,9 @@ def extract_text_from_a2a_response(response_dict: Mapping[str, object], max_dept
             return extract_text_from_a2a_message(status_message, depth=0, max_depth=max_depth)
 
     # Handle task result with artifacts (plural, array)
-    artifacts: Final = result.get("artifacts", [])
-    if artifacts and len(artifacts) > 0:
-        first_artifact: Final = artifacts[0]
-        return extract_text_from_a2a_message(first_artifact, depth=0, max_depth=max_depth)
+    artifacts: Final = as_object_list(result.get("artifacts"))
+    if artifacts:
+        return extract_text_from_a2a_message(artifacts[0], depth=0, max_depth=max_depth)
 
     return ""
 

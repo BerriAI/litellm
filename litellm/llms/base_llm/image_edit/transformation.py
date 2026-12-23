@@ -1,7 +1,7 @@
 import types
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 from httpx._types import RequestFiles
@@ -148,6 +148,12 @@ class BaseImageEditConfig(ABC):
         Override for providers that return one image per call, so a caller's `n` still yields `n` images.
         """
         return 1
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json", "url"] | None:
+        """
+        The only `response_format` this provider ever returns, so a caller asking for it is already satisfied.
+        """
+        return None
 
     def use_multipart_form_data(self) -> bool:
         """

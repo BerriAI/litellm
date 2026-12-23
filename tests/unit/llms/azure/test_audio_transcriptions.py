@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -6,10 +7,11 @@ from typing import Final
 import httpx
 import pytest
 import respx
-from openai import AsyncAzureOpenAI, AzureOpenAI
+from openai import AsyncAzureOpenAI, AzureOpenAI, RateLimitError
 
 import litellm
-from litellm.cost_calculator import completion_cost
+from litellm.constants import DEFAULT_MAX_RETRIES
+from litellm.cost.entry import completion_cost
 from litellm.litellm_core_utils.audio_utils.utils import calculate_request_duration
 
 AUDIO_FILE: Final = Path(__file__).parents[3] / "gettysburg.wav"
@@ -53,9 +55,9 @@ async def test_azure_transcribe_model_mapping():
     Test that Azure transcription models are correctly mapped and not hardcoded to whisper-1.
     This test validates that the request body contains the correct model parameter.
     """
-    from unittest.mock import AsyncMock, patch, MagicMock
-    from openai import AsyncAzureOpenAI
+    from unittest.mock import AsyncMock, MagicMock, patch
 
+    from openai import AsyncAzureOpenAI
     from pydantic import BaseModel as PydanticBaseModel
 
     class MockTranscriptionResponse(PydanticBaseModel):
@@ -319,3 +321,145 @@ async def test_azure_transcription_reports_the_clip_duration_when_the_provider_s
     expected_seconds: Final = 17.5 if response_format == "verbose_json" else calculate_request_duration(_audio_file())
     assert response.usage.type == "duration"
     assert response.usage.seconds == pytest.approx(expected_seconds)
+
+
+def _rate_limited() -> httpx.Response:
+    return httpx.Response(429, headers={"retry-after": "0"}, json={"error": {"code": "429", "message": "Rate limit"}})
+
+
+@pytest.mark.parametrize(
+    ("call_params", "expected_requests"),
+    [({}, 1), ({"max_retries": 0}, 1), ({"max_retries": 1}, 2)],
+    ids=["unset", "0", "1"],
+)
+@pytest.mark.asyncio
+async def test_azure_router_transcription_with_num_retries_zero_retries_only_when_the_caller_sets_max_retries(
+    call_params: dict[str, int],
+    expected_requests: int,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.route(host="transcribe-no-retries.openai.azure.com").mock(return_value=_rate_limited())
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "transcriber",
+                "litellm_params": {
+                    "model": "azure/whisper",
+                    "api_key": "test-key",
+                    "api_base": "https://transcribe-no-retries.openai.azure.com",
+                    "api_version": "2024-06-01",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.RateLimitError):
+        await router.atranscription(model="transcriber", file=_audio_file(), **call_params)
+
+    assert route.call_count == expected_requests
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_azure_transcription_retries_max_retries_times_on_new_and_cached_clients(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    host: Final = f"transcribe-max-retries-{'async' if use_async else 'sync'}.openai.azure.com"
+    route: Final = respx_mock.route(host=host).mock(return_value=_rate_limited())
+    params: Final = {
+        "model": "azure/whisper",
+        "file": _audio_file(),
+        "api_key": "test-key",
+        "api_base": f"https://{host}",
+        "api_version": "2024-06-01",
+    }
+
+    async def transcribe(max_retries: int) -> None:
+        if use_async:
+            await litellm.atranscription(**params, max_retries=max_retries)
+        else:
+            litellm.transcription(**params, max_retries=max_retries)
+
+    for max_retries in (0, 1, 0):
+        route.reset()
+        with pytest.raises(RateLimitError):
+            await transcribe(max_retries)
+        assert route.call_count == max_retries + 1
+
+
+@pytest.mark.asyncio
+async def test_azure_direct_transcription_with_router_style_metadata_keeps_its_max_retries(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    host: Final = "transcribe-tagged-direct.openai.azure.com"
+    route: Final = respx_mock.route(host=host).mock(return_value=_rate_limited())
+
+    with pytest.raises(RateLimitError):
+        await litellm.atranscription(
+            model="azure/whisper",
+            file=_audio_file(),
+            api_key="test-key",
+            api_base=f"https://{host}",
+            api_version="2024-06-01",
+            metadata={"model_group": "my-logging-tag", "deployment": "azure/whisper"},
+            max_retries=1,
+        )
+
+    assert route.call_count == 2
+
+
+@pytest.mark.parametrize("max_retries", ["abc", "3", True, 4.0], ids=["abc", "numeric-string", "bool", "float"])
+@pytest.mark.asyncio
+async def test_azure_direct_transcription_ignores_a_max_retries_that_is_not_an_int(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    max_retries: object,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    host: Final = "transcribe-unreadable-retries.openai.azure.com"
+    route: Final = respx_mock.route(host=host).mock(return_value=_rate_limited())
+
+    with pytest.raises(RateLimitError):
+        await litellm.atranscription(
+            model="azure/whisper",
+            file=_audio_file(),
+            api_key="test-key",
+            api_base=f"https://{host}",
+            api_version="2024-06-01",
+            max_retries=max_retries,
+        )
+
+    assert route.call_count == 1 + DEFAULT_MAX_RETRIES
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_azure_transcription_without_max_retries_uses_the_configured_default(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("litellm.llms.azure.common_utils.DEFAULT_MAX_RETRIES", 1)
+    host: Final = f"transcribe-default-retries-{'async' if use_async else 'sync'}.openai.azure.com"
+    route: Final = respx_mock.route(host=host).mock(return_value=_rate_limited())
+    params: Final = {
+        "model": "azure/whisper",
+        "file": _audio_file(),
+        "api_key": "test-key",
+        "api_base": f"https://{host}",
+        "api_version": "2024-06-01",
+    }
+
+    with pytest.raises(RateLimitError):
+        await (litellm.atranscription(**params) if use_async else asyncio.to_thread(litellm.transcription, **params))
+
+    assert route.call_count == 2

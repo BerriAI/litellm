@@ -14,7 +14,7 @@ import litellm
 from litellm import DualCache, EmbeddingResponse, ModelResponse, TextCompletionResponse
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import USAGE_ONLY_SETTLEMENT_KEY
+from litellm.constants import REALTIME_SESSION_SLOT_RELEASED_KEY, USAGE_ONLY_SETTLEMENT_KEY
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
@@ -109,7 +109,11 @@ def _slots_released(kwargs: Mapping[str, object]) -> int:
 
 
 def _released_by_its_request(kwargs: Mapping[str, object]) -> bool:
-    return kwargs.get(USAGE_ONLY_SETTLEMENT_KEY) is True or kwargs.get(SLOT_RELEASED_BEFORE_LOGGING) is True
+    return (
+        kwargs.get(USAGE_ONLY_SETTLEMENT_KEY) is True
+        or kwargs.get(SLOT_RELEASED_BEFORE_LOGGING) is True
+        or kwargs.get(REALTIME_SESSION_SLOT_RELEASED_KEY) is True
+    )
 
 
 def _request_count_for_an_uncounted_minute(kwargs: Mapping[str, object]) -> int:
@@ -918,6 +922,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             start_time=now,
             end_time=now,
         )
+
+    async def release_realtime_session_slot(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        await self.async_release_max_parallel_requests_on_disconnect(user_api_key_dict)
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_release_slot_before_logging(self, logging_obj: "LiteLLMLoggingObj") -> None:

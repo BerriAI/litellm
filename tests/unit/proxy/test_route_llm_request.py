@@ -7,7 +7,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Final
+from typing import Final, cast
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -28,9 +28,11 @@ from litellm.proxy.openai_files_endpoints.common_utils import model_less_team_de
 from litellm.proxy.route_llm_request import (
     JSON_OBJECT_ADAPTER,
     ProxyCommaSeparatedModelsStreamError,
+    ProxyMistypedBodyParamError,
     ProxyModelNotFoundError,
     UserConfigRouters,
     endpoint_unsupported_by_model,
+    raise_if_body_param_mistyped,
     route_request,
     user_config_routers,
 )
@@ -1580,6 +1582,92 @@ def test_create_interaction_accepts_input_or_a_continuation_token(data: dict[str
     from litellm.proxy.route_llm_request import raise_if_required_body_param_missing
 
     assert raise_if_required_body_param_missing(route_type="acreate_interaction", data=data, llm_router=None) is None
+
+
+@pytest.mark.parametrize(
+    ("route_type", "data", "message"),
+    [
+        (
+            "acompletion",
+            {"messages": 123},
+            "/chat/completions: Invalid type for 'messages': expected an array, but got an integer instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": True},
+            "/chat/completions: Invalid type for 'messages': expected an array, but got a boolean instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": "Hello"},
+            "/chat/completions: Invalid type for 'messages': expected an array, but got a string instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": {"role": "user", "content": "Hello"}},
+            "/chat/completions: Invalid type for 'messages': expected an array, but got an object instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": 123, "max_tokens": 16},
+            "anthropic_messages: Invalid type for 'messages': expected an array, but got an integer instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": "Hello", "max_tokens": 16},
+            "anthropic_messages: Invalid type for 'messages': expected an array, but got a string instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": None, "max_tokens": 16},
+            "anthropic_messages: Invalid type for 'messages': expected an array, but got null instead.",
+        ),
+        (
+            "aresponses",
+            {"input": 123},
+            "/responses: Invalid type for 'input': expected a string or an array, but got an integer instead.",
+        ),
+        (
+            "aresponses",
+            {"input": 1.5},
+            "/responses: Invalid type for 'input': expected a string or an array, but got a decimal instead.",
+        ),
+        (
+            "aresponses",
+            {"input": False},
+            "/responses: Invalid type for 'input': expected a string or an array, but got a boolean instead.",
+        ),
+    ],
+)
+def test_wrong_typed_conversation_field_is_a_400_naming_it(
+    route_type: str, data: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ProxyMistypedBodyParamError) as exc_info:
+        raise_if_body_param_mistyped(route_type, {"model": "gpt-4o", **data})
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.type == "invalid_request_error"
+    assert exc_info.value.param == next(iter(data))
+    assert exc_info.value.message == message
+
+
+@pytest.mark.parametrize(
+    ("route_type", "data"),
+    [
+        ("acompletion", {"messages": [{"role": "user", "content": "Hello"}]}),
+        ("acompletion", {"messages": []}),
+        ("acompletion", {"messages": None}),
+        ("acompletion", {}),
+        ("anthropic_messages", {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 16}),
+        ("aresponses", {"input": "Hello"}),
+        ("aresponses", {"input": [{"role": "user", "content": "Hello"}]}),
+        ("aresponses", {"input": {"role": "user", "content": "Hello"}}),
+        ("aresponses", {"previous_response_id": "resp_1"}),
+        ("atext_completion", {"messages": 123}),
+    ],
+)
+def test_well_typed_or_unchecked_body_passes_the_type_check(route_type: str, data: dict[str, object]) -> None:
+    assert raise_if_body_param_mistyped(route_type, {"model": "gpt-4o", **data}) is None
 
 
 def test_create_interaction_without_input_or_continuation_token_names_input() -> None:
@@ -3283,6 +3371,110 @@ async def test_user_config_router_enforces_its_limit_across_proxy_requests(
     )
 
 
+async def _user_config_answers(
+    deployments: list[dict[str, object]], requests: int, **router_settings: object
+) -> set[str | None]:
+    answers: Final = [
+        await (
+            await route_request(
+                {
+                    "model": "weighted",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "user_config": {"model_list": deployments, **router_settings},
+                },
+                None,
+                None,
+                "acompletion",
+            )
+        )
+        for _ in range(requests)
+    ]
+    await _settle_router_accounting()
+    return {_answer_text(answer) for answer in answers}
+
+
+def _answer_text(answer: object) -> str | None:
+    assert isinstance(answer, litellm.ModelResponse)
+    choice: Final = answer.choices[0]
+    assert isinstance(choice, litellm.Choices)
+    return choice.message.content
+
+
+def _answering_deployment(answer: str, **routing_metrics: float) -> dict[str, object]:
+    return {
+        "model_name": "weighted",
+        "litellm_params": {"model": "openai/gpt-5.5", "api_key": "<API_KEY>", "mock_response": answer, **routing_metrics},
+    }
+
+
+@pytest.mark.parametrize("metric", ["weight", "rpm", "tpm"])
+@pytest.mark.parametrize("unbalanceable", [-1, float("nan"), float("inf")])
+@pytest.mark.asyncio
+async def test_user_config_deployment_with_an_unbalanceable_metric_gets_no_share_next_to_a_valid_peer(
+    metric: str, unbalanceable: float
+) -> None:
+    deployments: Final = [
+        _answering_deployment("unbalanceable", **{metric: unbalanceable}),
+        _answering_deployment("valid", **{metric: 1000}),
+    ]
+
+    assert await _user_config_answers(deployments, requests=10) == {"valid"}
+
+
+@pytest.mark.parametrize("unbalanceable", [-1, float("nan")])
+@pytest.mark.asyncio
+async def test_user_config_with_only_an_unbalanceable_weight_is_still_served(unbalanceable: float) -> None:
+    assert await _user_config_answers([_answering_deployment("only", weight=unbalanceable)], requests=1) == {"only"}
+
+
+@pytest.mark.parametrize(
+    "unbalanceable",
+    [
+        {"weight": -1},
+        {"weight": float("nan")},
+        {"weight": "-1"},
+        {"rpm": -1},
+        {"rpm": float("inf")},
+        {"tpm": -5},
+        {"tpm": float("nan")},
+    ],
+)
+@pytest.mark.asyncio
+async def test_user_config_deployment_with_an_unbalanceable_metric_gets_no_share_next_to_a_peer_without_that_metric(
+    unbalanceable: dict[str, float | str],
+) -> None:
+    deployments: Final = [_answering_deployment("unbalanceable", **unbalanceable), _answering_deployment("valid")]
+
+    assert await _user_config_answers(deployments, requests=30) == {"valid"}
+
+
+@pytest.mark.parametrize("metric", ["rpm", "tpm"])
+@pytest.mark.asyncio
+async def test_user_config_deployment_with_an_unbalanceable_top_level_metric_gets_no_share_next_to_a_valid_peer(
+    metric: str,
+) -> None:
+    deployments: Final = [
+        {**_answering_deployment("unbalanceable"), metric: float("nan")},
+        _answering_deployment("valid", **{metric: 1000}),
+    ]
+
+    assert await _user_config_answers(deployments, requests=10) == {"valid"}
+
+
+@pytest.mark.parametrize("unbalanceable", [{"rpm": -1}, {"tpm": -5}, {"rpm": float("nan")}])
+@pytest.mark.asyncio
+async def test_user_config_with_only_an_unbalanceable_limit_is_still_served(unbalanceable: dict[str, float]) -> None:
+    assert await _user_config_answers([_answering_deployment("only", **unbalanceable)], requests=3) == {"only"}
+
+
+@pytest.mark.asyncio
+async def test_user_config_that_turns_ignore_invalid_deployments_off_refuses_an_unbalanceable_weight() -> None:
+    deployments: Final = [_answering_deployment("unbalanceable", weight=-1), _answering_deployment("valid", weight=1)]
+
+    with pytest.raises(ValueError, match="weight is -1"):
+        _ = await _user_config_answers(deployments, requests=1, ignore_invalid_deployments=False)
+
+
 @pytest.mark.asyncio
 async def test_overlapping_user_config_requests_share_one_rpm_limit(fake_redis_port: int) -> None:
     def request() -> Coroutine[None, None, str]:
@@ -3713,3 +3905,105 @@ async def test_a_request_a_hook_turned_streaming_runs_unbounded_under_a_header_t
 
     assert chunks
     assert deadline is not None and deadline.allows_wait(10**9)
+
+
+@pytest.mark.asyncio
+async def test_user_config_deployment_with_an_unbalanceable_weight_is_served_when_its_only_peer_is_off_in_this_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_ENVIRONMENT", "production")
+    deployments: Final = [
+        _answering_deployment("unbalanceable", weight=-1),
+        {**_answering_deployment("off here"), "model_info": {"supported_environments": ["staging"]}},
+    ]
+
+    assert await _user_config_answers(deployments, requests=3) == {"unbalanceable"}
+
+
+async def _user_config_answer(
+    model: str, deployments: list[dict[str, object]], request: Mapping[str, object], **router_settings: object
+) -> str | None:
+    answer: Final = await (
+        await route_request(
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": "hi"}],
+                "user_config": {"model_list": deployments, **router_settings},
+                **request,
+            },
+            None,
+            None,
+            "acompletion",
+        )
+    )
+    await _settle_router_accounting()
+    return _answer_text(answer)
+
+
+def _unbalanceable_deployment(**fields: object) -> dict[str, object]:
+    deployment: Final = _answering_deployment("unbalanceable", weight=-1)
+    return {**deployment, "litellm_params": {**cast(dict[str, object], deployment["litellm_params"]), **fields}}
+
+
+@pytest.mark.parametrize(
+    ("model", "peer", "request_fields", "router_settings"),
+    [
+        pytest.param(
+            "weighted",
+            {"tags": ["red"]},
+            {"metadata": {"tags": ["blue"]}},
+            {"enable_tag_filtering": True},
+            id="only it carries the request's tag",
+        ),
+        pytest.param("openai/gpt-5.5-unbalanceable", {}, {}, {}, id="the request names its model"),
+        pytest.param("weighted", {"tag_regex": ["("]}, {}, {}, id="its peer cannot be built"),
+        pytest.param(
+            "weighted",
+            {"mock_response": "litellm.InternalServerError"},
+            {},
+            {"num_retries": 3},
+            id="its peer fails every attempt",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_user_config_deployment_with_an_unbalanceable_weight_is_served_when_its_peer_cannot_take_the_request(
+    model: str, peer: dict[str, object], request_fields: dict[str, object], router_settings: dict[str, object]
+) -> None:
+    valid: Final = _answering_deployment("valid")
+    deployments: Final = [
+        _unbalanceable_deployment(model="openai/gpt-5.5-unbalanceable", tags=["blue"]),
+        {**valid, "litellm_params": {**cast(dict[str, object], valid["litellm_params"]), **peer}},
+    ]
+
+    assert await _user_config_answer(model, deployments, request_fields, **router_settings) == "unbalanceable"
+
+
+@pytest.mark.asyncio
+async def test_user_config_request_naming_the_id_of_a_deployment_with_an_unbalanceable_weight_is_served_by_it() -> None:
+    deployments: Final = [
+        {**_unbalanceable_deployment(), "model_info": {"id": "unbalanceable-id"}},
+        {**_answering_deployment("valid"), "model_info": {"id": "valid-id"}},
+    ]
+
+    assert await _user_config_answer("unbalanceable-id", deployments, {}) == "unbalanceable"
+
+
+@pytest.mark.parametrize(
+    "other_entry",
+    [
+        pytest.param({"model_name": ["a", "b"], "litellm_params": {"model": "openai/gpt-5.5"}}, id="list model name"),
+        pytest.param({"model_name": {"a": 1}, "litellm_params": {"model": "openai/gpt-5.5"}}, id="dict model name"),
+        pytest.param(
+            {"model_name": "other", "litellm_params": {"model": "openai/gpt-5.5", "tag_regex": ["("]}},
+            id="unbuildable entry",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_user_config_with_an_unbalanceable_weight_is_served_next_to_an_entry_the_router_skips(
+    other_entry: dict[str, object],
+) -> None:
+    deployments: Final = [_unbalanceable_deployment(), _answering_deployment("valid"), other_entry]
+
+    assert await _user_config_answer("weighted", deployments, {}) == "valid"

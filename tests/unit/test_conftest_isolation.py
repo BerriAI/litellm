@@ -1,6 +1,8 @@
 import asyncio
 import json
+import os
 import sys
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from threading import Thread
@@ -194,6 +196,24 @@ def registered_collection_models() -> Iterator[None]:
     model_cost_inputs.restore(original_inputs)
     unit_harness.live_router_registries.discard(collection_router._core._hosted)
     unit_harness.live_router_registries.update(original_routers)
+
+
+@pytest.fixture
+def los_angeles_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_the_session_clock_reads_utc() -> None:
+    assert (os.environ.get("TZ"), time.timezone, time.localtime(0).tm_gmtoff) == ("UTC", 0, 0)
+
+
+def test_a_host_in_another_time_zone_still_runs_unit_tests_in_utc(los_angeles_host: None) -> None:
+    unit_harness.run_in_utc()
+    assert (time.timezone, time.localtime(0).tm_gmtoff) == (0, 0)
 
 
 def test_collection_model_metadata_is_not_replayed_into_a_test_catalog(monkeypatch: pytest.MonkeyPatch) -> None:

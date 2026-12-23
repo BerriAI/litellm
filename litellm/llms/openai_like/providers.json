@@ -219,6 +219,17 @@
     "api_key_env": "COGNITION_API_KEY",
     "api_base_env": "COGNITION_API_BASE"
   },
+  "coreweave": {
+    "base_url": "https://api.inference.wandb.ai/v1",
+    "api_key_env": ["FORGE_API_KEY", "COREWEAVE_API_KEY"],
+    "api_base_env": "COREWEAVE_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    },
+    "param_mappings": {
+      "max_completion_tokens": "max_tokens"
+    }
+  },
   "coralbricks": {
     "base_url": "https://inference.coralbricks.ai/v1",
     "api_key_env": "CORALBRICKS_API_KEY",
@@ -407,6 +418,16 @@
       "supports_function_calling": true,
       "supports_reasoning": true
     }
+  },
+  "lyceum": {
+    "base_url": "https://api.lyceum.technology/openai/v1",
+    "api_key_env": "LYCEUM_API_KEY",
+    "api_base_env": "LYCEUM_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",

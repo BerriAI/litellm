@@ -291,6 +291,7 @@ def test_anthropic_provider_fields_support_byok():
     response = test_client.get("/public/providers/fields")
     assert response.status_code == 200
     providers = response.json()
+    assert all(p["litellm_provider"] != "claude_subscription" for p in providers)
 
     anthropic = next((p for p in providers if p["provider"] == "Anthropic"), None)
     assert anthropic is not None, "Anthropic provider entry not found"
@@ -1333,6 +1334,18 @@ def test_get_supported_endpoints_lists_streamlake_on_chat_messages_and_responses
     assert "embeddings" not in streamlake_endpoints
 
 
+def test_get_supported_endpoints_lists_seltz_search(reset_endpoints_cache: None) -> None:
+    app: Final = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        response: Final = client.get("/public/endpoints")
+    assert response.status_code == 200, response.text
+
+    search: Final = next(endpoint for endpoint in response.json()["endpoints"] if endpoint["key"] == "search")
+    assert search["endpoint"] == "/search"
+    assert {"slug": "seltz", "display_name": "Seltz"} in search["providers"]
+
+
 def test_get_supported_endpoints_lists_webiq_search(reset_endpoints_cache: None) -> None:
     app: Final = FastAPI()
     app.include_router(router)
@@ -1448,15 +1461,10 @@ def test_clean_display_name_passthrough_when_no_suffix():
     assert _clean_display_name("") == ""
 
 
-@pytest.mark.parametrize(
-    "strict,explicit,expected_listed",
-    ((True, True, True), (True, False, False), (False, True, True), (False, False, True)),
-)
+@pytest.mark.parametrize("explicit", (True, False))
 @pytest.mark.parametrize("stored_public", (None, False, True))
 def test_public_mcp_hub_derives_publication_metadata_without_mutating_registry(
-    strict: bool,
     explicit: bool,
-    expected_listed: bool,
     stored_public: bool | None,
 ) -> None:
     from litellm.proxy._types import MCPTransport
@@ -1497,7 +1505,6 @@ def test_public_mcp_hub_derives_publication_metadata_without_mutating_registry(
 
     with (
         patch("litellm.public_mcp_servers", [server.server_id] if explicit else []),
-        patch("litellm.public_mcp_hub_strict_whitelist", strict),
         patch(
             "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
             manager,
@@ -1507,8 +1514,8 @@ def test_public_mcp_hub_derives_publication_metadata_without_mutating_registry(
 
     assert response.status_code == 200
     data: Final = response.json()
-    assert [item["server_id"] for item in data] == ([server.server_id] if expected_listed else [])
-    if expected_listed:
+    assert [item["server_id"] for item in data] == ([server.server_id] if explicit else [])
+    if explicit:
         assert data[0]["mcp_info"] == {
             **({"description": "Preserve custom metadata"} if stored_public is not None else {}),
             "is_public": True,
