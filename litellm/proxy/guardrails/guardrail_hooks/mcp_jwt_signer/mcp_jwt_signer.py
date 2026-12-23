@@ -202,6 +202,13 @@ def validate_jwt_header_name(name: str, *, allow_litellm_prefix: bool = False) -
     return name
 
 
+def _validated_header_option(option: str, name: str) -> str:
+    try:
+        return validate_jwt_header_name(name)
+    except ValueError as exc:
+        raise ValueError(f"MCPJWTSigner: '{option}' is not a usable header name. {exc}") from exc
+
+
 def _sanitize_act_chain(
     raw_act: object,
     *,
@@ -326,10 +333,14 @@ def get_active_mcp_jwt_signers() -> tuple["MCPJWTSigner", ...]:
     )
 
 
+def _signing_mcp_jwt_signers() -> tuple["MCPJWTSigner", ...]:
+    return tuple(signer for signer in get_active_mcp_jwt_signers() if signer.config_error is None)
+
+
 def get_all_mcp_jwt_jwks() -> Mapping[str, Sequence[Mapping[str, str]]]:
-    """Return deduplicated JWKS entries across all active MCPJWTSigner instances."""
+    """Return deduplicated JWKS entries across all active MCPJWTSigner instances that can sign."""
     keys_by_kid: Final[dict[str, Mapping[str, str]]] = {}  # mutable-ok: deduplicates JWK entries by kid
-    for signer in get_active_mcp_jwt_signers():
+    for signer in _signing_mcp_jwt_signers():
         for jwk in signer.get_jwks().get("keys", ()):
             kid = jwk.get("kid", "")
             if kid and kid not in keys_by_kid:
@@ -338,8 +349,12 @@ def get_all_mcp_jwt_jwks() -> Mapping[str, Sequence[Mapping[str, str]]]:
 
 
 def get_all_mcp_jwt_signing_algorithms() -> tuple[str, ...]:
-    """Return deduplicated signing algorithms across all active MCPJWTSigner instances."""
-    return tuple(dict.fromkeys(signer.signing_algorithm for signer in get_active_mcp_jwt_signers()))
+    """Return deduplicated signing algorithms across all active MCPJWTSigner instances that can sign."""
+    return tuple(dict.fromkeys(signer.signing_algorithm for signer in _signing_mcp_jwt_signers()))
+
+
+def _act_subject(user_api_key_dict: UserAPIKeyAuth) -> str:
+    return user_api_key_dict.team_id or user_api_key_dict.org_id or "litellm-proxy"
 
 
 def _read_key_bytes_from_material(key_material: str) -> bytes:
@@ -494,6 +509,7 @@ class MCPJWTSigner(CustomGuardrail):
         a2a_target_header: str | None = None,
         end_user_token_header: str | None = None,
         max_act_chain_depth: int | None = None,
+        config_error: str | None = None,
         **kwargs: Unpack[_CustomGuardrailOptions],
     ) -> None:
         options: Final[_CustomGuardrailOptions] = {
@@ -565,10 +581,12 @@ class MCPJWTSigner(CustomGuardrail):
         # --- FR-10: Configurable scopes ---
         self.allowed_scopes: list[str] | None = allowed_scopes
 
-        resolved_a2a_header: Final = validate_jwt_header_name(a2a_target_header or DEFAULT_A2A_TARGET_HEADER)
+        resolved_a2a_header: Final = _validated_header_option(
+            "a2a_target_header", a2a_target_header or DEFAULT_A2A_TARGET_HEADER
+        )
         self.a2a_target_header: str = resolved_a2a_header
-        resolved_inbound_header: Final = validate_jwt_header_name(
-            end_user_token_header or DEFAULT_END_USER_TOKEN_HEADER
+        resolved_inbound_header: Final = _validated_header_option(
+            "end_user_token_header", end_user_token_header or DEFAULT_END_USER_TOKEN_HEADER
         )
         self.end_user_token_header: str = resolved_inbound_header
         resolved_max_depth: Final = (
@@ -577,6 +595,7 @@ class MCPJWTSigner(CustomGuardrail):
         if resolved_max_depth <= 0:
             raise ValueError(f"MCPJWTSigner: max_act_chain_depth must be > 0, got {resolved_max_depth}")
         self.max_act_chain_depth: int = resolved_max_depth
+        self.config_error: str | None = config_error
 
         if get_active_mcp_jwt_signers():
             verbose_proxy_logger.warning(
@@ -978,10 +997,7 @@ class MCPJWTSigner(CustomGuardrail):
             claims["email"] = user_email
 
         # act — RFC 8693 delegation claim (team/org context)
-        team_id: Final = user_api_key_dict.team_id
-        org_id: Final = user_api_key_dict.org_id
-        act_sub: Final = team_id or org_id or "litellm-proxy"
-        claims["act"] = {"sub": act_sub}
+        claims["act"] = {"sub": _act_subject(user_api_key_dict)}
 
         # end_user_id when set separately from user_id
         end_user_id: Final = user_api_key_dict.end_user_id
@@ -1040,8 +1056,19 @@ class MCPJWTSigner(CustomGuardrail):
             scope = scope[:77] + "..."
         return f"v=1; kid={kid}; sub={sub}; iss={iss}; exp={exp}; scope={scope}"
 
+    def _require_valid_config(self) -> None:
+        if self.config_error is not None:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": f"MCPJWTSigner guardrail '{self.guardrail_name}' signs nothing until its configuration "
+                    f"is fixed: {self.config_error}"
+                },
+            )
+
     def _sign_jwt(self, claims: Mapping[str, object], *, typ: str | None = None) -> str:
         """Sign claims using the configured private key, algorithm, and kid header."""
+        self._require_valid_config()
         headers: Final = {"kid": self._kid} if typ is None else {"kid": self._kid, "typ": typ}
         return jwt.encode(
             dict(claims),
@@ -1053,10 +1080,13 @@ class MCPJWTSigner(CustomGuardrail):
     def _mcp_audiences(self) -> frozenset[str]:
         return _non_empty_strs(self.audience) | _non_empty_strs(self.channel_token_audience)
 
+    def _gateway_mcp_audiences(self) -> frozenset[str]:
+        return frozenset[str]().union(*(signer._mcp_audiences() for signer in (self, *get_active_mcp_jwt_signers())))
+
     def _find_gateway_signer(self, kid: object) -> Optional["MCPJWTSigner"]:
         if kid == self._kid:
             return self
-        return next((signer for signer in get_active_mcp_jwt_signers() if signer._kid == kid), None)
+        return next((signer for signer in _signing_mcp_jwt_signers() if signer._kid == kid), None)
 
     def _check_introspected_claims(self, claims: Mapping[str, object]) -> None:
         if _non_empty_strs(claims.get("aud")).isdisjoint(_non_empty_strs(self.verify_audience)):
@@ -1108,10 +1138,7 @@ class MCPJWTSigner(CustomGuardrail):
         incoming_aud: Final = _non_empty_str(payload.get("aud"))
         if incoming_aud is None:
             raise jwt.InvalidAudienceError("Gateway-issued JWT requires a non-empty string 'aud'")
-        gateway_mcp_audiences: Final = frozenset[str]().union(
-            *(signer._mcp_audiences() for signer in (self, *get_active_mcp_jwt_signers()))
-        )
-        if incoming_aud in gateway_mcp_audiences:
+        if incoming_aud in self._gateway_mcp_audiences():
             raise jwt.InvalidAudienceError("Gateway-issued MCP audience cannot be used for A2A authentication")
         if incoming_aud == target_audience:
             raise jwt.InvalidAudienceError("Direct self-replay of gateway-issued A2A JWT is not permitted")
@@ -1242,12 +1269,7 @@ class MCPJWTSigner(CustomGuardrail):
         clamped_exp: Final = _resolve_clamped_exp(now, effective_ttl, verified.claims.get("exp"))
         sub: Final = self._resolve_a2a_end_user_sub(verified)
 
-        act_sub: Final = (
-            _non_empty_str(user_api_key_dict.team_id)
-            or _non_empty_str(getattr(user_api_key_dict, "agent_id", None))
-            or _non_empty_str(user_api_key_dict.org_id)
-            or "litellm-proxy"
-        )
+        act_sub: Final = _act_subject(user_api_key_dict)
         if "act" in verified.claims and verified.claims.get("act") is None:
             raise HTTPException(
                 status_code=401,
@@ -1293,10 +1315,13 @@ class MCPJWTSigner(CustomGuardrail):
         caller_agent_audiences: frozenset[str] = frozenset(),
     ) -> A2ASignedResult:
         """Verify an incoming end-user token on a fail-closed basis and mint an A2A gateway JWT."""
+        self._require_valid_config()
         resolved_header: Final = validate_jwt_header_name(target_header or self.a2a_target_header)
         cleaned_audience: Final = target_audience.strip()
         if not cleaned_audience:
             raise ValueError("target_audience must be a non-empty string")
+        if cleaned_audience in self._gateway_mcp_audiences():
+            raise ValueError("target_audience must not be an MCP audience of an active MCPJWTSigner")
 
         if raw_token is None or not raw_token.strip():
             raise HTTPException(

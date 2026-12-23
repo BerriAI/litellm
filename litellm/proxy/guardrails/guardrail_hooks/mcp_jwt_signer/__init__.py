@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import FiniteFloat, TypeAdapter, ValidationError
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy.guardrails.guardrail_initializers import configured_event_hooks
 from litellm.types.guardrails import GuardrailEventHooks, SupportedGuardrailIntegrations
 
@@ -101,7 +102,67 @@ def _get_optional_claim_map(
     )
 
 
-def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail") -> MCPJWTSigner:
+def _build_signer(litellm_params: "LitellmParams", guardrail_name: str, reject_invalid_options: bool) -> MCPJWTSigner:
+    mode: Final = litellm_params.mode
+    event_hooks: Final[list[GuardrailEventHooks]] = [  # mutable-ok: CustomGuardrail expects list[GuardrailEventHooks]
+        GuardrailEventHooks(hook) for hook in configured_event_hooks(mode)
+    ]
+    event_hook: Final = (
+        GuardrailEventHooks(mode) if isinstance(mode, str) else event_hooks if isinstance(mode, list) else mode
+    )
+    default_on: Final = bool(litellm_params.default_on)
+    optional_params: Final[object] = getattr(litellm_params, "optional_params", None)
+    try:
+        return MCPJWTSigner(
+            guardrail_name=guardrail_name,
+            event_hook=event_hook,
+            default_on=default_on,
+            timeout=litellm_params.timeout,
+            issuer=_get_optional_str(litellm_params, optional_params, "issuer"),
+            audience=_get_optional_str_or_str_list(litellm_params, optional_params, "audience"),
+            ttl_seconds=_get_optional_seconds(litellm_params, optional_params, "ttl_seconds"),
+            access_token_discovery_uri=_get_optional_str(litellm_params, optional_params, "access_token_discovery_uri"),
+            token_introspection_endpoint=_get_optional_str(
+                litellm_params, optional_params, "token_introspection_endpoint"
+            ),
+            verify_issuer=_get_optional_str_or_str_list(litellm_params, optional_params, "verify_issuer"),
+            verify_audience=_get_optional_str_or_str_list(litellm_params, optional_params, "verify_audience"),
+            end_user_claim_sources=_get_optional_str_list(litellm_params, optional_params, "end_user_claim_sources"),
+            add_claims=_get_optional_claim_map(litellm_params, optional_params, "add_claims"),
+            set_claims=_get_optional_claim_map(litellm_params, optional_params, "set_claims"),
+            remove_claims=_get_optional_str_list(litellm_params, optional_params, "remove_claims"),
+            channel_token_audience=_get_optional_str(litellm_params, optional_params, "channel_token_audience"),
+            channel_token_ttl=_get_optional_seconds(litellm_params, optional_params, "channel_token_ttl"),
+            required_claims=_get_optional_str_list(litellm_params, optional_params, "required_claims"),
+            optional_claims=_get_optional_str_list(litellm_params, optional_params, "optional_claims"),
+            debug_headers=_get_optional_bool(litellm_params, optional_params, "debug_headers"),
+            allowed_scopes=_get_optional_str_list(litellm_params, optional_params, "allowed_scopes"),
+            a2a_target_header=_get_optional_str(litellm_params, optional_params, "a2a_target_header"),
+            end_user_token_header=_get_optional_str(litellm_params, optional_params, "end_user_token_header"),
+            max_act_chain_depth=_get_optional_int(litellm_params, optional_params, "max_act_chain_depth"),
+        )
+    except ValueError as exc:
+        if reject_invalid_options:
+            raise
+        refusing_signer: Final = MCPJWTSigner(
+            guardrail_name=guardrail_name,
+            event_hook=event_hook,
+            default_on=default_on,
+            timeout=litellm_params.timeout,
+            config_error=str(exc),
+        )
+        verbose_proxy_logger.error(
+            "MCPJWTSigner guardrail '%s' has an invalid configuration and refuses to sign MCP and A2A requests "
+            "until it is fixed: %s",
+            guardrail_name,
+            exc,
+        )
+        return refusing_signer
+
+
+def initialize_guardrail(
+    litellm_params: "LitellmParams", guardrail: "Guardrail", reject_invalid_options: bool = True
+) -> MCPJWTSigner:
     import litellm
 
     guardrail_name: Final = guardrail.get("guardrail_name")
@@ -115,40 +176,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
             f"MCPJWTSigner guardrail '{guardrail_name}' has mode={mode!r} but must use mode='pre_mcp_call'."
         )
 
-    optional_params: Final[object] = getattr(litellm_params, "optional_params", None)
-    event_hooks: Final[list[GuardrailEventHooks]] = [  # mutable-ok: CustomGuardrail expects list[GuardrailEventHooks]
-        GuardrailEventHooks(hook) for hook in hooks
-    ]
-    resolved_event_hook: Final = (
-        GuardrailEventHooks(mode) if isinstance(mode, str) else event_hooks if isinstance(mode, list) else mode
-    )
-
-    signer: Final = MCPJWTSigner(
-        guardrail_name=guardrail_name,
-        event_hook=resolved_event_hook,
-        default_on=bool(litellm_params.default_on),
-        issuer=_get_optional_str(litellm_params, optional_params, "issuer"),
-        audience=_get_optional_str_or_str_list(litellm_params, optional_params, "audience"),
-        ttl_seconds=_get_optional_seconds(litellm_params, optional_params, "ttl_seconds"),
-        access_token_discovery_uri=_get_optional_str(litellm_params, optional_params, "access_token_discovery_uri"),
-        token_introspection_endpoint=_get_optional_str(litellm_params, optional_params, "token_introspection_endpoint"),
-        verify_issuer=_get_optional_str_or_str_list(litellm_params, optional_params, "verify_issuer"),
-        verify_audience=_get_optional_str_or_str_list(litellm_params, optional_params, "verify_audience"),
-        end_user_claim_sources=_get_optional_str_list(litellm_params, optional_params, "end_user_claim_sources"),
-        add_claims=_get_optional_claim_map(litellm_params, optional_params, "add_claims"),
-        set_claims=_get_optional_claim_map(litellm_params, optional_params, "set_claims"),
-        remove_claims=_get_optional_str_list(litellm_params, optional_params, "remove_claims"),
-        channel_token_audience=_get_optional_str(litellm_params, optional_params, "channel_token_audience"),
-        channel_token_ttl=_get_optional_seconds(litellm_params, optional_params, "channel_token_ttl"),
-        required_claims=_get_optional_str_list(litellm_params, optional_params, "required_claims"),
-        optional_claims=_get_optional_str_list(litellm_params, optional_params, "optional_claims"),
-        debug_headers=_get_optional_bool(litellm_params, optional_params, "debug_headers"),
-        allowed_scopes=_get_optional_str_list(litellm_params, optional_params, "allowed_scopes"),
-        a2a_target_header=_get_optional_str(litellm_params, optional_params, "a2a_target_header"),
-        end_user_token_header=_get_optional_str(litellm_params, optional_params, "end_user_token_header"),
-        max_act_chain_depth=_get_optional_int(litellm_params, optional_params, "max_act_chain_depth"),
-        timeout=litellm_params.timeout,
-    )
+    signer: Final = _build_signer(litellm_params, guardrail_name, reject_invalid_options)
     litellm.logging_callback_manager.add_litellm_callback(signer)
     return signer
 
