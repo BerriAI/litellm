@@ -588,6 +588,15 @@ class LegacySubscriptionSession:
     lock: asyncio.Lock
 
 
+@dataclass(frozen=True)
+class _SessionListener:
+    owner: str
+    pool: str | None
+    scope: anyio.CancelScope
+    lost: anyio.Event = field(default_factory=anyio.Event)
+    released: anyio.Event = field(default_factory=anyio.Event)
+
+
 class GatewaySubscriptions:
     def __init__(
         self,
@@ -603,6 +612,7 @@ class GatewaySubscriptions:
         self._max_per_caller = max_per_caller
         self._max_per_api_key_pool = max_per_api_key_pool
         self._holders: tuple[tuple[str, str | None], ...] = ()
+        self._session_listeners: tuple[_SessionListener, ...] = ()
         self._legacy: Mapping[int, LegacySubscriptionSession] = {}
         self._legacy_started = asyncio.Event()
         self._initializing: Mapping[int, asyncio.Event] = {}
@@ -622,9 +632,7 @@ class GatewaySubscriptions:
 
     @asynccontextmanager
     async def _capacity(self, owner: str, pool: str | None) -> AsyncGenerator[None]:
-        owned: Final = sum(held == owner for held, _ in self._holders)
-        pooled: Final = 0 if pool is None else sum(held == pool for _, held in self._holders)
-        if owned >= self._max_per_caller or pooled >= self._max_per_api_key_pool:
+        if any(self._full_limits(owner, pool)):
             raise MCPError(code=-32603, message="Caller subscription limit reached")
         try:
             self._slots.acquire_nowait()
@@ -638,6 +646,29 @@ class GatewaySubscriptions:
             position: Final = self._holders.index(holder)
             self._holders = self._holders[:position] + self._holders[position + 1 :]
             self._slots.release()
+
+    def _full_limits(self, owner: str, pool: str | None) -> tuple[bool, bool]:
+        """Whether the caller's limit and the pool's limit are reached."""
+        owned: Final = sum(held == owner for held, _ in self._holders)
+        pooled: Final = 0 if pool is None else sum(held == pool for _, held in self._holders)
+        return owned >= self._max_per_caller, pooled >= self._max_per_api_key_pool
+
+    async def _reclaim_degraded_slot(self, owner: str, pool: str | None) -> None:
+        caller_full, pool_full = self._full_limits(owner, pool)
+        if not (caller_full or pool_full):
+            return
+        degraded: Final = next(
+            (
+                item
+                for item in self._session_listeners
+                if item.lost.is_set() and (item.owner == owner if caller_full else item.pool == pool)
+            ),
+            None,
+        )
+        if degraded is not None:
+            self._session_listeners = tuple(item for item in self._session_listeners if item is not degraded)
+            degraded.scope.cancel()
+            await degraded.released.wait()
 
     @asynccontextmanager
     async def initializing(self, ctx: ServerRequestContext) -> AsyncGenerator[bool]:
@@ -703,7 +734,13 @@ class GatewaySubscriptions:
         *,
         task_status: TaskStatus[None],
     ) -> None:
-        with scope if scope is not None else anyio.CancelScope():
+        owner: Final = authorization.owner
+        if scope is None:
+            await self._reclaim_degraded_slot(owner, authorization.pool)
+        listener: Final = _SessionListener(
+            owner, authorization.pool, scope if scope is not None else anyio.CancelScope()
+        )
+        with listener.scope:
 
             def ready(honored: SubscriptionFilter) -> None:
                 if (
@@ -713,10 +750,21 @@ class GatewaySubscriptions:
                     raise MCPError(code=-32602, message="Upstream does not support this resource subscription")
                 task_status.started()
 
-            async with self._capacity(authorization.owner, authorization.pool):
-                await self._listen(
-                    ctx, SubscriptionsListenRequestParams(notifications=notifications), authorization, admit, ready
-                )
+            try:
+                async with self._capacity(owner, authorization.pool):
+                    if scope is None:
+                        self._session_listeners += (listener,)
+                    await self._listen(
+                        ctx,
+                        SubscriptionsListenRequestParams(notifications=notifications),
+                        authorization,
+                        admit,
+                        ready,
+                        listener.lost,
+                    )
+            finally:
+                self._session_listeners = tuple(item for item in self._session_listeners if item is not listener)
+                listener.released.set()
 
     async def legacy_resource(self, ctx: ServerRequestContext, uri: str, *, subscribe: bool) -> None:
         if ctx.session.client_params is None:
@@ -751,6 +799,7 @@ class GatewaySubscriptions:
         authorize: Callable[[], Awaitable[OperationContext]],
         admit: Callable[[OperationContext, MCPServer], Awaitable[None]],
         ready: Callable[[SubscriptionFilter], None] | None = None,
+        lost_upstream: anyio.Event | None = None,
     ) -> SubscriptionsListenResult:
         context: Final = await authorize()
         resolve: Final = (
@@ -775,7 +824,7 @@ class GatewaySubscriptions:
             return fresh
 
         ended: Final[Mapping[str, anyio.Event]] = {item.server.server_id: anyio.Event() for item in targets}
-        lost: Final = anyio.Event()
+        lost: Final = lost_upstream if lost_upstream is not None else anyio.Event()
 
         async def relay(target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]) -> None:
             legacy: Final = LegacyNotifications()
