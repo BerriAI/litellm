@@ -36,7 +36,6 @@ REPLY_MASKER: Final = "reply-masker"
 REPLY_MASKER_LISTED_LAST: Final = "reply-masker-listed-last"
 REPLY_BLOCKER: Final = "reply-blocker"
 REPLY_BLOCKER_BUFFERED: Final = "reply-blocker-buffered"
-REPLY_BLOCKER_IN_BACKGROUND: Final = "reply-blocker-in-background"
 BLOCKED_REPLY: Final = "the reply names a recipient"
 HIDDEN_WORD: Final = "[HIDDEN]"
 MODEL: Final = "token-map-model"
@@ -335,7 +334,6 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _guardrail(TOKEN_MAP_MALFORMED_FAILS_OPEN, pii.url, fail_on_error=False, token_map="malformed"),
                         _reply_blocker(REPLY_BLOCKER, pii.url),
                         _reply_blocker(REPLY_BLOCKER_BUFFERED, pii.url, streaming_buffer_until_moderated=True),
-                        _reply_blocker(REPLY_BLOCKER_IN_BACKGROUND, pii.url, streaming_scan_in_background=True),
                         _guardrail(REPLY_MASKER_LISTED_LAST, pii.url, mode=("post_call",), kind="reply_words"),
                         _moderation(REPLY_MODERATION_LISTED_LAST, moderation.url),
                     ],
@@ -793,7 +791,7 @@ def test_the_logs_of_a_restored_reply_keep_what_another_guardrail_hid_wherever_i
     assert "Writing to" not in logs and EMAIL not in logs, logs
 
 
-@pytest.mark.parametrize("checker", [REPLY_BLOCKER, REPLY_BLOCKER_BUFFERED, REPLY_BLOCKER_IN_BACKGROUND])
+@pytest.mark.parametrize("checker", [REPLY_BLOCKER, REPLY_BLOCKER_BUFFERED])
 def test_a_stream_another_guardrail_checks_along_the_way_is_restored_without_repeating_text(
     rig: Rig, checker: str
 ) -> None:
@@ -808,7 +806,9 @@ def test_a_stream_another_guardrail_checks_along_the_way_is_restored_without_rep
         response_format={"type": "json_object"},
     )
 
-    checked: Final = [body for body in (request.body.decode() for request in rig.pii.drain()) if '"response"' in body]
+    checked: Final = [
+        body for body in (request.body.decode() for request in rig.pii.drain()) if '"reply_blocker"' in body
+    ]
     assert served.text == json.dumps({"recipients": [EMAIL, OTHER_EMAIL]}), served.raw
     assert checked and not any(EMAIL in body or OTHER_EMAIL in body for body in checked), checked
 

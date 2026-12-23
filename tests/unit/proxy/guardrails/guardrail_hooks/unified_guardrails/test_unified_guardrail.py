@@ -4252,6 +4252,7 @@ class TestTokenMapReplies:
                 yield _stream_chunk(text)
             yield _tool_call_chunk(0, call_id="call_1", name="lookup_profile", arguments="{}")
             yield _stream_chunk(" seven")
+            yield ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(refusal="I cannot"))])
             if raises:
                 raise ConnectionError("the model went away")
             yield "data: blocked\n\n"
@@ -4267,14 +4268,23 @@ class TestTokenMapReplies:
             await read()
             assert served.pop() == "data: blocked\n\n"
 
-        assert "".join(map(_delta_text, served)) == f"one two three four five six {EMAIL} seven"
+        deltas: Final = [choice.delta for item in served for choice in item.choices]
+        assert "".join(delta.content or "" for delta in deltas) == f"one two three four five six {EMAIL} seven"
+        assert "".join(getattr(delta, "refusal", None) or "" for delta in deltas) == "I cannot"
         assert not _streamed_tool_call_arguments(served)
         assert not token_maps_of(log).restores_reply()
 
     @pytest.mark.asyncio
-    async def test_a_stream_a_block_only_guardrail_checks_along_the_way_is_restored_without_repeating_text(
-        self,
+    @pytest.mark.parametrize(
+        "mode",
+        [None, "streaming_buffer_until_moderated", "streaming_end_of_stream_only", "streaming_scan_in_background"],
+    )
+    async def test_a_stream_a_block_only_guardrail_checks_is_restored_without_repeating_text_in_every_streaming_mode(
+        self, mode: str | None
     ) -> None:
+        checker: Final = _ScanCountingGuardrail()
+        if mode is not None:
+            setattr(checker, mode, True)
         _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
         words: Final = [f"word{number} " for number in range(12)]
 
@@ -4286,11 +4296,12 @@ class TestTokenMapReplies:
         checked: Final = UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
             user_api_key_dict=CHAT_KEY,
             response=provider(),
-            request_data={"guardrail_to_apply": _ScanCountingGuardrail(), "model": "gpt-4"},
+            request_data={"guardrail_to_apply": checker, "model": "gpt-4"},
         )
         served: Final = [item async for item in UnifiedLLMGuardrails().restored_stream(checked, request, CHAT_KEY)]
 
         assert "".join(map(_delta_text, served)) == "".join(words) + EMAIL
+        assert checker.scans and EMAIL not in str(checker.scans)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("read_to_the_end", [True, False], ids=["stream_ends", "client_disconnects"])

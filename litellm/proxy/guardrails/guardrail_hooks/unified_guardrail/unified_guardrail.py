@@ -530,7 +530,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         try:
             async with contextlib.aclosing(restored_items):
                 async for item in restored_items:
-                    if not cut_short_by or self._chunk_carries_text(item):
+                    if not cut_short_by or self._chunk_carries_text(item) or self._chunk_has_refusal(item):
                         yield item
             for ending in cut_short_by:
                 if isinstance(ending, Exception):
