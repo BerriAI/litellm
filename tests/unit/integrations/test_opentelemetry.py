@@ -5398,7 +5398,7 @@ class TestOpenTelemetryFailureHookStampsServerSpan(unittest.TestCase):
         otel: Final = OpenTelemetry()
         otel.tracer = tracer
         server_span: Final = tracer.start_span("Received Proxy Server Request")
-        now: Final = datetime.now()
+        now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
         asyncio.run(
             otel.async_management_endpoint_failure_hook(

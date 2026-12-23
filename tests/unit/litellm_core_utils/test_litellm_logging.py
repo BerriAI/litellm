@@ -13056,7 +13056,7 @@ def test_failure_standard_logging_payload_redacts_provider_specific_fields_when_
 ) -> None:
     from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
 
-    now: Final = datetime.datetime.now()
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
     monkeypatch.setattr(litellm, "turn_off_message_logging", True)
     logging_obj: Final = Logging(
         model="azure/gpt-4o-mini",

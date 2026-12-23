@@ -526,7 +526,7 @@ def _scrub_raw_model_from_error_text(text: str, spellings: tuple[str, ...]) -> s
 def _scrub_raw_model_from_error_information(
     error_information: StandardLoggingPayloadErrorInformation | None, raw_model: str
 ) -> StandardLoggingPayloadErrorInformation | None:
-    if error_information is None or not raw_model:
+    if not isinstance(error_information, Mapping) or not raw_model:
         return error_information
     spellings: Final = _raw_model_spellings(raw_model)
     return cast(
@@ -1549,7 +1549,7 @@ def _stored_error_information_with_requested_redaction(
     error_information: StandardLoggingPayloadErrorInformation | None,
     kwargs: object,
 ) -> StandardLoggingPayloadErrorInformation | None:
-    if error_information is None or not should_store_prompts_and_responses_in_spend_logs():
+    if not isinstance(error_information, Mapping) or not should_store_prompts_and_responses_in_spend_logs():
         return error_information
     provider_fields: Final[object] = error_information.get("provider_specific_fields")
     if not isinstance(provider_fields, Mapping):
