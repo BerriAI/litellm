@@ -270,6 +270,7 @@ def _keep_single_upstream_choice_extras(
 
 
 _NO_UPSTREAM_CHOICE_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+_PROVIDER_SPECIFIC_FIELDS: Final = TypeAdapter(dict[str, object])
 _CLOSING_CHOICE_INDEX: Final = 0
 _CLOSING_ONLY_FINISH_FIELDS: Final = frozenset(STREAM_FINISH_CHOICE_FIELDS) - frozenset(VLLM_FINISH_CHOICE_FIELDS)
 _NO_CHOICE_FIELDS_BY_INDEX: Final[Mapping[int, Mapping[str, object]]] = MappingProxyType({})
@@ -2829,13 +2830,25 @@ class CustomStreamWrapper:
             or self.received_finish_reasons.get(model_response.choices[0].index)
             or self.intermittent_finish_reason
         )
+        sent_finish_reason: Final = _finish_reason or "stop"
+        mapped_finish_reason: Final = (
+            sent_finish_reason if self._is_registered_custom_provider() else map_finish_reason(sent_finish_reason)
+        )
         model_response.choices[0].finish_reason = self._normalize_tool_call_finish_reason(
-            _finish_reason or "stop"
-            if self._is_registered_custom_provider()
-            else map_finish_reason(_finish_reason or "stop"),
-            model_response.choices[0].index,
+            mapped_finish_reason, model_response.choices[0].index
         )
         self._apply_finish_choice_fields(model_response.choices[0])
+        if sent_finish_reason != mapped_finish_reason:
+            sent_choice_fields: Final[object] = getattr(model_response.choices[0], "provider_specific_fields", None)
+            _apply_choice_fields(
+                model_response.choices[0],
+                {
+                    "provider_specific_fields": {
+                        **(_PROVIDER_SPECIFIC_FIELDS.validate_python(sent_choice_fields) if sent_choice_fields else {}),
+                        "native_finish_reason": sent_finish_reason,
+                    }
+                },
+            )
         close_tag: Final = self._close_open_think_block()
         if close_tag is not None:
             model_response.choices[0].delta.content = close_tag
