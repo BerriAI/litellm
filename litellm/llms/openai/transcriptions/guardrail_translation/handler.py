@@ -1637,18 +1637,22 @@ def _says_the_same(copy: str, scanned: str) -> bool:
     return len(copied) == len(worded) and all(map(_drops_only, copied, worded))
 
 
-def _masked_words(sent: str, returned: str) -> tuple[bool, ...]:
+def _word_changes(sent: str, returned: str) -> tuple[tuple[str, str], ...]:
     originals: Final = _tokens(sent)
     changes: Final = _aligned_texts(originals, _tokens(returned), keep_added=False)
-    return tuple(
-        word.casefold() != change.casefold() for word, change in zip(originals, changes) if word.strip(_WORD_END_MARKS)
-    )
+    return tuple((word, change) for word, change in zip(originals, changes) if word.strip(_WORD_END_MARKS))
+
+
+def _hides_as_well(word: str, shown: str, other: str) -> bool:
+    """True when the shown form of a word hides it, or the other form never did, or both are the same edit"""
+    return _changed(word, shown) or shown.casefold() == other.casefold() or other.casefold() == word.casefold()
 
 
 def _hides_all(sent: str, shown: str, other: str) -> bool:
     """True when every word of the sent copy that the other text hides is hidden in the shown text too"""
-    return not any(
-        mask and not kept for kept, mask in zip(_masked_words(sent, shown), _masked_words(sent, other), strict=True)
+    return all(
+        _hides_as_well(word, kept, mask)
+        for (word, kept), (_, mask) in zip(_word_changes(sent, shown), _word_changes(sent, other), strict=True)
     )
 
 

@@ -5430,6 +5430,27 @@ class TestCopiesTheGuardrailReturnedNothingFor:
         assert {field: value for field, value in shown.items() if value} == expected
         assert len(guardrail.scans) == scans
 
+    async def test_quotes_a_guardrail_wraps_its_reply_in_do_not_count_as_a_mask(self):
+        """The word list is blanked: the quoted word is no mask, and the quoted label is not surely one"""
+        class _Quoted(_PatternMask):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                replied: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+                return {"texts": [f'"{text}"' for text in replied.get("texts") or ()]}
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            self._response("Card.", None, None, "card"),
+            _Quoted("first"),
+        )
+
+        assert result.text == '"Card."'
+        assert [word["word"] for word in result.get("words") or ()] == [""]
+
 
 class TestContentModerationScenario:
     """Test real-world scenario: Content moderation on transcriptions"""
