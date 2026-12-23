@@ -22,11 +22,17 @@ export type GatewayFailure =
 export interface FixAction {
   readonly label: string;
   readonly command: string;
+  readonly args?: readonly string[];
 }
 
 export interface FailureNotice {
   readonly message: string;
   readonly action: FixAction | undefined;
+}
+
+export interface Notifier {
+  error(notice: FailureNotice): void;
+  warning(notice: FailureNotice): void;
 }
 
 export interface FailureContext {
@@ -80,7 +86,7 @@ export const classifyFailure = (status: number | undefined, envelope: ErrorEnvel
   if (type === "expired_key") {
     return { kind: "signed_out", expired: true };
   }
-  if (status === 401 && type === "auth_error") {
+  if (status === 401) {
     return { kind: "signed_out", expired: false };
   }
   return { kind: "other", message: summary };
@@ -149,13 +155,20 @@ const budgetMessage = (failure: Extract<GatewayFailure, { kind: "budget_exceeded
   return reset === undefined ? used : `${used}. Resets on ${reset}`;
 };
 
+export const SIGNED_OUT_NOTICE: FailureNotice = {
+  message: "You were signed out of LiteLLM. Your chat is kept",
+  action: { label: "Sign in again", command: Commands.signIn },
+};
+
+export const unreachableNotice = (gateway: string): FailureNotice => ({
+  message: `Could not reach ${gateway}. Check your VPN. The request was not sent anywhere else`,
+  action: { label: "Try again", command: Commands.retryGateway, args: [gateway] },
+});
+
 export const describeFailure = (failure: GatewayFailure, context: FailureContext): FailureNotice => {
   switch (failure.kind) {
     case "signed_out":
-      return {
-        message: "You were signed out of LiteLLM. Your chat is kept",
-        action: { label: "Sign in again", command: Commands.signIn },
-      };
+      return SIGNED_OUT_NOTICE;
     case "copilot_not_connected":
       return {
         message: `${context.model} runs on a GitHub Copilot seat that is not connected`,
@@ -169,13 +182,10 @@ export const describeFailure = (failure: GatewayFailure, context: FailureContext
     case "model_not_allowed":
       return {
         message: `${whoCannotUse(failure.scope, context.teamName)} cannot use ${context.model} on this gateway`,
-        action: { label: "Pick a model", command: Commands.openModelPicker },
+        action: { label: "Pick a model", command: Commands.pickModel },
       };
     case "unreachable":
-      return {
-        message: `Could not reach ${context.gateway}. Check your VPN. The request was not sent anywhere else`,
-        action: { label: "Try again", command: Commands.refreshModels },
-      };
+      return unreachableNotice(context.gateway);
     case "other":
       return { message: failure.message, action: undefined };
   }
@@ -188,8 +198,9 @@ const fallbackMessages = (header: string): readonly string[] => {
     : [];
 };
 
-export const copilotFallbackIn = (header: string | undefined): boolean =>
-  header !== undefined && fallbackMessages(header).some((message) => copilotCredentialIn(message) !== undefined);
+export const namesCopilotError = (messages: readonly string[]): boolean => messages.some((message) => copilotCredentialIn(message) !== undefined);
+
+export const copilotFallbackIn = (header: string | undefined): boolean => header !== undefined && namesCopilotError(fallbackMessages(header));
 
 export const fallbackWarning = (model: string): FailureNotice => ({
   message: `This answer came from a fallback model, not ${model}, because your GitHub Copilot seat is not connected`,

@@ -1,10 +1,11 @@
 import * as vscode from "vscode";
 import { openGetStarted, registerCommands, vscodeNotifier } from "./commands";
+import { OneAtATime, createCopilotApi } from "./copilot";
 import { createGatewayClient } from "./gateway";
 import { VENDOR } from "./ids";
 import { policyFilePath } from "./policy";
 import { LiteLLMChatProvider } from "./provider";
-import { SESSION_KEY_PREFIX, SessionManager } from "./session";
+import { SESSION_KEY_PREFIX, SessionManager, fixedKeyAccess } from "./session";
 import { SettingsState } from "./settings";
 import { refreshSession, revokeSession } from "./sso";
 import { StatusController } from "./status";
@@ -14,7 +15,12 @@ const WALKTHROUGH_SHOWN_KEY = "litellm.walkthroughShown";
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const log = vscode.window.createOutputChannel("LiteLLM", { log: true });
   const settings = new SettingsState(policyFilePath(process.platform, process.env), log);
+  const inputsChanged = new vscode.EventEmitter<void>();
   const refreshStatus = (): void => void status.refresh();
+  const inputsDidChange = (): void => {
+    inputsChanged.fire();
+    refreshStatus();
+  };
   const sessions = new SessionManager({
     secrets: context.secrets,
     tokens: {
@@ -28,7 +34,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     },
     now: Date.now,
     log,
-    onDidChange: refreshStatus,
+    onDidChange: inputsDidChange,
   });
   const status: StatusController = new StatusController({
     fetch,
@@ -44,18 +50,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     notifier: vscodeNotifier,
     account: () => status.accountContext(),
     onRequestFinished: (summary) => status.recordRequest(summary),
+    copilotApi: (route) =>
+      route.kind === "session"
+        ? createCopilotApi(fetch, sessions, route.gatewayRoot)
+        : createCopilotApi(fetch, fixedKeyAccess(route.gateway.apiKey), route.gateway.baseUrl),
+    onDidChangeInputs: inputsChanged.event,
   });
   context.subscriptions.push(
     log,
     settings,
+    inputsChanged,
     status,
     provider,
     vscode.lm.registerLanguageModelChatProvider(VENDOR, provider),
-    ...registerCommands({ fetch, log, settings, sessions, status, provider }),
-    settings.onDidChange(() => {
-      provider.refresh();
-      refreshStatus();
-    }),
+    ...registerCommands({ fetch, log, settings, sessions, status, provider, seatFlow: new OneAtATime() }),
+    settings.onDidChange(inputsDidChange),
     context.secrets.onDidChange((event) => {
       if (event.key.startsWith(SESSION_KEY_PREFIX)) {
         refreshStatus();

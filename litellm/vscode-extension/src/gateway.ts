@@ -25,6 +25,7 @@ export type ModelGroupsResult =
 export interface ChatStream {
   readonly chunks: AsyncIterable<ChatCompletionChunk>;
   readonly fallbackErrors: string | undefined;
+  readonly attemptedFallbacks: number;
 }
 
 export interface GatewayClient {
@@ -34,6 +35,12 @@ export interface GatewayClient {
 
 export const ERROR_SUMMARY_LIMIT = 200;
 export const FALLBACK_ERRORS_HEADER = "x-litellm-fallback-errors";
+export const ATTEMPTED_FALLBACKS_HEADER = "x-litellm-attempted-fallbacks";
+
+export const attemptedFallbacksIn = (header: string | null): number => {
+  const count = header === null ? Number.NaN : Number(header);
+  return Number.isInteger(count) && count > 0 ? count : 0;
+};
 
 const GATEWAY_PROTOCOLS: ReadonlySet<string> = new Set(["http:", "https:"]);
 
@@ -129,6 +136,10 @@ export const createGatewayClient = (fetchImpl: typeof fetch = fetch): GatewayCli
       maxRetries: 0,
     });
     const { data, response } = await client.chat.completions.create(params, { signal }).withResponse();
-    return { chunks: data, fallbackErrors: response.headers.get(FALLBACK_ERRORS_HEADER) ?? undefined };
+    return {
+      chunks: data,
+      fallbackErrors: response.headers.get(FALLBACK_ERRORS_HEADER) ?? undefined,
+      attemptedFallbacks: attemptedFallbacksIn(response.headers.get(ATTEMPTED_FALLBACKS_HEADER)),
+    };
   },
 });

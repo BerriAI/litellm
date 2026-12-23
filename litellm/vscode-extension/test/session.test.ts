@@ -195,6 +195,29 @@ describe("SessionManager.save and signOut", () => {
   });
 });
 
+describe("SessionManager.endSession", () => {
+  it("clears a virtual key or SSO session the gateway rejected and says the sign-in changed", async () => {
+    const { manager, secrets, changes } = harness(async (session) => rotated(session));
+    await manager.save(ROOT, { kind: "key", apiKey: "sk-revoked" });
+    const before = changes.count;
+    await manager.endSession(ROOT, "sk-revoked");
+    expect(secrets.values.has(sessionKey(ROOT))).toBe(false);
+    expect(changes.count).toBe(before + 1);
+    await manager.save(ROOT, ssoSession({ accessToken: "access-deleted-user" }));
+    await manager.endSession(ROOT, "access-deleted-user");
+    expect(await manager.credential(ROOT)).toEqual({ kind: "signed_out" });
+  });
+
+  it("keeps a newer sign-in when the rejected credential is no longer the stored one", async () => {
+    const { manager, changes } = harness(async (session) => rotated(session));
+    await manager.save(ROOT, ssoSession({ accessToken: "access-new" }));
+    const before = changes.count;
+    await manager.endSession(ROOT, "access-old");
+    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "access-new", mode: "sso" });
+    expect(changes.count).toBe(before);
+  });
+});
+
 describe("parseStoredSession", () => {
   it("rejects anything that is not a complete session", () => {
     expect(parseStoredSession(undefined)).toBeUndefined();
@@ -216,6 +239,7 @@ describe("callWithSession", () => {
         renewals.push(rejected);
         return renewed === undefined ? { kind: "signed_out" } : { kind: "ok", apiKey: renewed, mode };
       },
+      endSession: async () => undefined,
     };
   };
 
@@ -226,7 +250,7 @@ describe("callWithSession", () => {
       calls.push(apiKey);
       return apiKey === "first" ? "expired" : "ok";
     }, (value) => value === "expired");
-    expect(result).toEqual({ kind: "done", value: "ok" });
+    expect(result).toEqual({ kind: "done", value: "ok", apiKey: "second" });
     expect(calls).toEqual(["first", "second"]);
   });
 
@@ -236,13 +260,13 @@ describe("callWithSession", () => {
       calls.push(apiKey);
       return "expired";
     }, () => true);
-    expect(result).toEqual({ kind: "done", value: "expired" });
+    expect(result).toEqual({ kind: "done", value: "expired", apiKey: "second" });
     expect(calls).toEqual(["first", "second"]);
   });
 
   it("does not retry a virtual key and reports signed out when renewal ends the session", async () => {
     const keyAccess = sessions("key", "second");
-    expect(await callWithSession(keyAccess, ROOT, async () => "expired", () => true)).toEqual({ kind: "done", value: "expired" });
+    expect(await callWithSession(keyAccess, ROOT, async () => "expired", () => true)).toEqual({ kind: "done", value: "expired", apiKey: "first" });
     expect(keyAccess.renewals).toEqual([]);
     expect(await callWithSession(sessions("sso", undefined), ROOT, async () => "expired", () => true)).toEqual({ kind: "signed_out" });
   });

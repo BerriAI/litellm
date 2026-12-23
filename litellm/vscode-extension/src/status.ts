@@ -47,7 +47,7 @@ export class StatusController implements vscode.Disposable {
 
   recordRequest(summary: RequestSummary): void {
     if (summary.answered) {
-      this.lastRequest = { model: summary.model, cost: summary.cost };
+      this.lastRequest = { model: summary.model, answeredBy: summary.answeredBy, cost: summary.cost };
     }
     this.scheduleRefresh();
   }

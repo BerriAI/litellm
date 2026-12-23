@@ -6,7 +6,7 @@ Use GitHub Copilot Chat through your company's [LiteLLM AI Gateway](https://docs
 
 1. The Get started page opens. Click **Sign in** and approve the sign-in in your browser, then pick the team to bill. If your admin did not set the gateway for you, VS Code asks for its address once
 2. If your gateway has models that run on a GitHub Copilot seat, click **Connect Copilot seat**. The code is copied to your clipboard and GitHub's device page opens, so paste it and authorize
-3. Open Copilot Chat and pick one of your gateway's models in the model picker. Each one shows its price per 1M tokens
+3. Open Copilot Chat and pick one of your gateway's models in the model picker. Each model's input and output price per 1M tokens is in the Pricing column of the Language Models editor (`Chat: Manage Language Models`) and in the model's hover
 
 The status bar then shows who is signed in and the budget that runs out first, for example `LiteLLM $63.40 / $200`. Click it to see budget details, connect your Copilot seat, refresh the models, open Get started again, show the log, or sign out
 
@@ -20,7 +20,7 @@ Push one JSON policy file to every machine with your MDM tool. The extension rea
 | Windows | `%ProgramData%\LiteLLM\vscode-policy.json` (usually `C:\ProgramData`) |
 | Linux | `/etc/litellm/vscode-policy.json` |
 
-The admin dashboard's Rollout page writes this file for you. A complete example
+A complete example
 
 ```json
 {
@@ -59,17 +59,26 @@ The chat keeps your conversation and shows what happened in plain words, and a n
 
 | What happened | What you see | Button |
 | --- | --- | --- |
-| Sign-in ended or was revoked | You were signed out of LiteLLM. Your chat is kept | Sign in again |
+| Sign-in ended, was revoked, or the key was blocked | You were signed out of LiteLLM. Your chat is kept | Sign in again |
 | Copilot seat not connected | The model runs on a GitHub Copilot seat that is not connected | Connect Copilot seat |
 | Budget reached | You have used $X of $Y. Resets on the reset date | View my usage |
 | Model not allowed | Your team or key cannot use the model on this gateway | Pick a model |
 | Gateway unreachable | Could not reach the gateway. Check your VPN. The request was not sent anywhere else | Try again |
 
-Anything else shows the gateway's own error message. When the gateway answers from a fallback model because your Copilot seat is not connected, you get the answer plus a warning with a Connect Copilot seat button, so a fallback never hides a seat problem
+When the gateway rejects the extension's own sign-in, the extension forgets it and the status bar goes back to `LiteLLM: Sign in`. A provider group added by hand keeps showing the gateway's raw message, since its key lives in the Language Models editor. Pick a model lists the models again before it opens the picker. Try again first checks that the gateway answers at `/health/liveliness`, and only then lists the models again, so the LiteLLM models stay put while the gateway is still down. Anything else shows the gateway's own error message
+
+When the gateway answers from a fallback model because your Copilot seat is not connected, you get the answer plus a warning with a Connect Copilot seat button, so a fallback never hides a seat problem. The extension asks the gateway for the errors a fallback hid, and the gateway sends the exact reason when an admin turns it on
+
+```yaml
+general_settings:
+  expose_fallback_errors_to_caller: true
+```
+
+Without that setting the extension checks your Copilot connection itself whenever a fallback answered a model that runs on a Copilot seat, and shows the same warning when the seat is not connected. The last request's cost in the status bar tooltip uses the prices of the model that actually answered
 
 ## Requirements
 
-VS Code 1.115 or newer and a LiteLLM AI Gateway you can reach. SSO sign-in needs a gateway that serves `/.well-known/litellm-cli-auth`
+VS Code 1.115 or newer and a LiteLLM AI Gateway you can reach. SSO sign-in needs a gateway on LiteLLM v1.99.0 or newer, which serves `/.well-known/litellm-cli-auth`
 
 ## Development
 

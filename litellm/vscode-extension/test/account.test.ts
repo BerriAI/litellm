@@ -108,7 +108,12 @@ describe("status bar text and tooltip", () => {
   it("says who is signed in, the team, the budget and reset date, the managed gateway, and the last request's cost", () => {
     const account = buildSnapshot(sso, parseUserInfo(userInfoBody), undefined);
     expect(
-      tooltipLines({ gateway: ROOT, organization: "Platform Engineering", account, lastRequest: { model: "claude-sonnet-4-5", cost: 0.18006 } }),
+      tooltipLines({
+        gateway: ROOT,
+        organization: "Platform Engineering",
+        account,
+        lastRequest: { model: "claude-sonnet-4-5", answeredBy: undefined, cost: 0.18006 },
+      }),
     ).toEqual([
       "Signed in as priya@example.com",
       "Team: Payments Platform",
@@ -116,12 +121,22 @@ describe("status bar text and tooltip", () => {
       `Gateway: ${ROOT} (set by Platform Engineering)`,
       "Last request: claude-sonnet-4-5, $0.18",
     ]);
-    expect(tooltipLines({ gateway: ROOT, organization: undefined, account: undefined, lastRequest: { model: "m", cost: undefined } })).toEqual([
+    expect(tooltipLines({ gateway: ROOT, organization: undefined, account: undefined, lastRequest: { model: "m", answeredBy: undefined, cost: undefined } })).toEqual([
       "Signed in to LiteLLM",
       "No budget limit applies",
       `Gateway: ${ROOT}`,
       "Last request: m, cost unknown",
     ]);
+  });
+
+  it("names the model that answered when a fallback answered instead of the one picked", () => {
+    const lines = tooltipLines({
+      gateway: ROOT,
+      organization: undefined,
+      account: undefined,
+      lastRequest: { model: "copilot-gpt-5", answeredBy: "claude-sonnet-4-5", cost: 0.18 },
+    });
+    expect(lines.at(-1)).toBe("Last request: claude-sonnet-4-5 instead of copilot-gpt-5, $0.18");
   });
 
   it("describes a spend with no limit", () => {
@@ -132,6 +147,7 @@ describe("status bar text and tooltip", () => {
 const fixedSession = (token: string): SessionAccess => ({
   credential: async (): Promise<CredentialLookup> => ({ kind: "ok", apiKey: token, mode: "sso" }),
   renewAfterRejection: async (): Promise<CredentialLookup> => ({ kind: "signed_out" }),
+  endSession: async () => undefined,
 });
 
 describe("fetchAccount", () => {

@@ -1,9 +1,9 @@
 import type { ChatCompletionChunk } from "openai/resources/chat/completions";
+import { isRecord, optionalString } from "./http";
 import type { TokenUsage } from "./models";
 
 export type ResponsePart =
   | { readonly kind: "text"; readonly value: string }
-  | { readonly kind: "usage"; readonly usage: TokenUsage }
   | { readonly kind: "tool_call"; readonly callId: string; readonly name: string; readonly input: object }
   | { readonly kind: "invalid_tool_call"; readonly callId: string; readonly name: string; readonly arguments: string }
   | { readonly kind: "truncated" };
@@ -48,20 +48,15 @@ const mergeToolCallDelta = (pending: PendingToolCalls, delta: ToolCallDelta): Pe
   return target === undefined ? [...pending, merged] : pending.map((call) => (call === target ? merged : call));
 };
 
-const usageParts = (chunk: ChatCompletionChunk): readonly ResponsePart[] =>
-  chunk.usage === undefined || chunk.usage === null
-    ? []
-    : [{ kind: "usage", usage: { promptTokens: chunk.usage.prompt_tokens, completionTokens: chunk.usage.completion_tokens } }];
-
 export const applyChunk = (pending: PendingToolCalls, chunk: ChatCompletionChunk): ChunkOutcome => {
   const choice = chunk.choices[0];
   if (choice === undefined) {
-    return { pending, parts: usageParts(chunk) };
+    return { pending, parts: [] };
   }
   const text = typeof choice.delta.content === "string" && choice.delta.content !== "" ? [{ kind: "text", value: choice.delta.content } as const] : [];
   const truncated = choice.finish_reason === "length" ? [{ kind: "truncated" } as const] : [];
   const nextPending = (choice.delta.tool_calls ?? []).reduce(mergeToolCallDelta, pending);
-  return { pending: nextPending, parts: [...text, ...truncated, ...usageParts(chunk)] };
+  return { pending: nextPending, parts: [...text, ...truncated] };
 };
 
 const parseArguments = (raw: string): object | undefined => {
@@ -94,4 +89,37 @@ export async function* responseParts(chunks: AsyncIterable<ChatCompletionChunk>)
     yield* outcome.parts;
   }
   yield* flushToolCalls(pending);
+}
+
+export interface StreamFacts {
+  readonly usage: TokenUsage | undefined;
+  readonly servedBy: string | undefined;
+  readonly fallbackErrors: readonly string[];
+}
+
+export const NO_STREAM_FACTS: StreamFacts = { usage: undefined, servedBy: undefined, fallbackErrors: [] };
+
+const fallbackErrorMessages = (chunk: ChatCompletionChunk): readonly string[] => {
+  const metadata: unknown = Reflect.get(chunk, "litellm_fallback");
+  const errors = isRecord(metadata) && Array.isArray(metadata.errors) ? metadata.errors : [];
+  return errors.map((error: unknown) => (isRecord(error) ? optionalString(error.message) : undefined)).filter((message): message is string => message !== undefined);
+};
+
+export const observeChunk = (facts: StreamFacts, chunk: ChatCompletionChunk): StreamFacts => ({
+  usage:
+    chunk.usage === undefined || chunk.usage === null
+      ? facts.usage
+      : { promptTokens: chunk.usage.prompt_tokens, completionTokens: chunk.usage.completion_tokens },
+  servedBy: chunk.choices.length > 0 && chunk.model !== "" ? chunk.model : facts.servedBy,
+  fallbackErrors: [...facts.fallbackErrors, ...fallbackErrorMessages(chunk)],
+});
+
+export async function* observeChunks(
+  chunks: AsyncIterable<ChatCompletionChunk>,
+  record: (chunk: ChatCompletionChunk) => void,
+): AsyncGenerator<ChatCompletionChunk> {
+  for await (const chunk of chunks) {
+    record(chunk);
+    yield chunk;
+  }
 }

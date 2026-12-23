@@ -232,3 +232,26 @@ export const connectCopilotSeats = async (api: CopilotApi, prompt: SeatPrompt, c
   }
   return connectEach(api, [first, ...rest], prompt, clock, signal);
 };
+
+export const hasUnconnectedCopilotSeat = async (api: CopilotApi): Promise<boolean> => {
+  const listed = await api.listConnections();
+  return listed.kind === "ok" && !seatReady(listed.value);
+};
+
+export type GuardedRun<T> = { readonly kind: "ran"; readonly value: T } | { readonly kind: "busy" };
+
+export class OneAtATime {
+  private running = false;
+
+  async run<T>(task: () => PromiseLike<T>): Promise<GuardedRun<T>> {
+    if (this.running) {
+      return { kind: "busy" };
+    }
+    this.running = true;
+    try {
+      return { kind: "ran", value: await task() };
+    } finally {
+      this.running = false;
+    }
+  }
+}

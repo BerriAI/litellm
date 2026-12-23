@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ERROR_SUMMARY_LIMIT,
+  attemptedFallbacksIn,
   createGatewayClient,
   gatewayConfigFrom,
   gatewayRoot,
@@ -181,6 +182,7 @@ describe("streamChatCompletion", () => {
     }
     expect(contents.join("")).toBe("Hi");
     expect(stream.fallbackErrors).toBeUndefined();
+    expect(stream.attemptedFallbacks).toBe(0);
     const [request] = gateway.requests;
     expect(request).toMatchObject({ method: "POST", url: "/v1/chat/completions", authorization: "Bearer sk-test", userAgent: USER_AGENT });
     expect(JSON.parse(request?.body ?? "{}")).toMatchObject({
@@ -195,7 +197,11 @@ describe("streamChatCompletion", () => {
   it("hands back the gateway's fallback errors header with the stream", async () => {
     const fallbackErrors = JSON.stringify([{ message: "copilot down", type: "authentication_error", code: "401" }]);
     const gateway = await startGateway((_request, response) => {
-      response.writeHead(200, { "content-type": "text/event-stream", "x-litellm-fallback-errors": fallbackErrors });
+      response.writeHead(200, {
+        "content-type": "text/event-stream",
+        "x-litellm-fallback-errors": fallbackErrors,
+        "x-litellm-attempted-fallbacks": "1",
+      });
       response.end("data: [DONE]\n\n");
     });
     const params = buildChatCompletionParams({
@@ -206,8 +212,21 @@ describe("streamChatCompletion", () => {
       reasoningEffort: undefined,
       modelOptions: {},
     });
-    const stream = await createGatewayClient().streamChatCompletion({ baseUrl: gateway.url, apiKey: "sk" }, params, new AbortController().signal);
+    const stream = await createGatewayClient().streamChatCompletion(
+      { baseUrl: gateway.url, apiKey: "sk" },
+      { ...params, include_fallback_errors: true } as typeof params,
+      new AbortController().signal,
+    );
     expect(stream.fallbackErrors).toBe(fallbackErrors);
+    expect(stream.attemptedFallbacks).toBe(1);
+    expect(JSON.parse(gateway.requests[0]?.body ?? "{}")).toMatchObject({ include_fallback_errors: true });
+  });
+
+  it("reads the attempted fallbacks count and ignores anything that is not a positive whole number", () => {
+    expect(attemptedFallbacksIn("2")).toBe(2);
+    expect(attemptedFallbacksIn("0")).toBe(0);
+    expect(attemptedFallbacksIn(null)).toBe(0);
+    expect(attemptedFallbacksIn("many")).toBe(0);
   });
 
   it("leaves retries to the gateway instead of resending a failed request", async () => {

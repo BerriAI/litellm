@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  answerPricing,
+  groupPricesOf,
   ASSUMED_MAX_INPUT_TOKENS,
   ASSUMED_MAX_OUTPUT_TOKENS,
   MARKDOWN_LINE_BREAK,
@@ -156,6 +158,52 @@ describe("describeModels", () => {
     expect(both?.tooltip).toContain("Input: no price configured");
     expect(inputOnly?.detail).toBe("$4.00 in / n/a out per 1M tokens");
     expect(free?.detail).toBe("$0.00 in / $0.00 out per 1M tokens");
+  });
+});
+
+describe("pricing column", () => {
+  it("fits input and output prices per 1M tokens into the narrow Pricing column", () => {
+    const [whole, cents, inputOnly, free, unpriced] = describeModels(
+      parsed(
+        gatewayGroup(),
+        gatewayGroup({ input_cost_per_token: 2.5e-7, output_cost_per_token: 1.25e-6 }),
+        gatewayGroup({ output_cost_per_token: null }),
+        gatewayGroup({ input_cost_per_token: 0, output_cost_per_token: 0 }),
+        gatewayGroup({ input_cost_per_token: null, output_cost_per_token: null }),
+      ),
+    );
+    expect(whole?.pricing).toBe("$4/$20");
+    expect(cents?.pricing).toBe("$0.25/$1.25");
+    expect(inputOnly?.pricing).toBe("$4/-");
+    expect(free?.pricing).toBe("$0/$0");
+    expect(unpriced?.pricing).toBeUndefined();
+  });
+});
+
+describe("answerPricing", () => {
+  const groups = parsed(
+    gatewayGroup({ model_group: "copilot-gpt-5", input_cost_per_token: 0, output_cost_per_token: 0 }),
+    gatewayGroup({ model_group: "claude-sonnet-4-5", input_cost_per_token: 3e-6, output_cost_per_token: 1.5e-5 }),
+  );
+  const requestedPrices = { inputCostPerToken: 0, outputCostPerToken: 0 };
+  const base = { requested: "copilot-gpt-5", requestedPrices, groupPrices: groupPricesOf(groups) };
+
+  it("prices a fallback answer at the rates of the model group that answered", () => {
+    expect(answerPricing({ ...base, served: "claude-sonnet-4-5", fellBack: true })).toEqual({
+      answeredBy: "claude-sonnet-4-5",
+      prices: { inputCostPerToken: 3e-6, outputCostPerToken: 1.5e-5 },
+    });
+  });
+
+  it("uses the requested model's rates when it answered itself", () => {
+    expect(answerPricing({ ...base, served: "copilot-gpt-5", fellBack: false })).toEqual({ answeredBy: undefined, prices: requestedPrices });
+    expect(answerPricing({ ...base, served: undefined, fellBack: true })).toEqual({ answeredBy: undefined, prices: requestedPrices });
+    expect(answerPricing({ ...base, served: "gpt-5-2026-01-01", fellBack: false })).toEqual({ answeredBy: undefined, prices: requestedPrices });
+  });
+
+  it("leaves the cost unknown when a fallback answered from a model it has no prices for", () => {
+    expect(answerPricing({ ...base, served: "bedrock-claude", fellBack: true })).toEqual({ answeredBy: "bedrock-claude", prices: undefined });
+    expect(answerPricing({ ...base, served: "constructor", fellBack: true })).toEqual({ answeredBy: "constructor", prices: undefined });
   });
 });
 

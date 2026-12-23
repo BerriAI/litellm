@@ -27,6 +27,7 @@ export type CredentialLookup =
 export interface SessionAccess {
   credential(root: string): Promise<CredentialLookup>;
   renewAfterRejection(root: string, rejectedApiKey: string): Promise<CredentialLookup>;
+  endSession(root: string, rejectedApiKey: string): Promise<void>;
 }
 
 export interface SessionDeps {
@@ -122,6 +123,17 @@ export class SessionManager implements SessionAccess {
     return session.accessToken === rejectedApiKey ? this.renewOnce(root) : usable(session);
   }
 
+  async endSession(root: string, rejectedApiKey: string): Promise<void> {
+    const session = await this.session(root);
+    const current = session === undefined ? undefined : usable(session);
+    if (current?.kind !== "ok" || current.apiKey !== rejectedApiKey) {
+      return;
+    }
+    await this.deps.secrets.delete(sessionKey(root));
+    this.deps.log.warn(`The gateway at ${root} rejected your LiteLLM sign-in, so it was cleared. Sign in again`);
+    this.deps.onDidChange();
+  }
+
   async save(root: string, session: StoredSession): Promise<void> {
     const previous = await this.session(root);
     await this.deps.secrets.store(sessionKey(root), JSON.stringify(session));
@@ -183,7 +195,13 @@ export class SessionManager implements SessionAccess {
   }
 }
 
-export type SessionCall<T> = { readonly kind: "signed_out" } | { readonly kind: "done"; readonly value: T };
+export type SessionCall<T> = { readonly kind: "signed_out" } | { readonly kind: "done"; readonly value: T; readonly apiKey: string };
+
+export const fixedKeyAccess = (apiKey: string): SessionAccess => ({
+  credential: async () => ({ kind: "ok", apiKey, mode: "key" }),
+  renewAfterRejection: async () => SIGNED_OUT,
+  endSession: async () => undefined,
+});
 
 export const callWithSession = async <T>(
   sessions: SessionAccess,
@@ -197,8 +215,8 @@ export const callWithSession = async <T>(
   }
   const value = await call(first.apiKey);
   if (first.mode !== "sso" || !rejectedAsExpired(value)) {
-    return { kind: "done", value };
+    return { kind: "done", value, apiKey: first.apiKey };
   }
   const renewed = await sessions.renewAfterRejection(root, first.apiKey);
-  return renewed.kind === "ok" ? { kind: "done", value: await call(renewed.apiKey) } : { kind: "signed_out" };
+  return renewed.kind === "ok" ? { kind: "done", value: await call(renewed.apiKey), apiKey: renewed.apiKey } : { kind: "signed_out" };
 };

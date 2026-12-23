@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { ApiResult } from "../src/api";
 import {
+  OneAtATime,
   SLOW_DOWN_STEP_SECONDS,
   connectCopilotSeats,
   createCopilotApi,
+  hasUnconnectedCopilotSeat,
   pollUntilSettled,
   seatReady,
   type CopilotApi,
@@ -160,6 +162,43 @@ describe("connectCopilotSeats", () => {
   });
 });
 
+describe("OneAtATime around the Copilot seat flow", () => {
+  it("starts one device flow and turns a second request away while the first one runs", async () => {
+    const release = { resolve: (): void => undefined };
+    const approved = new Promise<void>((resolve) => {
+      release.resolve = resolve;
+    });
+    const api = scriptedApi([poll("connected", { githubLogin: "priya" })], [connection("copilot", false)]);
+    const waitingClock: PollClock = { now: () => 0, sleep: () => approved };
+    const guard = new OneAtATime();
+    const connect = () => guard.run(() => connectCopilotSeats(api, async () => undefined, waitingClock, signal()));
+    const first = connect();
+    const second = await connect();
+    release.resolve();
+    expect(second).toEqual({ kind: "busy" });
+    expect(await first).toEqual({ kind: "ran", value: { kind: "finished", credentialName: "copilot", outcome: { kind: "connected", githubLogin: "priya" } } });
+    expect(api.started).toEqual(["copilot"]);
+  });
+
+  it("lets a new flow start once the previous one finished or failed", async () => {
+    const guard = new OneAtATime();
+    await expect(guard.run(async () => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
+    expect(await guard.run(async () => "again")).toEqual({ kind: "ran", value: "again" });
+  });
+});
+
+describe("hasUnconnectedCopilotSeat", () => {
+  it("is true only when the gateway lists a GitHub Copilot connection that is not connected", async () => {
+    expect(await hasUnconnectedCopilotSeat(scriptedApi([], [connection("a", true), connection("b", false)]))).toBe(true);
+    expect(await hasUnconnectedCopilotSeat(scriptedApi([], [connection("a", true), connection("x", false, "other")]))).toBe(false);
+    const failing: CopilotApi = {
+      ...scriptedApi([]),
+      listConnections: async () => ({ kind: "failed", failure: { kind: "unreachable", reason: "ECONNREFUSED" }, status: undefined }),
+    };
+    expect(await hasUnconnectedCopilotSeat(failing)).toBe(false);
+  });
+});
+
 describe("seatReady", () => {
   it("is ready only when every Copilot connection is connected, or there are none", () => {
     expect(seatReady([])).toBe(true);
@@ -195,6 +234,7 @@ const json = (status: number, body: unknown): Response => new Response(JSON.stri
 const signedIn = (token: string, renewed?: string): SessionAccess => ({
   credential: async (): Promise<CredentialLookup> => ({ kind: "ok", apiKey: token, mode: "sso" }),
   renewAfterRejection: async (): Promise<CredentialLookup> => (renewed === undefined ? { kind: "signed_out" } : { kind: "ok", apiKey: renewed, mode: "sso" }),
+  endSession: async () => undefined,
 });
 
 describe("createCopilotApi", () => {

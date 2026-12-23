@@ -1,14 +1,18 @@
 import type { ChatCompletionChunk, ChatCompletionCreateParamsStreaming } from "openai/resources/chat/completions";
 import * as vscode from "vscode";
+import { GITHUB_COPILOT_PROVIDER, hasUnconnectedCopilotSeat, type CopilotApi } from "./copilot";
 import {
+  SIGNED_OUT_NOTICE,
+  classifyHttpFailure,
   classifyThrown,
   copilotFallbackIn,
   describeFailure,
   fallbackWarning,
   isExpiredKeyBody,
   isExpiredSession,
-  type FailureNotice,
+  namesCopilotError,
   type GatewayFailure,
+  type Notifier,
 } from "./failures";
 import {
   gatewayConfigFrom,
@@ -20,10 +24,20 @@ import {
   type ModelGroupsResult,
 } from "./gateway";
 import { buildChatCompletionParams, estimateMessageTokens } from "./messages";
-import { describeModels, estimateTokens, reasoningEffortFrom, requestCost, type ModelDescriptor, type ModelPrices, type TokenUsage } from "./models";
+import {
+  answerPricing,
+  describeModels,
+  estimateTokens,
+  groupPricesOf,
+  reasoningEffortFrom,
+  requestCost,
+  type GroupPrices,
+  type ModelDescriptor,
+  type ModelPrices,
+} from "./models";
 import { lockRefusal, type EffectiveSettings } from "./policy";
 import { callWithSession, type SessionAccess } from "./session";
-import { responseParts, type ResponsePart } from "./stream";
+import { NO_STREAM_FACTS, observeChunk, observeChunks, responseParts, type ResponsePart, type StreamFacts } from "./stream";
 
 export type ModelRoute =
   | { readonly kind: "manual"; readonly gateway: GatewayConfig }
@@ -32,11 +46,8 @@ export type ModelRoute =
 export interface LiteLLMModel extends vscode.LanguageModelChatInformation {
   readonly route: ModelRoute;
   readonly prices: ModelPrices;
-}
-
-export interface Notifier {
-  error(notice: FailureNotice): void;
-  warning(notice: FailureNotice): void;
+  readonly providers: readonly string[];
+  readonly groupPrices: GroupPrices;
 }
 
 export interface AccountContext {
@@ -46,8 +57,13 @@ export interface AccountContext {
 
 export interface RequestSummary {
   readonly model: string;
+  readonly answeredBy: string | undefined;
   readonly answered: boolean;
   readonly cost: number | undefined;
+}
+
+export interface Subscription {
+  dispose(): void;
 }
 
 export type ConnectionSettings = Pick<EffectiveSettings, "gatewayRoot" | "lockedGateway" | "organization">;
@@ -59,11 +75,21 @@ export interface ProviderDeps {
   readonly notifier: Notifier;
   readonly account: () => AccountContext;
   readonly onRequestFinished: (summary: RequestSummary) => void;
+  readonly copilotApi: (route: ModelRoute) => CopilotApi;
+  readonly onDidChangeInputs: (listener: () => void) => Subscription;
 }
 
 type StreamOpening = { readonly kind: "opened"; readonly stream: ChatStream } | { readonly kind: "rejected"; readonly error: unknown };
 
-type OpenedStream = StreamOpening | { readonly kind: "signed_out" } | { readonly kind: "refused"; readonly message: string };
+type OpenedStream =
+  | { readonly kind: "opened"; readonly stream: ChatStream; readonly sessionKey: string | undefined }
+  | { readonly kind: "rejected"; readonly error: unknown; readonly sessionKey: string | undefined }
+  | { readonly kind: "signed_out" }
+  | { readonly kind: "refused"; readonly message: string };
+
+type Relayed = { readonly kind: "done"; readonly facts: StreamFacts } | { readonly kind: "failed"; readonly facts: StreamFacts; readonly error: unknown };
+
+export const SESSION_REQUEST_EXTRAS = { include_fallback_errors: true } as const;
 
 export const TRUNCATED_MESSAGE = "The model stopped at its output token limit before finishing the response";
 
@@ -94,7 +120,7 @@ const isExpiredListing = (result: ModelGroupsResult): boolean => result.kind ===
 
 const gatewayOf = (route: ModelRoute): string => (route.kind === "manual" ? route.gateway.baseUrl : route.gatewayRoot);
 
-const toModel = (descriptor: ModelDescriptor, route: ModelRoute): LiteLLMModel => ({
+const toModel = (descriptor: ModelDescriptor, route: ModelRoute, groupPrices: GroupPrices): LiteLLMModel => ({
   id: descriptor.id,
   name: descriptor.name,
   family: descriptor.family,
@@ -104,19 +130,26 @@ const toModel = (descriptor: ModelDescriptor, route: ModelRoute): LiteLLMModel =
   maxInputTokens: descriptor.maxInputTokens,
   maxOutputTokens: descriptor.maxOutputTokens,
   capabilities: { imageInput: descriptor.imageInput, toolCalling: descriptor.toolCalling },
+  ...(descriptor.pricing === undefined ? {} : { pricing: descriptor.pricing }),
   ...(descriptor.configurationSchema === undefined ? {} : { configurationSchema: descriptor.configurationSchema }),
   route,
   prices: descriptor.prices,
+  providers: descriptor.providers,
+  groupPrices,
 });
 
 const modelsFrom = (result: ModelGroupsResult, route: ModelRoute): LiteLLMModel[] => {
   if (result.kind !== "ok") {
     throw new Error(discoveryFailure(result, gatewayOf(route)));
   }
-  return describeModels(result.groups).map((descriptor) => toModel(descriptor, route));
+  const groupPrices = groupPricesOf(result.groups);
+  return describeModels(result.groups).map((descriptor) => toModel(descriptor, route, groupPrices));
 };
 
-const toVscodePart = (part: Exclude<ResponsePart, { kind: "usage" }>): vscode.LanguageModelResponsePart => {
+const isSessionRejection = (result: ModelGroupsResult): boolean =>
+  result.kind === "http_error" && result.status === 401 && classifyHttpFailure(result.status, result.body).kind === "signed_out";
+
+const toVscodePart = (part: ResponsePart): vscode.LanguageModelResponsePart => {
   switch (part.kind) {
     case "text":
       return new vscode.LanguageModelTextPart(part.value);
@@ -129,19 +162,19 @@ const toVscodePart = (part: Exclude<ResponsePart, { kind: "usage" }>): vscode.La
   }
 };
 
-const relay = async (
-  chunks: AsyncIterable<ChatCompletionChunk>,
-  progress: vscode.Progress<vscode.LanguageModelResponsePart>,
-): Promise<TokenUsage | undefined> => {
-  let usage: TokenUsage | undefined;
-  for await (const part of responseParts(chunks)) {
-    if (part.kind === "usage") {
-      usage = part.usage;
-    } else {
+const relay = async (chunks: AsyncIterable<ChatCompletionChunk>, progress: vscode.Progress<vscode.LanguageModelResponsePart>): Promise<Relayed> => {
+  let facts = NO_STREAM_FACTS;
+  const observed = observeChunks(chunks, (chunk) => {
+    facts = observeChunk(facts, chunk);
+  });
+  try {
+    for await (const part of responseParts(observed)) {
       progress.report(toVscodePart(part));
     }
+    return { kind: "done", facts };
+  } catch (error) {
+    return { kind: "failed", facts, error };
   }
-  return usage;
 };
 
 const withAbortSignal = async <T>(token: vscode.CancellationToken, run: (signal: AbortSignal) => Promise<T>): Promise<T> => {
@@ -156,15 +189,19 @@ const withAbortSignal = async <T>(token: vscode.CancellationToken, run: (signal:
 
 export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<LiteLLMModel>, vscode.Disposable {
   private readonly changeEmitter = new vscode.EventEmitter<void>();
+  private readonly inputsSubscription: Subscription;
   readonly onDidChangeLanguageModelChatInformation = this.changeEmitter.event;
 
-  constructor(private readonly deps: ProviderDeps) {}
+  constructor(private readonly deps: ProviderDeps) {
+    this.inputsSubscription = deps.onDidChangeInputs(() => this.refresh());
+  }
 
   refresh(): void {
     this.changeEmitter.fire();
   }
 
   dispose(): void {
+    this.inputsSubscription.dispose();
     this.changeEmitter.dispose();
   }
 
@@ -230,28 +267,48 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       (apiKey) => withAbortSignal(token, (signal) => this.deps.gateway.listModelGroups({ baseUrl: root, apiKey }, signal)),
       isExpiredListing,
     );
-    return called.kind === "signed_out" ? [] : modelsFrom(called.value, { kind: "session", gatewayRoot: root });
+    if (called.kind === "signed_out") {
+      return [];
+    }
+    if (isSessionRejection(called.value)) {
+      await this.endRejectedSession(root, called.apiKey);
+      return [];
+    }
+    return modelsFrom(called.value, { kind: "session", gatewayRoot: root });
+  }
+
+  private async endRejectedSession(root: string, apiKey: string): Promise<void> {
+    await this.deps.sessions.endSession(root, apiKey);
+    this.deps.notifier.error(SIGNED_OUT_NOTICE);
   }
 
   private async openStream(route: ModelRoute, params: ChatCompletionCreateParamsStreaming, signal: AbortSignal): Promise<OpenedStream> {
-    const open = (config: GatewayConfig): Promise<StreamOpening> =>
-      this.deps.gateway.streamChatCompletion(config, params, signal).then(
+    const openWith = (config: GatewayConfig, body: ChatCompletionCreateParamsStreaming): Promise<StreamOpening> =>
+      this.deps.gateway.streamChatCompletion(config, body, signal).then(
         (stream): StreamOpening => ({ kind: "opened", stream }),
         (error: unknown): StreamOpening => ({ kind: "rejected", error }),
       );
+    const open = (config: GatewayConfig): Promise<StreamOpening> => openWith(config, params);
     switch (route.kind) {
       case "manual": {
         const refusal = lockRefusal(this.deps.connection(), route.gateway.baseUrl);
-        return refusal === undefined ? open(route.gateway) : { kind: "refused", message: refusal };
+        if (refusal !== undefined) {
+          return { kind: "refused", message: refusal };
+        }
+        return { ...(await open(route.gateway)), sessionKey: undefined };
       }
       case "session": {
+        const sessionParams = { ...params, ...SESSION_REQUEST_EXTRAS };
         const called = await callWithSession(
           this.deps.sessions,
           route.gatewayRoot,
-          (apiKey) => open({ baseUrl: route.gatewayRoot, apiKey }),
+          (apiKey) => openWith({ baseUrl: route.gatewayRoot, apiKey }, sessionParams),
           (opening) => opening.kind === "rejected" && isExpiredSession(classifyThrown(opening.error)),
         );
-        return called.kind === "signed_out" ? called : called.value;
+        if (called.kind === "signed_out") {
+          return called;
+        }
+        return { ...called.value, sessionKey: called.apiKey };
       }
     }
   }
@@ -264,41 +321,58 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
   ): Promise<void> {
     const opened = await this.openStream(model.route, params, signal);
     if (opened.kind !== "opened") {
-      this.deps.onRequestFinished({ model: model.id, answered: false, cost: undefined });
-      throw this.openingError(model, opened);
+      this.deps.onRequestFinished({ model: model.id, answeredBy: undefined, answered: false, cost: undefined });
+      throw await this.openingError(model, opened);
     }
-    if (copilotFallbackIn(opened.stream.fallbackErrors)) {
+    const { stream } = opened;
+    const headerNamesCopilot = copilotFallbackIn(stream.fallbackErrors);
+    if (headerNamesCopilot) {
       this.deps.notifier.warning(fallbackWarning(model.id));
     }
-    const relayed = await relay(opened.stream.chunks, progress).then(
-      (usage) => ({ kind: "done", usage }) as const,
-      (error: unknown) => ({ kind: "failed", error }) as const,
-    );
+    const seatMissing =
+      !headerNamesCopilot && stream.attemptedFallbacks > 0 && model.providers.includes(GITHUB_COPILOT_PROVIDER)
+        ? hasUnconnectedCopilotSeat(this.deps.copilotApi(model.route))
+        : Promise.resolve(false);
+    const relayed = await relay(stream.chunks, progress);
+    const answer = answerPricing({
+      requested: model.id,
+      served: relayed.facts.servedBy,
+      fellBack: stream.attemptedFallbacks > 0,
+      requestedPrices: model.prices,
+      groupPrices: model.groupPrices,
+    });
     this.deps.onRequestFinished({
       model: model.id,
+      answeredBy: answer.answeredBy,
       answered: relayed.kind === "done",
-      cost: relayed.kind === "done" ? requestCost(relayed.usage, model.prices) : undefined,
+      cost: relayed.kind === "done" && answer.prices !== undefined ? requestCost(relayed.facts.usage, answer.prices) : undefined,
     });
+    if (!headerNamesCopilot && !signal.aborted && (namesCopilotError(relayed.facts.fallbackErrors) || (await seatMissing))) {
+      this.deps.notifier.warning(fallbackWarning(model.id));
+    }
     if (relayed.kind === "failed") {
-      throw this.thrownError(model, relayed.error);
+      throw await this.thrownError(model, relayed.error, opened.sessionKey);
     }
   }
 
-  private openingError(model: LiteLLMModel, opened: Exclude<OpenedStream, { kind: "opened" }>): unknown {
+  private async openingError(model: LiteLLMModel, opened: Exclude<OpenedStream, { kind: "opened" }>): Promise<unknown> {
     switch (opened.kind) {
       case "refused":
         return new Error(opened.message);
       case "signed_out":
         return this.surface(model, { kind: "signed_out", expired: false });
       case "rejected":
-        return this.thrownError(model, opened.error);
+        return this.thrownError(model, opened.error, opened.sessionKey);
     }
   }
 
-  private thrownError(model: LiteLLMModel, error: unknown): unknown {
+  private async thrownError(model: LiteLLMModel, error: unknown, sessionKey: string | undefined): Promise<unknown> {
     const failure = classifyThrown(error);
     if (failure === undefined || failure.kind === "other" || (failure.kind === "signed_out" && model.route.kind === "manual")) {
       return error;
+    }
+    if (failure.kind === "signed_out" && model.route.kind === "session" && sessionKey !== undefined) {
+      await this.deps.sessions.endSession(model.route.gatewayRoot, sessionKey);
     }
     return this.surface(model, failure);
   }

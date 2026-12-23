@@ -2,7 +2,9 @@ import { APIConnectionError, APIError } from "openai";
 import type { ChatCompletionChunk, ChatCompletionCreateParamsStreaming } from "openai/resources/chat/completions";
 import { describe, expect, it } from "vitest";
 import type * as vscode from "vscode";
-import type { FailureNotice } from "../src/failures";
+import type { ApiResult } from "../src/api";
+import type { CopilotApi, CopilotConnection } from "../src/copilot";
+import { SIGNED_OUT_NOTICE, type FailureNotice } from "../src/failures";
 import type { ChatStream, GatewayClient, GatewayConfig, ModelGroupsResult } from "../src/gateway";
 import { Commands } from "../src/ids";
 import { ESTIMATED_TOKENS_PER_IMAGE } from "../src/messages";
@@ -47,7 +49,11 @@ const usageChunk = (promptTokens: number, completionTokens: number): ChatComplet
   usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: promptTokens + completionTokens },
 });
 
-const streamOf = (chunks: AsyncIterable<ChatCompletionChunk>, fallbackErrors?: string): ChatStream => ({ chunks, fallbackErrors });
+const streamOf = (chunks: AsyncIterable<ChatCompletionChunk>, fallbackErrors?: string, attemptedFallbacks = 0): ChatStream => ({
+  chunks,
+  fallbackErrors,
+  attemptedFallbacks,
+});
 
 const emptyStream = (): ChatStream => streamOf((async function* () {})());
 
@@ -96,6 +102,7 @@ const fakeGateway = (listResult: ModelGroupsResult = modelGroups, stream: Stream
 class FakeSessions implements SessionAccess {
   credentialCalls = 0;
   renewals: string[] = [];
+  ended: string[] = [];
 
   constructor(
     private token: string | undefined,
@@ -116,6 +123,51 @@ class FakeSessions implements SessionAccess {
     this.token = this.renewedToken;
     return this.token === undefined ? { kind: "signed_out" } : { kind: "ok", apiKey: this.token, mode: "sso" };
   }
+
+  async endSession(_root: string, rejected: string): Promise<void> {
+    this.ended.push(rejected);
+    this.token = this.token === rejected ? undefined : this.token;
+  }
+}
+
+interface FakeCopilot {
+  readonly api: (route: ModelRoute) => CopilotApi;
+  readonly listedFor: ModelRoute[];
+}
+
+const fakeCopilot = (connections: readonly CopilotConnection[]): FakeCopilot => {
+  const listedFor: ModelRoute[] = [];
+  const unused = async (): Promise<ApiResult<never>> => ({ kind: "failed", failure: { kind: "other", message: "unused" }, status: undefined });
+  return {
+    listedFor,
+    api: (route) => ({
+      listConnections: async () => {
+        listedFor.push(route);
+        return { kind: "ok", value: connections };
+      },
+      start: unused,
+      poll: unused,
+    }),
+  };
+};
+
+const seat = (connected: boolean): CopilotConnection => ({ credentialName: "copilot-seat", provider: "github_copilot", connected, githubLogin: undefined });
+
+class FakeInputs {
+  private listeners: (() => void)[] = [];
+
+  readonly subscribe = (listener: () => void): { dispose(): void } => {
+    this.listeners = [...this.listeners, listener];
+    return {
+      dispose: () => {
+        this.listeners = this.listeners.filter((candidate) => candidate !== listener);
+      },
+    };
+  };
+
+  fire(): void {
+    this.listeners.forEach((listener) => listener());
+  }
 }
 
 interface Harness {
@@ -123,6 +175,7 @@ interface Harness {
   readonly errors: readonly FailureNotice[];
   readonly warnings: readonly FailureNotice[];
   readonly finished: readonly RequestSummary[];
+  readonly inputs: FakeInputs;
 }
 
 const SESSION_ROOT = "https://litellm.example.com";
@@ -131,6 +184,7 @@ const harness = (overrides: Partial<ProviderDeps> & { readonly connection?: () =
   const errors: FailureNotice[] = [];
   const warnings: FailureNotice[] = [];
   const finished: RequestSummary[] = [];
+  const inputs = new FakeInputs();
   const provider = new LiteLLMChatProvider({
     gateway: fakeGateway(),
     sessions: new FakeSessions(undefined),
@@ -138,9 +192,11 @@ const harness = (overrides: Partial<ProviderDeps> & { readonly connection?: () =
     notifier: { error: (notice) => errors.push(notice), warning: (notice) => warnings.push(notice) },
     account: () => ({ teamName: "Payments Platform", budgetResetsAt: "2027-01-01T00:00:00Z" }),
     onRequestFinished: (summary) => finished.push(summary),
+    copilotApi: fakeCopilot([]).api,
+    onDidChangeInputs: inputs.subscribe,
     ...overrides,
   });
-  return { provider, errors, warnings, finished };
+  return { provider, errors, warnings, finished, inputs };
 };
 
 const token = (): vscode.CancellationToken => new CancellationTokenSource().token as unknown as vscode.CancellationToken;
@@ -163,6 +219,8 @@ const model = (overrides: Partial<LiteLLMModel> = {}): LiteLLMModel => ({
   capabilities: { imageInput: true, toolCalling: true },
   route: manualRoute,
   prices: { inputCostPerToken: 4e-6, outputCostPerToken: 2e-5 },
+  providers: ["openai"],
+  groupPrices: {},
   ...overrides,
 });
 
@@ -214,10 +272,12 @@ describe("provideLanguageModelChatInformation for a manually configured provider
       expect.objectContaining({
         id: "gpt-5.6",
         detail: "$4.00 in / $20.00 out per 1M tokens",
+        pricing: "$4/$20",
         maxInputTokens: 922000,
         capabilities: { imageInput: true, toolCalling: true },
         configurationSchema: expect.objectContaining({ properties: expect.objectContaining({ reasoningEffort: expect.anything() }) }),
         route: manualRoute,
+        providers: ["openai"],
         prices: { inputCostPerToken: 4e-6, outputCostPerToken: 2e-5 },
       }),
     ]);
@@ -397,7 +457,7 @@ describe("provideLanguageModelChatResponse", () => {
       `Could not reach ${SESSION_ROOT}. Check your VPN. The request was not sent anywhere else`,
     );
     expect(client.streamRequests).toHaveLength(1);
-    expect(errors.map((notice) => notice.action?.command)).toEqual([Commands.refreshModels]);
+    expect(errors.map((notice) => notice.action?.command)).toEqual([Commands.retryGateway]);
   });
 
   it("keeps the gateway's own message for failures it has no fix for", async () => {
@@ -552,5 +612,195 @@ describe("provideTokenCount", () => {
     const withoutImage = await provider.provideTokenCount(model(), userMessage([{ value: "see" }]));
     expect(withImage - withoutImage).toBeGreaterThanOrEqual(ESTIMATED_TOKENS_PER_IMAGE);
     expect(withImage - withoutImage).toBeLessThan(ESTIMATED_TOKENS_PER_IMAGE + 20);
+  });
+});
+
+const copilotModel = (overrides: Partial<LiteLLMModel> = {}): LiteLLMModel =>
+  model({ id: "copilot-gpt-5", route: sessionRoute, providers: ["github_copilot"], prices: { inputCostPerToken: 0, outputCostPerToken: 0 }, ...overrides });
+
+const answering = (servedBy: string, attemptedFallbacks: number, fallbackErrors?: string): StreamBehavior => () =>
+  streamOf(
+    (async function* () {
+      yield { ...chunk({ content: "answer" }), model: servedBy };
+      yield { ...chunk({}, "stop"), model: servedBy };
+      yield usageChunk(48120, 2380);
+    })(),
+    fallbackErrors,
+    attemptedFallbacks,
+  );
+
+describe("fallback errors on the extension's own session", () => {
+  it("asks the gateway for fallback errors on the signed-in session only, leaving manual groups' requests as they were", async () => {
+    const client = fakeGateway();
+    const { provider } = harness({ gateway: client, sessions: new FakeSessions("sso") });
+    await collect(provider, model({ route: sessionRoute })).run;
+    await collect(provider, model()).run;
+    const [sessionRequest, manualRequest] = client.streamRequests;
+    expect(sessionRequest?.params).toMatchObject({ include_fallback_errors: true });
+    expect(manualRequest?.params).not.toHaveProperty("include_fallback_errors");
+    expect(Object.keys(manualRequest?.params ?? {}).sort()).toEqual(["messages", "model", "stream", "stream_options"]);
+  });
+
+  it("warns from the gateway's fallback metadata chunk when it names a Copilot error", async () => {
+    const metadata = {
+      id: "litellm-fallback-metadata",
+      object: "chat.completion.chunk",
+      created: 0,
+      model: "claude-sonnet-4-5",
+      choices: [],
+      litellm_fallback: { fallback_model: "claude-sonnet-4-5", errors: [{ message: "User 'u' has not connected GitHub Copilot for 'copilot-seat'." }] },
+    } as ChatCompletionChunk;
+    const client = fakeGateway(modelGroups, () =>
+      streamOf(
+        (async function* () {
+          yield chunk({ content: "answer" });
+          yield metadata;
+        })(),
+        undefined,
+        1,
+      ),
+    );
+    const copilot = fakeCopilot([seat(true)]);
+    const { provider, warnings } = harness({ gateway: client, sessions: new FakeSessions("sso"), copilotApi: copilot.api });
+    await collect(provider, copilotModel()).run;
+    expect(warnings.map((notice) => notice.action?.command)).toEqual([Commands.connectCopilotSeat]);
+  });
+
+  it("checks the user's Copilot connection when a fallback answered a Copilot seat model without saying why", async () => {
+    const copilot = fakeCopilot([seat(false)]);
+    const { provider, warnings } = harness({
+      gateway: fakeGateway(modelGroups, answering("claude-sonnet-4-5", 1)),
+      sessions: new FakeSessions("sso"),
+      copilotApi: copilot.api,
+    });
+    await collect(provider, copilotModel()).run;
+    expect(copilot.listedFor).toEqual([sessionRoute]);
+    expect(warnings).toEqual([
+      expect.objectContaining({ message: expect.stringContaining("fallback"), action: { label: "Connect Copilot seat", command: Commands.connectCopilotSeat } }),
+    ]);
+  });
+
+  it("stays quiet when the seat is connected, nothing fell back, or the model does not run on a Copilot seat", async () => {
+    const connected = fakeCopilot([seat(true)]);
+    const quiet = harness({ gateway: fakeGateway(modelGroups, answering("claude-sonnet-4-5", 1)), sessions: new FakeSessions("sso"), copilotApi: connected.api });
+    await collect(quiet.provider, copilotModel()).run;
+    expect(quiet.warnings).toEqual([]);
+
+    const unconnected = fakeCopilot([seat(false)]);
+    const noFallback = harness({ gateway: fakeGateway(modelGroups, answering("copilot-gpt-5", 0)), sessions: new FakeSessions("sso"), copilotApi: unconnected.api });
+    await collect(noFallback.provider, copilotModel()).run;
+    const notCopilot = harness({ gateway: fakeGateway(modelGroups, answering("claude-sonnet-4-5", 1)), sessions: new FakeSessions("sso"), copilotApi: unconnected.api });
+    await collect(notCopilot.provider, copilotModel({ providers: ["openai"] })).run;
+    expect(unconnected.listedFor).toEqual([]);
+    expect([...noFallback.warnings, ...notCopilot.warnings]).toEqual([]);
+  });
+
+  it("warns once when the header already named the Copilot error", async () => {
+    const header = JSON.stringify([{ message: "User 'u' has not connected GitHub Copilot for 'copilot-seat'.", type: "authentication_error", code: "401" }]);
+    const copilot = fakeCopilot([seat(false)]);
+    const { provider, warnings } = harness({
+      gateway: fakeGateway(modelGroups, answering("claude-sonnet-4-5", 1, header)),
+      sessions: new FakeSessions("sso"),
+      copilotApi: copilot.api,
+    });
+    await collect(provider, copilotModel()).run;
+    expect(warnings).toHaveLength(1);
+    expect(copilot.listedFor).toEqual([]);
+  });
+});
+
+describe("a session the gateway no longer accepts", () => {
+  it("clears a revoked key or deleted user's session and offers to sign in again from the chat", async () => {
+    const client = fakeGateway(modelGroups, () => gatewayError(401, "auth_error", "Authentication Error, user 'u-1' no longer exists."));
+    const sessions = new FakeSessions("access-deleted");
+    const { provider, errors } = harness({ gateway: client, sessions });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow("You were signed out of LiteLLM. Your chat is kept");
+    expect(sessions.ended).toEqual(["access-deleted"]);
+    expect(errors).toEqual([SIGNED_OUT_NOTICE]);
+    expect(client.streamRequests).toHaveLength(1);
+  });
+
+  it("clears the session only after the one renewal of an expired SSO token also fails", async () => {
+    const client = fakeGateway(modelGroups, () => gatewayError(401, "expired_key", "Authentication Error - Expired Key"));
+    const sessions = new FakeSessions("old", "renewed-but-rejected");
+    await expect(collect(harness({ gateway: client, sessions }).provider, model({ route: sessionRoute })).run).rejects.toThrow(/signed out/);
+    expect(sessions.renewals).toEqual(["old"]);
+    expect(sessions.ended).toEqual(["renewed-but-rejected"]);
+  });
+
+  it("does not clear the session for a Copilot seat error", async () => {
+    const client = fakeGateway(modelGroups, () =>
+      gatewayError(401, "authentication_error", "User 'u' (the owner of this key) has not connected GitHub Copilot for 'copilot-seat'."),
+    );
+    const sessions = new FakeSessions("sso");
+    await expect(collect(harness({ gateway: client, sessions }).provider, copilotModel()).run).rejects.toThrow(/GitHub Copilot seat that is not connected/);
+    expect(sessions.ended).toEqual([]);
+  });
+
+  it("keeps a manually configured group's raw 401 and its stored key", async () => {
+    const client = fakeGateway(modelGroups, () => gatewayError(401, "auth_error", "Authentication Error, Key is blocked."));
+    const sessions = new FakeSessions("sso");
+    const { provider, errors } = harness({ gateway: client, sessions });
+    await expect(collect(provider).run).rejects.toThrow(/Key is blocked/);
+    expect(sessions.ended).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
+  it("clears the session and lists nothing when model listing is rejected, instead of leaving an error behind", async () => {
+    const body = JSON.stringify({ error: { message: "Authentication Error, Key is blocked.", type: "auth_error", param: null, code: "401" } });
+    const sessions = new FakeSessions("sk-blocked");
+    const { provider, errors } = harness({ gateway: fakeGateway({ kind: "http_error", status: 401, body }), sessions });
+    expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
+    expect(sessions.ended).toEqual(["sk-blocked"]);
+    expect(errors).toEqual([SIGNED_OUT_NOTICE]);
+  });
+});
+
+describe("model list refresh on sign-in changes", () => {
+  it("tells VS Code to list the models again whenever the sign-in or settings change, until disposed", () => {
+    const { provider, inputs } = harness();
+    const fired: number[] = [];
+    provider.onDidChangeLanguageModelChatInformation(() => fired.push(1));
+    inputs.fire();
+    inputs.fire();
+    expect(fired).toHaveLength(2);
+    provider.dispose();
+    inputs.fire();
+    expect(fired).toHaveLength(2);
+  });
+
+  it("lists the new session's models right after a sign-in that follows a failed listing", async () => {
+    const expired = JSON.stringify({ error: { message: "Session expired", type: "expired_key", param: null, code: "401" } });
+    const client: GatewayClient = {
+      async listModelGroups(config) {
+        return config.apiKey === "fresh" ? modelGroups : { kind: "http_error", status: 500, body: expired };
+      },
+      streamChatCompletion: async () => emptyStream(),
+    };
+    const sessions = new FakeSessions("stale");
+    const { provider } = harness({ gateway: client, sessions });
+    await expect(provider.provideLanguageModelChatInformation(prepare(undefined), token())).rejects.toThrow(/answered 500/);
+    sessions.rotate("fresh");
+    expect((await provider.provideLanguageModelChatInformation(prepare(undefined), token())).map((listed) => listed.id)).toEqual(["gpt-5.6"]);
+  });
+});
+
+describe("the last request's cost after a fallback", () => {
+  it("uses the prices of the model group that answered and names it", async () => {
+    const groupPrices = {
+      "copilot-gpt-5": { inputCostPerToken: 0, outputCostPerToken: 0 },
+      "claude-sonnet-4-5": { inputCostPerToken: 3e-6, outputCostPerToken: 1.5e-5 },
+    };
+    const { provider, finished } = harness({ gateway: fakeGateway(modelGroups, answering("claude-sonnet-4-5", 1)), sessions: new FakeSessions("sso") });
+    await collect(provider, copilotModel({ groupPrices })).run;
+    expect(finished).toHaveLength(1);
+    expect(finished[0]).toMatchObject({ model: "copilot-gpt-5", answeredBy: "claude-sonnet-4-5", answered: true });
+    expect(finished[0]?.cost).toBeCloseTo(0.18006, 10);
+  });
+
+  it("says the cost is unknown when the model that answered has no known prices", async () => {
+    const { provider, finished } = harness({ gateway: fakeGateway(modelGroups, answering("bedrock/claude", 1)), sessions: new FakeSessions("sso") });
+    await collect(provider, copilotModel()).run;
+    expect(finished).toEqual([{ model: "copilot-gpt-5", answeredBy: "bedrock/claude", answered: true, cost: undefined }]);
   });
 });

@@ -42,6 +42,7 @@ export interface AccountSnapshot {
 
 export interface LastRequest {
   readonly model: string;
+  readonly answeredBy: string | undefined;
   readonly cost: number | undefined;
 }
 
@@ -145,10 +146,13 @@ export const tooltipLines = (view: StatusView): readonly string[] => {
     ...(view.account?.teamName === undefined ? [] : [`Team: ${view.account.teamName}`]),
     binding === undefined ? "No budget limit applies" : `Budget: ${budgetLine(binding)}`,
     view.organization === undefined ? `Gateway: ${view.gateway}` : `Gateway: ${view.gateway} (set by ${view.organization})`,
-    ...(view.lastRequest === undefined
-      ? []
-      : [`Last request: ${view.lastRequest.model}, ${view.lastRequest.cost === undefined ? "cost unknown" : formatUsd(view.lastRequest.cost)}`]),
+    ...(view.lastRequest === undefined ? [] : [lastRequestLine(view.lastRequest)]),
   ];
+};
+
+const lastRequestLine = (request: LastRequest): string => {
+  const model = request.answeredBy === undefined ? request.model : `${request.answeredBy} instead of ${request.model}`;
+  return `Last request: ${model}, ${request.cost === undefined ? "cost unknown" : formatUsd(request.cost)}`;
 };
 
 export const fetchAccount = async (

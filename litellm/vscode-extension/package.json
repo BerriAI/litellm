@@ -189,7 +189,7 @@
           {
             "id": "openChat",
             "title": "Open Copilot Chat",
-            "description": "Pick one of your gateway's models in the chat model picker. Each one shows its price per 1M tokens\n[Open Copilot Chat](command:workbench.action.chat.open)",
+            "description": "Pick one of your gateway's models in the chat model picker. Its price per 1M tokens is in the Pricing column of the Language Models editor and in the model's hover\n[Open Copilot Chat](command:workbench.action.chat.open)",
             "media": {
               "markdown": "media/walkthrough/open-chat.md"
             },

@@ -44,6 +44,10 @@ describe("classifyHttpFailure", () => {
       [403, envelope("key not allowed", "key_model_access_denied", 403), { kind: "model_not_allowed", scope: "key" }],
       [403, envelope("user not allowed", "user_model_access_denied", 403), { kind: "model_not_allowed", scope: "user" }],
       [403, envelope("agent not allowed", "agent_model_access_denied", 403), { kind: "model_not_allowed", scope: "other" }],
+      [401, envelope("Authentication Error, user 'u-1' no longer exists.", "auth_error", 401), { kind: "signed_out", expired: false }],
+      [401, envelope("Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.", "auth_error", 401), { kind: "signed_out", expired: false }],
+      [401, envelope("Invalid proxy server token passed.", "token_not_found_in_db", 401), { kind: "signed_out", expired: false }],
+      [401, '{"detail":"Unauthorized"}', { kind: "signed_out", expired: false }],
     ];
     cases.forEach(([status, body, expected]) => expect(classifyHttpFailure(status, body)).toEqual(expected));
   });
@@ -98,20 +102,21 @@ describe("describeFailure", () => {
         { kind: "model_not_allowed", scope: "team" },
         "Payments Platform cannot use claude-sonnet-4-5 on this gateway",
         "Pick a model",
-        "workbench.action.chat.openModelPicker",
+        "litellm.pickModel",
       ],
-      [{ kind: "model_not_allowed", scope: "key" }, "Your key cannot use claude-sonnet-4-5 on this gateway", "Pick a model", Commands.openModelPicker],
-      [
-        { kind: "unreachable", reason: "ENOTFOUND" },
-        "Could not reach https://litellm.example.com. Check your VPN. The request was not sent anywhere else",
-        "Try again",
-        Commands.refreshModels,
-      ],
+      [{ kind: "model_not_allowed", scope: "key" }, "Your key cannot use claude-sonnet-4-5 on this gateway", "Pick a model", Commands.pickModel],
       [{ kind: "other", message: "upstream exploded" }, "upstream exploded", undefined, undefined],
     ];
     cases.forEach(([failure, message, label, command]) =>
       expect(describeFailure(failure, context)).toEqual({ message, action: label === undefined || command === undefined ? undefined : { label, command } }),
     );
+  });
+
+  it("makes Try again on an unreachable gateway probe that same gateway", () => {
+    expect(describeFailure({ kind: "unreachable", reason: "ENOTFOUND" }, context)).toEqual({
+      message: "Could not reach https://litellm.example.com. Check your VPN. The request was not sent anywhere else",
+      action: { label: "Try again", command: "litellm.retryGateway", args: ["https://litellm.example.com"] },
+    });
   });
 
   it("leaves out the reset date and the team name when they are not known", () => {

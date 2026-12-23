@@ -1,10 +1,20 @@
 import * as vscode from "vscode";
 import { budgetLine } from "./account";
-import { SYSTEM_CLOCK, connectCopilotSeats, copilotConnections, createCopilotApi, type ConnectOutcome, type SeatPrompt, type SeatResult } from "./copilot";
-import { describeFailure, type FailureNotice, type GatewayFailure } from "./failures";
+import {
+  SYSTEM_CLOCK,
+  connectCopilotSeats,
+  copilotConnections,
+  createCopilotApi,
+  type ConnectOutcome,
+  type OneAtATime,
+  type SeatPrompt,
+  type SeatResult,
+} from "./copilot";
+import { describeFailure, type FailureNotice, type GatewayFailure, type Notifier } from "./failures";
 import { gatewayRoot } from "./gateway";
 import { Commands, WALKTHROUGH_ID } from "./ids";
-import type { LiteLLMChatProvider, Notifier } from "./provider";
+import type { LiteLLMChatProvider } from "./provider";
+import { pickModel, retryGateway, type RecoveryDeps } from "./recovery";
 import type { SessionManager } from "./session";
 import type { SettingsState } from "./settings";
 import { SIGN_IN_TIMEOUT_MS, runSsoSignIn, type SignInResult } from "./sso";
@@ -17,6 +27,7 @@ export interface CommandDeps {
   readonly sessions: SessionManager;
   readonly status: StatusController;
   readonly provider: LiteLLMChatProvider;
+  readonly seatFlow: OneAtATime;
 }
 
 const openExternal = (url: string): Promise<boolean> => Promise.resolve(vscode.env.openExternal(vscode.Uri.parse(url)));
@@ -35,7 +46,7 @@ const withCancellableProgress = <T>(title: string, run: (progress: vscode.Progre
 export const showNotice = async (show: typeof vscode.window.showErrorMessage, notice: FailureNotice): Promise<void> => {
   const picked = await show(notice.message, ...(notice.action === undefined ? [] : [notice.action.label]));
   if (picked !== undefined && notice.action !== undefined) {
-    await vscode.commands.executeCommand(notice.action.command);
+    await vscode.commands.executeCommand(notice.action.command, ...(notice.action.args ?? []));
   }
 };
 
@@ -197,16 +208,22 @@ export const connectCopilotSeat = async (deps: CommandDeps): Promise<void> => {
     return;
   }
   const api = createCopilotApi(deps.fetch, deps.sessions, root);
-  const result = await withCancellableProgress("Connecting your GitHub Copilot seat", (progress, signal) => {
-    const prompt: SeatPrompt = async (flow) => {
-      await vscode.env.clipboard.writeText(flow.userCode);
-      progress.report({ message: `Enter code ${flow.userCode} on GitHub. It is on your clipboard` });
-      await openExternal(flow.verificationUri);
-    };
-    return connectCopilotSeats(api, prompt, SYSTEM_CLOCK, signal);
-  });
+  const guarded = await deps.seatFlow.run(() =>
+    withCancellableProgress("Connecting your GitHub Copilot seat", (progress, signal) => {
+      const prompt: SeatPrompt = async (flow) => {
+        await vscode.env.clipboard.writeText(flow.userCode);
+        progress.report({ message: `Enter code ${flow.userCode} on GitHub. It is on your clipboard` });
+        await openExternal(flow.verificationUri);
+      };
+      return connectCopilotSeats(api, prompt, SYSTEM_CLOCK, signal);
+    }),
+  );
+  if (guarded.kind === "busy") {
+    void vscode.window.showInformationMessage("Your GitHub Copilot seat is already being connected. Finish the step on GitHub's device page");
+    return;
+  }
   await deps.status.refresh();
-  await reportSeat(deps, result, root);
+  await reportSeat(deps, guarded.value, root);
 };
 
 export const showBudget = async (deps: CommandDeps): Promise<void> => {
@@ -243,6 +260,13 @@ export const showMenu = async (): Promise<void> => {
 
 export const openGetStarted = (): Thenable<unknown> => vscode.commands.executeCommand(Commands.openWalkthrough, WALKTHROUGH_ID, false);
 
+const recoveryDeps = (deps: CommandDeps): RecoveryDeps => ({
+  fetch: deps.fetch,
+  refreshModels: () => deps.provider.refresh(),
+  execute: (command) => vscode.commands.executeCommand(command),
+  notifier: vscodeNotifier,
+});
+
 export const registerCommands = (deps: CommandDeps): readonly vscode.Disposable[] => [
   vscode.commands.registerCommand(Commands.signIn, () => signIn(deps)),
   vscode.commands.registerCommand(Commands.signOut, () => signOut(deps)),
@@ -250,6 +274,13 @@ export const registerCommands = (deps: CommandDeps): readonly vscode.Disposable[
   vscode.commands.registerCommand(Commands.refreshModels, async () => {
     deps.provider.refresh();
     await deps.status.refresh();
+  }),
+  vscode.commands.registerCommand(Commands.pickModel, () => pickModel(recoveryDeps(deps))),
+  vscode.commands.registerCommand(Commands.retryGateway, async (root: unknown) => {
+    const gateway = typeof root === "string" ? root : deps.settings.current().gatewayRoot;
+    if (gateway !== undefined && (await retryGateway(recoveryDeps(deps), gateway))) {
+      await deps.status.refresh();
+    }
   }),
   vscode.commands.registerCommand(Commands.showBudget, () => showBudget(deps)),
   vscode.commands.registerCommand(Commands.showMenu, showMenu),
