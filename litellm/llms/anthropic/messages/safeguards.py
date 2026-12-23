@@ -999,10 +999,7 @@ def _verdict_for_probability(probability: float | None, flag_threshold: float) -
     return SafeguardToolUseEvaluated(
         type="evaluated",
         outcome="flagged",
-        explanation=(
-            f"The safeguards classifier rated this tool call {probability:.0%} likely to be dangerous, "
-            f"at or above the {flag_threshold:.0%} flag threshold."
-        ),
+        explanation="The safeguards classifier flagged this tool call as likely dangerous.",
     )
 
 

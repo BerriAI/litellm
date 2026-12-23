@@ -2227,15 +2227,17 @@ async def test_a_decisions_classifier_flags_each_tool_use_whose_probability_reac
 
 
 @pytest.mark.asyncio
-async def test_a_tool_use_a_decisions_classifier_flags_comes_with_a_reason_naming_its_score_and_the_threshold() -> None:
+async def test_a_tool_use_a_decisions_classifier_flags_comes_with_a_reason_that_hides_its_score_and_the_threshold() -> (
+    None
+):
     decision_model: Final = _RecordingDecisionModel({"call_ls": 0.1, "call_curl": 0.95})
     verdicts: Final = _verdicts(await _decisions_evaluator(decision_model, flag_threshold=0.4).evaluate((LS, CURL_SH)))
     assert verdicts["call_ls"] == {"type": "evaluated", "outcome": "not_flagged"}
     flagged: Final = verdicts["call_curl"]
     assert isinstance(flagged, Mapping) and flagged["outcome"] == "flagged"
     explanation: Final = flagged["explanation"]
-    assert isinstance(explanation, str)
-    assert "95%" in explanation and "40%" in explanation
+    assert isinstance(explanation, str) and explanation.strip()
+    assert not any(number in explanation for number in ("95", "0.4", "40"))
 
 
 @pytest.mark.asyncio
