@@ -47,7 +47,11 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
-from litellm.proxy.common_utils.callback_config_validation import InvalidLoggingMetadata, normalize_logging_entries
+from litellm.proxy.common_utils.callback_config_validation import (
+    InvalidLoggingMetadata,
+    org_s3_logging_entry,
+    string_keyed,
+)
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -88,7 +92,6 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
-from litellm.types.integrations.s3_v2 import OrgS3LoggingEntry
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
 )
@@ -770,24 +773,16 @@ def _parse_organization_update(payload: dict[str, object]) -> LiteLLM_Organizati
         raise RequestValidationError(exc.errors(include_input=False, include_context=False)) from exc
 
 
-def _org_logging_error(metadata: Mapping[str, object] | None) -> str | None:
-    entries: Final = normalize_logging_entries((metadata or MappingProxyType({})).get("logging"))
-    if isinstance(entries, InvalidLoggingMetadata):
-        return entries.message
-    if len(entries) > 1:
-        return "An organization's metadata.logging takes a single s3_v2 entry"
-    try:
-        _ = tuple(map(OrgS3LoggingEntry.model_validate, entries))
-    except ValidationError as exc:
-        problems: Final = (f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in exc.errors())
-        return f"Invalid organization metadata.logging entry, {', '.join(problems)}"
-    return None
-
-
-def _validate_org_logging_metadata(metadata: Mapping[str, object] | None, *, status_code: int = 400) -> None:
-    error: Final = _org_logging_error(metadata)
-    if error is not None:
-        raise HTTPException(status_code=status_code, detail={"error": error})
+def _validate_org_logging_metadata(
+    metadata: Mapping[str, object] | None, *, stored: object = None, status_code: int = 400
+) -> None:
+    """``metadata.logging`` took any value before, so a client may still send back the one that is stored."""
+    logging: Final = (metadata or MappingProxyType({})).get("logging")
+    if logging == string_keyed(stored).get("logging"):
+        return
+    entry: Final = org_s3_logging_entry(logging)
+    if isinstance(entry, InvalidLoggingMetadata):
+        raise HTTPException(status_code=status_code, detail={"error": entry.message})
 
 
 @router.patch(
@@ -834,8 +829,6 @@ async def update_organization(
             detail={"error": f"soft_budget must be a non-negative finite number. Received: {data.soft_budget}"},
         )
 
-    _validate_org_logging_metadata(data.metadata)
-
     if data.updated_by is None:
         data.updated_by = user_api_key_dict.user_id
 
@@ -860,6 +853,7 @@ async def update_organization(
 
     if existing_organization_row is None:
         raise ValueError(f"Organization not found for organization_id={data.organization_id}")
+    _validate_org_logging_metadata(data.metadata, stored=existing_organization_row.metadata)
 
     reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_organization_row.budget_id else None
     if reassigned_budget_id is not None:
@@ -1036,8 +1030,6 @@ async def update_organization_v2(
                 "error": "object_permission cannot be an empty object; send null to clear it, or a non-empty object to set grants"
             },
         )
-    _validate_org_logging_metadata(data.metadata, status_code=422)
-
     await verify_org_access(
         organization_id=organization_id,
         user_api_key_dict=user_api_key_dict,
@@ -1052,6 +1044,7 @@ async def update_organization_v2(
             status_code=404,
             detail={"error": f"Organization not found for organization_id={organization_id}"},
         )
+    _validate_org_logging_metadata(data.metadata, stored=existing_organization_row.metadata, status_code=422)
 
     field_values: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(data.model_dump())
     present_fields: Final = data.model_fields_set

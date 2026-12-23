@@ -15308,13 +15308,27 @@ def test_s3_destination_fields_are_only_read_from_an_org_entry(
         [{**_ORG_S3_ENTRY, "callback_vars": {**_ORG_S3_VARS, "s3_path": "os.environ/HOME"}}],
         [{**_ORG_S3_ENTRY, "callback_vars": {**_ORG_S3_VARS, "s3_endpoint_url": "http://example.com"}}],
         [{**_ORG_S3_ENTRY, "callback_name": "langfuse"}],
+        [_ORG_S3_ENTRY, _ORG_S3_ENTRY],
+        {"level": "debug"},
         "not json",
-        None,
     ],
 )
-def test_an_unusable_org_s3_entry_leaves_a_request_as_it_was(logging_value: object) -> None:
-    auth: Final = UserAPIKeyAuth(organization_metadata={"logging": logging_value})
-    assert get_dynamic_logging_metadata(auth, MagicMock()) is None
+def test_an_unusable_org_logging_value_is_reported_and_leaves_a_request_as_it_was(
+    logging_value: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    auth: Final = UserAPIKeyAuth(org_id="org-1", organization_metadata={"logging": logging_value})
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        assert get_dynamic_logging_metadata(auth, MagicMock()) is None
+    assert ["org-1" in message for message in caplog.messages] == [True]
+
+
+@pytest.mark.parametrize("metadata", [None, {}, {"cost_center": "cc-1"}, {"logging": None}, {"logging": []}])
+def test_an_org_without_logging_says_nothing(
+    metadata: dict[str, object] | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        assert get_dynamic_logging_metadata(UserAPIKeyAuth(organization_metadata=metadata), MagicMock()) is None
+    assert caplog.messages == []
 
 
 @pytest.mark.asyncio
