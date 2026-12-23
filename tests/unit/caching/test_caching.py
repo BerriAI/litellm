@@ -3555,3 +3555,24 @@ def test_a_sync_cache_hit_returns_the_same_body_and_keeps_the_recorded_model_pre
     assert prefixed.model_dump() == unprefixed.model_dump()
     assert prefixed._hidden_params.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) == "databricks/"
     assert LITELLM_MODEL_PREFIX_HIDDEN_PARAM not in unprefixed._hidden_params
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ({"timestamp": 100.0, "response_cache_ttl": 10.0}, False),
+        ({"timestamp": 105.0, "response_cache_ttl": 10.5}, True),
+        ({"timestamp": 109.5, "response_cache_ttl": 0.5}, False),
+        ({"timestamp": 109.0, "response_cache_ttl": False}, True),
+        ({"timestamp": 109.0, "response_cache_ttl": True}, True),
+        ({"timestamp": True}, False),
+        ({"timestamp": False}, False),
+    ],
+)
+def test_response_cache_entry_is_fresh_handles_float_ttl_and_rejects_bools(
+    monkeypatch: pytest.MonkeyPatch, entry: dict[str, object], expected: bool
+) -> None:
+    from litellm.caching.base_cache import response_cache_entry_is_fresh
+
+    monkeypatch.setattr(time, "time", lambda: 110.0)
+    assert response_cache_entry_is_fresh(entry) is expected

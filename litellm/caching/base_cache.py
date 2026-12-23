@@ -20,11 +20,11 @@ def response_cache_entry_is_fresh(entry: object, max_age: float | None = None) -
     if fields is None or "timestamp" not in fields:
         return True
     timestamp: Final = fields["timestamp"]
-    if not isinstance(timestamp, (int, float)):
+    if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
         return False
     age: Final = time.time() - timestamp
     stored_ttl: Final = fields.get("response_cache_ttl")
-    if isinstance(stored_ttl, int) and age >= stored_ttl:
+    if isinstance(stored_ttl, (int, float)) and not isinstance(stored_ttl, bool) and age >= stored_ttl:
         return False
     return not (max_age is not None and age > max_age)
 
