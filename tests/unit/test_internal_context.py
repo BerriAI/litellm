@@ -96,6 +96,7 @@ _IN_MEMORY_ONLY_CALLERS: Final = frozenset(
         "litellm/router_rust/surface/model_info.py",
         "litellm/router_utils/pre_call_checks/prompt_caching_deployment_check.py",
         "litellm/router_utils/router_callbacks/track_deployment_metrics.py",
+        "litellm/secret_managers/aws_secret_manager_v2.py",
         "litellm/secret_managers/cache_write_guard.py",
         "litellm/secret_managers/cyberark_secret_manager.py",
         "litellm/secret_managers/google_secret_manager.py",
