@@ -490,6 +490,48 @@ async def test_generic_api_callback_luca_sends_successful_calls_with_its_token(m
 
 
 @pytest.mark.asyncio
+async def test_generic_api_callback_tokenize_sends_successful_and_failed_calls_with_its_key(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    tokenize_url: Final = "https://tokenize.example/v1/litellm/logs"
+    monkeypatch.setenv("TOKENIZE_LITELLM_URL", tokenize_url)
+    monkeypatch.setenv("TOKENIZE_API_KEY", "test-ingest-key")
+    received: Final[asyncio.Queue[httpx.Request]] = asyncio.Queue()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        received.put_nowait(request)
+        return httpx.Response(200)
+
+    generic_logger: Final = GenericAPILogger(
+        callback_name="tokenize",
+        flush_interval=3600,
+        async_httpx_client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+    )
+    monkeypatch.setattr(litellm, "callbacks", [generic_logger])
+    messages: Final = [{"role": "user", "content": "Tokenize test"}]
+
+    await _await_with_spawned_tasks(
+        litellm.acompletion(model="gpt-5.5", messages=messages, mock_response="response")
+    )
+    with pytest.raises(litellm.InternalServerError):
+        await litellm.acompletion(
+            model="gpt-5.5",
+            messages=messages,
+            mock_response=litellm.InternalServerError(message="provider down", llm_provider="openai", model="gpt-5.5"),
+        )
+
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=LOGGING_WORKER_DRAIN_TIMEOUT_SECONDS)
+    await generic_logger.flush_queue()
+
+    request: Final = received.get_nowait()
+    assert received.empty()
+    assert str(request.url) == tokenize_url
+    assert request.headers["Authorization"] == "Bearer test-ingest-key"
+    mine: Final = [record for record in json.loads(request.content) if record["messages"] == messages]
+    assert sorted(record["status"] for record in mine) == ["failure", "success"]
+
+
+@pytest.mark.asyncio
 async def test_generic_api_callback_sends_queued_events_on_its_own(monkeypatch: pytest.MonkeyPatch):
     mock_post = AsyncMock()
     mock_post.return_value.status_code = 200
