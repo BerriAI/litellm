@@ -1127,9 +1127,9 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ):
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value)
 
-        if (
-            optional_params.get("resumption") is not None or optional_params.get("server_timeout_minutes") is not None
-        ) and is_beta_header_supported_by_bundled_config(
+        resumable: Final = optional_params.get("resumption") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
+        server_timed: Final = optional_params.get("server_timeout_minutes") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
+        if (resumable or server_timed) and is_beta_header_supported_by_bundled_config(
             ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value,
             beta_map_provider or custom_llm_provider,
         ):

@@ -531,7 +531,7 @@ class AnthropicMessagesRequestOptionalParams(TypedDict, total=False):
     safeguards: ReadOnly[list[dict[str, object]] | None]
     service_tier: ReadOnly[str | None]
     thread: ReadOnly[AnthropicMessageThread | None]
-    resumption: ReadOnly[dict[str, object] | None]
+    resumption: ReadOnly[Mapping[str, object] | None]
     server_timeout_minutes: ReadOnly[int | None]
     diagnostics: ReadOnly[AnthropicMessagesDiagnostics | None]
 
