@@ -109,28 +109,42 @@ describe("access group tool grants", () => {
     ...overrides,
   });
 
-  it("counts a group that grants the server with tools or with no tool entry at all", () => {
-    const withTools = group({
-      access_group_id: "g-1",
-      access_mcp_server_ids: ["Notes"],
-      mcp_tool_permissions: { "uuid-1": ["list"] },
-    });
-    const unrestricted = group({ access_group_id: "g-2", access_mcp_server_ids: ["uuid-1"] });
-
-    expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [withTools])).toBe(true);
-    expect(mcpAccessGroupsMayGrantToolsOn("notes", [notes], [unrestricted])).toBe(true);
+  const withTools = group({
+    access_group_id: "g-1",
+    access_mcp_server_ids: ["Notes"],
+    mcp_tool_permissions: { "uuid-1": ["list"] },
   });
 
-  it("does not count a group that grants another server or grants this one with an empty tool list", () => {
-    const elsewhere = group({ access_group_id: "g-1", access_mcp_server_ids: ["uuid-9"] });
-    const denied = group({
-      access_group_id: "g-2",
-      access_mcp_server_ids: ["uuid-1"],
-      mcp_tool_permissions: { "uuid-1": [] },
-    });
+  it("counts a group that names tools on the server, however the group spells the server", () => {
+    expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [withTools])).toBe(true);
+    expect(mcpAccessGroupsMayGrantToolsOn("notes", [notes], [withTools])).toBe(true);
+  });
 
-    expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [elsewhere, denied])).toBe(false);
+  it.each([
+    ["grants another server", group({ access_group_id: "g-2", access_mcp_server_ids: ["uuid-9"] })],
+    [
+      "grants this one with an empty tool list",
+      group({ access_group_id: "g-2", access_mcp_server_ids: ["uuid-1"], mcp_tool_permissions: { "uuid-1": [] } }),
+    ],
+  ])("does not count a group that %s", (_case, other) => {
+    expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [other])).toBe(false);
     expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [])).toBe(false);
+  });
+
+  it.each([
+    ["no tool entry", group({ access_group_id: "g-2", access_mcp_server_ids: ["uuid-1"] })],
+    [
+      "the wildcard",
+      group({ access_group_id: "g-2", access_mcp_server_ids: ["uuid-1"], mcp_tool_permissions: { "uuid-1": ["*"] } }),
+    ],
+  ])("adds nothing once a granting group is unrestricted through %s", (_case, unrestricted) => {
+    expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [unrestricted])).toBe(false);
+    expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [withTools, unrestricted])).toBe(false);
+  });
+
+  it("assumes a grant for a server the catalog cannot resolve when a group grants any server", () => {
+    expect(mcpAccessGroupsMayGrantToolsOn("Notes", [], [withTools])).toBe(true);
+    expect(mcpAccessGroupsMayGrantToolsOn("Notes", [], [group({ access_group_id: "g-2" })])).toBe(false);
   });
 
   it("assumes a grant while the groups cannot be read", () => {

@@ -169,23 +169,24 @@ export const mcpKeyOwnedAccessGroups = (
       (owner.keyToken != null && group.assigned_key_ids.includes(owner.keyToken)),
   ) ?? null;
 
-// A group granting the server with no tool entry for it grants every tool, as the backend reads it.
+// The backend unions the granting groups' tool lists, and drops the whole union once any of them is
+// unrestricted on the server (no tool entry, or the wildcard), so only named tools add to a key's own list.
 export const mcpAccessGroupsMayGrantToolsOn = (
   serverIdentifier: string,
   allServers: readonly MCPServer[],
   groups: readonly McpAccessGroupGrant[] | null,
 ): boolean => {
   if (groups === null) return true;
-  const resolved = mcpServersForIdentifier(allServers, serverIdentifier).map((server) => server.server_id);
-  const serverIds = resolved.length > 0 ? resolved : [serverIdentifier];
+  const serverIds = mcpServersForIdentifier(allServers, serverIdentifier).map((server) => server.server_id);
+  if (serverIds.length === 0) return groups.some((group) => group.access_mcp_server_ids.length > 0);
   const names = (identifier: string): boolean =>
-    serverIds.includes(identifier) ||
     mcpServersForIdentifier(allServers, identifier).some((server) => serverIds.includes(server.server_id));
-  return groups.some((group) => {
-    if (!group.access_mcp_server_ids.some(names)) return false;
-    const entries = Object.entries(group.mcp_tool_permissions ?? {}).filter(([key]) => names(key));
-    return entries.length === 0 || entries.some(([, tools]) => tools.length > 0);
-  });
+  const grants = groups
+    .filter((group) => group.access_mcp_server_ids.some(names))
+    .map((group) => Object.entries(group.mcp_tool_permissions ?? {}).filter(([key]) => names(key)));
+  const tools = grants.flatMap((entries) => entries.flatMap(([, allowed]) => allowed));
+  const unrestricted = grants.some((entries) => entries.length === 0) || tools.includes(MCP_ALL_TOOLS_WILDCARD);
+  return !unrestricted && tools.length > 0;
 };
 
 // Tool names the given toolsets grant on this server, `undefined` when they grant none.
