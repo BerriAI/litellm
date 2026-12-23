@@ -9695,9 +9695,12 @@ class ProxyConfig:
         )
         general: Final = settings["general_settings"]
         _ = _yaml_only_general_settings(_str_keyed(content.get("general_settings")) or {})
-        changed_general: Final = _changed_keys(
-            _str_keyed(self._bucket_config_accepted.get("general_settings")) or {},
-            _str_keyed(content.get("general_settings")) or {},
+        changed_general: Final = (
+            _changed_keys(
+                _str_keyed(self._bucket_config_accepted.get("general_settings")) or {},
+                _str_keyed(content.get("general_settings")) or {},
+            )
+            | _changed_keys(self.settings.resolved(), general)
         ) & frozenset(ConfigGeneralSettings.model_fields)
         _ = ConfigGeneralSettings.model_validate(
             MappingProxyType(

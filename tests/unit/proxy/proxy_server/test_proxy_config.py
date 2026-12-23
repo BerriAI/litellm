@@ -3370,6 +3370,44 @@ async def test_bucket_config_reload_refuses_an_upload_with_a_bad_setting_before_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("uploaded_limit", "limit_after", "models_after", "refusals"),
+    [
+        ("not-a-number", "10", {"luna-fast", "luna-old"}, 1),
+        ("20", "20", {"luna-fast", "luna-new"}, 0),
+    ],
+    ids=["invalid-resolved-value", "valid-resolved-value"],
+)
+async def test_bucket_config_reload_validates_a_general_setting_whose_env_var_alone_changed(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    uploaded_limit: str,
+    limit_after: str,
+    models_after: set[str],
+    refusals: int,
+) -> None:
+    monkeypatch.setenv("LUNA_REQUEST_LIMIT", "unset")
+    monkeypatch.delenv("LUNA_REQUEST_LIMIT")
+    general_settings: Final = {"max_request_size_mb": "os.environ/LUNA_REQUEST_LIMIT"}
+    bucket: Final = _FakeBucket(
+        {**_LUNA_V1, "general_settings": general_settings, "environment_variables": {"LUNA_REQUEST_LIMIT": "10"}}
+    )
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {
+        **_LUNA_V2,
+        "general_settings": general_settings,
+        "environment_variables": {"LUNA_REQUEST_LIMIT": uploaded_limit},
+    }
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    assert str(proxy_config.settings.get("max_request_size_mb")) == limit_after
+    assert len(_reload_warnings(caplog, "keeping the last good config")) == refusals
+    assert _model_names(router) == models_after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("upload", "premium_after"),
     [
         (
