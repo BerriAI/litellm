@@ -766,3 +766,39 @@ async def test_a_follow_up_after_a_multi_block_text_answer_reaches_anthropic_wit
     assert isinstance(wire_messages, list)
     assert [m["role"] for m in wire_messages] == ["user", "assistant", "user"]
     assert wire_messages[1]["content"] == ([{"type": "text", "text": answer}] if answer_replayed else [blocks[0]])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block_count", [1, 2])
+async def test_a_follow_up_after_a_streamed_answer_that_opened_with_text_reaches_anthropic_without_thinking(
+    block_count: int,
+) -> None:
+    blocks: Final = [
+        {"type": "thinking", "thinking": "", "signature": f"sig-part-{part}"} for part in range(block_count)
+    ]
+    answer: Final = "Part 1: no.\nPart 2: 97 x 103."
+    server: Final = _RecordingAnthropicServer()
+
+    await litellm.aresponses(
+        model="anthropic/claude-opus-5-6",
+        api_key="sk-ant-test",
+        input=[
+            _QUESTION,
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": answer, "annotations": []}],
+            },
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+            _FOLLOW_UP,
+        ],
+        reasoning={"effort": "high"},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    )
+
+    assert server.request_body is not None, "the bridged turn never reached Anthropic"
+    wire_messages: Final = server.request_body["messages"]
+    assert isinstance(wire_messages, list)
+    assert [m["role"] for m in wire_messages] == ["user", "assistant", "user"]
+    assert wire_messages[1]["content"] == [{"type": "text", "text": answer}]

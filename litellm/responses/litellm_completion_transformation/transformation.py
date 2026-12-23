@@ -2475,7 +2475,9 @@ class LiteLLMCompletionResponsesConfig:
         stateless chain replays ``reasoning`` + ``user``), the standalone
         reasoning message is preserved so the reasoning is still passed back,
         keeping only the first block, the one written right after the turns
-        before it.
+        before it. Reasoning that comes after the answer it belongs to, as a
+        streamed answer that opened with text returns it, keeps no block, since
+        Claude wrote text before it.
         """
 
         def _role(msg: object) -> str:
@@ -2586,11 +2588,12 @@ class LiteLLMCompletionResponsesConfig:
                     tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...] | None,
                 ]
             ],
+            follows_answer: bool,
         ) -> ChatCompletionResponseMessage:
             pending_texts: Final = tuple(text for text, _ in pending_items if text)
             pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
             return LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message(
-                "\n".join(pending_texts) or None, pending_blocks[:1]
+                "\n".join(pending_texts) or None, () if follows_answer else pending_blocks[:1]
             )
 
         merged: list[  # mutable-ok: accumulator  # rebind-ok: accumulator
@@ -2622,13 +2625,13 @@ class LiteLLMCompletionResponsesConfig:
             elif pending:
                 # Not followed by an assistant message — keep the reasoning
                 # standalone instead of dropping it.
-                merged.append(_standalone(pending))
+                merged.append(_standalone(pending, follows_answer=bool(merged) and _role(merged[-1]) == "assistant"))
                 pending = []
 
             merged.append(msg)
 
         if pending:
-            merged.append(_standalone(pending))
+            merged.append(_standalone(pending, follows_answer=bool(merged) and _role(merged[-1]) == "assistant"))
 
         return merged
 
