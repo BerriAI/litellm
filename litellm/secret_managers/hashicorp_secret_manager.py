@@ -106,6 +106,7 @@ class HashicorpSecretManager(BaseSecretManager):
         self.vault_mount_name = os.getenv("HCP_VAULT_MOUNT_NAME", "secret")
         # Optional path prefix for secrets (e.g., "myapp" -> secret/data/myapp/{secret_name})
         self.vault_path_prefix = os.getenv("HCP_VAULT_PATH_PREFIX", None)
+        self.vault_data_key = self._sanitize_plain_value(os.getenv("HCP_VAULT_DATA_KEY")) or "key"
 
         # Optional config for TLS cert auth
         self.tls_cert_path = os.getenv("HCP_VAULT_CLIENT_CERT", "")
@@ -363,7 +364,7 @@ class HashicorpSecretManager(BaseSecretManager):
         path_prefix: Final = settings.get("path_prefix", self.vault_path_prefix)
         data_key_override: Final = settings.get("data")
 
-        data_key: Final = self._sanitize_plain_value(data_key_override) or "key"
+        data_key: Final = self._sanitize_plain_value(data_key_override) or self.vault_data_key
 
         url: Final = self.get_url(
             secret_name=secret_name,
@@ -496,7 +497,7 @@ class HashicorpSecretManager(BaseSecretManager):
             # Prepare the secret data
             data: Final = {"data": {target["data_key"]: secret_value}}
 
-            if description:
+            if description and target["data_key"] != "description":
                 data["data"]["description"] = description
 
             response: Final = await async_client.post(

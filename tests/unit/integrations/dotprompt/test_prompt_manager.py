@@ -553,15 +553,6 @@ Original prompt content: {{variable}}"""
         )
 
 
-def test_prompt_main():
-    """
-    Integration test placeholder for litellm completion integration.
-    This would be implemented once the PromptManager is integrated with litellm.
-    """
-    # TODO: Implement once PromptManager is integrated with litellm completion
-    pass
-
-
 @pytest.mark.asyncio
 async def test_dotprompt_with_prompt_version():
     """

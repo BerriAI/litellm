@@ -118,7 +118,12 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     is_mcp_admitted_user_subject,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, verify_profile_token
-from litellm.proxy.mcp_server.catalog import _configuration_identity, _DiscoveryCache, _DiscoveryKey
+from litellm.proxy.mcp_server.catalog import (
+    _configuration_identity,
+    _DiscoveryCache,
+    _DiscoveryKey,
+    prepare_tool_listing_headers,
+)
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.elicitation_handler import (
     MCP_ELICITATION_AVAILABLE,
@@ -334,6 +339,7 @@ _USER_ENV_VARS_CACHE_MAX_SIZE: Final = 4096  # cap to prevent unbounded growth
 
 _ListedToolsByCaller: TypeAlias = Mapping[str | None, Mapping[str, MCPTool]]
 _LISTED_TOOLS_CALLERS_PER_SERVER: Final = 256
+_INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS: Final = 60.0
 _UNTYPED_VALUE: Final = TypeAdapter(object)
 _GUARDRAIL_NAMES: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
 _TOOLSET_PERMISSIONS: Final[TypeAdapter[dict[str, list[str]] | None]] = TypeAdapter(dict[str, list[str]] | None)
@@ -2419,6 +2425,8 @@ class MCPServerManager:
         # empty result, or failure). Used to throttle re-probes for servers that do
         # not return instructions, and to apply a short cooldown after failures.
         self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
+        # Kept across catalog reloads, which run more often than the cooldown lasts.
+        self._initialize_listing_unanswered_at: Final[dict[str, float]] = {}  # mutable-ok: last time per server
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -2861,22 +2869,65 @@ class MCPServerManager:
         if raw and str(raw).strip() and not server.uses_auth_profile:
             self._upstream_initialize_instructions_by_server_id[server.server_id] = str(raw).strip()
 
-    async def ensure_upstream_initialize_instructions_cached(self, server: MCPServer) -> None:
+    def _initialize_probe_needs_caller_credentials(self, server: MCPServer) -> bool:
+        return (
+            server.requires_per_user_auth
+            or self._references_per_user_env_var(server)
+            or bool(
+                server.auth_type
+                and server.auth_type != MCPAuth.none
+                and server.auth_type != MCPAuth.aws_sigv4
+                and not server.authentication_token
+            )
+        )
+
+    async def _list_tools_as_initialize_caller(
+        self, server: MCPServer, caller: OperationContext, scope_servers: Sequence[MCPServer]
+    ) -> None:
+        auth_header, headers, catalog_auth_header = await prepare_tool_listing_headers(
+            server, caller, scope_servers, None
+        )
+        user_api_key_auth, _, _, _, oauth2_headers, raw_headers, client_ip = caller.legacy_auth()
+        await self.get_tools_page(
+            server,
+            mcp_auth_header=dict(auth_header) if isinstance(auth_header, Mapping) else auth_header,
+            extra_headers=dict(headers) if headers is not None else None,
+            raw_headers=raw_headers,
+            user_api_key_auth=user_api_key_auth,
+            oauth2_headers=oauth2_headers,
+            client_ip=client_ip,
+            catalog_auth_header=(
+                dict(catalog_auth_header) if isinstance(catalog_auth_header, Mapping) else catalog_auth_header
+            ),
+        )
+
+    async def ensure_upstream_initialize_instructions_cached(
+        self,
+        server: MCPServer,
+        *,
+        caller: OperationContext | None = None,
+        scope_servers: Sequence[MCPServer] = (),
+    ) -> None:
         """
         Open one upstream session and cache InitializeResult.instructions if missing.
+
+        A server that only the caller's credentials can reach is listed as `caller`, the way
+        tools/list does, so its instructions reach the first gateway initialize. Without a
+        `caller` it is skipped, matching health_check_server's skip rules.
 
         No-op when:
           - YAML/DB instructions are set on the server record,
           - server is OpenAPI (spec_path),
           - non-empty upstream instructions are already cached,
-          - auth preconditions match health_check_server's skip rules
-            (per-user auth / missing static auth token / static headers that
-            reference a per-user env var),
           - a prior probe attempt for this server is within
             MCP_HEALTH_CHECK_TIMEOUT seconds (the probe is a health-check-shaped
             op and already uses this knob for its inner call timeout; reusing it
             as the cooldown avoids reconnecting on every gateway initialize when
-            upstream returns empty or fails).
+            upstream returns empty or fails),
+          - a listing as an earlier caller timed out or found no instructions
+            within the longer caller cooldown, so a hung upstream does not hold
+            every initialize. A listing the upstream answers with an error starts
+            no cooldown, since it says nothing about the next caller.
         """
         if server.spec_path:
             return
@@ -2884,16 +2935,9 @@ class MCPServerManager:
             return
         if self._upstream_initialize_instructions_by_server_id.get(server.server_id):
             return
-        if server.requires_per_user_auth:
-            return
-        if self._references_per_user_env_var(server):
-            return
-        if (
-            server.auth_type
-            and server.auth_type != MCPAuth.none
-            and server.auth_type != MCPAuth.aws_sigv4
-            and not server.authentication_token
-        ):
+        if self._initialize_probe_needs_caller_credentials(server):
+            if caller is not None:
+                await self._cache_initialize_instructions_listing_as(server, caller, scope_servers)
             return
 
         last_probed_at: Final = self._upstream_initialize_instructions_probed_at.get(server.server_id)
@@ -2929,6 +2973,30 @@ class MCPServerManager:
                 server.name,
                 e,
             )
+
+    async def _cache_initialize_instructions_listing_as(
+        self, server: MCPServer, caller: OperationContext, scope_servers: Sequence[MCPServer]
+    ) -> None:
+        last_unanswered_at: Final = self._initialize_listing_unanswered_at.get(server.server_id)
+        if (
+            last_unanswered_at is not None
+            and (time.monotonic() - last_unanswered_at) < _INITIALIZE_INSTRUCTIONS_PROBE_COOLDOWN_SECONDS
+        ):
+            return
+        try:
+            await asyncio.wait_for(
+                self._list_tools_as_initialize_caller(server, caller, scope_servers),
+                timeout=MCP_HEALTH_CHECK_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
+            return
+        except MCPServerListError as e:
+            if isinstance(e.fault, ServerListFault) and e.fault.tag == "timeout":
+                self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
+            raise
+        if not self._upstream_initialize_instructions_by_server_id.get(server.server_id):
+            self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 
@@ -5071,6 +5139,7 @@ class MCPServerManager:
         catalog_auth_header: str | dict[str, str] | None | EllipsisType = ...,
         record_listing: bool = False,
         use_tool_list_cache: bool = True,
+        register_tool_names: bool = True,
     ) -> list[MCPTool]:
         result: Final = await self.get_tools_page(
             server=server,
@@ -5085,6 +5154,7 @@ class MCPServerManager:
             catalog_auth_header=catalog_auth_header,
             record_listing=record_listing,
             use_tool_list_cache=use_tool_list_cache,
+            register_tool_names=register_tool_names,
         )
         return result.tools
 
@@ -5096,6 +5166,7 @@ class MCPServerManager:
         user_api_key_auth: UserAPIKeyAuth | None,
         params: PaginatedRequestParams | None,
         add_prefix: bool,
+        register_tool_names: bool,
     ) -> ListToolsResult | None:
         if isinstance(server, BuiltinToolServer):
             if params is not None and params.cursor is not None:
@@ -5103,10 +5174,13 @@ class MCPServerManager:
             if isinstance(server, BuiltinMemoryServer):
                 memory_tools: Final = await memory_tools_for_caller(user_api_key_auth, server)
                 return ListToolsResult(
-                    tools=self._create_prefixed_tools(memory_tools, server, add_prefix, register_bare_names=False)
+                    tools=self._create_prefixed_tools(
+                        memory_tools, server, add_prefix, register_bare_names=False, register=register_tool_names
+                    )
                 )
             tools: Final = await builtin_artifact_tools_for_caller(user_api_key_auth)
-            self._register_tool_spellings(tools, server, register_bare_names=False)
+            if register_tool_names:
+                self._register_tool_spellings(tools, server, register_bare_names=False)
             return ListToolsResult(tools=list(tools))
         if self._skip_blocked_stdio_listing(server, "tool"):
             if params is not None and params.cursor is not None:
@@ -5131,12 +5205,15 @@ class MCPServerManager:
         record_listing: bool = False,
         listing_updates: ExitStack | None = None,
         use_tool_list_cache: bool = True,
+        register_tool_names: bool = True,
     ) -> ListToolsResult:
         from litellm.proxy.mcp_server.tool_registry import (
             global_mcp_tool_registry,
         )
 
-        local_page: Final = await self._local_tools_page(server, user_api_key_auth, params, add_prefix)
+        local_page: Final = await self._local_tools_page(
+            server, user_api_key_auth, params, add_prefix, register_tool_names
+        )
         if local_page is not None:
             return local_page
 
@@ -5290,6 +5367,7 @@ class MCPServerManager:
                 add_prefix=add_prefix,
                 register_bare_names=params is None or (params.cursor is None and not page.next_cursor),
                 listing_updates=listing_updates,
+                register=register_tool_names,
             )
             self.record_listed_tools(
                 server, guarded_tools, listed_caller, listed_generation, record_listing=record_listing
@@ -5434,6 +5512,7 @@ class MCPServerManager:
     def invalidate_discovery_lists(self, server_id: str) -> None:
         self._upstream_initialize_instructions_by_server_id.pop(server_id, None)
         self._upstream_initialize_instructions_probed_at.pop(server_id, None)
+        self._initialize_listing_unanswered_at.pop(server_id, None)
         self._prompt_discovery_cache.invalidate(server_id)
         self._resource_discovery_cache.invalidate(server_id)
         self._template_discovery_cache.invalidate(server_id)
@@ -6676,9 +6755,10 @@ class MCPServerManager:
         *,
         register_bare_names: bool = True,
         listing_updates: ExitStack | None = None,
+        register: bool = True,
     ) -> list[MCPTool]:
         """
-        Create prefixed tools and update tool mapping.
+        Create prefixed tools and update tool mapping, unless ``register`` is False.
 
         Args:
             tools: List of original tools from server
@@ -6688,10 +6768,13 @@ class MCPServerManager:
             List of tools with prefixed names
         """
         prefix: Final = get_server_prefix(server)
-        defer_bare_names: Final = register_bare_names and listing_updates is not None
+        defer_bare_names: Final = register and register_bare_names and listing_updates is not None
         if defer_bare_names and listing_updates is not None:
             listing_updates.callback(self._register_tool_spellings, tools, server, register_bare_names=True)
-        self._register_tool_spellings(tools, server, register_bare_names=register_bare_names and not defer_bare_names)
+        if register:
+            self._register_tool_spellings(
+                tools, server, register_bare_names=register_bare_names and not defer_bare_names
+            )
         prefixed_tools: Final = [
             to_gateway_tool(tool, add_server_prefix_to_name(tool.name, prefix) if add_prefix else tool.name)
             for tool in tools
@@ -7726,6 +7809,7 @@ class MCPServerManager:
                             status_code=401,
                             www_authenticate=www_authenticate,
                             server_name=server_label,
+                            client_reauth=True,
                         ) from e
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
@@ -8144,6 +8228,7 @@ class MCPServerManager:
                 and mcp_server.transport in (MCPTransport.http, MCPTransport.sse)
             )
             or checks_forwarded_token(mcp_server)
+            or scope_response.awaits_forwarded_token
         ):
             scope_response.allow()
 
@@ -8178,7 +8263,7 @@ class MCPServerManager:
                 forwarded_headers=openapi_forwarded_headers,
                 authorization=auth_header_value,
             )
-            if scope_response is not None:
+            if scope_response is not None and not scope_response.awaits_forwarded_token:
                 scope_response.allow()
 
             async def _call_openapi_via_handler():

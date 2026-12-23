@@ -139,6 +139,7 @@ def adjusted_stored_cost(
     bedrock_model_info: ModelInfo | None,
     api_base: str | None,
     api_key: str | None,
+    completion_window: str | None = None,
 ) -> float:
     adjusted: Final = adjusted_cost(original_cost, custom_llm_provider, discount_model, region_name)
     token_breakdown: Final = (
@@ -153,6 +154,7 @@ def adjusted_stored_cost(
             model_info=bedrock_model_info,
             api_base=api_base,
             api_key=api_key,
+            completion_window=completion_window,
         )
         if litellm_logging_obj is not None and usage is not None and model
         else None
