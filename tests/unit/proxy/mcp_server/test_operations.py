@@ -3088,18 +3088,30 @@ async def test_an_unusable_profile_is_refused_before_the_tool_is_checked(
 
 
 @pytest.mark.asyncio
-async def test_a_server_without_profiles_serves_default_when_grants_are_unreadable(
+async def test_a_server_without_profiles_refuses_a_missing_grant_before_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     upstream: Final = ProfileUpstream()
     server: Final = tickets_server(profiles=())
     install_profile_manager(monkeypatch, profile_manager(server, upstream))
 
-    result: Final = await call_tickets_add(
-        server, UserAPIKeyAuth(api_key="hashed-key", object_permission_id="unreadable-row")
-    )
+    with pytest.raises(HTTPException) as refused:
+        await call_tickets_add(server, caller_granted("ghost"))
 
-    assert not result.is_error
+    assert (refused.value.status_code, refused.value.detail) == (500, _GHOST_REFUSAL)
+    assert upstream.request_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_unreadable_grants_call_a_server_without_profiles_as_the_server_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream()
+    server: Final = tickets_server(profiles=())
+    install_profile_manager(monkeypatch, profile_manager(server, upstream))
+
+    await call_tickets_add(server, UserAPIKeyAuth(object_permission_id="unreadable-row"))
+
     assert upstream.authorizations("tools/call") == ("Bearer default-credential",)
 
 
@@ -3304,6 +3316,26 @@ async def test_a_tool_listing_serves_the_callers_selected_credential(
 async def _gateway_tools(caller: UserAPIKeyAuth) -> tuple[str, ...]:
     result: Final = await GatewayOperations().execute(ListToolsRequest(), prepare_context(caller))
     return tuple(tool.name for tool in result.tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [{}, {"mcp_auth_profiles": None}, {"mcp_auth_profiles": {}}])
+async def test_database_free_custom_auth_lists_plain_tools_with_an_inline_permission(
+    monkeypatch: pytest.MonkeyPatch, fields: Mapping[str, object]
+) -> None:
+    from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
+
+    monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
+    install_profile_manager(monkeypatch, profile_manager(plain_server(), ProfileUpstream()))
+    monkeypatch.setattr(proxy_server, "database_url_configured", False)
+    permission: Final = LiteLLM_ObjectPermissionTable.model_validate(
+        {"object_permission_id": "link", "mcp_servers": ["plain"], **fields}
+    )
+    caller: Final = UserAPIKeyAuth(api_key="fixture", object_permission_id="link", object_permission=permission)
+    caller.authenticated_by_custom_auth = True
+
+    assert await _gateway_tools(caller) == ("plain-tool_anonymous",)
 
 
 async def _gateway_prompts(caller: UserAPIKeyAuth) -> tuple[str, ...]:

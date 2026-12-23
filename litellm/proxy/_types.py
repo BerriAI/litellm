@@ -579,9 +579,16 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/identity/providers/okta",
     )
 
+    agent_change_routes = (
+        "/v1/change_requests",
+        "/v1/change_requests/{change_id}",
+        "/v1/change_requests/{change_id}/withdraw",
+        "/v1/change_requests/{change_id}/decide",
+    )
+
     # Backwards-compat union — virtual keys may be configured with
     # allowed_routes=["agent_routes"], which should cover both halves.
-    agent_routes = agent_inference_routes + agent_management_routes
+    agent_routes = agent_inference_routes + agent_management_routes + agent_change_routes
 
     google_routes = [
         "/antigravity/code-assist/v1internal:{method}",
@@ -785,6 +792,7 @@ class LiteLLMRoutes(enum.Enum):
         + key_management_routes
         + mcp_management_routes
         + list(agent_management_routes)
+        + list(agent_change_routes)
         + list(skill_hub_routes)
     )
 
@@ -1051,6 +1059,7 @@ class LiteLLMRoutes(enum.Enum):
         # Agent registry - reads are role-scoped and writes are proxy-admin-gated
         # inside agent_endpoints/endpoints.py
         *agent_management_routes,
+        *agent_change_routes,
         *skill_hub_routes,
     ]  # routes that manage their own allowed/disallowed logic
 
@@ -5688,8 +5697,10 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
             "If True, when a configured team_id_jwt_field / team_ids_jwt_field "
             "claim is present but does not resolve to any known team, defer to "
             "the single-team DB fallback (caller's only team membership) "
-            "instead of raising. Default False preserves strict claim-based "
-            "authorization."
+            "instead of raising. With team_id_upsert on, a caller without exactly "
+            "one team membership gets a 401 when the claimed team, or the "
+            "team_id_default team when the token has no claim, cannot be created. "
+            "Default False preserves strict claim-based authorization."
         ),
     )
     fallback_to_db_teams: bool = Field(

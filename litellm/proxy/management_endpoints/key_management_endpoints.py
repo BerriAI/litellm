@@ -196,6 +196,7 @@ from litellm.proxy.management_helpers.audit_logs import create_object_audit_log,
 from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_windows, build_budget_limits_usage
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.management_helpers.managed_resource_owner_sync import repoint_key_owned_managed_resources
+from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import granted_key_writer, requested_grants
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     ObjectPermissionUpsert,
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -1815,6 +1816,9 @@ async def _common_key_generation_helper(
     )
 
     validated_customer_key_metadata(data.metadata, None, user_api_key_dict)
+    grants: Final = requested_grants(data, user_api_key_dict)
+    if grants and key_writer is not None:
+        raise HTTPException(status_code=400, detail="A custom key writer cannot save mcp_auth_profiles.")
 
     acting_as_team_admin: Final = _team_admin_requests_member_key(
         data=data,
@@ -1972,6 +1976,8 @@ async def _common_key_generation_helper(
     )
 
     # TODO: @ishaan-jaff: Migrate all budget tracking to use LiteLLM_BudgetTable
+    if grants and (data.soft_budget is not None or data.access_group_ids):
+        raise HTTPException(status_code=400, detail="MCP grants cannot be combined with soft budgets or access groups.")
     _budget_id = data.budget_id
     if prisma_client is not None and data.soft_budget is not None:
         # create the Budget Row for the LiteLLM Verification Token
@@ -2105,6 +2111,25 @@ async def _common_key_generation_helper(
             for _op_field, _op_default_value in _default_object_permission.items():
                 _caller_object_permission.setdefault(_op_field, _op_default_value)
 
+    grants_writer: Final = (
+        await granted_key_writer(
+            prisma_client,
+            data,
+            as_str_mapping(_as_object_dict(data_json).get("object_permission")) or {},
+            grants,
+            team_table,
+            owner_role=(
+                await _stored_user_role(prisma_client, data.user_id)
+                if data.team_id is None and litellm.personal_key_model_access_from_teams
+                else None
+            ),
+        )
+        if grants
+        else None
+    )
+    if grants_writer is not None:
+        data_json.pop("object_permission", None)
+        data_json["object_permission_id"] = grants_writer.permission.object_permission_id
     should_create_object_permission: Final = prisma_client is not None and isinstance(
         data_json.get("object_permission"), dict
     )
@@ -2192,7 +2217,7 @@ async def _common_key_generation_helper(
             table_name="key",
             llm_router=llm_router,
             actor=user_api_key_dict,
-            key_writer=key_writer,
+            key_writer=grants_writer or key_writer,
         )
     except (KeyProjectBindingError, KeyPersistenceError, KeyAliasConflictError):
         if prisma_client is not None:
