@@ -3028,6 +3028,46 @@ async def test_elevenlabs_realtime_health_check_passes_the_deployment_settings_t
         )
 
 
+
+class _RefusedUpstreamConnect:
+    def __init__(self) -> None:
+        self.urls: tuple[str, ...] = ()
+
+    async def __call__(self, url: str, **kwargs: object) -> object:
+        self.urls = (*self.urls, url)
+        raise ConnectionRefusedError("upstream closed for this test")
+
+
+@pytest.mark.parametrize(
+    ("model", "refused"),
+    [
+        pytest.param("elevenlabs/eleven_v4_turbo", True, id="speech_streaming"),
+        pytest.param("elevenlabs/scribe_v2_realtime", False, id="transcription"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_elevenlabs_refuses_transcription_intent_only_for_models_that_stream_speech(
+    model: str, refused: bool
+) -> None:
+    websocket: Final = _RecordingClientWebSocket()
+    connect: Final = _RefusedUpstreamConnect()
+
+    with patch("websockets.asyncio.client.connect", connect):
+        await realtime_main._arealtime.__wrapped__(
+            model=model,
+            websocket=websocket,
+            api_key="elevenlabs-key",
+            query_params={"intent": "transcription"},
+            litellm_logging_obj=_realtime_websocket_logging(),
+        )
+
+    refusal: Final = f"{model.removeprefix('elevenlabs/')} does not support intent=transcription"
+    assert [json.loads(event)["type"] for event in websocket.sent] == (["error"] if refused else ["session.created"])
+    assert any(refusal in event for event in websocket.sent) is refused
+    assert (websocket.close_code == 1008) is refused
+    assert connect.urls == ()
+
+
 def test_session_metadata_keeps_the_proxy_caller_identity_for_bedrock_session_tags() -> None:
     request_data: Final = {
         "metadata": {

@@ -1346,6 +1346,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "gemini_requires_thought_signature": {"type": "boolean"},
             "gemini_uses_v1alpha_api": {"type": "boolean"},
             "gemini_supports_response_json_schema": {"type": "boolean"},
+            "elevenlabs_supports_realtime_dialogue": {"type": "boolean"},
             "supports_speech_metadata": {"type": "boolean"},
             "prompt_cache_max_breakpoints": {"type": "integer", "minimum": 1},
             "prompt_cache_min_tokens": {"type": "number"},

@@ -292,6 +292,20 @@ async def _refuse_session(
     logging_obj.model_call_details[REALTIME_SESSION_FAILURE_LOGGED_KEY] = True
 
 
+async def _refuse_transcription_intent(
+    websocket: "WebSocket", logging_obj: LiteLLMLogging, model: str, custom_llm_provider: str
+) -> None:
+    message: Final = f"{model} does not support intent=transcription. Connect without the intent query parameter"
+    await _refuse_session(
+        websocket,
+        logging_obj,
+        message,
+        BadRequestError(message=message, model=model, llm_provider=custom_llm_provider),
+        error_type="invalid_request_error",
+        fallback_reason="intent=transcription is not supported for this model",
+    )
+
+
 async def _refuse_translation_session(
     websocket: "WebSocket",
     rejection: _TranslationRejection,
@@ -1175,6 +1189,13 @@ async def _arealtime(
             drop_params=drop_params,
             litellm_params=deployment_params,
         )
+    if (
+        provider_config is not None
+        and (upstream_query_params or {}).get("intent") == "transcription"
+        and not provider_config.accepts_transcription_intent()
+    ):
+        await _refuse_transcription_intent(websocket, litellm_logging_obj, model, _custom_llm_provider)
+        return
     if provider_config is not None:
         await base_llm_http_handler.async_realtime(
             model=model,
@@ -1551,17 +1572,10 @@ async def realtime_health_check(
     elif custom_llm_provider == "openai":
         url = openai_realtime.construct_url(api_base=openai_api_base, query_params={"model": model})
     elif custom_llm_provider == "elevenlabs":
-        from ..llms.elevenlabs.realtime.transformation import (
-            elevenlabs_realtime_health_check,
-            realtime_options_from_params,
-        )
+        from ..llms.elevenlabs.realtime.transformation import elevenlabs_realtime_config
 
-        return await elevenlabs_realtime_health_check(
-            model=model,
-            api_base=resolved_api_base,
-            api_key=health_check_api_key,
-            options=realtime_options_from_params(resolved_params),
-        )
+        config: Final = elevenlabs_realtime_config(resolved_params, model=model, drop_params=False)
+        return await config.health_check(model, resolved_api_base, health_check_api_key)
     elif custom_llm_provider == "soniox":
         return await soniox_realtime_health_check(
             model=model,

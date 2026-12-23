@@ -1487,6 +1487,19 @@ def test_azure_realtime_specialized_models_follow_openai_modes(prices: dict, mod
     assert set(openai.get("supported_endpoints", ())) <= set(azure.get("supported_endpoints", ()))
 
 
+def test_elevenlabs_rows_list_realtime_only_for_speech_to_text(prices: dict) -> None:
+    realtime_modes: Final = {
+        name: entry["mode"]
+        for name, entry in prices.items()
+        if name.startswith("elevenlabs/") and "/v1/realtime" in entry.get("supported_endpoints", ())
+    }
+
+    assert realtime_modes
+    assert set(realtime_modes.values()) == {"audio_transcription"}, (
+        "released proxies health check every elevenlabs row listing /v1/realtime on the speech-to-text socket"
+    )
+
+
 _DATED_SNAPSHOT: Final = re.compile(r"(?P<alias>.+)-\d{4}-\d{2}-\d{2}")
 
 
