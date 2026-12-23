@@ -11,7 +11,7 @@ import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
-from litellm.litellm_core_utils.model_cost_table import FailedLookup
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, FailedLookup, VersionCached, published
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -21,6 +21,16 @@ _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
 _THINK_OFF_REASON: Final = "Ollama takes think only as on or off, and litellm maps this level to off."
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+_SERVER_REPORTED_FIELDS: Final = (
+    "max_tokens",
+    "max_input_tokens",
+    "max_output_tokens",
+    "supports_function_calling",
+    "supports_vision",
+    "supports_reasoning",
+)
 
 
 class _JsonLookup(Protocol):
@@ -218,7 +228,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
 
     @staticmethod
     def _is_static_ollama_model(model: str) -> bool:
-        from litellm.utils import catalog_with_runtime_registrations
+        from litellm import model_cost
 
         stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
         potential_model_names: Final = {
@@ -227,8 +237,30 @@ class OllamaModelInfo(BaseLLMModelInfo):
             "ollama/" + stripped_model,
             "ollama_chat/" + stripped_model,
         }
-        model_cost_keys: Final = {key.lower() for key in catalog_with_runtime_registrations()}
+        model_cost_keys: Final = {key.lower() for key in (*model_cost,)}
         return any(name.lower() in model_cost_keys for name in potential_model_names)
+
+    @staticmethod
+    def is_in_loaded_cost_map(model: str) -> bool:
+        """Whether the loaded cost map has a row for the model. A row that holds only what a router or
+        ``register_model`` wrote does not count."""
+        stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
+        names: Final = {
+            name.lower()
+            for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
+        }
+        rows: Final = (row for key, row in (*published().items(),) if key.lower() in names)
+        return any(not isinstance(row, AliasedCostEntry) or row.keys() - row.registered_fields for row in rows)
+
+    def look_up_server_reported_model_info(
+        self, model: str, api_base: str | None, api_key: str | None
+    ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
+        if self.is_in_loaded_cost_map(model):
+            return {}
+        looked_up: Final = self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        if isinstance(looked_up, FailedLookup):
+            return FailedLookup({})
+        return {name: looked_up[name] for name in _SERVER_REPORTED_FIELDS if looked_up.get(name) is not None}
 
     @staticmethod
     def _capabilities(ollama_model_info: object) -> frozenset[object]:
@@ -353,6 +385,13 @@ class OllamaModelInfo(BaseLLMModelInfo):
         Return the base model name for Ollama (no-op).
         """
         return model
+
+
+@VersionCached
+def server_reported_model_info(
+    model: str, api_base: str | None, api_key: str | None
+) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
+    return OllamaModelInfo().look_up_server_reported_model_info(model, api_base, api_key)
 
 
 def ollama_think(model: str, reasoning_effort: object) -> object:

@@ -677,26 +677,65 @@ class TestOllamaGetModelInfo:
         assert model_info["supports_function_calling"] is True
         assert captured_json[0]["name"] == "unknown-model"
 
-    def test_a_router_deployment_still_reads_its_model_info_from_the_server(self, monkeypatch):
-        show_response = {"capabilities": ["completion", "vision"], "model_info": {"glm.context_length": 32768}}
+    @pytest.mark.parametrize(
+        ("model", "deployment_model_info", "show_status", "expected"),
+        [
+            pytest.param("ollama_chat/router-deployed-model", {}, 200, (32768, 32768, True, True), id="unmapped"),
+            pytest.param(
+                "ollama_chat/router-deployed-windowed-model",
+                {"max_output_tokens": 4096, "input_cost_per_token": 0.001},
+                200,
+                (32768, 4096, True, True),
+                id="operator-values-win",
+            ),
+            pytest.param(
+                "ollama_chat/router-deployed-unreachable-model", {}, 500, (None, None, None, None), id="failed"
+            ),
+        ],
+    )
+    def test_proxy_model_info_for_a_router_deployment_reads_what_the_server_reports(
+        self, monkeypatch, model, deployment_model_info, show_status, expected
+    ):
+        from litellm.proxy.auth.model_checks import deployment_model_info as proxy_model_info
+
+        show_response = {
+            "capabilities": ["completion", "vision", "thinking"],
+            "model_info": {"glm.context_length": 32768},
+        }
         monkeypatch.setattr(
             "litellm.module_level_client.post",
-            lambda url, json, headers=None: DummyResponse(show_response, status_code=200),
+            lambda url, json, headers=None: DummyResponse(show_response, status_code=show_status),
         )
-        model = "ollama_chat/router-deployed-cloud-model"
+        litellm_params = {"model": model, "api_base": "https://ollama.test"}
         litellm.Router(
-            model_list=[
-                {"model_name": "cloud", "litellm_params": {"model": model, "api_base": "https://ollama.test"}}
-            ]
+            model_list=[{"model_name": "cloud", "litellm_params": litellm_params, "model_info": deployment_model_info}]
         )
 
-        litellm.get_model_info.cache_clear()
-        try:
-            model_info = litellm.get_model_info(model, api_base="https://ollama.test")
-        finally:
-            litellm.get_model_info.cache_clear()
+        model_info = proxy_model_info(model, litellm_params)
 
-        assert (model_info["supports_vision"], model_info["max_input_tokens"]) == (True, 32768)
+        assert (
+            model_info.get("max_input_tokens"),
+            model_info.get("max_output_tokens"),
+            model_info.get("supports_vision"),
+            model_info.get("supports_reasoning"),
+        ) == expected
+
+    def test_proxy_model_info_does_not_ask_the_server_about_a_model_in_the_cost_map(self, monkeypatch):
+        asked = []
+        monkeypatch.setattr(
+            "litellm.module_level_client.post",
+            lambda url, json, headers=None: asked.append(url) or DummyResponse({}, status_code=200),
+        )
+        from litellm.proxy.auth.model_checks import deployment_model_info as proxy_model_info
+
+        model = next(name for name, row in litellm.model_cost.items() if row.get("litellm_provider") == "ollama")
+        litellm_params = {"model": model, "api_base": "https://ollama.test"}
+        litellm.Router(model_list=[{"model_name": "mapped", "litellm_params": litellm_params}])
+
+        assert (
+            proxy_model_info(model, litellm_params)["max_input_tokens"] == litellm.model_cost[model]["max_input_tokens"]
+        )
+        assert asked == []
 
     @pytest.mark.parametrize(
         ("capabilities", "expected"),
