@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.cost.shared.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_items, require_attributes
 from litellm.litellm_core_utils.hidden_params import (
     get_hidden_params,
@@ -213,6 +214,12 @@ _WEB_SEARCH_PROGRESS_EVENTS: Final = (
     (ResponsesAPIStreamEvents.WEB_SEARCH_CALL_SEARCHING, WebSearchCallSearchingEvent),
     (ResponsesAPIStreamEvents.WEB_SEARCH_CALL_COMPLETED, WebSearchCallCompletedEvent),
 )
+
+
+def _complete_response_built_by(wrapper: object) -> ModelResponse | None:
+    if not isinstance(wrapper, litellm.CustomStreamWrapper):
+        return None
+    return wrapper.complete_response_built_from_every_chunk()
 
 
 class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
@@ -1072,20 +1079,16 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._accumulated_provider_specific_fields[key] = val
 
     def _response_the_wrapper_built(self) -> ModelResponse | None:
-        wrapper: Final[object] = self.litellm_custom_stream_wrapper
-        if self._reordered_a_chunk or not isinstance(wrapper, litellm.CustomStreamWrapper):
+        if self._reordered_a_chunk:
             return None
-        built: Final = wrapper.complete_response_built_from_every_chunk()
+        built: Final = _complete_response_built_by(self.litellm_custom_stream_wrapper)
         relayed: Final = self.collected_chat_completion_chunks
         if built is None or not relayed:
             return None
         first_model: Final = relayed[0].get("model")
         if built.model != next((m for chunk in relayed if (m := chunk.get("model")) and m != first_model), first_model):
             return None
-        first_hidden_params: Final = relayed[0].get("_hidden_params")
-        relayed_hidden_params: Final[dict[str, object]] = (
-            first_hidden_params if isinstance(first_hidden_params, dict) else {}
-        )
+        relayed_hidden_params: Final = object_mapping(relayed[0].get("_hidden_params")) or {}
         response: Final = built.model_copy(deep=True)
         set_hidden_params(
             response,

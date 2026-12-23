@@ -2974,6 +2974,8 @@ class CustomStreamWrapper:
 
     async def _async_build_complete_streaming_response(self) -> _CompleteStreamingResponse:
         if (built := self._built_complete_streaming_response) is not None and built[0] == len(self.chunks):
+            # MCP auto-execute round billing relies on this yielding to the event loop, as the assembly it skips did
+            await asyncio.sleep(0)
             return built[1]
         try:
             return self._remember_complete_streaming_response(
