@@ -41,14 +41,27 @@ describe("AccessCard MCP servers", () => {
     expect(await screen.findByText("notes, no tools allowed")).toBeInTheDocument();
   });
 
+  it("does not claim no tools are allowed when a toolset on the key grants tools on the server", async () => {
+    vi.mocked(networking.fetchMCPToolsets).mockResolvedValue([
+      { toolset_id: "toolset-1", toolset_name: "readers", tools: [{ server_id: "server-1", tool_name: "list_notes" }] },
+    ]);
+    renderAccessCard({ "server-1": [] }, { mcp_toolsets: ["toolset-1"] });
+
+    expect(await screen.findByText("Toolsets readers")).toBeInTheDocument();
+    expect(screen.getByText("notes, 0 tools")).toBeInTheDocument();
+    expect(screen.queryByText(/no tools allowed/)).not.toBeInTheDocument();
+  });
+
   it.each([
-    ["a toolset", { mcp_toolsets: ["toolset-1"] }],
-    ["an access group", { mcp_access_groups: ["group-1"] }],
-  ])("does not claim no tools are allowed when %s can still grant tools on the server", async (_case, otherGrants) => {
+    ["a toolset that only covers another server", { mcp_toolsets: ["toolset-1"] }],
+    ["an access group tag", { mcp_access_groups: ["group-1"] }],
+  ])("still marks the server as allowing no tools when the key also has %s", async (_case, otherGrants) => {
+    vi.mocked(networking.fetchMCPToolsets).mockResolvedValue([
+      { toolset_id: "toolset-1", toolset_name: "readers", tools: [{ server_id: "server-2", tool_name: "list_notes" }] },
+    ]);
     renderAccessCard({ "server-1": [] }, otherGrants);
 
-    expect(await screen.findByText("notes, 0 tools")).toBeInTheDocument();
-    expect(screen.queryByText(/no tools allowed/)).not.toBeInTheDocument();
+    expect(await screen.findByText("notes, no tools allowed")).toBeInTheDocument();
   });
 
   it("shows a server with no tool list as a plain unrestricted badge", async () => {

@@ -18,6 +18,7 @@ export interface ResolvedMcpServer {
   readonly identifier: string;
   readonly name: string;
   readonly allowedTools: readonly string[] | undefined;
+  readonly toolsetsMayGrantTools: boolean;
 }
 
 export interface KeyAccessNames {
@@ -61,12 +62,19 @@ export function useKeyAccessNames(access: KeyAccess): KeyAccessNames {
   });
 
   const serverCatalog = servers ?? [];
+  const keyToolsetIds = access.mcp.kind === "list" ? access.mcp.toolsets : [];
+  const keyToolsets = (toolsets ?? []).filter((toolset) => keyToolsetIds.includes(toolset.toolset_id));
+  const toolsetsUnresolved = keyToolsets.length < keyToolsetIds.length;
   const mcpServers =
     access.mcp.kind === "list"
       ? access.mcp.servers.map((identifier) => {
           const [detail] = mcpServersForIdentifier(serverCatalog, identifier);
+          const serverId = detail?.server_id ?? identifier;
           return {
             identifier,
+            toolsetsMayGrantTools:
+              toolsetsUnresolved ||
+              keyToolsets.some((toolset) => toolset.tools.some((tool) => tool.server_id === serverId)),
             name: detail ? detail.alias || detail.server_name || detail.server_id : identifier,
             allowedTools: detail
               ? mcpAllowedToolsFor(detail, access.mcpToolPermissions, serverCatalog)

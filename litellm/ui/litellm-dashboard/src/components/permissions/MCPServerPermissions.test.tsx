@@ -175,24 +175,37 @@ describe("MCPServerPermissions", () => {
     expect(screen.getByText("0 tools (all denied)")).toBeInTheDocument();
   });
 
-  it("should not claim every tool is denied when an access group can still grant tools on the server", async () => {
-    vi.mocked(networking.fetchMCPServers).mockResolvedValue([
-      { server_id: mockServerId1, server_name: mockServerName1, alias: mockServerName1 },
-    ]);
+  it.each([
+    ["on that server", mockServerId1, "0 tools"],
+    ["only on another server", mockServerId2, "0 tools (all denied)"],
+  ])(
+    "should label an empty tool list by whether a toolset grants tools %s",
+    async (_case, toolsetServerId, expectedLabel) => {
+      vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+        { server_id: mockServerId1, server_name: mockServerName1, alias: mockServerName1 },
+      ]);
+      vi.mocked(networking.fetchMCPToolsets).mockResolvedValue([
+        {
+          toolset_id: "toolset-1",
+          toolset_name: "readers",
+          tools: [{ server_id: toolsetServerId, tool_name: "list" }],
+        },
+      ]);
 
-    render(
-      <MCPServerPermissions
-        mcpServers={[mockServerId1]}
-        mcpAccessGroups={["group-1"]}
-        mcpToolPermissions={{ [mockServerId1]: [] }}
-        accessToken={mockAccessToken}
-      />,
-    );
+      render(
+        <MCPServerPermissions
+          mcpServers={[mockServerId1]}
+          mcpAccessGroups={["group-1"]}
+          mcpToolsets={["toolset-1"]}
+          mcpToolPermissions={{ [mockServerId1]: [] }}
+          accessToken={mockAccessToken}
+        />,
+      );
 
-    expect(await screen.findByText(/DW_MCP/)).toBeInTheDocument();
-    expect(screen.getByText("0 tools")).toBeInTheDocument();
-    expect(screen.queryByText("0 tools (all denied)")).not.toBeInTheDocument();
-  });
+      expect(await screen.findByText("readers")).toBeInTheDocument();
+      expect(screen.getByText(expectedLabel, { exact: true })).toBeInTheDocument();
+    },
+  );
 
   it("should display access groups correctly", async () => {
     /**

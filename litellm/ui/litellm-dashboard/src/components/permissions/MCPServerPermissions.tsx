@@ -136,7 +136,14 @@ export function MCPServerPermissions({
     ...mcpAccessGroups.map((group) => ({ type: "accessGroup", value: group, tooltip: "" })),
   ];
   const totalCount = mergedItems.length + mcpToolsets.length;
-  const hasOtherToolGrants = mcpToolsets.length > 0 || mcpAccessGroups.length > 0;
+  const toolsetsUnresolved = toolsetDetails.length < mcpToolsets.length;
+  const toolsetsMayGrantToolsOn = (serverIdentifier: string) => {
+    const [serverDetail] = mcpServersForIdentifier(mcpServerDetails, serverIdentifier);
+    const serverId = serverDetail?.server_id ?? serverIdentifier;
+    return (
+      toolsetsUnresolved || toolsetDetails.some((toolset) => toolset.tools.some((tool) => tool.server_id === serverId))
+    );
+  };
 
   return (
     <div className="space-y-3">
@@ -168,6 +175,7 @@ export function MCPServerPermissions({
             const toolsForServer = item.type === "server" ? getToolPermissionsFor(item.value) : undefined;
             const hasToolRestrictions = toolsForServer && toolsForServer.length > 0;
             const hasNoDirectTools = toolsForServer !== undefined && toolsForServer.length === 0;
+            const hasOtherToolGrants = hasNoDirectTools && toolsetsMayGrantToolsOn(item.value);
             const isExpanded = expandedServers.has(item.value);
 
             return (
