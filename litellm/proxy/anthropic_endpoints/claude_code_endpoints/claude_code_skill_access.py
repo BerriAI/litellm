@@ -2,7 +2,8 @@
 Claude Code marketplace visibility: enabled plugins are public, disabled plugins
 are private and resolve only for proxy admins or keys granted them via
 ``object_permission.skills`` or via ``access_skill_names`` on an access group
-attached to the key or its team. Dashboard sessions inherit their user's and live teams' grants.
+attached to the key or its team. Dashboard sessions inherit their user's and live teams' grants,
+and ``lite login`` tokens add their user's grants to those of the team picked at login.
 """
 
 from collections.abc import Awaitable, Callable
@@ -165,12 +166,12 @@ async def _ui_user_skills(user: "LiteLLM_UserTable", caller: UserAPIKeyAuth) -> 
     return _skills_of(permission)
 
 
-async def _ui_skill_visibility(caller: UserAPIKeyAuth) -> SkillVisibility:
+async def _active_user(caller: UserAPIKeyAuth) -> "LiteLLM_UserTable | None":
     from litellm.proxy.auth.auth_checks import get_user_object
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
     if prisma_client is None:
-        return PUBLIC_ONLY
+        return None
     try:
         user: Final = await get_user_object(
             user_id=caller.user_id,
@@ -182,18 +183,31 @@ async def _ui_skill_visibility(caller: UserAPIKeyAuth) -> SkillVisibility:
             check_db_only=True,
         )
     except Exception:  # noqa: BLE001  # missing or unreadable user identity cannot establish private grants
-        verbose_proxy_logger.warning("Cannot resolve dashboard user's skill grants")
-        return PUBLIC_ONLY
+        verbose_proxy_logger.warning("Cannot resolve user's skill grants")
+        return None
     if user is None:
-        return PUBLIC_ONLY
+        return None
     metadata: Final = TypeAdapter(dict[str, object]).validate_python(
         user.model_dump(include={"metadata"})["metadata"] or {}
     )
-    if metadata.get("scim_active") is False:
+    return None if metadata.get("scim_active") is False else user
+
+
+async def _ui_skill_visibility(caller: UserAPIKeyAuth) -> SkillVisibility:
+    user: Final = await _active_user(caller)
+    if user is None:
         return PUBLIC_ONLY
     own: Final = await _ui_user_skills(user, caller)
     teams: Final = [await _ui_team_skills(caller, team_id) for team_id in frozenset(user.teams) if team_id]
     return SkillVisibility(granted=own.union(*teams), sees_private=False)
+
+
+async def _login_user_skills(caller: UserAPIKeyAuth) -> frozenset[str]:
+    """Skills granted directly to the user behind a ``lite login`` token, which has no key row to carry them."""
+    if not caller.is_session_token or not caller.user_id:
+        return frozenset()
+    user: Final = await _active_user(caller)
+    return await _ui_user_skills(user, caller) if user is not None else frozenset()
 
 
 async def access_group_skills(user_api_key_dict: UserAPIKeyAuth) -> AccessGroupSkills:
@@ -240,4 +254,7 @@ async def resolve_skill_visibility(
         return skill_visibility(user_api_key_dict)
     if is_ui_session_credential(user_api_key_dict):
         return await _ui_skill_visibility(user_api_key_dict)
-    return skill_visibility(user_api_key_dict, await load_access_group_skills(user_api_key_dict))
+    visibility: Final = skill_visibility(user_api_key_dict, await load_access_group_skills(user_api_key_dict))
+    return SkillVisibility(
+        granted=visibility.granted | await _login_user_skills(user_api_key_dict), sees_private=visibility.sees_private
+    )

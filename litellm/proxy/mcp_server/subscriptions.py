@@ -1,12 +1,14 @@
 import asyncio
 import hashlib
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+import sys
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import chain
-from typing import Final, NoReturn
+from typing import TYPE_CHECKING, Final, NoReturn, Protocol
 
 import anyio
+import httpx2
 from anyio.abc import TaskGroup, TaskStatus
 from fastapi import HTTPException
 from mcp import ClientSession, MCPError
@@ -47,8 +49,10 @@ from mcp.types import (
     UnsubscribeRequestParams,
 )
 
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES, MCP_TOOL_LISTING_TIMEOUT
-from litellm.mcp_client.client import MCPClient
+from litellm.litellm_core_utils.attribute_shapes import has_attributes
+from litellm.mcp_client.client import MCPClient, as_mcp_read_timeout
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.mcp_server import operations
@@ -67,6 +71,28 @@ from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 from litellm.proxy.mcp_server.upstream import checks_forwarded_token
 from litellm.types.mcp import MCP_LEGACY_VERSIONS
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+if not TYPE_CHECKING and sys.version_info < (3, 11):
+    from exceptiongroup import BaseExceptionGroup
+
+
+class _SupportsExceptionGroup(Protocol):
+    @property
+    def exceptions(self) -> tuple[BaseException, ...]: ...
+
+
+def _leaf_exceptions(error: BaseException) -> Iterator[BaseException]:
+    stack: Final[list[BaseException]] = [error]  # mutable-ok: explicit stack, recursion is banned in litellm/
+    while stack:
+        match stack.pop():
+            case group if has_attributes(group, _SupportsExceptionGroup, "exceptions"):
+                stack.extend(reversed(group.exceptions))
+            case leaf:
+                yield leaf
+
+
+def _unwrap_startup_error(error: BaseExceptionGroup[BaseException]) -> BaseException:
+    return next((item for item in _leaf_exceptions(error) if isinstance(item, (HTTPException, MCPError))), error)
 
 
 class SubscriptionAuthorization:
@@ -149,7 +175,12 @@ class LegacyNotifications:
                     raise event
                 return event
             if idle.cancel_called and self._session is not None:
-                await self._session.send_ping()
+                try:
+                    await self._session.send_ping()
+                except MCPError as error:
+                    if as_mcp_read_timeout(error) is not None:
+                        raise
+                    raise UpstreamSessionLost(code=error.error.code, message=error.error.message) from error
 
     @asynccontextmanager
     async def listen(
@@ -179,6 +210,112 @@ class SubscriptionTarget:
     credential: str
 
 
+def _raise_unwrapped_group_error(exc_group: BaseExceptionGroup[BaseException]) -> NoReturn:
+    unwrapped: Final = _unwrap_startup_error(exc_group)
+    if unwrapped is not exc_group:
+        raise unwrapped from exc_group
+    raise exc_group
+
+
+def _merge_honored_filters(honored: tuple[SubscriptionFilter, ...]) -> SubscriptionFilter:
+    return SubscriptionFilter(
+        tools_list_changed=any(item.tools_list_changed for item in honored) or None,
+        prompts_list_changed=any(item.prompts_list_changed for item in honored) or None,
+        resources_list_changed=any(item.resources_list_changed for item in honored) or None,
+        resource_subscriptions=list(
+            dict.fromkeys(chain.from_iterable(item.resource_subscriptions or () for item in honored))
+        )
+        or None,
+    )
+
+
+def _validate_listen_targets(
+    ctx: ServerRequestContext,
+    params: SubscriptionsListenRequestParams,
+    targets: tuple[SubscriptionTarget, ...],
+) -> None:
+    if any(target.server.protocol_version == "2026-07-28" and target.server.transport != "http" for target in targets):
+        raise MCPError(code=-32602, message="Modern upstream subscriptions require HTTP")
+    if not targets:
+        raise HTTPException(status_code=403, detail="No authorized MCP subscription targets")
+    if params.notifications.resource_subscriptions and len(targets) != 1:
+        raise MCPError(code=-32602, message="Resource subscriptions require exactly one allowed server")
+
+
+class _RelayStarter(Protocol):
+    def __call__(
+        self, target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]
+    ) -> Coroutine[object, object, None]: ...
+
+
+async def _start_relay(group: TaskGroup, relay: _RelayStarter, target: SubscriptionTarget) -> SubscriptionFilter:
+    return SubscriptionFilter.model_validate(
+        await group.start(relay, target)  # pyright: ignore[reportAny]  # anyio.TaskGroup.start returns Any
+    )
+
+
+async def _start_relays(
+    group: TaskGroup,
+    relay: _RelayStarter,
+    targets: tuple[SubscriptionTarget, ...],
+) -> tuple[SubscriptionFilter, ...]:
+    started: Final = await asyncio.gather(
+        *(_start_relay(group, relay, target) for target in targets), return_exceptions=True
+    )
+    failures: Final = tuple(item for item in started if isinstance(item, BaseException))
+    if failures:
+        _raise_unwrapped_group_error(BaseExceptionGroup("Upstream subscription relays failed to start", failures))
+    return tuple(item for item in started if isinstance(item, SubscriptionFilter))
+
+
+@dataclass(frozen=True)
+class _RelayStart:
+    task_status: TaskStatus[SubscriptionFilter]
+    announced: anyio.Event = field(default_factory=anyio.Event)
+
+    def announce(self, honored: SubscriptionFilter) -> None:
+        self.announced.set()
+        self.task_status.started(honored)
+
+    def skip(self) -> None:
+        if not self.announced.is_set():
+            self.announce(SubscriptionFilter())
+
+
+class UpstreamSessionLost(MCPError):
+    pass
+
+
+def _upstream_is_lost(error: Exception, *, session_opened: bool) -> bool:
+    if isinstance(error, (TimeoutError, httpx2.TimeoutException)):
+        return False
+    return not session_opened or isinstance(error, (ConnectionError, httpx2.TransportError, UpstreamSessionLost))
+
+
+async def _run_relay(
+    target: SubscriptionTarget,
+    connected: Callable[[ClientSession], Awaitable[None]],
+    legacy: "LegacyNotifications",
+    lost_upstream_is_tolerated: Callable[[Exception], bool],
+    start: _RelayStart,
+    ended: Mapping[str, anyio.Event],
+    lost: anyio.Event,
+) -> None:
+    try:
+        await target.client.run_with_session(connected, on_notification=legacy.receive)
+    except Exception as error:  # noqa: BLE001  # a legacy client is never told, so a lost upstream must not end its siblings' relays
+        ended[target.server.server_id].set()
+        if not lost_upstream_is_tolerated(error) or all(event.is_set() for event in ended.values()):
+            raise
+        lost.set()
+        verbose_proxy_logger.warning("MCP subscription relay lost server %s: %r", target.server.name, error)
+        start.skip()
+    else:
+        ended[target.server.server_id].set()
+        if lost.is_set() and all(event.is_set() for event in ended.values()):
+            raise UpstreamSessionLost(code=-32001, message="Every MCP subscription upstream is lost")
+
+
 class _AuthorizedSession(ServerSession):
     def __init__(self, session: ServerSession, authorize: Callable[[], Awaitable[OperationContext]]) -> None:
         self._session = session
@@ -204,10 +341,18 @@ class _ListenerBus(InMemorySubscriptionBus):
 
 class _SubscriptionTargets(tuple[SubscriptionTarget, ...]):
     has_refusals: bool
+    scope_servers: tuple[MCPServer, ...]
 
-    def __new__(cls, items: tuple[SubscriptionTarget, ...], *, has_refusals: bool = False) -> "_SubscriptionTargets":
+    def __new__(
+        cls,
+        items: tuple[SubscriptionTarget, ...],
+        *,
+        has_refusals: bool = False,
+        scope_servers: tuple[MCPServer, ...] = (),
+    ) -> "_SubscriptionTargets":
         instance: Final = super().__new__(cls, items)
         instance.has_refusals = has_refusals
+        instance.scope_servers = scope_servers
         return instance
 
 
@@ -265,7 +410,7 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
             raise refusals[0]
         if refusals and not allow_partial_refusal:
             raise MCPError(code=-32602, message="Resource subscriptions require exactly one allowed server")
-        return _SubscriptionTargets(targets, has_refusals=bool(refusals))
+        return _SubscriptionTargets(targets, has_refusals=bool(refusals), scope_servers=tuple(authorized))
 
 
 async def _resource_targets(context: OperationContext) -> tuple[SubscriptionTarget, ...]:
@@ -373,8 +518,14 @@ async def _listener_admission(targets: tuple[SubscriptionTarget, ...]) -> AsyncG
     scope: Final = operations._mcp_server_admission_memo.set(  # pyright: ignore[reportPrivateUsage]  # the listener's own catalog refreshes reuse its admission
         {target.server.server_id: asyncio.create_task(_admitted()) for target in targets}
     )
+    scope_servers: Final = (
+        targets.scope_servers
+        if isinstance(targets, _SubscriptionTargets) and targets.scope_servers
+        else tuple(item.server for item in targets)
+    )
     try:
-        yield
+        with operations.shared_mcp_listing(scope_servers):
+            yield
     finally:
         operations._mcp_server_admission_memo.reset(scope)  # pyright: ignore[reportPrivateUsage]  # restore the caller's admission scope
 
@@ -392,6 +543,7 @@ async def _deliver_legacy(
     notifications: SubscriptionFilter,
     ready: Callable[[SubscriptionFilter], None] | None,
 ) -> NoReturn:
+    await check()
     events: Final = LegacyNotifications()
     unsubscribe: Final = bus.subscribe(events.publish)
     try:
@@ -486,24 +638,31 @@ class GatewaySubscriptions:
         key: Final = id(ctx.session.client_params)
         if ctx.session.client_params is None or key in self._legacy:
             return
-        async with anyio.create_task_group() as group:
-            state: Final = LegacySubscriptionSession(group, authorization, {}, asyncio.Lock())
-            self._legacy = {**self._legacy, key: state}
-            self._legacy_started.set()
-            try:
-                await group.start(
-                    self._legacy_listener,
-                    ctx,
-                    SubscriptionFilter(tools_list_changed=True, prompts_list_changed=True, resources_list_changed=True),
-                    authorization,
-                    _unmetered,
-                )
-                if (ready := self._initializing.get(key)) is not None:
-                    ready.set()
-                await anyio.sleep_forever()
-            finally:
-                self._legacy = {registered: state for registered, state in self._legacy.items() if registered != key}
-                group.cancel_scope.cancel()
+        try:
+            async with anyio.create_task_group() as group:
+                state: Final = LegacySubscriptionSession(group, authorization, {}, asyncio.Lock())
+                self._legacy = {**self._legacy, key: state}
+                self._legacy_started.set()
+                try:
+                    await group.start(
+                        self._legacy_listener,
+                        ctx,
+                        SubscriptionFilter(
+                            tools_list_changed=True, prompts_list_changed=True, resources_list_changed=True
+                        ),
+                        authorization,
+                        _unmetered,
+                    )
+                    if (ready := self._initializing.get(key)) is not None:
+                        ready.set()
+                    await anyio.sleep_forever()
+                finally:
+                    self._legacy = {
+                        registered: state for registered, state in self._legacy.items() if registered != key
+                    }
+                    group.cancel_scope.cancel()
+        except BaseExceptionGroup as exc_group:
+            _raise_unwrapped_group_error(exc_group)
 
     async def _legacy_listener(
         self,
@@ -571,14 +730,9 @@ class GatewaySubscriptions:
             else self._resolve_targets
         )
         targets: Final = await resolve(context)
-        if any(
-            target.server.protocol_version == "2026-07-28" and target.server.transport != "http" for target in targets
-        ):
-            raise MCPError(code=-32602, message="Modern upstream subscriptions require HTTP")
-        if not targets:
-            raise HTTPException(status_code=403, detail="No authorized MCP subscription targets")
-        if params.notifications.resource_subscriptions and len(targets) != 1:
-            raise MCPError(code=-32602, message="Resource subscriptions require exactly one allowed server")
+        _validate_listen_targets(ctx, params, targets)
+        for target in targets:
+            await admit(context, target.server)
         bus: Final = _ListenerBus()
         handler: Final = ListenHandler(bus, max_subscriptions=1, max_buffered_events=128)
 
@@ -591,26 +745,34 @@ class GatewaySubscriptions:
                 raise MCPError(code=-32001, message="Subscription authorization or upstream configuration changed")
             return fresh
 
-        async def relay(target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]) -> None:
-            await admit(context, target.server)
+        ended: Final[Mapping[str, anyio.Event]] = {item.server.server_id: anyio.Event() for item in targets}
+        lost: Final = anyio.Event()
 
+        async def relay(target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]) -> None:
             legacy: Final = LegacyNotifications()
+            reached: Final = anyio.Event()
+            start: Final = _RelayStart(task_status)
 
             async def connected(session: ClientSession) -> None:
+                reached.set()
                 requested: Final = params.notifications
                 if ctx.protocol_version != "2026-07-28" and not any(
                     _supported_notifications(requested, session.server_capabilities or ServerCapabilities())
                     .model_dump()
                     .values()
                 ):
-                    task_status.started(SubscriptionFilter())
+                    start.announce(SubscriptionFilter())
                     return
                 requested_events: Final = tuple(
                     event
                     for event in (ToolsListChanged(), PromptsListChanged(), ResourcesListChanged())
                     if event_matches(requested, frozenset(), event)
                 )
-                baseline: Final = {event: await _listing(event, context) for event in requested_events}
+                server_scope: Final = (target.server.server_id,)
+                baseline: Final = {
+                    event: await _listing(event, replace(context, mcp_servers=server_scope))
+                    for event in requested_events
+                }
                 stream: Final = (
                     listen(
                         session,
@@ -630,9 +792,12 @@ class GatewaySubscriptions:
                     catalog: Final = operations.global_mcp_server_manager
                     catalog.invalidate_discovery_lists(target.server.server_id)
                     catalog._drop_listed_tools(target.server.server_id)  # pyright: ignore[reportPrivateUsage]  # refresh the setup snapshot through the same catalog owner as event delivery
-                    previous: Final = {event: await _listing(event, setup_context) for event in events}
+                    previous: Final = {
+                        event: await _listing(event, replace(setup_context, mcp_servers=server_scope))
+                        for event in events
+                    }
                     setup_changes: Final = tuple(event for event in events if baseline[event] != previous[event])
-                    task_status.started(subscription.honored)
+                    start.announce(subscription.honored)
                     await bus.ready.wait()
                     for event in setup_changes:
                         await bus.publish(event)
@@ -641,7 +806,7 @@ class GatewaySubscriptions:
                         manager = operations.global_mcp_server_manager
                         manager.invalidate_discovery_lists(target.server.server_id)
                         manager._drop_listed_tools(target.server.server_id)  # pyright: ignore[reportPrivateUsage]  # evict served catalogs without invalidating OAuth metadata
-                        listing = await _listing(event, fresh)
+                        listing = await _listing(event, replace(fresh, mcp_servers=server_scope))
                         if not isinstance(event, ResourceUpdated):
                             if previous.get(event) == listing:
                                 continue
@@ -654,32 +819,37 @@ class GatewaySubscriptions:
             except anyio.WouldBlock as error:
                 raise MCPError(code=-32603, message="Upstream subscription limit reached") from error
             try:
-                await target.client.run_with_session(connected, on_notification=legacy.receive)
+                await _run_relay(
+                    target,
+                    connected,
+                    legacy,
+                    lambda error: (
+                        ctx.protocol_version != "2026-07-28"
+                        and _upstream_is_lost(error, session_opened=reached.is_set())
+                    ),
+                    start,
+                    ended,
+                    lost,
+                )
             finally:
                 self._upstream_slots.release()
 
-        async with _listener_admission(targets), anyio.create_task_group() as group:
-            honored: Final = tuple(
-                [SubscriptionFilter.model_validate(await group.start(relay, target)) for target in targets]
-            )
-            notifications: Final = SubscriptionFilter(
-                tools_list_changed=any(item.tools_list_changed for item in honored) or None,
-                prompts_list_changed=any(item.prompts_list_changed for item in honored) or None,
-                resources_list_changed=any(item.resources_list_changed for item in honored) or None,
-                resource_subscriptions=list(
-                    dict.fromkeys(chain.from_iterable(item.resource_subscriptions or () for item in honored))
-                )
-                or None,
-            )
-            group.start_soon(_recheck_authorization, check)
-            try:
-                if ctx.protocol_version != "2026-07-28":
-                    await _deliver_legacy(ctx, bus, check, notifications, ready)
-                return await handler(
-                    replace(ctx, session=_AuthorizedSession(ctx.session, check)),
-                    params.model_copy(update={"notifications": notifications}),
-                )
-            finally:
-                group.cancel_scope.cancel()
+        try:
+            async with _listener_admission(targets), anyio.create_task_group() as group:
+                async with operations.global_mcp_server_manager.catalog.operation():
+                    honored: Final = await _start_relays(group, relay, targets)
+                notifications: Final = _merge_honored_filters(honored)
+                group.start_soon(_recheck_authorization, check)
+                try:
+                    if ctx.protocol_version != "2026-07-28":
+                        await _deliver_legacy(ctx, bus, check, notifications, ready)
+                    return await handler(
+                        replace(ctx, session=_AuthorizedSession(ctx.session, check)),
+                        params.model_copy(update={"notifications": notifications}),
+                    )
+                finally:
+                    group.cancel_scope.cancel()
+        except BaseExceptionGroup as exc_group:
+            _raise_unwrapped_group_error(exc_group)
 
         raise MCPError(code=-32001, message="Subscription ended before completion")

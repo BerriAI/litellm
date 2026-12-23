@@ -1,3 +1,4 @@
+import { ApiError } from "@/lib/http/client";
 import type { ParseKeys, TFunction } from "i18next";
 
 /** A single MCP tool event emitted by the LiteLLM proxy during a Responses API turn. */
@@ -201,6 +202,18 @@ export const preservedAdminCredentials = (
   const scopes = adminScopes(credentials?.scopes);
   if (scopes === undefined) return strings;
   return { ...(strings ?? {}), scopes };
+};
+
+// What the form keeps when a token arrives or is discarded. Client-forwarded modes send
+// preservedAdminCredentials instead: they can run with no client, and this method requires one.
+export const preservedFormCredentials = (
+  credentials: Record<string, unknown> | null | undefined,
+): Record<string, string | string[]> | undefined => {
+  const kept = {
+    ...preservedAdminCredentials(credentials),
+    ...pickStringCredentials(credentials, ["token_endpoint_auth_method"]),
+  };
+  return Object.keys(kept).length > 0 ? kept : undefined;
 };
 
 // Drop minted token keys, keeping everything else (the declared app plus any non-token config).
@@ -430,6 +443,7 @@ export const MCP_REACHABLE_DESCRIPTION: ParseKeys = "mcpTools.reachableDescripti
 export interface MCPServer {
   server_id: string;
   is_config?: boolean;
+  needs_oauth_client?: string | null;
   server_name?: string | null;
   alias?: string | null;
   description?: string | null;
@@ -576,12 +590,25 @@ export interface DiscoverableMCPServer {
   transport: string;
   url?: string | null;
   auth_type?: string | null;
+  upstream_resource?: string;
+  self_hosted?: boolean;
+  one_click?: boolean;
+  oauth_client?: {
+    vendor: string;
+    vendor_name: string;
+    setup_url: string;
+    scopes: string[];
+    callback_pattern?: string;
+    token_endpoint_auth_method?: string;
+  };
   command?: string | null;
   args?: string[] | null;
   env_vars?: Array<{ name: string; description?: string; secret?: boolean }> | null;
 }
 
 export interface DiscoverMCPServersResponse {
+  oauth_callback_url?: string;
+  proxy_base_url_configured?: boolean;
   servers: DiscoverableMCPServer[];
   categories: string[];
 }
@@ -640,3 +667,14 @@ export interface MCPServerUserCredentialListItem {
   connected_at: string | null;
   updated_at: string;
 }
+
+export const isRefusal = (error: unknown): error is ApiError =>
+  error instanceof ApiError && [400, 401, 403, 404, 422].includes(error.status);
+
+export class OAuthClientMissingError extends Error {}
+
+export const oauthClientMissingError = (body: unknown): OAuthClientMissingError | null => {
+  const detail = (body as { detail?: { error?: unknown; error_description?: unknown } } | null)?.detail;
+  if (detail?.error !== "oauth_client_missing") return null;
+  return new OAuthClientMissingError(String(detail.error_description));
+};

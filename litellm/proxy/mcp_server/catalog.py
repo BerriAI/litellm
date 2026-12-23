@@ -66,6 +66,11 @@ class CatalogSnapshot:
     routing: MutableMapping[str, str]
 
 
+@dataclass(slots=True)
+class _OperationScope:
+    snapshot: CatalogSnapshot | None
+
+
 def _auth_profile_secrets_digest(server: MCPServer) -> Mapping[str, str]:
     return (
         {"additional_auth_secrets_digest": profile_secrets_digest(server.additional_auth)}
@@ -146,9 +151,7 @@ class CatalogSnapshots:
         self._refresh_complete = False
         self._warned_shadowed_config_server_ids: frozenset[str] = frozenset()
         self._warned_capturing_config_server_ids: frozenset[str] = frozenset()
-        self._operation: ContextVar[tuple[CatalogSnapshot, asyncio.Event] | None] = ContextVar(
-            "mcp_catalog_snapshot", default=None
-        )
+        self._operation: ContextVar[_OperationScope | None] = ContextVar("mcp_catalog_snapshot", default=None)
         self._staged_routing: ContextVar[tuple[dict[str, str], asyncio.Event] | None] = ContextVar(
             "mcp_catalog_routing", default=None
         )
@@ -159,7 +162,7 @@ class CatalogSnapshots:
 
     def current(self) -> CatalogSnapshot | None:
         scoped: Final = self._operation.get()
-        return scoped[0] if scoped is not None and not scoped[1].is_set() else None
+        return scoped.snapshot if scoped is not None else None
 
     def routing(self) -> MutableMapping[str, str]:
         staged: Final = self._staged_routing.get()
@@ -240,13 +243,13 @@ class CatalogSnapshots:
             servers=MappingProxyType({key: value.model_copy(deep=True) for key, value in shared.servers.items()}),
             routing=routing,
         )
-        closed: Final = asyncio.Event()
-        token: Final = self._operation.set((snapshot, closed))
+        scope: Final = _OperationScope(snapshot)
+        token: Final = self._operation.set(scope)
         try:
             with global_mcp_tool_registry.catalog_scope(snapshot.tools):
                 yield snapshot
         finally:
-            closed.set()
+            scope.snapshot = None
             self._operation.reset(token)
             self._retain_discovered_routing(snapshot, frozenset(routing.written_names))
 

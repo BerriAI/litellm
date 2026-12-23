@@ -147,6 +147,7 @@ API_BASE_IS_THE_FULL_URL: Final[Mapping[str, str]] = MappingProxyType(
             "datarobot.chat.transformation.DataRobotConfig",
             "duckduckgo.search.transformation.DuckDuckGoSearchConfig",
             "google_pse.search.transformation.GooglePSESearchConfig",
+            "sagemaker.rerank.transformation.SagemakerRerankConfig",
             "searchapi.search.transformation.SearchAPIConfig",
             "soniox.realtime.transformation.SonioxRealtimeConfig",
             "tinyfish.search.transformation.TinyfishSearchConfig",
