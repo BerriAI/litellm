@@ -627,12 +627,12 @@ class GatewaySubscriptions:
     ) -> SubscriptionsListenResult:
         if ctx.protocol_version != "2026-07-28":
             raise MCPError(code=-32601, message="Subscriptions require the modern MCP protocol")
-        async with self._capacity(owner, pool):
+        async with self._capacity(owner, pool, self._pool_limit(pool)):
             return await self._listen(ctx, params, authorize, _enforce_rate_limit)
 
     @asynccontextmanager
-    async def _capacity(self, owner: str, pool: str | None) -> AsyncGenerator[None]:
-        if any(self._full_limits(owner, pool)):
+    async def _capacity(self, owner: str, pool: str | None, pool_limit: int) -> AsyncGenerator[None]:
+        if any(self._full_limits(owner, pool, pool_limit)):
             raise MCPError(code=-32603, message="Caller subscription limit reached")
         try:
             self._slots.acquire_nowait()
@@ -647,18 +647,26 @@ class GatewaySubscriptions:
             self._holders = self._holders[:position] + self._holders[position + 1 :]
             self._slots.release()
 
-    def _full_limits(self, owner: str, pool: str | None) -> tuple[bool, bool]:
+    def _pooled(self, pool: str | None) -> int:
+        return 0 if pool is None else sum(held == pool for _, held in self._holders)
+
+    def _pool_limit(self, pool: str | None) -> int:
+        """A pool grows past one caller's limit only while half the slots are free.
+
+        So a few IPs with many API keys cannot take the whole worker. In a fuller worker the limit is what the
+        pool already holds: read it before reclaiming, so the reclaimed slot goes to the listener asking.
+        """
+        if self._slots.borrowed_tokens * 2 < self._slots.total_tokens:
+            return self._max_per_api_key_pool
+        return min(max(self._pooled(pool), self._max_per_caller), self._max_per_api_key_pool)
+
+    def _full_limits(self, owner: str, pool: str | None, pool_limit: int) -> tuple[bool, bool]:
         """Whether the caller's limit and the pool's limit are reached."""
         owned: Final = sum(held == owner for held, _ in self._holders)
-        pooled: Final = 0 if pool is None else sum(held == pool for _, held in self._holders)
-        # A pool grows past one caller's limit only while half the slots are free, so a few IPs with many
-        # API keys cannot take the whole worker from everyone else.
-        crowded: Final = self._slots.borrowed_tokens * 2 >= self._slots.total_tokens
-        pool_full: Final = pooled >= self._max_per_api_key_pool or (crowded and pooled >= self._max_per_caller)
-        return owned >= self._max_per_caller, pool_full
+        return owned >= self._max_per_caller, self._pooled(pool) >= pool_limit
 
-    async def _reclaim_degraded_slot(self, owner: str, pool: str | None) -> None:
-        caller_full, pool_full = self._full_limits(owner, pool)
+    async def _reclaim_degraded_slot(self, owner: str, pool: str | None, pool_limit: int) -> None:
+        caller_full, pool_full = self._full_limits(owner, pool, pool_limit)
         if not (caller_full or pool_full):
             return
         degraded: Final = next(
@@ -739,8 +747,9 @@ class GatewaySubscriptions:
         task_status: TaskStatus[None],
     ) -> None:
         owner: Final = authorization.owner
+        pool_limit: Final = self._pool_limit(authorization.pool)
         if scope is None:
-            await self._reclaim_degraded_slot(owner, authorization.pool)
+            await self._reclaim_degraded_slot(owner, authorization.pool, pool_limit)
         listener: Final = _SessionListener(
             owner, authorization.pool, scope if scope is not None else anyio.CancelScope()
         )
@@ -755,7 +764,7 @@ class GatewaySubscriptions:
                 task_status.started()
 
             try:
-                async with self._capacity(owner, authorization.pool):
+                async with self._capacity(owner, authorization.pool, pool_limit):
                     if scope is None:
                         self._session_listeners += (listener,)
                     await self._listen(

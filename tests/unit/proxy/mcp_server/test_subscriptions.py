@@ -3,11 +3,13 @@ import secrets
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Final
-from unittest.mock import AsyncMock, Mock, PropertyMock
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import httpx2
 import pytest
 from fastapi import HTTPException
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from mcp import ClientSession, MCPError
 from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
@@ -1697,6 +1699,184 @@ async def test_a_half_full_worker_gives_a_pool_one_callers_limit_until_slots_fre
         assert not (await next_in_pool()).done()
     finally:
         await _close(asked)
+
+
+class _LegacyWorker:
+    """Real session listeners on one worker. Every API-key owner is in one pool; other owners have none."""
+
+    def __init__(self, **limits: int) -> None:
+        self.service: Final = subscriptions.GatewaySubscriptions(resolve_targets=self._resolve, **limits)
+        self.sessions: Final[list[asyncio.Task[None]]] = []
+        self._lost: Final[list[bool]] = []
+        self._connected: Final[dict[int, asyncio.Event]] = {}
+        self._left: Final[set[int]] = set()
+
+    async def _resolve(self, context_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        number: Final = int(str(context_.user_api_key_auth.user_id))
+
+        async def hold(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
+            upstream: Final = Mock(spec=ClientSession)
+            upstream.server_capabilities = ServerCapabilities(tools=ToolsCapability(list_changed=True))
+            upstream.protocol_version = "2025-11-25"
+            upstream.send_ping = AsyncMock()
+            closed: Final = asyncio.Event()
+            self._connected[number] = closed
+            try:
+                await connected(upstream)
+            finally:
+                closed.set()
+
+        def target(server_id: str, run: Callable[..., Awaitable[None]]) -> subscriptions.SubscriptionTarget:
+            client: Final = Mock(spec=MCPClient)
+            client.run_with_session = AsyncMock(side_effect=run)
+            server: Final = MCPServer(server_id=server_id, name=server_id, url="http://localhost/mcp", transport="http")
+            return subscriptions.SubscriptionTarget(server, client, "synthetic-fingerprint")
+
+        healthy: Final = target("healthy", hold)
+        return (target("gone", _refuse_connection), healthy) if self._lost[number] else (healthy,)
+
+    def start(self, owner: str, lost: bool = False) -> int:
+        number: Final = len(self.sessions)
+        self._lost.append(lost)
+        caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id=str(number)), raw_headers={"sent": "key"})
+        session: Final = Mock(spec=ServerSession)
+        session.client_params = Mock()
+        authorization: Final = subscriptions.SubscriptionAuthorization(
+            caller,
+            AsyncMock(return_value=caller),
+            lambda auth, oauth2, client_ip, raw_headers: owner if raw_headers else "ip:shared",
+        )
+        self.sessions.append(
+            asyncio.create_task(self.service.legacy_session(context(session, "2025-11-25"), authorization))
+        )
+        return number
+
+    async def admitted(self, number: int) -> bool:
+        async with asyncio.timeout(1):
+            while number not in self._connected and not self.sessions[number].done():
+                await asyncio.sleep(0)
+        if number not in self._connected:
+            with pytest.raises(MCPError, match="[Ss]ubscription limit reached"):
+                await self.sessions[number]
+            return False
+        if self._lost[number]:
+            await asyncio.wait({self.sessions[number]}, timeout=0.02)
+        return True
+
+    async def open(self, owner: str, lost: bool = False) -> bool:
+        return await self.admitted(self.start(owner, lost))
+
+    async def leave(self, number: int) -> None:
+        self._left.add(number)
+        self.sessions[number].cancel()
+        await asyncio.gather(self.sessions[number], return_exceptions=True)
+
+    def reclaimed(self) -> frozenset[int]:
+        return frozenset(number for number, closed in self._connected.items() if closed.is_set()) - self._left
+
+    def listening(self) -> int:
+        return len(frozenset(self._connected) - self.reclaimed() - self._left)
+
+    async def close(self) -> None:
+        for number in range(len(self.sessions)):
+            await self.leave(number)
+
+
+@pytest.fixture
+def listing_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.operations.GatewayOperations",
+        lambda: _ListingGateway(result=ListToolsResult(tools=[])),
+    )
+
+
+async def _crowded_pool(size: int) -> _LegacyWorker:
+    """A worker with half of its 64 slots taken, ``size`` of them by one pool whose first listener is lost."""
+    worker: Final = _LegacyWorker(max_listeners=64)
+    assert await worker.open("apikey:0", lost=True)
+    for number in range(1, size):
+        assert await worker.open(f"apikey:{number}")
+    for number in range(32 - size):
+        assert await worker.open(f"key:{number // 8}")
+    return worker
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("listing_gateway")
+@pytest.mark.parametrize("size", [32, 20])
+async def test_a_fuller_worker_replaces_a_lost_listener_of_a_large_pool(size: int) -> None:
+    worker: Final = await _crowded_pool(size)
+    try:
+        assert await worker.open("apikey:new")
+        assert worker.reclaimed() == {0}
+        assert worker.listening() == 32
+        assert not await worker.open("apikey:another")
+        assert worker.reclaimed() == {0}
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("listing_gateway")
+async def test_two_new_listeners_at_once_get_one_lost_slot_between_them() -> None:
+    worker: Final = await _crowded_pool(20)
+    try:
+        both: Final = (worker.start("apikey:first"), worker.start("apikey:second"))
+        assert sorted([await worker.admitted(number) for number in both]) == [False, True]
+        assert worker.reclaimed() == {0}
+        assert worker.listening() == 32
+    finally:
+        await worker.close()
+    async with asyncio.timeout(1):
+        while worker.service._slots.borrowed_tokens:  # pyright: ignore[reportPrivateUsage]  # every slot returned
+            await asyncio.sleep(0)
+    assert worker.service._holders == ()  # pyright: ignore[reportPrivateUsage]  # and every holder forgotten
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("listing_gateway")
+async def test_a_caller_at_their_own_limit_replaces_their_lost_listener_in_a_large_pool() -> None:
+    worker: Final = _LegacyWorker(max_listeners=64)
+    try:
+        assert await worker.open("apikey:mine", lost=True)
+        for _ in range(7):
+            assert await worker.open("apikey:mine")
+        for number in range(12):
+            assert await worker.open(f"apikey:{number}")
+        for number in range(12):
+            assert await worker.open(f"key:{number // 8}")
+        assert await worker.open("apikey:mine")
+        assert worker.reclaimed() == {0}
+        assert worker.listening() == 32
+    finally:
+        await worker.close()
+
+
+_SUBSCRIBE: Final = st.tuples(st.sampled_from(("apikey:a", "apikey:b", "apikey:c", "key:d")), st.booleans())
+
+
+@settings(max_examples=50, deadline=None)
+@given(history=st.lists(st.one_of(_SUBSCRIBE, st.integers(min_value=0, max_value=15)), max_size=16))
+def test_a_listener_is_reclaimed_only_for_the_one_that_is_admitted(history: list[tuple[str, bool] | int]) -> None:
+    async def run() -> None:
+        worker: Final = _LegacyWorker(max_listeners=6, max_per_caller=2, max_per_api_key_pool=4)
+        try:
+            for step in history:
+                if isinstance(step, int):
+                    if step < len(worker.sessions):
+                        await worker.leave(step)
+                    continue
+                before: Final = worker.reclaimed()
+                admitted: Final = await worker.open(*step)
+                assert len(worker.reclaimed() - before) <= int(admitted)
+        finally:
+            await worker.close()
+
+    with patch(
+        "litellm.proxy.mcp_server.operations.GatewayOperations",
+        lambda: _ListingGateway(result=ListToolsResult(tools=[])),
+    ):
+        asyncio.run(run())
 
 
 async def _offer_no_notifications(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
