@@ -1079,6 +1079,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
     @staticmethod
     def translate_tool_choice_to_responses_api(
         tool_choice: AnthropicMessagesToolChoice,
+        tools: Sequence[AllAnthropicToolsValues] | None = None,
     ) -> str | dict[str, object]:
         """Convert Anthropic tool_choice to Responses API tool_choice."""
         reject_malformed_anthropic_tool_choice(tool_choice)
@@ -1086,7 +1087,14 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             case "any":
                 return "required"
             case "tool":
-                return {"type": "function", "name": tool_choice.get("name", "")}
+                name: Final = tool_choice.get("name", "")
+                for tool in tools or ():
+                    if tool.get("name") == name:
+                        translated: Final = LiteLLMAnthropicToResponsesAPIAdapter._translate_tool_to_responses_api(tool)
+                        if translated["type"] != "function":
+                            return {"type": translated["type"]}
+                        break
+                return {"type": "function", "name": name}
             case "none":
                 return "none"
             case "auto":
@@ -1337,7 +1345,8 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         tool_choice: Final = anthropic_request.get("tool_choice")
         if tool_choice:
             responses_kwargs["tool_choice"] = self.translate_tool_choice_to_responses_api(
-                cast(AnthropicMessagesToolChoice, tool_choice)
+                cast(AnthropicMessagesToolChoice, tool_choice),
+                request_tools,
             )
 
         translations: Final = (
