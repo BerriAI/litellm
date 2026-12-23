@@ -57,6 +57,7 @@ BUDGET_THINKING_REJECTION: Final = (
     r'{"message":"The model returned the following errors: \"thinking.type.enabled\" is not supported for this '
     r'model. Use \"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior."}'
 )
+RUNTIME_ENDPOINT: Final = {"aws_bedrock_runtime_endpoint": f"https://{RUNTIME_HOST}"}
 WEATHER_TOOL: Final = {
     "type": "function",
     "function": {
@@ -411,6 +412,48 @@ def test_denied_lookup_retry_keeps_the_thinking_fields_the_caller_set(router: re
 
     _, retry = bedrock.bodies()
     assert _thinking_of(retry) == {"type": "adaptive", "display": "summarized", "block_binding": block_binding}
+
+
+@pytest.mark.parametrize(
+    "params",
+    [pytest.param({}, id="lookup_denied"), pytest.param(RUNTIME_ENDPOINT, id="lookup_skipped")],
+)
+@pytest.mark.parametrize("display", ["summarized", "omitted"])
+def test_retry_without_a_found_model_keeps_the_display_of_the_adaptive_thinking_the_caller_sent(
+    router: respx.MockRouter, params: Mapping[str, object], display: str
+) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+    thinking: Final = {"type": "adaptive", "display": display}
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", {"thinking": thinking, **params})
+    _complete(f"bedrock/converse/{HAIKU_5_5}", {"thinking": thinking})
+
+    _, retry, named = bedrock.bodies()
+    assert _model_fields(retry) == _model_fields(named) == {"thinking": thinking}
+    assert bedrock.statuses() == (400, 200, 200)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_streamed_json_schema_retry_waits_only_the_stream_timeout(router: respx.MockRouter, asynchronous: bool) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+    request: Final = {
+        "reasoning_effort": "high",
+        "response_format": JSON_SCHEMA_RESPONSE_FORMAT,
+        "timeout": 61,
+        "stream_timeout": 7,
+    }
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", request, asynchronous=asynchronous, stream=True)
+    _complete(
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        {**request, "base_model": f"bedrock/{HAIKU_5_5}"},
+        asynchronous=asynchronous,
+        stream=True,
+    )
+
+    _, retry, with_base_model = (call.request for call in bedrock.runtime.calls)
+    assert retry.url.path.endswith("/converse-stream")
+    assert retry.extensions["timeout"]["read"] == with_base_model.extensions["timeout"]["read"] == 7
 
 
 @pytest.mark.parametrize(
