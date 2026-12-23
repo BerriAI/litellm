@@ -2032,9 +2032,7 @@ async def test_a_save_in_the_millisecond_of_the_stored_version_moves_the_version
     monkeypatch: pytest.MonkeyPatch, conditional: bool
 ) -> None:
     stored_at: Final = datetime(2026, 1, 1, microsecond=5000, tzinfo=timezone.utc)
-    monkeypatch.setattr(
-        "litellm.proxy.guardrails.guardrail_registry._version_now", lambda: stored_at
-    )
+    monkeypatch.setattr("litellm.proxy.guardrails.guardrail_registry._version_now", lambda: stored_at)
     params: Final = {"guardrail": "hide-secrets", "mode": "pre_call"}
     stored: Final[dict[str, object]] = {"updated_at": stored_at}
 
