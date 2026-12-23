@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Mapping
 from datetime import datetime, time, timezone
+from itertools import product
 from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -56,6 +57,8 @@ LIMITS: Final = (
     BudgetLimit(budget_duration="1mo", max_budget=10),
     BudgetLimit(budget_duration="12mo", max_budget=100),
 )
+
+_OUTAGE_NOW: Final = datetime(2026, 11, 13, 12, tzinfo=timezone.utc)
 
 
 @pytest.fixture
@@ -507,7 +510,7 @@ async def test_admitted_windows_are_charged_during_policy_outage(
         }
     windows, customers = await _charged_windows_and_customers(writer, prisma, ledger=ledger)
     assert windows == sorted(
-        (scope.key, scope.entity_id, duration, 0.75) for duration in ("1mo", "12mo") for scope in scopes
+        (scope.key, scope.entity_id, duration, 0.75) for scope, duration in product(scopes, ("1mo", "12mo"))
     )
     assert customers == sorted((scope.key, scope.entity_id, 0.75) for scope in scopes)
 
@@ -519,7 +522,7 @@ async def test_a_redis_outage_after_admission_still_queues_the_customer_and_wind
     backend, writer, prisma = accounting_state
     monkeypatch.setattr(ps, "general_settings", {})
     monkeypatch.setattr(ps, "disable_spend_logs", False)
-    now: Final = datetime.now(timezone.utc)
+    now: Final = _OUTAGE_NOW
     hierarchy: Final = CustomerHierarchyAuth(
         customer_org_id="org",
         scopes=(CustomerScopeAuth(key="customer_org", entity_id="org", budget_limits=LIMITS),),
@@ -563,7 +566,6 @@ async def test_a_redis_outage_after_admission_still_queues_the_customer_and_wind
     assert customers == [("customer_org", "org", 0.75)]
 
 
-_OUTAGE_NOW: Final = datetime(2026, 11, 13, 12, tzinfo=timezone.utc)
 _DAILY_WINDOW: Final = MappingProxyType(
     {"budget_duration": "1d", "max_budget": 10, "reset_at": "2026-11-14T00:00:00+00:00"}
 )
@@ -639,10 +641,9 @@ async def test_a_flush_while_a_cold_window_counter_is_seeded_does_not_count_the_
     await cache.async_set_cache(key=AuthObject.virtual_key(key), value=_cached_limits())
     monkeypatch.setattr(ps, "user_api_key_cache", cache)
     monkeypatch.setattr(ps, "general_settings", {})
-    flushed: Final[list[tuple[str, str, str, float]]] = []
 
     async def saved_row_after_a_flush(**_: object) -> SimpleNamespace:
-        flushed.extend(await _queued_window_spend(writer))
+        flushed: Final = await _queued_window_spend(writer)
         return SimpleNamespace(
             window_start=datetime(2026, 11, 13, tzinfo=timezone.utc), spend=4.0 + sum(row[3] for row in flushed)
         )
@@ -656,7 +657,7 @@ async def test_a_flush_while_a_cold_window_counter_is_seeded_does_not_count_the_
 
     window_counters: Final = {name: value for name, value in backend.redis.items() if ":window:" in name}
     assert list(window_counters.values()) == [4.75], window_counters
-    assert [*flushed, *await _queued_window_spend(writer)] == [("key", key, "1d", 0.75)]
+    assert await _queued_window_spend(writer) == [("key", key, "1d", 0.75)]
 
 
 def test_saved_window_start_names_the_counter_until_its_reset_passes():
