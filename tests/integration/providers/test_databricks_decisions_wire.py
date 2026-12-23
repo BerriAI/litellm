@@ -1,3 +1,4 @@
+import json
 import threading
 import time
 import uuid
@@ -48,7 +49,7 @@ _AI_DECIDE_BODY: Final[dict[str, JsonValue]] = {"response": {"answers": _ANSWERS
 _SYSTEM_ONE_BODY: Final[dict[str, JsonValue]] = {
     "model": None,
     "answers": _ANSWERS,
-    "usage": {"input_tokens": 0, "output_tokens": 0},
+    "usage": None,
     "metadata": _METADATA,
 }
 _MODEL_RULE: Final = (
@@ -67,7 +68,12 @@ _NON_BARE_NAMES: Final[tuple[tuple[str, str], ...]] = (
 )
 _DATABRICKS_ERRORS: Final[tuple[tuple[str, str, int, dict[str, JsonValue]], ...]] = (
     (_MODEL, _ROUTE, 400, {"error_code": "BAD_REQUEST", "message": "Invalid input: questions must not be empty"}),
-    (_MODEL, _ROUTE, 403, {"error_code": "PERMISSION_DENIED", "message": "ai_decide is not enabled for this workspace"}),
+    (
+        _MODEL,
+        _ROUTE,
+        403,
+        {"error_code": "PERMISSION_DENIED", "message": "ai_decide is not enabled for this workspace"},
+    ),
     (
         _ENDPOINT,
         f"/{_ENDPOINT}/invocations",
@@ -87,6 +93,15 @@ _TENTH_MEGABYTE_NAME: Final = "a" * 100_000 + "/"
 def _number(value: JsonValue) -> float:
     assert isinstance(value, (int, float)) and not isinstance(value, bool), value
     return float(value)
+
+
+def _endpoint_spend() -> float:
+    prices: Final = object_value(
+        json.loads(Path("model_prices_and_context_window.json").read_text())[f"databricks/{_ENDPOINT}"]
+    )
+    return _number(_USAGE["input_tokens"]) * _number(prices["input_cost_per_token"]) + _number(
+        _USAGE["output_tokens"]
+    ) * _number(prices["output_cost_per_token"])
 
 
 def _register(scenario: Scenario, body: dict[str, JsonValue], *, status: int = 200) -> ScenarioHandle:
@@ -261,7 +276,7 @@ def test_an_openai_format_request_at_v1_decisions_reaches_the_serving_endpoint_a
         )
         assert response.status_code == 200, response.text
         assert response.json() == {
-            "model": _ENDPOINT,
+            "model": deployment,
             "answers": [
                 {
                     "type": "choice",
@@ -300,9 +315,14 @@ def test_an_openai_format_request_at_v1_decisions_reaches_the_serving_endpoint_a
             row["model_group"],
             row["api_base"],
             _number(row["spend"]),
-        ) == ("success", "adecisions", "databricks", deployment, f"{handle.api_base()}/{_ENDPOINT}/invocations", 0.0), (
-            row
-        )
+        ) == (
+            "success",
+            "adecisions",
+            "databricks",
+            deployment,
+            f"{handle.api_base()}/{_ENDPOINT}/invocations",
+            pytest.approx(_endpoint_spend(), rel=1e-9),
+        ), row
 
 
 def test_an_openai_format_request_at_v1_decisions_reaches_the_ai_decide_route_without_a_model_field(
@@ -322,7 +342,7 @@ def test_an_openai_format_request_at_v1_decisions_reaches_the_ai_decide_route_wi
         )
         assert response.status_code == 200, response.text
         assert response.json() == {
-            "model": f"databricks/{_MODEL}",
+            "model": deployment,
             "answers": [
                 {
                     "type": "choice",
@@ -381,6 +401,7 @@ def test_a_noul_probability_reaches_the_caller_as_the_system_one_noul_answer(gat
 
 
 def test_a_wildcard_deployment_sends_each_request_to_the_named_endpoint_and_bills_each_once(gateway: Gateway) -> None:
+    expected_spend: Final = _endpoint_spend()
     with gateway.scenario() as scenario:
         handle: Final = _register(scenario, _ANSWER_BODY)
         prefix: Final = _wildcard_deployment(scenario, api_base=handle.api_base(), api_key=_API_KEY)
@@ -388,7 +409,7 @@ def test_a_wildcard_deployment_sends_each_request_to_the_named_endpoint_and_bill
         responses: Final = tuple(_decide(gateway, model) for _ in range(2))
         for response in responses:
             assert response.status_code == 200, response.text
-            assert response.json() == _ANSWER_BODY, response.text
+            assert response.json() == {**_ANSWER_BODY, "model": model}, response.text
             assert response.headers["x-litellm-model-group"] == model, dict(response.headers)
             assert response.headers["x-litellm-model-name"] == f"databricks/{_ENDPOINT}", dict(response.headers)
         call_ids: Final = tuple(response.headers["x-litellm-call-id"] for response in responses)
@@ -408,9 +429,14 @@ def test_a_wildcard_deployment_sends_each_request_to_the_named_endpoint_and_bill
                 row["model_group"],
                 row["api_base"],
                 _number(row["spend"]),
-            ) == ("success", "asystemone", "databricks", model, f"{handle.api_base()}/{_ENDPOINT}/invocations", 0.0), (
-                row
-            )
+            ) == (
+                "success",
+                "asystemone",
+                "databricks",
+                model,
+                f"{handle.api_base()}/{_ENDPOINT}/invocations",
+                pytest.approx(expected_spend, rel=1e-9),
+            ), row
 
 
 def test_a_wildcard_deployment_sends_each_ai_decide_request_to_the_route_and_logs_each_once(gateway: Gateway) -> None:
@@ -421,7 +447,7 @@ def test_a_wildcard_deployment_sends_each_ai_decide_request_to_the_route_and_log
         responses: Final = tuple(_decide(gateway, model) for _ in range(2))
         for response in responses:
             assert response.status_code == 200, response.text
-            assert response.json() == _SYSTEM_ONE_BODY, response.text
+            assert response.json() == {**_SYSTEM_ONE_BODY, "model": model}, response.text
             assert response.headers["x-litellm-model-group"] == model, dict(response.headers)
             assert response.headers["x-litellm-model-name"] == f"databricks/{_MODEL}", dict(response.headers)
         call_ids: Final = tuple(response.headers["x-litellm-call-id"] for response in responses)
@@ -536,9 +562,9 @@ def test_the_environment_key_and_base_serve_a_deployment_a_classifier_and_a_team
             with_base: Final = scenario.model(model=f"databricks/{_MODEL}", api_base=handle.api_base(), api_key=None)
             bare: Final = scenario.model(model=f"databricks/{_MODEL}", api_base=None, api_key=None)
             decided: Final = tuple(_decide(candidate, model) for model in (with_base, bare))
-            for response in decided:
+            for response, model in zip(decided, (with_base, bare), strict=True):
                 assert response.status_code == 200, response.text
-                assert response.json() == _SYSTEM_ONE_BODY, response.text
+                assert response.json() == {**_SYSTEM_ONE_BODY, "model": model}, response.text
             assert [(call["path"], call["authorization"]) for call in _upstream_calls(candidate, handle)] == [
                 (f"/{handle.scenario_id}{_ROUTE}", f"Bearer {_ENV_KEY}"),
                 (environment_path, f"Bearer {_ENV_KEY}"),
@@ -626,7 +652,7 @@ def test_the_environment_token_serves_a_deployment_and_a_classifier_when_no_envi
             bare: Final = scenario.model(model=f"databricks/{_MODEL}", api_base=None, api_key=None)
             decided: Final = _decide(candidate, bare)
             assert decided.status_code == 200, decided.text
-            assert decided.json() == _SYSTEM_ONE_BODY, decided.text
+            assert decided.json() == {**_SYSTEM_ONE_BODY, "model": bare}, decided.text
             (decision_call,) = _upstream_calls(candidate, handle)
             assert (decision_call["path"], decision_call["authorization"]) == (environment_path, f"Bearer {_ENV_TOKEN}")
             assert _spend_row(decided.headers["x-litellm-call-id"])["status"] == "success"

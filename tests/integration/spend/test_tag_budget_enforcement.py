@@ -16,6 +16,20 @@ def _untracked_tag(tag: str) -> str:
     return f"{tag}-untracked"
 
 
+def test_updating_an_unattached_budget_persists_its_limits(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        budget: Final = gateway.post("/budget/new", {"max_budget": 10, "rpm_limit": 20})
+        budget_id: Final = string_value(budget["budget_id"])
+        scenario.cleanups.callback(gateway.post, "/budget/delete", {"id": budget_id})
+        updated: Final = gateway.post(
+            "/budget/update", {"budget_id": budget_id, "max_budget": 15, "rpm_limit": 30}
+        )
+        assert (updated["budget_id"], updated["max_budget"], updated["rpm_limit"]) == (budget_id, 15, 30)
+        assert read_rows(
+            'SELECT max_budget, rpm_limit FROM "LiteLLM_BudgetTable" WHERE budget_id=%s', (budget_id,)
+        ) == [{"max_budget": 15.0, "rpm_limit": 30}]
+
+
 def _tagged_request(
     gateway: Gateway,
     model: str,
@@ -530,8 +544,6 @@ def test_tag_delete_evicts_blocked_limit(
 
 
 def test_tag_info_returns_404_for_deleted_tag(gateway: Gateway) -> None:
-    pytest.skip("BUG: POST /tag/info for a deleted tag returns 500 with detail '404: Tags not found' instead of 404")
-
     tag: Final = f"tag-info-deleted-{uuid.uuid4().hex}"
     with gateway.scenario() as scenario:
 
@@ -549,8 +561,6 @@ def test_tag_info_returns_404_for_deleted_tag(gateway: Gateway) -> None:
 
 
 def test_tag_partial_update_keeps_description_and_models(gateway: Gateway) -> None:
-    pytest.skip("BUG: /tag/update without description/models wipes the stored description and models")
-
     tag: Final = f"tag-partial-update-{uuid.uuid4().hex}"
     with gateway.scenario() as scenario:
         model: Final = scenario.model()

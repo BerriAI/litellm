@@ -1,11 +1,11 @@
-"""Image-level regression net for arbitrary-uid boot of the UI image.
+"""Image-level regression net for arbitrary-uid boot of the `ui` component.
 
 OpenShift ``restricted-v2`` ignores the image ``USER`` and assigns an
-arbitrary uid in GID 0. The stock nginx base expects to start as root, so
+arbitrary uid in GID 0. A stock nginx install expects to start as root, so
 its cache (``/var/cache/nginx``) and pid (``/run``) paths are root-owned
 755 and the master process dies at startup with
 ``mkdir() "/var/cache/nginx/client_temp" failed (13: Permission denied)``.
-The fix anchors everything nginx writes under ``/tmp`` in ``ui/nginx.conf``.
+The fix anchors everything nginx writes under ``/tmp`` in ``litellm/ui/nginx.conf``.
 
 Booting the image the way that deployment does, with a read-only root
 filesystem and ``/tmp`` as the only writable mount, is what catches the
@@ -23,6 +23,7 @@ import subprocess
 import time
 import uuid
 from collections.abc import Iterator
+from typing import Final
 
 import pytest
 
@@ -63,7 +64,7 @@ def ui_container() -> Iterator[tuple[str, str]]:
             "run", "-d", "--name", container, "--network", network,
             "--user", ARBITRARY_UID,
             "--read-only", "--tmpfs", "/tmp",
-            IMAGE,
+            IMAGE, "ui",
         )
         yield network, container
     finally:
@@ -96,15 +97,7 @@ def _probe(network: str, container: str, path: str) -> "subprocess.CompletedProc
     )
 
 
-def test_ui_serves_as_arbitrary_uid_read_only(ui_container: tuple[str, str]) -> None:
-    """nginx boots and serves as an arbitrary uid with a read-only root fs.
-
-    On the pre-fix config nginx exits during startup with
-    ``mkdir() "/var/cache/nginx/client_temp" failed (13: Permission denied)``
-    and the running-check below fails; it never reaches the probes.
-    """
-    network, container = ui_container
-
+def _wait_for_healthz(network: str, container: str) -> None:
     deadline = time.time() + STARTUP_TIMEOUT_SECONDS
     healthz = None
     while time.time() < deadline:
@@ -124,9 +117,56 @@ def test_ui_serves_as_arbitrary_uid_read_only(ui_container: tuple[str, str]) -> 
         f"{ARBITRARY_UID}.\n{_container_logs(container)}"
     )
 
+
+def test_ui_serves_as_arbitrary_uid_read_only(ui_container: tuple[str, str]) -> None:
+    """nginx boots and serves as an arbitrary uid with a read-only root fs.
+
+    On the pre-fix config nginx exits during startup with
+    ``mkdir() "/var/cache/nginx/client_temp" failed (13: Permission denied)``
+    and the running-check below fails; it never reaches the probes.
+    """
+    network, container = ui_container
+    _wait_for_healthz(network, container)
+
     for path in ("/", "/ui", "/ui/login"):
         page = _probe(network, container, path)
         assert page.stdout.strip() == "200", (
             f"GET {path} returned {page.stdout.strip()!r} as uid {ARBITRARY_UID}.\n"
             f"{_container_logs(container)}"
         )
+
+    for payload in ("/__next._tree.txt", "/login/index.txt", "/login/__next._tree.txt", "/projects/__next._full.txt"):
+        exported: Final = _docker("exec", container, "cat", f"/var/lib/litellm/ui{payload}").stdout
+        assert exported, f"empty exported payload at {payload}"
+        for prefix in ("", "/ui"):
+            response: Final = _docker(
+                "run", "--rm", "--network", network, CURL_IMAGE,
+                "--silent", "--show-error", "--max-time", "10",
+                "--write-out", "\n%{http_code} %{content_type}",
+                f"http://{container}:{UI_PORT}{prefix}{payload}?_rsc=regression",
+            )
+            assert response.stdout == f"{exported}\n200 text/plain", (
+                f"GET {prefix}{payload} did not serve the exported RSC payload.\n{response.stdout}"
+            )
+
+    for path in ("/ui/login/__next.missing.txt", "/ui/missing.txt", "/missing.txt"):
+        missing: Final = _probe(network, container, path)
+        assert missing.stdout.strip() == "404", f"GET {path} must not fall back to HTML, got {missing.stdout!r}"
+
+
+def test_ui_responses_do_not_disclose_nginx_version(ui_container: tuple[str, str]) -> None:
+    network, container = ui_container
+    _wait_for_healthz(network, container)
+
+    version_output: Final = _docker("exec", container, "nginx", "-v")
+    nginx_version: Final = (version_output.stdout + version_output.stderr).strip().rsplit("/", 1)[-1]
+    assert nginx_version[:1].isdigit(), f"could not read the nginx version from {version_output!r}"
+
+    for path in ("/ui/login", "/ui/missing.txt", "/not-a-ui-route"):
+        response = _docker(
+            "run", "--rm", "--network", network, CURL_IMAGE,
+            "--silent", "--show-error", "--max-time", "10", "--include",
+            f"http://{container}:{UI_PORT}{path}",
+        ).stdout
+        assert "server: nginx" in response.lower(), f"GET {path} was not answered by nginx.\n{response[:500]}"
+        assert nginx_version not in response, f"GET {path} discloses nginx {nginx_version}.\n{response[:500]}"

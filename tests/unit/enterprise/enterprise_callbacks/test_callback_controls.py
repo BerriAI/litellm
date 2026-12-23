@@ -1,5 +1,5 @@
 import unittest.mock as mock
-from typing import cast
+from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,6 +14,7 @@ from litellm.integrations.langfuse.langfuse_prompt_management import (
     LangfusePromptManagement,
 )
 from litellm.integrations.s3_v2 import S3Logger
+from litellm.integrations.sqs import SQSLogger
 from litellm.types.utils import StandardCallbackDynamicParams
 
 
@@ -102,6 +103,24 @@ class TestEnterpriseCallbackControls:
                 s3_logger, litellm_params, standard_callback_dynamic_params
             )
             assert result is True
+
+    @pytest.mark.parametrize(
+        ("callback", "disabled", "expected"),
+        [
+            pytest.param(S3Logger.__new__(S3Logger), ["s3"], True, id="ui-s3-stops-the-s3_v2-logger"),
+            pytest.param("s3_v2", ["s3"], True, id="ui-s3-stops-s3_v2-by-name"),
+            pytest.param(DataDogLogger.__new__(DataDogLogger), ["s3"], False, id="ui-s3-leaves-other-loggers"),
+            pytest.param("s3", ["s3_v2"], False, id="s3_v2-leaves-the-legacy-s3-logger"),
+        ],
+    )
+    def test_s3_in_disabled_callbacks_matches_only_the_s3_v2_logger(
+        self, mock_premium_user: None, callback: object, disabled: list[str], expected: bool
+    ) -> None:
+        result: Final = EnterpriseCallbackControls.is_callback_disabled_dynamically(
+            callback, {}, StandardCallbackDynamicParams(litellm_disabled_callbacks=disabled)
+        )
+
+        assert result is expected
 
     def test_callback_disabled_datadog_string(
         self, mock_premium_user, mock_request_headers
@@ -196,6 +215,29 @@ class TestEnterpriseCallbackControls:
             "langfuse", litellm_params, standard_callback_dynamic_params
         )
         assert result is False
+
+    def test_no_disable_request_logs_nothing(self, caplog: pytest.LogCaptureFixture) -> None:
+        litellm_params: Final = {"proxy_server_request": {"url": "test", "headers": {"user-agent": "codex"}}}
+
+        with caplog.at_level("DEBUG", logger="LiteLLM"):
+            result: Final = EnterpriseCallbackControls.is_callback_disabled_dynamically(
+                DataDogLogger.__new__(DataDogLogger), litellm_params, StandardCallbackDynamicParams()
+            )
+
+        assert result is False
+        assert caplog.records == []
+
+    def test_header_adds_to_the_key_list_and_cannot_re_enable_what_the_key_disabled(self, mock_premium_user) -> None:
+        litellm_params: Final = {"proxy_server_request": {"headers": {X_LITELLM_DISABLE_CALLBACKS: "none, Datadog"}}}
+        key_disabled: Final = StandardCallbackDynamicParams(litellm_disabled_callbacks=["langfuse"])
+
+        disabled: Final = tuple(
+            name
+            for name in ("langfuse", "datadog", "s3_v2")
+            if EnterpriseCallbackControls.is_callback_disabled_dynamically(name, litellm_params, key_disabled)
+        )
+
+        assert disabled == ("langfuse", "datadog")
 
     def test_callback_not_disabled_when_header_none(
         self, mock_premium_user, mock_request_headers
@@ -360,6 +402,23 @@ class TestEnterpriseCallbackControls:
             )
             is False
         )
+
+    @pytest.mark.parametrize(
+        ("callback", "expected"),
+        [
+            pytest.param(SQSLogger.__new__(SQSLogger), True, id="ui-sqs-stops-the-aws_sqs-logger"),
+            pytest.param("aws_sqs", True, id="ui-sqs-stops-aws_sqs-by-name"),
+            pytest.param(DataDogLogger.__new__(DataDogLogger), False, id="ui-sqs-leaves-other-loggers"),
+        ],
+    )
+    def test_sqs_in_disabled_callbacks_matches_only_the_aws_sqs_logger(
+        self, mock_premium_user: None, callback: object, expected: bool
+    ) -> None:
+        result: Final = EnterpriseCallbackControls.is_callback_disabled_dynamically(
+            callback, {}, StandardCallbackDynamicParams(litellm_disabled_callbacks=["sqs"])
+        )
+
+        assert result is expected
 
     def test_admin_can_disable_dynamic_callback_disabling(self, mock_request_headers):
         """

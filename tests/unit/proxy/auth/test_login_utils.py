@@ -5,17 +5,21 @@ This module tests the refactored login logic that was moved from proxy_server.py
 to login_utils.py for better reusability.
 """
 
+import asyncio
 import hashlib
 import os
 from collections.abc import Mapping
 from contextlib import ExitStack
-from typing import TYPE_CHECKING, Final
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 import respx
+
+import litellm
 
 if TYPE_CHECKING:
     from litellm.proxy.auth.login_throttle import LoginThrottle
@@ -49,6 +53,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.login_utils import (
     LoginResult,
     authenticate_user,
+    create_ui_token_object,
     get_ui_credentials,
     is_env_credential_login_enabled,
     screen_login_password_for_breach,
@@ -448,26 +453,6 @@ async def test_authenticate_user_admin_login_with_non_ascii_characters():
                     assert result.user_role == LitellmUserRoles.PROXY_ADMIN
 
 
-def test_authenticate_user_non_ascii_direct_comparison():
-    """Test that non-ASCII characters can be compared directly (unit test for fix)"""
-    import secrets
-
-    # This test verifies the fix handles non-ASCII by encoding to bytes
-    username = "admin£test"
-    password = "pass£word"
-
-    # This would fail without encoding:
-    # secrets.compare_digest(username, username)  # TypeError!
-
-    # But works with the fix:
-    result = secrets.compare_digest(username.encode("utf-8"), username.encode("utf-8"))
-    assert result is True
-
-    # And correctly returns False for different passwords
-    result = secrets.compare_digest(password.encode("utf-8"), "different£pass".encode("utf-8"))
-    assert result is False
-
-
 @pytest.mark.asyncio
 async def test_authenticate_user_multiple_logins_generate_unique_tokens():
     """Test that multiple logins for the same user each generate unique tokens.
@@ -638,10 +623,10 @@ class TestEncodeUiSessionJwt:
         this helper must now be accepted."""
         from unittest.mock import MagicMock
 
-        from litellm.proxy._experimental.mcp_server.byok_oauth_endpoints import (
+        from litellm.proxy.auth.login_utils import encode_ui_session_jwt
+        from litellm.proxy.mcp_server.byok_oauth_endpoints import (
             user_id_from_session_cookie,
         )
-        from litellm.proxy.auth.login_utils import encode_ui_session_jwt
 
         token_object = {"user_id": "cornell-user", "key": "sk-abc", "login_method": "sso"}
         with patch("litellm.proxy.auth.login_utils.LITELLM_UI_SESSION_DURATION", "24h"):
@@ -676,6 +661,12 @@ def _throttle(
         blocks=blocks,
         redis_cache=redis_cache,
     )
+
+
+def _set_throttle_clock(monkeypatch: pytest.MonkeyPatch, now: float) -> None:
+    from litellm.proxy.auth import login_throttle
+
+    monkeypatch.setattr(login_throttle, "time", SimpleNamespace(time=lambda: now))
 
 
 def _stores():
@@ -756,12 +747,14 @@ async def test_too_many_failures_for_one_username_block_that_pair_and_carry_retr
 
     monkeypatch.setenv("UI_USERNAME", "admin")
     monkeypatch.setenv("UI_PASSWORD", "right")
+    _set_throttle_clock(monkeypatch, 1_000.0)
     throttle = _throttle(user_limit=2, block_seconds=77)
     keys = throttle._keys("admin")
 
     assert [await _fail(throttle) for _ in range(3)] == ["401", "401", "401"], "the limit itself is a plain 401"
     assert throttle._local_block_ttl(keys.pair_block) == 77
 
+    _set_throttle_clock(monkeypatch, 1_000.6)
     with pytest.raises(ProxyException) as blocked:
         await _guess(throttle)
     assert blocked.value.code == "429"
@@ -814,10 +807,12 @@ async def test_a_correct_password_is_refused_while_its_pair_is_blocked(monkeypat
     monkeypatch.setenv("UI_USERNAME", "admin")
     monkeypatch.setenv("UI_PASSWORD", "right")
     monkeypatch.setenv("DATABASE_URL", "postgresql://stub")
+    _set_throttle_clock(monkeypatch, 1_000.0)
     throttle = _throttle(user_limit=1, block_seconds=90)
 
     assert [await _fail(throttle, username="user@corp.com") for _ in range(3)] == ["401", "401", "429"]
 
+    _set_throttle_clock(monkeypatch, 1_000.6)
     with pytest.raises(ProxyException) as refused:
         await _db_login(throttle, "user@corp.com", "right", correct=True)
     assert refused.value.code == "429"
@@ -1328,12 +1323,14 @@ async def test_a_source_block_outranks_a_pair_block_in_the_retry_after(monkeypat
 
     monkeypatch.setenv("UI_USERNAME", "admin")
     monkeypatch.setenv("UI_PASSWORD", "right")
+    _set_throttle_clock(monkeypatch, 1_000.0)
     throttle = _throttle(user_limit=1, source_limit=3, block_seconds=120, client_ip="203.0.113.45")
     assert [await _fail(throttle) for _ in range(2)] == ["401", "401"], "the admin pair is now blocked"
     throttle.blocks.set_cache(throttle._keys("admin").pair_block, 1, ttl=30)
     assert [await _fail(throttle, username=f"spray-{i}@corp.com") for i in range(3)] == ["401"] * 3
     assert throttle._local_block_ttl(throttle._keys("admin").source_block) == 120, "the source is now blocked too"
 
+    _set_throttle_clock(monkeypatch, 1_000.6)
     for name in ("admin", "spray-0@corp.com", "never-seen@corp.com"):
         with pytest.raises(ProxyException) as refused:
             await _guess(throttle, username=name)
@@ -1457,6 +1454,7 @@ async def test_a_redis_outage_falls_back_to_this_workers_own_counter(monkeypatch
 
     monkeypatch.setenv("UI_USERNAME", "admin")
     monkeypatch.setenv("UI_PASSWORD", "right")
+    _set_throttle_clock(monkeypatch, 1_000.0)
     throttle = _throttle(user_limit=2, block_seconds=300, redis_cache=_DownRedis())
 
     records: list[logging.LogRecord] = []
@@ -1465,6 +1463,7 @@ async def test_a_redis_outage_falls_back_to_this_workers_own_counter(monkeypatch
     verbose_proxy_logger.addHandler(handler)
     try:
         assert [await _fail(throttle) for _ in range(3)] == ["401"] * 3
+        _set_throttle_clock(monkeypatch, 1_000.6)
         with pytest.raises(ProxyException) as blocked:
             await _guess(throttle)
     finally:
@@ -1494,13 +1493,16 @@ async def test_a_failed_redis_delete_still_clears_this_workers_counter(monkeypat
 @pytest.mark.asyncio
 async def test_counters_do_not_share_the_key_authentication_cache(monkeypatch):
     """Regression: throttle entries must not evict cached credentials from user_api_key_cache."""
-    from litellm.constants import LOGIN_THROTTLE_CACHE_KEY_PREFIX
     from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import UserAPIKeyAuth, hash_token
     from litellm.proxy.auth.login_throttle import LoginThrottle
+    from litellm.redis.stores.auth_cache import AuthObject
 
     monkeypatch.setenv("UI_USERNAME", "admin")
     monkeypatch.setenv("UI_PASSWORD", "right")
-    auth_cache_keys_before = set(ps.user_api_key_cache.in_memory_cache.cache_dict)
+    credential: Final = AuthObject.virtual_key(hash_token("sk-throttle-regression"))
+    ps.user_api_key_cache.set_cache(credential, UserAPIKeyAuth(user_id="kept"), model_type=UserAPIKeyAuth)
+    auth_cache_sizes_before: Final = ps.user_api_key_cache.store.len_local()
 
     request = MagicMock()
     request.headers = {}
@@ -1511,8 +1513,9 @@ async def test_counters_do_not_share_the_key_authentication_cache(monkeypatch):
     for i in range(25):
         assert await _fail(throttle, username=f"made-up-{i}@example.com") == "401"
 
-    added = set(ps.user_api_key_cache.in_memory_cache.cache_dict) - auth_cache_keys_before
-    assert not [k for k in added if str(k).startswith(LOGIN_THROTTLE_CACHE_KEY_PREFIX)]
+    assert ps.user_api_key_cache.store.len_local() == auth_cache_sizes_before
+    cached: Final = ps.user_api_key_cache.get_local(credential)
+    assert isinstance(cached, dict) and cached["user_id"] == "kept"
 
 
 def test_settings_that_arrive_as_environment_strings_are_honored():
@@ -1727,6 +1730,12 @@ def _patch_sso_configured(stack: ExitStack, *, configured: bool) -> None:
             "litellm.proxy.auth.login_utils.is_sso_provider_fully_configured", return_value=configured
         )
     )
+    stack.enter_context(
+        patch(  # test-quality-ok: no HTTP boundary here; async counterpart of is_sso_provider_fully_configured
+            "litellm.proxy.auth.login_utils.async_is_sso_provider_fully_configured",
+            new=AsyncMock(return_value=configured),
+        )
+    )
 
 
 def _patch_successful_admin_login_deps(stack: ExitStack) -> None:
@@ -1762,6 +1771,60 @@ class TestDisablePasswordLoginWhenSSOEnabled:
     admin fallback) once SSO is configured, so SSO becomes the only way to
     reach the Admin UI. It must not affect logins when SSO is unconfigured,
     so admins can never lock themselves out with no SSO to fall back to."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("managed_secret", "rejected_status"), [("configured", "403"), (None, "401")])
+    async def test_login_throttle_limits_microsoft_secret_reads(
+        self, monkeypatch: pytest.MonkeyPatch, managed_secret: str | None, rejected_status: str
+    ) -> None:
+        import litellm
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+        reads: Final[list[str]] = []  # mutable-ok: records each call across all sign-in attempts
+
+        class RecordingSecretManager(CustomSecretManager):
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | httpx.Timeout | None = None,
+            ) -> str | None:
+                raise AssertionError("Sign-in must use the async secret manager")
+
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | httpx.Timeout | None = None,
+            ) -> str | None:
+                reads.append(secret_name)
+                return managed_secret
+
+        monkeypatch.setattr(litellm, "secret_manager_client", RecordingSecretManager())
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(
+            litellm,
+            "_key_management_settings",
+            KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+        )
+        _set_throttle_clock(monkeypatch, now=100)
+        throttle: Final = _throttle(source_limit=1, user_limit=10)
+
+        with patch.dict(os.environ, {"MICROSOFT_CLIENT_ID": "ms-client", "MICROSOFT_TENANT": "ms-tenant"}, clear=True):
+            for username, expected_status in (("first", rejected_status), ("second", rejected_status), ("third", "429")):
+                with pytest.raises(ProxyException) as rejected:
+                    await authenticate_user(
+                        username=username,
+                        password="wrong",
+                        master_key=MASTER_KEY,
+                        prisma_client=None,
+                        throttle=throttle,
+                        general_settings={"disable_password_login_when_sso_enabled": True},
+                    )
+                assert rejected.value.code == expected_status
+
+        assert reads == ["MICROSOFT_CLIENT_SECRET"] * 2
 
     @pytest.mark.asyncio
     async def test_rejects_correct_admin_credentials_when_sso_configured(self):
@@ -2350,3 +2413,191 @@ class TestScreenLoginPasswordForBreach:
             )
             is True
         )
+
+
+_PBKDF2_PASSWORD: Final = "Seed-Lamp-4-River"
+_PBKDF2_ROW: Final = "pbkdf2:AAECAwQFBgcICQoLDA0OD+uxhNqRo/3ZFLEaKARqFBT+N3Kqek/SGM/5AvocSN0T"
+_SCRYPT_ROW: Final = "scrypt:AAECAwQFBgcICQoLDA0OD7hIwlM/k8ytnffjFDt6AuO+BvqtmZvDkWXJP+A3bf0N"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored, schemes_written",
+    [
+        (_SCRYPT_ROW, []),
+        (_PBKDF2_ROW, []),
+        (hashlib.sha256(_PBKDF2_PASSWORD.encode()).hexdigest(), ["scrypt"]),
+    ],
+    ids=["scrypt", "pbkdf2", "sha256"],
+)
+async def test_login_rehash_rewrites_only_a_legacy_row(stored: str, schemes_written: list[str]) -> None:
+    from litellm.proxy.auth.login_utils import _rehash_password_if_needed
+
+    prisma: Final = MagicMock()
+    prisma.db.litellm_usertable.update = AsyncMock()
+    with patch(  # test-quality-ok: the rehash reads proxy_server's prisma_client global; no injection seam
+        "litellm.proxy.proxy_server.prisma_client", prisma
+    ):
+        await _rehash_password_if_needed("u-1", _PBKDF2_PASSWORD, stored)
+
+    updates: Final = prisma.db.litellm_usertable.update.await_args_list
+    assert [update.kwargs["data"]["password"].split(":")[0] for update in updates] == schemes_written
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fips_mode")
+async def test_fips_login_runs_one_pbkdf2_off_the_event_loop_and_writes_no_row(
+    monkeypatch: pytest.MonkeyPatch, pbkdf2_on_event_loop: list[bool]
+) -> None:
+    from litellm.proxy.auth.login_utils import authenticate_user
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://stub")
+    repository: Final = _known_user("user@corp.com")
+    repository.return_value.table.find_first.return_value.password = _PBKDF2_ROW
+    repository.return_value.table.update = AsyncMock()
+    with (
+        patch(  # test-quality-ok: the user lookup and rehash write are the database boundary
+            "litellm.proxy.auth.login_utils.UserRepository", repository
+        ),
+        patch(  # test-quality-ok: the rehash reads proxy_server's prisma_client global; no injection seam
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(  # test-quality-ok: success mints a UI key; faked so no DB is needed
+            "litellm.proxy.auth.login_utils.generate_key_helper_fn", new=AsyncMock(return_value={"token": "sk-ui"})
+        ),
+    ):
+        result: Final = await authenticate_user(
+            username="user@corp.com",
+            password=_PBKDF2_PASSWORD,
+            master_key="sk-master",
+            prisma_client=MagicMock(),
+            throttle=_unlimited_throttle(),
+            general_settings=_POLICY_NO_BREACH_CHECK,
+        )
+
+    assert result.key == "sk-ui"
+    assert pbkdf2_on_event_loop == [False]
+    repository.return_value.table.update.assert_not_awaited()
+
+
+async def _login_whose_user_gets_blocked_during_the_row_lookup(monkeypatch: pytest.MonkeyPatch, row: str):
+    from litellm.proxy.auth.login_utils import authenticate_user
+
+    throttle: Final = _throttle(user_limit=1)
+    repository: Final = _known_user()
+    user: Final = repository.return_value.table.find_first.return_value
+    user.password = row
+
+    async def block_the_user_then_return_the_row(**_: object) -> MagicMock:
+        await throttle.record_failure("known@example.com")
+        await throttle.record_failure("known@example.com")
+        return user
+
+    repository.return_value.table.find_first = AsyncMock(side_effect=block_the_user_then_return_the_row)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://stub")
+    with (
+        patch(  # test-quality-ok: the user lookup is the database boundary
+            "litellm.proxy.auth.login_utils.UserRepository", repository
+        ),
+        patch(  # test-quality-ok: the rehash reads proxy_server's prisma_client global; no injection seam
+            "litellm.proxy.proxy_server.prisma_client", MagicMock()
+        ),
+        patch(  # test-quality-ok: success mints a UI key; faked so no DB is needed
+            "litellm.proxy.auth.login_utils.generate_key_helper_fn", new=AsyncMock(return_value={"token": "sk-ui"})
+        ),
+    ):
+        return await authenticate_user(
+            username="known@example.com",
+            password=_PBKDF2_PASSWORD,
+            master_key="sk-master",
+            prisma_client=MagicMock(),
+            throttle=throttle,
+            general_settings=_POLICY_NO_BREACH_CHECK,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fips_mode")
+async def test_fips_login_hides_the_right_password_when_its_user_got_blocked_while_it_waited(
+    monkeypatch: pytest.MonkeyPatch, pbkdf2_on_event_loop: list[bool]
+) -> None:
+    from litellm.proxy._types import ProxyException
+
+    with pytest.raises(ProxyException) as blocked:
+        await _login_whose_user_gets_blocked_during_the_row_lookup(monkeypatch, _PBKDF2_ROW)
+
+    assert blocked.value.code == "429"
+    assert pbkdf2_on_event_loop == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fips_mode")
+async def test_fips_burst_of_wrong_passwords_stops_deriving_once_its_user_is_blocked(
+    monkeypatch: pytest.MonkeyPatch, pbkdf2_on_event_loop: list[bool]
+) -> None:
+    from litellm.proxy.auth.login_utils import authenticate_user
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://stub")
+    repository: Final = _known_user()
+    repository.return_value.table.find_first.return_value.password = _PBKDF2_ROW
+    throttle: Final = _throttle(user_limit=1)
+    with patch(  # test-quality-ok: the user lookup is the database boundary
+        "litellm.proxy.auth.login_utils.UserRepository", repository
+    ):
+        refusals: Final = await asyncio.gather(
+            *(
+                authenticate_user(
+                    username="known@example.com",
+                    password="Wrong-Lamp-4-River",
+                    master_key="sk-master",
+                    prisma_client=MagicMock(),
+                    throttle=throttle,
+                    general_settings=_POLICY_NO_BREACH_CHECK,
+                )
+                for _ in range(6)
+            ),
+            return_exceptions=True,
+        )
+
+    assert [refusal.code for refusal in refusals] == ["401", "401", "429", "429", "429", "429"]
+    assert pbkdf2_on_event_loop == [False, False]
+
+
+@pytest.mark.asyncio
+async def test_standard_login_past_the_throttle_keeps_its_answer_when_its_user_gets_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result: Final = await _login_whose_user_gets_blocked_during_the_row_lookup(monkeypatch, _SCRYPT_ROW)
+
+    assert result.key == "sk-ui"
+
+
+@pytest.mark.parametrize(
+    ("user_role", "forced_to_custom_key"),
+    [
+        (LitellmUserRoles.PROXY_ADMIN.value, False),
+        (LitellmUserRoles.PROXY_ADMIN, False),
+        (LitellmUserRoles.INTERNAL_USER.value, True),
+        (LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value, True),
+    ],
+)
+def test_ui_session_disables_personal_keys_only_for_roles_outside_the_allowlist(
+    monkeypatch: pytest.MonkeyPatch, user_role: str, forced_to_custom_key: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm, "key_generation_settings", {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}}
+    )
+
+    session: Final = create_ui_token_object(
+        login_result=LoginResult(
+            user_id="user-1",
+            key="ui-session-key",
+            user_email="user@example.com",
+            user_role=user_role,
+            login_method="username_password",
+        ),
+        general_settings={},
+        premium_user=False,
+    )
+
+    assert session["disabled_non_admin_personal_key_creation"] is forced_to_custom_key, session

@@ -9,9 +9,10 @@ import posixpath
 import zipfile
 from collections.abc import Mapping
 from io import BytesIO
-from typing import Any, Final
+from typing import Final
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.skills import LiteLLM_SkillsTable
 
 
@@ -128,7 +129,7 @@ class SkillPromptInjectionHandler:
 
     def inject_skill_content_to_messages(
         self, data: dict, skill_contents: list[str], use_anthropic_format: bool = False
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Inject skill content into the system prompt.
 
@@ -155,7 +156,9 @@ class SkillPromptInjectionHandler:
         if use_anthropic_format:
             # Anthropic messages API: use top-level 'system' parameter
             current_system: Final = data.get("system", "")
-            if current_system:
+            if isinstance(current_system, list) and current_system:
+                return {**data, "system": [*current_system, {"type": "text", "text": skill_section.strip()}]}
+            if current_system and not isinstance(current_system, list):
                 data["system"] = current_system + skill_section
             else:
                 data["system"] = skill_section.strip()
@@ -198,7 +201,7 @@ class SkillPromptInjectionHandler:
             OpenAI-style tool definition
         """
         # Format module list for description
-        module_examples: Final = []
+        module_examples: Final[list[str]] = []
         for mod in skill_modules[:5]:  # Limit to 5 examples
             if mod.endswith(".py"):
                 # Convert path to import: "core/gif_builder.py" -> "from core.gif_builder import ..."
@@ -251,26 +254,29 @@ class SkillPromptInjectionHandler:
         if len(description) > max_desc_length:
             description = description[: max_desc_length - 3] + "..."
 
-        tool: Final[dict[str, Any]] = {
+        params: Final = (
+            as_str_mapping(skill.metadata.get("parameters"))
+            if skill.metadata and isinstance(skill.metadata, dict)
+            else None
+        )
+        parameters: Final[Mapping[str, object]] = (
+            params
+            if params and isinstance(params, dict)
+            else {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            }
+        )
+
+        return {
             "type": "function",
             "function": {
                 "name": func_name,
                 "description": description,
-                "parameters": {
-                    "type": "object",
-                    "properties": {},
-                    "required": [],
-                },
+                "parameters": parameters,
             },
         }
-
-        # If skill has metadata with parameter definitions, use them
-        if skill.metadata and isinstance(skill.metadata, dict):
-            params: Final = skill.metadata.get("parameters")
-            if params and isinstance(params, dict):
-                tool["function"]["parameters"] = params
-
-        return tool
 
     def convert_skill_to_anthropic_tool(self, skill: LiteLLM_SkillsTable) -> Mapping[str, object]:
         """

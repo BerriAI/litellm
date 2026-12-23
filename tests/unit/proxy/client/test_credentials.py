@@ -1,8 +1,6 @@
-
 import time
 import pytest
 import requests
-
 
 
 import responses
@@ -153,6 +151,25 @@ def test_update_display_name_targets_the_whole_credential_name(client, base_url,
     request = client.update_display_name(credential_name, "Label", return_request=True)
 
     assert request.prepare().url == f"{base_url}/credentials/{path}"
+
+
+@pytest.mark.parametrize(
+    ("credential_name", "path"),
+    [
+        ("dev?eu", "dev%3Feu"),
+        ("prod#2", "prod%232"),
+        ("team-a/openai", "team-a/openai"),
+        ("50% off?x", "50%25%20off%3Fx"),
+        ("dev%3Feu", "dev%3Feu"),
+        ("a%41b%zz", "a%2541b%25zz"),
+    ],
+)
+def test_get_and_delete_target_the_whole_credential_name(client, base_url, credential_name, path):
+    delete_request = client.delete(credential_name, return_request=True)
+    get_request = client.get(credential_name, return_request=True)
+
+    assert delete_request.prepare().url == f"{base_url}/credentials/{path}"
+    assert get_request.prepare().url == f"{base_url}/credentials/by_name/{path}"
 
 
 @responses.activate
@@ -316,3 +333,25 @@ def test_list_gives_up_at_the_timeout_instead_of_hanging(hanging_server):
         client.list()
 
     assert time.monotonic() - started < 10
+
+
+@responses.activate
+def test_update_display_name_returns_the_updated_credential(client):
+    updated = {"credential_name": "azure1", "credential_info": {"display_name": "Azure EU"}}
+    responses.add(
+        responses.PATCH,
+        f"{client._base_url}/credentials/azure1",
+        json=updated,
+        status=200,
+        match=[responses.matchers.json_params_matcher({"display_name": "Azure EU", "credential_info": {}})],
+    )
+
+    assert client.update_display_name("azure1", "Azure EU") == updated
+
+
+@responses.activate
+def test_update_display_name_unauthorized_error(client):
+    responses.add(responses.PATCH, f"{client._base_url}/credentials/azure1", status=401, json={"error": "Unauthorized"})
+
+    with pytest.raises(UnauthorizedError):
+        client.update_display_name("azure1", "Azure EU")

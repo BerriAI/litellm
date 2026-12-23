@@ -14,7 +14,6 @@ module eagerly from `team_endpoints` would put it in `sys.modules` without its
 router ever being included, which drops its routes from the OpenAPI schema.
 """
 
-import asyncio
 from collections.abc import Mapping, Sequence
 from typing import Final, Protocol
 
@@ -24,14 +23,13 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     _delete_cache_access_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     delete_cache_access_object,
 )
+from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions, evict_local, evict_shared
 from litellm.proxy.db.db_span import db_span
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.llms.base import LiteLLMBaseModel
 
-# hashtext collisions only cost two unrelated teams a little serialization, and the
-# lock is never taken by the access-group endpoints as a SELECT ... FOR UPDATE row lock,
-# so it cannot join their access-group-then-team lock order to form a cycle. team_endpoints
-# reuses this exact statement to serialize /team/member_add and /team/delete against each
-# other and against this mirror, rather than defining a second, divergent lock on the same key.
+# Team-side writers take this advisory lock before reconciling. Both assignment routes
+# lock team rows before group rows, in ID order within each set.
 TEAM_ADVISORY_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext($1)) IS NULL AS locked"
 
 # Every transaction that writes several user rows locks them through this first, so all of
@@ -40,20 +38,36 @@ USER_ROWS_LOCK_SQL: Final = (
     'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = ANY($1::text[]) ORDER BY user_id COLLATE "C" FOR UPDATE'
 )
 
+# USER_ROWS_LOCK_SQL can only lock rows that already exist. A member add also creates the rows
+# that are missing, so it takes these per-user-id advisory locks first, in key order: a second
+# add naming the same new user then waits here until the first has committed the row, and its
+# row lock sees it. The class id keeps these keys apart from the team advisory locks.
+USER_IDS_ADVISORY_LOCK_SQL: Final = (
+    "SELECT pg_advisory_xact_lock(1970496882, key) IS NULL AS locked"
+    " FROM (SELECT DISTINCT hashtext(user_id) AS key FROM unnest($1::text[]) AS user_id ORDER BY key) AS keys"
+)
+
 DETACH_TEAM_FROM_USERS_SQL: Final = (
     "UPDATE \"LiteLLM_UserTable\" SET teams = array_remove(teams, $1), updated_at = (NOW() AT TIME ZONE 'UTC')"
     " WHERE user_id = ANY($2::text[])"
 )
 
-_READ_TEAM_SQL: Final = 'SELECT access_group_ids FROM "LiteLLM_TeamTable" WHERE team_id = $1'
+_READ_TEAM_SQL: Final = 'SELECT access_group_ids FROM "LiteLLM_TeamTable" WHERE team_id = $1 FOR UPDATE'
 
 # The groups the team is on either side of the reconcile, so the cache step is driven by
 # desired state rather than by which rows this attempt happened to change. A retry after a
 # failed invalidation finds the same set even though its statements are already no-ops.
 _AFFECTED_SQL: Final = """
-SELECT access_group_id FROM "LiteLLM_AccessGroupTable"
+SELECT access_group_id, ($1 = ANY(COALESCE(assigned_team_ids, ARRAY[]::TEXT[]))) IS TRUE AS attached
+FROM "LiteLLM_AccessGroupTable"
 WHERE access_group_id = ANY($2::TEXT[])
    OR $1 = ANY(COALESCE(assigned_team_ids, ARRAY[]::TEXT[]))
+"""
+
+_LOCK_GROUPS_SQL: Final = """
+SELECT access_group_id FROM "LiteLLM_AccessGroupTable"
+WHERE access_group_id = ANY($1::TEXT[])
+ORDER BY access_group_id COLLATE "C" FOR UPDATE
 """
 
 _ATTACH_SQL: Final = """
@@ -68,13 +82,14 @@ _DETACH_SQL: Final = """
 UPDATE "LiteLLM_AccessGroupTable"
 SET assigned_team_ids = array_remove(assigned_team_ids, $1)
 WHERE $1 = ANY(COALESCE(assigned_team_ids, ARRAY[]::TEXT[]))
-  AND NOT (access_group_id = ANY($2::TEXT[]))
+  AND access_group_id = ANY($2::TEXT[])
 RETURNING access_group_id
 """
 
 
 class _AffectedGroup(LiteLLMBaseModel):
     access_group_id: str
+    attached: bool
 
 
 class _TeamGroups(LiteLLMBaseModel):
@@ -121,19 +136,15 @@ async def invalidate_access_group_cache(access_group_id: str) -> None:
 
 
 async def invalidate_access_group_caches(access_group_ids: Sequence[str]) -> None:
-    """
-    Drop every given access group from the caches, then raise if any drop failed.
+    """One pipelined broadcast, so a write touching many groups cannot pass the publisher's pending cap."""
+    from litellm.proxy.proxy_server import user_api_key_cache
 
-    Every entry is attempted even when one raises, so a single unreachable cache cannot
-    leave the rest of the reconciled groups serving a grant the admin revoked.
-    """
-    outcomes: Final = await asyncio.gather(
-        *(invalidate_access_group_cache(access_group_id) for access_group_id in access_group_ids),
-        return_exceptions=True,
-    )
-    for outcome in outcomes:
-        if isinstance(outcome, BaseException):
-            raise outcome
+    cache_keys: Final = tuple(AuthObject.access_group(access_group_id).key for access_group_id in access_group_ids)
+    if not cache_keys:
+        return
+    evict_local(cache_keys=cache_keys, user_api_key_cache=user_api_key_cache)
+    await evict_shared(cache_keys=cache_keys, cache=user_api_key_cache)
+    await broadcast_evictions(cache_keys=cache_keys)
 
 
 async def reconcile_team_access_group_membership(tx: AccessGroupSyncTx, team_id: str) -> tuple[str, ...]:
@@ -160,8 +171,15 @@ async def reconcile_team_access_group_membership(tx: AccessGroupSyncTx, team_id:
     team_rows: Final = _TeamRows.validate_python(await tx.query_raw(_READ_TEAM_SQL, team_id))
     desired: Final = (team_rows[0].access_group_ids or ()) if team_rows else ()
     affected: Final = _AffectedGroups.validate_python(await tx.query_raw(_AFFECTED_SQL, team_id, desired))
-    await tx.query_raw(_ATTACH_SQL, team_id, desired)
-    await tx.query_raw(_DETACH_SQL, team_id, desired)
+    wanted: Final = frozenset(desired)
+    additions: Final = tuple(group.access_group_id for group in affected if not group.attached)
+    removals: Final = tuple(group.access_group_id for group in affected if group.access_group_id not in wanted)
+    if additions or removals:
+        await tx.query_raw(_LOCK_GROUPS_SQL, (*additions, *removals))
+    if additions:
+        await tx.query_raw(_ATTACH_SQL, team_id, additions)
+    if removals:
+        await tx.query_raw(_DETACH_SQL, team_id, removals)
     return tuple(group.access_group_id for group in affected)
 
 

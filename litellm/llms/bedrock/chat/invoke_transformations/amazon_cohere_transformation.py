@@ -37,9 +37,10 @@ class AmazonCohereConfig(AmazonInvokeConfig, CohereChatConfig):
 
     @classmethod
     def get_config(cls):
+        class_attributes: Final[Mapping[str, object]] = types.MappingProxyType(cls.__dict__)
         return {
             k: v
-            for k, v in cls.__dict__.items()
+            for k, v in class_attributes.items()
             if not k.startswith("__")
             and not k.startswith("_abc")
             and not isinstance(
@@ -60,12 +61,12 @@ class AmazonCohereConfig(AmazonInvokeConfig, CohereChatConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
-        return CohereChatConfig.map_openai_params(
+    ) -> dict[str, object]:
+        return CohereChatConfig.map_params_cohere_v1_can_send(
             self,
             non_default_params=non_default_params,
             optional_params=optional_params,

@@ -1,4 +1,4 @@
-from typing import Final, Literal
+from typing import Final, Literal, Protocol
 
 from litellm.proxy._types import (
     KeyManagementRoutes,
@@ -22,6 +22,13 @@ BASELINE_TEAM_MEMBER_PERMISSIONS: Final = [
 
 DEFAULT_TEAM_MEMBER_PERMISSIONS: Final = BASELINE_TEAM_MEMBER_PERMISSIONS
 
+_KNOWN_KEY_MANAGEMENT_ROUTES: Final = frozenset(route.value for route in KeyManagementRoutes)
+
+
+class _TeamAssignedKey(Protocol):
+    @property
+    def team_id(self) -> str | None: ...
+
 
 class TeamMemberPermissionChecks:
     @staticmethod
@@ -37,10 +44,14 @@ class TeamMemberPermissionChecks:
           DEFAULT_TEAM_MEMBER_PERMISSIONS.
         """
         if team_table.team_member_permissions is not None and isinstance(team_table.team_member_permissions, list):
-            permissions: Final = {KeyManagementRoutes(permission) for permission in team_table.team_member_permissions}
-            # Always include baseline permissions
-            permissions.update(BASELINE_TEAM_MEMBER_PERMISSIONS)
-            return list(permissions)
+            return list(
+                frozenset(
+                    KeyManagementRoutes(permission)
+                    for permission in team_table.team_member_permissions
+                    if permission in _KNOWN_KEY_MANAGEMENT_ROUTES
+                )
+                | frozenset(BASELINE_TEAM_MEMBER_PERMISSIONS)
+            )
 
         return DEFAULT_TEAM_MEMBER_PERMISSIONS
 
@@ -180,6 +191,9 @@ class TeamMemberPermissionChecks:
 
         caller_team_role: Final = get_caller_team_role(team_table=team_table, user_api_key_dict=user_api_key_dict)
 
+        if not set(access_group_ids).issubset(team_table.access_group_ids or []):
+            raise HTTPException(status_code=403, detail="Access groups must be assigned to the key's team first")
+
         # Team admins always bypass (consistent with other member-permission checks).
         if caller_team_role == "admin":
             return
@@ -208,7 +222,7 @@ class TeamMemberPermissionChecks:
     @staticmethod
     async def user_belongs_to_keys_team(
         user_api_key_dict: UserAPIKeyAuth,
-        existing_key_row: LiteLLM_VerificationToken,
+        existing_key_row: _TeamAssignedKey,
     ) -> bool:
         """
         Returns True if the user belongs to the team that the key is assigned to

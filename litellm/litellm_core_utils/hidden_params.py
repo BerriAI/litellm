@@ -1,8 +1,11 @@
 from collections.abc import Iterator, Mapping, MutableMapping
+from functools import cache, lru_cache
+from types import MappingProxyType
 from typing import Final, Protocol, cast
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, TypeAdapter, create_model
 
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.types.llms.base import HiddenParams
 
 _HIDDEN_PARAMS_ATTR: Final = "_hidden_params"
@@ -52,11 +55,43 @@ class HiddenParamsModelView(MutableMapping[str, object]):
 def stored_attribute(obj: object, name: str) -> object:
     if not isinstance(obj, BaseModel):
         return getattr(obj, name, None)
-    values: Final[Mapping[str, object]] = vars(obj)
+    values: Final[Mapping[str, object]] = MappingProxyType[str, object](vars(obj))
     if name in values:
         return values[name]
     extras: Final[Mapping[str, object]] = obj.__pydantic_extra__ or {}
     return extras.get(name)
+
+
+@cache
+def _assigned_extras_join_fields_set() -> bool:
+    probe: Final = create_model("_ExtraAssignmentProbe", __config__=ConfigDict(extra="allow"))()
+    setattr(probe, "assigned", None)
+    return "assigned" in probe.model_fields_set
+
+
+@lru_cache(maxsize=1024)
+def _writes_plain_extra(model_class: type[BaseModel], name: str) -> bool:
+    config: Final = model_class.model_config
+    return (
+        model_class.__setattr__ is BaseModel.__setattr__
+        and config.get("extra") == "allow"
+        and not config.get("frozen")
+        and not config.get("validate_assignment")
+        and not name.startswith("_")
+        and name not in model_class.__pydantic_fields__
+        and name not in model_class.__class_vars__
+        and not hasattr(model_class, name)
+        and _assigned_extras_join_fields_set()
+    )
+
+
+def set_extra_attribute(model: BaseModel, name: str, value: object) -> None:
+    extras: Final = model.__pydantic_extra__
+    if extras is None or not _writes_plain_extra(type(model), name):
+        setattr(model, name, value)
+        return
+    extras[name] = value
+    model.__pydantic_fields_set__.add(name)
 
 
 def _get_hidden_params_storage(obj: object) -> object | None:
@@ -91,6 +126,36 @@ def _as_hidden_params_mapping(hidden_params: object | None) -> MutableMapping[st
 def get_hidden_params(obj: object) -> MutableMapping[str, object] | None:
     hidden_params: Final[object | None] = _get_hidden_params_storage(obj)
     return _as_hidden_params_mapping(hidden_params)
+
+
+_PROVIDER_HEADERS: Final = TypeAdapter(Mapping[str, object])
+_FIREWORKS_ROUTER_HEADER_PREFIX: Final = "llm_provider-x-firerouter-"
+
+
+def fireworks_provider_headers(obj: object) -> Mapping[str, object]:
+    """The FireRouter response headers a translated route keeps from the response it was translated from."""
+    headers: Final = (get_hidden_params(obj) or {}).get("additional_headers")
+    if not isinstance(headers, Mapping):
+        return {}
+    return {
+        name: value
+        for name, value in _PROVIDER_HEADERS.validate_python(headers).items()
+        if name.startswith(_FIREWORKS_ROUTER_HEADER_PREFIX)
+    }
+
+
+def fireworks_provider_headers_hidden_params(obj: object) -> Mapping[str, object]:
+    headers: Final = fireworks_provider_headers(obj)
+    return {"additional_headers": headers} if headers else {}
+
+
+class PricedAtStreamEnd:
+    """A translated stream whose cost and callback time are only known once it has been read."""
+
+
+def recorded_model_prefix(obj: object) -> str | None:
+    prefix: Final = (get_hidden_params(obj) or {}).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    return prefix if isinstance(prefix, str) else None
 
 
 def served_from_cache(obj: object) -> bool:

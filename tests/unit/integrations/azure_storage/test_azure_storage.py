@@ -1,23 +1,37 @@
 import asyncio
 import base64
+import gc
 import json
 import re
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
-from litellm.constants import _DEFAULT_TTL_FOR_HTTPX_CLIENTS
+import litellm
+from litellm.constants import _DEFAULT_TTL_FOR_HTTPX_CLIENTS, INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.integrations.azure_storage import azure_storage as azure_storage_module
 from litellm.integrations.azure_storage.azure_storage import (
     AzureBlobStorageLogger,
     _cached_credential_chain_token_provider,
     adls_safe_file_name,
 )
+from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    SETTLES_BACKGROUND_RESPONSE_KWARG,
+    BackgroundResponseSettlement,
+)
 from litellm.types.secret_managers.get_azure_ad_token_provider import AzureCredentialType
-from litellm.types.utils import StandardAuditLogPayload, StandardLoggingPayload
+from litellm.types.utils import (
+    BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN,
+    StandardAuditLogPayload,
+    StandardLoggingPayload,
+)
 
 
 @pytest.fixture
@@ -291,12 +305,21 @@ async def test_empty_string_service_principal_vars_still_use_the_credential_chai
 
 
 @pytest.mark.asyncio
-async def test_client_secret_auth_still_uses_the_storage_scoped_service_principal(mock_env_vars):
+async def test_storage_scoped_service_principal_yields_to_the_event_loop(mock_env_vars):
+    loop: Final = asyncio.get_running_loop()
+    loop_was_free: Final = threading.Event()
+
+    def provider() -> str:
+        loop.call_soon_threadsafe(loop_was_free.set)
+        if not loop_was_free.wait(timeout=5):
+            raise TimeoutError("service principal token refresh blocked the event loop")
+        return "client-secret-token"
+
     build_provider = MagicMock()
     with (
         patch(  # test-quality-ok: assert the storage scope passed to the shared token factory without making an external auth call
             "litellm.integrations.azure_storage.azure_storage.get_azure_ad_token_from_entra_id",
-            return_value=lambda: "client-secret-token",
+            return_value=provider,
         ) as mock_entra_id
     ):
         logger = AzureBlobStorageLogger(build_credential_chain_token_provider=build_provider)
@@ -648,3 +671,795 @@ async def test_audit_log_is_uploaded_to_a_dated_audit_logs_path_with_an_account_
     assert json.loads(uploaded) == audit_log
     assert file_client.append_data.await_args.kwargs == {"data": uploaded, "offset": 0, "length": len(uploaded)}
     file_client.flush_data.assert_awaited_once_with(position=len(uploaded), offset=0)
+
+
+BACKGROUND_RESPONSE_ID: Final = "resp_YWJjZA=="
+BACKGROUND_COST_POLL_KWARGS: Final = {
+    "call_type": "aget_responses",
+    "litellm_params": {
+        "metadata": {INTERNAL_CALL_ORIGIN_METADATA_KEY: BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN},
+    },
+}
+PASSTHROUGH_SETTLEMENT_KWARGS: Final = {
+    "call_type": "pass_through_endpoint",
+    "litellm_params": {"metadata": {}},
+    SETTLES_BACKGROUND_RESPONSE_KWARG: BackgroundResponseSettlement.SETTLES,
+}
+
+
+def _background_create_cost_and_other_events(
+    cost_kwargs: dict[str, object],
+) -> tuple[tuple[dict[str, object], StandardLoggingPayload], ...]:
+    create: Final = StandardLoggingPayload(
+        id=BACKGROUND_RESPONSE_ID,
+        call_type="aresponses",
+        messages=[{"role": "user", "content": "background create input"}],
+    )
+    cost: Final = StandardLoggingPayload(id=BACKGROUND_RESPONSE_ID, call_type="aget_responses", response_cost=0.42)
+    ordinary: Final = StandardLoggingPayload(id="chatcmpl-ordinary", call_type="acompletion")
+    batch_retrieve: Final = StandardLoggingPayload(id="batch_abc123", call_type="aretrieve_batch", response_cost=0.07)
+    return (
+        ({"call_type": "aresponses", "litellm_params": {"metadata": {}}, "standard_logging_object": create}, create),
+        ({**cost_kwargs, "standard_logging_object": cost}, cost),
+        (
+            {"call_type": "acompletion", "litellm_params": {"metadata": {}}, "standard_logging_object": ordinary},
+            ordinary,
+        ),
+        (
+            {
+                "call_type": "aretrieve_batch",
+                "litellm_params": {"metadata": {}},
+                "standard_logging_object": batch_retrieve,
+            },
+            batch_retrieve,
+        ),
+    )
+
+
+def _expected_files(
+    events: tuple[tuple[dict[str, object], StandardLoggingPayload], ...],
+) -> dict[str, StandardLoggingPayload]:
+    create, cost, ordinary, batch_retrieve = (payload for _, payload in events)
+    return {
+        "resp_YWJjZA.json": create,
+        "resp_YWJjZA_background_cost.json": cost,
+        "chatcmpl-ordinary.json": ordinary,
+        "batch_abc123.json": batch_retrieve,
+    }
+
+
+async def _log_and_flush(
+    logger: AzureBlobStorageLogger, events: tuple[tuple[dict[str, object], StandardLoggingPayload], ...]
+) -> None:
+    for kwargs, payload in events:
+        await logger.async_log_success_event(kwargs, {"id": payload["id"]}, None, None)
+    await logger.async_send_batch()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cost_kwargs",
+    (
+        pytest.param(BACKGROUND_COST_POLL_KWARGS, id="cost-poll"),
+        pytest.param(PASSTHROUGH_SETTLEMENT_KWARGS, id="passthrough-settlement"),
+    ),
+)
+async def test_background_cost_event_keeps_its_own_file_beside_the_create_on_the_entra_path(
+    mock_env_vars, monkeypatch, cost_kwargs
+):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    events: Final = _background_create_cost_and_other_events(cost_kwargs)
+    with patch(  # test-quality-ok: REST client is created inside the method; assert emitted requests
+        "litellm.integrations.azure_storage.azure_storage.get_async_httpx_client"
+    ) as mock_get_client:
+        mock_http_client = AsyncMock()
+        mock_http_client.put.return_value = MagicMock()
+        mock_http_client.patch.return_value = MagicMock()
+        mock_get_client.return_value = mock_http_client
+
+        logger = AzureBlobStorageLogger()
+        logger.azure_auth_token = "mock-azure-ad-token"
+        logger.token_expiry = None
+        await _log_and_flush(logger, events)
+
+    base_url: Final = "https://test-account.dfs.core.windows.net/test-container/"
+    appends: Final = [call for call in mock_http_client.patch.call_args_list if "action=append" in call.args[0]]
+    uploaded: Final = {
+        call.args[0].removeprefix(base_url).split("?")[0]: json.loads(call.kwargs["data"]) for call in appends
+    }
+    assert uploaded == _expected_files(events), (
+        "the create, its background cost event and every other event must each keep their own file"
+    )
+
+
+@pytest.mark.asyncio
+async def test_failure_event_is_uploaded_to_a_file_named_after_its_id(mock_env_vars, monkeypatch):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    failure: Final = StandardLoggingPayload(id="chatcmpl-failed", call_type="acompletion", error_str="provider failure")
+    with patch(  # test-quality-ok: REST client is created inside the method; assert emitted requests
+        "litellm.integrations.azure_storage.azure_storage.get_async_httpx_client"
+    ) as mock_get_client:
+        mock_http_client = AsyncMock()
+        mock_http_client.put.return_value = MagicMock()
+        mock_http_client.patch.return_value = MagicMock()
+        mock_get_client.return_value = mock_http_client
+
+        logger = AzureBlobStorageLogger()
+        logger.azure_auth_token = "mock-azure-ad-token"
+        logger.token_expiry = None
+        await logger.async_log_failure_event(
+            {"call_type": "acompletion", "litellm_params": {"metadata": {}}, "standard_logging_object": failure},
+            None,
+            None,
+            None,
+        )
+        await logger.async_send_batch()
+
+    base_url: Final = "https://test-account.dfs.core.windows.net/test-container/"
+    appends: Final = [call for call in mock_http_client.patch.call_args_list if "action=append" in call.args[0]]
+    assert {call.args[0].removeprefix(base_url).split("?")[0]: json.loads(call.kwargs["data"]) for call in appends} == {
+        "chatcmpl-failed.json": failure
+    }
+
+
+@pytest.mark.asyncio
+async def test_background_cost_event_keeps_its_own_file_beside_the_create_with_an_account_key(
+    workload_identity_env_vars, monkeypatch
+):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr(azure_storage_module, "datetime", _FrozenDatetime)
+    events: Final = _background_create_cost_and_other_events(BACKGROUND_COST_POLL_KWARGS)
+
+    uploaded: Final[dict[str, StandardLoggingPayload]] = {}
+
+    def file_client_for(file_path: str) -> MagicMock:
+        file_client = MagicMock()
+        file_client.create_file = AsyncMock()
+        file_client.flush_data = AsyncMock()
+
+        async def append_data(data: bytes, offset: int, length: int) -> None:
+            uploaded[file_path] = json.loads(data)
+
+        file_client.append_data = append_data
+        return file_client
+
+    file_system_client = MagicMock()
+    file_system_client.get_file_client = MagicMock(side_effect=file_client_for)
+    service_client = MagicMock()
+    service_client.get_file_system_client = MagicMock(return_value=file_system_client)
+    fake_aio_module = MagicMock()
+    fake_aio_module.DataLakeServiceClient = MagicMock(return_value=service_client)
+
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": fake_aio_module}):
+        logger = AzureBlobStorageLogger()
+        await _log_and_flush(logger, events)
+
+    today: Final = _FrozenDatetime.now().strftime("%Y-%m-%d")
+    assert uploaded == {f"{today}/{name}": payload for name, payload in _expected_files(events).items()}, (
+        "the create, its background cost event and every other event must each keep their own file"
+    )
+
+
+def _file_a_url_names(url: str) -> str:
+    """The file path the service reads from a url: the fragment is gone and the query is not part of it"""
+    return httpx.URL(url).path.removeprefix("/test-container/")
+
+
+class _DataLakeOverRest:
+    """The REST surface the Entra ID paths use: keeps what is appended and serves it back by file path"""
+
+    def __init__(self) -> None:
+        self.files: Final[dict[str, bytes]] = {}
+        self.asked_for: Final[list[str]] = []
+        self.hangs: Final = asyncio.Event()
+        self.answers = True
+
+    async def put(self, url: str, headers: dict[str, str]) -> httpx.Response:
+        return httpx.Response(201, request=httpx.Request("PUT", url))
+
+    async def patch(self, url: str, headers: dict[str, str], data: str | None = None) -> httpx.Response:
+        if data is not None:
+            self.files[_file_a_url_names(url)] = data.encode()
+        return httpx.Response(202, request=httpx.Request("PATCH", url))
+
+    async def get(self, url: str, headers: dict[str, str]) -> httpx.Response:
+        self.asked_for.append(_file_a_url_names(url))
+        if not self.answers:
+            await self.hangs.wait()
+        stored: Final = self.files.get(_file_a_url_names(url))
+        request: Final = httpx.Request("GET", url)
+        return (
+            httpx.Response(404, request=request)
+            if stored is None
+            else httpx.Response(200, content=stored, request=request)
+        )
+
+
+class _DataLakeOverSdk:
+    """The SDK surface the account key paths use: one file system that keeps what is appended"""
+
+    def __init__(self) -> None:
+        self.files: Final[dict[str, bytes]] = {}
+
+    def get_file_system_client(self, *, file_system: str) -> "_DataLakeOverSdk":
+        return self
+
+    def get_file_client(self, file_path: str) -> "_SdkFile":
+        return _SdkFile(self.files, file_path)
+
+    async def close(self) -> None:
+        return None
+
+
+class _SdkFile:
+    def __init__(self, files: dict[str, bytes], file_path: str) -> None:
+        self.files: Final = files
+        self.file_path: Final = file_path
+
+    async def create_file(self) -> None:
+        self.files[self.file_path] = b""
+
+    async def append_data(self, *, data: bytes, offset: int, length: int) -> None:
+        self.files[self.file_path] = data
+
+    async def flush_data(self, *, position: int, offset: int) -> None:
+        return None
+
+    async def download_file(self) -> "_SdkFile":
+        if self.file_path not in self.files:
+            raise FileNotFoundError(self.file_path)
+        return self
+
+    async def readall(self) -> bytes:
+        return self.files[self.file_path]
+
+
+@pytest.fixture(params=["entra", "account-key"])
+def data_lake(request, mock_env_vars, monkeypatch):
+    """The store behind the logger, once per auth mode"""
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.delenv("AZURE_STORAGE_USE_TEAM_PREFIX", raising=False)
+    monkeypatch.delenv("AZURE_STORAGE_USE_KEY_PREFIX", raising=False)
+    if request.param == "entra":
+        rest: Final = _DataLakeOverRest()
+        monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: rest)
+        yield rest
+        return
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    sdk: Final = _DataLakeOverSdk()
+    with patch.dict(
+        sys.modules, {"azure.storage.filedatalake.aio": SimpleNamespace(DataLakeServiceClient=lambda **_: sdk)}
+    ):
+        yield sdk
+
+
+@pytest.fixture
+def cold_storage(data_lake, monkeypatch):
+    """The store behind a logger named as the cold storage logger, once per auth mode"""
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "azure_storage")
+    return data_lake
+
+
+def _logger_holding_a_token() -> AzureBlobStorageLogger:
+    logger: Final = AzureBlobStorageLogger()
+    logger.azure_auth_token = "held-token"
+    logger.token_expiry = datetime.now() + timedelta(hours=1)
+    return logger
+
+
+_OBJECT_KEY: Final = "2026-12-01/time-12-00-00-000123_resp_YWJjZA==.json"
+
+
+def _logged_request(object_key: str | None = _OBJECT_KEY, payload_id: str = "resp_YWJjZA==") -> StandardLoggingPayload:
+    return StandardLoggingPayload(
+        id=payload_id,
+        call_type="aresponses",
+        messages=[{"role": "user", "content": "prompt-kept-out-of-postgres"}],
+        metadata={"cold_storage_object_key": object_key},
+    )
+
+
+def _success_event(payload: StandardLoggingPayload) -> tuple[dict[str, object], StandardLoggingPayload]:
+    return (
+        {"call_type": "aresponses", "litellm_params": {"metadata": {}}, "standard_logging_object": payload},
+        payload,
+    )
+
+
+@pytest.mark.asyncio
+async def test_cold_storage_log_is_written_to_the_file_its_spend_log_row_names_and_read_back_by_that_key(cold_storage):
+    """The spend log row records `cold_storage_object_key`. The log goes to that path, without the `=` the Data
+    Lake service rejects, in both auth modes, and the same key reads it back for the Logs page."""
+    logger, store = _logger_holding_a_token(), cold_storage
+    logged: Final = _logged_request()
+
+    await _log_and_flush(logger, (_success_event(logged),))
+
+    assert sorted(store.files) == ["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"]
+    assert await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY) == logged
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cold_storage_logger", "payload"),
+    [
+        pytest.param(None, _logged_request(), id="no-cold-storage-logger"),
+        pytest.param("s3_v2", _logged_request(), id="another-cold-storage-logger"),
+        pytest.param("azure_storage", _logged_request(object_key=None), id="row-without-an-object-key"),
+        pytest.param(
+            "azure_storage",
+            StandardLoggingPayload(id="resp_YWJjZA==", call_type="aresponses"),
+            id="metadata-excluded-from-the-log",
+        ),
+    ],
+)
+async def test_log_keeps_its_file_name_unless_this_logger_is_the_cold_storage_and_the_row_names_a_file(
+    cold_storage, monkeypatch, cold_storage_logger, payload
+):
+    logger, store = _logger_holding_a_token(), cold_storage
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", cold_storage_logger)
+
+    await _log_and_flush(logger, (_success_event(payload),))
+
+    assert [path.rpartition("/")[2] for path in store.files] == ["resp_YWJjZA.json"]
+
+
+@pytest.mark.asyncio
+async def test_background_cost_event_does_not_overwrite_the_cold_storage_file_of_the_response_it_settles(cold_storage):
+    logger, store = _logger_holding_a_token(), cold_storage
+    create: Final = _logged_request()
+    cost: Final = StandardLoggingPayload(
+        id="resp_YWJjZA==",
+        call_type="aget_responses",
+        response_cost=0.42,
+        metadata={"cold_storage_object_key": _OBJECT_KEY},
+    )
+
+    await _log_and_flush(
+        logger, (_success_event(create), ({**BACKGROUND_COST_POLL_KWARGS, "standard_logging_object": cost}, cost))
+    )
+
+    assert sorted(path.rpartition("/")[2] for path in store.files) == [
+        "resp_YWJjZA_background_cost.json",
+        "time-12-00-00-000123_resp_YWJjZA.json",
+    ]
+    assert await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY) == create
+
+
+def _request_from_a_key(team_alias: object, key_alias: object) -> StandardLoggingPayload:
+    return StandardLoggingPayload(
+        id="chatcmpl-folders",
+        call_type="acompletion",
+        metadata={"user_api_key_team_alias": team_alias, "user_api_key_alias": key_alias},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "team_alias", "key_alias", "folders"),
+    [
+        pytest.param(("TEAM", "KEY"), "analytics", "svc", "analytics/svc/", id="team-and-key"),
+        pytest.param(("TEAM",), "analytics", "svc", "analytics/", id="team-only"),
+        pytest.param(("KEY",), "analytics", "svc", "svc/", id="key-only"),
+        pytest.param(("TEAM", "KEY"), None, None, "", id="no-team-or-alias"),
+        pytest.param(
+            ("TEAM", "KEY"), "Data Science=EU/West", "svc/prod", "Data ScienceEU_West/svc_prod/", id="cleaned"
+        ),
+        pytest.param(("TEAM", "KEY"), "R&D #1?", "svc", "R&D #1?/svc/", id="url-separators-stay-in-the-name"),
+        pytest.param(("TEAM", "KEY"), "ops\\eu", "svc\tprod\n", "ops_eu/svc_prod_/", id="backslash-and-control-chars"),
+        pytest.param(
+            ("TEAM", "KEY"), "Ops\x81EU\x9f", "svc\x7fprod", "Ops_EU_/svc_prod/", id="c1-controls-azure-rejects"
+        ),
+        pytest.param(("TEAM", "KEY"), "ops\ud800eu", "svc", "ops?eu/svc/", id="lone-surrogate"),
+        pytest.param(("TEAM", "KEY"), "é" * 200, "svc", f"{'é' * 127}/svc/", id="cut-to-255-bytes-on-a-character"),
+        pytest.param(("TEAM", "KEY"), "..", "=", "", id="dot-or-empty-once-cleaned"),
+        pytest.param(("TEAM", "KEY"), "Eng.", "svc. ..", "Eng/svc. /", id="trailing-dots-the-service-drops"),
+        pytest.param(("TEAM", "KEY"), "...", "svc", "svc/", id="only-dots"),
+        pytest.param(("TEAM", "KEY"), "  ", "\u3000", "", id="only-whitespace-the-service-rejects"),
+        pytest.param(("TEAM", "KEY"), " ops ", "svc", " ops /svc/", id="inner-and-edge-spaces-kept"),
+        pytest.param(("TEAM", "KEY"), 42, ["svc"], "", id="not-text"),
+    ],
+)
+async def test_log_goes_in_its_team_and_key_folders_then_a_date_folder_in_both_auth_modes(
+    data_lake, monkeypatch, settings, team_alias, key_alias, folders
+):
+    """With either setting on, both auth modes write `<team>/<key>/<YYYY-MM-DD>/<file>` as S3 logging does. A folder
+    whose alias is unset, or names no folder once `=` is dropped and `/` becomes `_`, is left out"""
+    for setting in settings:
+        monkeypatch.setenv(f"AZURE_STORAGE_USE_{setting}_PREFIX", "true")
+    monkeypatch.setattr(azure_storage_module, "datetime", _FrozenDatetime)
+    logger, store = _logger_holding_a_token(), data_lake
+
+    await _log_and_flush(logger, (_success_event(_request_from_a_key(team_alias, key_alias)),))
+
+    assert sorted(store.files) == [f"{folders}2026-09-29/chatcmpl-folders.json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", [None, "false", "yes"])
+async def test_without_a_folder_setting_on_each_auth_mode_keeps_its_path(data_lake, monkeypatch, setting):
+    if setting is not None:
+        monkeypatch.setenv("AZURE_STORAGE_USE_TEAM_PREFIX", setting)
+        monkeypatch.setenv("AZURE_STORAGE_USE_KEY_PREFIX", setting)
+    monkeypatch.setattr(azure_storage_module, "datetime", _FrozenDatetime)
+    logger, store = _logger_holding_a_token(), data_lake
+
+    await _log_and_flush(logger, (_success_event(_request_from_a_key("analytics", "svc")),))
+
+    assert sorted(store.files) == [
+        "chatcmpl-folders.json" if isinstance(store, _DataLakeOverRest) else "2026-09-29/chatcmpl-folders.json"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separator", ["#", "?"])
+async def test_request_id_with_a_url_separator_keeps_its_own_cold_storage_file(cold_storage, separator):
+    """A caller's `x-litellm-call-id` can carry `#` or `?`. Its file is never the file of the id in front of it."""
+    logger, store = _logger_holding_a_token(), cold_storage
+    in_front: Final = "2026-12-01/time-12-00-00-000123_call.json"
+    object_key: Final = f"{in_front}{separator}x.json"
+    victim: Final = _logged_request(object_key=in_front, payload_id="call")
+    own: Final = _logged_request(object_key=object_key, payload_id=f"call.json{separator}x")
+
+    await _log_and_flush(logger, (_success_event(victim), _success_event(own)))
+
+    assert len(store.files) == 2
+    assert await logger.get_proxy_server_request_from_cold_storage_with_object_key(object_key) == own
+    assert await logger.get_proxy_server_request_from_cold_storage_with_object_key(in_front) == victim
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param(None, id="no-file"),
+        pytest.param(b'{"messages": "prompt-kept-out-of-postgres"', id="cut-short"),
+        pytest.param(b'"prompt-kept-out-of-postgres"', id="not-an-object"),
+    ],
+)
+async def test_cold_storage_read_of_a_missing_or_unreadable_file_is_empty_and_never_logs_the_file(cold_storage, stored):
+    logger, store = _logger_holding_a_token(), cold_storage
+    if stored is not None:
+        store.files["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"] = stored
+
+    with patch.object(azure_storage_module.verbose_logger, "warning") as warning:
+        assert await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY) is None
+
+    assert "prompt-kept-out-of-postgres" not in repr(warning.call_args_list)
+
+
+_STORED_LOG: Final = {"response": {"id": "resp_YWJjZA=="}}
+
+
+def _store_holding_the_log(monkeypatch) -> _DataLakeOverRest:
+    store: Final = _DataLakeOverRest()
+    store.files["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"] = json.dumps(_STORED_LOG).encode()
+    monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: store)
+    return store
+
+
+@pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
+@pytest.mark.asyncio
+async def test_cold_storage_reads_give_up_on_a_silent_identity_after_the_sign_in_wait_and_share_one_token_request(
+    auth_env_vars, request, monkeypatch
+):
+    request.getfixturevalue(auth_env_vars)
+    _store_holding_the_log(monkeypatch)
+    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_SIGN_IN_WAIT_SECONDS", 0.1)
+    first_asked: Final = threading.Event()
+    identity_answers: Final = threading.Event()
+    counting: Final = threading.Lock()
+    asked_while_silent: Final[list[int]] = []
+
+    def silent_identity() -> str:
+        with counting:
+            if not identity_answers.is_set():
+                asked_while_silent.append(1)
+        first_asked.set()
+        identity_answers.wait(timeout=30)
+        return "late-token"
+
+    monkeypatch.setattr(azure_storage_module, "get_azure_ad_token_from_entra_id", lambda **_: silent_identity)
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: silent_identity)
+
+    async def open_while_silent() -> object:
+        try:
+            return await asyncio.wait_for(
+                logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY), timeout=5
+            )
+        except TimeoutError:
+            return "still waiting after 5 s"
+
+    first_open: Final = await open_while_silent()
+    await asyncio.to_thread(first_asked.wait, 30)
+    later_opens: Final = [await open_while_silent() for _ in range(4)]
+    with counting:
+        identity_answers.set()
+    reopened: Final = await asyncio.wait_for(
+        logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY), timeout=5
+    )
+
+    assert (first_open, later_opens, len(asked_while_silent), reopened) == (None, [None] * 4, 1, _STORED_LOG)
+
+
+@pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
+@pytest.mark.asyncio
+async def test_cold_storage_reads_during_a_sign_in_slower_than_the_read_limit_return_the_log(
+    auth_env_vars, request, monkeypatch
+):
+    request.getfixturevalue(auth_env_vars)
+    _store_holding_the_log(monkeypatch)
+    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_READ_TIMEOUT_SECONDS", 0.1)
+
+    def slow_identity() -> str:
+        time.sleep(0.3)
+        return "slow-token"
+
+    monkeypatch.setattr(azure_storage_module, "get_azure_ad_token_from_entra_id", lambda **_: slow_identity)
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: slow_identity)
+
+    opens: Final = await asyncio.wait_for(
+        asyncio.gather(
+            *(logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY) for _ in range(5))
+        ),
+        timeout=10,
+    )
+
+    assert opens == [_STORED_LOG] * 5
+
+
+@pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
+@pytest.mark.asyncio
+async def test_log_queued_while_an_upload_waits_on_a_failing_sign_in_is_uploaded_by_the_next_flush(
+    auth_env_vars, request, monkeypatch
+):
+    request.getfixturevalue(auth_env_vars)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    store: Final = _DataLakeOverRest()
+    monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: store)
+    first_asked: Final = threading.Event()
+    refuse_now: Final = threading.Event()
+    attempts: Final[list[int]] = []
+
+    def identity_that_refuses_once() -> str:
+        attempts.append(1)
+        if len(attempts) > 1:
+            return "token"
+        first_asked.set()
+        refuse_now.wait(timeout=30)
+        raise RuntimeError("Entra ID refused the sign-in")
+
+    monkeypatch.setattr(
+        azure_storage_module, "get_azure_ad_token_from_entra_id", lambda **_: identity_that_refuses_once
+    )
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: identity_that_refuses_once)
+    before_kwargs, before = _success_event(_logged_request(payload_id="chatcmpl-before-the-flush"))
+    during_kwargs, during = _success_event(_logged_request(payload_id="chatcmpl-during-the-sign-in"))
+
+    await logger.async_log_success_event(before_kwargs, {"id": before["id"]}, None, None)
+    flushing: Final = asyncio.create_task(logger.flush_queue())
+    await asyncio.to_thread(first_asked.wait, 30)
+    await logger.async_log_success_event(during_kwargs, {"id": during["id"]}, None, None)
+    refuse_now.set()
+    await asyncio.wait_for(flushing, timeout=5)
+    await asyncio.wait_for(logger.flush_queue(), timeout=5)
+
+    assert json.loads(store.files["chatcmpl-during-the-sign-in.json"])["id"] == "chatcmpl-during-the-sign-in"
+
+
+@pytest.mark.asyncio
+async def test_cold_storage_read_gives_up_when_storage_does_not_answer_in_time(mock_env_vars, monkeypatch):
+    store: Final = _DataLakeOverRest()
+    store.answers = False
+    monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: store)
+    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_READ_TIMEOUT_SECONDS", 0.05)
+    logger: Final = _logger_holding_a_token()
+
+    found: Final = await asyncio.wait_for(
+        logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY), timeout=5
+    )
+
+    assert (found, store.asked_for) == (None, ["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"])
+
+
+class _MovableClock:
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _AgingDataLake:
+    """The SDK surface the account key paths use, one client per `DataLakeServiceClient(...)`. A closed client fails
+    every later call the way the SDK's closed transport does, and an append waits until `append_released` is set"""
+
+    def __init__(self) -> None:
+        self.files: Final[dict[str, bytes]] = {}
+        self.clients: Final[list[_AgingClient]] = []
+        self.append_started: Final = asyncio.Event()
+        self.append_released: Final = asyncio.Event()
+
+    def __call__(self, **_: object) -> "_AgingClient":
+        client: Final = _AgingClient(self)
+        self.clients.append(client)
+        return client
+
+
+class _AgingClient:
+    def __init__(self, lake: _AgingDataLake) -> None:
+        self.lake: Final = lake
+        self.closed = False
+        self.appended = b""
+
+    def get_file_system_client(self, *, file_system: str) -> "_AgingClient":
+        return self
+
+    def get_file_client(self, file_path: str) -> "_AgingFile":
+        return _AgingFile(self, file_path)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _AgingFile:
+    def __init__(self, client: _AgingClient, file_path: str) -> None:
+        self.client: Final = client
+        self.file_path: Final = file_path
+
+    def _open_transport(self) -> None:
+        if self.client.closed:
+            raise ValueError("HTTP transport has already been closed")
+
+    async def create_file(self) -> None:
+        self._open_transport()
+
+    async def append_data(self, *, data: bytes, offset: int, length: int) -> None:
+        self._open_transport()
+        self.client.lake.append_started.set()
+        await self.client.lake.append_released.wait()
+        self._open_transport()
+        self.client.appended = data
+
+    async def flush_data(self, *, position: int, offset: int) -> None:
+        self._open_transport()
+        self.client.lake.files[self.file_path] = self.client.appended
+
+    async def download_file(self) -> "_AgingFile":
+        self._open_transport()
+        return self
+
+    async def readall(self) -> bytes:
+        self._open_transport()
+        return self.client.lake.files[self.file_path]
+
+
+@pytest.mark.asyncio
+async def test_a_read_once_the_client_is_an_hour_old_leaves_the_upload_in_flight_to_land(mock_env_vars, monkeypatch):
+    """The uploader replaces its client once the client is an hour old. A Logs page read at that moment, while an
+    upload is still using the old client, gets its log, the upload still lands, and later reads reuse one client"""
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.delenv("AZURE_STORAGE_USE_TEAM_PREFIX", raising=False)
+    monkeypatch.delenv("AZURE_STORAGE_USE_KEY_PREFIX", raising=False)
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "azure_storage")
+    lake: Final = _AgingDataLake()
+    earlier: Final = _logged_request(payload_id="resp_earlier")
+    lake.files["2026-12-01/earlier.json"] = json.dumps(earlier).encode()
+    clock: Final = _MovableClock()
+    uploading: Final = _logged_request()
+
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": SimpleNamespace(DataLakeServiceClient=lake)}):
+        logger: Final = AzureBlobStorageLogger(clock=clock)
+        upload: Final = asyncio.create_task(_log_and_flush(logger, (_success_event(uploading),)))
+        await asyncio.wait_for(lake.append_started.wait(), timeout=5)
+        clock.now += _DEFAULT_TTL_FOR_HTTPX_CLIENTS + 1
+        read: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key("2026-12-01/earlier.json")
+        lake.append_released.set()
+        await asyncio.wait_for(upload, timeout=5)
+        read_again: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key(
+            "2026-12-01/earlier.json"
+        )
+
+    assert read == read_again == earlier
+    assert json.loads(lake.files["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"]) == uploading
+    assert len(lake.clients) == 2, "reads reuse one client of their own rather than opening one per read"
+    assert not any(client.closed for client in lake.clients), "a read closed a client still in use"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cold_storage_reads_ask_the_identity_for_one_token(workload_identity_env_vars, monkeypatch):
+    monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: _DataLakeOverRest())
+    first_asked: Final = threading.Event()
+    identity_answers: Final = threading.Event()
+    counting: Final = threading.Lock()
+    asking: Final[list[int]] = []
+    most_at_once: Final[list[int]] = []
+
+    def identity_that_waits() -> str:
+        with counting:
+            asking.append(1)
+            most_at_once.append(len(asking))
+        first_asked.set()
+        identity_answers.wait(timeout=30)
+        with counting:
+            asking.pop()
+        return "chain-token"
+
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: identity_that_waits)
+    reads: Final = [
+        asyncio.create_task(logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY))
+        for _ in range(3)
+    ]
+    await asyncio.to_thread(first_asked.wait, 30)
+    identity_answers.set()
+    await asyncio.wait_for(asyncio.gather(*reads), timeout=10)
+
+    assert (max(most_at_once), len(most_at_once)) == (1, 1)
+
+
+@pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
+@pytest.mark.asyncio
+async def test_cold_storage_reads_waiting_on_a_sign_in_that_fails_share_that_one_attempt(
+    auth_env_vars, request, monkeypatch
+):
+    request.getfixturevalue(auth_env_vars)
+    _store_holding_the_log(monkeypatch)
+    first_asked: Final = threading.Event()
+    refuse_now: Final = threading.Event()
+    counting: Final = threading.Lock()
+    attempts: Final[list[int]] = []
+
+    def refusing_identity() -> str:
+        with counting:
+            attempts.append(1)
+        first_asked.set()
+        refuse_now.wait(timeout=30)
+        raise RuntimeError("Entra ID refused the sign-in")
+
+    monkeypatch.setattr(azure_storage_module, "get_azure_ad_token_from_entra_id", lambda **_: refusing_identity)
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: refusing_identity)
+    reads: Final = [
+        asyncio.create_task(logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY))
+        for _ in range(5)
+    ]
+    await asyncio.to_thread(first_asked.wait, 30)
+    refuse_now.set()
+    opens: Final = await asyncio.wait_for(asyncio.gather(*reads), timeout=10)
+
+    assert (opens, len(attempts)) == ([None] * 5, 1)
+
+
+@pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
+@pytest.mark.asyncio
+async def test_sign_in_that_fails_after_every_read_gave_up_is_not_reported_as_an_unretrieved_task_error(
+    auth_env_vars, request, monkeypatch
+):
+    request.getfixturevalue(auth_env_vars)
+    _store_holding_the_log(monkeypatch)
+    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_SIGN_IN_WAIT_SECONDS", 0.1)
+    refuse_now: Final = threading.Event()
+    counting: Final = threading.Lock()
+    attempts: Final[list[int]] = []
+
+    def refusing_identity() -> str:
+        with counting:
+            attempts.append(1)
+        refuse_now.wait(timeout=30)
+        raise RuntimeError("Entra ID refused the sign-in")
+
+    monkeypatch.setattr(azure_storage_module, "get_azure_ad_token_from_entra_id", lambda **_: refusing_identity)
+    reported: Final[list[object]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: reported.append(context.get("message")))
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: refusing_identity)
+
+    gave_up: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY)
+    refuse_now.set()
+    after_the_failure: Final[list[object]] = []
+    while len(attempts) < 2 and len(after_the_failure) < 500:
+        await asyncio.sleep(0.01)
+        after_the_failure.append(await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY))
+    gc.collect()
+
+    assert (gave_up, set(after_the_failure), len(attempts), reported) == (None, {None}, 2, [])

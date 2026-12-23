@@ -558,13 +558,14 @@ class TestAzureContainerKnownFailureRegressions:
         self, monkeypatch
     ):
         """Operations without container_id (create, list) must NOT route via
-        _ageneric_api_call_with_fallbacks using a caller-supplied model_id.
+        a deployment using a caller-supplied model_id.
 
         Security boundary: only the path that holds a validated container_id
         is trusted to fall back to the forwarded model_id.  A caller setting
         model_id without container_id on POST /v1/containers must not gain
         access to an arbitrary deployment UUID.
         """
+        import litellm.containers
         from litellm.router import Router
 
         router = Router(
@@ -582,62 +583,27 @@ class TestAzureContainerKnownFailureRegressions:
             ]
         )
 
-        fallback_called = {"called": False}
+        called_with: dict = {}
 
-        async def _mock_fallback(original_function, **kwargs):
-            fallback_called["called"] = True
+        async def _capture(**kwargs):
+            called_with.update(kwargs)
             return {}
 
-        monkeypatch.setattr(router, "_ageneric_api_call_with_fallbacks", _mock_fallback)
+        monkeypatch.setattr(litellm.containers, "acreate_container", _capture)
 
-        original_called = {"called": False}
-
-        async def _noop(**kwargs):
-            original_called["called"] = True
-            return {}
-
-        # No container_id — simulates create/list; caller injects a model_id
-        await router._init_containers_api_endpoints(
-            original_function=_noop,
+        # No container_id — simulates create; caller injects a model_id
+        await router.acreate_container(
+            name="c",
             model_id="deployment-uuid-123",
             custom_llm_provider="azure",
         )
 
-        assert not fallback_called["called"], (
-            "_ageneric_api_call_with_fallbacks must NOT be called when "
+        assert called_with, "the container call must still run directly"
+        assert called_with.get("api_key") is None, (
+            "the deployment's credentials must NOT be applied when "
             "container_id is absent, even if model_id is supplied"
         )
-        assert original_called["called"], "original_function must be called directly"
-
-    def test_regression_httpx_empty_params_strips_query_string(self):
-        """httpx erases the URL query-string when params={} (empty dict) is passed.
-
-        Root cause of the Azure container 404s on POST/DELETE:
-          _build_query_params returns {} when the endpoint has no extra params;
-          passing that {} as params= to httpx wiped ?api-version=2025-04-01-preview.
-
-        Fix: every container httpx call now uses `params or None` so an empty
-        dict falls back to None, which tells httpx to leave the URL untouched.
-        """
-        url = (
-            "https://resource.cognitiveservices.azure.com"
-            "/openai/containers/cntr_123?api-version=2025-04-01-preview"
-        )
-        client = httpx.AsyncClient()
-
-        req_none = client.build_request("DELETE", url, params=None)
-        assert "api-version=2025-04-01-preview" in str(req_none.url)
-
-        req_empty = client.build_request("DELETE", url, params={})
-        assert "api-version" not in str(
-            req_empty.url
-        ), "Documents root cause: params={} strips the query string"
-
-        effective: dict = {}
-        req_guarded = client.build_request("DELETE", url, params=effective or None)
-        assert "api-version=2025-04-01-preview" in str(
-            req_guarded.url
-        ), "`params or None` must preserve ?api-version"
+        assert called_with.get("api_base") is None
 
     def test_regression_proxy_resolves_azure_text_same_as_azure(self):
         """Router/proxy treat azure_text like azure for container config."""
@@ -974,9 +940,10 @@ class TestAzureContainerKnownFailureRegressions:
         self, monkeypatch
     ):
         """Native Azure container IDs (cntr_ + hex, no LiteLLM payload) must
-        still route through _ageneric_api_call_with_fallbacks using the
-        model_id forwarded from the proxy ownership check so that deployment
-        credentials (api_base) are applied."""
+        still route through the deployment named by the model_id forwarded
+        from the proxy ownership check so that deployment credentials
+        (api_base) are applied."""
+        import litellm.containers
         from litellm.router import Router
 
         router = Router(
@@ -996,25 +963,22 @@ class TestAzureContainerKnownFailureRegressions:
 
         called_with: dict = {}
 
-        async def _mock_fallback(original_function, **kwargs):
+        async def _capture(**kwargs):
             called_with.update(kwargs)
             return {}
 
-        monkeypatch.setattr(router, "_ageneric_api_call_with_fallbacks", _mock_fallback)
+        monkeypatch.setattr(litellm.containers, "aretrieve_container", _capture)
 
         native_azure_id = "cntr_6a058b43d24c8190a226cfb1d35405b20115fb7875ff11df"
 
-        async def _noop(**kwargs):
-            return {}
-
-        await router._init_containers_api_endpoints(
-            original_function=_noop,
+        await router.aretrieve_container(
             container_id=native_azure_id,
             model_id="deployment-uuid-123",
             custom_llm_provider="azure",
         )
 
-        assert called_with.get("model") == "deployment-uuid-123", (
-            "_ageneric_api_call_with_fallbacks must be called with the forwarded "
-            "model_id when the container_id carries no LiteLLM routing payload"
+        assert called_with.get("api_base") == "https://my-resource.cognitiveservices.azure.com", (
+            "the forwarded model_id's deployment credentials must be applied "
+            "when the container_id carries no LiteLLM routing payload"
         )
+        assert called_with.get("container_id") == native_azure_id

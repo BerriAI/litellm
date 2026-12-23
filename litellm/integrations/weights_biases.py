@@ -1,11 +1,16 @@
+import datetime
+from collections.abc import Callable, Mapping
 from typing import Final
+
+from litellm.litellm_core_utils.core_helpers import iter_items, subscript
+from litellm.litellm_core_utils.logging_utils import logged_call_details
 
 imported_openAIResponse = True
 try:
     import io
     import logging
     from collections.abc import Mapping
-    from typing import Any, Literal, Protocol, TypeVar
+    from typing import Literal, Protocol, TypeVar
 
     from wandb.sdk.data_types import trace_tree
 
@@ -25,7 +30,7 @@ try:
     class OpenAIRequestResponseResolver:
         def __call__(
             self,
-            request: dict[str, Any],
+            request: Mapping[str, object],
             response: OpenAIResponse,
             time_elapsed: float,
         ) -> trace_tree.WBTraceTree | None:
@@ -110,14 +115,14 @@ try:
 
         def _resolve_chat_completion(
             self,
-            request: dict[str, Any],
+            request: Mapping[str, object],
             response: OpenAIResponse,
             time_elapsed: float,
         ) -> trace_tree.WBTraceTree:
             """Resolves the request and response objects for `openai.Completion`."""
             prompt: Final = io.StringIO()
-            for message in request["messages"]:
-                prompt.write(f"\n\n**{message['role']}**: {message['content']}\n")
+            for message in iter_items(request["messages"]):
+                prompt.write(f"\n\n**{subscript(message, 'role')}**: {subscript(message, 'content')}\n")
             request_str: Final = prompt.getvalue()
 
             choices: Final = [
@@ -163,7 +168,7 @@ import traceback
 
 class WeightsBiasesLogger:
     # Class variables or attributes
-    def __init__(self):
+    def __init__(self) -> None:
         try:
             pass
         except Exception:
@@ -172,7 +177,14 @@ class WeightsBiasesLogger:
             raise Exception("\033[91m wandb not installed, try running 'pip install wandb' to fix this error\033[0m")
         self.resolver = OpenAIRequestResponseResolver()
 
-    def log_event(self, kwargs, response_obj, start_time, end_time, print_verbose):
+    def log_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+        print_verbose: Callable[[object], object],
+    ) -> None:
         # Method definition
         import wandb
 
@@ -181,7 +193,9 @@ class WeightsBiasesLogger:
             run: Final = wandb.init()
             print_verbose(response_obj)
 
-            trace: Final = self.resolver(kwargs, response_obj, (end_time - start_time).total_seconds())
+            trace: Final = self.resolver(
+                logged_call_details(dict(kwargs)), response_obj, (end_time - start_time).total_seconds()
+            )
 
             if trace is not None and run is not None:
                 run.log({"trace": trace})

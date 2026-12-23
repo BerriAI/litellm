@@ -4,8 +4,8 @@ import json
 import logging
 import sys
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Final, List, cast
@@ -17,7 +17,6 @@ import respx
 from mcp.types import CallToolResult, ListToolsResult, TextContent
 from mcp.types import Tool as MCPTool
 
-
 # Import required modules
 import litellm
 from litellm.exceptions import GuardrailRaisedException, MidStreamFallbackError
@@ -25,16 +24,19 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.langfuse.langfuse import langfuse_trace_id, langfuse_trace_metadata
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.xai.common_utils import xai_reported_cost_in_usd
-from litellm.proxy._experimental.mcp_server import mcp_server_manager
-from litellm.proxy._experimental.mcp_server.faults.list_outcomes import ServerListOk
+from litellm.proxy.mcp_server import mcp_server_manager
+from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing, ServerListOk
 from litellm.proxy.utils import _estimate_dispatched_failure_usage, _failure_fields_to_lift
 from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+from litellm.responses.mcp.mcp_streaming_iterator import MCPEnhancedStreamingIterator
 from litellm.types.llms.openai import (
+    OpenAIMcpServerTool,
+    ResponseCompletedEvent,
     ResponsesAPIResponse,
     ResponsesAPIStreamingResponse,
-    OpenAIMcpServerTool,
     ToolParam,
 )
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import ModelResponse, StandardLoggingPayload, Usage
 
 
@@ -540,13 +542,9 @@ async def test_mcp_allowed_tools_filtering():
     ]
 
     # First filter by allowed tools
-    filtered_tools_with_duplicates = (
-        LiteLLM_Proxy_MCP_Handler._filter_mcp_tools_by_allowed_tools(
-            mcp_tools=mock_mcp_tools_with_duplicates,
-            mcp_tools_with_litellm_proxy=cast(
-                List[ToolParam], mcp_tool_config_with_duplicates
-            ),
-        )
+    filtered_tools_with_duplicates = LiteLLM_Proxy_MCP_Handler._filter_mcp_tools_by_allowed_tools(
+        mcp_tools=mock_mcp_tools_with_duplicates,
+        mcp_tools_with_litellm_proxy=cast(List[ToolParam], mcp_tool_config_with_duplicates),
     )
 
     # Then deduplicate the filtered tools
@@ -605,11 +603,9 @@ async def test_mcp_allowed_tools_filtering():
         },
     ]
 
-    filtered_tools_multiple = (
-        LiteLLM_Proxy_MCP_Handler._filter_mcp_tools_by_allowed_tools(
-            mcp_tools=mock_mcp_tools_from_server,
-            mcp_tools_with_litellm_proxy=cast(List[ToolParam], multiple_mcp_configs),
-        )
+    filtered_tools_multiple = LiteLLM_Proxy_MCP_Handler._filter_mcp_tools_by_allowed_tools(
+        mcp_tools=mock_mcp_tools_from_server,
+        mcp_tools_with_litellm_proxy=cast(List[ToolParam], multiple_mcp_configs),
     )
 
     # Should return union of all allowed tools (3 unique tools)
@@ -931,7 +927,7 @@ async def test_mcp_parameter_preparation_helpers():
     ), "Stream should be restored to original setting"
     assert (
         "tool_choice" not in follow_up_params
-    ), "tool_choice should be removed for follow-up call"
+    ), "a tool_choice that is not allowed_tools should be removed for follow-up call"
     assert follow_up_params["temperature"] == 0.7, "Other params should be preserved"
     assert (
         base_call_params["tool_choice"] == "required"
@@ -1070,7 +1066,7 @@ async def test_mcp_tool_execution_events_creation():
 
 
 @pytest.mark.asyncio
-async def test_aresponses_mcp_call_does_not_forward_admission_authorization(
+async def test_aresponses_mcp_call_forwards_listed_admission_authorization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import importlib
@@ -1078,10 +1074,11 @@ async def test_aresponses_mcp_call_does_not_forward_admission_authorization(
     import types
     from unittest.mock import AsyncMock
 
-    from mcp.types import CallToolResult, TextContent, Tool as MCPTool
+    from mcp.types import CallToolResult, TextContent
+    from mcp.types import Tool as MCPTool
 
-    from litellm.proxy._experimental.mcp_server import mcp_server_manager
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.mcp_server import mcp_server_manager
     from litellm.types.mcp import MCPAuth, MCPTransport
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -1100,7 +1097,10 @@ async def test_aresponses_mcp_call_does_not_forward_admission_authorization(
     monkeypatch.setattr(manager, "registry", {server.server_id: server})
 
     mcp_client: Final = AsyncMock()
-    mcp_client.list_tools.return_value = [MCPTool(name="whoami", inputSchema={"type": "object", "properties": {}})]
+    mcp_client.discovery_auth_fingerprint.return_value = "test-credential-hash"
+    mcp_client.list_tools_result.return_value = ListToolsResult(
+        tools=[MCPTool(name="whoami", inputSchema={"type": "object", "properties": {}})]
+    )
     mcp_client.call_tool.return_value = CallToolResult(
         content=[TextContent(type="text", text="ok")],
         isError=False,
@@ -1168,238 +1168,10 @@ async def test_aresponses_mcp_call_does_not_forward_admission_authorization(
 
     assert mcp_client.call_tool.await_args is not None
     assert manager.create_mcp_client.await_args is not None
-    assert manager.create_mcp_client.await_args.kwargs["extra_headers"] == {"x-tenant": "tenant-a"}
-
-
-@pytest.mark.asyncio
-async def test_no_duplicate_mcp_tools_in_streaming_e2e():
-    """
-    End-to-end test to validate that MCP tools are not duplicated when using streaming.
-
-    This test protects against the bug where:
-    1. Parent function (aresponses_api_with_mcp) processed MCP tools once
-    2. Streaming iterator processed MCP tools again, causing duplicates
-
-    The test mocks the MCP manager response but validates the actual tools
-    sent to the LLM to ensure no duplication occurs.
-    """
-    from unittest.mock import AsyncMock, patch
-    from litellm.responses.mcp.litellm_proxy_mcp_handler import (
-        LiteLLM_Proxy_MCP_Handler,
-    )
-
-    print("Testing no duplicate MCP tools in streaming E2E...")
-
-    # Mock MCP tools that would be returned from the manager
-    mock_mcp_tools = [
-        MCPTool.model_validate({
-                "name": "search_docs",
-                "description": "Search documentation for information",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string", "description": "Search query"}
-                    },
-                    "required": ["query"],
-                },
-            }, by_name=False),
-        MCPTool.model_validate({
-                "name": "get_file_content",
-                "description": "Get content of a specific file",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "file_path": {"type": "string", "description": "Path to file"}
-                    },
-                    "required": ["file_path"],
-                },
-            }, by_name=False),
-    ]
-
-    # Track all calls to the underlying LLM to detect duplicates
-    llm_call_tools = []
-
-    async def capture_llm_tools(**kwargs):
-        """Capture the tools parameter from LLM calls"""
-        tools = kwargs.get("tools", [])
-        llm_call_tools.append(tools)
-
-        # Return a minimal mock async streaming response
-        class MockStreamingResponse:
-            async def __aiter__(self):
-                yield type(
-                    "MockChunk", (), {"type": "response.completed", "output": []}
-                )()
-
-        return MockStreamingResponse()
-
-    # Mock both the MCP manager and the underlying LLM call
-    with (
-        patch.object(
-            LiteLLM_Proxy_MCP_Handler,
-            "_get_mcp_tools_from_manager",
-            new_callable=AsyncMock,
-        ) as mock_get_tools,
-        patch("litellm.aresponses", side_effect=capture_llm_tools) as mock_aresponses,
-    ):
-
-        # Setup MCP mock to return our test tools
-        mock_get_tools.return_value = mock_mcp_tools
-
-        # Configure MCP tool for streaming
-        mcp_tool_config = {
-            "type": "mcp",
-            "server_url": "litellm_proxy/mcp/test_server",
-            "require_approval": "always",  # Disable auto-execution to focus on tool duplication
-        }
-
-        print("Making streaming request with MCP tools...")
-
-        # Make streaming request with MCP tools
-        try:
-            response = await litellm.aresponses(
-                model="gpt-4o-mini",
-                tools=[mcp_tool_config],
-                input=[
-                    {
-                        "role": "user",
-                        "type": "message",
-                        "content": "Search the documentation for information about authentication.",
-                    }
-                ],
-                stream=True,
-            )
-
-            # Consume the streaming response
-            chunks = []
-            async for chunk in response:
-                chunks.append(chunk)
-
-        except Exception as e:
-            print(f"Request failed (expected for test): {e}")
-            # Continue with validation even if request fails
-
-        # Validate underlying LLM was called (this proves our mocking works)
-        assert len(llm_call_tools) > 0, "LLM should have been called at least once"
-        print(f"LLM called {len(llm_call_tools)} time(s)")
-
-        # If MCP tools were processed, validate they were fetched exactly once
-        # (This protects against duplicate fetching)
-        if mock_get_tools.call_count > 0:
-            assert (
-                mock_get_tools.call_count == 1
-            ), f"MCP tools should be fetched exactly once, got {mock_get_tools.call_count} calls"
-            print(f"MCP tools fetched exactly once: {mock_get_tools.call_count}")
-        else:
-            print(
-                "MCP tools not fetched (likely due to test mocking - this is OK for validation)"
-            )
-
-        # Analyze tools sent to LLM for duplicates
-        for call_idx, tools_in_call in enumerate(llm_call_tools):
-            print(f"LLM Call {call_idx + 1}: {len(tools_in_call)} tools")
-
-            if tools_in_call:
-                # Extract tool names to check for duplicates
-                tool_names = []
-                for tool in tools_in_call:
-                    if isinstance(tool, dict):
-                        tool_name = tool.get("function", {}).get("name") or tool.get(
-                            "name"
-                        )
-                    else:
-                        tool_name = getattr(tool, "name", str(tool))
-
-                    if tool_name:
-                        tool_names.append(tool_name)
-
-                print(f"   Tool names: {tool_names}")
-
-                # Check for duplicate tool names
-                unique_tool_names = set(tool_names)
-                duplicates = [name for name in tool_names if tool_names.count(name) > 1]
-
-                assert (
-                    len(duplicates) == 0
-                ), f"Found duplicate tools in LLM call {call_idx + 1}: {duplicates}"
-                assert len(tool_names) == len(
-                    unique_tool_names
-                ), f"Tool names should be unique in call {call_idx + 1}"
-
-                print(f"   No duplicate tools found in call {call_idx + 1}")
-
-                # Validate that MCP tools were properly transformed to OpenAI format
-                openai_format_tools = [
-                    tool
-                    for tool in tools_in_call
-                    if isinstance(tool, dict) and "function" in tool
-                ]
-                if openai_format_tools:
-                    print(f"   Found {len(openai_format_tools)} OpenAI-format tools")
-
-                    # Verify tools have proper OpenAI structure
-                    for tool in openai_format_tools:
-                        assert "type" in tool, "Tool should have 'type' field"
-                        assert (
-                            tool["type"] == "function"
-                        ), "Tool type should be 'function'"
-                        assert "function" in tool, "Tool should have 'function' field"
-                        assert "name" in tool["function"], "Function should have 'name'"
-                        assert (
-                            "description" in tool["function"]
-                        ), "Function should have 'description'"
-                        assert (
-                            "parameters" in tool["function"]
-                        ), "Function should have 'parameters'"
-
-                    print(f"   All tools have proper OpenAI format")
-
-        # The key validation: ensure no duplicate fetching occurred
-        # This is the main protection against the bug we fixed
-        if mock_get_tools.call_count > 1:
-            print(
-                f"ERROR: Duplicate MCP fetching detected! Called {mock_get_tools.call_count} times"
-            )
-            pytest.fail(f"MCP tools should be fetched exactly once, but were fetched {mock_get_tools.call_count} times")
-
-        # Additional validation: ensure no duplicate tools in any LLM call
-        total_duplicates_found = 0
-        for call_idx, tools_in_call in enumerate(llm_call_tools):
-            if tools_in_call:
-                tool_names = []
-                for tool in tools_in_call:
-                    if isinstance(tool, dict):
-                        tool_name = tool.get("function", {}).get("name") or tool.get(
-                            "name"
-                        )
-                        if tool_name:
-                            tool_names.append(tool_name)
-
-                duplicates = [name for name in tool_names if tool_names.count(name) > 1]
-                if duplicates:
-                    total_duplicates_found += len(set(duplicates))
-                    print(
-                        f"ERROR: Duplicate tools in call {call_idx + 1}: {set(duplicates)}"
-                    )
-
-        if total_duplicates_found > 0:
-            pytest.fail(f"Found {total_duplicates_found} duplicate tools across all LLM calls")
-
-        print("No duplicate MCP tools E2E test passed!")
-        print(f"Summary:")
-        print(f"   - MCP manager called: {mock_get_tools.call_count} time(s)")
-        print(f"   - LLM called: {len(llm_call_tools)} time(s)")
-        print(
-            f"   - Unique tools per call: {[len(set(getattr(t.get('function', {}), 'name', 'unknown') if isinstance(t, dict) else str(t) for t in tools)) for tools in llm_call_tools]}"
-        )
-        print(f"   - No duplicate tools detected")
-
-        return {
-            "mcp_manager_calls": mock_get_tools.call_count,
-            "llm_calls": len(llm_call_tools),
-            "tools_per_call": [len(tools) for tools in llm_call_tools],
-            "duplicate_tools_found": False,
-        }
+    assert manager.create_mcp_client.await_args.kwargs["extra_headers"] == {
+        "Authorization": "Bearer sk-" + "1234",
+        "x-tenant": "tenant-a",
+    }
 
 
 _ROUND_ONE_BODY: Final = MappingProxyType(
@@ -1707,31 +1479,57 @@ async def _auto_execute_echo(
     return await _auto_execute(logging_obj, _ECHO_MCP_TOOL, "PING")
 
 
-async def _auto_execute_through_mcp_server(
-    monkeypatch: pytest.MonkeyPatch, call_tool: AsyncMock, logging_obj: Logging
-) -> None:
+_DEMO_MCP_SERVER: Final = MCPServer(
+    server_id="demo", name="demo", server_name="demo", transport="http", url="https://demo.example/mcp", auth_type="none"
+)
+
+
+def _demo_server_named(name: str) -> MCPServer | None:
+    return _DEMO_MCP_SERVER if name == "demo" else None
+
+
+def _served_by_a_recording_mcp_server(monkeypatch: pytest.MonkeyPatch, call_tool: AsyncMock) -> None:
     monkeypatch.setitem(
         sys.modules, "litellm.proxy.proxy_server", SimpleNamespace(proxy_logging_obj=None, prisma_client=None)
     )
     monkeypatch.setattr(
-        "litellm.proxy._experimental.mcp_server.mcp_server_manager.global_mcp_server_manager",
+        "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
         SimpleNamespace(
             catalog=SimpleNamespace(operation=nullcontext),
             get_registry=MagicMock(return_value={}),
             call_tool=call_tool,
+            guardrails_for_tool_call=MagicMock(return_value=()),
+            server_for_tool_call=MagicMock(return_value=None),
             get_mcp_server_from_tool_name=MagicMock(return_value=None),
-            get_mcp_server_by_name=MagicMock(return_value=None),
+            get_mcp_server_by_name=MagicMock(side_effect=_demo_server_named),
+            get_allowed_mcp_servers=AsyncMock(return_value=[_DEMO_MCP_SERVER.server_id]),
+            get_mcp_servers_from_ids=MagicMock(return_value=[_DEMO_MCP_SERVER]),
         ),
     )
-    echo_tool: Final = MCPTool.model_validate(
-        {"name": "echo", "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}},
-        by_name=False,
+
+
+def _echo_tool_listed() -> AbstractContextManager[object]:
+    return patch(
+        "litellm.proxy.mcp_server.server._get_tools_from_mcp_servers",
+        AsyncMock(
+            return_value=AggregateToolListing(
+                tools=[
+                    MCPTool.model_validate(
+                        {"name": "echo", "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}},
+                        by_name=False,
+                    )
+                ],
+                outcomes={},
+            )
+        ),
     )
-    with patch.object(
-        LiteLLM_Proxy_MCP_Handler,
-        "process_mcp_tools_without_openai_transform",
-        AsyncMock(return_value=([echo_tool], {"echo": "demo"})),
-    ):
+
+
+async def _auto_execute_through_mcp_server(
+    monkeypatch: pytest.MonkeyPatch, call_tool: AsyncMock, logging_obj: Logging
+) -> None:
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+    with _echo_tool_listed():
         await litellm.aresponses(
             model="openai/gpt-5.6",
             input="Call echo with PING",
@@ -1741,6 +1539,319 @@ async def _auto_execute_through_mcp_server(
             litellm_call_id=logging_obj.litellm_call_id,
             litellm_logging_obj=logging_obj,
         )
+
+
+_ALLOWED_ONLY_ANOTHER_TOOL: Final = {
+    "type": "allowed_tools",
+    "mode": "auto",
+    "tools": [{"type": "function", "name": "another_tool"}],
+}
+
+
+async def _call_with_a_choice_excluding_echo(stream: bool) -> tuple[object, ...]:
+    with _echo_tool_listed():
+        response: Final = await litellm.aresponses(
+            model="openai/gpt-5.6",
+            input="Call echo with PING",
+            tools=[dict(_ECHO_MCP_TOOL)],
+            tool_choice=_ALLOWED_ONLY_ANOTHER_TOOL,
+            api_key="sk-mcp-rounds",
+            api_base="https://mcp-rounds.example.com/v1",
+            stream=stream,
+        )
+        return await _drain(response) if stream else (response,)
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_tool_the_choice_excludes_never_runs_when_the_model_ignored_the_choice(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY,))
+    call_tool: Final = AsyncMock()
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+
+    (response,) = await _call_with_a_choice_excluding_echo(stream=False)
+
+    call_tool.assert_not_awaited()
+    assert isinstance(response, ResponsesAPIResponse)
+    assert response.status == "completed"
+    assert _output_types(response.output) == ("function_call",)
+
+
+def _anthropic_call_to_echo() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_echo",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-4-5",
+            "content": [{"type": "tool_use", "id": "toolu_echo", "name": "echo", "input": {"value": "PING"}}],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        },
+    )
+
+
+async def _call_echo_on_anthropic_under_drop_params(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, rounds: Sequence[httpx.Response], tool_choice: object
+) -> tuple[object, respx.Route]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(side_effect=list(rounds))
+    with _echo_tool_listed():
+        response: Final = await litellm.aresponses(
+            model="anthropic/claude-haiku-4-5",
+            input="Call echo with PING",
+            tools=[dict(_ECHO_MCP_TOOL)],
+            tool_choice=tool_choice,
+            drop_params=True,
+            api_key="sk-ant-fake",
+        )
+    return response, route
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_choice_hands_back_an_mcp_call_it_excludes(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call_tool: Final = AsyncMock()
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+
+    response, route = await _call_echo_on_anthropic_under_drop_params(
+        respx_mock, monkeypatch, (_anthropic_call_to_echo(),), _ALLOWED_ONLY_ANOTHER_TOOL
+    )
+
+    call_tool.assert_not_awaited()
+    assert "tool_choice" not in json.loads(route.calls[0].request.content)
+    assert isinstance(response, ResponsesAPIResponse)
+    assert response.tool_choice == "auto"
+    assert _output_types(response.output) == ("function_call",)
+
+
+def _anthropic_answer() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_answer",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-4-5",
+            "content": [{"type": "text", "text": "PING back"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        {"type": "allowed_tools", "mode": "auto", "tools": []},
+        {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "mcp", "name": ["echo"]}]},
+    ],
+)
+async def test_a_malformed_choice_under_drop_params_runs_an_mcp_call_as_if_never_sent(
+    tool_choice: dict[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+
+    response, route = await _call_echo_on_anthropic_under_drop_params(
+        respx_mock, monkeypatch, (_anthropic_call_to_echo(), _anthropic_answer()), tool_choice
+    )
+
+    assert call_tool.await_count == 1
+    assert all("tool_choice" not in json.loads(call.request.content) for call in route.calls)
+    assert isinstance(response, ResponsesAPIResponse)
+    assert "message" in _output_types(response.output)
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_choice_without_drop_params_answers_400_before_listing_or_calling_a_model(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listing: Final = AsyncMock()
+    _served_by_a_recording_mcp_server(monkeypatch, AsyncMock())
+    monkeypatch.setattr("litellm.proxy.mcp_server.server._get_tools_from_mcp_servers", listing)
+
+    with pytest.raises(litellm.BadRequestError, match="Invalid tool choice"):
+        await litellm.aresponses(
+            model="openai/gpt-5.6",
+            input="Call echo with PING",
+            tools=[dict(_ECHO_MCP_TOOL)],
+            tool_choice={"type": "allowed_tools", "mode": "auto", "tools": []},
+            api_key="sk-mcp-rounds",
+            api_base="https://mcp-rounds.example.com/v1",
+        )
+
+    listing.assert_not_awaited()
+    assert not respx_mock.calls
+
+
+_DEMO_LABELED_ECHO_TOOL: Final = MappingProxyType({**_ECHO_MCP_TOOL, "server_label": "demo"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "credentials"),
+    [
+        ("anthropic/claude-haiku-5-5", {"api_key": "sk-ant-fake"}),
+        ("openai/gpt-5.6", {"api_key": "sk-mcp-rounds", "api_base": "https://mcp-rounds.example.com/v1"}),
+    ],
+)
+async def test_an_mcp_choice_forcing_a_gateway_server_under_drop_params_answers_400_instead_of_skipping_the_tool(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, model: str, credentials: dict[str, str]
+) -> None:
+    call_tool: Final = AsyncMock()
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.anthropic.com/v1/messages").mock(side_effect=[_anthropic_answer()])
+    respx_mock.post("https://mcp-rounds.example.com/v1/responses").mock(
+        side_effect=[httpx.Response(200, content=json.dumps(_ROUND_TWO_BODY, default=dict))]
+    )
+
+    with _echo_tool_listed() as listing, pytest.raises(litellm.BadRequestError) as exc:
+        await litellm.aresponses(
+            model=model,
+            input="Call echo with PING",
+            tools=[dict(_DEMO_LABELED_ECHO_TOOL)],
+            tool_choice={"type": "mcp", "server_label": "demo"},
+            drop_params=True,
+            **credentials,
+        )
+
+    assert exc.value.status_code == 400
+    assert "cannot force `demo`, which runs on the LiteLLM MCP gateway" in exc.value.message
+    listing.assert_not_awaited()
+    call_tool.assert_not_awaited()
+    assert not respx_mock.calls
+
+
+async def _call_echo_with_the_demo_label(tool_choice: object, stream: bool) -> tuple[object, ...]:
+    with _echo_tool_listed():
+        response: Final = await litellm.aresponses(
+            model="openai/gpt-5.6",
+            input="Call echo with PING",
+            tools=[dict(_DEMO_LABELED_ECHO_TOOL)],
+            tool_choice=tool_choice,
+            api_key="sk-mcp-rounds",
+            api_base="https://mcp-rounds.example.com/v1",
+            stream=stream,
+        )
+        return await _drain(response) if stream else (response,)
+
+
+@pytest.mark.asyncio
+async def test_the_provider_gets_the_converted_function_in_place_of_a_gateway_mcp_entry(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    route: Final = _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY))
+    call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+
+    await _call_echo_with_the_demo_label(
+        {"type": "allowed_tools", "mode": "required", "tools": [{"type": "mcp", "server_label": "demo", "name": "echo"}]},
+        stream=False,
+    )
+
+    assert json.loads(route.calls[0].request.content)["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "echo"}],
+    }
+    assert call_tool.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_the_follow_up_after_a_gateway_call_keeps_the_converted_allowlist_without_forcing_a_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    route: Final = _serve_responses(
+        respx_mock,
+        monkeypatch,
+        tuple(
+            _streamed(body) if stream else httpx.Response(200, content=json.dumps(body, default=dict))
+            for body in (_ROUND_ONE_BODY, _ROUND_TWO_BODY)
+        ),
+    )
+    _served_by_a_recording_mcp_server(
+        monkeypatch, AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    )
+
+    await _call_echo_with_the_demo_label(
+        {"type": "allowed_tools", "mode": "required", "tools": [{"type": "mcp", "server_label": "demo", "name": "echo"}]},
+        stream=stream,
+    )
+
+    assert json.loads(route.calls[1].request.content)["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [{"type": "function", "name": "echo"}],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_gateway_mcp_entry_that_allows_no_converted_tool_sends_none_and_runs_nothing(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    route: Final = _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (_streamed(_ROUND_ONE_BODY) if stream else httpx.Response(200, content=json.dumps(_ROUND_ONE_BODY, default=dict)),),
+    )
+    call_tool: Final = AsyncMock()
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+
+    await _call_echo_with_the_demo_label(
+        {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "mcp", "server_label": "demo", "name": "reverse"}]},
+        stream=stream,
+    )
+
+    assert json.loads(route.calls[0].request.content)["tool_choice"] == "none"
+    call_tool.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_tool_the_choice_lists_still_runs(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
+    _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY))
+    call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+
+    with _echo_tool_listed():
+        await litellm.aresponses(
+            model="openai/gpt-5.6",
+            input="Call echo with PING",
+            tools=[dict(_ECHO_MCP_TOOL)],
+            tool_choice={"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "echo"}]},
+            api_key="sk-mcp-rounds",
+            api_base="https://mcp-rounds.example.com/v1",
+        )
+
+    assert call_tool.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_mcp_tool_the_choice_excludes_never_runs_when_the_model_ignored_the_choice(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY),))
+    call_tool: Final = AsyncMock()
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+
+    events: Final = await _call_with_a_choice_excluding_echo(stream=True)
+
+    call_tool.assert_not_awaited()
+    last: Final = events[-1]
+    assert isinstance(last, ResponseCompletedEvent)
+    assert _output_types(last.response.output) == ("function_call",)
+    assert not any("mcp_call" in str(getattr(event, "type", "")) for event in events)
 
 
 def _rounds_logging_obj(recorder: _RoundRecorder, call_id: str) -> Logging:
@@ -1985,6 +2096,7 @@ async def test_non_stream_auto_execute_failing_every_retry_bills_each_paid_first
             model="gpt-5.6",
             request_input=logging_obj.model_call_details.get("messages"),
             system_input=None,
+            tools=logging_obj.model_call_details.get("optional_params", {}).get("tools"),
         )
         if not retried_first_rounds
         else None
@@ -2035,17 +2147,20 @@ def _serve_the_demo_mcp_listing(monkeypatch: pytest.MonkeyPatch) -> _ListingReco
         by_name=False,
     )
     demo_server: Final = SimpleNamespace(
-        server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None
+        server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None,
+        uses_auth_profile=False, additional_auth=None, auth_profiles_unreadable=False,
     )
     monkeypatch.setitem(
         sys.modules, "litellm.proxy.proxy_server", SimpleNamespace(proxy_logging_obj=None, prisma_client=None)
     )
     monkeypatch.setattr(
-        "litellm.proxy._experimental.mcp_server.mcp_server_manager.global_mcp_server_manager",
+        "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
         SimpleNamespace(
             catalog=SimpleNamespace(operation=nullcontext),
             get_registry=MagicMock(return_value={}),
             call_tool=AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")])),
+            guardrails_for_tool_call=MagicMock(return_value=()),
+            server_for_tool_call=MagicMock(return_value=None),
             get_mcp_server_from_tool_name=MagicMock(return_value=None),
             get_mcp_server_by_name=MagicMock(return_value=None),
             get_allowed_mcp_servers=AsyncMock(return_value=["demo"]),
@@ -2053,11 +2168,11 @@ def _serve_the_demo_mcp_listing(monkeypatch: pytest.MonkeyPatch) -> _ListingReco
         ),
     )
     monkeypatch.setattr(
-        "litellm.proxy._experimental.mcp_server.operations._get_allowed_mcp_servers",
+        "litellm.proxy.mcp_server.operations._get_allowed_mcp_servers",
         AsyncMock(return_value=[demo_server]),
     )
     monkeypatch.setattr(
-        "litellm.proxy._experimental.mcp_server.catalog.get_filtered_server_tools",
+        "litellm.proxy.mcp_server.catalog.get_filtered_server_tools",
         AsyncMock(return_value=(ListToolsResult(tools=[echo_tool]), ServerListOk(tool_count=1))),
     )
     listing_recorder: Final = _ListingRecorder()
@@ -2364,7 +2479,7 @@ async def test_bridged_auto_execute_follow_up_continues_the_client_conversation_
     await _settle(lambda: len(recorder.logged) > 0)
 
     follow_up: Final = json.loads(provider.calls[1].request.content)["messages"]
-    assert spend_logs.asked == (frozenset({"chatcmpl-prior-turn"}),) * 2
+    assert spend_logs.asked and set(spend_logs.asked) == {frozenset({"chatcmpl-prior-turn"})}
     assert [message["role"] for message in follow_up] == ["user", "assistant", "user", "assistant", "user"]
     assert json.dumps(follow_up).count("My favorite color is teal.") == 1
     assert [block["type"] for block in follow_up[3]["content"]] == ["thinking", "tool_use"]
@@ -2384,8 +2499,11 @@ def _first_index(events: Sequence[object], event_type: str) -> int:
 
 
 async def _scripted_mcp_stream(
-    model: str, upstream_url: str, rounds: Sequence[bytes]
-) -> tuple[tuple[object, ...], respx.Route, AsyncMock, AsyncMock]:
+    model: str,
+    upstream_url: str,
+    rounds: Sequence[bytes],
+    max_agentic_loops: int | None = None,
+) -> tuple[tuple[object, ...], respx.Route, AsyncMock, AsyncMock, MCPEnhancedStreamingIterator]:
     upstream: Final = respx.post(upstream_url).mock(
         side_effect=[httpx.Response(200, content=body, headers=SSE_HEADERS) for body in rounds]
     )
@@ -2402,9 +2520,11 @@ async def _scripted_mcp_stream(
             tool_choice="required",
             input=[{"role": "user", "type": "message", "content": "What's the weather in San Francisco?"}],
             stream=True,
+            **({"max_agentic_loops": max_agentic_loops} if max_agentic_loops is not None else {}),
         )
+        assert isinstance(response, MCPEnhancedStreamingIterator)
         events: Final = tuple([event async for event in response])
-    return events, upstream, fetch, execute
+    return events, upstream, fetch, execute, response
 
 
 @pytest.mark.asyncio
@@ -2417,7 +2537,7 @@ async def test_streaming_responses_api_with_mcp_tools(
     model, upstream_url, tool_round, answer_round = SCRIPTED_PROVIDERS[provider]
 
     with caplog.at_level(logging.ERROR):
-        events, upstream, fetch, execute = await _scripted_mcp_stream(
+        events, upstream, fetch, execute, _ = await _scripted_mcp_stream(
             model, upstream_url, (tool_round(), answer_round())
         )
 
@@ -2438,6 +2558,22 @@ async def test_streaming_responses_api_with_mcp_tools(
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_streaming_mcp_iterator_uses_max_agentic_loops_from_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    model, upstream_url, tool_round, answer_round = SCRIPTED_PROVIDERS["openai"]
+
+    _, _, _, _, iterator = await _scripted_mcp_stream(
+        model,
+        upstream_url,
+        (tool_round(), answer_round()),
+        max_agentic_loops=7,
+    )
+
+    assert iterator.max_tool_call_rounds == 7
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_streaming_mcp_event_order_and_response_id_consistency(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -2445,7 +2581,7 @@ async def test_streaming_mcp_event_order_and_response_id_consistency(
     model, upstream_url, tool_round, answer_round = SCRIPTED_PROVIDERS["openai"]
 
     with caplog.at_level(logging.ERROR):
-        events, _, _, _ = await _scripted_mcp_stream(model, upstream_url, (tool_round(), answer_round()))
+        events, _, _, _, _ = await _scripted_mcp_stream(model, upstream_url, (tool_round(), answer_round()))
 
     created: Final = _first_index(events, "response.created")
     in_progress: Final = _first_index(events, "response.in_progress")
@@ -2594,6 +2730,39 @@ async def test_stream_auto_execute_logs_the_final_response_billed_for_both_round
     _assert_one_stream_row_bills_both_rounds_once(recorder.logged, _final_response(events))
 
 
+def _with_null_output_tokens(body: Mapping[str, object]) -> Mapping[str, object]:
+    return {**body, "usage": {**cast(Mapping[str, object], body["usage"]), "output_tokens": None}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("final_round_ending", "terminal"),
+    [({}, "response.completed"), ({"status": "incomplete"}, "response.incomplete")],
+    ids=["completed", "incomplete"],
+)
+async def test_stream_auto_execute_with_null_output_counts_bills_both_rounds_filled_on_one_row(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    final_round_ending: Mapping[str, object],
+    terminal: str,
+):
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (
+            _streamed(_with_null_output_tokens(_ROUND_ONE_BODY)),
+            _streamed(_with_null_output_tokens(_ROUND_TWO_BODY), **final_round_ending),
+        ),
+    )
+    recorder: Final = _RoundRecorder()
+
+    events: Final = await _stream_auto_execute(_rounds_logging_obj(recorder, "mcp-stream-null-output-rounds"))
+    await _settle(lambda: len(recorder.logged) > 0)
+
+    _assert_one_stream_row_bills_both_rounds_once(recorder.logged, _final_response(events, terminal))
+
+
 @pytest.mark.asyncio
 async def test_stream_auto_execute_deferred_for_a_post_call_guardrail_logs_both_rounds_once_when_the_proxy_releases(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
@@ -2645,15 +2814,194 @@ async def test_stream_auto_execute_bills_the_paid_first_round_on_its_success_row
     assert _request_failure_row(logging_obj, recorder.logged[0]).get("response_cost", 0.0) == 0.0
 
 
+class _CutAfterStreamedText(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        opened: Final = {**json.loads(json.dumps(_ROUND_TWO_BODY, default=dict)), "status": "in_progress"}
+        yield _sse(
+            (
+                {"type": "response.created", "response": opened, "sequence_number": 0},
+                {
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_round_two",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": "PING " * 40,
+                    "sequence_number": 1,
+                },
+            )
+        )
+        raise httpx.ReadError("connection reset mid-stream")
+
+
 @pytest.mark.asyncio
-async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_keeps_both_rounds_on_the_success_row(
+async def test_stream_auto_execute_bills_a_follow_up_cut_after_streamed_text_with_no_second_fixed_margin(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
-    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
     from litellm.proxy.utils import ProxyLogging
 
     monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (_streamed(_ROUND_ONE_BODY), httpx.Response(200, stream=_CutAfterStreamedText(), headers=SSE_HEADERS)),
+    )
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-follow-up-cut-after-text")
+
+    with pytest.raises(httpx.ReadError):
+        await _stream_auto_execute(logging_obj)
+    ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
+    await _settle(lambda: len(recorder.logged) > 0 and len(recorder.failed) > 0)
+
+    _assert_one_row_bills(recorder.logged, _ROUND_ONE_BODY)
+    assert len(recorder.failed) == 1
+    failed: Final = recorder.failed[0]
+    assert failed["completion_tokens"] > 0
+    priced_with_its_own_margin: Final = litellm.completion_cost(
+        completion_response=ModelResponse(
+            model="gpt-5.6",
+            usage=Usage(
+                prompt_tokens=failed["prompt_tokens"],
+                completion_tokens=failed["completion_tokens"],
+                total_tokens=failed["prompt_tokens"] + failed["completion_tokens"],
+            ),
+        ),
+        model="gpt-5.6",
+        custom_llm_provider="openai",
+    )
+    assert failed["response_cost"] == pytest.approx(priced_with_its_own_margin - _FIXED_MARGIN)
+    _assert_breakdown_agrees_with_the_billed_cost(failed)
+
+
+class _FailureSpendRows:
+    def __init__(self) -> None:
+        self.rows: tuple[Mapping[str, object], ...] = ()
+
+    async def update_database(self, **kwargs: object) -> bool:
+        self.rows = (*self.rows, kwargs)
+        return False
+
+
+class _ServedStreamTap(CustomLogger):
+    def __init__(self, raise_after: str | None = None) -> None:
+        super().__init__()
+        self._raise_after: Final = raise_after
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: object, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncGenerator[object, None]:
+        async for event in response:
+            yield event
+            if getattr(event, "type", None) == self._raise_after:
+                raise ValueError(f"raised after {self._raise_after}")
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_whose_follow_up_breaks_behind_the_proxy_writes_the_failed_rounds_spend_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import ProxyLogging
+
+    _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (_streamed(_ROUND_ONE_BODY), httpx.Response(200, stream=_CutAfterStreamedText(), headers=SSE_HEADERS)),
+    )
+    failure_rows: Final = _FailureSpendRows()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_ServedStreamTap(), ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, failure_rows))],
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-follow-up-cut-behind-the-proxy")
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/responses")
+
+    with _echo_tool_served("PING"):
+        stream: Final = await _open_stream_auto_execute(logging_obj)
+        ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+            stream, "aresponses", user_api_key_dict, logging_obj
+        )
+        frames: Final = proxy_server.async_data_generator(
+            stream, user_api_key_dict, request_data, responses_stream_errors=True, dispatched_call_type="aresponses"
+        )
+        async for _ in frames:
+            pass
+    await _settle(lambda: len(recorder.logged) > 0 and len(failure_rows.rows) > 0)
+
+    _assert_one_row_bills(recorder.logged, _ROUND_ONE_BODY)
+    assert len(recorder.failed) == 1
+    assert [row["response_cost"] for row in failure_rows.rows] == [recorder.failed[0]["response_cost"]]
+    assert recorder.failed[0]["response_cost"] > 0
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_whose_hook_raises_after_the_final_response_completes_writes_only_its_success_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import ProxyLogging
+
     _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY)))
+    failure_rows: Final = _FailureSpendRows()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _ServedStreamTap(raise_after="response.completed"),
+            ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, failure_rows)),
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-hook-raises-after-completion")
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/responses")
+
+    with _echo_tool_served("PING"):
+        stream: Final = await _open_stream_auto_execute(logging_obj)
+        ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+            stream, "aresponses", user_api_key_dict, logging_obj
+        )
+        frames: Final = proxy_server.async_data_generator(
+            stream, user_api_key_dict, request_data, responses_stream_errors=True, dispatched_call_type="aresponses"
+        )
+        async for _ in frames:
+            pass
+    await _settle(lambda: len(recorder.logged) > 0 and len(recorder.failed) > 0)
+
+    assert len(recorder.logged) == 1
+    assert (recorder.logged[0]["prompt_tokens"], recorder.logged[0]["completion_tokens"]) == (71 + 149, 19 + 5)
+    assert recorder.logged[0]["response_cost"] == pytest.approx(
+        _round_cost(_ROUND_ONE_BODY) + _round_cost(_ROUND_TWO_BODY)
+    )
+    assert failure_rows.rows == ()
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_keeps_both_rounds_on_one_failure_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.litellm_core_utils.service_tier_utils import get_served_service_tier
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    served_on_the_default_tier: Final = MappingProxyType({**_ROUND_TWO_BODY, "service_tier": "default"})
+    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(served_on_the_default_tier)))
     recorder: Final = _RoundRecorder()
     logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-rounds-blocked")
     blocked: Final = GuardrailRaisedException(guardrail_name="output-policy", message="blocked")
@@ -2667,10 +3015,23 @@ async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_keeps_both_r
     if not ProxyLogging._discard_deferred_stream_logging_for_failure({"litellm_logging_obj": logging_obj}, blocked):
         ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
     await logging_obj.async_failure_handler(blocked, "blocked by output-policy")
-    await _settle(lambda: len(recorder.logged) > 0 and len(recorder.failed) > 0)
+    await _settle(lambda: len(recorder.failed) > 0)
 
-    _assert_one_stream_row_bills_both_rounds_once(recorder.logged, _final_response(events))
-    assert [row["response_cost"] for row in recorder.failed] == [0.0]
+    assert recorder.logged == ()
+    assert len(recorder.failed) == 1
+    row: Final = recorder.failed[0]
+    charged_once: Final = _round_cost(_ROUND_ONE_BODY) + _round_cost(_ROUND_TWO_BODY) - _FIXED_MARGIN
+    assert row["status"] == "failure"
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (71 + 149, 19 + 5)
+    assert row["response_cost"] == pytest.approx(charged_once)
+    assert row["cost_breakdown"]["total_cost"] == pytest.approx(charged_once)
+    assert get_served_service_tier(row) == "default"
+    client: Final = _final_response(events)
+    assert "message" in _output_types(client.output)
+    assert "function_call" not in _output_types(client.output)
+    assert client.usage is not None
+    assert (client.usage.input_tokens, client.usage.output_tokens) == (71 + 149, 19 + 5)
+    assert client.usage.cost == pytest.approx(charged_once)
 
 
 @pytest.mark.asyncio

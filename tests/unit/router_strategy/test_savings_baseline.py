@@ -1,6 +1,7 @@
 import pytest
 
 from litellm.router import Router
+from litellm.router_api import RoutingContext
 from litellm.router_strategy.savings_baseline import (
     Baseline,
     canonical_model,
@@ -11,7 +12,7 @@ from litellm.router_strategy.savings_baseline import (
 
 
 @pytest.fixture
-def parent() -> Router:
+def parent() -> RoutingContext:
     return Router(
         model_list=[
             {"model_name": "cheap", "litellm_params": {"model": "anthropic/claude-haiku-4-5"}},
@@ -19,7 +20,7 @@ def parent() -> Router:
             {"model_name": "pool", "litellm_params": {"model": "anthropic/claude-haiku-4-5"}},
             {"model_name": "pool", "litellm_params": {"model": "anthropic/claude-opus-5"}},
         ]
-    )
+    )._core_ctx
 
 
 class TestCanonicalModel:
@@ -71,6 +72,21 @@ class TestModelsForGroup:
             "anthropic/claude-opus-5",
         ]
 
+    def test_resolves_a_model_group_alias_to_the_deployments_it_routes_to(self):
+        ctx: RoutingContext = Router(
+            model_list=[
+                {
+                    "model_name": "top",
+                    "litellm_params": {"model": "anthropic/claude-opus-5"},
+                    "model_info": {"id": "top-1"},
+                }
+            ],
+            model_group_alias={"big": "top", "hidden-big": {"model": "top", "hidden": True}},
+        )._core_ctx
+        assert [_models_in(ctx, name) for name in ("big", "hidden-big")] == [
+            (Baseline("anthropic/claude-opus-5", "top-1"),)
+        ] * 2
+
     def test_treats_an_unknown_group_as_a_model_name(self, parent):
         """A tier can point straight at a provider model rather than a configured group."""
         assert [c.model for c in _models_in(parent, "claude-opus-5")] == ["anthropic/claude-opus-5"]
@@ -107,8 +123,7 @@ class TestResolveBaseline:
         served; a dashboard counterfactual must not be able to take routing down."""
 
         class Exploding:
-            @property
-            def model_name_to_deployment_indices(self):
+            def registry(self):
                 raise RuntimeError("router is mid-reload")
 
         assert resolve_baseline(Exploding(), ["anything"]) is None
@@ -129,8 +144,8 @@ class TestDeploymentsPricedByBaseModel:
     """
 
     @staticmethod
-    def _router(*deployments: dict) -> Router:
-        return Router(model_list=list(deployments))
+    def _router(*deployments: dict) -> RoutingContext:
+        return Router(model_list=list(deployments))._core_ctx
 
     def test_model_info_base_model_is_preferred_over_the_deployment_name(self):
         router = self._router(
@@ -179,6 +194,83 @@ class TestDeploymentsPricedByBaseModel:
         )
         assert resolve_baseline(router, ["big"]).model == "azure/gpt-4.1"
 
+    def test_a_bedrock_profile_base_model_without_prices_is_priced_as_the_served_model(self, monkeypatch):
+        import litellm
+
+        cheap = "anthropic.savings-cheap-served-test"
+        big = "anthropic.savings-big-served-test"
+        profile = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/savings-test"
+        monkeypatch.setattr(
+            litellm,
+            "model_cost",
+            {
+                **litellm.model_cost,
+                cheap: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.01,
+                    "output_cost_per_token": 0.02,
+                },
+                big: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.03,
+                    "output_cost_per_token": 0.04,
+                },
+            },
+        )
+        router = self._router(
+            {"model_name": "by-arn", "litellm_params": {"model": f"bedrock/{profile}"}},
+            {"model_name": "cheap", "litellm_params": {"model": f"bedrock/converse/{cheap}"}},
+            {
+                "model_name": "big",
+                "litellm_params": {"model": f"bedrock/converse/{big}", "model_id": profile},
+                "model_info": {"base_model": f"bedrock/{profile}"},
+            },
+        )
+        assert resolve_baseline(router, ["cheap", "big"]).model == f"bedrock/converse/{big}"
+
+    def test_a_bedrock_prefixed_profile_base_model_is_priced_at_its_profile_row(self, monkeypatch):
+        import litellm
+
+        cheap = "anthropic.savings-profile-cheap-test"
+        served = "anthropic.savings-profile-served-test"
+        profile = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/savings-row-test"
+        monkeypatch.setattr(
+            litellm,
+            "model_cost",
+            {
+                **litellm.model_cost,
+                cheap: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.01,
+                    "output_cost_per_token": 0.02,
+                },
+                served: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+                profile: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.05,
+                    "output_cost_per_token": 0.06,
+                },
+            },
+        )
+        router = self._router(
+            {"model_name": "cheap", "litellm_params": {"model": f"bedrock/converse/{cheap}"}},
+            {
+                "model_name": "profile",
+                "litellm_params": {"model": f"bedrock/converse/{served}"},
+                "model_info": {"base_model": f"bedrock/{profile}"},
+            },
+        )
+        assert resolve_baseline(router, ["cheap", "profile"]).model == f"bedrock/{profile}"
+
 
 class TestDeploymentPricingOverrides:
     """A deployment may not be charged the public rate for the model it names."""
@@ -193,7 +285,7 @@ class TestDeploymentPricingOverrides:
                 {"model_name": "top", "litellm_params": {"model": "anthropic/claude-opus-5"}},
             ]
         )
-        assert resolve_baseline(router, ["cheap", "top"]).model == "anthropic/claude-opus-5"
+        assert resolve_baseline(router._core_ctx, ["cheap", "top"]).model == "anthropic/claude-opus-5"
 
         overridden = Router(
             model_list=[
@@ -208,4 +300,4 @@ class TestDeploymentPricingOverrides:
                 {"model_name": "top", "litellm_params": {"model": "anthropic/claude-opus-5"}},
             ]
         )
-        assert resolve_baseline(overridden, ["cheap", "top"]).model == "anthropic/claude-haiku-4-5"
+        assert resolve_baseline(overridden._core_ctx, ["cheap", "top"]).model == "anthropic/claude-haiku-4-5"

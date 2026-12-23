@@ -1,12 +1,15 @@
 import json
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
+from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.types.integrations.otel_span_attributes import SpanAttributes
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
-    Span = _Span | Any
+    Span = _Span
 else:
     Span = Any
 
@@ -24,7 +27,7 @@ class LangtraceAttributes:
     This class is used to save trace attributes to Langtrace's spans
     """
 
-    def set_langtrace_attributes(self, span: Span, kwargs, response_obj):
+    def set_langtrace_attributes(self, span: Span, kwargs, response_obj: object):
         """
         This function is used to log the event to Langtrace
         """
@@ -36,7 +39,7 @@ class LangtraceAttributes:
         self.set_response_attributes(span, response_obj)
         self.set_usage_attributes(span, response_obj)
 
-    def set_request_attributes(self, span: Span, kwargs, vendor):
+    def set_request_attributes(self, span: Span, kwargs: Mapping[str, object], vendor: object):
         """
         This function is used to get span attributes for the LLM request
         """
@@ -55,12 +58,12 @@ class LangtraceAttributes:
             SpanAttributes.LLM_PRESENCE_PENALTY.value: kwargs.get("presence_penalty"),
         }
 
-        prompts: Final = kwargs.get("messages")
+        prompts: Final = logged_request_messages(kwargs.get("messages"))
 
         if prompts:
             span.add_event(
                 name="gen_ai.content.prompt",
-                attributes={SpanAttributes.LLM_PROMPTS.value: json.dumps(prompts)},
+                attributes={SpanAttributes.LLM_PROMPTS.value: json.dumps(prompts, default=jsonable_or_str)},
             )
 
         self.set_span_attributes(span, span_attributes)

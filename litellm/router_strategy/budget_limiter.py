@@ -22,11 +22,11 @@ import asyncio
 import builtins
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
+from datetime import datetime, timezone
 from itertools import groupby
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 from pydantic import TypeAdapter
 
@@ -34,25 +34,88 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm.caching.caching import DualCache
-from litellm.caching.redis_cache import RedisCache, RedisPipelineIncrementOperation, log_redis_failure
+from litellm.caching.redis_cache import (
+    RedisCache,
+    RedisCircuitBreakerOpenError,
+    RedisPipelineIncrementOperation,
+    log_redis_failure,
+)
 from litellm.integrations.custom_logger import CustomLogger, Span
+from litellm.litellm_core_utils.batch_utils import (
+    ChargeOnceJob,
+    defers_batch_cost,
+    job_charged_once_marker_key,
+    job_to_charge_once,
+)
 from litellm.litellm_core_utils.core_helpers import (
-    get_metadata_variable_name_from_kwargs,
+    require_attributes,
 )
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds_from
+from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.router_strategy.tag_based_routing import get_tags_from_request_kwargs
-from litellm.router_utils.batch_utils import batch_charged_once_marker_key, batch_id_to_charge_once
 from litellm.router_utils.cooldown_callbacks import (
     get_prometheus_logger_from_callbacks,
 )
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.router import DeploymentTypedDict, LiteLLM_Params, RouterErrors
-from litellm.types.utils import BudgetConfig, GenericBudgetConfigType, StandardLoggingPayload
+from litellm.types.router import LiteLLM_Params, RouterErrors
+from litellm.types.utils import BudgetConfig, FailureLoggedCost, GenericBudgetConfigType, StandardLoggingPayload
 from litellm.types.utils import BudgetConfig as GenericBudgetInfo
 
 DEFAULT_REDIS_SYNC_INTERVAL: Final = 1
 _CALLBACK_FIELDS: Final = TypeAdapter(dict[str, object])
-_BATCH_CHARGE_VALUES: Final = TypeAdapter(tuple[object, float])
+_JOB_CHARGE_VALUES: Final = TypeAdapter(tuple[object, float])
+_PAYLOADLESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    (
+        "_arealtime",
+        "aget_interaction",
+        "adelete_interaction",
+        "acancel_interaction",
+        "acreate_realtime_client_secret",
+        "acreate_realtime_transcription_session",
+        "arealtime_calls",
+        "acreate_realtime_translation_client_secret",
+        "arealtime_translation_calls",
+    )
+)
+
+
+class _SupportsGet(Protocol):
+    def get(self, key: str, default: object = None, /) -> object: ...
+
+
+def _billed_failure_cost(kwargs: Mapping[str, object]) -> float:
+    payload: Final = kwargs.get("standard_logging_object")
+    cost: Final = _CALLBACK_FIELDS.validate_python(payload).get("response_cost") if isinstance(payload, dict) else None
+    return float(cost) if isinstance(cost, int | float) else 0.0
+
+
+def cost_left_after_failed_attempts(kwargs: Mapping[str, object], response_cost: float) -> float:
+    already_counted: Final = kwargs.get("failure_logged_cost_billed_on_success")
+    if not isinstance(already_counted, FailureLoggedCost):
+        return response_cost
+    return max(response_cost - already_counted.cost, 0.0)
+
+
+def _model_info_id(deployment: Mapping[str, object]) -> object:
+    return require_attributes(deployment.get("model_info", {}), _SupportsGet, "get").get("id")
+
+
+def _deployment_budget(deployment: Mapping[str, object]) -> tuple[object, GenericBudgetInfo] | None:
+    litellm_params: Final = deployment.get("litellm_params", {})
+    model_id: Final = require_attributes(deployment.get("model_info") or {}, _SupportsGet, "get").get("id")
+    params: Final = require_attributes(litellm_params, _SupportsGet, "get")
+    max_budget: Final = params.get("max_budget")
+    budget_duration: Final = params.get("budget_duration")
+
+    verbose_router_logger.debug(
+        "Init Deployment Budget: max_budget: %s, budget_duration: %s, model_id: %s",
+        max_budget,
+        budget_duration,
+        model_id,
+    )
+    if max_budget is None or budget_duration is None or model_id is None:
+        return None
+    return model_id, GenericBudgetInfo(time_period=budget_duration, budget_limit=max_budget)
 
 
 class _LiteLLMParamsDictView:
@@ -119,7 +182,7 @@ class RouterBudgetLimiting(CustomLogger):
         self,
         dual_cache: DualCache,
         provider_budget_config: dict | None,
-        model_list: list[DeploymentTypedDict | dict[str, Any]] | None = None,
+        model_list: Sequence[Mapping[str, object]] | None = None,
         clock: Callable[[], float] = time.time,
     ):
         self.dual_cache = dual_cache
@@ -130,9 +193,10 @@ class RouterBudgetLimiting(CustomLogger):
         self._detached_increment_operations: tuple[RedisPipelineIncrementOperation, ...] | None = None
         self._sync_task: asyncio.Task[None] = asyncio.create_task(self.periodic_sync_in_memory_spend_with_redis())
         self._retired = False
+        self._provider_windows_to_reopen: frozenset[str] = frozenset()
         self._flush_after_retire: asyncio.Task[None] | None = None
         self.provider_budget_config: GenericBudgetConfigType | None = provider_budget_config
-        self.deployment_budget_config: GenericBudgetConfigType | None = None
+        self.deployment_budget_config: Mapping[object, GenericBudgetInfo] | None = None
         self.tag_budget_config: GenericBudgetConfigType | None = None
         self._init_provider_budgets()
         self._init_deployment_budgets(model_list=model_list)
@@ -172,9 +236,9 @@ class RouterBudgetLimiting(CustomLogger):
         model: str,
         healthy_deployments: list,
         messages: list[AllMessageValues] | None,
-        request_kwargs: dict | None = None,
+        request_kwargs: dict[str, object] | None = None,
         parent_otel_span: Span | None = None,
-    ) -> list[dict]:
+    ) -> list[dict[str, object]]:
         """
         Filter out deployments that have exceeded their provider budget limit.
 
@@ -230,7 +294,6 @@ class RouterBudgetLimiting(CustomLogger):
                 potential_deployments=potential_deployments,
                 request_tags=get_tags_from_request_kwargs(
                     request_kwargs=request_kwargs,
-                    metadata_variable_name=get_metadata_variable_name_from_kwargs(request_kwargs or {}),
                 ),
             )
 
@@ -246,9 +309,9 @@ class RouterBudgetLimiting(CustomLogger):
     def _filter_out_deployments_above_budget(
         self,
         potential_deployments: list[dict[str, object]],
-        healthy_deployments: list[dict[str, Any]],
+        healthy_deployments: Sequence[dict[str, object]],
         provider_configs: dict[str, GenericBudgetInfo],
-        deployment_configs: dict[str, GenericBudgetInfo],
+        deployment_configs: Mapping[object, GenericBudgetInfo],
         deployment_providers: list[str | None],
         spend_map: dict[str, float],
         request_tags: list[str],
@@ -295,14 +358,14 @@ class RouterBudgetLimiting(CustomLogger):
             # Check deployment budget
             if self.deployment_budget_config and is_within_budget:
                 _model_name = deployment.get("model_name")
-                _litellm_params = deployment.get("litellm_params") or {}
+                _litellm_params = require_attributes(deployment.get("litellm_params") or {}, _SupportsGet, "get")
                 _litellm_model_name = _litellm_params.get("model")
-                model_id = deployment.get("model_info", {}).get("id")
+                model_id = _model_info_id(deployment)
                 if model_id in deployment_configs:
                     config = deployment_configs[model_id]
                     current_spend = spend_map.get(f"deployment_spend:{model_id}:{config.budget_duration}", 0.0)
                     if config.max_budget and current_spend >= config.max_budget:
-                        debug_msg = f"Exceeded budget for deployment model_name: {_model_name}, litellm_params.model: {_litellm_model_name}, model_id: {model_id}: {current_spend} >= {config.budget_duration}"
+                        debug_msg = f"Exceeded budget for deployment model_name: {_model_name}, litellm_params.model: {_litellm_model_name}, model_id: {model_id}: {current_spend} >= {config.max_budget}"
                         verbose_router_logger.debug(debug_msg)
                         deployment_above_budget_info += f"{debug_msg}\n"
                         is_within_budget = False
@@ -329,12 +392,12 @@ class RouterBudgetLimiting(CustomLogger):
 
     async def _async_get_cache_keys_for_router_budget_limiting(
         self,
-        healthy_deployments: list[dict[str, Any]],
-        request_kwargs: dict | None = None,
+        healthy_deployments: Sequence[Mapping[str, object]],
+        request_kwargs: Mapping[str, object] | None = None,
     ) -> tuple[
         list[str],
         dict[str, GenericBudgetInfo],
-        dict[str, GenericBudgetInfo],
+        dict[object, GenericBudgetInfo],
         list[str | None],
     ]:
         """
@@ -349,7 +412,7 @@ class RouterBudgetLimiting(CustomLogger):
         """
         cache_keys: Final[list[str]] = []
         provider_configs: Final[dict[str, GenericBudgetInfo]] = {}
-        deployment_configs: Final[dict[str, GenericBudgetInfo]] = {}
+        deployment_configs: Final[dict[object, GenericBudgetInfo]] = {}
         deployment_providers: Final[list[str | None]] = []
 
         # Resolve tags once before the loop (loop-invariant)
@@ -357,7 +420,6 @@ class RouterBudgetLimiting(CustomLogger):
         if self.tag_budget_config:
             _request_tags = get_tags_from_request_kwargs(
                 request_kwargs=request_kwargs,
-                metadata_variable_name=get_metadata_variable_name_from_kwargs(request_kwargs or {}),
             )
 
         for deployment in healthy_deployments:
@@ -373,7 +435,7 @@ class RouterBudgetLimiting(CustomLogger):
 
             # Check deployment budgets
             if self.deployment_budget_config:
-                model_id = deployment.get("model_info", {}).get("id")
+                model_id = _model_info_id(deployment)
                 if model_id is not None:
                     budget_config = self._get_budget_config_for_deployment(model_id)
                     if budget_config is not None:
@@ -535,23 +597,28 @@ class RouterBudgetLimiting(CustomLogger):
         return True
 
     @with_service_target("router_budgets")
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(self, kwargs, response_obj: object, start_time: object, end_time: object):
         """Original method now uses helper functions"""
         verbose_router_logger.debug("in RouterBudgetLimiting.async_log_success_event")
         callback_fields: Final = _CALLBACK_FIELDS.validate_python(kwargs)
-        if callback_fields.get("call_type") == "_arealtime":
+        call_type: Final = callback_fields.get("call_type")
+        if isinstance(call_type, str) and call_type in _PAYLOADLESS_CALL_TYPES:
             return
         standard_logging_payload: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object", None)
         if standard_logging_payload is None:
             raise ValueError("standard_logging_payload is required")
 
-        batch_response, response_cost = _BATCH_CHARGE_VALUES.validate_python(
+        polled_response, billed_cost = _JOB_CHARGE_VALUES.validate_python(
             (response_obj, _CALLBACK_FIELDS.validate_python(standard_logging_payload).get("response_cost", 0))
         )
+        response_cost: Final = cost_left_after_failed_attempts(callback_fields, billed_cost)
         model_id: Final[str] = str(standard_logging_payload.get("model_id", ""))
         custom_llm_provider: Final[str | None] = standard_logging_payload.get("custom_llm_provider")
 
-        batch_id: Final = batch_id_to_charge_once(callback_fields.get("call_type"), batch_response, response_cost)
+        if defers_batch_cost(callback_fields, polled_response):
+            return
+
+        job: Final = job_to_charge_once(callback_fields, polled_response, response_cost)
 
         budget_config: Final = (
             self._get_budget_config_for_provider(custom_llm_provider) if custom_llm_provider is not None else None
@@ -565,7 +632,7 @@ class RouterBudgetLimiting(CustomLogger):
                 spend_key=spend_key,
                 start_time_key=start_time_key,
                 response_cost=response_cost,
-                batch_id=batch_id,
+                job=job,
             )
 
         deployment_budget_config: Final = self._get_budget_config_for_deployment(model_id)
@@ -578,12 +645,11 @@ class RouterBudgetLimiting(CustomLogger):
                 spend_key=deployment_spend_key,
                 start_time_key=deployment_start_time_key,
                 response_cost=response_cost,
-                batch_id=batch_id,
+                job=job,
             )
 
         request_tags: Final = get_tags_from_request_kwargs(
             callback_fields,
-            metadata_variable_name=get_metadata_variable_name_from_kwargs(callback_fields),
         )
         if len(request_tags) > 0:
             for _tag in request_tags:
@@ -596,8 +662,17 @@ class RouterBudgetLimiting(CustomLogger):
                         spend_key=_tag_spend_key,
                         start_time_key=_tag_start_time_key,
                         response_cost=response_cost,
-                        batch_id=batch_id,
+                        job=job,
                     )
+
+    def logs_failed_attempt(self, exception: BaseException) -> bool:
+        return is_answer_without_an_image(exception)
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if _billed_failure_cost(kwargs) > 0:
+            await self.async_log_success_event(kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType]  # the success hook keeps CustomLogger's unannotated signature
 
     async def _increment_spend_for_key(
         self,
@@ -605,16 +680,24 @@ class RouterBudgetLimiting(CustomLogger):
         spend_key: str,
         start_time_key: str,
         response_cost: float,
-        batch_id: str | None = None,
+        job: ChargeOnceJob | None = None,
     ):
         if budget_config.budget_duration is None:
             return
 
         current_time: Final = self._clock()
         new_window_seconds: Final = budget_window_seconds(current_time, budget_config.budget_duration)
-        if batch_id is not None and not await self._claim_batch_charge(spend_key, batch_id, new_window_seconds):
+        if job is not None and not await self._claim_job_charge(spend_key, job, new_window_seconds):
+            if job.repeat_poll_cost > 0:
+                await self._increment_spend_for_key(
+                    budget_config=budget_config,
+                    spend_key=spend_key,
+                    start_time_key=start_time_key,
+                    response_cost=job.repeat_poll_cost,
+                )
             return
 
+        await self._reopen_provider_budget(start_time_key)
         budget_start: Final = await self._get_or_set_budget_start_time(
             start_time_key=start_time_key,
             current_time=current_time,
@@ -639,8 +722,8 @@ class RouterBudgetLimiting(CustomLogger):
 
         verbose_router_logger.debug("Incremented spend for %s by %s", spend_key, response_cost)
 
-    async def _claim_batch_charge(self, spend_key: str, batch_id: str, ttl_seconds: int) -> bool:
-        marker_key: Final = batch_charged_once_marker_key(spend_key=spend_key, batch_id=batch_id)
+    async def _claim_job_charge(self, spend_key: str, job: ChargeOnceJob, ttl_seconds: int) -> bool:
+        marker_key: Final = job_charged_once_marker_key(spend_key=spend_key, job=job)
         redis_cache: Final = self.dual_cache.redis_cache
         if redis_cache is not None:
             polls: Final = await redis_cache.async_increment(key=marker_key, value=1, ttl=ttl_seconds, refresh_ttl=True)
@@ -716,7 +799,7 @@ class RouterBudgetLimiting(CustomLogger):
         if redis_cache is None or not await self._flush_queued_increment_operations(redis_cache):
             return
 
-        cache_keys: Final = []
+        cache_keys: Final[list[str]] = []
 
         if self.provider_budget_config is not None:
             for provider, config in self.provider_budget_config.items():
@@ -753,7 +836,7 @@ class RouterBudgetLimiting(CustomLogger):
 
     def _get_budget_config_for_deployment(
         self,
-        model_id: str,
+        model_id: object,
     ) -> GenericBudgetInfo | None:
         if self.deployment_budget_config is None:
             return None
@@ -769,7 +852,7 @@ class RouterBudgetLimiting(CustomLogger):
             return None
         return self.tag_budget_config.get(tag, None)
 
-    def _get_llm_provider_for_deployment(self, deployment: dict) -> str | None:
+    def _get_llm_provider_for_deployment(self, deployment: Mapping[str, object]) -> str | None:
         try:
             deployment_litellm_params: Final = deployment.get("litellm_params") or {}
 
@@ -849,7 +932,7 @@ class RouterBudgetLimiting(CustomLogger):
         if ttl_seconds is None:
             return None
 
-        return (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat()
+        return datetime.fromtimestamp(self._clock() + ttl_seconds, tz=timezone.utc).isoformat()
 
     async def _init_provider_budget_in_cache(self, provider: str, budget_config: GenericBudgetInfo):
         """
@@ -877,8 +960,8 @@ class RouterBudgetLimiting(CustomLogger):
 
     @staticmethod
     def should_init_router_budget_limiter(
-        provider_budget_config: dict | None,
-        model_list: list[DeploymentTypedDict] | list[dict[str, Any]] | None = None,
+        provider_budget_config: Mapping[str, object] | None,
+        model_list: Sequence[Mapping[str, object]] | None = None,
     ):
         """
         Returns `True` if the router budget routing settings are set and RouterBudgetLimiting should be initialized
@@ -898,7 +981,7 @@ class RouterBudgetLimiting(CustomLogger):
             return False
 
         for _model in model_list:
-            _litellm_params = _model.get("litellm_params", {})
+            _litellm_params = require_attributes(_model.get("litellm_params", {}), _SupportsGet, "get")
             if _litellm_params.get("max_budget") or _litellm_params.get("budget_duration") is not None:
                 return True
         return False
@@ -926,39 +1009,63 @@ class RouterBudgetLimiting(CustomLogger):
 
             verbose_router_logger.debug("Initalized Provider budget config: %s", self.provider_budget_config)
 
+    def reopen_provider_budgets_from_shared_cache(self) -> None:
+        """
+        Called once Redis is attached to `dual_cache`. A window opened in memory before then would hide the
+        one the other workers share, so drop it and read or open the shared one. A provider whose window
+        cannot be read yet is tried again before its next charge.
+        """
+        self._provider_windows_to_reopen = frozenset(
+            f"provider_budget_start_time:{provider}" for provider in self.provider_budget_config or ()
+        )
+        try:
+            loop: Final = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for start_time_key in self._provider_windows_to_reopen:
+            loop.create_task(self._reopen_provider_budget(start_time_key))
+
+    @with_service_target("router_budgets")
+    async def _reopen_provider_budget(self, start_time_key: str) -> None:
+        redis_cache: Final = self.dual_cache.redis_cache
+        if start_time_key not in self._provider_windows_to_reopen or redis_cache is None:
+            return
+        from redis.exceptions import RedisError
+
+        provider: Final = start_time_key.removeprefix("provider_budget_start_time:")
+        try:
+            await redis_cache.async_get_cache(start_time_key, raise_on_error=True)
+        except (RedisError, RedisCircuitBreakerOpenError, OSError, asyncio.TimeoutError, ValueError, SyntaxError) as e:
+            # An unreadable Redis is not an empty one: keep the local window rather than open a new shared one.
+            verbose_router_logger.warning("Provider budget window for %s not read from Redis: %s", provider, e)
+            return
+        budget_config: Final = self._get_budget_config_for_provider(provider)
+        if start_time_key not in self._provider_windows_to_reopen or budget_config is None:
+            return
+        self._provider_windows_to_reopen = self._provider_windows_to_reopen - {start_time_key}
+        await self._open_shared_provider_window(provider, budget_config)
+
+    def _open_shared_provider_window(self, provider: str, budget_config: GenericBudgetInfo) -> Awaitable[None]:
+        self.dual_cache.in_memory_cache.delete_cache(f"provider_budget_start_time:{provider}")
+        self.dual_cache.in_memory_cache.delete_cache(f"provider_spend:{provider}:{budget_config.budget_duration}")
+        return self._init_provider_budget_in_cache(provider=provider, budget_config=budget_config)
+
     def _init_deployment_budgets(
         self,
-        model_list: list[DeploymentTypedDict | dict[str, Any]] | None = None,
+        model_list: Sequence[Mapping[str, object]] | None = None,
     ):
         if model_list is None:
             return
-        for _model in model_list:
-            _litellm_params = _model.get("litellm_params", {})
-            _model_info: dict = _model.get("model_info") or {}
-            _model_id = _model_info.get("id")
-            _max_budget = _litellm_params.get("max_budget")
-            _budget_duration = _litellm_params.get("budget_duration")
-
-            verbose_router_logger.debug(
-                "Init Deployment Budget: max_budget: %s, budget_duration: %s, model_id: %s",
-                _max_budget,
-                _budget_duration,
-                _model_id,
-            )
-            if _max_budget is not None and _budget_duration is not None and _model_id is not None:
-                _budget_config = GenericBudgetInfo(
-                    time_period=_budget_duration,
-                    budget_limit=_max_budget,
-                )
-                if self.deployment_budget_config is None:
-                    self.deployment_budget_config = {}
-                self.deployment_budget_config[_model_id] = _budget_config
+        for model_id, budget in filter(None, map(_deployment_budget, model_list)):
+            if not isinstance(self.deployment_budget_config, MutableMapping):
+                self.deployment_budget_config = dict(self.deployment_budget_config or {})
+            self.deployment_budget_config[model_id] = budget
 
         verbose_router_logger.debug("Initialized Deployment Budget Config: %s", self.deployment_budget_config)
 
     def register_deployment_budget(
         self,
-        deployment: dict[str, Any] | DeploymentTypedDict,
+        deployment: Mapping[str, object],
     ) -> None:
         """
         Register or refresh deployment-level budget config for a runtime-added deployment.
@@ -966,7 +1073,7 @@ class RouterBudgetLimiting(CustomLogger):
         self._init_deployment_budgets(model_list=[deployment])
 
     def unregister_deployment_budget(self, model_id: str) -> None:
-        if self.deployment_budget_config is None:
+        if not isinstance(self.deployment_budget_config, MutableMapping):
             return
         self.deployment_budget_config.pop(model_id, None)
         if len(self.deployment_budget_config) == 0:

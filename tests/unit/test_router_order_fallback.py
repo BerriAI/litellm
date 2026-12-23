@@ -7,17 +7,19 @@ when lower order deployments fail.
 """
 
 import json
-from typing import Final, Optional
+from typing import Callable, Final, Optional
 
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
 from openai import AsyncOpenAI
 
 import litellm
 from litellm import Router
-from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.router_utils.prompt_caching_cache import PromptCachingCache
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import RouterRateLimitError
 from litellm.utils import get_deployment_order, get_order_filtered_deployments
 
@@ -95,8 +97,9 @@ class TestGetOrderFilteredDeployments:
         assert len(result) == 2
 
 
-def test_get_deployment_order_returns_unvalidated_order():
-    assert get_deployment_order({"litellm_params": {"order": "first"}}) == "first"
+def test_get_deployment_order_reads_a_non_number_as_unordered():
+    assert get_deployment_order({"litellm_params": {"order": "first"}}) is None
+    assert get_deployment_order({"litellm_params": {"order": "2"}}) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -474,6 +477,172 @@ async def test_router_order_fallback_does_not_reselect_order_1_when_order_2_is_f
 
 
 @pytest.mark.asyncio
+async def test_router_order_fallback_keeps_the_provider_error_when_the_next_order_has_no_matching_deployment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    provider_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(401, json={"error": {"message": "bad credential", "type": "invalid_request_error"}})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "gpt-4o", "api_key": "key", "order": 1, "tags": ["provider:first"]},
+                "model_info": {"id": "first"},
+            },
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "gpt-4o",
+                    "api_key": "key",
+                    "mock_response": "never reached",
+                    "order": 2,
+                    "tags": ["provider:second"],
+                },
+                "model_info": {"id": "second"},
+            },
+        ],
+        enable_tag_filtering=True,
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+
+    with pytest.raises(litellm.AuthenticationError) as exc_info:
+        await router.acompletion(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={"tags": ["&provider:first"]},
+        )
+
+    assert exc_info.value.status_code == 401
+    assert provider_route.call_count == 1
+
+
+def _capacity_refusal() -> Exception:
+    return HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
+
+
+@pytest.mark.parametrize(
+    ("refusal", "tries_let_through", "num_retries", "first_response", "later_tiers", "raised"),
+    [
+        pytest.param(
+            _capacity_refusal,
+            (),
+            0,
+            "never reached",
+            [("second", "provider:second", "never reached")],
+            (HTTPException, 429, "capacity_limit", {"Retry-After": "7"}),
+            id="a refusal with a status stays when the next order has no matching deployment",
+        ),
+        pytest.param(
+            lambda: ValueError("filter bug"),
+            (),
+            0,
+            "never reached",
+            [("second", "provider:second", "never reached")],
+            (RouterRateLimitError, 429, None, None),
+            id="a plain error from the filter gives way to the empty order",
+        ),
+        pytest.param(
+            _capacity_refusal,
+            (),
+            0,
+            "never reached",
+            [
+                ("second", "provider:first", "litellm.InternalServerError"),
+                ("third", "provider:third", "never reached"),
+            ],
+            (RouterRateLimitError, 429, None, None),
+            id="a refusal gives way once a later order called a deployment that failed",
+        ),
+        pytest.param(
+            _capacity_refusal,
+            (1,),
+            1,
+            "litellm.InternalServerError",
+            [("second", "provider:second", "never reached")],
+            (RouterRateLimitError, 429, None, None),
+            id="a refusal of the retry gives way once the first try called a deployment that failed",
+        ),
+        pytest.param(
+            _capacity_refusal,
+            (2,),
+            2,
+            "litellm.InternalServerError",
+            [("second", "provider:second", "never reached")],
+            (RouterRateLimitError, 429, None, None),
+            id="a refusal of the last retry gives way once an earlier retry called a deployment that failed",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_router_order_fallback_ending_on_an_order_with_no_matching_deployment_after_a_filter_refusal(
+    refusal: Callable[[], Exception],
+    tries_let_through: tuple[int, ...],
+    num_retries: int,
+    first_response: str,
+    later_tiers: list[tuple[str, str, str]],
+    raised: tuple[type[Exception], int, Optional[str], Optional[dict[str, str]]],
+):
+    class _RefuseOrder1(CustomLogger):
+        calls: int = 0
+
+        async def async_filter_deployments(
+            self,
+            model: str,
+            healthy_deployments: list[dict[str, object]],
+            messages: Optional[list[AllMessageValues]],
+            request_kwargs: Optional[dict[str, object]] = None,
+            parent_otel_span: Optional[Span] = None,
+        ) -> list[dict[str, object]]:
+            self.calls += 1
+            if (request_kwargs or {}).get("_target_order") in (None, 1) and self.calls not in tries_let_through:
+                raise refusal()
+            return healthy_deployments
+
+    refuse_order_1: Final = _RefuseOrder1()
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "gpt-4o",
+                    "api_key": "key",
+                    "mock_response": mock_response,
+                    "order": order,
+                    "tags": [tag],
+                },
+                "model_info": {"id": name},
+            }
+            for order, (name, tag, mock_response) in enumerate(
+                [("first", "provider:first", first_response), *later_tiers], 1
+            )
+        ],
+        enable_tag_filtering=True,
+        num_retries=num_retries,
+        disable_cooldowns=True,
+    )
+    litellm.callbacks.append(refuse_order_1)
+    try:
+        with pytest.raises(raised[0]) as exc_info:
+            await router.acompletion(
+                model="test-model",
+                messages=[{"role": "user", "content": "hi"}],
+                metadata={"tags": ["&provider:first"]},
+            )
+    finally:
+        litellm.callbacks.remove(refuse_order_1)
+    error: Final = exc_info.value
+    assert (
+        type(error),
+        getattr(error, "status_code", None),
+        getattr(error, "detail", None),
+        getattr(error, "headers", None),
+    ) == raised
+
+
+@pytest.mark.asyncio
 async def test_router_order_fallback_ignores_prompt_cache_pin_on_target_order():
     messages = [{"role": "user", "content": "word " * 5000}]
     router = Router(
@@ -561,34 +730,6 @@ async def test_router_order_fallback_retries_keep_target_order():
 
 
 @pytest.mark.asyncio
-async def test_generic_api_call_strips_target_order_from_provider_kwargs():
-    captured: Final = {}
-
-    async def _fake_provider(**provider_kwargs):
-        captured.update(provider_kwargs)
-        return "ok"
-
-    router = Router(
-        model_list=[
-            {
-                "model_name": "test-model",
-                "litellm_params": {"model": "gpt-4o", "api_key": "key", "order": 2},
-                "model_info": {"id": "2"},
-            },
-        ],
-    )
-    response = await router._ageneric_api_call_with_fallbacks_helper(
-        model="test-model",
-        original_generic_function=_fake_provider,
-        _target_order=2,
-        messages=[{"role": "user", "content": "hi"}],
-    )
-    assert response == "ok"
-    assert captured["model"] == "gpt-4o"
-    assert "_target_order" not in captured
-
-
-@pytest.mark.asyncio
 async def test_text_completion_order_fallback_hop_does_not_send_target_order_upstream():
     upstream_bodies: Final[list[dict]] = []
 
@@ -644,7 +785,6 @@ async def test_text_completion_order_fallback_hop_does_not_send_target_order_ups
     assert response._hidden_params["model_id"] == "2"
     assert upstream_bodies
     assert all("_target_order" not in body for body in upstream_bodies)
-
 
 
 _OPENAI_RESPONSES_URL: Final = "https://api.openai.com/v1/responses"
@@ -791,24 +931,6 @@ async def test_responses_order_fallback_hop_keeps_the_encrypted_reasoning_the_sa
         _responses_history_with_order_1_reasoning(),
         _responses_history_with_order_1_reasoning(),
     ]
-
-
-def test_fallback_hop_reads_the_deployment_that_just_failed_from_the_metadata_bucket_it_writes():
-    router: Final = _two_openai_orders_on_one_encryption_boundary_router()
-    order_2: Final = router.get_deployment(model_id="openai-order-2").model_dump(exclude_none=True)
-    hop_input: Final = _responses_history_with_order_1_reasoning()
-    hop_kwargs: Final = {
-        "model": "gpt-6-astra",
-        "input": hop_input,
-        "fallback_depth": 1,
-        "metadata": {"model_info": {"id": "openai-order-1"}},
-        "litellm_metadata": {"previous_models": [{"deployment_id": None}]},
-    }
-
-    router._update_kwargs_with_deployment(deployment=order_2, kwargs=hop_kwargs)
-
-    assert hop_input == _responses_history_with_order_1_reasoning()
-    assert hop_kwargs["metadata"]["model_info"]["id"] == "openai-order-2"
 
 
 def test_check_non_standard_fallback_format():

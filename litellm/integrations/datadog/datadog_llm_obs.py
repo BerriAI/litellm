@@ -21,6 +21,10 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import REDACTED_BY_LITELLM, REDACTED_BY_LITELM_STRING
+from litellm.cost.shared.cache_tokens import (
+    extract_cache_creation_tokens,
+    extract_cache_read_tokens,
+)
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.datadog.datadog_handler import (
     get_datadog_base_url_from_env,
@@ -32,11 +36,8 @@ from litellm.integrations.datadog.datadog_mock_client import (
     create_mock_datadog_client,
     should_use_datadog_mock,
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
-from litellm.litellm_core_utils.llm_cost_calc.cache_tokens import (
-    extract_cache_creation_tokens,
-    extract_cache_read_tokens,
-)
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     handle_any_messages_to_chat_completion_str_messages_conversion,
@@ -44,11 +45,25 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
+from litellm.litellm_core_utils.thread_pool_executor import executor
+from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
+    get_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params argument is a bare dict
     httpxSpecialProvider,
 )
 from litellm.types.integrations.datadog_llm_obs import *
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedChoice,
+    LoggedEmbeddingResponse,
+    LoggedImageResponse,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedRerankResponse,
+    LoggedTextResponse,
+    parse_logged_response,
+)
 from litellm.types.utils import (
     AUDIT_GUARDRAIL_FIELDS,
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
@@ -315,7 +330,10 @@ def _to_dd_tool_calls(message: Mapping[str, object]) -> tuple[ToolCall, ...]:
             tool_id=_text_field(tool_call, "id"),
             type=_text_field(tool_call, "type", "function"),
         )
-        for tool_call in (raw_tool_calls if isinstance(raw_tool_calls, list) else ())
+        for tool_call in (
+            *anthropic_server_tool_call_params(message),
+            *(raw_tool_calls if isinstance(raw_tool_calls, list) else ()),
+        )
         if isinstance(tool_call, dict)
         for function in [_mapping_field(tool_call, "function")]
     )
@@ -450,6 +468,24 @@ def _to_dd_tool_definitions(model_parameters: object) -> tuple[ToolDefinition, .
     )
 
 
+_SYNC_INTAKE_TIMEOUT_SECONDS: Final = 5.0
+_MAX_REMEMBERED_CALLS: Final = 10_000
+
+
+class _RememberedCalls:
+    def __init__(self) -> None:
+        self._call_ids: Final[dict[str, None]] = {}  # mutable-ok: bounded dedupe memory
+
+    def remember(self, call_id: str) -> None:
+        self._call_ids[call_id] = None
+        if len(self._call_ids) > _MAX_REMEMBERED_CALLS:
+            del self._call_ids[next(iter(self._call_ids))]
+
+    def forget(self, call_id: str) -> bool:
+        """True when the call was remembered."""
+        return self._call_ids.pop(call_id, "absent") is None
+
+
 class DataDogLLMObsLogger(CustomBatchLogger):
     def __init__(self, **kwargs):
         try:
@@ -484,9 +520,12 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             if dd_base_url:
                 self.intake_url = f"{dd_base_url}/api/intake/llm-obs/v1/trace/spans"
 
-            asyncio.create_task(self.periodic_flush())
+            self.sync_client = get_httpx_client()
             self.flush_lock = asyncio.Lock()
             self.log_queue: list[LLMObsPayload] = []
+            self._periodic_flush_task: asyncio.Task[None] | None = None
+            self._async_queued_sync_calls: Final = _RememberedCalls()
+            self._sync_sent_calls: Final = _RememberedCalls()
 
             #########################################################
             # Handle datadog_llm_observability_params set as litellm.datadog_llm_observability_params
@@ -494,6 +533,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             dict_datadog_llm_obs_params: Final = self._get_datadog_llm_obs_params()
             kwargs.update(dict_datadog_llm_obs_params)
             CustomBatchLogger.__init__(self, **kwargs, flush_lock=self.flush_lock)
+            self._ensure_periodic_flush()
         except Exception as e:
             verbose_logger.exception("DataDogLLMObs: Error initializing - %s", e)
             raise e
@@ -524,13 +564,13 @@ class DataDogLLMObsLogger(CustomBatchLogger):
 
         self.intake_url = f"https://api.{self.DD_SITE}/api/intake/llm-obs/v1/trace/spans"
 
-    def _get_datadog_llm_obs_params(self) -> dict:
+    def _get_datadog_llm_obs_params(self) -> Mapping[str, object]:
         """
         Get the datadog_llm_observability_params from litellm.datadog_llm_observability_params
 
         These are params specific to initializing the DataDogLLMObsLogger e.g. turn_off_message_logging
         """
-        dict_datadog_llm_obs_params: dict = {}
+        dict_datadog_llm_obs_params: dict[str, object] = {}
         if litellm.datadog_llm_observability_params is not None:
             if isinstance(litellm.datadog_llm_observability_params, DatadogLLMObsInitParams):
                 dict_datadog_llm_obs_params = litellm.datadog_llm_observability_params.model_dump(exclude_unset=True)
@@ -541,10 +581,127 @@ class DataDogLLMObsLogger(CustomBatchLogger):
                 ).model_dump(exclude_unset=True)
         return dict_datadog_llm_obs_params
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    def _ensure_periodic_flush(self) -> None:
         try:
+            loop: Final = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task: Final = self._periodic_flush_task
+        if task is None or task.done() or task.get_loop() is not loop:
+            self._periodic_flush_task = loop.create_task(self.periodic_flush())
+
+    def _intake_request(self, spans: Sequence[LLMObsPayload]) -> tuple[str, Mapping[str, str]]:
+        body: Final = safe_dumps(
+            {
+                "data": DDIntakePayload(
+                    type="span",
+                    attributes=DDSpanAttributes(
+                        ml_app=get_datadog_service(),
+                        # Datadog copies batch tags onto every span, and each span already carries DD_TAGS
+                        tags=get_datadog_tags(include_dd_tags=False),
+                        spans=list(spans),
+                    ),
+                ),
+            }
+        )
+        api_key_header: Final = {"DD-API-KEY": self.DD_API_KEY} if self.DD_API_KEY else {}
+        return body, {"Content-Type": "application/json", **api_key_header}
+
+    def _log_sync_event(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: create_llm_obs_payload takes the callback kwargs dict
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        from litellm.litellm_core_utils.litellm_logging import Logging
+
+        if not Logging.is_sync_litellm_request(_mapping_field(kwargs, "litellm_params")):
+            return
+        span: Final = self.create_llm_obs_payload(  # pyright: ignore[reportUnknownMemberType]  # bare dict param
+            self.redact_standard_logging_payload_from_model_call_details(kwargs), start_time, end_time
+        )
+        call_id: Final = str(kwargs.get("litellm_call_id"))
+        if self._async_queued_sync_calls.forget(call_id):
+            return
+        self._sync_sent_calls.remember(call_id)
+        if self._runs_on_event_loop():
+            self._ensure_periodic_flush()
+            self.log_queue.append(span)
+        elif not self._hand_off_sync_span(span):
+            self._send_sync_span(span)
+
+    @staticmethod
+    def _runs_on_event_loop() -> bool:
+        """True where a blocking send would stall every other request, as in a proxy logging a failed MCP tool call."""
+        try:
+            _ = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
+
+    def _hand_off_sync_span(self, span: LLMObsPayload) -> bool:
+        # The executor refuses work when its backlog is full or a script is exiting right after its call
+        try:
+            return not executor.submit(self._send_sync_span, span).cancelled()
+        except RuntimeError:
+            return False
+
+    def _send_sync_span(self, span: LLMObsPayload) -> None:
+        try:
+            body, headers = self._intake_request((span,))
+            response: Final = self.sync_client.post(  # pyright: ignore[reportUnknownMemberType]  # bare dict params
+                url=self.intake_url, content=body, headers=dict(headers), timeout=_SYNC_INTAKE_TIMEOUT_SECONDS
+            )
+            if response.status_code != 202:
+                verbose_logger.error(
+                    "DataDogLLMObs: Unexpected response - status_code: %s, text: %s",
+                    response.status_code,
+                    response.text,
+                )
+        except httpx.HTTPStatusError as e:
+            verbose_logger.exception("DataDogLLMObs: Error sending sync event - %s", e.response.text)
+        except Exception as e:
+            verbose_logger.exception("DataDogLLMObs: Error sending sync event - %s", e)
+
+    def log_success_event(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: the CustomLogger hook receives the callback kwargs dict
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        self._log_sync_event(kwargs, start_time, end_time)
+
+    def log_failure_event(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: the CustomLogger hook receives the callback kwargs dict
+        response_obj: object,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        self._log_sync_event(kwargs, start_time, end_time)
+
+    def _queues_async_span(self, kwargs: Mapping[str, object]) -> bool:
+        """False when the sync hook already sent this call's span, as it does first for a failed MCP tool call."""
+        from litellm.litellm_core_utils.litellm_logging import Logging
+
+        if not Logging.is_sync_litellm_request(_mapping_field(kwargs, "litellm_params")):
+            return True
+        call_id: Final = str(kwargs.get("litellm_call_id"))
+        if self._sync_sent_calls.forget(call_id):
+            return False
+        self._async_queued_sync_calls.remember(call_id)
+        return True
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ):
+        try:
+            self._ensure_periodic_flush()
             verbose_logger.debug("DataDogLLMObs: Logging success event for model %s", kwargs.get("model", "unknown"))
             payload: Final = self.create_llm_obs_payload(kwargs, start_time, end_time)
+            if not self._queues_async_span(kwargs):
+                return
             verbose_logger.debug("DataDogLLMObs: Payload: %s", payload)
             self.log_queue.append(payload)
 
@@ -553,10 +710,15 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         except Exception as e:
             verbose_logger.exception("DataDogLLMObs: Error logging success event - %s", e)
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ):
         try:
+            self._ensure_periodic_flush()
             verbose_logger.debug("DataDogLLMObs: Logging failure event for model %s", kwargs.get("model", "unknown"))
             payload: Final = self.create_llm_obs_payload(kwargs, start_time, end_time)
+            if not self._queues_async_span(kwargs):
+                return
             verbose_logger.debug("DataDogLLMObs: Payload: %s", payload)
             self.log_queue.append(payload)
 
@@ -575,31 +737,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             if self.is_mock_mode:
                 verbose_logger.debug("[DATADOG MOCK] Mock mode enabled - API calls will be intercepted")
 
-            # Prepare the payload
-            payload: Final = {
-                "data": DDIntakePayload(
-                    type="span",
-                    attributes=DDSpanAttributes(
-                        ml_app=get_datadog_service(),
-                        tags=get_datadog_tags(),
-                        spans=self.log_queue,
-                    ),
-                ),
-            }
-
-            # serialize datetime objects - for budget reset time in spend metrics
-            from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-
-            try:
-                verbose_logger.debug("payload %s", safe_dumps(payload))
-            except Exception as debug_error:
-                verbose_logger.debug("payload serialization failed: %s", str(debug_error))
-
-            json_payload: Final = safe_dumps(payload)
-
-            headers: Final = {"Content-Type": "application/json"}
-            if self.DD_API_KEY:
-                headers["DD-API-KEY"] = self.DD_API_KEY
+            json_payload, headers = self._intake_request(self.log_queue)
+            verbose_logger.debug("payload %s", json_payload)
 
             response: Final = await self.async_client.post(
                 url=self.intake_url,
@@ -652,10 +791,10 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         )
         span_kind: Final = self._get_datadog_span_kind(standard_logging_payload.get("call_type"), metadata_parent_id)
         router_fields: Final = _router_span_fields(standard_logging_payload, redact_prompt_text=redact_payload)
-        span_tags: Final = [
-            *get_datadog_tags(standard_logging_object=standard_logging_payload),
-            *_cost_dimension_tags(standard_logging_payload, router_fields),
-        ]
+        span_tags: Final = get_datadog_tags(
+            standard_logging_object=standard_logging_payload,
+            extra_tags=_cost_dimension_tags(standard_logging_payload, router_fields),
+        )
         payload_metadata: Final = self._get_dd_llm_obs_payload_metadata(
             standard_logging_payload,
             router_fields=router_fields,
@@ -842,11 +981,22 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         ]:
             try:
                 # Safely extract message from response_obj, handle failure cases
-                if isinstance(response_obj, dict) and "choices" in response_obj:
-                    choices: Final = response_obj["choices"]
-                    if choices and len(choices) > 0 and "message" in choices[0]:
-                        return _to_dd_messages([choices[0]["message"]])
-                return ()
+                match parse_logged_response(response_obj):
+                    case LoggedChatResponse(choices=(LoggedChoice(message=message, extra=extra), *_)):
+                        if message is not None:
+                            return _to_dd_messages([message])
+                        return _to_dd_messages([extra["message"]]) if "message" in extra else ()
+                    case (
+                        LoggedChatResponse()
+                        | LoggedEmbeddingResponse()
+                        | LoggedImageResponse()
+                        | LoggedRerankResponse()
+                        | LoggedTextResponse()
+                        | LoggedItemsResponse()
+                        | LoggedOtherResponse()
+                        | None
+                    ):
+                        return ()
             except (KeyError, IndexError, TypeError):
                 # In case of any error accessing the response structure, return empty list
                 return ()
@@ -891,12 +1041,6 @@ class DataDogLLMObsLogger(CustomBatchLogger):
 
         # Retrieval operations
         if call_type in [
-            CallTypes.get_assistants.value,
-            CallTypes.aget_assistants.value,
-            CallTypes.get_thread.value,
-            CallTypes.aget_thread.value,
-            CallTypes.get_messages.value,
-            CallTypes.aget_messages.value,
             CallTypes.afile_retrieve.value,
             CallTypes.file_retrieve.value,
             CallTypes.afile_list.value,
@@ -921,18 +1065,6 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             CallTypes.acancel_fine_tuning_job.value,
             CallTypes.list_fine_tuning_jobs.value,
             CallTypes.alist_fine_tuning_jobs.value,
-            CallTypes.create_assistants.value,
-            CallTypes.acreate_assistants.value,
-            CallTypes.delete_assistant.value,
-            CallTypes.adelete_assistant.value,
-            CallTypes.create_thread.value,
-            CallTypes.acreate_thread.value,
-            CallTypes.add_message.value,
-            CallTypes.a_add_message.value,
-            CallTypes.run_thread.value,
-            CallTypes.arun_thread.value,
-            CallTypes.run_thread_stream.value,
-            CallTypes.arun_thread_stream.value,
             CallTypes.file_delete.value,
             CallTypes.afile_delete.value,
             CallTypes.create_file.value,
@@ -961,7 +1093,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         router_fields: Mapping[str, object] | None = None,
         cost_tags: Sequence[str] = (),
         redact_prompt_text: bool = False,
-    ) -> dict[str, object]:
+    ) -> Mapping[str, object]:
         """
         Fields to track in DD LLM Observability metadata from litellm standard logging payload
         """
@@ -1042,8 +1174,8 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             return True
 
         # Fallback to model_parameters.stream for original request parameters
-        model_params: Final = standard_logging_payload.get("model_parameters", {})
-        if isinstance(model_params, dict):
+        model_params: Final = as_str_mapping(standard_logging_payload.get("model_parameters", {}))
+        if model_params is not None:
             stream_value = model_params.get("stream")
             if stream_value is True:
                 return True

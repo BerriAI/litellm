@@ -1,11 +1,17 @@
+import json
+from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
+import httpx
 import pytest
 
 import litellm
+from litellm.llms.aiohttp_openai.chat.transformation import AiohttpOpenAIChatConfig
 from litellm.llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
 from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.types.utils import ModelResponseStream
 
 
 class TestBaseLLMAIOHTTPHandler:
@@ -34,9 +40,7 @@ class TestBaseLLMAIOHTTPHandler:
 
         dynamic_session = Mock()
 
-        result = handler._get_async_client_session(
-            dynamic_client_session=dynamic_session
-        )
+        result = handler._get_async_client_session(dynamic_client_session=dynamic_session)
 
         assert result is dynamic_session
 
@@ -128,9 +132,7 @@ class TestBaseLLMAIOHTTPHandler:
 
         handler = BaseLLMAIOHTTPHandler(client_session=instance_session)
 
-        result = handler._get_async_client_session(
-            dynamic_client_session=dynamic_session
-        )
+        result = handler._get_async_client_session(dynamic_client_session=dynamic_session)
 
         assert result is dynamic_session
         assert result is not instance_session
@@ -233,9 +235,7 @@ class TestBaseLLMAIOHTTPHandler:
         mock_transport = Mock(spec=LiteLLMAiohttpTransport)
         mock_session = Mock()
 
-        handler = BaseLLMAIOHTTPHandler(
-            client_session=mock_session, transport=mock_transport
-        )
+        handler = BaseLLMAIOHTTPHandler(client_session=mock_session, transport=mock_transport)
 
         assert handler.transport is mock_transport
         assert handler._owns_transport is False
@@ -301,25 +301,15 @@ class TestBaseLLMAIOHTTPHandler:
         # Should not call aiohttp.ClientSession directly
         mock_client_session.assert_not_called()
 
-    @patch("aiohttp.ClientSession")
-    def test_create_client_session_with_connector(self, mock_client_session):
-        """Test session creation using connector"""
-        mock_connector = Mock(spec=aiohttp.BaseConnector)
-        mock_session_instance = Mock()
-        mock_client_session.return_value = mock_session_instance
-
-        handler = BaseLLMAIOHTTPHandler(connector=mock_connector)
-
-        result = handler._create_client_session_with_transport()
-
-        # Should create session with connector
-        mock_client_session.assert_called_once_with(connector=mock_connector)
-        assert result is mock_session_instance
+    @pytest.mark.asyncio
+    async def test_create_client_session_with_connector(self) -> None:
+        connector: Final = aiohttp.TCPConnector()
+        handler: Final = BaseLLMAIOHTTPHandler(connector=connector)
+        async with handler._create_client_session_with_transport() as session:
+            assert session.connector is connector
 
     @pytest.mark.asyncio
-    async def test_create_client_session_default_honors_global_ssl_verify_false(
-        self, monkeypatch: pytest.MonkeyPatch
-    ):
+    async def test_create_client_session_default_honors_global_ssl_verify_false(self, monkeypatch: pytest.MonkeyPatch):
         """Regression test for LIT-3369: `litellm.ssl_verify = False` (set via
         `litellm_settings.ssl_verify: false`) must reach the default session's
         connector instead of being ignored by a bare `aiohttp.ClientSession()`."""
@@ -346,9 +336,7 @@ class TestBaseLLMAIOHTTPHandler:
             await session.close()
             await handler.close()
 
-    def test_get_or_create_transport_resolves_global_ssl_verify(
-        self, monkeypatch: pytest.MonkeyPatch
-    ):
+    def test_get_or_create_transport_resolves_global_ssl_verify(self, monkeypatch: pytest.MonkeyPatch):
         """The lazily created transport must carry the resolved global ssl config."""
         monkeypatch.setattr(litellm, "ssl_verify", False)
 
@@ -445,3 +433,196 @@ class TestBaseLLMAIOHTTPHandler:
         # Should use transport, not connector
         mock_transport.get_valid_client_session.assert_called_once()
         assert result is mock_session_from_transport
+
+
+def test_make_sync_call_stream_keeps_unicode_line_separators_inside_a_delta() -> None:
+    text: Final = "before\u2028between\u2029after"
+    chunk: Final = {
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-5.5",
+        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+    }
+    body: Final = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\ndata: [DONE]\n\n".encode()
+    transport: Final = httpx.MockTransport(lambda request: httpx.Response(200, stream=httpx.ByteStream(body)))
+
+    completion_stream, _ = BaseLLMAIOHTTPHandler().make_sync_call(
+        provider_config=AiohttpOpenAIChatConfig(),
+        api_base="https://example.com/v1/chat/completions",
+        headers={},
+        data={"model": "gpt-5.5", "messages": []},
+        model="gpt-5.5",
+        messages=[],
+        logging_obj=Mock(),
+        litellm_params={},
+        timeout=5.0,
+        client=HTTPHandler(client=httpx.Client(transport=transport)),
+    )
+
+    contents: Final = [
+        chunk.choices[0].delta.content for chunk in completion_stream if isinstance(chunk, ModelResponseStream)
+    ]
+    assert contents == [text]
+
+
+def test_aiohttp_common_sync_call_records_recovered_provider_4xx_and_preserves_original_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import copy
+    import logging
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+
+    url: Final = "https://example.services.ai.azure.com/models/chat/completions"
+    original_body: Final[dict[str, object]] = {
+        "model": "Kimi-K2.6",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream_options": {"include_usage": True},
+    }
+    working_body: Final = copy.deepcopy(original_body)
+    first_response: Final = httpx.Response(
+        422,
+        json={
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Extra parameters ['stream_options'] are not allowed when extra-parameters is not set or set to be 'error'. Set extra-parameters to 'pass-through' to pass to the model.",
+            }
+        },
+        request=httpx.Request("POST", url),
+    )
+    second_response: Final = httpx.Response(
+        200,
+        json={"id": "chatcmpl-aio-1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+        request=httpx.Request("POST", url),
+    )
+    sync_client: Final = Mock(spec=HTTPHandler)
+    sync_client.post = Mock(
+        side_effect=[
+            httpx.HTTPStatusError("422", request=first_response.request, response=first_response),
+            second_response,
+        ]
+    )
+
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="Kimi-K2.6",
+        messages=working_body["messages"],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-aio-sync-1",
+        function_id="fn-aio-sync-1",
+    )
+    logging_obj.model_call_details["messages"] = working_body["messages"]
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": working_body}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        resp: Final = BaseLLMAIOHTTPHandler()._make_common_sync_call(
+            sync_httpx_client=sync_client,
+            provider_config=AzureAIStudioConfig(),
+            api_base=url,
+            headers={},
+            data=working_body,
+            timeout=5.0,
+            litellm_params={"drop_params": True},
+            logging_obj=logging_obj,
+        )
+
+    assert resp.status_code == 200
+    assert sync_client.post.call_count == 2
+    assert any(
+        r.levelno == logging.WARNING
+        and "status=422" in r.getMessage()
+        and "trigger=extra_params_drop" in r.getMessage()
+        and "attempt=2/2" in r.getMessage()
+        for r in caplog.records
+    )
+    assert working_body == original_body
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert logging_obj.model_call_details["retried_request_body"] == {
+        "model": "Kimi-K2.6",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    assert len(logging_obj.model_call_details["recovered_provider_errors"]) == 1
+    assert logging_obj.model_call_details["recovered_provider_errors"][0]["trigger"] == "extra_params_drop"
+
+
+def test_aiohttp_common_sync_call_retries_when_request_data_has_uncopyable_value() -> None:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+
+    class _UncopyableFormValue:
+        def __str__(self) -> str:
+            return "form-value"
+
+        def __deepcopy__(self, memo: dict[int, object]) -> object:
+            raise TypeError("cannot deepcopy _UncopyableFormValue")
+
+    url: Final = "https://azure-ai.example.test/models/chat/completions"
+    uncopyable: Final = _UncopyableFormValue()
+    working_body: Final[dict[str, object]] = {
+        "model": "Kimi-K2.6",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream_options": {"include_usage": True},
+        "custom": uncopyable,
+    }
+    first_response: Final = httpx.Response(
+        422,
+        json={
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Extra parameters ['stream_options'] are not allowed when extra-parameters is not set or set to be 'error'. Set extra-parameters to 'pass-through' to pass to the model.",
+            }
+        },
+        request=httpx.Request("POST", url),
+    )
+    second_response: Final = httpx.Response(
+        200,
+        json={"id": "chatcmpl-aio-2", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+        request=httpx.Request("POST", url),
+    )
+    sync_client: Final = Mock(spec=HTTPHandler)
+    sync_client.post = Mock(
+        side_effect=[
+            httpx.HTTPStatusError("422", request=first_response.request, response=first_response),
+            second_response,
+        ]
+    )
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="Kimi-K2.6",
+        messages=working_body["messages"],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-aio-sync-uncopyable",
+        function_id="fn-aio-sync-uncopyable",
+    )
+    logging_obj.model_call_details["messages"] = working_body["messages"]
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": working_body}
+
+    resp: Final = BaseLLMAIOHTTPHandler()._make_common_sync_call(
+        sync_httpx_client=sync_client,
+        provider_config=AzureAIStudioConfig(),
+        api_base=url,
+        headers={},
+        data=working_body,
+        timeout=5.0,
+        litellm_params={"drop_params": True},
+        logging_obj=logging_obj,
+    )
+
+    assert resp.status_code == 200
+    assert sync_client.post.call_count == 2
+    assert "stream_options" in working_body
+    assert "stream_options" not in logging_obj.model_call_details["retried_request_body"]
+    assert logging_obj.model_call_details["retried_request_body"]["custom"] is uncopyable
+    assert logging_obj.model_call_details["retried_request_body"]["messages"] is not working_body["messages"]
+    assert (
+        logging_obj.model_call_details["additional_args"]["complete_input_dict"]["messages"]
+        is not working_body["messages"]
+    )
+    assert len(logging_obj.model_call_details["recovered_provider_errors"]) == 1

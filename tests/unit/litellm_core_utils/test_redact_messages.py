@@ -9,41 +9,93 @@ import asyncio
 import copy
 import importlib
 import json
+import logging
 import os
+import pickle
+import sys
 import threading
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
+from functools import partial, reduce
+from itertools import chain
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Optional, Union
+from typing import Final, NoReturn, Optional, Protocol, Union, runtime_checkable
 from unittest.mock import patch
 
 import httpx
 import pytest
 import pytest_asyncio
-from pydantic import JsonValue
+from fastapi.encoders import jsonable_encoder
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from mcp.types import CallToolResult, TextContent
+from mcp.types import Tool as MCPTool
+from openai import AsyncOpenAI
+from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
+from pydantic import BaseModel, JsonValue, TypeAdapter
 
 import litellm
-from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE
+from litellm._logging import verbose_logger
+from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import Field, Patch
+from litellm.integrations.opentelemetry import OpenTelemetry
+from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot, ShadowEvalLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.litellm_core_utils.redact_messages import (
+    TokenDataCheckedFields,
     _redact_responses_api_output,
     _redacted_responses_api_response,
+    fully_redacted_response_obj_for_custom_logger,
     perform_redaction,
     redacted_model_call_details_for_custom_logger,
     redacted_standard_logging_payload,
     should_redact_message_logging,
 )
+from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRPageDimensions, OCRResponse, OCRUsageInfo
+from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.proxy.spend_tracking.compression_savings import extract_compression_saved_tokens
 from litellm.responses.main import mock_responses_api_response
+from litellm.types.agents import LiteLLMSendMessageResponse
+from litellm.types.decisions import (
+    ChoiceAnswer,
+    DecisionsResponse,
+    DecisionsUsage,
+    OpenAIChoiceAnswer,
+    OpenAIDecisionResponse,
+    OpenAIDecisionUsage,
+)
+from litellm.types.extraction import ExtractionAnswer, ExtractionResponse, ExtractionUsage
+from litellm.types.interactions.generated import InteractionsAPIResponse
+from litellm.types.llms.openai import (
+    HttpxBinaryResponseContent,
+    OpenAIFileObject,
+    OutputTextDeltaEvent,
+    ResponseCompletedEvent,
+)
+from litellm.types.rerank import RerankResponse
+from litellm.types.responses.main import build_web_search_call
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
+    ChatCompletionAudioResponse,
+    ImageResponse,
+    LiteLLMBatch,
+    LiteLLMRealtimeStreamLoggingObject,
     ModelResponse,
     ModelResponseStream,
     ResponsesAPIResponse,
     StandardLoggingPayload,
     TextCompletionResponse,
+    TranscriptionResponse,
+    Usage,
 )
+from litellm.types.videos.main import VideoObject
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 SECRET: Final = "private-redaction-canary"
@@ -53,12 +105,30 @@ SIGNATURE: Final = "opaque-thought-signature"
 def _provider_fields() -> dict[str, object]:
     return {
         "reasoning_content": SECRET,
+        "reasoning": SECRET,
+        "reasoning_text": SECRET,
+        "json_mode_preamble_text": SECRET,
+        "reasoning_details": [{"type": "reasoning.text", "text": SECRET, "index": 0, "format": "unknown"}],
         "thinking_blocks": [{"type": "thinking", "thinking": SECRET}],
         "reasoningContentBlocks": [{"reasoningText": {"text": SECRET}}],
+        "reasoningContent": {"reasoningText": {"text": SECRET}},
+        "annotations": [{"type": "file", "file": {"name": "notes.pdf", "content": [{"type": "text", "text": SECRET}]}}],
         "citations": [{"cited_text": SECRET}],
-        "thought_signatures": [SIGNATURE],
-        "compaction_blocks": [{"type": "compaction", "content": SECRET}],
+        "citationsContent": [{"citations": [{"location": {}}], "content": [{"text": SECRET}]}],
+        "citation": {"type": "char_location", "cited_text": SECRET},
+        "web_search_calls": [{"type": "web_search_call", "action": {"type": "search", "query": SECRET}}],
+        "web_search_results": [{"type": "web_search_tool_result", "content": [{"title": SECRET}]}],
+        "tool_results": [{"type": "web_fetch_tool_result", "content": {"text": SECRET}}],
+        "code_interpreter_results": [{"stdout": SECRET}],
+        "search_results": [{"object": "vector_store.search_results.page", "data": [{"content": [{"text": SECRET}]}]}],
+        "rerank_results": {"results": [{"document": {"text": SECRET}}]},
+        "executed_tools": [{"type": "search", "search_results": {"results": [{"content": SECRET}]}}],
+        "custom_outputs": {"answer": SECRET},
+        "tool_search_items": [{"type": "tool_search_output", "tools": [{"description": SECRET}]}],
+        "compaction_blocks": [{"type": "compaction", "content": SECRET, "signature": "compaction-signature"}],
+        "compaction_start": {"type": "compaction", "content": SECRET},
         "compaction_delta": {"type": "compaction_delta", "content": SECRET},
+        "thought_signatures": [SIGNATURE],
     }
 
 
@@ -110,6 +180,345 @@ def test_redaction_reuses_message_rules_for_request_body_and_provider_fields(sha
     assert result == original_result and params == original_params
 
 
+@pytest.mark.parametrize("shape", ["object", "stream_object", "dict_message", "dict_delta"])
+def test_redaction_drops_citation_annotations(shape: str) -> None:
+    annotation: Final = {
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": 0,
+            "end_index": 6,
+            "title": SECRET,
+            "url": f"https://intranet.example.com/{SECRET}",
+        },
+    }
+    body: Final = {"role": "assistant", "content": SECRET, "annotations": [annotation]}
+    result: Final = (
+        ModelResponse(choices=[{"index": 0, "message": body}])
+        if shape == "object"
+        else ModelResponseStream(choices=[{"index": 0, "delta": body}])
+        if shape == "stream_object"
+        else ModelResponse(choices=[{"index": 0, "message": body}]).model_dump()
+        if shape == "dict_message"
+        else {"choices": [{"index": 0, "delta": copy.deepcopy(body)}]}
+    )
+    original_result: Final = copy.deepcopy(result)
+
+    redacted: Final = perform_redaction({"litellm_params": _request_params({})}, result)
+
+    assert SECRET not in str(redacted), redacted
+    assert result == original_result
+
+
+@pytest.mark.parametrize("shape", ["object", "dict"])
+def test_redaction_drops_citation_annotations_in_responses_api_output(shape: str) -> None:
+    annotation: Final = {
+        "type": "url_citation",
+        "start_index": 0,
+        "end_index": 6,
+        "title": SECRET,
+        "url": f"https://intranet.example.com/{SECRET}",
+    }
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="us.amazon.nova-2-lite-v1:0",
+        object="response",
+        status="completed",
+        output=[
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": SECRET, "annotations": [annotation]}],
+            }
+        ],
+    )
+    result: Final = response if shape == "object" else response.model_dump()
+    original_result: Final = copy.deepcopy(result)
+
+    redacted: Final = perform_redaction({}, result)
+
+    assert SECRET not in str(redacted), redacted
+    assert result == original_result
+
+
+def _reasoning_items() -> list[dict[str, object]]:
+    return [{"type": "reasoning", "id": "rs_redaction", "summary": [{"type": "summary_text", "text": SECRET}]}]
+
+
+def _message_response() -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            {"index": 0, "message": {"role": "assistant", "content": "answer", "reasoning_items": _reasoning_items()}}
+        ]
+    )
+
+
+def _delta_choices() -> dict[str, object]:
+    return {"choices": [{"index": 0, "delta": {"content": "answer", "reasoning_items": _reasoning_items()}}]}
+
+
+@pytest.mark.parametrize(
+    ("details", "result"),
+    [
+        pytest.param({}, _message_response(), id="message_object"),
+        pytest.param({}, _message_response().model_dump(), id="message_dict"),
+        pytest.param({}, _delta_choices(), id="delta_dict"),
+        pytest.param(
+            {"stream": True, "complete_streaming_response": ModelResponseStream(**_delta_choices())},
+            None,
+            id="stream_chunk",
+        ),
+        pytest.param({"standard_logging_object": {"response": _message_response().model_dump()}}, None, id="logged"),
+        pytest.param({"standard_logging_object": {"response": _delta_choices()}}, None, id="logged_delta"),
+    ],
+)
+def test_redaction_hides_reasoning_item_summaries(details: dict[str, object], result: object) -> None:
+    assert SECRET in str(details) + str(result)
+
+    redacted: Final = perform_redaction(details, result)
+
+    assert SECRET not in str(redacted) and SECRET not in str(details), (redacted, details)
+
+
+def test_an_opted_out_callback_gets_a_text_completion_with_its_answer_redacted() -> None:
+    logprobs: Final = {
+        "tokens": [SECRET],
+        "token_logprobs": [-0.1],
+        "text_offset": [0],
+        "top_logprobs": [{SECRET: -0.1}],
+    }
+    response: Final = TextCompletionResponse(
+        choices=[{"index": 0, "text": SECRET, "logprobs": logprobs, "finish_reason": "stop"}]
+    )
+
+    redacted: Final = fully_redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+
+    assert isinstance(redacted, TextCompletionResponse)
+    assert redacted.choices[0].text == "redacted-by-litellm"
+    assert SECRET not in redacted.model_dump_json()
+    assert response.choices[0].text == SECRET, "the caller's own response is not redacted"
+
+
+def _as_plain_data(value: object) -> object:
+    if isinstance(value, BaseModel):
+        return value.model_dump()
+    if isinstance(value, dict):
+        return {key: _as_plain_data(item) for key, item in value.items()}
+    return [_as_plain_data(item) for item in value] if isinstance(value, list) else value
+
+
+def _nested_values(value: object) -> list[object]:
+    children: Final = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return [value, *chain.from_iterable(map(_nested_values, children))]
+
+
+def _logprob_tokens() -> list[dict[str, object]]:
+    token: Final[dict[str, object]] = {"token": SECRET, "bytes": list(SECRET.encode()), "logprob": -0.1}
+    return [{**token, "top_logprobs": [token]}]
+
+
+def _chat_choice_with_logprobs(body: str) -> dict[str, object]:
+    return {
+        "index": 0,
+        body: {"role": "assistant", "content": SECRET},
+        "logprobs": {"content": _logprob_tokens(), "refusal": None},
+    }
+
+
+@pytest.mark.parametrize("shape", ["object", "dict", "standard", "stream_chunk", "opted_out_callback"])
+def test_redaction_drops_the_answer_tokens_in_chat_logprobs_from_the_logged_response_only(shape: str) -> None:
+    response: Final = ModelResponse(choices=[_chat_choice_with_logprobs("message")])
+    chunk: Final = ModelResponseStream(choices=[_chat_choice_with_logprobs("delta")])
+    details: Final[dict[str, object]] = (
+        {"stream": True, "complete_streaming_response": chunk}
+        if shape == "stream_chunk"
+        else {"standard_logging_object": {"response": response.model_dump()}}
+        if shape == "standard"
+        else {}
+    )
+
+    redacted: Final = (
+        fully_redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+        if shape == "opted_out_callback"
+        else perform_redaction(details, response.model_dump() if shape == "dict" else response)
+    )
+
+    logged: Final = _as_plain_data([redacted, details])
+    assert SECRET not in json.dumps(logged), logged
+    assert list(SECRET.encode()) not in _nested_values(logged), logged
+    assert response.choices[0].logprobs.content[0].token == SECRET, "the caller's own response keeps its logprobs"
+
+
+@pytest.mark.parametrize("shape", ["object", "dict", "standard", "stream"])
+def test_redaction_drops_the_answer_tokens_in_responses_api_logprobs_from_the_logged_response_only(shape: str) -> None:
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="gpt-5.6",
+        object="response",
+        status="completed",
+        output=[
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": SECRET, "annotations": [], "logprobs": _logprob_tokens()}],
+            }
+        ],
+    )
+    details: Final[dict[str, object]] = (
+        {"stream": True, "complete_streaming_response": copy.deepcopy(response)} if shape == "stream" else {}
+    )
+
+    redacted: Final = (
+        redacted_standard_logging_payload({"response": response.model_dump()})
+        if shape == "standard"
+        else perform_redaction(details, response.model_dump() if shape == "dict" else response)
+    )
+
+    logged: Final = _as_plain_data([redacted, details])
+    assert SECRET not in json.dumps(logged), logged
+    assert list(SECRET.encode()) not in _nested_values(logged), logged
+    assert REDACTED_BY_LITELLM in json.dumps(logged), logged
+    assert response.output[0].content[0].logprobs[0].token == SECRET, "the caller's own response keeps its logprobs"
+
+
+def test_redaction_hides_the_answer_of_a_responses_api_reply_the_client_gets_as_sent() -> None:
+    served: Final = OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="gpt-5.6",
+        raw_response=httpx.Response(
+            200,
+            json={
+                "id": "resp_1",
+                "created_at": 1,
+                "model": "gpt-5.6",
+                "object": "response",
+                "status": "completed",
+                "truncation": "",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": SECRET, "annotations": []}],
+                    }
+                ],
+            },
+        ),
+        logging_obj=Logging(
+            model="gpt-5.6",
+            messages=[],
+            stream=False,
+            call_type="responses",
+            start_time=None,
+            litellm_call_id="test",
+            function_id="test",
+        ),
+    )
+
+    logged: Final = _as_plain_data(perform_redaction({}, served))
+
+    assert SECRET not in json.dumps(logged), logged
+    assert REDACTED_BY_LITELLM in json.dumps(logged), logged
+    assert jsonable_encoder(served)["output"][0]["content"][0]["text"] == SECRET
+
+
+def test_redaction_logs_a_responses_api_reply_whose_tool_choice_lists_allowed_tools() -> None:
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "get_weather"}, {"type": "clock"}],
+    }
+    served: Final = OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="gpt-5.6",
+        raw_response=httpx.Response(
+            200,
+            json={
+                "id": "resp_1",
+                "created_at": 1,
+                "model": "gpt-5.6",
+                "object": "response",
+                "status": "completed",
+                "tool_choice": tool_choice,
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": SECRET, "annotations": []}],
+                    }
+                ],
+            },
+        ),
+        logging_obj=Logging(
+            model="gpt-5.6",
+            messages=[],
+            stream=False,
+            call_type="responses",
+            start_time=None,
+            litellm_call_id="test",
+            function_id="test",
+        ),
+    )
+
+    logged: Final = _as_plain_data(perform_redaction({}, served))
+
+    assert SECRET not in json.dumps(logged), logged
+    assert isinstance(logged, dict) and logged["tool_choice"] == tool_choice
+    assert jsonable_encoder(served)["tool_choice"] == tool_choice
+
+
+def test_an_opted_out_callback_gets_neither_the_prompt_nor_the_answer_of_a_stream_chunk() -> None:
+    prompt_fields: Final = {"prompt_token_ids": [151644, 872], "prompt_text": f"<|im_start|>user\n{SECRET}"}
+    chunk: Final = ModelResponseStream(
+        choices=[litellm.utils.StreamingChoices(delta=litellm.utils.Delta(content=SECRET))], **prompt_fields
+    )
+
+    redacted: Final = fully_redacted_response_obj_for_custom_logger(chunk, CustomLogger(message_logging=False))
+
+    assert SECRET not in str(redacted)
+    assert "151644" not in str(redacted)
+    assert chunk.model_dump(include=set(prompt_fields)) == prompt_fields, "the caller's own chunk is not redacted"
+
+
+def test_an_opted_out_callback_gets_no_result_when_there_is_none() -> None:
+    assert fully_redacted_response_obj_for_custom_logger(None, CustomLogger(message_logging=False)) is None
+
+
+@pytest.mark.parametrize("shape", ["object", "dict_message", "dict_delta"])
+def test_redaction_redacts_a_chat_refusal(shape: str) -> None:
+    response: Final = ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": None, "refusal": SECRET}}]
+    )
+    result: Final = (
+        response
+        if shape == "object"
+        else {"choices": [{"index": 0, "delta": {"refusal": SECRET}}]}
+        if shape == "dict_delta"
+        else response.model_dump()
+    )
+
+    redacted: Final = perform_redaction({"litellm_params": _request_params({})}, result)
+
+    assert SECRET not in str(redacted), redacted
+
+
+@pytest.mark.parametrize("key", ["complete_streaming_response", "async_complete_streaming_response"])
+def test_streaming_redaction_redacts_a_delta_refusal(key: str) -> None:
+    response: Final = ModelResponseStream(
+        choices=[litellm.utils.StreamingChoices(delta=litellm.utils.Delta(refusal=SECRET))]
+    )
+
+    perform_redaction({"stream": True, key: response}, None)
+
+    assert SECRET not in str(response.choices[0].delta), response
+
+
 def test_redaction_redacts_reasoning_copied_into_hidden_params_in_place() -> None:
     hidden_params: Final = {"model_id": "deployment", "provider_specific_fields": _provider_fields()}
     original_hidden_params: Final = copy.deepcopy(hidden_params)
@@ -135,6 +544,46 @@ def test_per_callback_redaction_leaves_shared_request_body_and_hidden_params() -
     perform_redaction(details, None, redact_streaming_responses=False)
 
     assert details["litellm_params"] == original_params
+
+
+def _hidden_web_search_fields() -> dict[str, object]:
+    return {
+        "web_search_calls": [{"id": "ws_1", "type": "web_search_call", "action": {"type": "search", "query": SECRET}}],
+        "server_tool_calls": [
+            {
+                "id": "srvtoolu_1",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": json.dumps({"query": SECRET})},
+            }
+        ],
+        "web_search_results": [{"title": SECRET, "url": "https://example.com"}],
+    }
+
+
+def test_an_opted_out_callback_gets_no_search_query_in_the_response_hidden_params() -> None:
+    response: Final = ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": "answer"}}])
+    response._hidden_params = {"model_id": "deployment", "provider_specific_fields": _hidden_web_search_fields()}
+
+    redacted: Final = fully_redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+
+    assert isinstance(redacted, ModelResponse)
+    assert SECRET not in str(redacted._hidden_params), redacted._hidden_params
+    assert redacted._hidden_params["model_id"] == "deployment"
+    assert SECRET in str(response._hidden_params), "the caller's response must keep its fields"
+
+
+def test_an_opted_out_callback_gets_no_search_query_in_its_metadata_hidden_params() -> None:
+    metadata: Final[dict[str, object]] = {
+        "hidden_params": {"model_id": "deployment", "provider_specific_fields": _hidden_web_search_fields()}
+    }
+    details: Final[dict[str, object]] = {"litellm_params": _request_params(metadata)}
+    shared: Final = copy.deepcopy(details)
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, CustomLogger(message_logging=False))
+
+    assert SECRET not in str(redacted["litellm_params"]["metadata"]["hidden_params"]), redacted
+    assert redacted["litellm_params"]["metadata"]["hidden_params"]["model_id"] == "deployment"
+    assert details == shared, "the spend log and the other callbacks read the shared details"
 
 
 def test_logger_level_redaction_redacts_its_copy_of_the_request_body() -> None:
@@ -167,6 +616,223 @@ def test_streaming_redaction_redacts_delta_provider_fields_without_touching_the_
     assert fields == _provider_fields()
 
 
+def _audio_response() -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            litellm.Choices(
+                message=litellm.Message(
+                    content=None,
+                    audio=ChatCompletionAudioResponse(data=SECRET, expires_at=1, transcript="", id="audio_1"),
+                )
+            )
+        ]
+    )
+
+
+@pytest.mark.parametrize("key", ["complete_streaming_response", "async_complete_streaming_response"])
+def test_redaction_drops_audio_from_logged_response_objects_without_touching_the_client_response(key: str) -> None:
+    client_response: Final = _audio_response()
+    details: Final[dict[str, object]] = {"stream": True, key: _audio_response()}
+
+    redacted: Final = perform_redaction(details, client_response)
+
+    assert SECRET not in str(redacted), redacted
+    assert SECRET not in str(details[key]), details[key]
+    assert client_response.choices[0].message.audio is not None
+    assert client_response.choices[0].message.audio.data == SECRET
+
+
+@pytest.mark.parametrize("key", ["complete_streaming_response", "async_complete_streaming_response"])
+def test_streaming_redaction_drops_delta_audio(key: str) -> None:
+    response: Final = ModelResponseStream(
+        choices=[litellm.utils.StreamingChoices(delta=litellm.utils.Delta(audio={"data": SECRET}))]
+    )
+    details: Final[dict[str, object]] = {"stream": True, key: response}
+
+    perform_redaction(details, None)
+
+    assert SECRET not in str(response.choices[0].delta), response
+
+
+_IMAGE_URL: Final = f"https://example.com/generated.png?signature={SECRET}"
+
+
+def _image_response() -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            litellm.Choices(
+                message=litellm.Message(
+                    content=None,
+                    images=[{"index": 0, "type": "image_url", "image_url": {"url": _IMAGE_URL}}],
+                )
+            )
+        ]
+    )
+
+
+@pytest.mark.parametrize("shape", ["object", "dict", "standard"])
+def test_redaction_drops_generated_images_from_the_logged_chat_response_only(shape: str) -> None:
+    client_response: Final = _image_response()
+
+    redacted: Final = (
+        redacted_standard_logging_payload({"response": client_response.model_dump()})
+        if shape == "standard"
+        else perform_redaction({}, client_response if shape == "object" else client_response.model_dump())
+    )
+
+    assert SECRET not in str(redacted), redacted
+    assert client_response.choices[0].message.images == [
+        {"index": 0, "type": "image_url", "image_url": {"url": _IMAGE_URL}}
+    ]
+
+
+@pytest.mark.parametrize("key", ["complete_streaming_response", "async_complete_streaming_response"])
+def test_streaming_redaction_drops_delta_images(key: str) -> None:
+    response: Final = ModelResponseStream(
+        choices=[
+            litellm.utils.StreamingChoices(
+                delta=litellm.utils.Delta(images=[{"index": 0, "type": "image_url", "image_url": {"url": _IMAGE_URL}}])
+            )
+        ]
+    )
+
+    perform_redaction({"stream": True, key: response}, None)
+
+    assert SECRET not in str(response.choices[0].delta), response
+
+
+@pytest.mark.parametrize("shape", ["object", "dict", "standard"])
+def test_redaction_hides_the_image_generation_result_in_responses_api_output(shape: str) -> None:
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="gpt-5.6",
+        object="response",
+        status="completed",
+        output=[{"id": "ig_1", "type": "image_generation_call", "status": "completed", "result": SECRET}],
+    )
+
+    redacted: Final = (
+        redacted_standard_logging_payload({"response": response.model_dump()})["response"]
+        if shape == "standard"
+        else perform_redaction({}, response if shape == "object" else response.model_dump())
+    )
+
+    item: Final = redacted.output[0].model_dump() if shape == "object" else redacted["output"][0]
+    assert (item["id"], item["status"], item["result"]) == ("ig_1", "completed", REDACTED_BY_LITELLM)
+    assert response.output[0].result == SECRET
+
+
+_SECRET_URL: Final = f"https://example.com/?q={SECRET}"
+_WEB_SEARCH_CALL: Final = TypeAdapter(ResponseFunctionWebSearch)
+
+
+def _claude_fetch_call() -> ResponseFunctionWebSearch:
+    return build_web_search_call(
+        "srvtoolu_01Fetch", {"url": _SECRET_URL}, {"content": []}, status="in_progress", tool_name="web_fetch"
+    )
+
+
+def _web_call_summaries(
+    calls: Mapping[str, object] | Iterable[object],
+) -> list[tuple[str, str | None, dict[str, object]]]:
+    items: Final = calls.values() if isinstance(calls, dict) else calls
+    return [
+        (call.id, call.status, call.action.model_dump(exclude_none=True))
+        for call in (_WEB_SEARCH_CALL.validate_python(item) for item in items)
+    ]
+
+
+@pytest.mark.parametrize("shape", ["object", "dict"])
+def test_redaction_hides_claude_server_call_inputs_but_keeps_the_calls(shape: str) -> None:
+    response: Final = ModelResponse(
+        model="claude-opus-5-5",
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "provider_specific_fields": {
+                        "server_tool_calls": [
+                            {
+                                "id": "srvtoolu_01Fetch",
+                                "type": "function",
+                                "function": {"name": "web_fetch", "arguments": json.dumps({"url": _SECRET_URL})},
+                            }
+                        ],
+                        "web_search_calls": [
+                            _claude_fetch_call(),
+                            build_web_search_call(
+                                "srvtoolu_01Search", {"query": SECRET}, {"content": []}, status="in_progress"
+                            ),
+                        ],
+                    },
+                }
+            }
+        ],
+    )
+    result: Final = response if shape == "object" else response.model_dump()
+
+    redacted: Final = perform_redaction({}, result)
+
+    message: Final = (
+        redacted.choices[0].message if shape == "object" else SimpleNamespace(**redacted["choices"][0]["message"])
+    )
+    fields: Final = message.provider_specific_fields
+    assert fields["server_tool_calls"][0]["id"] == "srvtoolu_01Fetch"
+    assert fields["server_tool_calls"][0]["function"] == {"name": "web_fetch", "arguments": REDACTED_BY_LITELLM}
+    assert _web_call_summaries(fields["web_search_calls"]) == [
+        ("ws_srvtoolu_01Fetch", "in_progress", {"type": "open_page", "url": REDACTED_BY_LITELLM}),
+        ("ws_srvtoolu_01Search", "in_progress", {"type": "search", "query": REDACTED_BY_LITELLM}),
+    ]
+    assert SECRET not in str(redacted), redacted
+    assert SECRET in str(result)
+
+
+@pytest.mark.parametrize("key", ["complete_streaming_response", "async_complete_streaming_response"])
+def test_streaming_redaction_hides_the_hosted_copy_of_a_claude_web_fetch(key: str) -> None:
+    response: Final = ModelResponseStream(
+        choices=[
+            litellm.utils.StreamingChoices(
+                delta=litellm.utils.Delta(
+                    provider_specific_fields={"web_search_calls": {"srvtoolu_01Fetch": _claude_fetch_call()}}
+                )
+            )
+        ]
+    )
+
+    perform_redaction({"stream": True, key: response}, None)
+
+    assert _web_call_summaries(response.choices[0].delta.provider_specific_fields["web_search_calls"]) == [
+        ("ws_srvtoolu_01Fetch", "in_progress", {"type": "open_page", "url": REDACTED_BY_LITELLM})
+    ]
+
+
+@pytest.mark.parametrize("shape", ["object", "dict"])
+def test_redaction_hides_web_search_call_actions_in_responses_api_output(shape: str) -> None:
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="claude-opus-5-5",
+        object="response",
+        status="completed",
+        output=[
+            build_web_search_call("srvtoolu_01Fetch", {"url": _SECRET_URL}, {"content": []}, tool_name="web_fetch"),
+            build_web_search_call("srvtoolu_01Search", {"query": SECRET}, {"content": []}),
+        ],
+    )
+    result: Final = response if shape == "object" else response.model_dump()
+
+    redacted: Final = perform_redaction({}, result)
+
+    output: Final = redacted.output if shape == "object" else redacted["output"]
+    assert _web_call_summaries(output) == [
+        ("ws_srvtoolu_01Fetch", "completed", {"type": "open_page", "url": REDACTED_BY_LITELLM}),
+        ("ws_srvtoolu_01Search", "completed", {"type": "search", "query": REDACTED_BY_LITELLM}),
+    ]
+    assert SECRET in str(result)
+
+
 @pytest.mark.parametrize("shape", ["object", "dict"])
 def test_redaction_hides_a_compaction_summary_in_responses_api_output(shape: str) -> None:
     response: Final = ResponsesAPIResponse(
@@ -176,7 +842,11 @@ def test_redaction_hides_a_compaction_summary_in_responses_api_output(shape: str
         object="response",
         status="completed",
         output=[
-            {"type": "compaction", "id": "cmp_1", "encrypted_content": json.dumps({"type": "compaction", "content": SECRET})}
+            {
+                "type": "compaction",
+                "id": "cmp_1",
+                "encrypted_content": json.dumps({"type": "compaction", "content": SECRET}),
+            }
         ],
     )
     result: Final = response if shape == "object" else response.model_dump()
@@ -554,6 +1224,136 @@ class TestPerformRedaction:
             {"text": "redacted-by-litellm", "finish_reason": "stop", "index": 0},
             {"text": "redacted-by-litellm", "finish_reason": "length", "index": 1},
         ]
+
+    def test_redacts_token_ids_that_decode_to_the_completion(self):
+        details = {
+            "stream": True,
+            "complete_streaming_response": litellm.ModelResponse(
+                choices=[
+                    litellm.Choices(message=litellm.Message(content="secret", role="assistant"), token_ids=[20, 11])
+                ]
+            ),
+            "standard_logging_object": {
+                "response": {
+                    "choices": [
+                        {
+                            "token_ids": [20, 11],
+                            "message": {"content": "secret", "provider_specific_fields": {"token_ids": [20, 11]}},
+                        },
+                        {"text": " Paris.", "token_ids": [20, 11], "index": 1},
+                    ]
+                }
+            },
+        }
+
+        perform_redaction(details, None)
+
+        logged_choices = details["standard_logging_object"]["response"]["choices"]
+        assert [choice["token_ids"] for choice in logged_choices] == [None, None]
+        assert logged_choices[0]["message"]["provider_specific_fields"]["token_ids"] is None
+        assert details["complete_streaming_response"].choices[0].get("token_ids") is None
+
+    def test_drops_the_vllm_prompt_fields_that_carry_the_prompt(self):
+        prompt_fields = {
+            "prompt_token_ids": [151644, 872],
+            "prompt_text": "<|im_start|>user\nsecret",
+            "prompt_logprobs": [None, {"872": {"logprob": -1.5, "rank": 1, "decoded_token": "secret"}}],
+        }
+
+        def response():
+            return litellm.ModelResponse(
+                choices=[litellm.Choices(message=litellm.Message(content="ok", role="assistant"))], **prompt_fields
+            )
+
+        details = {
+            "stream": True,
+            "complete_streaming_response": response(),
+            "standard_logging_object": {"response": {"choices": [{"message": {"content": "ok"}}], **prompt_fields}},
+        }
+
+        redacted = perform_redaction(details, response())
+
+        assert details["complete_streaming_response"].model_dump(include=set(prompt_fields)) == dict.fromkeys(
+            prompt_fields
+        )
+        assert redacted.model_dump(include=set(prompt_fields)) == dict.fromkeys(prompt_fields)
+        assert prompt_fields.keys().isdisjoint(details["standard_logging_object"]["response"])
+
+    def test_drops_the_vllm_prompt_fields_a_text_completion_carries_on_each_choice(self):
+        prompt_fields = {
+            "prompt_token_ids": [45764, 59249],
+            "prompt_logprobs": [None, {"59249": {"logprob": -1.5, "rank": 1, "decoded_token": SECRET}}],
+        }
+
+        def response():
+            return litellm.TextCompletionResponse(
+                choices=[litellm.utils.TextChoices(index=0, text="ok", finish_reason="stop", **prompt_fields)]
+            )
+
+        details = {
+            "stream": True,
+            "complete_streaming_response": response(),
+            "standard_logging_object": {"response": {"choices": [{"index": 0, "text": "ok", **prompt_fields}]}},
+        }
+        client_response = response()
+
+        redacted = perform_redaction(details, client_response)
+
+        assert redacted.choices[0].model_dump(include=set(prompt_fields)) == dict.fromkeys(prompt_fields)
+        assert details["complete_streaming_response"].choices[0].model_dump(
+            include=set(prompt_fields)
+        ) == dict.fromkeys(prompt_fields)
+        assert prompt_fields.keys().isdisjoint(details["standard_logging_object"]["response"]["choices"][0])
+        assert client_response.choices[0].model_dump(include=set(prompt_fields)) == prompt_fields
+
+    def test_redacts_text_completion_stream_text_and_the_token_ids_that_decode_to_it(self):
+        details = {
+            "stream": True,
+            "async_complete_streaming_response": litellm.TextCompletionResponse(
+                choices=[
+                    litellm.utils.TextChoices(
+                        index=0, text=" Paris.", reasoning_content="thinking", token_ids=[20, 11], finish_reason="stop"
+                    )
+                ]
+            ),
+        }
+
+        perform_redaction(details, None)
+
+        logged_choice = details["async_complete_streaming_response"].choices[0]
+        assert (logged_choice.text, logged_choice.reasoning_content) == ("redacted-by-litellm", "redacted-by-litellm")
+        assert logged_choice.get("token_ids") is None
+        assert logged_choice.finish_reason == "stop"
+
+    def test_redacts_token_ids_a_cache_hit_keeps_on_the_choice_provider_specific_fields(self):
+        result = litellm.ModelResponse(
+            choices=[
+                litellm.Choices(
+                    message=litellm.Message(content="secret", role="assistant"),
+                    provider_specific_fields={"token_ids": [20, 11], "stop_reason": "END"},
+                )
+            ]
+        )
+        details = {
+            "standard_logging_object": {
+                "response": {
+                    "choices": [
+                        {
+                            "message": {"content": "secret"},
+                            "provider_specific_fields": {"token_ids": [20, 11], "stop_reason": "END"},
+                        }
+                    ]
+                }
+            }
+        }
+
+        redacted = perform_redaction(details, result)
+
+        logged_fields = details["standard_logging_object"]["response"]["choices"][0]["provider_specific_fields"]
+        assert logged_fields == {"token_ids": None, "stop_reason": "END"}
+        assert redacted.choices[0].provider_specific_fields["token_ids"] is None
+        assert redacted.choices[0].provider_specific_fields["stop_reason"] == "END"
+        assert result.choices[0].provider_specific_fields["token_ids"] == [20, 11]
 
     def test_redacts_object_choices_inside_model_response_dict(self):
         result = {
@@ -1002,6 +1802,18 @@ class TestPerformRedaction:
         assert "vertex_ai_url_context_metadata" not in hidden_params
         assert "vertex_ai_safety_ratings" not in hidden_params
         assert "vertex_ai_citation_metadata" not in hidden_params
+
+    def test_vertex_metadata_redaction_leaves_the_response_hidden_params_it_was_copied_from(self):
+        """Non-streamed success_handler stores the response's own _hidden_params dict in metadata, and the
+        proxy still reads that response after logging."""
+        grounding: Final = [{"webSearchQueries": ["sensitive search term"]}]
+        response_hidden_params: Final = {"response_cost": 0.01, "vertex_ai_grounding_metadata": grounding}
+        details: Final[dict[str, object]] = {"litellm_params": {"metadata": {"hidden_params": response_hidden_params}}}
+
+        perform_redaction(details, None)
+
+        assert details["litellm_params"]["metadata"]["hidden_params"] == {"response_cost": 0.01}
+        assert response_hidden_params == {"response_cost": 0.01, "vertex_ai_grounding_metadata": grounding}
 
     def test_redact_async_complete_streaming_response(self):
         """Test that async_complete_streaming_response is properly redacted."""
@@ -1569,6 +2381,1652 @@ async def test_streaming_redaction_scoped_to_opted_out_logger():
         litellm.callbacks = []
 
 
+_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
+
+
+def _prompt_and_answer(kwargs: Mapping[str, object], result: object) -> tuple[object, object]:
+    assert isinstance(result, litellm.ModelResponse)
+    choice: Final = result.choices[0]
+    assert isinstance(choice, litellm.Choices)
+    return _MESSAGES.validate_python(kwargs["messages"])[0]["content"], choice.message.content
+
+
+class _PromptAndAnswerRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.hooked: tuple[tuple[object, object], ...] = ()
+        self.seen: tuple[tuple[object, object], ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        self.hooked = (*self.hooked, _prompt_and_answer(kwargs, result))
+        return kwargs, result
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.seen = (*self.seen, _prompt_and_answer(kwargs, response_obj))
+        self.logged.set()
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_leaves_the_next_logger_its_prompt_and_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _PromptAndAnswerRecorder(message_logging=False)
+    compliant_logger: Final = _PromptAndAnswerRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [opted_out_logger, compliant_logger])
+
+    _ = await litellm.acompletion(
+        model="gpt-5-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello"
+    )
+    _ = await asyncio.wait_for(
+        asyncio.gather(opted_out_logger.logged.wait(), compliant_logger.logged.wait()), timeout=5
+    )
+
+    assert (opted_out_logger.hooked, opted_out_logger.seen, compliant_logger.hooked, compliant_logger.seen) == (
+        ((REDACTED_BY_LITELLM, REDACTED_BY_LITELLM),),
+        ((REDACTED_BY_LITELLM, REDACTED_BY_LITELLM),),
+        (("hi", "hello"),),
+        (("hi", "hello"),),
+    )
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "echoed",
+    [
+        pytest.param({}, id="no_tool_choice"),
+        pytest.param(
+            {
+                "output": [],
+                "tool_choice": {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "f"}]},
+            },
+            id="allowed_tools_tool_choice",
+        ),
+    ],
+)
+async def test_responses_api_reply_without_output_still_reaches_callbacks_when_message_logging_is_off(
+    monkeypatch: pytest.MonkeyPatch, echoed: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    recorder: Final = TestCustomLogger()
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime.now(),
+        litellm_call_id="no-output",
+        function_id="no-output",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "no-output", "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    served: Final = OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="gpt-5.6",
+        raw_response=httpx.Response(
+            200,
+            json={
+                "id": "resp_no_output",
+                "created_at": 1,
+                "model": "gpt-5.6",
+                "object": "response",
+                "status": "completed",
+                "usage": {"input_tokens": 15, "output_tokens": 2, "total_tokens": 17},
+                **echoed,
+            },
+        ),
+        logging_obj=logging_obj,
+    )
+
+    await logging_obj.async_success_handler(result=served, start_time=datetime.now(), end_time=datetime.now())
+
+    assert recorder.response_obj is not None
+    assert recorder.response_obj.model_dump(exclude={"usage"}) == served.model_dump(exclude={"usage"})
+    assert recorder.logged_standard_logging_payload is not None
+    assert (
+        recorder.logged_standard_logging_payload["prompt_tokens"],
+        recorder.logged_standard_logging_payload["completion_tokens"],
+    ) == (15, 2)
+
+
+class _HookAndSuccessRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.results: tuple[tuple[str, object], ...] = ()
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        self.results = (*self.results, ("hook", result))
+        return kwargs, result
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.results = (*self.results, ("delivered", response_obj))
+
+    async def async_log_stream_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.results = (*self.results, ("delivered", response_obj))
+
+
+_LOGGED_AT: Final = datetime(2026, 1, 1)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "served", "stream"),
+    [
+        pytest.param(
+            "call_mcp_tool", CallToolResult(content=[TextContent(type="text", text=SECRET)]), False, id="mcp_tool"
+        ),
+        pytest.param(
+            "pass_through_endpoint", {"content": [{"type": "text", "text": SECRET}]}, False, id="passthrough_body"
+        ),
+        pytest.param(
+            "pass_through_endpoint", httpx.Response(200, json={"text": SECRET}), False, id="passthrough_response"
+        ),
+        pytest.param(
+            "aanthropic_messages",
+            {"type": "message", "role": "assistant", "content": [{"type": "text", "text": SECRET}]},
+            False,
+            id="anthropic_messages",
+        ),
+        pytest.param(
+            "acreate_file",
+            OpenAIFileObject(
+                id="file", bytes=1, created_at=1, filename=SECRET, object="file", purpose="batch", status="processed"
+            ),
+            False,
+            id="file",
+        ),
+        pytest.param(
+            "avector_store_search",
+            {"object": "vector_store.search_results.page", "data": [{"content": [{"type": "text", "text": SECRET}]}]},
+            False,
+            id="vector_store_search",
+        ),
+        pytest.param(
+            "aresponses",
+            OutputTextDeltaEvent(
+                type="response.output_text.delta", item_id="item", output_index=0, content_index=0, delta=SECRET
+            ),
+            True,
+            id="responses_stream_event",
+        ),
+        pytest.param("acompletion", {"delta": SECRET}, True, id="stream_chunk_dict"),
+    ],
+)
+async def test_an_opted_out_callback_gets_a_result_without_usage_fully_redacted_and_the_next_gets_it_as_served(
+    call_type: str, served: object, stream: bool
+) -> None:
+    opted_out: Final = _HookAndSuccessRecorder(message_logging=False)
+    next_logger: Final = _HookAndSuccessRecorder()
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        call_type=call_type,
+        start_time=_LOGGED_AT,
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_async_success_callbacks=[opted_out, next_logger],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+
+    await logging_obj.async_success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+    assert opted_out.results == (("hook", {"text": REDACTED_BY_LITELLM}), ("delivered", {"text": REDACTED_BY_LITELLM}))
+    assert next_logger.results == (("hook", served), ("delivered", served))
+
+
+@runtime_checkable
+class _HasHiddenParams(Protocol):
+    hidden_params: dict[str, object]
+
+
+class _SuccessRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.delivered: tuple[object, ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.delivered = (*self.delivered, response_obj)
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.delivered = (*self.delivered, response_obj)
+
+
+async def _deliver_success(
+    call_type: str,
+    served: object,
+    loggers: list[CustomLogger],
+    *,
+    sync: bool,
+    request_kwargs: dict[str, object] | None = None,
+) -> None:
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": SECRET}],
+        stream=False,
+        call_type=call_type,
+        start_time=_LOGGED_AT,
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_success_callbacks=loggers if sync else None,
+        dynamic_async_success_callbacks=None if sync else loggers,
+        kwargs=request_kwargs,
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    if sync:
+        logging_obj.success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+        return
+    await logging_obj.async_success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+
+def _image_result() -> ImageResponse:
+    return ImageResponse(
+        created=1,
+        data=[{"b64_json": SECRET, "revised_prompt": SECRET}, {"url": f"https://images.example/{SECRET}"}],
+        usage={
+            "input_tokens": 14,
+            "output_tokens": 824,
+            "total_tokens": 838,
+            "input_tokens_details": {"text_tokens": 14, "image_tokens": 0},
+        },
+        hidden_params={"response_cost": 0.02479},
+        size="1024x1024",
+        quality="low",
+    )
+
+
+def _image_metadata(result: object) -> object:
+    assert isinstance(result, ImageResponse)
+    return (result.created, result.usage, len(result.data or ()), result.size, result.quality, result.hidden_params)
+
+
+def _transcription_result() -> TranscriptionResponse:
+    served: Final = TranscriptionResponse(
+        text=SECRET,
+        task="transcribe",
+        language="english",
+        duration=3.2,
+        segments=[{"id": 0, "text": SECRET}],
+        words=[{"word": SECRET}],
+        usage={
+            "type": "tokens",
+            "input_tokens": 50,
+            "output_tokens": 9,
+            "total_tokens": 59,
+            "input_token_details": {"text_tokens": 0, "audio_tokens": 50},
+        },
+    )
+    served.hidden_params = {"response_cost": 0.0012}
+    return served
+
+
+def _transcription_metadata(result: object) -> object:
+    assert isinstance(result, TranscriptionResponse)
+    return (result.model_dump(include={"usage", "task", "language", "duration"}), result.hidden_params)
+
+
+def _rerank_result() -> RerankResponse:
+    served: Final = RerankResponse(
+        id="rerank",
+        results=[
+            {"index": 1, "relevance_score": 0.9, "document": {"text": SECRET}},
+            {"index": 0, "relevance_score": 0.1},
+        ],
+        meta={"billed_units": {"search_units": 1}},
+        usage={"search_units": 1},
+    )
+    served.hidden_params = {"response_cost": 0.002}
+    return served
+
+
+def _rerank_metadata(result: object) -> object:
+    assert isinstance(result, RerankResponse)
+    scores: Final = tuple((item["index"], item["relevance_score"], "document" in item) for item in result.results or ())
+    return (result.id, result.meta, result.provider_usage, scores, result.hidden_params)
+
+
+def _speech_result() -> HttpxBinaryResponseContent[httpx.Response]:
+    served: Final = HttpxBinaryResponseContent(
+        httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=SECRET.encode()),
+        usage=Usage(prompt_tokens=12, completion_tokens=0, total_tokens=12),
+    )
+    served.hidden_params = {"response_cost": 0.0003}
+    return served
+
+
+def _ocr_result() -> OCRResponse:
+    served: Final = OCRResponse(
+        pages=[OCRPage(index=0, markdown=SECRET, dimensions=OCRPageDimensions(dpi=72, height=10, width=10))],
+        model="mistral-ocr-latest",
+        usage_info=OCRUsageInfo(pages_processed=1, doc_size_bytes=10),
+        document_annotation=SECRET,
+    )
+    served.hidden_params = {"response_cost": 0.001}
+    return served
+
+
+def _search_result() -> SearchResponse:
+    served: Final = SearchResponse(
+        results=[SearchResult(title=SECRET, url=f"https://search.example/{SECRET}", snippet=SECRET)]
+    )
+    served.hidden_params = {"response_cost": 0.005}
+    return served
+
+
+def _realtime_result() -> LiteLLMRealtimeStreamLoggingObject:
+    served: Final = LiteLLMRealtimeStreamLoggingObject(
+        results=[{"type": "response.done", "response": {"output": [{"text": SECRET}]}}],
+        usage=Usage(prompt_tokens=3, completion_tokens=4, total_tokens=7),
+        id="realtime-session",
+    )
+    served.hidden_params = {"response_cost": 0.004}
+    return served
+
+
+def _realtime_metadata(result: object) -> object:
+    assert isinstance(result, LiteLLMRealtimeStreamLoggingObject)
+    return (result.usage, result.id, result.service_tier, result.hidden_params)
+
+
+def _interaction_result() -> InteractionsAPIResponse:
+    served: Final = InteractionsAPIResponse.model_validate(
+        {
+            "id": "interaction",
+            "model": "gemini-3.5-flash",
+            "status": "completed",
+            "outputs": [{"type": "text", "text": SECRET}],
+            "usage": {"total_input_tokens": 3, "total_output_tokens": 4},
+        }
+    )
+    served.hidden_params = {"response_cost": 0.006}
+    return served
+
+
+def _interaction_metadata(result: object) -> object:
+    assert isinstance(result, InteractionsAPIResponse)
+    return (result.model_dump(include={"id", "model", "status", "usage"}), result.hidden_params)
+
+
+def _agent_message_result() -> LiteLLMSendMessageResponse:
+    served: Final = LiteLLMSendMessageResponse(
+        id="agent-message", result={"parts": [{"kind": "text", "text": SECRET}]}, usage={"total_tokens": 7}
+    )
+    served.hidden_params = {"response_cost": 0.007}
+    return served
+
+
+def _batch_result() -> LiteLLMBatch:
+    served: Final = LiteLLMBatch(
+        id="batch",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-input",
+        object="batch",
+        status="completed",
+        metadata={"note": SECRET},
+        usage={"input_tokens": 5, "output_tokens": 6, "total_tokens": 11},
+    )
+    served.hidden_params = {"response_cost": 0.01}
+    return served
+
+
+def _batch_metadata(result: object) -> object:
+    assert isinstance(result, LiteLLMBatch)
+    return (result.model_dump(exclude={"metadata", "errors"}), result.hidden_params)
+
+
+_TYPED_RESULTS: Final = (
+    pytest.param("image_generation", _image_result, _image_metadata, id="image"),
+    pytest.param("transcription", _transcription_result, _transcription_metadata, id="transcription"),
+    pytest.param("rerank", _rerank_result, _rerank_metadata, id="rerank"),
+    pytest.param("_arealtime", _realtime_result, _realtime_metadata, id="realtime"),
+    pytest.param("create_interaction", _interaction_result, _interaction_metadata, id="interaction"),
+    pytest.param("create_batch", _batch_result, _batch_metadata, id="batch"),
+)
+
+_RESULTS_WITHOUT_DICT_ACCESS: Final = (
+    pytest.param("speech", _speech_result, id="speech"),
+    pytest.param("ocr", _ocr_result, id="ocr"),
+    pytest.param("search", _search_result, id="search"),
+    pytest.param("send_message", _agent_message_result, id="agent_message"),
+)
+
+
+def _video_result() -> VideoObject:
+    return VideoObject(id="video", object="video", status="completed", seconds="4", usage={"seconds": 4})
+
+
+_TYPED_RESULTS_AND_VIDEO: Final = (
+    *(pytest.param(*typed.values[:2], id=typed.id) for typed in _TYPED_RESULTS),
+    pytest.param("video_generation", _video_result, id="video"),
+)
+
+_EVERY_RESULT: Final = (*_TYPED_RESULTS_AND_VIDEO, *_RESULTS_WITHOUT_DICT_ACCESS)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served", "metadata"), _TYPED_RESULTS)
+async def test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served(
+    call_type: str, build_served: Callable[[], object], metadata: Callable[[object], object], sync: bool
+) -> None:
+    opted_out: Final = _SuccessRecorder(message_logging=False)
+    next_logger: Final = _SuccessRecorder()
+
+    await _deliver_success(call_type, build_served(), [opted_out, next_logger], sync=sync)
+
+    (redacted,) = opted_out.delivered
+    (as_served,) = next_logger.delivered
+    assert type(redacted) is type(as_served)
+    assert metadata(redacted) == metadata(as_served)
+    assert SECRET in repr(as_served)
+    assert SECRET not in repr(redacted)
+    assert isinstance(redacted, _HasHiddenParams)
+    assert isinstance(as_served, _HasHiddenParams)
+    redacted.hidden_params["set_by_the_opted_out_logger"] = True
+    assert "set_by_the_opted_out_logger" not in as_served.hidden_params
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+async def test_an_opted_out_callback_gets_its_own_copy_of_a_video_job_with_its_usage(sync: bool) -> None:
+    opted_out: Final = _SuccessRecorder(message_logging=False)
+    next_logger: Final = _SuccessRecorder()
+    served: Final = _video_result()
+
+    await _deliver_success("video_generation", served, [opted_out, next_logger], sync=sync)
+
+    (redacted,) = opted_out.delivered
+    assert redacted == served
+    assert isinstance(redacted, VideoObject)
+    assert next_logger.delivered == (served,)
+    redacted.hidden_params["set_by_the_opted_out_logger"] = True
+    assert "set_by_the_opted_out_logger" not in served.hidden_params
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served"), _TYPED_RESULTS_AND_VIDEO)
+async def test_an_opted_out_callback_gets_the_cost_but_not_the_provider_body_kept_in_hidden_params(
+    call_type: str, build_served: Callable[[], object], sync: bool
+) -> None:
+    served: Final = build_served()
+    assert isinstance(served, _HasHiddenParams)
+    served.hidden_params["results"] = {"channels": [{"alternatives": [{"transcript": SECRET}]}]}
+    opted_out: Final = _SuccessRecorder(message_logging=False)
+    next_logger: Final = _SuccessRecorder()
+
+    await _deliver_success(call_type, served, [opted_out, next_logger], sync=sync)
+
+    (redacted,) = opted_out.delivered
+    (as_served,) = next_logger.delivered
+    assert isinstance(redacted, _HasHiddenParams)
+    assert isinstance(as_served, _HasHiddenParams)
+    assert SECRET in repr(as_served.hidden_params)
+    assert SECRET not in repr(redacted.hidden_params)
+    assert redacted.hidden_params.get("response_cost") == as_served.hidden_params.get("response_cost")
+
+
+class _AddsAHiddenParamWhileCopied:
+    def __init__(self, hidden_params: dict[str, object]) -> None:
+        self.hidden_params = hidden_params
+
+    def __deepcopy__(self, memo: dict[int, object]) -> "_AddsAHiddenParamWhileCopied":
+        self.hidden_params[f"added_by_another_thread_{len(self.hidden_params)}"] = True
+        return self
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served"), _TYPED_RESULTS_AND_VIDEO)
+async def test_every_callback_gets_a_result_whose_hidden_params_change_while_the_opted_out_copy_is_taken(
+    call_type: str, build_served: Callable[[], object], sync: bool
+) -> None:
+    served: Final = build_served()
+    assert isinstance(served, _HasHiddenParams)
+    served.hidden_params["changes_while_copied"] = _AddsAHiddenParamWhileCopied(served.hidden_params)
+    opted_out: Final = _SuccessRecorder(message_logging=False)
+    next_logger: Final = _SuccessRecorder()
+
+    await _deliver_success(call_type, served, [opted_out, next_logger], sync=sync)
+
+    (redacted,) = opted_out.delivered
+    (as_served,) = next_logger.delivered
+    assert type(redacted) is type(as_served) is type(served)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served"), _RESULTS_WITHOUT_DICT_ACCESS)
+async def test_an_opted_out_callback_gets_a_result_without_dict_access_fully_redacted_and_the_next_gets_it_as_served(
+    call_type: str, build_served: Callable[[], object], sync: bool
+) -> None:
+    opted_out: Final = _SuccessRecorder(message_logging=False)
+    next_logger: Final = _SuccessRecorder()
+    served: Final = build_served()
+
+    await _deliver_success(call_type, served, [opted_out, next_logger], sync=sync)
+
+    assert opted_out.delivered == ({"text": REDACTED_BY_LITELLM},)
+    assert next_logger.delivered == (served,)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served"), _EVERY_RESULT)
+async def test_turning_off_message_logging_gives_every_callback_only_the_redacted_text_for_a_typed_result(
+    call_type: str, build_served: Callable[[], object], sync: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logged: Final = _SuccessRecorder()
+
+    await _deliver_success(call_type, build_served(), [logged], sync=sync)
+
+    assert logged.delivered == ({"text": REDACTED_BY_LITELLM},)
+
+
+class _StandardLoggingRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[object, ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged = (*self.logged, kwargs.get("standard_logging_object"))
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged = (*self.logged, kwargs.get("standard_logging_object"))
+
+
+def _responses_result_nested_past_the_recursion_limit() -> litellm.ResponsesAPIResponse:
+    nested: Final = reduce(lambda inner, _: {"next": inner}, range(sys.getrecursionlimit()), {})
+    return litellm.ResponsesAPIResponse.model_validate(
+        {**mock_responses_api_response(SECRET).model_dump(), "metadata": nested}
+    )
+
+
+def _chat_result_carrying(uncopyable: object) -> ModelResponse:
+    served: Final = ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": SECRET}}],
+        usage={"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+    )
+    served._hidden_params = {**served._hidden_params, "session": uncopyable}
+    return served
+
+
+def _chat_result_carrying_a_mappingproxy() -> ModelResponse:
+    return _chat_result_carrying(MappingProxyType({"id": "rt"}))
+
+
+@dataclass(frozen=True, slots=True)
+class _RefusesCopying:
+    refusal: type[Exception]
+
+    def __deepcopy__(self, memo: dict[int, object]) -> NoReturn:
+        raise self.refusal("this value refuses copying")
+
+
+def _chat_result_holding_a_response_that_points_back_at_itself() -> ModelResponse:
+    looped: Final = ModelResponse()
+    looped._hidden_params = {"response": looped}
+    served: Final = _chat_result_carrying_a_mappingproxy()
+    served._hidden_params = {**served._hidden_params, "looped": looped}
+    return served
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(
+    ("call_type", "build_served"),
+    [
+        pytest.param("acompletion", partial(_chat_result_carrying, (item for item in ())), id="iterator"),
+        pytest.param("acompletion", _chat_result_carrying_a_mappingproxy, id="mappingproxy"),
+        pytest.param("acompletion", _chat_result_holding_a_response_that_points_back_at_itself, id="cycle"),
+        pytest.param("aresponses", _responses_result_nested_past_the_recursion_limit, id="too-deep"),
+        *(
+            pytest.param("acompletion", partial(_chat_result_carrying, _RefusesCopying(refusal)), id=refusal.__name__)
+            for refusal in (pickle.PicklingError, AttributeError, NotImplementedError)
+        ),
+        pytest.param(
+            "acompletion", partial(_chat_result_carrying, {(key for key in ()): "rt"}), id="uncopyable-dict-key"
+        ),
+    ],
+)
+@pytest.mark.timeout(30)
+async def test_turning_off_message_logging_still_logs_a_response_deepcopy_refuses(
+    call_type: str,
+    build_served: Callable[[], litellm.ResponsesAPIResponse | ModelResponse],
+    sync: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    served: Final = build_served()
+    logged: Final = _StandardLoggingRecorder()
+
+    await _deliver_success(call_type, served, [logged], sync=sync)
+
+    (standard_logging_object,) = logged.logged
+    assert isinstance(standard_logging_object, dict)
+    assert served.usage is not None
+    assert standard_logging_object["total_tokens"] == served.usage.total_tokens
+    assert SECRET not in str(standard_logging_object["response"])
+    assert SECRET in served.model_dump_json(exclude={"metadata"})
+
+
+@pytest.mark.parametrize("key", ["complete_streaming_response", "async_complete_streaming_response"])
+def test_an_opted_out_callback_gets_a_redacted_copy_of_a_streamed_response_deepcopy_refuses(key: str) -> None:
+    streamed: Final = _chat_result_carrying_a_mappingproxy()
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(
+        {"stream": True, key: streamed}, CustomLogger(message_logging=False)
+    )
+
+    logged_response: Final = redacted[key]
+    assert isinstance(logged_response, ModelResponse)
+    assert SECRET not in logged_response.model_dump_json()
+    assert logged_response.usage == streamed.usage
+    assert SECRET in streamed.model_dump_json()
+
+
+class _ErrorLogRecorder(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.messages: tuple[str, ...] = ()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages = (*self.messages, record.getMessage())
+
+
+async def _otel_request_span_and_errors(
+    call_type: str,
+    served: object,
+    message_logging: bool,
+    *,
+    sync: bool,
+    request_kwargs: dict[str, object] | None = None,
+) -> tuple[Mapping[str, object], tuple[str, ...]]:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel_logger: Final = OpenTelemetry(tracer_provider=provider, message_logging=message_logging)
+    errors: Final = _ErrorLogRecorder()
+    verbose_logger.addHandler(errors)
+    try:
+        await _deliver_success(call_type, served, [otel_logger], sync=sync, request_kwargs=request_kwargs)
+    finally:
+        verbose_logger.removeHandler(errors)
+    (request_span,) = (span for span in exporter.get_finished_spans() if span.name == "litellm_request")
+    return (request_span.attributes or {}, errors.messages)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served"), _EVERY_RESULT)
+async def test_an_opted_out_otel_logger_records_the_call_id_and_response_id_of_every_result(
+    call_type: str, build_served: Callable[[], object], sync: bool
+) -> None:
+    attributes, errors = await _otel_request_span_and_errors(
+        call_type, build_served(), message_logging=False, sync=sync
+    )
+
+    assert attributes.get("litellm.call_id") == call_type
+    assert attributes.get("gen_ai.response.id")
+    assert errors == ()
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served"), _EVERY_RESULT)
+async def test_turning_off_message_logging_for_a_request_keeps_its_otel_call_id_response_id_and_operation(
+    call_type: str, build_served: Callable[[], object], sync: bool
+) -> None:
+    attributes, errors = await _otel_request_span_and_errors(
+        call_type, build_served(), message_logging=True, sync=sync, request_kwargs={"turn_off_message_logging": True}
+    )
+
+    assert attributes.get("litellm.call_id") == call_type
+    assert attributes.get("gen_ai.response.id")
+    assert attributes.get("gen_ai.operation.name") == call_type
+    assert errors == ()
+
+
+class _OptedOutShadowEvalRecorder(ShadowEvalLogger):
+    message_logging = False
+
+    def __init__(self) -> None:
+        super().__init__(prisma_provider=lambda: None, jobs_cache=InMemoryCache())
+        self.delivered: tuple[object, ...] = ()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: object,
+        end_time: object,
+        *,
+        guardrail_snapshot: GuardrailRequestSnapshot | None = None,
+    ) -> None:
+        self.delivered = (*self.delivered, response_obj)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+async def test_an_opted_out_shadow_eval_logger_gets_an_mcp_tool_result_redacted() -> None:
+    served: Final = CallToolResult(content=[TextContent(type="text", text=SECRET)])
+    shadow_logger: Final = _OptedOutShadowEvalRecorder()
+    next_logger: Final = _HookAndSuccessRecorder()
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=_LOGGED_AT,
+        litellm_call_id="call_mcp_tool",
+        function_id="call_mcp_tool",
+        dynamic_async_success_callbacks=[shadow_logger, next_logger],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "call_mcp_tool", "metadata": {}},
+        custom_llm_provider="openai",
+    )
+
+    await logging_obj.async_success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+    assert shadow_logger.delivered == ({"text": REDACTED_BY_LITELLM},)
+    assert next_logger.results == (("hook", served), ("delivered", served))
+
+
+class _SyncHookAndSuccessRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.results: tuple[tuple[str, object], ...] = ()
+        self.hook_messages: tuple[object, ...] = ()
+        self.delivered = threading.Event()
+
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        self.results = (*self.results, ("hook", result))
+        self.hook_messages = (*self.hook_messages, kwargs.get("messages"))
+        return kwargs, result
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.results = (*self.results, ("delivered", response_obj))
+        self.delivered.set()
+
+    def log_stream_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.results = (*self.results, ("streamed", response_obj))
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "served"),
+    [
+        pytest.param("call_mcp_tool", CallToolResult(content=[TextContent(type="text", text=SECRET)]), id="mcp_tool"),
+        pytest.param(
+            "list_mcp_tools", [MCPTool(name="echo", description=SECRET, input_schema={})], id="mcp_tool_listing"
+        ),
+    ],
+)
+async def test_an_opted_out_sync_only_callback_gets_an_mcp_result_redacted_and_the_next_callback_gets_it_as_served(
+    call_type: str, served: object
+) -> None:
+    opted_out: Final = _SyncHookAndSuccessRecorder(message_logging=False)
+    next_logger: Final = _SyncHookAndSuccessRecorder()
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": SECRET}],
+        stream=False,
+        call_type=call_type,
+        start_time=_LOGGED_AT,
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_success_callbacks=[opted_out, next_logger],
+        dynamic_async_success_callbacks=[opted_out, next_logger],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+
+    await logging_obj.async_success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+    assert await asyncio.to_thread(next_logger.delivered.wait, 10)
+    assert opted_out.results == (("hook", {"text": REDACTED_BY_LITELLM}), ("delivered", {"text": REDACTED_BY_LITELLM}))
+    assert opted_out.hook_messages == ([{"role": "user", "content": REDACTED_BY_LITELLM}],)
+    assert next_logger.results == (("hook", served), ("delivered", served))
+    assert next_logger.hook_messages == ([{"role": "user", "content": SECRET}],)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+def test_an_opted_out_sync_callback_gets_a_streamed_chunk_redacted_and_the_next_callback_gets_it_as_served() -> None:
+    opted_out: Final = _SyncHookAndSuccessRecorder(message_logging=False)
+    next_logger: Final = _SyncHookAndSuccessRecorder()
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=_LOGGED_AT,
+        litellm_call_id="sync-stream-chunk",
+        function_id="sync-stream-chunk",
+        dynamic_success_callbacks=[opted_out, next_logger],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "sync-stream-chunk", "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    chunk: Final = ModelResponseStream(
+        choices=[litellm.utils.StreamingChoices(delta=litellm.utils.Delta(content=SECRET))]
+    )
+
+    logging_obj.success_handler(result=chunk, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+    assert opted_out.results == (("hook", {"text": REDACTED_BY_LITELLM}), ("streamed", {"text": REDACTED_BY_LITELLM}))
+    assert next_logger.results == (("hook", chunk), ("streamed", chunk))
+
+
+class _HookRewritingRecorder(CustomLogger):
+    def __init__(self, name: str, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.name: Final = name
+        self.delivered: tuple[tuple[object, object, object], ...] = ()
+
+    def _rewritten(self, kwargs: dict[str, object], result: object) -> tuple[dict[str, object], object]:
+        return {**kwargs, "hooked_by": self.name}, {"hooked_by": self.name, "hooked_result": result}
+
+    def _record(self, kwargs: dict[str, object], response_obj: object) -> None:
+        self.delivered = (*self.delivered, (kwargs.get("hooked_by"), kwargs.get("messages"), response_obj))
+
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self._rewritten(kwargs, result)
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self._rewritten(kwargs, result)
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self._record(kwargs, response_obj)
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self._record(kwargs, response_obj)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+async def test_an_opted_out_callback_gets_what_its_own_logging_hook_returned_and_no_other_callback_does(
+    sync: bool,
+) -> None:
+    served: Final = CallToolResult(content=[TextContent(type="text", text=SECRET)])
+    opted_out: Final = _HookRewritingRecorder("opted_out", message_logging=False)
+    next_logger: Final = _HookRewritingRecorder("next")
+
+    await _deliver_success("call_mcp_tool", served, [opted_out, next_logger], sync=sync)
+
+    assert opted_out.delivered == (
+        (
+            "opted_out",
+            [{"role": "user", "content": REDACTED_BY_LITELLM}],
+            {"hooked_by": "opted_out", "hooked_result": {"text": REDACTED_BY_LITELLM}},
+        ),
+    )
+    assert next_logger.delivered == (
+        ("next", [{"role": "user", "content": SECRET}], {"hooked_by": "next", "hooked_result": served}),
+    )
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+def test_an_opted_out_sync_callback_gets_its_own_hook_output_with_the_finished_stream_redacted() -> None:
+    finished_stream: Final = _transcription_result()
+    finished_stream.hidden_params["results"] = {"channels": [{"alternatives": [{"transcript": SECRET}]}]}
+    opted_out: Final = _HookRewritingRecorder("opted_out", message_logging=False)
+    next_logger: Final = _HookRewritingRecorder("next")
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": SECRET}],
+        stream=True,
+        call_type="transcription",
+        start_time=_LOGGED_AT,
+        litellm_call_id="sync-finished-stream",
+        function_id="sync-finished-stream",
+        dynamic_success_callbacks=[opted_out, next_logger],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "sync-finished-stream", "metadata": {}},
+        custom_llm_provider="openai",
+    )
+
+    logging_obj.success_handler(result=finished_stream, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+    ((hooked_by, _, own_output),) = opted_out.delivered
+    ((next_hooked_by, _, as_served),) = next_logger.delivered
+    assert isinstance(own_output, dict)
+    redacted: Final = own_output["hooked_result"]
+    assert isinstance(redacted, TranscriptionResponse)
+    assert isinstance(as_served, TranscriptionResponse)
+    assert (hooked_by, own_output["hooked_by"]) == ("opted_out", "opted_out")
+    assert SECRET not in repr((redacted, redacted.hidden_params))
+    assert (next_hooked_by, SECRET in repr(as_served.hidden_params)) == ("next", True)
+
+
+HOOK_NOTE: Final = "added-by-hook"
+METADATA_KEYS: Final = ("metadata", "litellm_metadata")
+STREAMED_REPLY_KEYS: Final = ("complete_streaming_response", "async_complete_streaming_response", "complete_response")
+
+
+def _logging_with_callbacks(call_type: str, *, stream: bool, callbacks: list[CustomLogger]) -> Logging:
+    is_async: Final = call_type.startswith("a")
+    return Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        call_type=call_type,
+        start_time=_LOGGED_AT,
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_success_callbacks=None if is_async else callbacks,
+        dynamic_async_success_callbacks=callbacks if is_async else None,
+    )
+
+
+async def _log_success(logging_obj: Logging, call_type: str, result: object) -> None:
+    if call_type.startswith("a"):
+        await logging_obj.async_success_handler(result=result, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+        return
+    logging_obj.success_handler(result=result, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+
+def _metadata_by_location(kwargs: Mapping[str, object]) -> Mapping[str, dict[str, object]]:
+    params: Final = kwargs.get("litellm_params")
+    nested: Final[Mapping[str, object]] = params if isinstance(params, dict) else {}
+    return {
+        **{key: metadata for key in METADATA_KEYS if isinstance(metadata := kwargs.get(key), dict)},
+        **{
+            f"litellm_params.{key}": nested_metadata
+            for key in METADATA_KEYS
+            if isinstance(nested_metadata := nested.get(key), dict)
+        },
+    }
+
+
+def _carries_hook_note(metadata: Mapping[str, object]) -> bool:
+    tags: Final = metadata.get("tags")
+    return metadata.get("hook_note") == HOOK_NOTE or (isinstance(tags, list) and HOOK_NOTE in tags)
+
+
+def _noted_locations(kwargs: Mapping[str, object]) -> tuple[str, ...]:
+    return tuple(
+        sorted(location for location, metadata in _metadata_by_location(kwargs).items() if _carries_hook_note(metadata))
+    )
+
+
+class _MetadataNoteRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.seen: tuple[tuple[str, ...], ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.seen = (*self.seen, _noted_locations(kwargs))
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _MetadataNotingRecorder(_MetadataNoteRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        for metadata in _metadata_by_location(kwargs).values():
+            metadata["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_keeps_its_hook_metadata_writes_from_the_next_logger(
+    call_type: str,
+) -> None:
+    opted_out_logger: Final = _MetadataNotingRecorder(message_logging=False)
+    plain_logger: Final = _MetadataNoteRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={
+            "litellm_call_id": call_type,
+            "metadata": {"user_api_key_alias": "team-key"},
+            "litellm_metadata": {"user_api_key_alias": "team-key"},
+        },
+        custom_llm_provider="openai",
+        metadata={"request_tag": "nightly"},
+        litellm_metadata={"request_tag": "nightly"},
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert (opted_out_logger.seen, plain_logger.seen) == (
+        (("litellm_metadata", "litellm_params.litellm_metadata", "litellm_params.metadata", "metadata"),),
+        ((),),
+    )
+
+
+class _MetadataTagAppendingRecorder(_MetadataNoteRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        for tags in (metadata.get("tags") for metadata in _metadata_by_location(kwargs).values()):
+            if isinstance(tags, list):
+                tags.append(HOOK_NOTE)
+        return kwargs, result
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_keeps_its_hook_tag_appends_from_the_next_logger(
+    call_type: str,
+) -> None:
+    opted_out_logger: Final = _MetadataTagAppendingRecorder(message_logging=False)
+    plain_logger: Final = _MetadataNoteRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={
+            "litellm_call_id": call_type,
+            "metadata": {"tags": ["nightly"]},
+            "litellm_metadata": {"tags": ["nightly"]},
+        },
+        custom_llm_provider="openai",
+        metadata={"tags": ["nightly"]},
+        litellm_metadata={"tags": ["nightly"]},
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert (opted_out_logger.seen, plain_logger.seen) == (
+        (("litellm_metadata", "litellm_params.litellm_metadata", "litellm_params.metadata", "metadata"),),
+        ((),),
+    )
+
+
+class _ResultChangingMetadataNoter(_MetadataNotingRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        noted_kwargs, _ = super().logging_hook(kwargs, result, call_type)
+        return noted_kwargs, result.model_copy(update={"id": HOOK_NOTE}) if isinstance(
+            result, ModelResponse
+        ) else result
+
+
+class _HookResultAndMetadataRecorder(_MetadataNoteRecorder):
+    def __init__(self) -> None:
+        super().__init__(message_logging=False)
+        self.hook_result_ids: tuple[object, ...] = ()
+
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        self.hook_result_ids = (*self.hook_result_ids, getattr(result, "id", None))
+        return kwargs, result
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_what_a_later_registered_hook_wrote(call_type: str) -> None:
+    opted_out_logger: Final = _HookResultAndMetadataRecorder()
+    plain_logger: Final = _ResultChangingMetadataNoter()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {"user_api_key_alias": "team-key"}},
+        custom_llm_provider="openai",
+        metadata={"request_tag": "nightly"},
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert (opted_out_logger.hook_result_ids, opted_out_logger.seen) == (
+        (HOOK_NOTE,),
+        (("litellm_params.metadata", "metadata"),),
+    )
+
+
+def _optional_params(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    optional_params: Final = kwargs.get("optional_params")
+    return optional_params if isinstance(optional_params, dict) else {}
+
+
+def _body_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
+    return reduce(_dict_at, ("proxy_server_request", "body", "metadata"), _dict_at(kwargs, "litellm_params"))
+
+
+class _RequestNoteRecorder(_MetadataNoteRecorder):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.optional_param_notes: tuple[object, ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        super().log_success_event(kwargs, response_obj, start_time, end_time)
+        self.optional_param_notes = (*self.optional_param_notes, _optional_params(kwargs).get("hook_note"))
+
+
+class _RequestBodyWritingRecorder(_RequestNoteRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        tags: Final = _body_metadata(kwargs)["tags"]
+        assert isinstance(tags, list)
+        tags.append(HOOK_NOTE)
+        _dict_at(kwargs, "optional_params")["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_keeps_its_hook_writes_through_the_request_body_to_itself(
+    call_type: str,
+) -> None:
+    opted_out_logger: Final = _RequestBodyWritingRecorder(message_logging=False)
+    plain_logger: Final = _RequestNoteRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    tags: Final = ["nightly"]
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={
+            "litellm_call_id": call_type,
+            "metadata": {"tags": tags},
+            "proxy_server_request": {"body": {"metadata": {"tags": tags}}},
+        },
+        custom_llm_provider="openai",
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert (
+        (opted_out_logger.seen, opted_out_logger.optional_param_notes),
+        (plain_logger.seen, plain_logger.optional_param_notes),
+    ) == (((("litellm_params.metadata",),), (HOOK_NOTE,)), (((),), (None,)))
+
+
+class _BodyMetadataRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.seen: tuple[tuple[object, object], ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        metadata: Final = kwargs["litellm_params"]["proxy_server_request"]["body"]["metadata"]
+        self.seen = (*self.seen, (metadata.get("hook_note"), metadata["payload"]))
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _BodyMetadataWritingRecorder(_BodyMetadataRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        _body_metadata(kwargs)["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self.logging_hook(kwargs, result, call_type)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_keeps_its_body_metadata_writes_without_copying_the_payload_below(
+    call_type: str,
+) -> None:
+    opted_out_logger: Final = _BodyMetadataWritingRecorder(message_logging=False)
+    plain_logger: Final = _BodyMetadataRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    payload: Final = [{"row": row, "labels": ["a", "b"]} for row in range(3)]
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={
+            "litellm_call_id": call_type,
+            "metadata": {},
+            "proxy_server_request": {"body": {"metadata": {"payload": payload}}},
+        },
+        custom_llm_provider="openai",
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert len(opted_out_logger.seen) == len(plain_logger.seen) == 1
+    assert (opted_out_logger.seen[0][0], plain_logger.seen[0][0]) == (HOOK_NOTE, None)
+    assert opted_out_logger.seen[0][1] is payload
+    assert plain_logger.seen[0][1] is payload
+
+
+class _ParentSpan:
+    pass
+
+
+class _ParentSpanRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__(message_logging=False)
+        self.seen: tuple[object, ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.seen = (*self.seen, _dict_at(_dict_at(kwargs, "litellm_params"), "metadata")["litellm_parent_otel_span"])
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_the_request_parent_span_itself(call_type: str) -> None:
+    opted_out_logger: Final = _ParentSpanRecorder()
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger])
+    parent_span: Final = _ParentSpan()
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {"litellm_parent_otel_span": parent_span}},
+        custom_llm_provider="openai",
+    )
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert len(opted_out_logger.seen) == 1
+    assert opted_out_logger.seen[0] is parent_span
+
+
+class _StreamedReplyRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: tuple[object, ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.seen = (*self.seen, getattr(response_obj, "id", None))
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _StreamedReplyTaggingRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__(message_logging=False)
+        self.returned: tuple[object, ...] = ()
+        self.seen: tuple[frozenset[int], ...] = ()
+
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        if not isinstance(result, (ModelResponse, ResponsesAPIResponse)):
+            return kwargs, result
+        tagged: Final = result.model_copy(update={"id": HOOK_NOTE})
+        self.returned = (*self.returned, tagged)
+        return kwargs, tagged
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self.logging_hook(kwargs, result, call_type)
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        streamed_replies: Final = (kwargs[key] for key in STREAMED_REPLY_KEYS if key in kwargs)
+        self.seen = (*self.seen, frozenset(map(id, (response_obj, *streamed_replies))))
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+def _chat_stream_end() -> tuple[object, str]:
+    reply: Final = litellm.ModelResponse(
+        choices=[litellm.Choices(message=litellm.Message(content="hello", role="assistant"))]
+    )
+    return reply, reply.id
+
+
+def _responses_stream_end() -> tuple[object, str]:
+    reply: Final = mock_responses_api_response("hello")
+    return ResponseCompletedEvent(type="response.completed", response=reply), reply.id
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize(
+    ("call_type", "stream_end"),
+    [
+        ("completion", _chat_stream_end),
+        ("acompletion", _chat_stream_end),
+        ("responses", _responses_stream_end),
+        ("aresponses", _responses_stream_end),
+    ],
+)
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_the_streamed_reply_its_hook_returned(
+    call_type: str, stream_end: Callable[[], tuple[object, str]]
+) -> None:
+    opted_out_logger: Final = _StreamedReplyTaggingRecorder()
+    plain_loggers: Final = (_StreamedReplyRecorder(), _StreamedReplyRecorder())
+    logging_obj: Final = _logging_with_callbacks(
+        call_type, stream=True, callbacks=[plain_loggers[0], opted_out_logger, plain_loggers[1]]
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    last_event, served_id = stream_end()
+
+    await _log_success(logging_obj, call_type, last_event)
+
+    assert len(opted_out_logger.returned) == 1
+    assert (opted_out_logger.seen, tuple(logger.seen for logger in plain_loggers)) == (
+        (frozenset({id(opted_out_logger.returned[0])}),),
+        ((served_id,), (served_id,)),
+    )
+
+
+WRITTEN_COST: Final = 0.000315
+WRITTEN_AT_DELIVERY: Final = "written-at-delivery"
+
+
+def _dict_at(holder: Mapping[str, object], key: str) -> dict[str, object]:
+    value: Final = holder.get(key)
+    assert isinstance(value, dict)
+    return value
+
+
+def _request_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
+    return _dict_at(_dict_at(kwargs, "litellm_params"), "metadata")
+
+
+class _DeliveryWriter(CustomLogger):
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        _request_metadata(kwargs)["delivery_note"] = WRITTEN_AT_DELIVERY
+        _dict_at(kwargs, "standard_logging_object")["response_cost"] = WRITTEN_COST
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _DeliveryRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.seen: tuple[tuple[object, object, object, object], ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        metadata: Final = _request_metadata(kwargs)
+        self.seen = (
+            *self.seen,
+            (
+                _dict_at(kwargs, "standard_logging_object").get("response_cost"),
+                metadata.get("delivery_note"),
+                metadata.get("hook_note"),
+                kwargs.get("messages"),
+            ),
+        )
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _HookNotingDeliveryRecorder(_DeliveryRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        _request_metadata(kwargs)["hook_note"] = HOOK_NOTE
+        return kwargs, result
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        return self.logging_hook(kwargs, result, call_type)
+
+
+class _RaisingHookDeliveryRecorder(_DeliveryRecorder):
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        raise RuntimeError(HOOK_NOTE)
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        raise RuntimeError(HOOK_NOTE)
+
+
+def _logging_after_deliveries(call_type: str, *, stream: bool, callbacks: list[CustomLogger]) -> Logging:
+    logging_obj: Final = _logging_with_callbacks(call_type, stream=stream, callbacks=callbacks)
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    return logging_obj
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_the_cost_an_earlier_callback_wrote_into_a_streamed_call(
+    call_type: str,
+) -> None:
+    opted_out_loggers: Final = (
+        _DeliveryRecorder(message_logging=False),
+        _HookNotingDeliveryRecorder(message_logging=False),
+    )
+    logging_obj: Final = _logging_after_deliveries(
+        call_type, stream=True, callbacks=[_DeliveryWriter(), *opted_out_loggers]
+    )
+    reply, _ = _chat_stream_end()
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert tuple(tuple(cost for cost, *_ in logger.seen) for logger in opted_out_loggers) == (
+        (WRITTEN_COST,),
+        (WRITTEN_COST,),
+    )
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_gets_metadata_an_earlier_callback_wrote_and_keeps_its_hook_note(
+    call_type: str, stream: bool
+) -> None:
+    opted_out_logger: Final = _HookNotingDeliveryRecorder(message_logging=False)
+    plain_logger: Final = _DeliveryRecorder()
+    logging_obj: Final = _logging_after_deliveries(
+        call_type, stream=stream, callbacks=[_DeliveryWriter(), opted_out_logger, plain_logger]
+    )
+    reply, _ = _chat_stream_end()
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert tuple(tuple(seen[1:3] for seen in logger.seen) for logger in (opted_out_logger, plain_logger)) == (
+        ((WRITTEN_AT_DELIVERY, HOOK_NOTE),),
+        ((WRITTEN_AT_DELIVERY, None),),
+    )
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize("call_type", ["completion", "acompletion"])
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_whose_hook_raises_still_gets_its_redacted_event(
+    call_type: str,
+) -> None:
+    opted_out_logger: Final = _RaisingHookDeliveryRecorder(message_logging=False)
+    plain_logger: Final = _DeliveryRecorder()
+    logging_obj: Final = _logging_after_deliveries(call_type, stream=False, callbacks=[opted_out_logger, plain_logger])
+    reply, _ = _chat_stream_end()
+
+    await _log_success(logging_obj, call_type, reply)
+
+    assert tuple(tuple(seen[3] for seen in logger.seen) for logger in (opted_out_logger, plain_logger)) == (
+        ([{"role": "user", "content": REDACTED_BY_LITELLM}],),
+        ([{"role": "user", "content": "hi"}],),
+    )
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_redaction_responses_api():
@@ -1646,6 +4104,74 @@ async def test_responses_redaction_removes_request_instructions_from_logged_kwar
     assert kwargs is not None
     assert kwargs["standard_logging_object"]["model_parameters"]["instructions"] == "redacted-by-litellm"
     assert SECRET not in json.dumps({key: kwargs.get(key) for key in logged_keys}, default=str)
+
+
+_REFUSAL_PIECES: Final = ("I can't share ", SECRET)
+
+
+def _chat_chunk(delta: Mapping[str, object], finish_reason: str | None) -> str:
+    chunk: Final = {
+        "id": "chatcmpl-refusal",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "gpt-4.1",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+    return f"data: {json.dumps(chunk)}\n\n"
+
+
+def _openai_refusal_reply(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content).get("stream"):
+        deltas: Final = ({"role": "assistant", "refusal": ""}, *({"refusal": piece} for piece in _REFUSAL_PIECES))
+        sse: Final = (
+            "".join(_chat_chunk(delta, None) for delta in deltas) + _chat_chunk({}, "stop") + "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"}, content=sse)
+    message: Final = {"role": "assistant", "content": None, "refusal": "".join(_REFUSAL_PIECES)}
+    return httpx.Response(
+        200,
+        request=request,
+        json={
+            "id": "chatcmpl-refusal",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-4.1",
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+        },
+    )
+
+
+async def _caller_refusal(response: object) -> str | None:
+    if isinstance(response, litellm.CustomStreamWrapper):
+        return "".join([getattr(chunk.choices[0].delta, "refusal", None) or "" async for chunk in response])
+    assert isinstance(response, ModelResponse)
+    return getattr(response.choices[0].message, "refusal", None)  # pyright: ignore[reportAttributeAccessIssue]  # choices is a Choices | StreamingChoices union
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_redaction_hides_a_refusal_from_loggers_but_not_from_the_caller(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_custom_logger: Final = TestCustomLogger()
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    monkeypatch.setattr(litellm, "callbacks", [test_custom_logger])
+    client: Final = AsyncOpenAI(
+        api_key="fake-key", http_client=httpx.AsyncClient(transport=httpx.MockTransport(_openai_refusal_reply))
+    )
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-4.1", messages=[{"role": "user", "content": "hi"}], stream=stream, client=client
+    )
+    caller_refusal: Final = await _caller_refusal(response)
+
+    await asyncio.wait_for(test_custom_logger.logged.wait(), timeout=LOGGING_WORKER_DRAIN_TIMEOUT_SECONDS)
+    logged: Final = test_custom_logger.logged_standard_logging_payload
+    assert caller_refusal == "".join(_REFUSAL_PIECES)
+    assert logged is not None
+    assert logged["response"]["choices"][0]["message"]["refusal"] == "redacted-by-litellm"
+    assert SECRET not in json.dumps(logged["response"], default=str)
 
 
 @pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
@@ -1747,6 +4273,332 @@ def test_request_body_redaction_replaces_instructions_only_when_sent() -> None:
     assert responses_body["instructions"] == "redacted-by-litellm"
     assert SECRET not in json.dumps(responses_body)
     assert "instructions" not in chat_body
+
+
+def _vector_store_search_details(query_image: Mapping[str, str]) -> dict[str, object]:
+    return {
+        "query_image": query_image,
+        "optional_params": {"query_image": query_image},
+        "litellm_params": {"proxy_server_request": {"body": {"query_image": query_image}}},
+        "standard_logging_object": {"model_parameters": {"query_image": query_image}, "messages": [], "response": {}},
+    }
+
+
+def test_redaction_removes_a_vector_store_query_image_from_every_logged_copy() -> None:
+    details: Final = _vector_store_search_details({"type": "base64", "media_type": "image/jpeg", "data": SECRET})
+
+    perform_redaction(details, result=None)
+
+    assert details["query_image"] == REDACTED_BY_LITELLM
+    assert SECRET not in json.dumps(details, default=str)
+
+
+def test_redaction_removes_a_query_image_sent_inside_extra_body() -> None:
+    image: Final = {"type": "base64", "media_type": "image/jpeg", "data": SECRET}
+    details: Final[dict[str, object]] = {
+        "optional_params": {"extra_body": {"query_image": image}},
+        "litellm_params": {"proxy_server_request": {"body": {"extra_body": {"query_image": image}}}},
+    }
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+
+
+@pytest.mark.parametrize("retrieval_query_param", ["retrievalQuery", "retrieval_query"])
+def test_redaction_removes_a_raw_retrieval_query_sent_inside_extra_body(retrieval_query_param: str) -> None:
+    retrieval_query: Final = {"type": "IMAGE", "image": {"format": "jpeg", "inlineContent": SECRET}}
+    details: Final[dict[str, object]] = {
+        "litellm_params": {"proxy_server_request": {"body": {"extra_body": {retrieval_query_param: retrieval_query}}}},
+    }
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+
+
+def test_redaction_removes_the_image_from_the_provider_request_copy() -> None:
+    retrieval_query: Final = {"type": "IMAGE", "image": {"format": "jpeg", "inlineContent": SECRET}}
+    details: Final[dict[str, object]] = {
+        "additional_args": {"complete_input_dict": {"retrievalQuery": retrieval_query, "knowledgeBaseId": "kb"}},
+    }
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+    assert details["additional_args"]["complete_input_dict"]["knowledgeBaseId"] == "kb"
+
+
+def test_one_callback_opting_out_redacts_a_query_image_only_for_itself() -> None:
+    details: Final = _vector_store_search_details({"type": "base64", "media_type": "image/jpeg", "data": SECRET})
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert SECRET in json.dumps(details, default=str)
+
+
+def _rerank_request() -> dict[str, object]:
+    return {"query": SECRET, "documents": [SECRET, {"text": SECRET}], "instruction": SECRET, "top_n": 3}
+
+
+def _provider_rerank_request() -> dict[str, object]:
+    return {
+        "query": {"text": SECRET},
+        "queries": [SECRET],
+        "texts": [SECRET],
+        "passages": [{"text": SECRET}],
+        "inputs": [{"text": SECRET}],
+        "records": [{"id": "0", "content": SECRET}],
+        "sources": [{"inlineDocumentSource": {"textDocument": {"text": SECRET}}}],
+        "task": SECRET,
+        "top_n": 3,
+    }
+
+
+def _logged_request_details(call_type: str, provider_request: Mapping[str, object]) -> dict[str, object]:
+    sent: Final = _rerank_request()
+    return {
+        "call_type": call_type,
+        "optional_params": dict(provider_request),
+        "litellm_params": {"proxy_server_request": {"body": {"model": "some-model", **sent}}},
+        "additional_args": {"complete_input_dict": {"model": "some-model", **provider_request}},
+        "standard_logging_object": {
+            "call_type": call_type,
+            "model_parameters": dict(sent),
+            "messages": [],
+            "response": {},
+        },
+    }
+
+
+@pytest.mark.parametrize("call_type", ["rerank", "arerank"])
+@pytest.mark.parametrize("provider_request", [_rerank_request(), _provider_rerank_request()], ids=["cohere", "renamed"])
+def test_redaction_removes_rerank_query_and_documents_from_every_logged_copy(
+    call_type: str, provider_request: Mapping[str, object]
+) -> None:
+    details: Final = _logged_request_details(call_type, provider_request)
+    redacted_provider_request: Final = {
+        field: value if field == "top_n" else REDACTED_BY_LITELLM for field, value in provider_request.items()
+    }
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+    assert details["optional_params"] == redacted_provider_request
+    assert details["additional_args"]["complete_input_dict"] == {"model": "some-model", **redacted_provider_request}
+    assert details["standard_logging_object"]["model_parameters"] == {
+        "query": REDACTED_BY_LITELLM,
+        "documents": REDACTED_BY_LITELLM,
+        "instruction": REDACTED_BY_LITELLM,
+        "top_n": 3,
+    }
+
+
+def _details_with_request_copy_in_provider_params() -> dict[str, object]:
+    request_copy: Final = {"proxy_server_request": {"body": {"model": "some-model", **_rerank_request()}}}
+    details: Final = _logged_request_details("arerank", _rerank_request())
+    return {
+        **details,
+        "optional_params": {**_rerank_request(), **request_copy},
+        **request_copy,
+        "query": SECRET,
+        "documents": [SECRET],
+        "input": SECRET,
+        "messages": SECRET,
+    }
+
+
+def test_redaction_covers_the_request_copy_a_rerank_provider_keeps_in_its_params() -> None:
+    details: Final = _details_with_request_copy_in_provider_params()
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+
+
+def test_logger_that_turned_off_message_logging_receives_no_rerank_request_text() -> None:
+    details: Final = _details_with_request_copy_in_provider_params()
+
+    redacted: Final = CustomLogger(
+        turn_off_message_logging=True
+    ).redact_standard_logging_payload_from_model_call_details(details)
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert details == _details_with_request_copy_in_provider_params()
+
+
+def test_opted_out_callback_gets_redacted_rerank_parameters_when_call_type_is_an_excluded_field() -> None:
+    details: Final = _logged_request_details("arerank", _rerank_request())
+    logged_without_call_type: Final = {
+        **details,
+        "standard_logging_object": {"model_parameters": _rerank_request(), "messages": [], "response": {}},
+    }
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(
+        logged_without_call_type, TestCustomLogger(message_logging=False)
+    )
+
+    assert redacted["standard_logging_object"]["model_parameters"] == {
+        "query": REDACTED_BY_LITELLM,
+        "documents": REDACTED_BY_LITELLM,
+        "instruction": REDACTED_BY_LITELLM,
+        "top_n": 3,
+    }
+
+
+def test_redaction_ignores_a_call_type_that_is_not_a_string() -> None:
+    details: Final = {**_logged_request_details("arerank", _rerank_request()), "call_type": ["arerank"]}
+
+    perform_redaction(details, result=None)
+
+    assert details["optional_params"] == _rerank_request()
+
+
+def test_redaction_reads_the_payload_call_type_when_the_request_one_is_unusable() -> None:
+    details: Final = {**_logged_request_details("arerank", _rerank_request()), "call_type": ["arerank"]}
+
+    perform_redaction(details, result=None)
+
+    assert details["standard_logging_object"]["model_parameters"] == {
+        "query": REDACTED_BY_LITELLM,
+        "documents": REDACTED_BY_LITELLM,
+        "instruction": REDACTED_BY_LITELLM,
+        "top_n": 3,
+    }
+
+
+@pytest.mark.parametrize("call_type", ["asearch", "avector_store_search", "aocr"])
+def test_redaction_keeps_query_and_documents_on_calls_that_are_not_rerank(call_type: str) -> None:
+    details: Final = _logged_request_details(call_type, _rerank_request())
+
+    perform_redaction(details, result=None)
+
+    assert {
+        "optional_params": details["optional_params"],
+        "body": details["litellm_params"]["proxy_server_request"]["body"],
+        "complete_input_dict": details["additional_args"]["complete_input_dict"],
+        "model_parameters": details["standard_logging_object"]["model_parameters"],
+    } == {
+        "optional_params": _rerank_request(),
+        "body": {
+            "model": "some-model",
+            **_rerank_request(),
+            "messages": [{"role": "user", "content": REDACTED_BY_LITELLM}],
+            "prompt": "",
+            "input": "",
+        },
+        "complete_input_dict": {"model": "some-model", **_rerank_request()},
+        "model_parameters": _rerank_request(),
+    }
+
+
+@pytest.mark.parametrize("provider_request", [_rerank_request(), _provider_rerank_request()], ids=["cohere", "renamed"])
+def test_one_callback_opting_out_redacts_a_rerank_request_only_for_itself(
+    provider_request: Mapping[str, object],
+) -> None:
+    details: Final = _logged_request_details("arerank", provider_request)
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert details == _logged_request_details("arerank", provider_request)
+
+
+@pytest.mark.parametrize(
+    "call_type,logged_request",
+    [
+        pytest.param("arerank", dict.fromkeys(("query", "documents", "instruction"), REDACTED_BY_LITELLM), id="rerank"),
+        pytest.param("asearch", _rerank_request(), id="search"),
+    ],
+)
+def test_logger_level_redaction_redacts_query_and_documents_only_on_rerank_calls(
+    call_type: str, logged_request: Mapping[str, object]
+) -> None:
+    details: Final = _logged_request_details(call_type, _rerank_request())
+
+    redacted: Final = CustomLogger(
+        turn_off_message_logging=True
+    ).redact_standard_logging_payload_from_model_call_details(details)
+
+    body: Final = redacted["litellm_params"]["proxy_server_request"]["body"]
+    model_parameters: Final = redacted["standard_logging_object"]["model_parameters"]
+    assert ({field: body[field] for field in _rerank_request()}, model_parameters) == (
+        {**logged_request, "top_n": 3},
+        {**logged_request, "top_n": 3},
+    )
+    assert details == _logged_request_details(call_type, _rerank_request())
+
+
+def _provider_response_echoing_documents() -> str:
+    return json.dumps({"results": [{"index": 0, "relevance_score": 0.9, "document": {"text": SECRET}}]})
+
+
+def _cached_rerank_response() -> str:
+    return str(
+        litellm.RerankResponse(
+            id="cached", results=[{"index": 0, "relevance_score": 0.9, "document": {"text": SECRET}}]
+        )
+    )
+
+
+@pytest.mark.parametrize("call_type", ["rerank", "arerank"])
+@pytest.mark.parametrize(
+    "original_response",
+    [_provider_response_echoing_documents(), _cached_rerank_response()],
+    ids=["provider_echoes_documents", "cache_hit"],
+)
+def test_redaction_removes_the_raw_rerank_response_that_carries_document_text(
+    call_type: str, original_response: str
+) -> None:
+    assert SECRET in original_response
+    details: Final = {**_logged_request_details(call_type, _rerank_request()), "original_response": original_response}
+
+    perform_redaction(details, result=None)
+
+    assert details["original_response"] == REDACTED_BY_LITELLM
+
+
+@pytest.mark.parametrize("call_type", ["acompletion", "aembedding", "asearch", "avector_store_search", "aocr"])
+def test_redaction_keeps_the_raw_response_on_calls_that_are_not_rerank(call_type: str) -> None:
+    original_response: Final = _provider_response_echoing_documents()
+    details: Final = {**_logged_request_details(call_type, _rerank_request()), "original_response": original_response}
+
+    perform_redaction(details, result=None)
+
+    assert details["original_response"] is original_response
+
+
+def test_redaction_leaves_a_rerank_call_without_a_raw_response_without_one() -> None:
+    details: Final = {**_logged_request_details("arerank", _rerank_request()), "original_response": None}
+
+    perform_redaction(details, result=None)
+
+    assert details["original_response"] is None
+
+
+@pytest.mark.parametrize(
+    "original_response",
+    [_provider_response_echoing_documents(), _cached_rerank_response()],
+    ids=["provider_echoes_documents", "cache_hit"],
+)
+def test_one_callback_opting_out_gets_no_raw_rerank_response_only_for_itself(original_response: str) -> None:
+    details: Final = {**_logged_request_details("arerank", _rerank_request()), "original_response": original_response}
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
+
+    assert (redacted["original_response"], details["original_response"]) == (REDACTED_BY_LITELLM, original_response)
+
+
+def test_one_callback_opting_out_redacts_an_image_sent_to_apply_guardrail_only_for_itself() -> None:
+    details: Final[dict[str, object]] = {
+        "litellm_params": {"proxy_server_request": {"body": {"images": [f"data:image/png;base64,{SECRET}"]}}},
+    }
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert SECRET in json.dumps(details, default=str)
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
@@ -2041,3 +4893,243 @@ async def test_redaction_with_metadata_completion_api():
     response = standard_logging_payload["response"]
     assert response["choices"][0]["message"]["content"] == "redacted-by-litellm"
     assert standard_logging_payload["messages"][0]["content"] == "redacted-by-litellm"
+
+
+def test_perform_redaction_strips_the_matched_text_from_the_bedrock_guardrail_traces() -> None:
+    finding = {
+        "guardrail": {
+            "inputAssessment": {
+                "gid": {
+                    "sensitiveInformationPolicy": {
+                        "piiEntities": [{"type": "US_SSN", "match": "123-45-6789", "action": "ANONYMIZED"}]
+                    }
+                }
+            }
+        }
+    }
+    response = litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "hi"}}], model="x")
+    setattr(response, "trace", copy.deepcopy(finding))
+    setattr(response, "amazon-bedrock-trace", copy.deepcopy(finding))
+    opted_out: Final = CustomLogger(message_logging=False)
+
+    redacted: Final = fully_redacted_response_obj_for_custom_logger(response, opted_out)
+    redacted_dict: Final = fully_redacted_response_obj_for_custom_logger(
+        {"choices": [], "trace": copy.deepcopy(finding)}, opted_out
+    )
+
+    assert isinstance(redacted, litellm.ModelResponse)
+    assert "123-45-6789" not in redacted.model_dump_json()
+    assert "US_SSN" in redacted.model_dump_json(), "the finding stays, only its matched text goes"
+    assert "123-45-6789" not in str(redacted_dict)
+    assert "123-45-6789" in response.model_dump_json(), "the caller's own response is not redacted"
+
+
+_GUARDRAIL_RECORD: Final = MappingProxyType(
+    {
+        "guardrail_name": "bedrock-guard",
+        "guardrail_status": "guardrail_intervened",
+        "guardrail_request": {"texts": ["my card is 4111 1111 1111 1111"]},
+        "guardrail_response": {"outputs": [{"text": "my card is 4111 1111 1111 1111"}]},
+        "match_details": [{"snippet": "4111 1111 1111 1111"}],
+        "classification": {"reason": "card 4111 1111 1111 1111"},
+        "guardrail_cost": 0.00075,
+        "duration": 0.4,
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "guardrail_information",
+    [[dict(_GUARDRAIL_RECORD)], dict(_GUARDRAIL_RECORD)],
+    ids=["list", "bare_record"],
+)
+def test_redaction_keeps_the_guardrail_verdict_and_drops_the_prompt_it_quotes(
+    guardrail_information: object,
+) -> None:
+    payload: Final = {"messages": [{"role": "user", "content": "x"}], "guardrail_information": guardrail_information}
+
+    redacted: Final = redacted_standard_logging_payload(payload)["guardrail_information"]
+
+    records: Final = redacted if isinstance(redacted, list) else [redacted]
+    assert "4111" not in str(records)
+    assert [
+        (record["guardrail_name"], record["guardrail_status"], record["guardrail_cost"], record["duration"])
+        for record in records
+    ] == [("bedrock-guard", "guardrail_intervened", 0.00075, 0.4)]
+    assert "4111" in str(payload["guardrail_information"]), "the caller's payload is not redacted in place"
+
+
+def test_redaction_keeps_the_compression_savings_a_guardrail_reports() -> None:
+    payload: Final = {
+        "messages": [{"role": "user", "content": "x"}],
+        "guardrail_information": [
+            {
+                "guardrail_name": "headroom",
+                "guardrail_provider": "headroom",
+                "guardrail_status": "success",
+                "guardrail_response": {
+                    "tokens_before": 1000,
+                    "tokens_after": 400,
+                    "tokens_saved": 600,
+                    "compression_ratio": 0.4,
+                    "compressed_text": "my card is 4111 1111 1111 1111",
+                },
+            }
+        ],
+    }
+
+    redacted: Final = redacted_standard_logging_payload(payload)
+
+    assert "4111" not in str(redacted["guardrail_information"])
+    assert extract_compression_saved_tokens(redacted) == extract_compression_saved_tokens(payload) == 600
+
+
+def _token_ids_answer(content: str) -> dict[str, object]:
+    return {
+        "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": content}, "token_ids": [785, 6722, 12095, 13]}
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    ("patched_answer", "served_token_ids"),
+    [("The capital of France is [MASKED].", None), ("The capital of France is Paris. Enjoy!", [785, 6722, 12095, 13])],
+    ids=["masked", "extended"],
+)
+def test_token_data_checked_fields_checks_each_patch_on_a_plain_mapping(
+    patched_answer: str, served_token_ids: object
+) -> None:
+    fields = TokenDataCheckedFields(
+        MappingProxyType({Field.response: _token_ids_answer("The capital of France is Paris.")})
+    )
+
+    patched = fields.apply(Patch().set(Field.response, _token_ids_answer(patched_answer)))
+
+    choice = patched[Field.response]["choices"][0]
+    assert choice["message"]["content"] == patched_answer
+    assert choice["token_ids"] == served_token_ids
+    assert dict(patched) == {Field.response: patched[Field.response]}
+    assert len(patched) == 1
+
+
+def _decisions_response() -> DecisionsResponse:
+    return DecisionsResponse(
+        model="decision-model",
+        answers={"intent": ChoiceAnswer(type="choice", choice=SECRET, probabilities={SECRET: 1.0})},
+        usage=DecisionsUsage(input_tokens=11, output_tokens=2),
+        citations=[{"excerpt": SECRET}],
+    )
+
+
+def _openai_decision_response() -> OpenAIDecisionResponse:
+    return OpenAIDecisionResponse(
+        model="decision-model",
+        answers=(OpenAIChoiceAnswer(name="intent", choice=SECRET, probabilities=()),),
+        usage=OpenAIDecisionUsage(input_tokens=11, output_tokens=2, total_tokens=13),
+        citations=[{"excerpt": SECRET}],
+    )
+
+
+def _extraction_response() -> ExtractionResponse:
+    return ExtractionResponse(
+        model="extraction-model",
+        answers={"customer": ExtractionAnswer(type="text", value=SECRET, span=(0, len(SECRET)))},
+        truncated=False,
+        state_text=SECRET,
+        usage=ExtractionUsage(input_tokens=11, output_tokens=2),
+        citations=[{"excerpt": SECRET}],
+    )
+
+
+ANSWER_RESPONSES: Final = MappingProxyType(
+    {
+        "decisions": _decisions_response,
+        "openai_decision": _openai_decision_response,
+        "extraction": _extraction_response,
+    }
+)
+
+
+@pytest.mark.parametrize("make_response", ANSWER_RESPONSES.values(), ids=tuple(ANSWER_RESPONSES))
+@pytest.mark.parametrize("via_custom_logger", [False, True], ids=["perform_redaction", "custom_logger"])
+def test_answer_responses_keep_their_type_and_usage_but_drop_answer_content(
+    make_response: Callable[[], DecisionsResponse | OpenAIDecisionResponse | ExtractionResponse],
+    via_custom_logger: bool,
+) -> None:
+    response: Final = make_response()
+    response.set_hidden_params({"response_cost": 0.25})
+    redacted: Final = (
+        fully_redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+        if via_custom_logger
+        else perform_redaction({}, response)
+    )
+
+    assert type(redacted) is type(response)
+    assert SECRET not in redacted.model_dump_json()
+    assert redacted.usage == response.usage
+    assert redacted.model == response.model
+    assert redacted.hidden_params["response_cost"] == 0.25
+    assert SECRET in response.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["perform_redaction", "perform_redaction_opted_out_hook", "custom_logger"],
+)
+def test_retried_request_body_is_redacted_when_message_logging_is_off(mode: str) -> None:
+    recovered: Final[list[dict[str, object]]] = [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": f"provider echoed {SECRET}",
+        }
+    ]
+    details: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": SECRET}],
+        "retried_request_body": {
+            "model": "claude-sonnet-5-5",
+            "messages": [{"role": "user", "content": SECRET}],
+        },
+        "recovered_provider_errors": recovered,
+        "standard_logging_object": {
+            "messages": [{"role": "user", "content": SECRET}],
+            "recovered_provider_errors": recovered,
+        },
+    }
+    expected_recovered: Final[list[dict[str, object]]] = [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": REDACTED_BY_LITELLM,
+        }
+    ]
+    if mode == "custom_logger":
+        redacted: Final = redacted_model_call_details_for_custom_logger(details, CustomLogger(message_logging=False))
+        assert redacted["retried_request_body"] == REDACTED_BY_LITELLM
+        assert SECRET not in str(redacted["retried_request_body"])
+        assert SECRET in str(details["retried_request_body"])
+        assert redacted["recovered_provider_errors"] == expected_recovered
+        slo: Final = redacted["standard_logging_object"]
+        assert isinstance(slo, Mapping)
+        assert slo["recovered_provider_errors"] == expected_recovered
+        assert SECRET in str(details["recovered_provider_errors"])
+    elif mode == "perform_redaction_opted_out_hook":
+        perform_redaction(details, None, redact_streaming_responses=False)
+        assert SECRET in str(details["retried_request_body"])
+        assert details["recovered_provider_errors"] == recovered
+        slo_shared: Final = details["standard_logging_object"]
+        assert isinstance(slo_shared, Mapping)
+        assert slo_shared["recovered_provider_errors"] == recovered
+    else:
+        perform_redaction(details, None, redact_streaming_responses=True)
+        assert details["retried_request_body"] == REDACTED_BY_LITELLM
+        assert SECRET not in str(details["retried_request_body"])
+        assert details["recovered_provider_errors"] == expected_recovered
+        slo_in_place: Final = details["standard_logging_object"]
+        assert isinstance(slo_in_place, Mapping)
+        assert slo_in_place["recovered_provider_errors"] == expected_recovered

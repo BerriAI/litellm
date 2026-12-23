@@ -1,9 +1,13 @@
+import json
+from pathlib import Path
 from typing import Final
 
 import anthropic
+import httpx
 import openai
 import pytest
 from integration._support.client import Gateway, Scenario, list_value, object_value
+from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply, Request, wire_server
 from integration.providers._api_base_trailing_slash_support import (
     KEY,
@@ -42,7 +46,7 @@ _MESSAGES_ROWS: Final = (
     Row("ollama_chat/llama3.1", "/ol", "/api/chat"),
 )
 _EMBEDDING_ROWS: Final = (
-    Row("ollama/nomic-embed-text", "/ol", "/api/embed", keyed=False),
+    Row("ollama/nomic-embed-text", "/ol", "/api/embed"),
     Row("jina_ai/jina-embeddings-v3", "/jn/v1", "/embeddings"),
     Row("voyage/voyage-3", "/vy/v1", "/embeddings"),
     Row("voyage/voyage-multimodal-3", "/vy/v1", "/multimodalembeddings"),
@@ -65,6 +69,7 @@ _FULL_ROUTE_EMBEDDING_ROWS: Final = (
     Row("jina_ai/jina-embeddings-v3", "/jn/v1/embeddings", ""),
     Row("voyage/voyage-3", "/vy/v1/embeddings", ""),
     Row("perplexity/pplx-embed-v1-0.6b", "/px/v1/embeddings", ""),
+    Row("ollama/nomic-embed-text", "/ol/api/embed", ""),
 )
 
 
@@ -308,6 +313,46 @@ def test_embedding_base_that_already_names_the_route_is_sent_as_is(gateway: Gate
         model: Final = deployment(scenario, row, f"{wire.url}{row.base}{trailing}")
         assert _embedding(gateway, model, marker) == list(VECTOR)
         assert_one_request(wire.drain(), row.target, marker)
+
+
+def test_explicit_ollama_embedding_base_does_not_probe_the_default_server(gateway: Gateway, tmp_path: Path) -> None:
+    marker: Final = new_marker()
+    row: Final = Row(f"ollama/{marker}", "/ol/api/embed", "")
+    with (
+        wire_server(lambda _: Reply()) as default,
+        wire_server(provider_peer) as wire,
+        owned_proxy_process(gateway, tmp_path, {"OLLAMA_API_BASE": default.url}) as owned,
+        owned.gateway.scenario() as scenario,
+        httpx.Client(trust_env=False) as client,
+    ):
+        model: Final = deployment(scenario, row, f"{wire.url}{row.base}")
+        assert _embedding(owned.gateway, model, marker) == list(VECTOR)
+        assert_one_request(wire.drain(), row.target, marker)
+        control: Final = client.get(f"{default.url}/control")
+        assert control.status_code == 200, control.text
+        assert [(request.method, request.target) for request in default.drain()] == [("GET", "/control")]
+
+
+def test_model_info_reads_lemonade_limits_from_the_deployments_own_server(gateway: Gateway, tmp_path: Path) -> None:
+    def lemonade_with_context(length: int) -> Reply:
+        return Reply(body=json.dumps({"max_input_tokens": length}).encode())
+
+    marker: Final = new_marker()
+    with (
+        wire_server(lambda _: lemonade_with_context(2048)) as default,
+        wire_server(lambda _: lemonade_with_context(32768)) as own,
+        owned_proxy_process(gateway, tmp_path, {"LEMONADE_API_BASE": default.url}) as owned,
+        owned.gateway.scenario() as scenario,
+        httpx.Client(trust_env=False) as client,
+    ):
+        model: Final = scenario.model(model=f"lemonade/{marker}", api_base=own.url)
+        rows: Final = tuple(map(object_value, list_value(owned.gateway.get("/model/info")["data"])))
+        (listed,) = (object_value(row["model_info"]) for row in rows if row["model_name"] == model)
+        assert listed["max_input_tokens"] == 32768, listed
+        assert {(request.method, request.target) for request in own.drain()} == {("GET", f"/models/{marker}")}
+        control: Final = client.get(f"{default.url}/control")
+        assert control.status_code == 200, control.text
+        assert [(request.method, request.target) for request in default.drain()] == [("GET", "/control")]
 
 
 @pytest.mark.parametrize("trailing", TRAILING, ids=TRAILING_IDS)

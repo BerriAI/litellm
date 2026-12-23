@@ -24,6 +24,7 @@ from litellm.types.llms.base_model import LiteLLMBaseModel
 PI_CONFIG_DIR_ENV: Final = "PI_CODING_AGENT_DIR"
 PI_PROVIDER_NAME: Final = "litellm"
 LITELLM_PROXY_API_KEY_ENV: Final = "LITELLM_PROXY_API_KEY"
+ALL_PROXY_MODELS: Final = "all-proxy-models"
 _REJECTED_STATUSES: Final = frozenset((401, 403))
 
 
@@ -50,8 +51,11 @@ class PiSyncError:
 
 @dataclass(frozen=True, slots=True)
 class ModelLimits:
+    """What /model_group/info says about one model group; `supported_reasoning_efforts` is None when unknown."""
+
     context_window: int | None
     max_tokens: int | None
+    supported_reasoning_efforts: tuple[str, ...] | None = None
 
 
 _NonEmptyString = Annotated[str, StringConstraints(min_length=1)]
@@ -76,9 +80,12 @@ class _ModelList(LiteLLMBaseModel):
 
 
 class _ModelGroup(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     model_group: str
     max_input_tokens: float | None = None
     max_output_tokens: float | None = None
+    supported_reasoning_efforts: tuple[str, ...] | None = None
 
 
 class _ModelGroupList(LiteLLMBaseModel):
@@ -111,7 +118,7 @@ def fetch_model_listing(
         listing: Final = _ModelList.model_validate(resp.json())
     except (ValueError, ValidationError) as e:
         return PiSyncError(f"Unexpected /v1/models response from the proxy: {e}", kind=ListingFailure.BAD_BODY)
-    models: Final = tuple(dict.fromkeys(listing.data))
+    models: Final = tuple(dict.fromkeys(model for model in listing.data if model.id != ALL_PROXY_MODELS))
     if not models:
         return PiSyncError("The proxy returned no models for your key.", kind=ListingFailure.EMPTY)
     return models
@@ -137,8 +144,8 @@ def fetch_model_limits(
     *,
     get: Callable[..., requests.Response] = requests.get,
 ) -> Mapping[str, ModelLimits]:
-    """Best effort: pi falls back to its own defaults for models without limits,
-    so an unavailable /model_group/info must not block the launch."""
+    """Best effort: pi, OpenCode and Codex fall back to their own defaults for models without
+    limits or reasoning efforts, so an unavailable /model_group/info must not block the launch."""
     url: Final = base_url.rstrip("/") + "/model_group/info"
     try:
         resp: Final = get(
@@ -156,6 +163,7 @@ def fetch_model_limits(
             group.model_group: ModelLimits(
                 context_window=int(group.max_input_tokens) if group.max_input_tokens else None,
                 max_tokens=int(group.max_output_tokens) if group.max_output_tokens else None,
+                supported_reasoning_efforts=group.supported_reasoning_efforts,
             )
             for group in listing.data
         }
@@ -168,6 +176,33 @@ def models_json_path(env: Mapping[str, str]) -> Path:
     return root / "models.json"
 
 
+_PI_LADDER_LEVELS: Final = ("minimal", "low", "medium", "high")
+_PI_OPT_IN_LEVELS: Final = ("xhigh", "max")
+_REASONING_OFF_EFFORT: Final = "none"
+
+
+def _thinking_level_map(efforts: tuple[str, ...]) -> dict[str, JsonValue]:  # mutable-ok: JSON object is serialized
+    """Each level pi offers maps to a value: pi drops a level mapped to null and shows xhigh and max only when set."""
+    return {
+        "off": _REASONING_OFF_EFFORT if _REASONING_OFF_EFFORT in efforts else None,
+        **{level: level if level in efforts else None for level in _PI_LADDER_LEVELS},
+        **{level: level for level in _PI_OPT_IN_LEVELS if level in efforts},
+    }
+
+
+def _reasoning_fields(limit: ModelLimits | None) -> Mapping[str, JsonValue]:
+    efforts: Final = limit.supported_reasoning_efforts if limit else None
+    if not efforts:
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            "reasoning": True,
+            "thinkingLevelMap": _thinking_level_map(efforts),
+            "compat": {"supportsDeveloperRole": False},
+        }
+    )
+
+
 def _model_entry(
     model_id: str, limits: Mapping[str, ModelLimits]
 ) -> dict[str, JsonValue]:  # mutable-ok: JSON object is serialized
@@ -178,7 +213,7 @@ def _model_entry(
     output: Final[dict[str, JsonValue]] = (  # mutable-ok: JSON field
         {"maxTokens": limit.max_tokens} if limit and limit.max_tokens else {}
     )
-    return {"id": model_id, **context, **output}
+    return {"id": model_id, **context, **output, **_reasoning_fields(limit)}
 
 
 def provider_block(
@@ -253,6 +288,7 @@ def sync_models_json(
 
 
 __all__ = (
+    "ALL_PROXY_MODELS",
     "LITELLM_PROXY_API_KEY_ENV",
     "PI_CONFIG_DIR_ENV",
     "PI_PROVIDER_NAME",

@@ -2,9 +2,9 @@ import math
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import Final, Literal, TypeAlias
 
 import httpx
 from httpx._types import FileContent, RequestFiles
@@ -12,6 +12,7 @@ from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.videos.async_task_utils import unsupported_video_fields
 from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -31,6 +32,7 @@ from litellm.types.videos.utils import (
     decode_video_id_with_provider,
     encode_video_id_with_provider,
 )
+from litellm.utils import get_model_info
 
 
 class FalAIVideoError(BaseLLMException):
@@ -44,19 +46,31 @@ _ALLOWED_ASPECT_RATIOS: Final[frozenset[str]] = frozenset({"auto", "16:9", "9:16
 class _ModelProfile:
     resolutions: frozenset[str]
     resolution_tiers: tuple[tuple[int, str], ...]
-    default_resolution: str
+    default_resolution: str | None
     integer_duration: bool
     reference_key: str
     reference_as_list: bool
+    default_duration: str | None = None
+    size_mapping: Literal["resolution_and_aspect_ratio", "resolution", "orientation"] = "resolution_and_aspect_ratio"
+    duration_suffix: str = ""
 
 
 _SEEDANCE_PROFILE: Final[_ModelProfile] = _ModelProfile(
     resolutions=frozenset({"480p", "720p", "1080p", "4k"}),
     resolution_tiers=((480, "480p"), (720, "720p"), (1080, "1080p"), (sys.maxsize, "4k")),
+    default_resolution=None,
+    integer_duration=False,
+    reference_key="image_url",
+    reference_as_list=False,
+)
+_PIXVERSE_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset({"360p", "540p", "720p", "1080p"}),
+    resolution_tiers=((360, "360p"), (540, "540p"), (720, "720p"), (sys.maxsize, "1080p")),
     default_resolution="720p",
     integer_duration=False,
     reference_key="image_url",
     reference_as_list=False,
+    default_duration="5",  # https://fal.ai/models/pixverse/v6/text-to-video/api (2026-11-13)
 )
 _H3_PROFILE: Final[_ModelProfile] = _ModelProfile(
     resolutions=frozenset({"480P", "768P", "2K", "4K"}),
@@ -66,6 +80,55 @@ _H3_PROFILE: Final[_ModelProfile] = _ModelProfile(
     reference_key="reference_image_urls",
     reference_as_list=True,
 )
+_H3_MAX_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset({"480P", "768P", "1080P"}),
+    resolution_tiers=((480, "480P"), (768, "768P"), (sys.maxsize, "1080P")),
+    default_resolution=None,
+    integer_duration=False,
+    reference_key="image_url",
+    reference_as_list=False,
+)
+_H3_MAX_TURBO_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
+    _H3_MAX_PROFILE,
+    reference_key="reference_image_urls",
+    reference_as_list=True,
+)
+_LUMA_RAY_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset({"540p", "720p", "1080p"}),
+    resolution_tiers=((540, "540p"), (720, "720p"), (sys.maxsize, "1080p")),
+    default_resolution="540p",
+    integer_duration=False,
+    reference_key="image_url",
+    reference_as_list=False,
+)
+_SEEDANCE_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
+    _SEEDANCE_PROFILE,
+    reference_key="image_urls",
+    reference_as_list=True,
+)
+# https://fal.ai/models/tbc/mischief/mischief-1/image-to-video/llms.txt (2026-12-23)
+_MISCHIEF_1_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset({"480p", "720p"}),
+    resolution_tiers=((480, "480p"), (sys.maxsize, "720p")),
+    default_resolution="720p",
+    integer_duration=True,
+    reference_key="image_url",
+    reference_as_list=False,
+    default_duration="5",
+    size_mapping="resolution",
+)
+# https://fal.ai/models/tbc/mischief/mischief-2/image-to-video/llms.txt (2026-12-23)
+_MISCHIEF_2_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset(),
+    resolution_tiers=(),
+    default_resolution="768p",
+    integer_duration=True,
+    reference_key="image_url",
+    reference_as_list=False,
+    default_duration="5",
+    size_mapping="orientation",
+)
+_COST_MAP_RESOLUTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({"1440p": "2k", "2160p": "4k"})
 _QUEUE_NAMESPACES: Final[frozenset[str]] = frozenset(("workflows", "comfy"))
 _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -74,6 +137,8 @@ _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
         "COMPLETED": "completed",
     }
 )
+# https://fal.ai/models/mirelo-ai/sfx2.0/video-to-video/api (2026-12-13)
+_MIRELO_DEFAULT_NUM_SAMPLES: Final[int] = 2
 _FAL_AI_PROVIDER: Final[str] = LlmProviders.FAL_AI.value
 _SupportedParams: TypeAlias = list[str]
 _VideoParams: TypeAlias = dict[str, object]
@@ -93,14 +158,59 @@ def _duration_value(value: object) -> str | None:
         return value
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
+    number: Final = value.strip().removesuffix("s") if isinstance(value, str) else value
     try:
-        return str(int(float(value)))
-    except (TypeError, ValueError):
+        return str(int(float(number)))
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
+def _cost_map_entry(model: str) -> Mapping[str, object]:
+    try:
+        entry: Final[object] = get_model_info(model=model, custom_llm_provider=_FAL_AI_PROVIDER).get(
+            "provider_specific_entry"
+        )
+    except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped model
+        return MappingProxyType({})
+    return entry if isinstance(entry, Mapping) else MappingProxyType({})
+
+
+def _profile_from_model_name(model: str) -> _ModelProfile:
+    if model.removeprefix("fal_ai/").removeprefix("fal-ai/").startswith("pixverse/"):
+        return _PIXVERSE_PROFILE
+    if model.startswith("minimax/h3/"):
+        return _H3_PROFILE
+    if model == "minimax/h3-max-turbo/reference-to-video":
+        return _H3_MAX_TURBO_REFERENCE_PROFILE
+    if model.startswith("minimax/h3-max"):
+        return _H3_MAX_PROFILE
+    if model.startswith("luma/agent/ray/"):
+        return _LUMA_RAY_PROFILE
+    if model.startswith(("tbc/mischief-1/", "tbc/mischief/mischief-1/")):
+        return _MISCHIEF_1_PROFILE
+    if model.startswith("tbc/mischief/mischief-2/"):
+        return _MISCHIEF_2_PROFILE
+    takes_reference_list: Final = model.startswith(("bytedance/seedance-", "blackforestlabs/flux-3.1/")) and (
+        model.endswith("/reference-to-video")
+    )
+    return _SEEDANCE_REFERENCE_PROFILE if takes_reference_list else _SEEDANCE_PROFILE
+
+
 def _profile_for_model(model: str) -> _ModelProfile:
-    return _H3_PROFILE if model.startswith("minimax/h3/") else _SEEDANCE_PROFILE
+    profile: Final[_ModelProfile] = _profile_from_model_name(model)
+    entry: Final[Mapping[str, object]] = _cost_map_entry(model)
+    default_seconds: Final[object] = entry.get("fal_ai_default_duration_seconds")
+    return replace(
+        profile,
+        duration_suffix="s" if entry.get("fal_ai_uses_duration_seconds_suffix") is True else profile.duration_suffix,
+        default_duration=str(default_seconds) if type(default_seconds) is int else profile.default_duration,
+    )
+
+
+def _billed_resolution(resolution: object, profile: _ModelProfile) -> str | None:
+    if not isinstance(resolution, str):
+        return profile.default_resolution
+    return _COST_MAP_RESOLUTION_LABELS.get(resolution.lower(), resolution)
 
 
 def _resolution_for_short_side(short_side: int, profile: _ModelProfile) -> str:
@@ -147,10 +257,12 @@ def _size_params(size: object, profile: _ModelProfile) -> Mapping[str, str]:
     height: Final[int] = int(height_text)
     if width <= 0 or height <= 0:
         return MappingProxyType({})
+    if profile.size_mapping == "orientation":
+        return MappingProxyType({"aspect_ratio": "9:16" if height > width else "16:9"})
     reduced_gcd: Final[int] = math.gcd(width, height)
     aspect_ratio: Final[str] = f"{width // reduced_gcd}:{height // reduced_gcd}"
     resolution: Final[str] = _resolution_for_short_side(min(width, height), profile)
-    if aspect_ratio in _ALLOWED_ASPECT_RATIOS:
+    if profile.size_mapping == "resolution_and_aspect_ratio" and aspect_ratio in _ALLOWED_ASPECT_RATIOS:
         return MappingProxyType({"resolution": resolution, "aspect_ratio": aspect_ratio})
     return MappingProxyType({"resolution": resolution})
 
@@ -160,6 +272,17 @@ def _numeric_duration(value: object) -> float | None:
     if duration is None or duration == "auto":
         return None
     return float(duration)
+
+
+def _is_mirelo_sfx(model: str) -> bool:
+    return model.removeprefix("fal_ai/").removeprefix("fal-ai/").startswith("mirelo-ai/sfx")
+
+
+def _billed_video_count(model: str, request_params: Mapping[str, object]) -> int | None:
+    if not _is_mirelo_sfx(model):
+        return None
+    num_samples: Final[object] = request_params.get("num_samples", _MIRELO_DEFAULT_NUM_SAMPLES)
+    return num_samples if type(num_samples) is int and num_samples > 1 else None
 
 
 def _response_data(raw_response: httpx.Response) -> Mapping[str, object]:
@@ -304,6 +427,13 @@ class FalAIVideoConfig(BaseVideoConfig):
         model: str,
         drop_params: bool,
     ) -> _VideoParams:
+        unsupported: Final = unsupported_video_fields(
+            video_create_optional_params,
+            model,
+            "fal_ai",
+            drop_params,
+            frozenset({"generate_audio", "aspect_ratio", "seed", "duration"}),
+        )
         supported_params: Final[frozenset[str]] = frozenset(self.get_supported_openai_params(model))
         input_reference: Final[object] = video_create_optional_params.get("input_reference")
         if "input_reference" in video_create_optional_params and not isinstance(input_reference, str):
@@ -320,8 +450,8 @@ class FalAIVideoConfig(BaseVideoConfig):
         )
         duration_params: Final[Mapping[str, object]] = (
             MappingProxyType({})
-            if "seconds" not in video_create_optional_params
-            else self._duration_params(video_create_optional_params["seconds"], profile)
+            if "seconds" not in video_create_optional_params and profile.default_duration is None
+            else self._duration_params(video_create_optional_params.get("seconds", profile.default_duration), profile)
         )
         size_params: Final[Mapping[str, str]] = (
             _size_params(video_create_optional_params["size"], profile)
@@ -338,7 +468,11 @@ class FalAIVideoConfig(BaseVideoConfig):
             **duration_params,
             **size_params,
             **user_params,
-            **{key: value for key, value in video_create_optional_params.items() if key not in supported_params},
+            **{
+                key: value
+                for key, value in video_create_optional_params.items()
+                if key not in supported_params and key not in unsupported
+            },
         }
         return mapped_params
 
@@ -347,9 +481,17 @@ class FalAIVideoConfig(BaseVideoConfig):
         duration: Final[str | None] = _duration_value(seconds)
         if duration is None:
             raise ValueError("fal.ai seconds must be a numeric value")
+        if duration == "auto" and not profile.integer_duration:
+            return MappingProxyType({"duration": duration})
         if duration == "auto":
-            return MappingProxyType({}) if profile.integer_duration else MappingProxyType({"duration": duration})
-        return MappingProxyType({"duration": int(duration) if profile.integer_duration else duration})
+            return (
+                MappingProxyType({})
+                if profile.default_duration is None
+                else MappingProxyType({"duration": int(profile.default_duration)})
+            )
+        return MappingProxyType(
+            {"duration": int(duration) if profile.integer_duration else f"{duration}{profile.duration_suffix}"}
+        )
 
     def validate_environment(
         self,
@@ -416,10 +558,8 @@ class FalAIVideoConfig(BaseVideoConfig):
             key: value
             for key, value in (
                 ("duration_seconds", duration),
-                (
-                    "video_resolution",
-                    resolution if isinstance(resolution, str) else profile.default_resolution,
-                ),
+                ("video_resolution", _billed_resolution(resolution, profile)),
+                ("video_count", _billed_video_count(model, request_params)),
             )
             if value is not None
         }

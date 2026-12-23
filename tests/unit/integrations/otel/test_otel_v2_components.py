@@ -2,7 +2,6 @@
 baggage helpers, metrics, the typed coercion helpers, mapper branches, span-name
 builders, and the registry validator's failure paths. Needs the OTel SDK."""
 
-from typing import Final
 import contextlib
 import json
 import threading
@@ -11,27 +10,40 @@ from collections.abc import Iterator
 from contextvars import Context as ContextVarContext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from typing import Final
 
 import pytest
 import requests
+from requests_mock import Adapter
 
 pytest.importorskip("opentelemetry")
 
+from opentelemetry import baggage  # noqa: E402
+from opentelemetry._logs import LogRecord, SeverityNumber  # noqa: E402  # optional SDK checked above
+from opentelemetry.context import attach, detach  # noqa: E402
+from opentelemetry.exporter.http.transport._requests import (  # noqa: E402  # optional SDK checked above
+    RequestsHTTPTransport,
+)
+from opentelemetry.exporter.otlp.proto.http._log_exporter import (  # noqa: E402  # optional SDK checked above
+    OTLPLogExporter as HTTPLogExporter,
+)
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (  # noqa: E402  # optional SDK checked above
+    ExportLogsServiceRequest,
+)
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (  # noqa: E402
     ExportTraceServiceRequest,
 )
-from opentelemetry import baggage  # noqa: E402
-from opentelemetry.context import attach, detach  # noqa: E402
-from opentelemetry._logs.severity import SeverityNumber  # noqa: E402
-from opentelemetry.sdk._logs import LogData, LogRecord  # noqa: E402
-from opentelemetry.sdk._logs.export import LogExportResult  # noqa: E402
+from opentelemetry.sdk._logs import ReadableLogRecord  # noqa: E402  # optional SDK checked above
+from opentelemetry.sdk._logs.export import LogRecordExportResult  # noqa: E402  # optional SDK checked above
 from opentelemetry.sdk.metrics import MeterProvider  # noqa: E402
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader  # noqa: E402
-from opentelemetry.sdk.trace import TracerProvider  # noqa: E402
+from opentelemetry.sdk.resources import Resource  # noqa: E402  # optional SDK checked above
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider  # noqa: E402  # optional SDK checked above
 from opentelemetry.sdk.trace.export import (  # noqa: E402
     BatchSpanProcessor,
     ConsoleSpanExporter,
     SimpleSpanProcessor,
+    SpanExportResult,
 )
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
     InMemorySpanExporter,
@@ -43,15 +55,10 @@ from opentelemetry.trace.propagation.tracecontext import (  # noqa: E402
 )
 
 import litellm  # noqa: E402
-from tests.unit.integrations.conftest import TlsSink  # noqa: E402
-from litellm.integrations.otel.plumbing import context as ctx_mod  # noqa: E402
-from litellm.integrations.otel.plumbing import providers  # noqa: E402
-from litellm.integrations.otel.model.config import OpenTelemetryV2Config  # noqa: E402
+from litellm.integrations.otel.mappers import resolve_mappers  # noqa: E402
 from litellm.integrations.otel.mappers.genai import GenAIMapper  # noqa: E402
 from litellm.integrations.otel.mappers.legacy import LegacyMapper  # noqa: E402
-from litellm.integrations.otel.plumbing.metrics import (
-    create_genai_metrics,
-)  # noqa: E402
+from litellm.integrations.otel.model.config import OpenTelemetryV2Config  # noqa: E402
 from litellm.integrations.otel.model.payloads import (  # noqa: E402
     GuardrailSpanData,
     LLMCallSpanData,
@@ -84,6 +91,18 @@ from litellm.integrations.otel.model.utils import (  # noqa: E402
     as_str,
     as_str_tuple,
 )
+from litellm.integrations.otel.plumbing import context as ctx_mod  # noqa: E402
+from litellm.integrations.otel.plumbing import (
+    metric_reader,  # noqa: E402  # optional SDK checked above
+    providers,  # noqa: E402
+)
+from litellm.integrations.otel.plumbing.metrics import (
+    create_genai_metrics,
+)  # noqa: E402
+from litellm.integrations.otel.plumbing.otlp_json import (
+    OTLPJsonSpanExporter,  # noqa: E402  # optional SDK checked above
+)
+from tests.unit.integrations.conftest import TlsSink  # noqa: E402
 
 # --- typed coercion helpers ------------------------------------------------- #
 
@@ -297,6 +316,253 @@ def test_genai_mapper_stamps_input_output_messages():
         {"role": "user", "content": "What's the weather?"},
     ]
     assert json.loads(attrs[GenAI.OUTPUT_MESSAGES]) == [{"role": "assistant", "content": "Sunny."}]
+
+
+def _tool_turn_llm_call() -> LLMCallSpanData:
+    return replace(
+        _full_llm_call(),
+        messages_in=(
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": [{"type": "text", "text": "Weather in Paris?"}]},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "not json"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "18C"},
+        ),
+        choices_out=(
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "Checking Lyon too.",
+                    "tool_calls": [
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"city": "Lyon"}'},
+                        }
+                    ],
+                    "function_call": None,
+                },
+            },
+        ),
+    )
+
+
+def test_genai_mapper_writes_semconv_message_parts_when_opted_in():
+    config: Final = OpenTelemetryV2Config(semconv_stability_opt_in="http, gen_ai_latest_experimental")
+    (mapper,) = resolve_mappers(["genai"], semconv_message_parts=config.semconv_message_parts)
+    attrs: Final = mapper.map(_tool_turn_llm_call())
+    assert json.loads(str(attrs[GenAI.INPUT_MESSAGES])) == [
+        {"role": "system", "parts": [{"type": "text", "content": "Be concise."}]},
+        {"role": "user", "parts": [{"type": "text", "content": "Weather in Paris?"}]},
+        {
+            "role": "assistant",
+            "parts": [{"type": "tool_call", "id": "call_1", "name": "get_weather", "arguments": "not json"}],
+        },
+        {"role": "tool", "parts": [{"type": "tool_call_response", "id": "call_1", "response": "18C"}]},
+    ]
+    assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [
+        {
+            "role": "assistant",
+            "parts": [
+                {"type": "text", "content": "Checking Lyon too."},
+                {"type": "tool_call", "id": "call_2", "name": "get_weather", "arguments": {"city": "Lyon"}},
+            ],
+            "finish_reason": "tool_calls",
+        }
+    ]
+
+
+def test_genai_mapper_keeps_refusal_text_in_semconv_message_parts():
+    data: Final = replace(
+        _full_llm_call(),
+        choices_out=(
+            {"finish_reason": "stop", "message": {"role": "assistant", "content": None, "refusal": "I can't help."}},
+        ),
+    )
+    attrs: Final = GenAIMapper(semconv_message_parts=True).map(data)
+    assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [
+        {"role": "assistant", "parts": [{"type": "text", "content": "I can't help."}], "finish_reason": "stop"}
+    ]
+
+
+def test_genai_mapper_writes_reasoning_and_anthropic_blocks_as_semconv_parts():
+    data: Final = replace(
+        _full_llm_call(),
+        messages_in=(
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "check the weather"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+                ],
+            },
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18C"}]},
+            {
+                "role": "assistant",
+                "content": "18C",
+                "thinking_blocks": [
+                    {"type": "thinking", "thinking": "replayed turn", "signature": "sig"},
+                    {"type": "redacted_thinking", "data": "opaque"},
+                    {"type": "thinking", "thinking": "", "signature": "sig"},
+                ],
+            },
+        ),
+        choices_out=(
+            {
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "18C in Paris", "reasoning_content": "it is mild"},
+            },
+        ),
+    )
+    attrs: Final = GenAIMapper(semconv_message_parts=True).map(data)
+    assert json.loads(str(attrs[GenAI.INPUT_MESSAGES])) == [
+        {
+            "role": "assistant",
+            "parts": [
+                {"type": "reasoning", "content": "check the weather"},
+                {"type": "tool_call", "id": "toolu_1", "name": "get_weather", "arguments": {"city": "Paris"}},
+            ],
+        },
+        {"role": "user", "parts": [{"type": "tool_call_response", "id": "toolu_1", "response": "18C"}]},
+        {
+            "role": "assistant",
+            "parts": [{"type": "reasoning", "content": "replayed turn"}, {"type": "text", "content": "18C"}],
+        },
+    ]
+    assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [
+        {
+            "role": "assistant",
+            "parts": [{"type": "reasoning", "content": "it is mild"}, {"type": "text", "content": "18C in Paris"}],
+            "finish_reason": "stop",
+        }
+    ]
+
+
+def test_genai_mapper_writes_responses_api_input_items_as_semconv_parts():
+    data: Final = replace(
+        _full_llm_call(),
+        messages_in=(
+            {"role": "user", "content": [{"type": "input_text", "text": "Weather in Paris?"}]},
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "need the tool"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Paris"}'},
+            {"type": "function_call_output", "call_id": "call_1", "output": "18C"},
+            {"type": "custom_tool_call", "id": "call_2", "name": "run_sql", "input": "select 1"},
+            {"type": "custom_tool_call_output", "call_id": "call_2", "output": "1"},
+            {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "opaque"},
+            {"type": "reasoning", "id": "rs_3", "summary": [], "content": [{"type": "reasoning_text", "text": "raw"}]},
+            {
+                "type": "reasoning",
+                "id": "rs_4",
+                "summary": [{"type": "summary_text", "text": "short"}],
+                "content": "full chain",
+            },
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "arguments": "{}", "output": "found"},
+            {"type": "shell_call_output", "call_id": "sh_1", "output": []},
+            {"type": "tool_search_output", "call_id": "ts_1", "tools": []},
+            {"type": "item_reference", "id": "msg_1"},
+        ),
+    )
+    attrs: Final = GenAIMapper(semconv_message_parts=True).map(data)
+    assert json.loads(str(attrs[GenAI.INPUT_MESSAGES])) == [
+        {"role": "user", "parts": [{"type": "text", "content": "Weather in Paris?"}]},
+        {"role": "assistant", "parts": [{"type": "reasoning", "content": "need the tool"}]},
+        {
+            "role": "assistant",
+            "parts": [{"type": "tool_call", "id": "call_1", "name": "get_weather", "arguments": {"city": "Paris"}}],
+        },
+        {"role": "tool", "parts": [{"type": "tool_call_response", "id": "call_1", "response": "18C"}]},
+        {
+            "role": "assistant",
+            "parts": [{"type": "tool_call", "id": "call_2", "name": "run_sql", "arguments": "select 1"}],
+        },
+        {"role": "tool", "parts": [{"type": "tool_call_response", "id": "call_2", "response": "1"}]},
+        {
+            "role": "assistant",
+            "parts": [{"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "opaque"}],
+        },
+        {"role": "assistant", "parts": [{"type": "reasoning", "content": "raw"}]},
+        {
+            "role": "assistant",
+            "parts": [{"type": "reasoning", "content": "full chain"}, {"type": "reasoning", "content": "short"}],
+        },
+        {
+            "role": "assistant",
+            "parts": [{"type": "mcp_call", "id": "mcp_1", "name": "search", "arguments": "{}", "output": "found"}],
+        },
+        {"role": "tool", "parts": [{"type": "shell_call_output", "call_id": "sh_1", "output": []}]},
+        {"role": "tool", "parts": [{"type": "tool_search_output", "call_id": "ts_1", "tools": []}]},
+        {"role": "user", "parts": [{"type": "item_reference", "id": "msg_1"}]},
+    ]
+
+
+def test_genai_mapper_writes_custom_and_legacy_function_calls_as_semconv_tool_call_parts():
+    data: Final = replace(
+        _full_llm_call(),
+        choices_out=(
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_c1", "type": "custom", "custom": {"name": "run_sql", "input": '"hello"'}}
+                    ],
+                },
+            },
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_c2", "type": "function", "function": {"name": "run_sql", "arguments": '"hello"'}}
+                    ],
+                },
+            },
+            {
+                "finish_reason": "function_call",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "function_call": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                },
+            },
+        ),
+    )
+    attrs: Final = GenAIMapper(semconv_message_parts=True).map(data)
+    assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [
+        {
+            "role": "assistant",
+            "parts": [{"type": "tool_call", "id": "call_c1", "name": "run_sql", "arguments": '"hello"'}],
+            "finish_reason": "tool_calls",
+        },
+        {
+            "role": "assistant",
+            "parts": [{"type": "tool_call", "id": "call_c2", "name": "run_sql", "arguments": '"hello"'}],
+            "finish_reason": "tool_calls",
+        },
+        {
+            "role": "assistant",
+            "parts": [{"type": "tool_call", "id": None, "name": "get_weather", "arguments": {"city": "Paris"}}],
+            "finish_reason": "function_call",
+        },
+    ]
+
+
+@pytest.mark.parametrize("opt_in", ["", "http"])
+def test_genai_mapper_keeps_openai_message_shape_without_the_genai_opt_in(opt_in: str):
+    config: Final = OpenTelemetryV2Config(semconv_stability_opt_in=opt_in)
+    (mapper,) = resolve_mappers(["genai"], semconv_message_parts=config.semconv_message_parts)
+    data: Final = _tool_turn_llm_call()
+    attrs: Final = mapper.map(data)
+    assert json.loads(str(attrs[GenAI.INPUT_MESSAGES])) == [dict(message) for message in data.messages_in]
+    assert json.loads(str(attrs[GenAI.OUTPUT_MESSAGES])) == [choice["message"] for choice in data.choices_out]
 
 
 def test_genai_mapper_omits_messages_when_content_not_captured():
@@ -733,7 +999,9 @@ def _export_one_trace_to_local_collector(exporter_kind: str) -> tuple[list[dict]
     class Collector(BaseHTTPRequestHandler):
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
-            received.append({"path": self.path, "headers": dict(self.headers), "body": body})
+            received.append(
+                {"path": self.path, "headers": requests.structures.CaseInsensitiveDict(self.headers), "body": body}
+            )
             self.send_response(200)
             self.end_headers()
 
@@ -793,6 +1061,95 @@ def test_http_json_exporter_posts_otlp_json_to_traces_endpoint():
     assert child["parentSpanId"] == format(parent_id, "016x")
 
 
+@pytest.mark.parametrize(
+    ("statuses", "expected"),
+    [
+        ((200,), SpanExportResult.SUCCESS),
+        ((400,), SpanExportResult.FAILURE),
+        ((503, 200), SpanExportResult.SUCCESS),
+    ],
+)
+def test_http_json_exporter_preserves_http_failure_and_retry_results(
+    statuses: tuple[int, ...], expected: SpanExportResult
+) -> None:
+    adapter: Final = Adapter()
+    endpoint: Final = "https://collector.test/v1/traces"
+    adapter.register_uri(
+        "POST",
+        endpoint,
+        [{"status_code": status, "headers": {"Retry-After": "0"}} for status in statuses],
+    )
+    with requests.Session() as session:
+        session.mount("https://", adapter)
+        exporter: Final = OTLPJsonSpanExporter(
+            endpoint=endpoint,
+            headers={
+                "CONTENT-TYPE": "application/x-protobuf",
+                "x-collector-token": "secret",
+            },
+            session=session,
+        )
+        try:
+            assert exporter.export(()) is expected
+        finally:
+            exporter.shutdown()
+    assert len(adapter.request_history) == len(statuses)
+    for request in adapter.request_history:
+        assert request.headers["Content-Type"] == "application/json"
+        assert request.headers["x-collector-token"] == "secret"
+        assert request.json() == {"resourceSpans": []}
+
+
+@pytest.mark.parametrize(
+    ("size_limit", "expected", "request_count"),
+    [
+        (0, SpanExportResult.SUCCESS, 1),
+        (len(b'{"resourceSpans":[]}'), SpanExportResult.SUCCESS, 1),
+        (len(b'{"resourceSpans":[]}') - 1, SpanExportResult.FAILURE, 0),
+    ],
+)
+def test_http_json_exporter_checks_json_size_before_sending(
+    size_limit: int, expected: SpanExportResult, request_count: int
+) -> None:
+    adapter: Final = Adapter()
+    endpoint: Final = "https://collector.test/v1/traces"
+    adapter.register_uri("POST", endpoint, status_code=200)
+    with requests.Session() as session:
+        session.mount("https://", adapter)
+        exporter: Final = OTLPJsonSpanExporter(endpoint, {}, session=session, max_request_size=size_limit)
+        try:
+            assert exporter.export(()) is expected
+        finally:
+            exporter.shutdown()
+    assert len(adapter.request_history) == request_count
+
+
+def test_http_json_exporter_rejects_export_after_shutdown() -> None:
+    adapter: Final = Adapter()
+    endpoint: Final = "https://collector.test/v1/traces"
+    adapter.register_uri("POST", endpoint, status_code=200)
+    with requests.Session() as session:
+        session.mount("https://", adapter)
+        exporter: Final = OTLPJsonSpanExporter(endpoint, {}, session=session)
+        exporter.shutdown()
+        assert exporter.export(()) is SpanExportResult.FAILURE
+    assert adapter.request_history == []
+
+
+def test_http_json_exporter_returns_failure_for_unencodable_spans() -> None:
+    adapter: Final = Adapter()
+    endpoint: Final = "https://collector.test/v1/traces"
+    adapter.register_uri("POST", endpoint, status_code=200)
+    with requests.Session() as session:
+        session.mount("https://", adapter)
+        exporter: Final = OTLPJsonSpanExporter(endpoint, {}, session=session)
+        try:
+            assert exporter.export((ReadableSpan("missing-context"),)) is SpanExportResult.FAILURE
+        finally:
+            exporter.shutdown()
+    assert adapter.request_history == []
+
+
 def test_http_protobuf_exporter_still_posts_protobuf():
     (_child_request, parent_request), (trace_id, _parent_id, _child_id) = _export_one_trace_to_local_collector(
         "http/protobuf"
@@ -835,6 +1192,58 @@ def _export_one_span(cfg: OpenTelemetryV2Config) -> None:
     provider.get_tracer("probe").start_span("probe").end()
     assert provider.force_flush()
     provider.shutdown()
+
+
+def test_traces_endpoint_alone_creates_an_otlp_http_exporter_spec():
+    endpoint: Final = "https://collector.example.test/custom/traces"
+    config: Final = OpenTelemetryV2Config(traces_endpoint=endpoint)
+    (spec,) = config.exporters
+    assert spec.kind == "otlp_http" and spec.traces_endpoint == endpoint
+
+
+@pytest.mark.parametrize("env_name", ("OTEL_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"))
+def test_logs_endpoint_alias_alone_posts_to_the_configured_url(
+    monkeypatch: pytest.MonkeyPatch,
+    env_name: str,
+) -> None:
+    endpoint: Final = "https://collector.example.test/services/collector/logs"
+    for var in (
+        "OTEL_EXPORTER",
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_LOGS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv(env_name, endpoint)
+
+    config: Final = OpenTelemetryV2Config.from_env()
+    assert config.exporter == "otlp_http" and config.logs_endpoint == endpoint
+    adapter: Final = Adapter()
+    adapter.register_uri("POST", endpoint, content=b"")
+    session: Final = requests.Session()
+    session.mount("https://", adapter)
+    exporter: Final = providers.build_log_exporter(config)
+    assert isinstance(exporter, HTTPLogExporter)
+    exporter._client._transport.close()
+    exporter._client._transport = RequestsHTTPTransport(session=session)
+    logger_provider: Final = providers.build_logger_provider(
+        config,
+        log_exporter=exporter,
+    )
+    logger_provider.get_logger("endpoint-test").emit(body="logs-endpoint")
+    assert logger_provider.force_flush()
+    logger_provider.shutdown()
+
+    assert [request.url for request in adapter.request_history] == [endpoint]
+    body: Final = adapter.request_history[0].body
+    assert isinstance(body, bytes)
+    request: Final = ExportLogsServiceRequest.FromString(body)
+    records: Final = request.resource_logs[0].scope_logs[0].log_records
+    assert [record.body.string_value for record in records] == ["logs-endpoint"]
 
 
 def test_traces_endpoint_env_posts_to_the_configured_url_verbatim(monkeypatch, otlp_collector):
@@ -904,9 +1313,57 @@ def test_otlp_metric_exporter_uses_cumulative_histogram_temporality():
     from opentelemetry.sdk.metrics.export import AggregationTemporality
 
     reader = providers.build_metric_reader(OpenTelemetryV2Config(exporter="otlp_http", endpoint="http://h:4318"))
-    temporality = reader._exporter._preferred_temporality  # noqa: SLF001  # exporter exposes no public accessor
+    temporality = reader._exporter._preferred_temporality  # exporter exposes no public accessor
 
     assert temporality[Histogram] is AggregationTemporality.CUMULATIVE
+
+
+def test_unset_metric_export_interval_keeps_5s_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("OTEL_METRIC_EXPORT_INTERVAL", raising=False)
+    with caplog.at_level("WARNING"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 5000
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_empty_metric_export_interval_keeps_5s_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "")
+    with caplog.at_level("WARNING"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 5000
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_metric_export_interval_honours_otel_metric_export_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "60000")
+    assert metric_reader.resolve_metric_export_interval_millis() == 60000
+
+
+@pytest.mark.parametrize("raw", ["abc", "0", "-5", "nan", "inf", "-inf", "30", "999"])
+def test_bad_or_sub_second_metric_export_interval_keeps_5s_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, raw: str
+) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", raw)
+    with caplog.at_level("WARNING"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 5000
+    assert [r.levelname for r in caplog.records if f"OTEL_METRIC_EXPORT_INTERVAL={raw!r}" in r.getMessage()] == [
+        "WARNING"
+    ]
+
+
+def test_metric_export_interval_of_a_second_or_more_logs_no_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "1000")
+    with caplog.at_level("INFO"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 1000
+    assert [r.levelname for r in caplog.records if "OTEL_METRIC_EXPORT_INTERVAL" in r.getMessage()] == ["INFO"]
 
 
 def test_otlp_logs_endpoint_normalization():
@@ -941,6 +1398,31 @@ def test_build_log_exporter_variants():
     )
     http_exporter = providers.build_log_exporter(OpenTelemetryV2Config(exporter="otlp_http", endpoint="http://h:4318"))
     assert "OTLPLogExporter" in type(http_exporter).__name__
+
+
+def test_grpc_log_exporter_uses_the_base_endpoint_without_an_http_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter as GRPCLogExporter
+
+    for env_name in (
+        "OTEL_EXPORTER",
+        "OTEL_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_LOGS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://host:4317")
+
+    config: Final = OpenTelemetryV2Config.from_env()
+    exporter: Final = providers.build_log_exporter(config)
+    try:
+        assert isinstance(exporter, GRPCLogExporter)
+        assert exporter._endpoint == "host:4317"
+    finally:
+        exporter.shutdown()
 
 
 def test_build_logger_provider_picks_processor_by_exporter_kind():
@@ -979,6 +1461,28 @@ def test_build_resource_includes_deployment_environment():
     resource = providers.build_resource(OpenTelemetryV2Config(service_name="svc", deployment_environment="prod"))
     assert resource.attributes["service.name"] == "svc"
     assert resource.attributes["deployment.environment"] == "prod"
+
+
+@pytest.mark.parametrize("sampler", ["always_on", "always_off", "parentbased_always_on"])
+def test_request_exclusion_preserves_configured_sampling(monkeypatch: pytest.MonkeyPatch, sampler: str) -> None:
+    from opentelemetry.trace import NonRecordingSpan, SpanContext, set_span_in_context
+
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER", sampler)
+    provider: Final = providers.build_tracer_provider(OpenTelemetryV2Config(exporter="in_memory"))
+    tracer: Final = provider.get_tracer("request-exclusions")
+    sampled_parent: Final = set_span_in_context(
+        NonRecordingSpan(SpanContext(trace_id=1, span_id=2, is_remote=True, trace_flags=TraceFlags(1)))
+    )
+    try:
+        with ctx_mod.request_trace_scope(True):
+            excluded: Final = tracer.start_span("excluded", context=sampled_parent)
+            assert not excluded.is_recording()
+            excluded.end()
+        included: Final = tracer.start_span("included", context=sampled_parent)
+        assert included.is_recording() == (sampler != "always_off")
+        included.end()
+    finally:
+        provider.shutdown()
 
 
 def test_build_tracer_provider_processor_selection():
@@ -1085,8 +1589,8 @@ def test_error_details_stamped_as_span_attributes_for_labels_ingest():
     attributes so backends that flatten attrs into label indexes (Elastic APM
     ``labels.*``, Datadog span tags) render them. The exception event with the
     full untruncated message stays alongside."""
-    from litellm.integrations.otel.model.semconv import Error, ExceptionEvent, LiteLLMError
     from litellm.integrations.otel.emitter import SpanEmitter
+    from litellm.integrations.otel.model.semconv import Error, ExceptionEvent, LiteLLMError
 
     cfg = OpenTelemetryV2Config(exporter="in_memory")
     provider, exporter = providers.in_memory_provider(cfg)
@@ -1569,8 +2073,6 @@ def test_operation_exception_log_event_encodes_for_otlp():
     assert resource_attrs["service.name"] == logger_provider.resource.attributes["service.name"]
 
 
-
-
 def _isolate_v2_otlp_tls_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
         "SSL_VERIFY",
@@ -1630,9 +2132,13 @@ def test_v2_otlp_http_log_export_trusts_ssl_cert_file(monkeypatch: pytest.Monkey
             severity_number=SeverityNumber.INFO,
             body="v2-tls-test",
         )
-        log_data = LogData(log_record=record, instrumentation_scope=InstrumentationScope("v2-tls-test"))
+        log_data: Final = ReadableLogRecord(
+            log_record=record,
+            resource=Resource({}),
+            instrumentation_scope=InstrumentationScope("v2-tls-test"),
+        )
         result = exporter.export([log_data])
-        assert result is LogExportResult.SUCCESS, f"log export failed: {result}"
+        assert result is LogRecordExportResult.SUCCESS, f"log export failed: {result}"
         assert tls_sink.received.get(timeout=5) == "/v1/logs"
     finally:
         exporter.shutdown()
@@ -1651,7 +2157,6 @@ def test_v2_otlp_http_export_skips_verification_when_ssl_verify_false(
 def test_v2_otlp_http_export_rejects_untrusted_collector_by_default(
     monkeypatch: pytest.MonkeyPatch, tls_sink: TlsSink
 ) -> None:
-
 
     _isolate_v2_otlp_tls_env(monkeypatch)
     cfg = OpenTelemetryV2Config(exporter="otlp_http", endpoint=tls_sink.url)
