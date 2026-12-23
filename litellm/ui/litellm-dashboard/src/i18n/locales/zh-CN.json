@@ -15307,6 +15307,27 @@
         "callAgain": "再次调用",
         "call": "调用工具"
       }
+    },
+    "catalogInstall": {
+      "adding": "正在安装...",
+      "requestFailed": "无法确认 {{servers}} 的安装结果。请先检查服务器列表和代理日志再重试。",
+      "addedServer": "已安装 {{server}}"
+    },
+    "catalog": {
+      "ready": "一键安装",
+      "readyDescription": "无需设置。大多数服务器会在用户首次使用时要求其使用自己的账户登录。",
+      "needsSetup": "需要先设置",
+      "needsSetupDescription": "以下服务器需要您先提供一些信息，其他人才能使用。",
+      "add": "安装",
+      "setUp": "设置",
+      "added": "已安装",
+      "needs": {
+        "client": "需要客户端 ID",
+        "url": "需要您的服务器 URL",
+        "keys": "需要密钥或连接信息",
+        "command": "在您的网关上运行命令",
+        "localhost": "仅支持在 localhost 网关上登录"
+      }
     }
   },
   "mcpTools": {

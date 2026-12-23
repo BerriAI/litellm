@@ -1,11 +1,13 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import type { MCPConnectorImportResponse } from "./ImportMCPServers/mapper";
 import MCPDiscovery from "./mcp_discovery";
-import { fetchDiscoverableMCPServers } from "@/components/networking";
-import type { DiscoverableMCPServer } from "@/components/mcp_tools/types";
+import { fetchDiscoverableMCPServers, installMCPServers } from "@/components/networking";
+import type { DiscoverableMCPServer, MCPServer } from "@/components/mcp_tools/types";
 import { renderWithProviders } from "../../../../../tests/test-utils";
 import { setServerRootPath } from "@/lib/serverRootPath";
+import { toast } from "@/lib/toast";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +17,7 @@ import zh from "@/i18n/locales/zh-CN.json";
 
 vi.mock("@/components/networking", () => ({
   fetchDiscoverableMCPServers: vi.fn(),
+  installMCPServers: vi.fn(),
 }));
 
 const githubServer = {
@@ -38,7 +41,10 @@ const defaultProps = {
   onClose: vi.fn(),
   onSelectServer: vi.fn(),
   onCustomServer: vi.fn(),
+  onInstalled: vi.fn(),
+  existing: [],
   accessToken: "tok",
+  canInstall: true,
 };
 
 describe("MCPDiscovery", () => {
@@ -95,6 +101,17 @@ describe("MCPDiscovery", () => {
   // Each category name renders twice: once as a filter pill (a button) and once
   // as the heading of its group. Only the heading is not a button.
   const groupHeading = (category: string) => screen.getAllByText(category).filter((el) => el.tagName !== "BUTTON");
+
+  it("offers no install unless the gateway says it can add by name", async () => {
+    vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({
+      servers: [{ ...githubServer, url: "https://api.githubcopilot.com/mcp/", transport: "http" }],
+      categories: ["Developer Tools"],
+    });
+    render(<MCPDiscovery {...defaultProps} />);
+
+    expect(await screen.findByText("GitHub")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(Install|Set up) / })).not.toBeInTheDocument();
+  });
 
   it("lists every discoverable server grouped under its category", async () => {
     render(<MCPDiscovery {...defaultProps} />);
@@ -190,7 +207,10 @@ describe("MCPDiscovery", () => {
   });
 
   it("offers the custom-server link when nothing matches", async () => {
-    vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({ servers: [], categories: [] });
+    vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({
+      servers: [],
+      categories: [],
+    });
 
     render(<MCPDiscovery {...defaultProps} />);
 
@@ -223,5 +243,263 @@ describe("MCPDiscovery", () => {
     render(<MCPDiscovery {...defaultProps} isVisible={false} />);
 
     expect(fetchDiscoverableMCPServers).not.toHaveBeenCalled();
+  });
+
+  describe("one-click install", () => {
+    const hosted = (name: string, title: string) =>
+      ({
+        name,
+        title,
+        description: title,
+        category: "Productivity",
+        transport: "http",
+        url: `https://${name}.example/mcp`,
+        one_click: true,
+      }) as DiscoverableMCPServer;
+    const notion = hosted("notion", "Notion");
+    const linear = hosted("linear", "Linear");
+    const gitlab = { ...hosted("gitlab", "GitLab"), self_hosted: true, one_click: false };
+    const postgres = { ...gitlab, name: "postgresql", title: "PostgreSQL", self_hosted: false, url: null };
+    const env_vars = [{ name: "DATABASE_URL", secret: true }];
+    const aws = { ...hosted("aws", "AWS"), one_click: false };
+    const withClient = (name: string, title: string, vendor: string, vendorName: string) =>
+      ({
+        ...hosted(name, title),
+        oauth_client: { vendor, vendor_name: vendorName, setup_url: "https://example.com/setup", scopes: [] },
+      }) as DiscoverableMCPServer;
+    const gmail = withClient("gmail", "Gmail", "google", "Google");
+    const onGateway = (name: string, fields: Partial<MCPServer> = {}) =>
+      ({ server_id: `id-${name}`, server_name: name, alias: name, ...fields }) as MCPServer;
+    const added = (name: string) => ({ imported: [{ name, alias: name, server_id: "1" }], skipped: [], errors: [] });
+    const refused = (name: string, error: string) => ({ imported: [], skipped: [], errors: [{ name, error }] });
+
+    const serves = (servers: DiscoverableMCPServer[], fields: object = {}) =>
+      vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({ servers, categories: ["Productivity"], ...fields });
+    const install = (title: string) => screen.findByRole("button", { name: `Install ${title}` });
+    const setUp = (title: string) => screen.findByRole("button", { name: `Set up ${title}` });
+    const section = (title: string) => screen.getByRole("region", { name: title });
+    const later = () => {
+      let answer = (_: MCPConnectorImportResponse | null) => {};
+      vi.mocked(installMCPServers).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      return (response: MCPConnectorImportResponse | null) => answer(response);
+    };
+
+    beforeEach(() => {
+      vi.mocked(installMCPServers).mockReset();
+      vi.spyOn(toast, "success").mockImplementation(() => "");
+      vi.spyOn(toast, "error").mockImplementation(() => "");
+      serves([notion, linear, gitlab]);
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it("splits the catalog into what one click adds and what needs something first", async () => {
+      serves([
+        notion,
+        gmail,
+        gitlab,
+        { ...postgres, env_vars },
+        { ...postgres, name: "puppeteer", title: "Puppeteer" },
+        aws,
+      ]);
+      render(<MCPDiscovery {...defaultProps} />);
+      await install("Notion");
+
+      const ready = within(section("One-click install"));
+      expect(ready.getAllByRole("button").map((button) => button.textContent)).toEqual(["Notion", "Install"]);
+      const rest = within(section("Needs setup first"));
+      expect(rest.getAllByRole("button", { name: /^Set up / })).toHaveLength(5);
+      expect(rest.getByText("Needs a client ID")).toBeInTheDocument();
+      expect(rest.getByText("Needs your server's URL")).toBeInTheDocument();
+      expect(rest.getByText("Needs keys or connection details")).toBeInTheDocument();
+      expect(rest.getByText("Runs a command on your gateway")).toBeInTheDocument();
+      expect(rest.getByText("Sign-in works only on a localhost gateway")).toBeInTheDocument();
+      expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    });
+
+    it("installs the one server on one click and says so", async () => {
+      vi.mocked(installMCPServers).mockResolvedValue(added("notion"));
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await install("Notion"));
+
+      expect(await screen.findByText("Installed")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Install Notion" })).not.toBeInTheDocument();
+      expect(installMCPServers).toHaveBeenCalledExactlyOnceWith("tok", { servers: ["notion"] });
+      expect(defaultProps.onInstalled).toHaveBeenCalledOnce();
+      expect(toast.success).toHaveBeenCalledExactlyOnceWith("Notion installed");
+      expect(defaultProps.onClose).not.toHaveBeenCalled();
+    });
+
+    it("shows a server already on the gateway as installed", async () => {
+      render(<MCPDiscovery {...defaultProps} existing={[onGateway("notion")]} />);
+
+      expect(await screen.findByText("Installed")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Install Notion" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Install Linear" })).toBeEnabled();
+    });
+
+    it("shows why an install was refused on its row and keeps the button", async () => {
+      vi.mocked(installMCPServers).mockResolvedValue(refused("notion", "A submission holds this name."));
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await install("Notion"));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent("A submission holds this name.");
+      expect(screen.getByRole("button", { name: "Install Notion" })).toBeEnabled();
+      expect(screen.queryByText(/^Installed/)).not.toBeInTheDocument();
+      expect(defaultProps.onInstalled).not.toHaveBeenCalled();
+      expect(toast.success).not.toHaveBeenCalled();
+    });
+
+    const skipped = (name: string, reason: string) => ({ imported: [], skipped: [{ name, reason }], errors: [] });
+
+    it("shows why an install was skipped when no server has its name", async () => {
+      const reason = "The MCP server 'my_notion' already uses https://mcp.notion.com/mcp.";
+      vi.mocked(installMCPServers).mockResolvedValue(skipped("notion", reason));
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await install("Notion"));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(reason);
+      expect(screen.getByRole("button", { name: "Install Notion" })).toBeEnabled();
+      expect(screen.queryByText(/^Installed/)).not.toBeInTheDocument();
+      expect(toast.success).not.toHaveBeenCalled();
+    });
+
+    it("says installed when the skipped server is one someone else just added", async () => {
+      vi.mocked(installMCPServers).mockResolvedValue(skipped("notion", "A server with this name already exists."));
+      defaultProps.onInstalled.mockResolvedValueOnce({ data: [onGateway("notion")] });
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await install("Notion"));
+
+      expect(await screen.findByText(/^Installed/)).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(toast.success).toHaveBeenCalledOnce();
+    });
+
+    const holders = [
+      ["in another case", { server_name: "Notion", alias: "Notion" }],
+      ["only as its alias", { server_name: "Team notes", alias: "notion" }],
+    ] as const;
+
+    it.each(holders)("shows a server holding the name %s as installed", async (_, names) => {
+      render(<MCPDiscovery {...defaultProps} existing={[onGateway("notion", names)]} />);
+
+      expect(await screen.findByText(/^Installed/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Install Notion" })).not.toBeInTheDocument();
+    });
+
+    it.each(holders)("says installed when skipped for a server holding the name %s", async (_, names) => {
+      vi.mocked(installMCPServers).mockResolvedValue(skipped("notion", "An MCP server named 'notion' already exists."));
+      defaultProps.onInstalled.mockResolvedValueOnce({ data: [onGateway("notion", names)] });
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await install("Notion"));
+
+      expect(await screen.findByText(/^Installed/)).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("drops what a server needed once the gateway has it", async () => {
+      serves([{ ...postgres, env_vars }, gmail]);
+      const { rerender } = render(<MCPDiscovery {...defaultProps} />);
+      expect(await screen.findByText("Needs keys or connection details")).toBeInTheDocument();
+      expect(screen.getByText(/^Needs a client ID/)).toBeInTheDocument();
+
+      rerender(<MCPDiscovery {...defaultProps} existing={[onGateway("postgresql"), onGateway("gmail")]} />);
+      expect(screen.getAllByText(/^Installed/)).toHaveLength(2);
+      expect(screen.queryByText(/^Needs (keys|a client ID)/)).not.toBeInTheDocument();
+    });
+
+    it("reads the list again after a lost answer and says it could not be confirmed", async () => {
+      vi.mocked(installMCPServers).mockResolvedValue(null);
+      const { rerender } = render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await install("Notion"));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent("Could not confirm installation of Notion.");
+      expect(screen.getByRole("button", { name: "Install Notion" })).toBeEnabled();
+      expect(defaultProps.onInstalled).toHaveBeenCalledOnce();
+
+      rerender(<MCPDiscovery {...defaultProps} existing={[onGateway("notion")]} />);
+      expect(screen.getByText("Installed")).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("installs one server at a time", async () => {
+      const answer = later();
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await install("Notion"));
+
+      expect(screen.getByRole("button", { name: "Install Notion" })).toHaveTextContent("Installing...");
+      expect(screen.getByRole("button", { name: "Install Linear" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Set up GitLab" })).toBeDisabled();
+      answer(added("notion"));
+      expect(await screen.findByText("Installed")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Install Linear" })).toBeEnabled();
+    });
+
+    it.each([
+      ["a refusal", refused("notion", "database unavailable"), "Notion: database unavailable"],
+      ["a lost answer", null, expect.stringContaining("Could not confirm installation of Notion.")],
+    ])("still reports %s when the catalog was closed meanwhile", async (_case, response, message) => {
+      const answer = later();
+      const { rerender } = render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await install("Notion"));
+      rerender(<MCPDiscovery {...defaultProps} isVisible={false} />);
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      answer(response);
+
+      await waitFor(() => expect(toast.error).toHaveBeenCalledExactlyOnceWith(message));
+    });
+
+    it("opens the full form from a name and from Set up", async () => {
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await screen.findByRole("button", { name: "Notion" }));
+      await userEvent.click(await setUp("GitLab"));
+
+      expect(defaultProps.onSelectServer.mock.calls).toEqual([[notion], [gitlab]]);
+      expect(installMCPServers).not.toHaveBeenCalled();
+    });
+
+    it("opens the full form from Set up on a server that needs a client ID", async () => {
+      serves([gmail]);
+      render(<MCPDiscovery {...defaultProps} />);
+      await userEvent.click(await setUp("Gmail"));
+
+      expect(defaultProps.onSelectServer).toHaveBeenCalledExactlyOnceWith(gmail);
+      expect(installMCPServers).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["a view-only admin", [notion, gitlab], { canInstall: false }],
+      ["a gateway that cannot add by name", [notion, gitlab].map(({ one_click: _, ...rest }) => rest), {}],
+    ])("shows %s the plain list", async (_case, servers, props) => {
+      serves(servers as DiscoverableMCPServer[], { proxy_base_url_configured: false });
+      render(<MCPDiscovery {...defaultProps} {...props} />);
+      await userEvent.click(await screen.findByRole("button", { name: "Notion" }));
+
+      expect(defaultProps.onSelectServer).toHaveBeenCalledWith(servers[0]);
+      expect(screen.queryByRole("button", { name: /^(Install|Set up) / })).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: /One-click install|Needs setup first/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("radio")).not.toBeInTheDocument();
+      expect(screen.queryByText(/PROXY_BASE_URL is not set/)).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ["nothing", async () => {}, ["Dev", "Data"], ["Ops"]],
+      ["a category", async () => userEvent.click(screen.getByRole("button", { name: "Data" })), ["Data"], []],
+      ["a search", async () => userEvent.type(screen.getByPlaceholderText(/search servers/i), "gitlab"), [], ["Ops"]],
+    ])("heads each section with its categories when %s narrows the list", async (_case, narrow, ready, rest) => {
+      const of = (server: DiscoverableMCPServer, category: string) => ({ ...server, category });
+      serves([of(notion, "Dev"), of(linear, "Data"), of(gitlab, "Ops")], { categories: ["Dev", "Data", "Ops"] });
+      render(<MCPDiscovery {...defaultProps} />);
+      await screen.findByRole("button", { name: "Notion" });
+      await narrow();
+
+      const headings = (title: string) =>
+        screen.queryByRole("region", { name: title })
+          ? within(section(title))
+              .getAllByRole("heading", { level: 4 })
+              .map((heading) => heading.textContent)
+          : [];
+      expect(headings("One-click install")).toEqual(ready);
+      expect(headings("Needs setup first")).toEqual(rest);
+    });
   });
 });
