@@ -795,7 +795,9 @@ class GenericGuardrailAPI(CustomGuardrail):
         token_maps: Final = token_maps_of(data.get("litellm_logging_obj"))
         if event_type == GuardrailEventHooks.post_call and token_maps.answered(self.guardrail_name):
             return False
-        return super().should_run_guardrail(data, event_type)
+        return super().should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
+            data, event_type
+        )
 
     @staticmethod
     def get_config_model() -> type["GuardrailConfigModel"] | None:

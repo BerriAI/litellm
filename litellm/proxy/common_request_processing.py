@@ -5257,7 +5257,11 @@ class ProxyBaseLLMRequestProcessing:
                 user_api_key_dict=user_api_key_dict,
             )
 
-        return await unified_guardrail.restored_reply(response, self.data, user_api_key_dict)
+        return await unified_guardrail.restored_reply(
+            response,
+            self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped request dict
+            user_api_key_dict,
+        )
 
     @staticmethod
     async def _record_container_owners_from_responses_if_needed(

@@ -461,7 +461,13 @@ class UnifiedLLMGuardrails(CustomLogger):
         if _runs_or_hides_tool_calls(data) or _asks_every_listed_model(data):
             return
         events: Final = (GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call)
-        if not all(guardrail.should_run_guardrail(data=data, event_type=event) is True for event in events):
+        if not all(
+            guardrail.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
+                data=data, event_type=event
+            )
+            is True
+            for event in events
+        ):
             return
         if guardrail.guardrail_name in pipeline_managed_guardrail_names(data, "post_call"):
             return
