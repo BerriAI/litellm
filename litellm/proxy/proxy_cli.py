@@ -2273,6 +2273,15 @@ def run_server(
                         "and an OS other than Windows, so only a single worker reloads.\033[0m"
                     )
                 uvicorn_args.update(worker_overrides)
+            if num_workers > 1 and os.getenv("LITELLM_FORK_UVICORN_WORKERS") == "1":
+                import multiprocessing
+
+                import uvicorn._subprocess
+
+                from litellm.rust_bridge.fork_guard import reserve_process_for_forking
+
+                reserve_process_for_forking("the uvicorn parent")
+                uvicorn._subprocess.spawn = multiprocessing.get_context("fork")
             if max_requests_before_restart is None:
                 uvicorn.run(**uvicorn_args, workers=num_workers)
             else:
