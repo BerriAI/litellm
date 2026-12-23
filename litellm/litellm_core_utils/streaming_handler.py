@@ -2472,6 +2472,7 @@ class CustomStreamWrapper:
             from litellm._logging import verbose_logger
 
             verbose_logger.exception("Error in post-call streaming deployment hook: %s", e)
+            self._retains_complete_streaming_response = False
             return chunk
 
     def _add_mcp_list_tools_to_first_chunk(self, chunk: ModelResponseStream) -> ModelResponseStream:

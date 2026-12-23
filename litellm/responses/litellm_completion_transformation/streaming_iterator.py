@@ -1056,10 +1056,24 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         for key, val in src.items():
             self._accumulated_provider_specific_fields[key] = val
 
+    def _streamed_model(self) -> str | None:
+        models: Final = tuple(
+            model
+            for chunk in self.collected_chat_completion_chunks
+            if isinstance(model := chunk.get("model"), str) and model
+        )
+        return next((model for model in models if model != models[0]), models[0] if models else None)
+
+    def _with_streamed_model(self, built: ModelResponse) -> ModelResponse:
+        streamed_model: Final = self._streamed_model()
+        if streamed_model is None or streamed_model == built.model:
+            return built
+        return built.model_copy(update={"model": streamed_model})
+
     def create_litellm_model_response(self) -> ModelResponse | None:
         built_by_chat_stream: Final = self.litellm_custom_stream_wrapper.complete_streaming_response
         response: Final = (
-            built_by_chat_stream
+            self._with_streamed_model(built_by_chat_stream)
             if isinstance(built_by_chat_stream, ModelResponse)
             else cast(
                 ModelResponse | None,
