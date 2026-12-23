@@ -20,7 +20,10 @@ from litellm.llms.bedrock.application_inference_profile import (
     remember_budget_thinking_rejection,
 )
 from litellm.llms.bedrock.chat.native_output_fallback import NativeOutputAttemptResult, NativeOutputResponse
-from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import is_bedrock_enabled_thinking_rejection
+from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import (
+    is_bedrock_enabled_thinking_rejection,
+    is_bedrock_unexplained_rejection,
+)
 from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     deployment_model_info,
@@ -50,10 +53,12 @@ def complete_with_profile_thinking_retry(
     try:
         first: Final = attempt(ctx)
     except BaseLLMException as error:
-        if not is_bedrock_enabled_thinking_rejection(error):
+        if is_bedrock_enabled_thinking_rejection(error):
+            remember_budget_thinking_rejection(profile)
+            return _retry_for(unsent, attempt, profile, lookup_params)
+        if not _may_reject_budget_thinking(error, unsent):
             raise
-        remember_budget_thinking_rejection(profile)
-        return _retry_for(unsent, attempt, profile, lookup_params)
+        return _retry_unexplained_rejection(error, unsent, attempt, profile, lookup_params)
     if isinstance(first, Coroutine):
         return _await_or_retry(first, unsent, attempt, profile, lookup_params)
     return first
@@ -116,10 +121,55 @@ async def _await_or_retry(
     try:
         return await first
     except BaseLLMException as error:
-        if not is_bedrock_enabled_thinking_rejection(error):
+        if is_bedrock_enabled_thinking_rejection(error):
+            remember_budget_thinking_rejection(profile)
+            return await _aretry(ctx, attempt, profile, lookup_params)
+        if not _may_reject_budget_thinking(error, ctx):
             raise
+        return await _aretry_unexplained_rejection(error, ctx, attempt, profile, lookup_params)
+
+
+def _may_reject_budget_thinking(error: BaseLLMException, ctx: CompletionDispatchContext) -> bool:
+    return is_bedrock_unexplained_rejection(error) and _sends_budget_thinking(ctx.optional_params)
+
+
+def _retry_unexplained_rejection(
+    error: BaseLLMException,
+    ctx: CompletionDispatchContext,
+    attempt: BedrockAttempt,
+    profile: str,
+    lookup_params: Mapping[str, object],
+) -> NativeOutputAttemptResult:
+    if ctx.acompletion:
+        return _aretry_unexplained_rejection(error, ctx, attempt, profile, lookup_params)
+    retry_ctx: Final = _retry_context(ctx, profile, claude_model_behind_profile(profile, lookup_params))
+    if _sends_budget_thinking(retry_ctx.optional_params):
+        raise error
+    try:
+        retried: Final = attempt(retry_ctx)
+    except BaseLLMException:
+        raise error from None
     remember_budget_thinking_rejection(profile)
-    return await _aretry(ctx, attempt, profile, lookup_params)
+    return retried
+
+
+async def _aretry_unexplained_rejection(
+    error: BaseLLMException,
+    ctx: CompletionDispatchContext,
+    attempt: BedrockAttempt,
+    profile: str,
+    lookup_params: Mapping[str, object],
+) -> NativeOutputResponse:
+    retry_ctx: Final = _retry_context(ctx, profile, await aclaude_model_behind_profile(profile, lookup_params))
+    if _sends_budget_thinking(retry_ctx.optional_params):
+        raise error
+    try:
+        retried: Final = attempt(retry_ctx)
+        answered: Final = await retried if isinstance(retried, Coroutine) else retried
+    except BaseLLMException:
+        raise error from None
+    remember_budget_thinking_rejection(profile)
+    return answered
 
 
 def _retry_context(ctx: CompletionDispatchContext, profile: str, claude_model: str | None) -> CompletionDispatchContext:
@@ -140,9 +190,12 @@ def _retry_context(ctx: CompletionDispatchContext, profile: str, claude_model: s
     )
     litellm_params: Final = {**ctx.litellm_params, **retry_params}
     params: Final = remap(deployment_model_info(litellm_params))
+    timeout: Final = ctx.timeout_for_optional_params(params)
+    ctx.logging.record_applied_timeout(timeout)
     return replace(
         ctx,
         litellm_params=litellm_params,
+        timeout=timeout,
         optional_params=dict(params),
         unnarrowed_optional_params=dict(params),
         optional_params_for_model_info=remap,
@@ -168,9 +221,14 @@ def _with_adaptive_thinking(params: Mapping[str, object], ctx: CompletionDispatc
     effort_display: Final = (
         {"display": "summarized"} if effort is not None and ctx.request_params.get("thinking") is None else {}
     )
+    caller_thinking: Final = validated_object_mapping(ctx.request_params.get("thinking"))
+    caller_adaptive: Final = (
+        caller_thinking if caller_thinking is not None and caller_thinking.get("type") == "adaptive" else None
+    )
     return {
         **params,
-        "thinking": {**effort_display, **adaptive_thinking_from_legacy(thinking, ctx.custom_llm_provider, drop_params)},
+        "thinking": caller_adaptive
+        or {**effort_display, **adaptive_thinking_from_legacy(thinking, ctx.custom_llm_provider, drop_params)},
         **({"output_config": {"effort": effort, **output_config}} if effort is not None else {}),
     }
 

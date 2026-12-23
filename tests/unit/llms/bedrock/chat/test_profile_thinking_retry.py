@@ -57,6 +57,10 @@ BUDGET_THINKING_REJECTION: Final = (
     r'{"message":"The model returned the following errors: \"thinking.type.enabled\" is not supported for this '
     r'model. Use \"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior."}'
 )
+UNEXPLAINED_REJECTION: Final = (
+    '{"message":"The model returned the following errors: The provided request is not valid"}'
+)
+RUNTIME_ENDPOINT: Final = {"aws_bedrock_runtime_endpoint": f"https://{RUNTIME_HOST}"}
 WEATHER_TOOL: Final = {
     "type": "function",
     "function": {
@@ -130,10 +134,12 @@ def _rejects_budget_thinking(request: httpx.Request) -> bool:
     return _thinking_of(_body(request)).get("type") == "enabled" and not _fronts_sonnet(request)
 
 
-def _runtime_answering(text: str) -> Callable[[httpx.Request], httpx.Response]:
+def _runtime_answering(
+    text: str, budget_thinking_rejection: str = BUDGET_THINKING_REJECTION
+) -> Callable[[httpx.Request], httpx.Response]:
     def answer(request: httpx.Request) -> httpx.Response:
         if _rejects_budget_thinking(request):
-            return httpx.Response(400, content=BUDGET_THINKING_REJECTION.encode())
+            return httpx.Response(400, content=budget_thinking_rejection.encode())
         if request.url.path.endswith("/converse-stream"):
             return httpx.Response(
                 200, content=CONVERSE_STREAM_ANSWER, headers={"content-type": "application/vnd.amazon.eventstream"}
@@ -141,6 +147,10 @@ def _runtime_answering(text: str) -> Callable[[httpx.Request], httpx.Response]:
         return httpx.Response(200, json=_converse_answer(text))
 
     return answer
+
+
+def _runtime_rejecting_budget_thinking_with(rejection: str) -> Callable[[httpx.Request], httpx.Response]:
+    return _runtime_answering("hi", rejection)
 
 
 def _runtime_rejecting_native_output(request: httpx.Request) -> httpx.Response:
@@ -411,6 +421,95 @@ def test_denied_lookup_retry_keeps_the_thinking_fields_the_caller_set(router: re
 
     _, retry = bedrock.bodies()
     assert _thinking_of(retry) == {"type": "adaptive", "display": "summarized", "block_binding": block_binding}
+
+
+@pytest.mark.parametrize(
+    "params",
+    [pytest.param({}, id="lookup_denied"), pytest.param(RUNTIME_ENDPOINT, id="lookup_skipped")],
+)
+@pytest.mark.parametrize("display", ["summarized", "omitted"])
+def test_retry_without_a_found_model_keeps_the_display_of_the_adaptive_thinking_the_caller_sent(
+    router: respx.MockRouter, params: Mapping[str, object], display: str
+) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+    thinking: Final = {"type": "adaptive", "display": display}
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", {"thinking": thinking, **params})
+    _complete(f"bedrock/converse/{HAIKU_5_5}", {"thinking": thinking})
+
+    _, retry, named = bedrock.bodies()
+    assert _model_fields(retry) == _model_fields(named) == {"thinking": thinking}
+    assert bedrock.statuses() == (400, 200, 200)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_streamed_json_schema_retry_waits_only_the_stream_timeout(router: respx.MockRouter, asynchronous: bool) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+    request: Final = {
+        "reasoning_effort": "high",
+        "response_format": JSON_SCHEMA_RESPONSE_FORMAT,
+        "timeout": 61,
+        "stream_timeout": 7,
+    }
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", request, asynchronous=asynchronous, stream=True)
+    _complete(
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        {**request, "base_model": f"bedrock/{HAIKU_5_5}"},
+        asynchronous=asynchronous,
+        stream=True,
+    )
+
+    _, retry, with_base_model = (call.request for call in bedrock.runtime.calls)
+    assert retry.url.path.endswith("/converse-stream")
+    assert retry.extensions["timeout"]["read"] == with_base_model.extensions["timeout"]["read"] == 7
+
+
+@pytest.mark.parametrize(("asynchronous", "stream"), MODES)
+@pytest.mark.parametrize("lookup", [_control_plane, _deny], ids=["model_found", "lookup_denied"])
+def test_budget_thinking_rejected_without_a_reason_is_retried_with_adaptive_thinking(
+    router: respx.MockRouter,
+    lookup: Callable[[httpx.Request], httpx.Response],
+    asynchronous: bool,
+    stream: bool,
+) -> None:
+    bedrock: Final = _bedrock(router, lookup, _runtime_rejecting_budget_thinking_with(UNEXPLAINED_REJECTION))
+    model: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+
+    first: Final = _complete(model, {"reasoning_effort": "low"}, asynchronous=asynchronous, stream=stream)
+    second: Final = _complete(model, {"reasoning_effort": "low"}, asynchronous=asynchronous, stream=stream)
+
+    _, retry, straight = bedrock.bodies()
+    assert _model_fields(retry) == _model_fields(straight) == _summarized("low")
+    assert (first, second, bedrock.statuses()) == ("hi", "hi", (400, 200, 200))
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("profile", "lookup", "statuses"),
+    [
+        pytest.param(SONNET_PROFILE_ARN, _control_plane, (400, 400), id="found_model_takes_budget_thinking"),
+        pytest.param(HAIKU_PROFILE_ARN, _deny, (400, 400, 400, 400), id="adaptive_retry_rejected_too"),
+    ],
+)
+def test_unexplained_rejection_that_adaptive_thinking_does_not_cure_is_raised_and_not_remembered(
+    router: respx.MockRouter,
+    profile: str,
+    lookup: Callable[[httpx.Request], httpx.Response],
+    statuses: tuple[int, ...],
+    asynchronous: bool,
+) -> None:
+    bedrock: Final = _bedrock(
+        router, lookup, lambda request: httpx.Response(400, content=UNEXPLAINED_REJECTION.encode())
+    )
+    model: Final = f"bedrock/converse/{profile}"
+
+    for _ in range(2):
+        with pytest.raises(litellm.BadRequestError, match="The provided request is not valid"):
+            _complete(model, {"reasoning_effort": "low"}, asynchronous=asynchronous)
+
+    assert bedrock.statuses() == statuses
+    assert _thinking_of(bedrock.bodies()[-2])["type"] == "enabled"
 
 
 @pytest.mark.parametrize(
