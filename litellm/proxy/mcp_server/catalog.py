@@ -629,11 +629,14 @@ def catalog_operation(
         @wraps(function)
         async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: preserves ParamSpec
 
+            from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: PLC0415  # lazy: catalog cycle
+                shared_own_permission_reads,
+            )
             from litellm.proxy.mcp_server.auth_profile_selection import (  # noqa: PLC0415  # lazy: catalog cycle
                 shared_grant_memo,
             )
 
-            with shared_grant_memo():
+            with shared_grant_memo(), shared_own_permission_reads():
                 async with manager().catalog.operation():
                     return await function(*args, **kwargs)
 

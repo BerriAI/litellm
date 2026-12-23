@@ -739,6 +739,28 @@ def shares_entitlement_reads(function: Callable[_P, Awaitable[_R]]) -> Callable[
     return wrapped
 
 
+_own_permission_reads: Final[ContextVar[_EntitlementReads[LiteLLM_ObjectPermissionTable | None] | None]] = ContextVar(
+    "mcp_own_permission_reads", default=None
+)
+
+
+@contextmanager
+def shared_own_permission_reads() -> Generator[None]:
+    """Read a credential's own permission row once per MCP operation, as a row loaded at auth rides the auth object
+    for the whole request. A read that finds no row is shared too, so the server and tool checks of one operation agree
+    and wait on it once."""
+    if _own_permission_reads.get() is not None:
+        yield
+        return
+    reads: Final = _EntitlementReads[LiteLLM_ObjectPermissionTable | None]()
+    token: Final = _own_permission_reads.set(reads)
+    try:
+        yield
+    finally:
+        reads.cancel_pending()
+        _own_permission_reads.reset(token)
+
+
 class MCPRequestHandler:
     """
     Class to handle MCP request processing, including:
@@ -3489,9 +3511,16 @@ class MCPRequestHandler:
 
         if prisma_client is None:
             return None
-        return await MCPRequestHandler._read_object_permission(
-            user_api_key_auth.object_permission_id, prisma_client, user_api_key_auth
-        )
+        permission_id: Final = user_api_key_auth.object_permission_id
+        client: Final = prisma_client
+
+        async def load() -> LiteLLM_ObjectPermissionTable | None:
+            return await MCPRequestHandler._read_object_permission(permission_id, client, user_api_key_auth)
+
+        reads: Final = _own_permission_reads.get()
+        if reads is None:
+            return await load()
+        return await reads.get((permission_id, bool(user_api_key_auth.requires_fresh_policy)), load)
 
     @staticmethod
     async def _key_or_team_declares_toolsets(user_api_key_auth: UserAPIKeyAuth | None) -> bool:
@@ -3869,29 +3898,11 @@ class MCPRequestHandler:
         if user_api_key_auth is None:
             return []
         try:
-            from litellm.proxy.auth.auth_checks import (
-                get_object_permission,
-            )
             from litellm.proxy.mcp_server.mcp_server_manager import (
                 global_mcp_server_manager,
             )
-            from litellm.proxy.proxy_server import (
-                prisma_client,
-                proxy_logging_obj,
-                user_api_key_cache,
-            )
 
-            # Get key object permission (already loaded in main auth flow, or fetch from DB)
-            key_object_permission = MCPRequestHandler._get_key_object_permission(user_api_key_auth)
-            if key_object_permission is None and user_api_key_auth.object_permission_id and prisma_client is not None:
-                key_object_permission = await get_object_permission(
-                    object_permission_id=user_api_key_auth.object_permission_id,
-                    prisma_client=prisma_client,
-                    user_api_key_cache=user_api_key_cache,
-                    parent_otel_span=user_api_key_auth.parent_otel_span,
-                    proxy_logging_obj=proxy_logging_obj,
-                    check_db_only=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
-                )
+            key_object_permission: Final = await MCPRequestHandler._key_object_permission_hydrated(user_api_key_auth)
             if key_object_permission is None:
                 return []
 

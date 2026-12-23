@@ -1275,6 +1275,48 @@ class TestMCPRequestHandler:
 
         assert tools is not None and sorted(tools) == expected_tools
 
+    @pytest.mark.parametrize(
+        ("row_readable", "expected_tools"),
+        [
+            pytest.param(False, ["add", "sub"], id="unreadable-row-is-read-once-and-keeps-the-team-limit"),
+            pytest.param(True, ["add"], id="readable-row-gives-the-key-its-own-limit"),
+        ],
+    )
+    async def test_one_mcp_operation_reads_a_key_permission_row_once_for_its_servers_and_its_tools(
+        self, row_readable, expected_tools
+    ):
+        from litellm.proxy.mcp_server.catalog import catalog_operation
+
+        key = UserAPIKeyAuth(api_key="test-key", team_id="team-1", object_permission_id="op-1")
+        row = LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_tool_permissions={"server-a": ["add"]})
+        team = LiteLLM_TeamTable(
+            team_id="team-1",
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="op-team",
+                mcp_servers=["server-a"],
+                mcp_tool_permissions={"server-a": ["add", "sub"]},
+            ),
+        )
+        row_read = AsyncMock(return_value=row if row_readable else None)
+        manager = self._real_manager_with_toolsets({})
+
+        @catalog_operation(lambda: manager)
+        async def call_a_tool():
+            with patch("litellm.proxy.proxy_server.prisma_client", MagicMock()):
+                servers = await MCPRequestHandler.get_allowed_mcp_servers(key)
+                return servers, await MCPRequestHandler.get_allowed_tools_for_server("server-a", key)
+
+        with (
+            patch("litellm.proxy.auth.auth_checks.get_team_object", AsyncMock(return_value=team)),
+            patch("litellm.proxy.auth.auth_checks.get_object_permission", row_read),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager),
+        ):
+            servers, tools = await call_a_tool()
+
+        assert servers == ["server-a"]
+        assert tools is not None and sorted(tools) == expected_tools
+        assert row_read.await_count == 1, "the key row is read once per MCP operation"
+
     async def test_org_toolset_restricts_tools_on_granted_server(self):
         """An org's toolset must act as the org tool ceiling, unioned with the
         org's direct tool permissions"""

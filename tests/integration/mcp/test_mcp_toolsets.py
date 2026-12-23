@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Final
 
 import httpx
+import psycopg
 import pytest
 import yaml
 from pydantic import TypeAdapter
@@ -274,7 +275,7 @@ def _route_call(gateway: Gateway, headers: dict[str, str], name: str, tool: str)
     return _toolset_rpc(gateway, headers, name, "tools/call", {"name": tool, "arguments": dict(ADD)})
 
 
-def _config_with(directory: Path, section: str, settings: Mapping[str, bool]) -> Path:
+def _config_with(directory: Path, section: str, settings: Mapping[str, bool | int]) -> Path:
     base: Final = yaml.safe_load((Path(__file__).resolve().parents[1] / "proxy_config.yaml").read_text())
     path: Final = directory / f"{section}.yaml"
     path.write_text(yaml.safe_dump({**base, section: {**base.get(section, {}), **settings}}))
@@ -605,6 +606,57 @@ def test_a_dead_toolset_key_first_seen_while_its_permission_row_was_unreadable_g
         assert reachable.ok and reachable.tools == (), reachable.raw
         peer.drain()
         refused: Final = _rest_call(private, key, "multiply", open_to_all)
+        assert not refused.ok and refused.text != "20", refused.raw
+        assert tool_calls(peer.drain()) == ()
+
+
+@contextmanager
+def _permission_table_locked(database: str) -> Iterator[None]:
+    with psycopg.connect(database, options="-c lock_timeout=30s") as connection:
+        connection.execute('LOCK TABLE "LiteLLM_ObjectPermissionTable" IN ACCESS EXCLUSIVE MODE')
+        try:
+            yield
+        finally:
+            connection.rollback()
+
+
+def _mcp_call(gateway: Gateway, headers: dict[str, str], name: str) -> Outcome:
+    return _outcome_from_rpc(
+        gateway.client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": dict(ADD)}},
+            headers={**headers, "Accept": "application/json, text/event-stream"},
+            timeout=90,
+        )
+    )
+
+
+def test_a_key_with_its_own_tool_limit_first_seen_while_its_permission_row_was_unreadable_still_runs_its_tool(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    config: Final = _config_with(tmp_path, "general_settings", {"user_api_key_cache_ttl": 600})
+    with (
+        owned_proxy(gateway, tmp_path, {}, config=config, state=OwnedState.PRIVATE) as private,
+        mcp_peer() as peer,
+        private.scenario() as scenario,
+    ):
+        assert private.database_url is not None
+        alias: Final = "lit12218s" + uuid.uuid4().hex[:6]
+        server_id: Final = register_mcp(scenario, peer, alias)
+        team_id: Final = scenario.team(object_permission={"mcp_servers": [server_id]})
+        key: Final = _bearer(
+            scenario.key(team_id=team_id, object_permission={"mcp_tool_permissions": {server_id: ["add"]}})
+        )
+        warm: Final = _mcp_call(private, _bearer(scenario.key(team_id=team_id)), f"{alias}-add")
+        assert warm.ok and warm.text == "9", warm.raw
+        with _permission_table_locked(private.database_url):
+            first_seen: Final = private.client.get("/v1/models", headers=key, timeout=60)
+            called: Final = _mcp_call(private, key, f"{alias}-add")
+        assert first_seen.status_code == 200, first_seen.text
+        assert called.ok and called.text == "9", called.raw
+
+        peer.drain()
+        refused: Final = _mcp_call(private, key, f"{alias}-multiply")
         assert not refused.ok and refused.text != "20", refused.raw
         assert tool_calls(peer.drain()) == ()
 
