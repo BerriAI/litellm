@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo } from "react";
-import { useMyTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
+import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
@@ -12,7 +12,7 @@ import { menuGroups, visibleMenuGroups, type MenuVisibilityContext } from "@/com
 export const useVisibleMenuGroups = () => {
   const { userId, userRole, isViewOnly } = useAuthorized();
   const isOrgAdmin = useIsOrgAdmin();
-  const { data: teams } = useMyTeams({ enabled: false });
+  const { data: teams } = useTeams({ enabled: false });
   const { data: settings } = useUISettings();
   const values = settings?.values;
   const { data: lensService } = useLensService(!isAdminRole(userRole));

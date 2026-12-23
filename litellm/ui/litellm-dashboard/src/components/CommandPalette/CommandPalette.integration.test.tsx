@@ -34,7 +34,6 @@ vi.mock("@/app/(dashboard)/hooks/teams/useTeams", () => ({
   useTeams: () => ({
     data: [{ team_id: "team-1", team_alias: mocks.teamAlias, members_with_roles: [] }],
   }),
-  useMyTeams: () => ({ data: [] }),
 }));
 vi.mock("@/app/(dashboard)/hooks/useIsOrgAdmin", () => ({
   default: () => false,
