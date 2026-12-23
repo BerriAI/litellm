@@ -417,6 +417,40 @@ func TestTeamMemberAddReadFindsDriftBehindAnInheritedSetting(t *testing.T) {
 	}
 }
 
+func TestTeamMemberAddReadFlagsMembersWithDifferentSettings(t *testing.T) {
+	members := []interface{}{
+		map[string]interface{}{"user_id": "user-1", "role": "user"},
+		map[string]interface{}{"user_id": "user-2", "role": "user"},
+	}
+	roster := func(secondBudget string) string {
+		return `{"team_id":"team-1","team_info":{"members_with_roles":[
+			{"user_id":"user-1","role":"user"},{"user_id":"user-2","role":"user"}
+		]},"team_memberships":[
+			{"user_id":"user-1","litellm_budget_table":{"max_budget":25}},
+			{"user_id":"user-2","litellm_budget_table":{"max_budget":` + secondBudget + `}}
+		]}`
+	}
+	cases := []struct {
+		name         string
+		secondBudget string
+		stateBudget  float64
+		wantInSync   bool
+	}{
+		{"members agree", "25", 25, true},
+		{"one member drifted", "5", 25, false},
+		{"state already refreshed to the drifted member", "5", 5, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := readTeamMemberAdd(t, http.StatusOK, roster(tc.secondBudget), members,
+				map[string]interface{}{"max_budget_in_team": tc.stateBudget})
+			if got := d.Get(memberSettingsInSyncAttr); got != tc.wantInSync {
+				t.Errorf("%s = %v, want %v", memberSettingsInSyncAttr, got, tc.wantInSync)
+			}
+		})
+	}
+}
+
 func TestTeamMemberAddSendsBudgetOnlyAsConfigured(t *testing.T) {
 	res := resourceLiteLLMTeamMemberAdd()
 	client, requests := newTeamMemberRecordingClient(t)

@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/hashicorp/go-cty/cty"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/customdiff"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 )
@@ -19,7 +20,7 @@ func resourceLiteLLMTeamMemberAdd() *schema.Resource {
 		Update: resourceLiteLLMTeamMemberAddUpdate,
 		Delete: resourceLiteLLMTeamMemberAddDelete,
 
-		CustomizeDiff: trackMemberBudgetConfigured,
+		CustomizeDiff: customdiff.All(trackMemberBudgetConfigured, planMemberSettingsInSync),
 
 		Schema: map[string]*schema.Schema{
 			"team_id": {
@@ -59,6 +60,11 @@ func resourceLiteLLMTeamMemberAdd() *schema.Resource {
 				Type:        schema.TypeBool,
 				Computed:    true,
 				Description: "Whether max_budget_in_team is set in the configuration. Terraform stores an unset budget and an explicit 0 as the same value, so this is what lets the provider tell them apart.",
+			},
+			memberSettingsInSyncAttr: {
+				Type:        schema.TypeBool,
+				Computed:    true,
+				Description: "Whether every member has the same value for the settings this resource sets. Refresh stores false when they differ, and the next apply writes the configured settings to every member.",
 			},
 			"tpm_limit": {
 				Type:     schema.TypeInt,
@@ -101,6 +107,15 @@ func trackMemberBudgetConfigured(_ context.Context, d *schema.ResourceDiff, _ in
 		return d.SetNewComputed(memberBudgetConfiguredAttr)
 	}
 	return d.SetNew(memberBudgetConfiguredAttr, !budget.IsNull())
+}
+
+const memberSettingsInSyncAttr = "member_settings_in_sync"
+
+// The resource has one settings block for all members, so state can only show
+// one member's values. When members differ, this plans a change of its own so
+// the drift is never hidden behind a member that still matches.
+func planMemberSettingsInSync(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
+	return d.SetNew(memberSettingsInSyncAttr, true)
 }
 
 func applyMemberBudget(d *schema.ResourceData, payload map[string]interface{}) {
@@ -276,6 +291,8 @@ func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) err
 		AllowedModels:  expandAllowedModels(d.Get("allowed_models").([]interface{})),
 	})
 	refreshed := stateValues
+	var first map[string]interface{}
+	inSync := true
 	configured := d.Get("member").(*schema.Set).List()
 	sort.Slice(configured, func(i, j int) bool {
 		return getMemberKey(configured[i].(map[string]interface{})) < getMemberKey(configured[j].(map[string]interface{}))
@@ -294,12 +311,20 @@ func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) err
 			"user_email": userEmail,
 			"role":       member.Role,
 		})
+		values := managedValues(roster.settingsFor(member))
+		if first == nil {
+			first = values
+		}
+		inSync = inSync && reflect.DeepEqual(values, first)
 		if reflect.DeepEqual(refreshed, stateValues) {
-			refreshed = managedValues(roster.settingsFor(member))
+			refreshed = values
 		}
 	}
 
 	if err := d.Set("member", present); err != nil {
+		return err
+	}
+	if err := d.Set(memberSettingsInSyncAttr, inSync); err != nil {
 		return err
 	}
 	for key, value := range refreshed {
@@ -350,7 +375,7 @@ func resourceLiteLLMTeamMemberAddUpdate(d *schema.ResourceData, m interface{}) e
 	updatedMembers := make(map[string]bool)
 
 	// Check if any team-wide member setting has changed
-	settingsChanged := d.HasChange("max_budget_in_team") || d.HasChange(memberBudgetConfiguredAttr) || d.HasChange("tpm_limit") || d.HasChange("rpm_limit") ||
+	settingsChanged := d.HasChange("max_budget_in_team") || d.HasChange(memberBudgetConfiguredAttr) || d.HasChange(memberSettingsInSyncAttr) || d.HasChange("tpm_limit") || d.HasChange("rpm_limit") ||
 		d.HasChange("budget_duration") || d.HasChange("allowed_models")
 	if settingsChanged {
 		log.Printf("[DEBUG] Member settings changed, updating all existing members")
