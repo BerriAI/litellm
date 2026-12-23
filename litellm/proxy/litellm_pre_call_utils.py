@@ -54,6 +54,7 @@ from litellm.constants import (
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
     SEMANTIC_CACHE_POLICY_KEY,
+    SENT_SESSION_ID_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
@@ -436,7 +437,11 @@ def _child_tier_session_metadata(
 def _drop_client_session_metadata(request_body: Mapping[str, object]) -> None:
     for metadata_key in ("metadata", "litellm_metadata"):
         if isinstance(metadata := request_body.get(metadata_key), dict):
-            for key in (CALLER_SESSION_ID_METADATA_KEY, COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY):
+            for key in (
+                CALLER_SESSION_ID_METADATA_KEY,
+                SENT_SESSION_ID_METADATA_KEY,
+                COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
+            ):
                 cast(dict[str, object], metadata).pop(key, None)  # cast-ok: request metadata is a str-keyed JSON object
 
 

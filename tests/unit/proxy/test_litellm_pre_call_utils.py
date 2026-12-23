@@ -36,6 +36,7 @@ from litellm.constants import (
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     EXACT_CACHE_PARTITION_METADATA_KEY,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
+    SENT_SESSION_ID_METADATA_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
     SERVER_STREAMING_CLASSIFICATION_MARKER,
     SESSION_ID_GENERATED_METADATA_KEY,
@@ -54,6 +55,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     TRUSTED_CALLBACK_VARS_FIELD,
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.litellm_core_utils.redact_messages import _get_turn_off_message_logging_from_dynamic_params
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -4581,7 +4583,7 @@ async def test_client_metadata_cannot_set_the_spend_log_caller_session(
         data={
             "model": "gpt-5.4-mini",
             "messages": [{"role": "user", "content": "hi"}],
-            forged_in: {CALLER_SESSION_ID_METADATA_KEY: "forged-session"},
+            forged_in: {CALLER_SESSION_ID_METADATA_KEY: "forged-session", SENT_SESSION_ID_METADATA_KEY: "forged"},
         },
         request=_make_request_mock("/v1/chat/completions", headers),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -4590,6 +4592,7 @@ async def test_client_metadata_cannot_set_the_spend_log_caller_session(
         version="test-version",
     )
     assert CALLER_SESSION_ID_METADATA_KEY not in updated["metadata"]
+    assert get_sent_session_id(updated) == headers.get("x-litellm-session-id")
 
 
 @pytest.mark.asyncio
