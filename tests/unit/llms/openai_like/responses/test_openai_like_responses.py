@@ -326,8 +326,6 @@ class TestProviderConfigManagerResponsesAPI:
 
 
 class TestStreamedOutputItemRequiredFields:
-    """A provider that streams an output item without a field the Responses spec requires still gives OpenAI clients a valid item."""
-
     def _config(self):
         from litellm.llms.openai_like.dynamic_config import (
             create_responses_config_class,
@@ -344,13 +342,10 @@ class TestStreamedOutputItemRequiredFields:
         )
         return create_responses_config_class(provider)()
 
-    def _client_view(self, item: dict, event_type: str):
+    def _sent_event(self, item: dict, event_type: str):
         from unittest.mock import MagicMock
 
-        from openai.types.responses import ResponseStreamEvent
-        from pydantic import TypeAdapter
-
-        event = self._config().transform_streaming_response(
+        return self._config().transform_streaming_response(
             model="test-model",
             parsed_chunk={
                 "type": event_type,
@@ -360,15 +355,17 @@ class TestStreamedOutputItemRequiredFields:
             },
             logging_obj=MagicMock(),
         )
+
+    def _client_view(self, item: dict, event_type: str):
+        from openai.types.responses import ResponseStreamEvent
+        from pydantic import TypeAdapter
+
         return TypeAdapter(ResponseStreamEvent).validate_json(
-            event.model_dump_json(exclude_none=True)
+            self._sent_event(item, event_type).model_dump_json(exclude_none=True)
         )
 
-    @pytest.mark.parametrize(
-        "event_type", ["response.output_item.added", "response.output_item.done"]
-    )
     def test_message_item_without_content_reaches_the_client_with_an_empty_content_list(
-        self, event_type
+        self,
     ):
         seen = self._client_view(
             {
@@ -377,10 +374,10 @@ class TestStreamedOutputItemRequiredFields:
                 "status": "in_progress",
                 "role": "assistant",
             },
-            event_type,
+            "response.output_item.added",
         )
 
-        assert seen.type == event_type
+        assert seen.type == "response.output_item.added"
         assert seen.item.type == "message"
         assert seen.item.content == []
 
@@ -395,16 +392,13 @@ class TestStreamedOutputItemRequiredFields:
                     {"type": "output_text", "text": "1 2 3", "annotations": []}
                 ],
             },
-            "response.output_item.done",
+            "response.output_item.added",
         )
 
         assert [part.text for part in seen.item.content] == ["1 2 3"]
 
-    @pytest.mark.parametrize(
-        "event_type", ["response.output_item.added", "response.output_item.done"]
-    )
     def test_function_call_item_without_arguments_reaches_the_client_with_empty_arguments(
-        self, event_type
+        self,
     ):
         seen = self._client_view(
             {
@@ -414,7 +408,7 @@ class TestStreamedOutputItemRequiredFields:
                 "name": "get_weather",
                 "call_id": "call_8d1e2a",
             },
-            event_type,
+            "response.output_item.added",
         )
 
         assert seen.item.type == "function_call"
@@ -431,7 +425,38 @@ class TestStreamedOutputItemRequiredFields:
                 "call_id": "call_8d1e2a",
                 "arguments": '{"city": "Paris"}',
             },
-            "response.output_item.done",
+            "response.output_item.added",
         )
 
         assert seen.item.arguments == '{"city": "Paris"}'
+
+    @pytest.mark.parametrize(
+        "item, field",
+        [
+            (
+                {
+                    "id": "fc-q0mdlfmd8c",
+                    "type": "function_call",
+                    "status": "completed",
+                    "name": "get_weather",
+                    "call_id": "call_8d1e2a",
+                },
+                "arguments",
+            ),
+            (
+                {
+                    "id": "msg-ap6tsd5a6h",
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                },
+                "content",
+            ),
+        ],
+    )
+    def test_finished_item_is_not_given_an_empty_value_in_place_of_the_streamed_one(
+        self, item, field
+    ):
+        sent = self._sent_event(item, "response.output_item.done")
+
+        assert field not in sent.model_dump(exclude_none=True)["item"]

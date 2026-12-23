@@ -21,9 +21,7 @@ from litellm.types.utils import LlmProviders
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
-_OUTPUT_ITEM_EVENTS: Final = frozenset(
-    (ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED.value, ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE.value)
-)
+_OUTPUT_ITEM_ADDED: Final = ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED.value
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -39,7 +37,7 @@ def _required_item_field(item_type: object) -> tuple[str, object] | None:
 
 def _with_required_item_field(parsed_chunk: Mapping[str, object]) -> Mapping[str, object]:
     raw_item: Final = parsed_chunk.get("item")
-    if parsed_chunk.get("type") not in _OUTPUT_ITEM_EVENTS or not isinstance(raw_item, dict):
+    if parsed_chunk.get("type") != _OUTPUT_ITEM_ADDED or not isinstance(raw_item, dict):
         return parsed_chunk
     item: Final = _JSON_OBJECT.validate_python(raw_item)
     required: Final = _required_item_field(item.get("type"))
