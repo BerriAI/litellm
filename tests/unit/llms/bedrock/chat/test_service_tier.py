@@ -478,15 +478,23 @@ _CONVERSE_ULTRAFAST_RESPONSE: Final = {
 )
 @pytest.mark.parametrize("drop_params", [True, False])
 @pytest.mark.parametrize(
-    "requested_model",
+    ("requested_model", "deployment_params"),
     [
-        "bedrock/global.openai.gpt-6.2-astra",
-        "bedrock/arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.openai.gpt-6.2-astra",
+        ("bedrock/global.openai.gpt-6.2-astra", {}),
+        ("bedrock/arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.openai.gpt-6.2-astra", {}),
+        (
+            "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+            {"base_model": "global.openai.gpt-6.2-astra"},
+        ),
     ],
-    ids=["profile_id", "profile_arn"],
+    ids=["profile_id", "profile_arn", "application_profile_arn_with_base_model"],
 )
 def test_completion_sends_ultrafast_on_converse_for_a_model_converse_serves_it_on(
-    converse_only_params: dict[str, object], drop_params: bool, requested_model: str, monkeypatch: pytest.MonkeyPatch
+    converse_only_params: dict[str, object],
+    drop_params: bool,
+    requested_model: str,
+    deployment_params: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key-id")
@@ -495,7 +503,7 @@ def test_completion_sends_ultrafast_on_converse_for_a_model_converse_serves_it_o
     monkeypatch.setitem(
         litellm.model_cost,
         model,
-        {**litellm.model_cost[model], "supports_bedrock_converse_ultrafast_service_tier": True},
+        {**litellm.model_cost[model], "bedrock_supports_converse_ultrafast_service_tier": True},
     )
     client: Final = MagicMock(spec=HTTPHandler)
     client.post.return_value = httpx.Response(
@@ -510,6 +518,7 @@ def test_completion_sends_ultrafast_on_converse_for_a_model_converse_serves_it_o
         aws_region_name="us-east-1",
         client=client,
         **converse_only_params,
+        **deployment_params,
     )
 
     assert response.service_tier == "ultrafast"
