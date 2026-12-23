@@ -4905,8 +4905,8 @@ def _string_input_request() -> dict:
     }
 
 
-LOOKUP_ARGUMENTS = '{"id": "42"}'
-SSN_LOOKUP_ARGUMENTS = json.dumps({"ssn": SSN})
+LOOKUP_ARGUMENTS: Final = '{"id": "42"}'
+SSN_LOOKUP_ARGUMENTS: Final = json.dumps({"ssn": SSN})
 
 
 def _cache_lookup_call(call_id: str, arguments: str) -> None:
@@ -4951,14 +4951,14 @@ class SsnMaskingStructuredGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
         return {**inputs, "structured_messages": [_ssn_masked(row) for row in inputs.get("structured_messages") or []]}
 
 
-def _orphan_tool_output_request(call_id: str) -> dict:
+def _orphan_tool_output_request(call_id: str) -> dict[str, object]:
     return {
         "model": "anthropic/claude-sonnet-5-5",
         "previous_response_id": "resp_1",
