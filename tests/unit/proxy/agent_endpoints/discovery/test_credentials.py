@@ -3,6 +3,7 @@ import base64
 import json
 import threading
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
 
@@ -91,15 +92,14 @@ async def test_the_scan_gets_only_what_its_cloud_needs(
         (AWS, {**AWS_KEYS, "aws_access_key_id": None}),
         (AWS, {**AWS_KEYS, "aws_access_key_id": 7}),
         (AWS, {**AWS_KEYS, "aws_access_key_id": "a\x00b"}),
-        (AWS, {**AWS_KEYS, "aws_secret_access_key": "os.environ/HOME"}),
-        (AWS, {**AWS_KEYS, "aws_session_token": "os.environ/HOME"}),
+        (AWS, {**AWS_KEYS, "aws_secret_access_key": "os.environ/DISCOVERY_UNSET"}),
+        (AWS, {**AWS_KEYS, "aws_session_token": "os.environ/DISCOVERY_UNSET"}),
         (AWS, {**AWS_KEYS, "aws_session_token": 7}),
         (AWS, AZURE_KEYS),
         (AZURE, AWS_KEYS),
         (AZURE, {"api_key": "key", "api_base": "https://finance.openai.azure.com"}),
         (VERTEX, AWS_KEYS),
-        (VERTEX, {"vertex_credentials": ACCOUNT}),
-        (VERTEX, {"vertex_credentials": "os.environ/HOME"}),
+        (VERTEX, {"vertex_credentials": "os.environ/DISCOVERY_UNSET"}),
         (VERTEX, {"vertex_credentials": "/nonexistent/key.json"}),
         (VERTEX, {"vertex_credentials": "{not json"}),
         (VERTEX, {"vertex_credentials": base64.b64encode(json.dumps(ACCOUNT).encode()).decode()}),
@@ -113,11 +113,11 @@ async def test_an_unusable_credential_is_refused(source: DiscoverySource, values
         await environment(source, holding(values))
 
 
-@pytest.mark.parametrize("form", ["text", "path"])
+@pytest.mark.parametrize("form", ["text", "path", "object"])
 async def test_a_service_account_key_reaches_the_scan_as_json(form: str, tmp_path: Path) -> None:
     key_file: Final = tmp_path / "key.json"
     key_file.write_text(json.dumps(ACCOUNT))
-    value: Final = json.dumps(ACCOUNT, indent=2) if form == "text" else str(key_file)
+    value: Final = {"text": json.dumps(ACCOUNT, indent=2), "path": str(key_file), "object": ACCOUNT}[form]
     selected: Final = await environment(VERTEX, holding({"vertex_credentials": value}))
     assert {name: json.loads(text) for name, text in selected.items()} == {"GOOGLE_SERVICE_ACCOUNT_JSON": ACCOUNT}
 
@@ -161,6 +161,24 @@ async def test_a_key_file_that_stalls_is_cut(monkeypatch: pytest.MonkeyPatch) ->
     try:
         with pytest.raises(Unavailable):
             await environment(VERTEX, holding({"vertex_credentials": "/mnt/key.json"}))
+    finally:
+        released.set()
+
+
+async def test_stalled_key_files_leave_the_shared_threads_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    released: Final = threading.Event()
+
+    def stalled(value: str) -> VertexCredentialsJson:
+        released.wait(5)
+        return VertexCredentialsJson(ACCOUNT, value)
+
+    monkeypatch.setattr(credentials, "load_vertex_credentials_source", stalled)
+    monkeypatch.setattr(credentials, "_LOOKUP_SECONDS", 0.05)
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+    try:
+        with pytest.raises(Unavailable):
+            await environment(VERTEX, holding({"vertex_credentials": "/mnt/key.json"}))
+        assert await asyncio.wait_for(asyncio.to_thread(str, 1), 1) == "1"
     finally:
         released.set()
 
