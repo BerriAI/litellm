@@ -106,6 +106,8 @@ struct FallbackChain {
     reached_a_deployment: bool,
     /// A guardrail blocked a retry: the block is the caller's answer, whichever hop it came on.
     guardrail_blocked_a_retry: bool,
+    /// The order tier the chain's latest hop serves, unset when that hop is a fallback group.
+    last_hop_tier: Option<(String, i64)>,
 }
 
 impl FallbackChain {
@@ -621,10 +623,6 @@ impl<H: RouterHost> Call<'_, H> {
             });
             return Err(error);
         };
-        let last_tier = match targets.last() {
-            Some(Next::Order(group, order)) => Some((group.clone(), *order)),
-            _ => None,
-        };
         let last_hop_error = match self.run_fallbacks(&mut level, targets).await {
             Ok(response) => return Ok(response),
             Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry => {
@@ -665,7 +663,7 @@ impl<H: RouterHost> Call<'_, H> {
         let keeps_original = (last_tier_was_empty
             && (refused_before_any_attempt
                 || (failed_on_a_deployment
-                    && match &last_tier {
+                    && match &level.chain.last_hop_tier {
                         Some(tier) => !self.is_cooling_down(&level, tier).await,
                         None => false,
                     })))
@@ -840,6 +838,10 @@ impl<H: RouterHost> Call<'_, H> {
                     max_fallbacks,
                     unroutable: unroutable.clone(),
                 });
+                chain.last_hop_tier = match &next {
+                    Next::Order(group, order) => Some((group.clone(), *order)),
+                    _ => None,
+                };
                 let excluded = match &next {
                     Next::Failover(_, excluded) => excluded.clone(),
                     _ => target.excluded.clone(),

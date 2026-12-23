@@ -2107,6 +2107,10 @@ async fn an_order_chain_ending_on_an_empty_tier_raises_by_whether_a_deployment_w
     json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
     None
 )]
+#[case::a_fallback_group_the_walk_skips_leaves_the_order_tier_last(
+    json!({"num_retries": 0, "fallbacks": [{"primary": ["primary"]}]}),
+    Some(401)
+)]
 #[tokio::test]
 async fn an_order_chain_past_a_filtered_out_tier_raises_by_where_it_ends(
     #[case] dynamic: serde_json::Value,
