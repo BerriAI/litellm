@@ -133,6 +133,11 @@ _UNBILLED_ROUTES: Final[frozenset[str]] = frozenset(
 )
 _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "count-tokens"})
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
+GEMINI_V1_ACTION_ROUTE: Final = re.compile(r"^/v1/models/(.*):(?:countTokens|generateContent|streamGenerateContent)$")
+_V1_ROOT: Final = "/v1/"
+_GEMINI_V1_ACTION_TEMPLATES: Final = frozenset(
+    template for template in LiteLLMRoutes.google_routes.value if GEMINI_V1_ACTION_ROUTE.match(template)
+)
 
 
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
@@ -237,8 +242,10 @@ class RouteChecks:
 
         denied_auth_enforced_pass_through_route = False
 
+        route_grants: Final = RouteChecks.grants_reaching_route(route=route, allowed_routes=valid_token.allowed_routes)
+
         # explicit check for allowed routes (exact match or prefix match)
-        for allowed_route in valid_token.allowed_routes:
+        for allowed_route in route_grants:
             if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
                 return True
             if allowed_route in _METHOD_SCOPED_ROUTE_GROUPS and RouteChecks._is_method_scoped_route(
@@ -254,7 +261,9 @@ class RouteChecks:
                         route=route
                     ) and RouteChecks.check_route_access(
                         route=route,
-                        allowed_routes=LiteLLMRoutes[allowed_route].value,
+                        allowed_routes=RouteChecks.grants_reaching_route(
+                            route=route, allowed_routes=LiteLLMRoutes[allowed_route].value
+                        ),
                     ):
                         if (
                             allowed_route in _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS
@@ -322,7 +331,7 @@ class RouteChecks:
                             return True
 
         # check if wildcard pattern is allowed
-        for allowed_route in valid_token.allowed_routes:
+        for allowed_route in route_grants:
             if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route):
                 return True
 
@@ -758,6 +767,19 @@ class RouteChecks:
     def route_matches_wildcard_pattern(route: str, pattern: str) -> bool:
         """A trailing `*` matches by prefix, anything else exactly."""
         return auth_route_matches_wildcard(route, pattern)
+
+    @staticmethod
+    def grants_reaching_route(route: str, allowed_routes: Collection[str]) -> Collection[str]:
+        if GEMINI_V1_ACTION_ROUTE.match(route) is None:
+            return allowed_routes
+        return tuple(
+            allowed_route
+            for allowed_route in allowed_routes
+            if allowed_route == route
+            or allowed_route in _GEMINI_V1_ACTION_TEMPLATES
+            or allowed_route.rstrip("*") == _V1_ROOT
+            or not allowed_route.startswith(_V1_ROOT)
+        )
 
     @staticmethod
     def _route_matches_allowed_route(route: str, allowed_route: str) -> bool:

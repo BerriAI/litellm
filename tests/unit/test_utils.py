@@ -1279,6 +1279,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "gemini_supports_function_call_id": {"type": "boolean"},
             "gemini_supports_penalty_parameters": {"type": "boolean"},
             "gemini_uses_thinking_level": {"type": "boolean"},
+            "gemini_max_image_size": {"type": "string", "enum": ["512", "1K", "2K", "4K", "8K"]},
             "gemini_supports_integer_enums": {"type": "boolean"},
             "gemini_requires_thought_signature": {"type": "boolean"},
             "gemini_uses_v1alpha_api": {"type": "boolean"},
@@ -1357,6 +1358,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_max_completion_tokens": {"type": "boolean"},
             "supports_stream_options": {"type": "boolean"},
             "supports_search_tools_with_functions": {"type": "boolean"},
+            "vertex_ai_supports_speaker_labels_with_custom_vocabulary": {"type": "boolean"},
             "supports_output_config": {"type": "boolean"},
             "supports_speed": {"type": "boolean"},
             "supports_fast_mode": {"type": "boolean"},
@@ -5631,6 +5633,21 @@ def test_is_prompt_caching_valid_prompt_explicit_min_token_count_overrides_model
         is_prompt_caching_valid_prompt(model="claude-opus-4-8", messages=PROMPT_CACHE_MESSAGES, min_token_count=8192)
         is False
     )
+
+
+def test_is_prompt_caching_valid_prompt_accepts_a_reasoning_item_ahead_of_the_long_prompt(
+    local_model_cost_map: None,
+) -> None:
+    reasoning_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Compare both prices first."}]},
+            {"type": "text", "text": "The second one."},
+        ],
+    }
+
+    assert is_prompt_caching_valid_prompt(model="gpt-4o", messages=[reasoning_turn, *PROMPT_CACHE_MESSAGES]) is True
+    assert is_prompt_caching_valid_prompt(model="gpt-4o", messages=[reasoning_turn]) is False
 
 
 def test_is_prompt_caching_valid_prompt_stops_counting_once_the_minimum_is_reached(
@@ -14025,6 +14042,24 @@ def test_best_effort_and_drop_params_share_one_setting(monkeypatch: pytest.Monke
     assert litellm.drop_params is True
     monkeypatch.setattr(litellm, "drop_params", False)
     assert litellm.best_effort is False
+
+
+def test_the_error_tracker_breadcrumb_for_a_call_does_not_print_the_caller_s_otel_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    span: Final = threading.Lock()
+    breadcrumbs: Final[list[str]] = []
+    monkeypatch.setattr(litellm.utils, "add_breadcrumb", lambda category, message, level: breadcrumbs.append(message))
+    metadata: Final = {"litellm_parent_otel_span": span}
+
+    litellm.completion(
+        model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], mock_response="pong", metadata=metadata
+    )
+
+    assert len(breadcrumbs) == 1
+    assert "'litellm_parent_otel_span': 'placeholder'" in breadcrumbs[0]
+    assert repr(span) not in breadcrumbs[0]
+    assert metadata["litellm_parent_otel_span"] is span
 
 
 @pytest.mark.parametrize("name_map", ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"])

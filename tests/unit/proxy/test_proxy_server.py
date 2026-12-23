@@ -3570,6 +3570,212 @@ def test_get_litellm_model_info(data):
         get_info_mock.assert_called_once_with(data["expected"])
 
 
+def _register_base_model_rows(
+    provider_row: Mapping[str, object], provider_key: str = "github_copilot/base-model-60121"
+) -> None:
+    litellm.register_model(
+        {
+            "base-model-60121": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "max_input_tokens": 2000,
+                "input_cost_per_token": 3e-06,
+                "output_cost_per_token": 6e-06,
+            },
+            provider_key: {
+                "litellm_provider": provider_key.split("/")[0],
+                "mode": "chat",
+                "max_input_tokens": 1000,
+                **provider_row,
+            },
+        },
+        persist_across_reloads=False,
+        add_to_provider_model_sets=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "provider_row", "expected_key", "expected_max_input_tokens", "expected_input_cost"),
+    [
+        pytest.param(
+            {"model": "github_copilot/base-model-60121"},
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+            "github_copilot/base-model-60121",
+            1000,
+            1e-06,
+            id="provider row with rates is the row billing uses",
+        ),
+        pytest.param(
+            {"model": "base-model-60121", "custom_llm_provider": "github_copilot"},
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+            "github_copilot/base-model-60121",
+            1000,
+            1e-06,
+            id="provider named only by custom_llm_provider on a model equal to the base model",
+        ),
+        pytest.param(
+            {"model": "github_copilot/base-model-60121"},
+            {},
+            "base-model-60121",
+            2000,
+            3e-06,
+            id="provider row without rates keeps the base model's own row",
+        ),
+        pytest.param(
+            {"model": "github_copilot/base-model-60121"},
+            {"litellm_provider": "text-completion-openai", "input_cost_per_token": 1e-06},
+            "base-model-60121",
+            2000,
+            3e-06,
+            id="provider-prefixed row served by another provider keeps the base model's own row",
+        ),
+        pytest.param(
+            {"model": "azure/base-model-60121"},
+            {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06},
+            "base-model-60121",
+            2000,
+            3e-06,
+            id="another provider's priced row keeps the base model's own row",
+        ),
+    ],
+)
+def test_model_info_reads_unprefixed_base_model_under_the_deployment_provider(
+    local_model_cost_map: None,
+    litellm_params: Mapping[str, object],
+    provider_row: Mapping[str, object],
+    expected_key: str,
+    expected_max_input_tokens: int,
+    expected_input_cost: float,
+) -> None:
+    from litellm.proxy.proxy_server import get_litellm_model_info, get_model_group_info
+    from litellm.proxy.utils import create_model_info_response
+
+    provider: Final = litellm_params.get("custom_llm_provider") or str(litellm_params["model"]).split("/")[0]
+    _register_base_model_rows(provider_row, f"{provider}/base-model-60121")
+    deployment: Final = {
+        "model_name": "copilot-model",
+        "litellm_params": dict(litellm_params),
+        "model_info": {"id": "copilot-deployment", "base_model": "base-model-60121"},
+    }
+    router: Final = litellm.Router(model_list=[deployment])
+
+    model_info: Final = get_litellm_model_info(model=deployment)
+    group: Final = get_model_group_info(router, ["copilot-model"], None)[0]
+    listing: Final = router.get_model_listing_info("copilot-model")
+    listed: Final = create_model_info_response(model_id="copilot-model", provider="openai", llm_router=router)
+
+    assert listing is not None
+    assert (
+        (model_info["max_input_tokens"], model_info["input_cost_per_token"]),
+        (group.max_input_tokens, group.input_cost_per_token),
+        listing.cost_map_keys,
+        listed["max_input_tokens"],
+    ) == (
+        (expected_max_input_tokens, expected_input_cost),
+        (expected_max_input_tokens, expected_input_cost),
+        (expected_key,),
+        expected_max_input_tokens,
+    )
+
+
+@pytest.mark.parametrize(
+    ("sibling", "expected_keys", "expected_max_input_tokens", "expected_listed_max_input_tokens", "expected_input_prices"),
+    [
+        pytest.param(
+            {"litellm_params": {"model": "openai/base-model-60121"}, "model_info": {"base_model": "base-model-60121"}},
+            ("base-model-60121",),
+            2000,
+            2000,
+            {("github_copilot", 1e-06), ("openai", 3e-06)},
+            id="another provider's deployment keeps the group on the row both providers serve",
+        ),
+        pytest.param(
+            {"litellm_params": {"model": "base-model-60121", "custom_llm_provider": "openai"}, "model_info": {}},
+            ("base-model-60121",),
+            2000,
+            2000,
+            {("github_copilot", 1e-06), ("openai", 3e-06)},
+            id="another provider's deployment without a base_model keeps the group on the bare row",
+        ),
+        pytest.param(
+            {"litellm_params": {"model": "openai/its-own-name", "base_model": "base-model-60121"}, "model_info": {}},
+            ("base-model-60121",),
+            5000,
+            2000,
+            {("github_copilot", 1e-06)},
+            id="a base_model in litellm_params, which only the listing reads, keeps only the listing on the bare row",
+        ),
+        pytest.param(
+            {"litellm_params": {"model": "azure/base-model-60121"}, "model_info": {}},
+            ("github_copilot/base-model-60121", "azure/base-model-60121"),
+            5000,
+            5000,
+            {("github_copilot", 1e-06)},
+            id="a deployment whose provider does not own the bare row leaves the provider row in place",
+        ),
+        pytest.param(
+            {
+                "litellm_params": {"model": "github_copilot/second-deployment"},
+                "model_info": {"base_model": "base-model-60121"},
+            },
+            ("github_copilot/base-model-60121",),
+            5000,
+            5000,
+            {("github_copilot", 1e-06)},
+            id="a second deployment of the same provider reads the provider row",
+        ),
+        pytest.param(
+            {"litellm_params": {"model": "anthropic/another-model-60121"}, "model_info": {}},
+            ("github_copilot/base-model-60121", "anthropic/another-model-60121"),
+            5000,
+            5000,
+            {("github_copilot", 1e-06)},
+            id="another provider's deployment of a different model leaves the provider row in place",
+        ),
+    ],
+)
+def test_group_reads_the_bare_row_only_when_another_provider_serves_the_same_base_model(
+    local_model_cost_map: None,
+    sibling: Mapping[str, Mapping[str, object]],
+    expected_keys: tuple[str, ...],
+    expected_max_input_tokens: int,
+    expected_listed_max_input_tokens: int,
+    expected_input_prices: set[tuple[str, float]],
+) -> None:
+    from litellm.proxy.proxy_server import get_model_group_info
+    from litellm.proxy.utils import create_model_info_response
+
+    _register_base_model_rows({"max_input_tokens": 5000, "input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06})
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "shared-name",
+                "litellm_params": {"model": "github_copilot/base-model-60121"},
+                "model_info": {"id": "copilot-deployment", "base_model": "base-model-60121"},
+            },
+            {
+                "model_name": "shared-name",
+                "litellm_params": dict(sibling["litellm_params"]),
+                "model_info": {"id": "sibling-deployment", **sibling["model_info"]},
+            },
+        ]
+    )
+
+    group: Final = get_model_group_info(router, ["shared-name"], None)[0]
+    listing: Final = router.get_model_listing_info("shared-name")
+    listed: Final = create_model_info_response(model_id="shared-name", provider="openai", llm_router=router)
+
+    assert listing is not None
+    assert (group.max_input_tokens, listing.cost_map_keys, listed["max_input_tokens"]) == (
+        expected_max_input_tokens,
+        expected_keys,
+        expected_listed_max_input_tokens,
+    )
+    assert {
+        (pricing.provider, pricing.costs["input_cost_per_token"]) for pricing in group.deployment_pricing or ()
+    } == expected_input_prices, "each deployment is priced under its own provider's row"
+
+
 def test_live_session_accept_failure_releases_reservations(
     client_no_auth: TestClient,
     monkeypatch: pytest.MonkeyPatch,

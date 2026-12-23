@@ -125,7 +125,7 @@ from litellm.proxy.auth.auth_checks import (
     key_model_aliases_for_auth_check,
     team_model_aliases_for_auth_check,
 )
-from litellm.proxy.auth.auth_utils import deployment_clientside_auth_params
+from litellm.proxy.auth.auth_utils import deployment_clientside_auth_params, get_request_route
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
     _get_bearer_token,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -153,6 +153,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     get_form_data,
     get_request_body,
+    is_assemblyai_upload,
     is_json_content_type,
     parse_json_route_body,
     read_request_body,
@@ -2873,19 +2874,28 @@ async def assemblyai_proxy_route(
         region_name=assembly_region,
     )
 
+    is_upload: Final = is_assemblyai_upload(get_request_route(request), request.headers.get("content-type", ""))
+    upload_content_type: Final = request.headers.get("content-type") if is_upload else None
+
     ## check for streaming
     is_streaming_request = False
     # assemblyai is streaming when 'stream' = True is in the body
     if request.method == "POST":
-        _request_body: Final = require_get(_DECODED_JSON.validate_python(await parse_json_route_body(request)))
-        if _request_body.get("stream"):
-            is_streaming_request = True
+        if is_upload:
+            setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, await request.body())
+        else:
+            _request_body: Final = require_get(_DECODED_JSON.validate_python(await parse_json_route_body(request)))
+            if _request_body.get("stream"):
+                is_streaming_request = True
 
     ## CREATE PASS-THROUGH
     endpoint_func: Final = create_pass_through_route(
         endpoint=endpoint,
         target=str(updated_url),
-        custom_headers={"Authorization": f"{assemblyai_api_key}"},
+        custom_headers={
+            "Authorization": f"{assemblyai_api_key}",
+            **({"Content-Type": upload_content_type} if upload_content_type is not None else {}),
+        },
         is_streaming_request=is_streaming_request,
     )  # dynamically construct pass-through endpoint based on incoming path
     received_value: Final = await endpoint_func(
