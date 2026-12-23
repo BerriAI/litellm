@@ -14,6 +14,7 @@ constructs a ``UserAPIKeyAuth`` from them. The fix has two parts:
 """
 
 from collections.abc import Callable
+from typing import Final
 
 import pytest
 from fastapi import Request
@@ -86,6 +87,7 @@ async def test_returns_auth_for_simple_user_id_mapping(configure_proxy):
         ({"x-team-id": "team-corp"}, {}, None),
         ({"x-team-id": "team-corp"}, {"x-attribution": "bob"}, "jwt-session-bob"),
         ({}, {"x-attribution": "bob"}, None),
+        ({"x-models": "gpt-5"}, {"x-attribution": "bob"}, None),
     ],
 )
 async def test_a_header_login_is_logged_under_the_session_key_of_its_rows_user(
@@ -94,10 +96,10 @@ async def test_a_header_login_is_logged_under_the_session_key_of_its_rows_user(
     attribution_headers: dict[str, str],
     logged_key: str | None,
 ) -> None:
-    configure_proxy(mappings={"user_id": "x-user-id", "team_id": "x-team-id"})
-    signed_in = await handle_oauth2_proxy_request(_request_with_headers(identity_headers))
+    configure_proxy(mappings={"user_id": "x-user-id", "team_id": "x-team-id", "models": "x-models"})
+    signed_in: Final = await handle_oauth2_proxy_request(_request_with_headers(identity_headers))
 
-    caller = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+    caller: Final = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
         {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]},
         signed_in,
         attribution_headers,
