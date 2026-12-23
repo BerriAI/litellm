@@ -2102,25 +2102,43 @@ async fn an_order_chain_ending_on_an_empty_tier_raises_by_whether_a_deployment_w
 /// A routing filter leaves order 2 of `primary` nothing to try, and none of it is cooling down.
 /// The deployment's 401 stays the error only when the chain ends on that order tier.
 #[rstest]
-#[case::ending_on_the_order_tier_keeps_the_deployment_failure(json!({"num_retries": 0}), Some(401))]
+#[case::ending_on_the_order_tier_keeps_the_deployment_failure(&[], json!({"num_retries": 0}), Some(401))]
 #[case::ending_on_a_fallback_group_keeps_its_empty_answer(
+    &[],
     json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
     None
 )]
+#[case::ending_on_a_fallback_groups_own_order_tier_keeps_its_empty_answer(
+    &[
+        json!({"model_name": "spare", "litellm_params": {"model": "anthropic/s1", "order": 1}, "model_info": {"id": "s1"}}),
+        json!({"model_name": "spare", "litellm_params": {"model": "anthropic/s2", "order": 2}, "model_info": {"id": "s2"}}),
+    ],
+    json!({"num_retries": 0, "fallbacks": [{"primary": ["spare"]}]}),
+    None
+)]
 #[case::a_fallback_group_the_walk_skips_leaves_the_order_tier_last(
+    &[],
     json!({"num_retries": 0, "fallbacks": [{"primary": ["primary"]}]}),
     Some(401)
 )]
 #[tokio::test]
 async fn an_order_chain_past_a_filtered_out_tier_raises_by_where_it_ends(
+    #[case] more_deployments: &[serde_json::Value],
     #[case] dynamic: serde_json::Value,
     #[case] kept_status: Option<u16>,
 ) {
     let host = Arc::new(ScriptedHost {
-        untagged_ids: &["p2", "b1"],
+        untagged_ids: &["p2", "b1", "s1", "s2"],
         ..ScriptedHost::failing("primary", vec![failure(FailureKind::Authentication, 401)])
     });
-    let router = router(tiers(true), dynamic, host.clone());
+    let mut config = tiers(true);
+    config.model_list.extend(
+        more_deployments
+            .iter()
+            .cloned()
+            .map(|d| serde_json::from_value(d).unwrap()),
+    );
+    let router = router(config, dynamic, host.clone());
 
     let refused = router
         .call(

@@ -106,7 +106,8 @@ struct FallbackChain {
     reached_a_deployment: bool,
     /// A guardrail blocked a retry: the block is the caller's answer, whichever hop it came on.
     guardrail_blocked_a_retry: bool,
-    /// The order tier the chain's latest hop serves, unset when that hop is a fallback group.
+    /// The order tier the chain's latest hop serves, of whichever group walked it, unset when
+    /// that hop is a fallback group.
     last_hop_tier: Option<(String, i64)>,
 }
 
@@ -652,7 +653,7 @@ impl<H: RouterHost> Call<'_, H> {
         // window or content policy error stays the one the caller sees, and so does a refusal with
         // its own status that the host raised while picking (a routing filter's, with its headers)
         // when no tier of the chain reached a deployment and the last one had none to try. A
-        // deployment's own answer stays too when the chain ends on an order tier that had none to try
+        // deployment's own answer stays too when the chain ends on a tier of this order walk that had none to try
         // and none of its deployments is cooling down, since no wait makes that tier serve the
         // request.
         let refused_before_any_attempt = raised_while_picking
@@ -660,12 +661,19 @@ impl<H: RouterHost> Call<'_, H> {
             && matches!(&error, Error::Attempt { failure, .. } if failure.status.is_some());
         let last_tier_was_empty =
             matches!(last_hop_error, Some(Error::NoHealthyDeployments { .. }));
+        let order_group = level
+            .target
+            .routed
+            .as_deref()
+            .unwrap_or(&level.target.group);
         let keeps_original = (last_tier_was_empty
             && (refused_before_any_attempt
                 || (failed_on_a_deployment
                     && match &level.chain.last_hop_tier {
-                        Some(tier) => !self.is_cooling_down(&level, tier).await,
-                        None => false,
+                        Some(tier) if tier.0 == order_group => {
+                            !self.is_cooling_down(&level, tier).await
+                        }
+                        _ => false,
                     })))
             || retried_failure(&error).is_some_and(|failure| {
                 failure.is_a("ContextWindowExceededError")
