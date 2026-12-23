@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, create_autospec
 import httpx
 import pytest
 import yaml
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import JsonValue, ValidationError
 from pytest_mock import MockerFixture
 
@@ -60,6 +60,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
 MOCK_ADMIN_USER = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+_REQUEST: Final = Request(scope={"type": "http"})
 from litellm.proxy.guardrails.guardrail_registry import (
     InMemoryGuardrailHandler,
     encrypt_guardrail_litellm_params,
@@ -456,7 +457,7 @@ async def test_get_guardrail_info_404s_stale_db_backed_entry(mocker, mock_prisma
     mock_in_memory_handler.get_source.return_value = "db"
 
     with pytest.raises(HTTPException) as exc_info:
-        await get_guardrail_info("stale-db-id")
+        await get_guardrail_info("stale-db-id", request=_REQUEST)
 
     assert exc_info.value.status_code == 404
     assert "not found" in str(exc_info.value.detail)
@@ -661,7 +662,7 @@ async def test_get_guardrail_info_from_db(mocker, mock_prisma_client):
     """Test getting guardrail info from DB"""
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 
-    response: Final = await get_guardrail_info("test-db-guardrail")
+    response: Final = await get_guardrail_info("test-db-guardrail", request=_REQUEST)
 
     assert response.guardrail_id == "test-db-guardrail"
     assert response.guardrail_name == "Test DB Guardrail"
@@ -682,7 +683,7 @@ async def test_get_guardrail_info_tolerates_invalid_stored_stream_scope(mocker, 
         }
     )
 
-    response = await get_guardrail_info("test-db-guardrail")
+    response = await get_guardrail_info("test-db-guardrail", request=_REQUEST)
 
     assert response.litellm_params.stream_scope is None
 
@@ -699,7 +700,7 @@ async def test_get_guardrail_info_normalizes_invalid_scope_from_db(
         mock_in_memory_handler,
     )
 
-    response: Final = await get_guardrail_info("invalid-scope-db-guardrail")
+    response: Final = await get_guardrail_info("invalid-scope-db-guardrail", request=_REQUEST)
 
     assert response.guardrail_id == "invalid-scope-db-guardrail"
     assert response.litellm_params is not None
@@ -720,7 +721,7 @@ async def test_get_guardrail_info_from_config(mocker, mock_prisma_client, mock_i
     # Mock DB to return None
     mock_prisma_client.db.litellm_guardrailstable.find_unique = AsyncMock(return_value=None)
 
-    response = await get_guardrail_info("test-config-guardrail")
+    response = await get_guardrail_info("test-config-guardrail", request=_REQUEST)
 
     assert response.guardrail_id == "test-config-guardrail"
     assert response.guardrail_name == "Test Config Guardrail"
@@ -742,7 +743,7 @@ async def test_get_guardrail_info_not_found(mocker, mock_prisma_client, mock_in_
     mock_in_memory_handler.get_guardrail_by_id.return_value = None
 
     with pytest.raises(HTTPException) as exc_info:
-        await get_guardrail_info("non-existent-guardrail")
+        await get_guardrail_info("non-existent-guardrail", request=_REQUEST)
 
     assert exc_info.value.status_code == 404
     assert "not found" in str(exc_info.value.detail)
@@ -801,7 +802,7 @@ async def test_get_guardrail_info_without_prisma_returns_config_guardrail(mocker
         mock_in_memory_handler,
     )
 
-    response = await get_guardrail_info("test-config-guardrail")
+    response = await get_guardrail_info("test-config-guardrail", request=_REQUEST)
 
     assert response.guardrail_id == "test-config-guardrail"
     assert response.guardrail_name == "Test Config Guardrail"
@@ -818,7 +819,7 @@ async def test_get_guardrail_info_without_prisma_404s_unknown_id(mocker, mock_in
     mock_in_memory_handler.get_guardrail_by_id.return_value = None
 
     with pytest.raises(HTTPException) as exc_info:
-        await get_guardrail_info("non-existent-guardrail")
+        await get_guardrail_info("non-existent-guardrail", request=_REQUEST)
 
     assert exc_info.value.status_code == 404
 
@@ -2995,7 +2996,7 @@ async def test_get_guardrail_info_endpoint_config_guardrail(mocker):
     )
 
     # Call endpoint and expect GuardrailInfoResponse
-    result = await get_guardrail_info(guardrail_id="test-config-guardrail")
+    result = await get_guardrail_info(guardrail_id="test-config-guardrail", request=_REQUEST)
 
     # Verify the response is of the correct type
     assert isinstance(result, GuardrailInfoResponse)
@@ -3029,7 +3030,7 @@ async def test_get_guardrail_info_endpoint_db_guardrail(mocker):
     )
 
     # Call endpoint and expect GuardrailInfoResponse
-    result = await get_guardrail_info(guardrail_id="test-db-guardrail")
+    result = await get_guardrail_info(guardrail_id="test-db-guardrail", request=_REQUEST)
 
     # Verify the response is of the correct type
     assert isinstance(result, GuardrailInfoResponse)
@@ -4386,9 +4387,7 @@ async def test_guardrail_success_delivers_sync_callback_once_with_overlapping_wo
 
 
 _GUARDRAIL_RECORDS: Final = "standard_logging_guardrail_information"
-_PNG_BASE64: Final = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-)
+_PNG_BASE64: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 _PNG: Final = f"data:image/png;base64,{_PNG_BASE64}"
 _BEDROCK_TEXT_ALLOWED: Final = {"action": "NONE", "outputs": [], "assessments": []}
 _BEDROCK_IMAGE_ALLOWED: Final = {**_BEDROCK_TEXT_ALLOWED, "guardrailCoverage": {"images": {"guarded": 1, "total": 1}}}
@@ -4647,11 +4646,16 @@ async def test_apply_guardrail_never_logs_a_verdict_the_caller_supplied(mocker: 
             MappingProxyType({}),
             id="callback-sets-message-logging-false",
         ),
-        pytest.param(_CapturingLogger, MappingProxyType({"litellm-enable-message-redaction": "true"}), id="request-header"),
+        pytest.param(
+            _CapturingLogger, MappingProxyType({"litellm-enable-message-redaction": "true"}), id="request-header"
+        ),
     ],
 )
 async def test_apply_guardrail_keeps_the_prompt_out_of_the_verdict_a_redacting_callback_receives(
-    mocker: MockerFixture, bedrock_action: str, capture_logger: Callable[[], _CapturingLogger], headers: Mapping[str, str]
+    mocker: MockerFixture,
+    bedrock_action: str,
+    capture_logger: Callable[[], _CapturingLogger],
+    headers: Mapping[str, str],
 ) -> None:
     answer: Final = {
         "action": "GUARDRAIL_INTERVENED",
@@ -4676,7 +4680,9 @@ async def test_apply_guardrail_keeps_the_prompt_out_of_the_verdict_a_redacting_c
     )
 
     assert [name for name, _ in _logged_verdicts(call)] == ["bedrock-guard"]
-    redacted_fields: Final = str({field: call.logged[field] for field in ("messages", "response", "guardrail_information")})
+    redacted_fields: Final = str(
+        {field: call.logged[field] for field in ("messages", "response", "guardrail_information")}
+    )
     assert "please bill my card" not in redacted_fields
     assert "4111111111111111" not in redacted_fields
 
@@ -4691,7 +4697,9 @@ async def test_one_callback_opting_out_of_message_logging_leaves_the_guardrail_d
         "assessments": [
             {
                 "sensitiveInformationPolicy": {
-                    "piiEntities": [{"type": "CREDIT_DEBIT_CARD_NUMBER", "match": "4111111111111111", "action": "ANONYMIZED"}]
+                    "piiEntities": [
+                        {"type": "CREDIT_DEBIT_CARD_NUMBER", "match": "4111111111111111", "action": "ANONYMIZED"}
+                    ]
                 }
             }
         ],
@@ -4859,7 +4867,9 @@ async def _sync(mocker: MockerFixture, handler: InMemoryGuardrailHandler) -> Non
 
 async def _admin_create(mocker: MockerFixture, handler: InMemoryGuardrailHandler) -> None:
     registry: Final = mocker.Mock(
-        add_guardrail_to_db=AsyncMock(side_effect=lambda guardrail, prisma_client, activated_mounted_class: {**guardrail, "guardrail_id": "g-1"})
+        add_guardrail_to_db=AsyncMock(
+            side_effect=lambda guardrail, prisma_client, activated_mounted_class: {**guardrail, "guardrail_id": "g-1"}
+        )
     )
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mocker.Mock())  # test-quality-ok: reused pattern
     mocker.patch(  # test-quality-ok: reused pattern
