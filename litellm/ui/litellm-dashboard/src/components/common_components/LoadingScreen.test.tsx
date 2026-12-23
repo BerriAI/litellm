@@ -5,7 +5,9 @@ import LoadingScreen from "./LoadingScreen";
 describe("LoadingScreen", () => {
   it("should show the LiteLLM logo next to the loading text", () => {
     render(<LoadingScreen />);
-    expect(screen.getByRole("img", { name: "LiteLLM" })).toBeVisible();
+    const logos = screen.getAllByRole("img", { name: "LiteLLM" });
+    expect(logos).toHaveLength(2);
+    expect(logos[0]).toBeVisible();
     expect(screen.queryByText(/🚅/)).not.toBeInTheDocument();
     expect(screen.getByText("Loading...")).toBeInTheDocument();
   });

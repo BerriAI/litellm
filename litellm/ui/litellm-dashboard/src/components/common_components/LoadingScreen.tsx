@@ -20,8 +20,7 @@ export default function LoadingScreen() {
         />
         <Image
           src={uiHref("assets/logos/litellm_logo_dark.png")}
-          alt=""
-          aria-hidden
+          alt={productNames.liteLLM}
           className="hidden dark:block"
           {...LOGO_SIZE}
         />
