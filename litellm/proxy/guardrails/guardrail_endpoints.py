@@ -200,7 +200,7 @@ def _reject_encrypted_litellm_params(litellm_params: object) -> None:
 _AUDIT_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _AUDITED_GUARDRAIL_FIELDS: Final = ("guardrail_id", "guardrail_name", "guardrail_info", "status", "team_id")
 _AUDITED_LITELLM_PARAMS: Final = ("guardrail", "mode", "default_on")
-_SIGNER_NEUTRAL_PATCH_PARAMS: Final = frozenset({"default_on"})
+_SIGNER_SWITCH_PARAMS: Final = frozenset({"default_on"})
 _NEW_GUARDRAIL_STATUS: Final = "active"
 
 
@@ -637,7 +637,9 @@ def _signer_options_error(guardrail: Guardrail) -> str | None:
 def _reject_invalid_signer_update(
     guardrail: Guardrail, caller: UserAPIKeyAuth, *, changed_params: Iterable[str] | None = None
 ) -> None:
-    if changed_params is not None and not set(changed_params) - _SIGNER_NEUTRAL_PATCH_PARAMS:
+    changed: Final = None if changed_params is None else frozenset(changed_params)
+    switches_off: Final = changed == _SIGNER_SWITCH_PARAMS and not guardrail["litellm_params"].default_on
+    if changed is not None and (not changed or switches_off):
         return
     options_error: Final = _signer_options_error(guardrail)
     if options_error is not None:
@@ -1799,7 +1801,13 @@ async def patch_guardrail(
             guardrail_info=guardrail_info,
             team_id=_as_str_object_mapping(existing_guardrail).get("team_id"),
         )
-        _reject_invalid_signer_update(guardrail, user_api_key_dict, changed_params=requested_litellm_params.keys())
+        _reject_invalid_signer_update(
+            guardrail,
+            user_api_key_dict,
+            changed_params=(
+                key for key, value in requested_litellm_params.items() if value != existing_litellm_params.get(key)
+            ),
+        )
         result: Final = _as_str_object_mapping(
             await _save_admin_guardrail(
                 guardrail_id=guardrail_id,

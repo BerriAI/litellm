@@ -1083,7 +1083,11 @@ class MCPJWTSigner(CustomGuardrail):
         )
 
     def _mcp_audiences(self) -> frozenset[str]:
-        return _non_empty_strs(self.audience) | _non_empty_strs(self.channel_token_audience)
+        return (
+            _non_empty_strs(self.audience)
+            | _non_empty_strs(self.channel_token_audience)
+            | _non_empty_strs(self.set_claims.get("aud"))
+        )
 
     def _gateway_mcp_audiences(self) -> frozenset[str]:
         return frozenset[str]().union(*(signer._mcp_audiences() for signer in (self, *get_active_mcp_jwt_signers())))

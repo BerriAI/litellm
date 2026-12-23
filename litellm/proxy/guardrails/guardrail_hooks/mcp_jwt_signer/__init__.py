@@ -1,9 +1,10 @@
 """MCP JWT Signer guardrail for zero trust MCP and A2A authentication."""
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final, TypeVar
+from typing import TYPE_CHECKING, Annotated, Final, TypeVar
 
-from pydantic import FiniteFloat, TypeAdapter, ValidationError
+from pydantic import BeforeValidator, FiniteFloat, TypeAdapter, ValidationError
+from pydantic_core import PydanticCustomError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.guardrails.guardrail_initializers import configured_event_hooks
@@ -22,10 +23,17 @@ from .mcp_jwt_signer import (
 if TYPE_CHECKING:
     from litellm.types.guardrails import Guardrail, LitellmParams
 
+
+def _not_a_bool(value: object) -> object:
+    if isinstance(value, bool):
+        raise PydanticCustomError("bool_is_not_a_number", "a boolean is not a number")
+    return value
+
+
 _SUPPORTED_MODES: Final = frozenset({GuardrailEventHooks.pre_mcp_call.value})
 _STR_ADAPTER: Final = TypeAdapter(str)
-_INT_ADAPTER: Final = TypeAdapter(int)
-_SECONDS_ADAPTER: Final[TypeAdapter[float]] = TypeAdapter(FiniteFloat)
+_INT_ADAPTER: Final[TypeAdapter[int]] = TypeAdapter(Annotated[int, BeforeValidator(_not_a_bool)])
+_SECONDS_ADAPTER: Final[TypeAdapter[float]] = TypeAdapter(Annotated[FiniteFloat, BeforeValidator(_not_a_bool)])
 _BOOL_ADAPTER: Final = TypeAdapter(bool)
 _STR_OR_STR_LIST_ADAPTER: Final[TypeAdapter[str | tuple[str, ...]]] = TypeAdapter(str | tuple[str, ...])
 _CLAIM_MAP_ADAPTER: Final = TypeAdapter(Mapping[str, object])

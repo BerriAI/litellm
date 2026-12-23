@@ -1672,6 +1672,7 @@ def _make_a2a_signer(
     allowed_scopes: list[str] | None = None,  # mutable-ok: forwarded to MCPJWTSigner.__init__
     audience: str | tuple[str, ...] | None = None,
     channel_token_audience: str | None = None,
+    set_claims: Mapping[str, object] | None = None,
     guardrail_name: str = "a2a-jwt-signer",
 ) -> "_signer_mod.MCPJWTSigner":
     signer: Final = _signer_mod.MCPJWTSigner(
@@ -1690,6 +1691,7 @@ def _make_a2a_signer(
         optional_claims=optional_claims,
         max_act_chain_depth=max_act_chain_depth,
         allowed_scopes=allowed_scopes,
+        set_claims=set_claims,
     )
     litellm.logging_callback_manager.add_litellm_callback(signer)
     return signer
@@ -2687,6 +2689,24 @@ def _unusable_signing_key(key: str, missing_dir: pathlib.Path) -> str:
 _UNUSABLE_SIGNING_KEYS: Final = pytest.mark.parametrize("key", ["ec", "encrypted_rsa", "missing_file"])
 
 
+@pytest.mark.usefixtures("_clean_signer_state")
+@_UNUSABLE_SIGNING_KEYS
+def test_config_signer_with_an_unusable_signing_key_stops_startup_when_invalid_guardrails_must_fail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, key: str
+) -> None:
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+    from litellm.proxy.guardrails.init_guardrails import GuardrailInitializationError, init_guardrails_v2
+
+    monkeypatch.setenv("MCP_JWT_SIGNING_KEY", _unusable_signing_key(key, tmp_path))
+    with (
+        patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler()),
+        pytest.raises(GuardrailInitializationError, match="MCP_JWT_SIGNING_KEY"),
+    ):
+        init_guardrails_v2([_stored_signer_row()], fail_on_invalid_guardrail=True)
+
+    assert _signer_mod.get_active_mcp_jwt_signers() == ()
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_clean_signer_state")
 @_UNUSABLE_SIGNING_KEYS
@@ -2743,11 +2763,25 @@ async def test_admin_create_of_a_signer_with_an_unusable_signing_key_is_rejected
     assert _signer_mod.get_active_mcp_jwt_signers() == ()
 
 
+async def _stored_bad_row_patch(option: str, value: object, *, resends_stored: bool, **changes: object) -> None:
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_endpoints import patch_guardrail
+    from litellm.types.guardrails import PatchGuardrailRequest
+
+    resent: Final = {"guardrail": "mcp_jwt_signer", "mode": "pre_mcp_call", option: value} if resends_stored else {}
+    await patch_guardrail(
+        "jwt-signer-id",
+        PatchGuardrailRequest(litellm_params={**resent, **changes}),
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_clean_signer_state")
 @_INVALID_STORED_OPTIONS
+@pytest.mark.parametrize("resends_stored", [False, True])
 async def test_admin_can_switch_off_default_on_for_a_stored_signer_with_an_invalid_option(
-    option: str, value: object
+    option: str, value: object, resends_stored: bool
 ) -> None:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
@@ -2764,12 +2798,40 @@ async def test_admin_can_switch_off_default_on_for_a_stored_signer_with_an_inval
         patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry),
         patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", handler),
     ):
-        await _admin_write("patch", stored, "default_on", False)
+        await _stored_bad_row_patch(option, value, resends_stored=resends_stored, default_on=False)
 
     assert registry.update_guardrail_in_db.await_args.kwargs["guardrail"]["litellm_params"].default_on is False
     assert "Authorization" not in await _signer_mod.inject_mcp_jwt_headers_for_upstream(
         UserAPIKeyAuth(api_key="hashed-key", user_id="alice"), for_list_tools=True
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@_INVALID_STORED_OPTIONS
+@pytest.mark.parametrize("resends_stored", [False, True])
+@pytest.mark.parametrize(
+    "changes", [{"default_on": False, "ttl_seconds": 120}, {"default_on": True}], ids=["another_option", "switch_on"]
+)
+async def test_admin_patch_that_does_not_only_switch_off_a_stored_signer_with_an_invalid_option_is_rejected(
+    option: str, value: object, resends_stored: bool, changes: Mapping[str, object]
+) -> None:
+    from fastapi import HTTPException
+
+    registry: Final = MagicMock(
+        get_guardrail_by_id_from_db=AsyncMock(return_value=_stored_signer_row(default_on=False, **{option: value})),
+        update_guardrail_in_db=AsyncMock(),
+    )
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", registry),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await _stored_bad_row_patch(option, value, resends_stored=resends_stored, **changes)
+
+    assert exc.value.status_code == 422
+    assert option in str(exc.value.detail)
+    assert registry.update_guardrail_in_db.await_count == 0
 
 
 @pytest.mark.parametrize("option", ["a2a_target_header", "end_user_token_header"])
@@ -2855,8 +2917,11 @@ def test_initialize_guardrail_keeps_list_valued_audience_and_issuer(monkeypatch:
         ("audience", 5),
         ("audience", []),
         ("ttl_seconds", float("inf")),
+        ("ttl_seconds", True),
         ("channel_token_ttl", "soon"),
+        ("channel_token_ttl", False),
         ("max_act_chain_depth", [3]),
+        ("max_act_chain_depth", True),
         ("debug_headers", "sometimes"),
         ("add_claims", '{"tenant": "acme"}'),
         ("set_claims", ["tenant"]),
@@ -3218,7 +3283,7 @@ async def test_gateway_chained_a2a_token_rejects_an_mcp_audience_of_any_active_s
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_clean_signer_state")
-@pytest.mark.parametrize("mcp_audience", ["mcp-team-sup", "channel-team-sup", "mcp-team-tools"])
+@pytest.mark.parametrize("mcp_audience", ["mcp-team-sup", "channel-team-sup", "mcp-team-tools", "set-team-tools"])
 async def test_sign_a2a_request_refuses_any_active_signers_mcp_audience(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, mcp_audience: str
 ) -> None:
@@ -3230,7 +3295,9 @@ async def test_sign_a2a_request_refuses_any_active_signers_mcp_audience(
     signer: Final = _make_a2a_signer(
         monkeypatch, guardrail_name="a2a-team-sup", audience="mcp-team-sup", channel_token_audience="channel-team-sup"
     )
-    _make_a2a_signer(monkeypatch, guardrail_name="a2a-team-tools", audience="mcp-team-tools")
+    _make_a2a_signer(
+        monkeypatch, guardrail_name="a2a-team-tools", audience="mcp-team-tools", set_claims={"aud": "set-team-tools"}
+    )
 
     async def sign_for(audience: str) -> "_signer_mod.A2ASignedResult":
         return await signer.sign_a2a_request(
