@@ -223,6 +223,45 @@ class _ThinkingBlockFragment(TypedDict, total=False):
     data: str | None
     thinking: str | None
     signature: str | None
+    text_offset: ReadOnly[int]
+
+
+def _closes_a_thinking_block(fragment: "_ThinkingBlockFragment") -> bool:
+    return bool(fragment.get("data") if fragment.get("type") == "redacted_thinking" else fragment.get("signature"))
+
+
+def _with_text_offsets(
+    thinking_blocks: Sequence[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]],
+    chunks: Sequence["_ThinkingChunk"],
+) -> Iterator[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]]:
+    """
+    A provider marks a thinking block written after text with the length of
+    that text as ``text_offset``, on the block's first fragment. The combined
+    block keeps it, so the turn can go back in the order it was written.
+    """
+    fragments: Final = tuple(chain.from_iterable(map(_thinking_fragments, chunks)))
+    ends: Final = tuple(index + 1 for index, fragment in enumerate(fragments) if _closes_a_thinking_block(fragment))
+    if len(ends) != len(thinking_blocks):
+        yield from thinking_blocks
+        return
+    for block, start, end in zip(thinking_blocks, (0, *ends), ends):
+        offset = next((f["text_offset"] for f in fragments[start:end] if "text_offset" in f), None)
+        if offset is None:
+            yield block
+        elif block["type"] == "thinking":
+            yield {**block, "text_offset": offset}
+        else:
+            yield {**block, "text_offset": offset}
+
+
+def _thinking_fragments(chunk: "_ThinkingChunk") -> tuple["_ThinkingBlockFragment", ...]:
+    return tuple(
+        chain.from_iterable(
+            thinking
+            for choice in chunk["choices"]
+            if isinstance(thinking := choice.get("delta", {}).get("thinking_blocks"), list)
+        )
+    )
 
 
 class _ThinkingDelta(TypedDict, total=False):
@@ -1001,7 +1040,7 @@ class ChunkProcessor:
         _flush_thinking_block()
 
         if len(thinking_blocks) > 0:
-            return thinking_blocks
+            return list(_with_text_offsets(thinking_blocks, chunks))
         return None
 
     def get_combined_reasoning_content(self, chunks: Sequence["_ContentChunk"]) -> ChatCompletionAssistantContentValue:

@@ -26,6 +26,7 @@ from collections.abc import (
     Collection,
     Container,
     Coroutine,
+    Generator,
     Iterable,
     Mapping,
     MutableMapping,
@@ -362,7 +363,7 @@ def generate_feedback_box():
 
 import contextlib
 from collections import defaultdict
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from functools import lru_cache, partial
 
 import litellm
@@ -1082,6 +1083,7 @@ from litellm.proxy.pass_through_endpoints.openai_passthrough_endpoints import (
     router as openai_passthrough_router,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+    PassThroughRouteFailure,
     initialize_pass_through_endpoints,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
@@ -1191,6 +1193,7 @@ from litellm.router import (
     model_info_is_active_for_environment,
 )
 from litellm.router_api import ChangeSet, RoutingContext, deployment_id, router_init_args
+from litellm.router_rust.surface.settings import read_settings_update
 from litellm.router_strategy.tag_based_routing import (
     get_deployments_for_tag,
     get_tag_metadata_variable_name_from_kwargs,
@@ -6242,6 +6245,30 @@ def _general_settings_row_is_readable(row: _ConfigParamValueRow | None) -> bool:
     return row is None or row.param_value is None or isinstance(row.param_value, Mapping)
 
 
+def _log_db_setting_failure(setting: str, error: Exception) -> None:
+    verbose_proxy_logger.error(
+        "Could not apply %s from the DB, the other settings still apply and this one is retried on the next sync: "
+        "%s: %s",
+        setting,
+        type(error).__name__,
+        error,
+        exc_info=error if verbose_proxy_logger.isEnabledFor(logging.DEBUG) else None,
+    )
+
+
+def _log_pass_through_route_failures(failures: Sequence[PassThroughRouteFailure]) -> None:
+    for failure in failures:
+        _log_db_setting_failure(f"pass_through_endpoints route {failure.path}", failure.error)
+
+
+@contextmanager
+def _applying_db_setting(setting: str) -> Generator[None]:
+    try:
+        yield
+    except Exception as error:
+        _log_db_setting_failure(setting, error)
+
+
 # The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
 # test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 def _db_managed_general_settings_keys() -> frozenset[str]:
@@ -8010,10 +8037,12 @@ class ProxyConfig:
             ## pass through endpoints
             if general_settings.get("pass_through_endpoints", None) is not None:
                 config_passthrough_endpoints = general_settings["pass_through_endpoints"]
-                await initialize_pass_through_endpoints(
+                config_route_failures: Final = await initialize_pass_through_endpoints(
                     pass_through_endpoints=general_settings["pass_through_endpoints"],
                     config_file_path=config_file_path,
                 )
+                if config_route_failures:
+                    raise config_route_failures[0].error
 
             ## ADMIN UI ACCESS ##
             ui_access_mode = general_settings.get("ui_access_mode", "all")  # can be either ["admin_only" or "all"]
@@ -8725,8 +8754,8 @@ class ProxyConfig:
         if config_data is not None:
             self._add_callbacks_from_db_config(config_data)
 
-        # router settings
-        await self._add_router_settings_from_db_config(llm_router=llm_router, prisma_client=prisma_client)
+        with _applying_db_setting("router_settings"):
+            await self._add_router_settings_from_db_config(llm_router=llm_router, prisma_client=prisma_client)
 
         return still_desired_ids
 
@@ -8990,6 +9019,20 @@ class ProxyConfig:
             )
 
     @staticmethod
+    def _apply_router_setting_values(llm_router: Router, settings: Mapping[str, object]) -> None:
+        routing_strategy: Final = llm_router.settings().routing_strategy
+        failures: Final = MappingProxyType(
+            {
+                key: failure
+                for key, value in settings.items()
+                if (failure := read_settings_update({key: value}, routing_strategy).failure) is not None
+            }
+        )
+        for key, failure in failures.items():
+            _log_db_setting_failure(f"router_settings {key}", failure)
+        llm_router.apply(ChangeSet(settings={key: value for key, value in settings.items() if key not in failures}))
+
+    @staticmethod
     def _apply_router_settings(
         llm_router: Router,
         router_settings: Mapping[str, object],
@@ -8997,13 +9040,11 @@ class ProxyConfig:
         content_policy_owned_by_config: bool,
         content_policy_rules_changed: bool,
     ) -> None:
-        llm_router.apply(
-            ChangeSet(
-                settings={
-                    k: v for k, v in router_settings.items() if k not in ("routing_groups", "content_policy_fallbacks")
-                }
+        with _applying_db_setting("router_settings"):
+            ProxyConfig._apply_router_setting_values(
+                llm_router,
+                {k: v for k, v in router_settings.items() if k not in ("routing_groups", "content_policy_fallbacks")},
             )
-        )
         if "content_policy_fallbacks" in router_settings and not content_policy_owned_by_config:
             apply_content_policy_fallbacks(
                 llm_router, router_settings["content_policy_fallbacks"], log_skipped_rules=content_policy_rules_changed
@@ -9059,17 +9100,28 @@ class ProxyConfig:
         previous_cleanup_schedule: tuple[object, ...],
     ) -> None:
         effects: Final = (
-            self._apply_request_tag_mappings_setting,
-            self._apply_alerting_settings,
-            self._apply_pass_through_settings,
-            self._apply_boolean_settings,
-            partial(self._apply_cache_size_setting, cache_size_was_db=cache_size_was_db),
-            self._apply_store_model_in_db_setting,
-            partial(self._apply_retention_settings, previous_cleanup_schedule=previous_cleanup_schedule),
-            self._apply_ssrf_settings,
+            ("request_tag_mappings", self._apply_request_tag_mappings_setting),
+            ("alerting", self._apply_alerting_setting),
+            ("alerting_args", self._apply_alerting_args_setting),
+            ("alert_types", self._apply_alert_types_setting),
+            ("alert_to_webhook_url", self._apply_alert_to_webhook_url_setting),
+            ("plugins", self._apply_plugins_setting),
+            ("pass_through_endpoints", self._apply_pass_through_settings),
+            ("boolean flags", self._apply_boolean_settings),
+            (
+                "user_api_key_cache_max_size",
+                partial(self._apply_cache_size_setting, cache_size_was_db=cache_size_was_db),
+            ),
+            ("store_model_in_db", self._apply_store_model_in_db_setting),
+            (
+                "spend log retention",
+                partial(self._apply_retention_settings, previous_cleanup_schedule=previous_cleanup_schedule),
+            ),
+            ("URL validation", self._apply_ssrf_settings),
         )
-        for effect in effects:
-            await effect(db_values)
+        for setting, effect in effects:
+            with _applying_db_setting(f"general_settings {setting}"):
+                await effect(db_values)
 
     async def _apply_request_tag_mappings_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         if "request_tag_mappings" not in db_values:
@@ -9084,26 +9136,29 @@ class ProxyConfig:
                 error,
             )
 
-    async def _apply_alerting_settings(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
+    async def _apply_alerting_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         alerting: Final = self.settings.get("alerting")
         if "alerting" in db_values and isinstance(alerting, list):
             proxy_logging_obj.update_values(alerting=alerting)
 
-        alerting_args: Final = self.settings.get("alerting_args")
+    async def _apply_alerting_args_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         if "alerting_args" in db_values and self.settings.source("alerting_args") == "db":
-            proxy_logging_obj.slack_alerting_instance.update_values(alerting_args=alerting_args)
+            proxy_logging_obj.slack_alerting_instance.update_values(alerting_args=self.settings.get("alerting_args"))
 
+    async def _apply_alert_types_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
+        if "alert_types" not in db_values or self.settings.source("alert_types") != "db":
+            return
         alert_types: Final = self.settings.get("alert_types")
-        if "alert_types" in db_values and self.settings.source("alert_types") == "db":
-            proxy_logging_obj.alert_types = alert_types
-            proxy_logging_obj.slack_alerting_instance.update_values(alert_types=alert_types, llm_router=llm_router)
+        proxy_logging_obj.alert_types = alert_types
+        proxy_logging_obj.slack_alerting_instance.update_values(alert_types=alert_types, llm_router=llm_router)
 
-        webhook_url: Final = self.settings.get("alert_to_webhook_url")
+    async def _apply_alert_to_webhook_url_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         if "alert_to_webhook_url" in db_values and self.settings.source("alert_to_webhook_url") == "db":
             proxy_logging_obj.slack_alerting_instance.update_values(
-                alert_to_webhook_url=webhook_url, llm_router=llm_router
+                alert_to_webhook_url=self.settings.get("alert_to_webhook_url"), llm_router=llm_router
             )
 
+    async def _apply_plugins_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         if "plugins" in db_values and self.settings.source("plugins") == "db":
             register_plugins_from_config(self.settings)
 
@@ -9122,7 +9177,11 @@ class ProxyConfig:
 
     async def serve_pass_through_endpoints(self, db_endpoints: Sequence[SettingsJsonValue]) -> None:
         self._publish_pass_through_endpoints(db_endpoints)
-        await initialize_pass_through_endpoints(pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints))
+        _log_pass_through_route_failures(
+            await initialize_pass_through_endpoints(
+                pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints)
+            )
+        )
 
     _serve_pass_through_endpoints = serve_pass_through_endpoints
 
@@ -9203,14 +9262,8 @@ class ProxyConfig:
         )
         if not (baseline != schedule or retry_due or (has_job and not wants_job)):
             return
-        try:
-            await self._reschedule_spend_log_cleanup_job()
-        except Exception as exc:
-            self._cleanup_reschedule_failed = True
-            verbose_proxy_logger.exception(
-                "Spend log cleanup could not be rescheduled, will retry on next sync: %s", exc
-            )
-            return
+        self._cleanup_reschedule_failed = True
+        await self._reschedule_spend_log_cleanup_job()
         self._cleanup_reschedule_failed = False
         self._last_cleanup_schedule_attempt = schedule
 
@@ -9446,7 +9499,8 @@ class ProxyConfig:
 
     def _apply_litellm_settings_db_values(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         self.litellm_settings.apply_db_row("litellm_settings", db_values)
-        _apply_background_response_settings(self.litellm_settings.get("responses", {}))
+        with _applying_db_setting("litellm_settings responses"):
+            _apply_background_response_settings(self.litellm_settings.get("responses", {}))
         for key in LITELLM_SETTINGS_SAFE_DB_OVERRIDES:
             if key in db_values and (value := self.litellm_settings.get(key)) is not None:
                 setattr(litellm, key, value)
@@ -10212,7 +10266,8 @@ class ProxyConfig:
             await self._init_agents_in_db(prisma_client=prisma_client)
 
         if refresh_pass_through_endpoints and self._should_load_db_object(object_type="pass_through_endpoints"):
-            await self._init_pass_through_endpoints_in_db()
+            with _applying_db_setting("pass_through_endpoints"):
+                await self._init_pass_through_endpoints_in_db()
 
         if self._should_load_db_object(object_type="prompts"):
             await self._init_prompts_in_db(prisma_client=prisma_client)
@@ -11068,7 +11123,7 @@ class ProxyConfig:
             initialize_pass_through_endpoints_in_db,
         )
 
-        await initialize_pass_through_endpoints_in_db()
+        _log_pass_through_route_failures(await initialize_pass_through_endpoints_in_db())
 
     def decrypt_credentials(self, credential: dict | BaseModel) -> CredentialItem:
         if isinstance(credential, dict):
