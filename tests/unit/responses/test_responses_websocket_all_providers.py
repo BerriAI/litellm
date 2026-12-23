@@ -4116,6 +4116,43 @@ class TestWebSocketTurnAdmission:
         )
 
     @pytest.mark.asyncio
+    async def test_a_socket_error_or_another_turns_completion_never_settles_a_running_turn(self) -> None:
+        def backend_event(kind: str, response_id: str, tokens: int = 0) -> str:
+            usage: Final = {"input_tokens": tokens, "output_tokens": tokens, "total_tokens": 2 * tokens}
+            return json.dumps({"type": kind, "response": {"id": response_id, "output": [], "usage": usage}})
+
+        settled: Final[list[tuple[str, int, int]]] = []
+
+        def settlement(turn: str):
+            async def settle(input_tokens: int, output_tokens: int) -> None:
+                settled.append((turn, input_tokens, output_tokens))
+
+            return settle
+
+        connection_logging: Final = MagicMock()
+        turn_logging: Final = connection_logging.copy_for_new_call.return_value
+        turn_logging.dispatch_success_handlers = AsyncMock()
+        turn_logging.dispatch_failure_handlers = AsyncMock()
+        handler: Final = _make_streaming(
+            websocket=MagicMock(), backend_ws=MagicMock(), logging_obj=connection_logging, request_data={}
+        )
+        for turn in ("large", "small"):
+            handler._record_client_frame(
+                json.dumps({"type": "response.create", "input": turn}), quota_settlements=(settlement(turn),)
+            )
+
+        for event in (
+            backend_event("response.created", "resp_large"),
+            json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": "bad frame"}}),
+            backend_event("response.created", "resp_small"),
+            backend_event("response.completed", "resp_small", 1),
+            backend_event("response.completed", "resp_large", 90),
+        ):
+            await handler._record_backend_event(event)
+
+        assert settled == [("small", 1, 1), ("large", 90, 90)]
+
+    @pytest.mark.asyncio
     async def test_native_relay_leaves_cached_input_out_of_a_turns_project_input_charge(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

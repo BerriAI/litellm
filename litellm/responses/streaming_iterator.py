@@ -10,7 +10,7 @@ import traceback
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
 from itertools import chain
@@ -3236,14 +3236,11 @@ class _ResponsesWsTurn:
     events: tuple[Mapping[str, object], ...] = ()
     reservation: Mapping[str, object] = field(default_factory=lambda: _NO_IO_TOKEN_RESERVATION)
     quota_settlements: tuple[ResponsesWsFrameQuotaSettlement, ...] = ()
+    response_id: str | None = None
+    unmatched_error: Mapping[str, object] | None = None
 
     def with_event(self, event: Mapping[str, object]) -> _ResponsesWsTurn:
-        return _ResponsesWsTurn(
-            logging_obj=self.logging_obj,
-            events=(*self.events, event),
-            reservation=self.reservation,
-            quota_settlements=self.quota_settlements,
-        )
+        return replace(self, events=(*self.events, event), response_id=self.response_id or _ws_event_response_id(event))
 
     def failure(
         self, model: str, custom_llm_provider: str, connection_logging_obj: LiteLLMLoggingObj
@@ -3256,6 +3253,26 @@ class _ResponsesWsTurn:
         return map_stream_error_to_exception(
             _ws_event_error(failed_event), model, custom_llm_provider, logging_obj=connection_logging_obj
         )
+
+
+def _ws_event_response_id(event: Mapping[str, object]) -> str | None:
+    response: Final = event.get("response")
+    response_id: Final = response.get("id") if _is_json_object(response) else None
+    return response_id if isinstance(response_id, str) else None
+
+
+def _turn_index_for_event(turns: Sequence[_ResponsesWsTurn], event: Mapping[str, object]) -> int | None:
+    """The open turn a backend event belongs to, or None when the event could be about something else.
+
+    A socket ``error`` carries no response id, and an invalid client frame causes one while a turn is still running."""
+    running: Final = tuple(index for index, turn in enumerate(turns) if turn.response_id is not None)
+    if event.get("type") == "error":
+        return None if running else 0
+    response_id: Final = _ws_event_response_id(event)
+    if response_id is None:
+        return 0
+    waiting: Final = (index for index, turn in enumerate(turns) if turn.response_id is None)
+    return next((index for index in running if turns[index].response_id == response_id), next(waiting, None))
 
 
 def _ws_event_error(event: Mapping[str, object]) -> object:
@@ -3474,8 +3491,15 @@ class ResponsesWebSocketStreaming:
             return
         if not self._open_turns:
             self._start_turn(None)
-        turn: Final = self._open_turns[0].with_event(event_obj)
-        self._open_turns = (turn, *self._open_turns[1:])
+        matched: Final = _turn_index_for_event(self._open_turns, event_obj)
+        if matched is None and event_obj.get("type") == "error":
+            self._open_turns = (replace(self._open_turns[0], unmatched_error=event_obj), *self._open_turns[1:])
+            return
+        if matched is None:
+            self._start_turn(None)
+        index: Final = len(self._open_turns) - 1 if matched is None else matched
+        turn: Final = self._open_turns[index].with_event(event_obj)
+        self._open_turns = (*self._open_turns[:index], turn, *self._open_turns[index + 1 :])
         if event_obj.get("type") not in _RESPONSES_WS_TERMINAL_EVENT_TYPES:
             return
         await _finish_even_if_cancelled(_settle_frame_quota(turn.quota_settlements, turn.events))
@@ -3486,7 +3510,7 @@ class ResponsesWebSocketStreaming:
                 served_response.get("output") if _is_json_object(served_response) else None
             )
             await self._record_turn_usage(turn)
-        self._open_turns = self._open_turns[1:]
+        self._open_turns = tuple(open_turn for open_turn in self._open_turns if open_turn is not turn)
         self._log_turn(turn)
 
     async def _record_turn_usage(self, turn: _ResponsesWsTurn) -> None:
@@ -3513,7 +3537,7 @@ class ResponsesWebSocketStreaming:
         for turn in open_turns:
             keep_turn_reservations(turn.reservation.values())
             if turn.events:
-                self._log_turn(turn)
+                self._log_turn(turn if turn.unmatched_error is None else turn.with_event(turn.unmatched_error))
 
     def _log_turn(self, turn: _ResponsesWsTurn) -> None:
         events: Final = list(turn.events)
