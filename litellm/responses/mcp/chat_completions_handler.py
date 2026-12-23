@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_with_gateway_tools_as_functions,
     raise_if_mcp_tool_choice_forces_a_gateway_server,
 )
+from litellm.litellm_core_utils.guardrail_token_map import UNRESTORABLE_TOKEN_MAP, RefusedTokenMap, token_maps_of
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.responses.mcp.chat_stream_round_billing import ChatStreamRoundBilling, engaged_round_billing
@@ -143,6 +144,11 @@ async def acompletion_with_mcp(
             **kwargs,
         )
     raise_if_mcp_tool_choice_forces_a_gateway_server(kwargs.get("tool_choice"), mcp_tools_with_litellm_proxy, model)
+    should_auto_execute: Final = LiteLLM_Proxy_MCP_Handler.should_auto_execute_tools(
+        mcp_tools_with_litellm_proxy=mcp_tools_with_litellm_proxy
+    )
+    if should_auto_execute and token_maps_of(kwargs.get("litellm_logging_obj")).restores_reply():
+        raise RefusedTokenMap(message=UNRESTORABLE_TOKEN_MAP)
 
     user_api_key_auth: Final = await resolve_inference_mcp_auth(MCPRequestContext.caller_auth(kwargs))
     context: Final = MCPRequestContext.resolve(
@@ -178,11 +184,6 @@ async def acompletion_with_mcp(
 
     # Combine with other tools
     all_tools: Final = openai_tools + other_tools if (openai_tools or other_tools) else None
-
-    # Determine if we should auto-execute tools
-    should_auto_execute: Final = LiteLLM_Proxy_MCP_Handler.should_auto_execute_tools(
-        mcp_tools_with_litellm_proxy=mcp_tools_with_litellm_proxy
-    )
 
     # Prepare call parameters
     # Remove keys that shouldn't be passed to acompletion

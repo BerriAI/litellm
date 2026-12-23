@@ -28,6 +28,7 @@ TOKEN_MAP_REPLICAS: Final = "token-map-replicas"
 TOKEN_MAP_BLOCK_ONLY: Final = "token-map-block-only"
 NO_TOKEN_MAP: Final = "no-token-map"
 TOKEN_MAP_EMPTY: Final = "token-map-empty"
+TOKEN_MAP_NOTHING_MASKED: Final = "token-map-nothing-masked"
 TOKEN_MAP_MALFORMED: Final = "token-map-malformed"
 TOKEN_MAP_MALFORMED_FAILS_OPEN: Final = "token-map-malformed-fails-open"
 REPLY_MODERATION: Final = "reply-moderation"
@@ -36,14 +37,21 @@ REPLY_MASKER: Final = "reply-masker"
 REPLY_MASKER_LISTED_LAST: Final = "reply-masker-listed-last"
 REPLY_BLOCKER: Final = "reply-blocker"
 REPLY_BLOCKER_BUFFERED: Final = "reply-blocker-buffered"
-REPLY_BLOCKER_LATE: Final = "reply-blocker-late"
+REPLY_BLOCKER_IN_CODE: Final = "reply-blocker-in-code"
 BLOCKED_REPLY: Final = "the reply names a recipient"
 HIDDEN_WORD: Final = "[HIDDEN]"
 MODEL: Final = "token-map-model"
 DOWN_MODEL: Final = "token-map-down"
 GUARDED_MODEL: Final = "token-map-guarded"
+MCP_MODEL: Final = "token-map-mcp"
 PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
 SLOW_READER: Final = "reads-a-slow-stream"
+MCP_TOOL_THE_PROXY_RUNS: Final[dict[str, JsonValue]] = {
+    "type": "mcp",
+    "server_label": "crm",
+    "server_url": "litellm_proxy",
+    "require_approval": "never",
+}
 ARGUMENTLESS_TOOLS: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "list_contacts"}}]
 TOOLS: Final[list[JsonValue]] = [
     {
@@ -88,7 +96,7 @@ def _pii_service(request: Request) -> Reply:
     params: Final = object_value(body.get("additional_provider_specific_params") or {})
     texts: Final = [str(text) for text in list_value(body.get("texts") or [])]
     if params.get("kind") == "reply_blocker":
-        blocks: Final = any(str(params.get("blocks_on") or " to ") in text for text in texts)
+        blocks: Final = any(" to " in text for text in texts)
         return Reply(
             body=json.dumps(
                 {"action": "BLOCKED", "blocked_reason": BLOCKED_REPLY} if blocks else {"action": "NONE"}
@@ -113,6 +121,7 @@ def _pii_service(request: Request) -> Reply:
     returned_map: Final[dict[str, JsonValue]] = {
         "none": {},
         "empty": {"token_map": {}},
+        "nothing_masked": {"action": "NONE", "token_map": {}},
         "malformed": {"token_map": malformed},
         "valid": {"token_map": {**token_map}},
     }[str(params.get("token_map") or "valid")]
@@ -258,9 +267,24 @@ def _guardrail(
     }
 
 
-def _reply_blocker(name: str, api_base: str, blocks_on: str = " to ", **streaming: JsonValue) -> dict[str, JsonValue]:
-    service: Final = {"kind": "reply_blocker", "blocks_on": blocks_on}
-    return _guardrail(name, api_base, incremental=False, mode=("post_call",), streaming=streaming, **service)
+def _reply_blocker(name: str, api_base: str, **streaming: JsonValue) -> dict[str, JsonValue]:
+    return _guardrail(name, api_base, incremental=False, mode=("post_call",), streaming=streaming, kind="reply_blocker")
+
+
+def _reply_blocker_in_code(name: str) -> dict[str, JsonValue]:
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        f"    return block('{BLOCKED_REPLY}') if ' and ' in ''.join(inputs['texts']) else allow()\n"
+    )
+    return {
+        "guardrail_name": name,
+        "litellm_params": {
+            "guardrail": "custom_code",
+            "mode": "post_call",
+            "default_on": False,
+            "custom_code": code,
+        },
+    }
 
 
 def _moderation(name: str, api_base: str) -> dict[str, JsonValue]:
@@ -305,6 +329,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _model(MODEL, provider.url),
                         _model(DOWN_MODEL, provider.url, model=f"openai/{DOWN_MODEL}"),
                         _model(GUARDED_MODEL, provider.url, guardrails=[TOKEN_MAP]),
+                        _model(MCP_MODEL, provider.url, tools=[MCP_TOOL_THE_PROXY_RUNS]),
                         _model(PERMISSIVE_POLICY_MODEL, provider.url),
                     ],
                     "policies": {
@@ -332,11 +357,12 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _guardrail(TOKEN_MAP_BLOCK_ONLY, pii.url, incremental=False),
                         _guardrail(NO_TOKEN_MAP, pii.url, token_map="none"),
                         _guardrail(TOKEN_MAP_EMPTY, pii.url, token_map="empty"),
+                        _guardrail(TOKEN_MAP_NOTHING_MASKED, pii.url, token_map="nothing_masked"),
                         _guardrail(TOKEN_MAP_MALFORMED, pii.url, token_map="malformed"),
                         _guardrail(TOKEN_MAP_MALFORMED_FAILS_OPEN, pii.url, fail_on_error=False, token_map="malformed"),
                         _reply_blocker(REPLY_BLOCKER, pii.url),
                         _reply_blocker(REPLY_BLOCKER_BUFFERED, pii.url, streaming_buffer_until_moderated=True),
-                        _reply_blocker(REPLY_BLOCKER_LATE, pii.url, blocks_on=" and ", streaming_sampling_rate=1),
+                        _reply_blocker_in_code(REPLY_BLOCKER_IN_CODE),
                         _guardrail(REPLY_MASKER_LISTED_LAST, pii.url, mode=("post_call",), kind="reply_words"),
                         _moderation(REPLY_MODERATION_LISTED_LAST, moderation.url),
                     ],
@@ -624,15 +650,13 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
             "/v1/chat/completions",
             {
                 "messages": [{"role": "user", "content": f"Email {EMAIL}"}],
-                "tools": [
-                    {
-                        "type": "mcp",
-                        "server_label": "crm",
-                        "server_url": "litellm_proxy",
-                        "require_approval": "never",
-                    }
-                ],
+                "tools": [MCP_TOOL_THE_PROXY_RUNS],
             },
+            TOKEN_MAP,
+        ),
+        (
+            "/v1/chat/completions",
+            {"model": MCP_MODEL, "messages": [{"role": "user", "content": f"Email {EMAIL}"}]},
             TOKEN_MAP,
         ),
         (
@@ -653,6 +677,7 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
         "legacy_functions",
         "custom_tool",
         "mcp_tool_the_proxy_runs_itself",
+        "mcp_tool_set_on_the_model",
         "one_reply_from_each_of_two_models",
         "policy_that_lets_a_failed_guardrail_through",
         "responses_api",
@@ -764,6 +789,16 @@ def test_an_empty_token_map_leaves_the_reply_as_it_is_and_does_not_ask_the_guard
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_a_guardrail_that_masked_nothing_still_checks_the_reply(rig: Rig, stream: bool) -> None:
+    _ = rig.pii.drain()
+
+    served: Final = _chat(rig, _marker(), "Say hello", [TOKEN_MAP_NOTHING_MASKED], stream=stream)
+
+    assert served.status == 200, served.raw
+    assert {*_guardrail_calls(rig)} == {"request", "response"}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
 @pytest.mark.parametrize("moderation", [REPLY_MODERATION, REPLY_MODERATION_LISTED_LAST], ids=["first", "last"])
 def test_a_reply_guardrail_reads_the_reply_with_its_placeholders_wherever_it_is_listed(
     rig: Rig, moderation: str, stream: bool
@@ -829,10 +864,10 @@ def test_a_blocked_stream_still_restores_the_text_the_other_guardrail_had_let_th
     marker: Final = _marker()
 
     served: Final = _chat(
-        rig, marker, f"Email {EMAIL} and {OTHER_EMAIL}", [REPLY_BLOCKER_LATE, TOKEN_MAP], stream=True
+        rig, marker, f"Email {EMAIL} and {OTHER_EMAIL}", [REPLY_BLOCKER_IN_CODE, TOKEN_MAP], stream=True
     )
 
-    assert served.text == f"Writing to {EMAIL} and", served.raw
+    assert served.text == f"Writing to {EMAIL} and {OTHER_EMAIL}.", served.raw
     assert BLOCKED_REPLY in served.raw, served.raw
     logs: Final = _spend_rows(rig, marker)
     assert EMAIL not in logs and OTHER_EMAIL not in logs, logs

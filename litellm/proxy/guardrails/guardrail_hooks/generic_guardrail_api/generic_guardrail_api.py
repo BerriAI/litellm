@@ -759,9 +759,11 @@ class GenericGuardrailAPI(CustomGuardrail):
                 )
 
             token_maps: Final = token_maps_of(logging_obj)
+            returned_map: Final = guardrail_response.token_map
+            masked_nothing: Final = guardrail_response.action == "NONE" and returned_map == {}
             token_map: Final = (
-                token_maps.merged(self.guardrail_name, guardrail_response.token_map)
-                if input_type == "request" and guardrail_response.token_map is not None
+                token_maps.merged(self.guardrail_name, returned_map)
+                if input_type == "request" and returned_map is not None and not masked_nothing
                 else None
             )
             if isinstance(token_map, str):

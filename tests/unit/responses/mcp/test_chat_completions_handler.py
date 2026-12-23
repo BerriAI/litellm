@@ -7,7 +7,7 @@ import threading
 import types
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
@@ -24,6 +24,7 @@ from starlette.types import Message
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.guardrail_token_map import RefusedTokenMap
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
@@ -55,6 +56,43 @@ async def test_acompletion_with_mcp_returns_normal_completion_without_tools(
 
     assert result == "normal_response"
     mock_acompletion.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("approval", "values", "outcome"),
+    [
+        ("never", {"<EMAIL_1>": "jane.doe@example.com"}, pytest.raises(RefusedTokenMap, match="require_approval: never")),
+        ("always", {"<EMAIL_1>": "jane.doe@example.com"}, nullcontext()),
+        ("never", {}, nullcontext()),
+    ],
+    ids=["runs_the_tool", "asks_first", "nothing_masked"],
+)
+async def test_a_tool_the_proxy_would_run_on_a_placeholder_is_refused_before_the_model_is_called(
+    approval: str, values: dict[str, str], outcome: AbstractContextManager[object]
+) -> None:
+    log: Final = Logging(
+        model="gpt-4o",
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-1",
+        function_id="call-1",
+    )
+    log.guardrail_token_maps.open_slot("pii")
+    log.guardrail_token_maps.keep("pii", values)
+    model: Final = AsyncMock(return_value=ModelResponse())
+
+    with patch("litellm.acompletion", model), outcome as refused:
+        await acompletion_with_mcp(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "Look up <EMAIL_1>"}],
+            tools=[{"type": "mcp", "server_url": "litellm_proxy", "require_approval": approval}],
+            litellm_logging_obj=log,
+        )
+
+    assert model.await_count == (0 if refused else 1)
 
 
 @pytest.mark.asyncio

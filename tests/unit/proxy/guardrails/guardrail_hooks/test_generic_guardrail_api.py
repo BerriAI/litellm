@@ -3278,6 +3278,20 @@ class TestTokenMap:
         assert guardrail.should_run_guardrail(request, GuardrailEventHooks.pre_call) is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("token_map", "checks_the_reply"), [({}, True), ({PLACEHOLDER: EMAIL}, False)])
+    async def test_a_guardrail_that_masked_nothing_still_checks_the_reply(
+        self, token_map: dict[str, str], checks_the_reply: bool
+    ) -> None:
+        guardrail: Final = _pii_guardrail(SimpleQueue(), token_map=token_map, action="NONE")
+        log: Final = _request_log()
+        log.guardrail_token_maps.open_slot("pii")
+
+        await _masked_request(guardrail, log)
+
+        runs: Final = guardrail.should_run_guardrail({"litellm_logging_obj": log}, GuardrailEventHooks.post_call)
+        assert runs is checks_the_reply
+
+    @pytest.mark.asyncio
     async def test_a_request_answer_without_a_token_map_still_sends_the_reply_to_the_guardrail(self) -> None:
         received: Final[SimpleQueue[str]] = SimpleQueue()
         guardrail: Final = _pii_guardrail(received, token_map=None)
