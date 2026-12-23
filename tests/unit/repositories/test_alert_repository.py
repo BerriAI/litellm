@@ -126,22 +126,21 @@ _METRIC_ALERT: Final = Alert(
 
 
 @pytest.mark.parametrize(
-    ("read", "rows"),
+    ("read", "rows", "limit"),
     (
-        (lambda repository: repository.latest_id(), ({"id": 1},)),
-        (lambda repository: repository.recipients(""), ()),
-        (lambda repository: repository.summaries(0, 5), ()),
-        (lambda repository: repository.set_open_status(AlertBulkUpdate(status="dismissed"), "admin"), ()),
-        (lambda repository: repository.enrich((_METRIC_ALERT,)), ()),
+        (lambda repository: repository.latest_id(), ({"id": 1},), "2s"),
+        (lambda repository: repository.recipients(""), (), "2s"),
+        (lambda repository: repository.summaries(0, 5), (), "2s"),
+        (lambda repository: repository.set_open_status(AlertBulkUpdate(status="dismissed"), "admin"), (), "6s"),
+        (lambda repository: repository.enrich((_METRIC_ALERT,)), (), "2s"),
     ),
     ids=("latest_id", "recipients", "summaries", "set_open_status", "enrich"),
 )
 async def test_every_alert_transaction_is_time_limited_before_it_touches_a_table(
-    read: Callable[[AlertRepository], Awaitable[object]], rows: Sequence[Mapping[str, object]]
+    read: Callable[[AlertRepository], Awaitable[object]], rows: Sequence[Mapping[str, object]], limit: str
 ) -> None:
     transaction: Final = _Transaction(rows)
     repository, _ = _repository(transaction)
     await read(repository)
-    limited: Final = next(i for i, query in enumerate(transaction.queries) if "statement_timeout" in query)
     touched: Final = next(i for i, query in enumerate(transaction.queries) if "LiteLLM_" in query)
-    assert limited < touched
+    assert f"SET LOCAL statement_timeout = '{limit}'" in transaction.queries[:touched]

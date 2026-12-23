@@ -230,16 +230,16 @@ async def test_enterprise_keeps_saving_alerts_after_the_free_allowance(spend_win
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "run",
+    ("run", "statement_limit", "lock_limit"),
     (
-        lambda repository: repository.monitoring(),
-        lambda repository: repository.set_enabled(True),
-        lambda repository: repository.claim(timedelta(minutes=5)),
+        (lambda repository: repository.monitoring(), "2s", "100ms"),
+        (lambda repository: repository.set_enabled(True), "6s", "5s"),
+        (lambda repository: repository.claim(timedelta(minutes=5)), "2s", "100ms"),
     ),
     ids=("monitoring", "set_enabled", "claim"),
 )
 async def test_every_monitoring_transaction_limits_its_time_and_lock_waits_before_it_touches_a_table(
-    run: Callable[[PerformanceAlertRepository], Awaitable[object]],
+    run: Callable[[PerformanceAlertRepository], Awaitable[object]], statement_limit: str, lock_limit: str
 ) -> None:
     statements: Final = AsyncMock(return_value=({"enabled": True, "alerts_used": 5},))
     transaction: Final = MagicMock(query_raw=statements, execute_raw=statements)
@@ -251,5 +251,6 @@ async def test_every_monitoring_transaction_limits_its_time_and_lock_waits_befor
 
     sent: Final = tuple(call.args[0] for call in statements.await_args_list)
     touched: Final = next(index for index, statement in enumerate(sent) if "LiteLLM_" in statement)
-    before: Final = " ".join(sent[:touched])
-    assert "statement_timeout" in before and "lock_timeout" in before
+    before: Final = sent[:touched]
+    assert f"SET LOCAL statement_timeout = '{statement_limit}'" in before
+    assert f"SET LOCAL lock_timeout = '{lock_limit}'" in before
