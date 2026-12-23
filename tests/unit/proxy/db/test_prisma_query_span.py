@@ -495,7 +495,7 @@ def test_no_production_sql_calls_set_config_which_pins_connections_behind_rds_pr
     """RDS Proxy pins a PostgreSQL connection on ``set_config`` even when it is transaction-local, but not on
     ``SET LOCAL`` inside a transaction (docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html,
     read 2026-12-22)."""
-    calls: Final = re.compile(r"\bset_config\(\s*['$]", re.IGNORECASE)
+    calls: Final = re.compile(r"\bset_config\s*\(\s*['$%:]", re.IGNORECASE)
     pinning: Final = [location for location, text in _string_constants() if calls.search(text)]
     assert pinning == [], f"SQL that pins the connection, use SET LOCAL in a transaction instead: {pinning}"
 

@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock
@@ -226,3 +226,30 @@ async def test_enterprise_keeps_saving_alerts_after_the_free_allowance(spend_win
     result: Final = await repository.evaluate_page("worker-a", state, 1)
     assert result == state.model_copy(update={"cursor": "model-a", "checked": 1})
     execute.assert_any_await(ANY, ANY, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "run",
+    (
+        lambda repository: repository.monitoring(),
+        lambda repository: repository.set_enabled(True),
+        lambda repository: repository.claim(timedelta(minutes=5)),
+    ),
+    ids=("monitoring", "set_enabled", "claim"),
+)
+async def test_every_monitoring_transaction_limits_its_time_and_lock_waits_before_it_touches_a_table(
+    run: Callable[[PerformanceAlertRepository], Awaitable[object]],
+) -> None:
+    statements: Final = AsyncMock(return_value=({"enabled": True, "alerts_used": 5},))
+    transaction: Final = MagicMock(query_raw=statements, execute_raw=statements)
+    context: Final = MagicMock(__aenter__=AsyncMock(return_value=transaction), __aexit__=AsyncMock(return_value=False))
+    client: Final = MagicMock(writer_db=MagicMock(tx=MagicMock(return_value=context)))
+    client.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
+
+    await run(PerformanceAlertRepository(client))
+
+    sent: Final = tuple(call.args[0] for call in statements.await_args_list)
+    touched: Final = next(index for index, statement in enumerate(sent) if "LiteLLM_" in statement)
+    before: Final = " ".join(sent[:touched])
+    assert "statement_timeout" in before and "lock_timeout" in before

@@ -4,7 +4,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain, repeat
 from types import MappingProxyType, SimpleNamespace
@@ -723,6 +723,23 @@ async def test_a_failed_batch_of_retries_is_retried_whole_and_parks_whole_once_i
     assert (last.applied, last.failed, last.parked) == (0, 3, ("r1", "r2", "r3"))
     assert ledger.parked == {"r1", "r2", "r3"}, "every delivery of the batch parks, whatever failed it"
     assert ledger.pending == frozenset()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("seconds_left", "limit_ms"), [(44.985, 44_000), (44.012, 44_000), (1.0, 1_000), (0.4, 400)])
+async def test_a_delivery_limits_its_statements_to_the_time_left_without_a_new_statement_per_flush(
+    seconds_left: float, limit_ms: int
+) -> None:
+    database: Final = _database_over(_RetryLedger("r1"))
+    repository: Final = AccountingDeliveryRepository(database, transaction_timeout=timedelta(seconds=seconds_left))
+
+    await repository.apply_pending(_raising_for("r1", ValueError("rejected")), retry_only=True, max_attempts=3)
+
+    transaction: Final = database.tx.return_value.__aenter__.return_value
+    limits: Final = {
+        call.args[0] for call in transaction.execute_raw.await_args_list if "statement_timeout" in call.args[0]
+    }
+    assert limits == {f"SET LOCAL statement_timeout = {limit_ms}"}
 
 
 class _RetryBacklog:

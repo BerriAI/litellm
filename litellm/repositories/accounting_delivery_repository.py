@@ -213,8 +213,11 @@ def _decoded(delivery: _ClaimedDelivery) -> DeliveryProjection | None:
 
 
 async def _end_statements_after(transaction: LedgerTransaction, timeout: timedelta) -> None:
-    """A transaction's own timeout does not end a statement that is waiting on a row lock, so the database is told to."""
-    _ = await transaction.execute_raw(f"SET LOCAL statement_timeout = {max(1, int(timeout.total_seconds() * 1000))}")
+    """A transaction's own timeout does not end a statement that is waiting on a row lock, so the database is told to.
+    The time left is rounded down to whole seconds because Postgres tracks every distinct statement text separately."""
+    milliseconds: Final = max(1, int(timeout.total_seconds() * 1000))
+    limit: Final = milliseconds if milliseconds < 1000 else milliseconds // 1000 * 1000
+    _ = await transaction.execute_raw(f"SET LOCAL statement_timeout = {limit}")
 
 
 def _is_lock_timeout(error: Exception) -> bool:

@@ -1,10 +1,12 @@
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
-from litellm.models.alert import Alert, AlertDetection
+import pytest
+
+from litellm.models.alert import Alert, AlertBulkUpdate, AlertDetection, MetricEvidence
 from litellm.repositories.alert_repository import AlertRepository
 
 _START: Final = datetime(2026, 1, 8, tzinfo=timezone.utc)
@@ -51,12 +53,17 @@ def _row(status: str) -> _Row:
 
 
 class _Transaction:
-    def __init__(self) -> None:
+    def __init__(self, rows: Sequence[Mapping[str, object]] = ()) -> None:
         self.queries: tuple[str, ...] = ()
+        self._rows: Final = rows
 
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
         self.queries = (*self.queries, query)
-        return ()
+        return self._rows
+
+    async def execute_raw(self, query: str, *args: object) -> int:
+        self.queries = (*self.queries, query)
+        return 0
 
 
 def _repository(transaction: _Transaction) -> tuple[AlertRepository, MagicMock]:
@@ -102,3 +109,39 @@ async def test_prompt_cache_alerts_are_returned_without_looking_up_metric_histor
     (view,) = await repository.enrich((incident,))
     assert transaction.queries == ()
     assert (view.id, view.history) == ("7", None)
+
+
+_METRIC_ALERT: Final = Alert(
+    id="8",
+    type="spend",
+    resource_type="team",
+    resource_id="team-a",
+    window_start=_START,
+    window_end=_START + timedelta(days=1),
+    evidence=MetricEvidence(value=20, baseline=5, unit="usd", sample_size=100),
+    status="open",
+    created_at=_START,
+    updated_at=_START,
+)
+
+
+@pytest.mark.parametrize(
+    ("read", "rows"),
+    (
+        (lambda repository: repository.latest_id(), ({"id": 1},)),
+        (lambda repository: repository.recipients(""), ()),
+        (lambda repository: repository.summaries(0, 5), ()),
+        (lambda repository: repository.set_open_status(AlertBulkUpdate(status="dismissed"), "admin"), ()),
+        (lambda repository: repository.enrich((_METRIC_ALERT,)), ()),
+    ),
+    ids=("latest_id", "recipients", "summaries", "set_open_status", "enrich"),
+)
+async def test_every_alert_transaction_is_time_limited_before_it_touches_a_table(
+    read: Callable[[AlertRepository], Awaitable[object]], rows: Sequence[Mapping[str, object]]
+) -> None:
+    transaction: Final = _Transaction(rows)
+    repository, _ = _repository(transaction)
+    await read(repository)
+    limited: Final = next(i for i, query in enumerate(transaction.queries) if "statement_timeout" in query)
+    touched: Final = next(i for i, query in enumerate(transaction.queries) if "LiteLLM_" in query)
+    assert limited < touched
