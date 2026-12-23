@@ -8906,6 +8906,30 @@ def test_system_instructions_drop_attachments_only_when_strip_base64_files_from_
     ]
 
 
+@pytest.mark.parametrize(
+    "system", ["You are a helpful assistant.", [{"type": "text", "text": "You are a helpful assistant."}]]
+)
+def test_system_instructions_hide_the_system_kwarg_when_the_request_asks_for_redaction(system: object) -> None:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "claude-opus-5-5",
+                "system": system,
+                "litellm_params": {"metadata": {"headers": {"litellm-enable-message-redaction": "true"}}},
+                "standard_logging_object": {"id": "redacted-call", "call_type": "acompletion", "metadata": {}},
+            },
+            {"model": "claude-opus-5-5", "choices": [], "usage": {}},
+        )
+
+    (finished,) = exporter.get_finished_spans()
+    assert finished.attributes[SpanAttributes.GEN_AI_SYSTEM_INSTRUCTIONS.value] == "redacted-by-litellm"
+
+
 @_STRIP_SETTING_CASES
 def test_prompt_events_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
     monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
