@@ -438,6 +438,7 @@ def for_bedrock_json_tool_retry(litellm_params: Mapping[str, object]) -> Mapping
 _BEDROCK_NATIVE_OUTPUT_UNSUPPORTED: Final = (
     "output_config.format: Extra inputs are not permitted",
     "output_config: Extra inputs are not permitted",
+    "doesn't support the outputConfig field",
 )
 _BEDROCK_NATIVE_OUTPUT_REJECTIONS: Final = (
     *_BEDROCK_NATIVE_OUTPUT_UNSUPPORTED,

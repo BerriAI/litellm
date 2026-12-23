@@ -352,7 +352,10 @@ fn native_output_by_default(info: &Fields) -> bool {
             info.get(NATIVE_OUTPUT_BY_DEFAULT)
                 .filter(|value| value.is_boolean())
         })
-        .or_else(|| info.get(NATIVE_OUTPUT_BY_DEFAULT_V2))
+        .or_else(|| {
+            info.get(NATIVE_OUTPUT_BY_DEFAULT_V2)
+                .filter(|value| value.is_boolean())
+        })
         .is_some_and(|value| truthy(&from_json(value.clone())))
 }
 
@@ -473,6 +476,7 @@ mod tests {
 
     use super::{
         anthropic_model_capabilities, bedrock_model_capabilities, messages_route_capabilities,
+        native_output_by_default,
     };
     use crate::base_llm::messages::context::{BedrockCapabilities, NativeOutputSupport};
     use litellm_llms_types::formats::messages::EffortLevel;
@@ -677,6 +681,18 @@ mod tests {
                 .enabled,
             expected
         );
+    }
+
+    #[rstest]
+    #[case::string_false(Value::from("false"))]
+    #[case::string_true(Value::from("true"))]
+    #[case::number(Value::from(1))]
+    fn native_output_default_ignores_a_v2_value_that_is_not_a_bool(#[case] value: Value) {
+        let info = serde_json::Map::from_iter([(
+            "bedrock_supports_native_structured_output_by_default_v2".to_owned(),
+            value,
+        )]);
+        assert!(!native_output_by_default(&info));
     }
 
     #[rstest]

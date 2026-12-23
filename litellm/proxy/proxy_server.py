@@ -17416,6 +17416,7 @@ def _enrich_model_info_with_litellm_data(
         "supports_bedrock_native_structured_output_by_default": litellm_model_info.get(
             "supports_bedrock_native_structured_output_by_default"
         ),
+        "bedrock_supports_native_structured_output_by_default_v2": None,
     }
     deployment_native_output: Final = model_info.get("supports_bedrock_native_structured_output")
     capable_model_info: Final = (

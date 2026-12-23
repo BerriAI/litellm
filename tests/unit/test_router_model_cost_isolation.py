@@ -1403,6 +1403,48 @@ def test_a_bedrock_native_output_opt_out_leaves_its_sibling_on_native_output() -
         _restore_model_cost_entries(model_keys)
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/sibling-opt-in",
+        "us.amazon.nova-lite-v1:0",
+    ],
+    ids=["profile-arn-without-base-model", "named-model"],
+)
+def test_a_bedrock_native_output_opt_in_stays_on_its_own_deployment(model: str) -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
+
+    backend_model: Final = f"bedrock/{model}"
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("opted-in-id", "plain-id", model, backend_model)
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "native-opt-in",
+                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "opted-in-id", "supports_native_structured_output": True},
+                },
+                {
+                    "model_name": "plain",
+                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "plain-id"},
+                },
+            ],
+        )
+
+        assert bedrock_chat_uses_native_structured_output(model, "bedrock", {"id": "plain-id"}) is False
+        assert (
+            bedrock_chat_uses_native_structured_output(
+                model, "bedrock", {"id": "opted-in-id", "supports_native_structured_output": True}
+            )
+            is True
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
 def test_a_bedrock_deployment_leaves_the_batch_native_output_choice_of_its_model_as_the_map_set_it() -> None:
     from litellm.llms.bedrock.common_utils import bedrock_batch_record_takes_native_output
 

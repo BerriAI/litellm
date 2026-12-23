@@ -751,11 +751,11 @@ def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object
 _BEDROCK_PROVIDERS: Final = frozenset({LlmProviders.BEDROCK.value, LlmProviders.BEDROCK_MANTLE.value})
 
 
-def _without_bedrock_native_output_opt_out(
+def _without_bedrock_native_output_flag(
     shared_model_info: Mapping[str, object], model: str, custom_llm_provider: str | None
 ) -> Mapping[str, object]:
     provider: Final = custom_llm_provider or model.partition("/")[0]
-    if provider in _BEDROCK_PROVIDERS and shared_model_info.get("supports_native_structured_output") is False:
+    if provider in _BEDROCK_PROVIDERS and "supports_native_structured_output" in shared_model_info:
         return without(shared_model_info, "supports_native_structured_output")
     return shared_model_info
 
@@ -797,7 +797,7 @@ def register_deployment_in_model_cost(
     shared_model_info: Final = _shared_backend_model_info_for_keys(
         catalog=catalog,
         backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
-        shared_model_info=_without_bedrock_native_output_opt_out(
+        shared_model_info=_without_bedrock_native_output_flag(
             shared_backend_model_info(registered), model, custom_llm_provider
         ),
     )
