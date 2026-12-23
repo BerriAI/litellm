@@ -268,3 +268,49 @@ def test_a_wildcard_route_keeps_its_description_and_the_names_it_expands_to_do_n
             team_id=None,
         )
     ) == {"openai/*": "Any OpenAI model through the gateway", "in-house-coder": "Fast default for code review"}
+
+
+def test_a_teams_own_wildcard_route_keeps_its_description_off_the_models_it_expands_to() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-1_route",
+                "litellm_params": {"model": "anthropic/*"},
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "anthropic/*",
+                    "description": "Team Anthropic route",
+                },
+            },
+        ]
+    )
+
+    assert (
+        dict(
+            configured_descriptions(
+                (("anthropic/claude-opus-4-7", "anthropic/claude-opus-4-7"),), router, team_id="team-1"
+            )
+        )
+        == {}
+    )
+
+
+def test_a_paused_deployments_description_is_not_shown_for_its_model_name() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "balanced",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"blocked": True, "description": "Old paused text"},
+            },
+            {
+                "model_name": "balanced",
+                "litellm_params": {"model": "openai/gpt-5.4-nano"},
+                "model_info": {"description": "Live text"},
+            },
+        ]
+    )
+
+    assert dict(configured_descriptions((("balanced", "balanced"),), router, team_id=None)) == {
+        "balanced": "Live text"
+    }

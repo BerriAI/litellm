@@ -586,6 +586,54 @@ def test_merged_catalog_keeps_descriptions_when_leaving_them_out_keeps_no_more_m
         ("model-1", "About model-1"),
     ]
 
+
+_LARGE_PROMPT: Final = "x" * 20_000
+
+
+def _discovered_rows(count: int) -> tuple[CodexCatalogRow, ...]:
+    return tuple(_row(f"model-{index}", description="d" * 1_000) for index in range(count))
+
+
+def _rows_just_under_the_discovery_limit() -> tuple[CodexCatalogRow, ...]:
+    one_plain: Final = codex_models_response_json(
+        (_row("model-0"),), stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None, client_version="0.180.0"
+    )
+    return _discovered_rows(CODEX_CATALOG_BYTE_LIMIT // len(one_plain.json.encode()))
+
+
+def test_without_a_byte_limit_descriptions_never_push_the_catalog_past_what_discovery_reads() -> None:
+    rows: Final = _rows_just_under_the_discovery_limit()
+
+    body: Final = codex_models_response_json(
+        rows, stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None, client_version="0.180.0"
+    )
+
+    assert (len(body.listed), body.left_out) == (len(rows), ())
+    assert len(body.json.encode()) <= CODEX_CATALOG_BYTE_LIMIT
+    assert _descriptions(body.json) == [None] * len(rows)
+
+
+def test_without_a_byte_limit_descriptions_stay_when_the_catalog_fits_what_discovery_reads() -> None:
+    rows: Final = _rows_just_under_the_discovery_limit()[:10]
+
+    body: Final = codex_models_response_json(
+        rows, stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None, client_version="0.180.0"
+    )
+
+    assert _descriptions(body.json) == ["d" * 1_000] * len(rows)
+
+
+def test_without_a_byte_limit_the_merged_catalog_leaves_out_descriptions_that_alone_pass_what_discovery_reads() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    rows: Final = _rows_just_under_the_discovery_limit()
+
+    merged: Final = merged_codex_catalog(upstream, rows, stock=_STOCK, instructions=_LARGE_PROMPT, byte_limit=None)
+
+    assert len(merged.encode()) <= CODEX_CATALOG_BYTE_LIMIT
+    assert [(entry["slug"], entry.get("description")) for entry in json.loads(merged)["models"][1:]] == [
+        (row.id, None) for row in rows
+    ]
+
 def test_priority_is_listing_order():
     entries = _models(_row("gpt-6-sol"), _row("mystery"), _row("gpt-5.5"))
 

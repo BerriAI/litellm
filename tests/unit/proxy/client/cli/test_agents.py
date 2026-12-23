@@ -1284,6 +1284,40 @@ class TestCodexModelSync:
             "plain": None,
         }
 
+    def test_a_description_only_a_teams_copy_sets_takes_the_one_the_proxy_serves_that_teams_key(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("shared-coder")),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("shared-coder", "anthropic/claude-opus-4-7"),
+                self._deployment(
+                    "model_name_team-1_d1",
+                    "anthropic/claude-opus-4-7",
+                    team_id="team-1",
+                    team_public_model_name="shared-coder",
+                    description="Team copy only text",
+                ),
+            ),
+            served=_FakeResponse(
+                200,
+                {
+                    "models": [
+                        {
+                            "slug": "shared-coder",
+                            "display_name": "shared-coder",
+                            "description": "Team copy only text",
+                            "priority": 0,
+                            "visibility": "list",
+                        }
+                    ]
+                },
+            ),
+        )
+
+        assert self._entries(tmp_path)["shared-coder"]["description"] == "Team copy only text"
+
     def test_a_team_copy_of_a_shared_name_leaves_the_shared_name_on_the_installed_codex_values(self, tmp_path):
         self._sync(
             self._listing(self._row("gpt-5.5")),

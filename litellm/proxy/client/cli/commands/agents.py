@@ -744,6 +744,12 @@ def _configured_names(
     return frozenset(_public_name(d) for d in deciding if d.model_info is not None and field(d.model_info) is not None)
 
 
+def _described_names(deployments: Sequence[_Deployment]) -> frozenset[str]:
+    return frozenset(
+        _public_name(d) for d in deployments if d.model_info is not None and d.model_info.description is not None
+    )
+
+
 def _served_tier(tier: CodexServiceTier) -> JsonValue:
     if tier == generic_service_tier(tier.id):
         return tier.id
@@ -774,7 +780,7 @@ def _fetch_configured(
         return _NO_CONFIGURED
     named: Final = _configured_names(deployments, lambda info: info.display_name)
     tiered: Final = _configured_names(deployments, lambda info: info.service_tiers)
-    described: Final = _configured_names(deployments, lambda info: info.description)
+    described: Final = _described_names(deployments)
     undeployed: Final = frozenset(m.id for m in models if m.id != _ALL_PROXY_MODELS) - frozenset(
         _public_name(d) for d in deployments
     )
@@ -1118,12 +1124,12 @@ def codex_model_sync_args(
     included when every unpaused deployment /v1/model/info lists for it routes
     to the same OpenAI model and Codex knows that model, and its version, so a
     model it does not know offers only reasoning efforts it can parse. A name
-    whose deployments on /v1/model/info set `display_name`, `description` or `service_tiers`
+    whose deployments on /v1/model/info set `display_name` or `service_tiers`
     (its shared deployments when it has any, since a team's copy only serves that
-    team's keys) takes that field from the catalog the proxy serves this key at
-    `/v1/models?client_version=...`, so the proxy's own team, alias and tier rules
-    decide it, and a tier the proxy could only name generically takes the installed
-    Codex's name for it. A listed name with no deployment (a key's or team's alias)
+    team's keys), or whose deployment rows of any team set `description`, takes that
+    field from the catalog the proxy serves this key at `/v1/models?client_version=...`,
+    so the proxy's own team, alias and tier rules decide it, and a tier the proxy could
+    only name generically takes the installed Codex's name for it. A listed name with no deployment (a key's or team's alias)
     takes those fields from that catalog too, since only the proxy can resolve its
     target, even one the key cannot see on /v1/model/info. It then
     reads the file back once before it is handed over. The key never lands in

@@ -614,6 +614,10 @@ _DESCRIPTIONS_LEFT_OUT: Final = (
     "Codex model catalog left out every configured model_info.description to keep %d more models within "
     "Codex's %d byte limit"
 )
+_DESCRIPTIONS_OVER_DISCOVERY_LIMIT: Final = (
+    "Codex model catalog left out every configured model_info.description to stay within %d bytes, the most "
+    "Codex 0.174 and newer reads from a catalog it discovers without model_catalog_url"
+)
 
 
 def _describes_any(rows: Sequence[CodexCatalogRow]) -> bool:
@@ -660,18 +664,38 @@ def codex_models_response_json(
     requesting Codex's version, which decides the reasoning levels a fallback entry may offer; None counts
     as a version too old for custom levels. A configured description never costs a model its place: when
     the catalog leaves models out and the same rows without their configured descriptions keep more of them,
-    every configured description is left out, while Codex's own text for a model it knows stays.
+    every configured description is left out, while Codex's own text for a model it knows stays. With no byte
+    limit, configured descriptions are left out the same way when they alone push the body past
+    `CODEX_CATALOG_BYTE_LIMIT`, which Codex 0.174 and newer still applies to a catalog it discovers without
+    `model_catalog_url`.
     """
     drivable: Final = tuple(row for row in rows if _codex_can_drive(row.id, row.mode))
     body: Final = _response_body(drivable, stock, instructions, byte_limit, alias_defaults, client_version)
-    if not body.left_out or not _describes_any(drivable):
+    if not _describes_any(drivable) or not _may_drop_descriptions(body, byte_limit):
         return body
     plain: Final = _response_body(
         _without_descriptions(drivable), stock, instructions, byte_limit, alias_defaults, client_version
     )
+    if byte_limit is None:
+        return _within_discovery_limit(body, plain)
     if len(plain.listed) <= len(body.listed):
         return body
     verbose_proxy_logger.warning(_DESCRIPTIONS_LEFT_OUT, len(plain.listed) - len(body.listed), byte_limit)
+    return plain
+
+
+def _over_discovery_limit(json_body: str) -> bool:
+    return len(json_body.encode()) > CODEX_CATALOG_BYTE_LIMIT
+
+
+def _may_drop_descriptions(body: CodexCatalogBody, byte_limit: int | None) -> bool:
+    return bool(body.left_out) if byte_limit is not None else _over_discovery_limit(body.json)
+
+
+def _within_discovery_limit(body: CodexCatalogBody, plain: CodexCatalogBody) -> CodexCatalogBody:
+    if _over_discovery_limit(plain.json):
+        return body
+    verbose_proxy_logger.warning(_DESCRIPTIONS_OVER_DISCOVERY_LIMIT, CODEX_CATALOG_BYTE_LIMIT)
     return plain
 
 
@@ -718,7 +742,8 @@ def merged_codex_catalog(
     client_version: str | None = None,
 ) -> str | None:
     """`upstream_body`'s catalog with the `rows` it lacks added after its own models, cut to the byte limit the way
-    `codex_models_response_json` cuts, so a configured description never costs an added model its place."""
+    `codex_models_response_json` cuts, so a configured description never costs an added model its place, and with
+    no byte limit never alone pushes the catalog past `CODEX_CATALOG_BYTE_LIMIT`."""
     try:
         top: Final = _JSON_OBJECT.validate_json(upstream_body)
         upstream: Final = _JSON_OBJECTS.validate_python(top.get("models"))
@@ -747,7 +772,22 @@ def merged_codex_catalog(
         )
     if not chosen.kept:
         return None
-    return _compact_json({**top, "models": [*upstream, *(chosen.models[position] for position in chosen.kept)]})
+    merged: Final = _merged_json(top, upstream, chosen)
+    if byte_limit is not None or not _describes_any(added) or not _over_discovery_limit(merged):
+        return merged
+    plain: Final = _merged_json(
+        top,
+        upstream,
+        _added_models(_without_descriptions(added), stock, instructions, first_priority, client_version, None),
+    )
+    if _over_discovery_limit(plain):
+        return merged
+    verbose_proxy_logger.warning(_DESCRIPTIONS_OVER_DISCOVERY_LIMIT, CODEX_CATALOG_BYTE_LIMIT)
+    return plain
+
+
+def _merged_json(top: Mapping[str, object], upstream: Sequence[Mapping[str, object]], added: _AddedModels) -> str:
+    return _compact_json({**top, "models": [*upstream, *(added.models[position] for position in added.kept)]})
 
 
 @dataclass(frozen=True, slots=True)
