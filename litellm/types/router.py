@@ -305,13 +305,23 @@ def _whole_float_as_int(value: object) -> object:
 _WHOLE_NUMBER: Final = re.compile(r"[+-]?\d+")
 
 
-def _codex_priority_or_none(value: object) -> object:
-    if value is None or (isinstance(value, int) and not isinstance(value, bool)):
+def codex_priority_value(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
         return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
     if isinstance(value, str) and _WHOLE_NUMBER.fullmatch(value.strip()):
         return int(value.strip())
-    verbose_router_logger.warning("model_info.codex_priority %r is not a whole number, so it is ignored", value)
     return None
+
+
+def _codex_priority_or_none(value: object) -> int | None:
+    priority: Final = codex_priority_value(value)
+    if priority is None and value is not None:
+        verbose_router_logger.warning("model_info.codex_priority %r is not a whole number, so it is ignored", value)
+    return priority
 
 
 CodexPriority: TypeAlias = Annotated[int | None, BeforeValidator(_codex_priority_or_none)]

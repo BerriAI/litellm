@@ -124,8 +124,18 @@ def test_invalid_pricing_is_rejected():
 
 @pytest.mark.parametrize(
     ("priority", "expected"),
-    [(-1, -1), ("0", 0), (" -3 ", -3), ("high", None), (2.5, None), (True, None), (False, None), ([1], None)],
-    ids=["integer", "quoted_integer", "padded_quoted_integer", "word", "fraction", "true", "false", "list"],
+    [
+        (-1, -1),
+        ("0", 0),
+        (" -3 ", -3),
+        (1.0, 1),
+        ("high", None),
+        (2.5, None),
+        (True, None),
+        (False, None),
+        ([1], None),
+    ],
+    ids=["integer", "quoted_integer", "padded_quoted_integer", "whole_float", "word", "fraction", "true", "false", "list"],
 )
 def test_a_deployment_keeps_any_codex_priority_and_reads_only_a_whole_number(
     priority: object, expected: int | None

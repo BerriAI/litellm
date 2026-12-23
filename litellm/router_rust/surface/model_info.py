@@ -71,6 +71,7 @@ from litellm.types.router import (
     DiscoveredDeploymentModelInfo,
     LiteLLM_Params,
     ModelGroupInfo,
+    codex_priority_value,
 )
 from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_fields
 from litellm.types.utils import ModelInfo as ModelMapInfo
@@ -284,8 +285,7 @@ def _operator_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
 
 
 def _operator_codex_priority(deployment: Mapping[str, object]) -> int | None:
-    priority: Final = _configured_model_info(deployment).get("codex_priority")
-    return priority if type(priority) is int else None
+    return codex_priority_value(_configured_model_info(deployment).get("codex_priority"))
 
 
 # The ModelGroupInfo fields router-core's group merge compares against, as the model validated them.
