@@ -11,18 +11,22 @@ import sys
 sys.path.insert(
     0, os.path.abspath("../..")
 )  # Adds the parent directory to the system path
+import asyncio
 import configparser
 import contextlib
+import contextvars
 import hashlib
 import itertools
 import json
 import re
 import tempfile
+import threading
 from collections import OrderedDict
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional, TypeVar
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -55,6 +59,78 @@ GUARDRAIL_PROVIDER = "hide-secrets"
 _masked_entity_count: ContextVar[Optional[dict[str, int]]] = ContextVar(
     "hide_secrets_masked_entity_count", default=None
 )
+
+# Scans run off the event loop. Requests with a lot of text are scanned one at a time in arrival order, as they were
+# on the event loop, because overlapping them only makes each one slower. Short requests have their own threads, so
+# they finish beside a queue of long ones.
+_short_scans: Final = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hide-secrets-short-scan")
+_long_scans: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hide-secrets-long-scan")
+_LONG_SCAN_CHARS: Final = 10_000
+_REQUEST_TEXT_FIELDS: Final = ("messages", "input", "prompt", "system", "instructions")
+
+
+def _text_chars(value: JsonValue) -> int:
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, dict):
+        return sum(map(_text_chars, value.values()))
+    if isinstance(value, list):
+        return sum(map(_text_chars, value))
+    return 0
+
+
+class _SharedScanSettings:
+    """detect-secrets keeps the active plugins in process-wide settings, so scans that use one config share them
+    and take turns on the interpreter, which lets a short scan finish beside a long one. A scan with another
+    config waits until the settings are free, and scans that arrive after it wait behind it."""
+
+    def __init__(self) -> None:
+        self._turn: Final = threading.Lock()
+        self._free: Final = threading.Condition()
+        self._config: Mapping[str, object] | None = None
+        self._scans = 0
+        self._installed = contextlib.ExitStack()
+
+    @contextlib.contextmanager
+    def __call__(self, config: Mapping[str, object]) -> Generator[None, None, None]:
+        from detect_secrets.settings import transient_settings
+
+        with self._turn, self._free:
+            _ = self._free.wait_for(lambda: self._scans == 0 or self._config is config)
+            if self._scans == 0:
+                self._installed.enter_context(transient_settings(dict(config)))
+                self._config = config
+            self._scans += 1
+        try:
+            yield
+        finally:
+            with self._free:
+                self._scans -= 1
+                if self._scans == 0:
+                    self._installed.close()
+                    self._config = None
+                    self._free.notify_all()
+
+
+_scan_settings: Final = _SharedScanSettings()
+
+_T = TypeVar("_T")
+
+
+async def _run_scan(scan: Callable[[], _T], *, text_chars: int) -> _T:
+    context: Final = contextvars.copy_context()
+    scanning: Final = asyncio.get_running_loop().run_in_executor(
+        _long_scans if text_chars > _LONG_SCAN_CHARS else _short_scans, context.run, scan
+    )
+    try:
+        return await asyncio.shield(scanning)
+    except asyncio.CancelledError:
+        # A cancelled request is still logged, so its redaction has to finish before the cancellation surfaces.
+        while not scanning.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                _ = await asyncio.wait((scanning,))
+        raise
+
 
 _custom_plugins_path = "file://" + os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "secrets_plugins"
@@ -620,27 +696,25 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
     def __init__(self, detect_secrets_config: Optional[Mapping[str, object]] = None, **kwargs):
         self.user_defined_detect_secrets_config = detect_secrets_config
         self._clean_scans: OrderedDict[bytes, None] = OrderedDict()
+        self._clean_scans_lock: Final = threading.Lock()
         super().__init__(**kwargs)
 
     def scan_message_for_secrets(self, message_content: str) -> list[dict[str, str]]:
-        from detect_secrets.settings import transient_settings
-
         digest: Final = hashlib.sha256(message_content.encode()).digest()
-        if digest in self._clean_scans:
-            self._clean_scans.move_to_end(digest)
-            return []
-        detect_secrets_config = (
-            self.user_defined_detect_secrets_config or _default_detect_secrets_config
-        )
-        with transient_settings(detect_secrets_config):
+        with self._clean_scans_lock:
+            if digest in self._clean_scans:
+                self._clean_scans.move_to_end(digest)
+                return []
+        with _scan_settings(self.user_defined_detect_secrets_config or _default_detect_secrets_config):
             found: Final = _scan_lines(
                 (*message_content.splitlines(), *_quoted_assignments(message_content))
             )
 
         if not found:
-            self._clean_scans[digest] = None
-            if len(self._clean_scans) > _CLEAN_SCAN_CACHE_SIZE:
-                self._clean_scans.popitem(last=False)
+            with self._clean_scans_lock:
+                self._clean_scans[digest] = None
+                if len(self._clean_scans) > _CLEAN_SCAN_CACHE_SIZE:
+                    self._clean_scans.popitem(last=False)
         return [
             {"type": secret_type, "value": value}
             for value, secret_type in sorted(
@@ -729,7 +803,19 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         if not texts or not any(texts):
             return inputs
         _masked_entity_count.set({})
-        return {**inputs, "texts": [self.redact_text(text) for text in texts]}
+        return {
+            **inputs,
+            "texts": await _run_scan(lambda: [self.redact_text(text) for text in texts], text_chars=sum(map(len, texts))),
+        }
+
+    def _redact_request(self, data: dict[str, object], *, skip_tool_message: bool) -> int:
+        return walk_user_text(
+            data,
+            self.redact_text,
+            self.redact_tool_payload,
+            skip_tool_message=skip_tool_message,
+            visit_json=self.redact_json_input,
+        ) + self._redact_prompt(data)
 
     def _redact_prompt(self, data: dict[str, object]) -> int:
         """Redact ``data["prompt"]`` (the text-completion shape, which
@@ -767,13 +853,17 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         _masked_entity_count.set({})
 
         # Covers multimodal list content + Responses-API input.
-        inspected = walk_user_text(
-            data,
-            self.redact_text,
-            self.redact_tool_payload,
-            skip_tool_message=effective_skip_tool_message_for_guardrail(self),
-            visit_json=self.redact_json_input,
-        ) + self._redact_prompt(data)
+        redact: Final = partial(
+            self._redact_request, data, skip_tool_message=effective_skip_tool_message_for_guardrail(self)
+        )
+        # Guardrails running in parallel read the request as soon as this hook yields, so it is redacted first.
+        inspected: Final = (
+            redact()
+            if self.run_in_parallel
+            else await _run_scan(
+                redact, text_chars=sum(_text_chars(data[field]) for field in _REQUEST_TEXT_FIELDS if field in data)
+            )
+        )
 
         if inspected == 0:
             # Image-only, empty-text, and unsupported payloads inspected
