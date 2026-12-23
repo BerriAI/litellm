@@ -25,7 +25,9 @@ _DEADLINE_SECONDS: Final = 20
 # A waiting save holds a connection, and chat needs the rest of the pool.
 _SLOTS: Final = asyncio.Semaphore(4)
 _UNIQUE_VIOLATION: Final = "23505"
-_CONTENTION_STATES: Final = ("40P01", "55P03")  # deadlock detected, lock not available
+_DEADLOCK_DETECTED: Final = "40P01"
+_LOCK_NOT_AVAILABLE: Final = "55P03"
+_CONTENTION_STATES: Final = (_DEADLOCK_DETECTED, _LOCK_NOT_AVAILABLE)
 # SQLSTATE classes: connection, out of resources, server shutdown or statement timeout, system error. 25006: read-only
 _OUTAGE_STATES: Final = ("08", "53", "57", "58", "25006")
 _OUTAGE_CODES: Final = ("P1001", "P2024")  # Prisma: cannot reach the server, no free pooled connection
