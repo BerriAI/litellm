@@ -9047,22 +9047,6 @@ def request_model_access_groups_from_litellm_params(litellm_params: Mapping[str,
     return ()
 
 
-def _has_consistent_chat_counts(usage: Mapping[str, object]) -> bool:
-    """Ignore zero-filled Chat defaults when only Responses counts are populated."""
-    prompt: Final = usage.get("prompt_tokens")
-    completion: Final = usage.get("completion_tokens")
-    total: Final = usage.get("total_tokens")
-    return (
-        type(prompt) is int
-        and type(completion) is int
-        and type(total) is int
-        and prompt >= 0
-        and completion >= 0
-        and total > 0
-        and prompt + completion == total
-    )
-
-
 class StandardLoggingPayloadSetup:
     @staticmethod
     def cleanup_timestamps(
@@ -9344,10 +9328,7 @@ class StandardLoggingPayloadSetup:
         raw_fields: Final = as_str_mapping(_raw)
         if isinstance(raw_fields, dict):
             if ResponseAPILoggingUtils.is_response_api_usage(raw_fields):
-                if response_obj.get("object") == "chat.completion" and _has_consistent_chat_counts(raw_fields):
-                    # Some Chat providers also return Responses counters with a placeholder output_tokens=0.
-                    return {k: v for k, v in raw_fields.items() if k not in ("input_tokens", "output_tokens")}
-                return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(raw_fields).model_dump()
+                return ResponseAPILoggingUtils.usage_for_response(response_obj, raw_fields).model_dump()
             if InteractionsUsageObjectTransformation.is_interactions_usage_object(raw_fields):
                 return InteractionsUsageObjectTransformation.transform_interactions_usage_object(
                     raw_fields

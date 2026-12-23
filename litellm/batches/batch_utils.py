@@ -939,7 +939,7 @@ def _get_batch_job_usage_from_response_body(
 
     _usage_dict: Final = response_body.get("usage", None) or {}
     if ResponseAPILoggingUtils.is_response_api_usage(_usage_dict):
-        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(_usage_dict)
+        return ResponseAPILoggingUtils.usage_for_response(response_body, _usage_dict)
     if custom_llm_provider == "gemini":
         from litellm.llms.gemini.batches.transformation import is_gemini_batch_usage_shape, usage_from_batch_output
 

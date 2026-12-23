@@ -152,11 +152,7 @@ def _no_usage(_key: str, /) -> None:
 def get_usage_object(
     completion_response: object,
 ) -> Usage | None:
-    usage_obj: Final[object] = (
-        completion_response.get("usage")
-        if isinstance(completion_response, dict)
-        else getattr(completion_response, "get", _no_usage)("usage")
-    )
+    usage_obj: Final[object] = getattr(completion_response, "get", _no_usage)("usage")
 
     if isinstance(completion_response, (DecisionsResponse, OpenAIDecisionResponse)):
         return None if completion_response.usage is None else decisions_usage(completion_response.usage)
@@ -175,7 +171,7 @@ def get_usage_object(
         and (isinstance(usage_obj, dict) or isinstance(usage_obj, ResponseAPIUsage))
         and ResponseAPILoggingUtils.is_response_api_usage(usage_obj)
     ):
-        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
+        return ResponseAPILoggingUtils.usage_for_response(completion_response, usage_obj)
     elif isinstance(usage_obj, (TranscriptionUsageDurationObject, TranscriptionUsageTokensObject)):
         return TranscriptionUsageObjectTransformation.transform_transcription_usage_object(usage_obj)
     elif isinstance(usage_obj, dict) and InteractionsUsageObjectTransformation.is_interactions_usage_object(usage_obj):
@@ -295,21 +291,20 @@ def _usage_as_mapping(usage_obj: object) -> Mapping[str, object]:
     return usage_obj  # pyright: ignore[reportReturnType]  # any usage offering get and in is priced, and anything else raises on first use
 
 
-def _chat_shaped_usage(usage: Mapping[str, object]) -> Mapping[str, object]:
+def _chat_shaped_usage(usage: Mapping[str, object], response: object) -> Mapping[str, object]:
     if litellm.AnthropicConfig.is_anthropic_usage_object(usage):
         return litellm.AnthropicConfig().calculate_usage(usage_object=usage, reasoning_content=None).model_dump()
     if ResponseAPILoggingUtils.is_response_api_usage(usage):
-        return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage).model_dump()
+        return ResponseAPILoggingUtils.usage_for_response(response, usage).model_dump()
     if InteractionsUsageObjectTransformation.is_interactions_usage_object(usage):
         return InteractionsUsageObjectTransformation.transform_interactions_usage_object(usage).model_dump()
     return usage
 
 
 def response_token_counts(completion_response: object) -> ResponseTokenCounts:
+    fields: Final = as_str_mapping(completion_response)
     usage_obj: Final[object] = (
-        completion_response.get("usage", {})
-        if isinstance(completion_response, dict)
-        else getattr(completion_response, "usage", {})
+        fields.get("usage", {}) if fields is not None else attribute_or_none(completion_response, "usage")
     )
     if isinstance(usage_obj, BaseModel) and not is_known_usage_objects(usage_obj=usage_obj):
         setattr(
@@ -317,7 +312,7 @@ def response_token_counts(completion_response: object) -> ResponseTokenCounts:
             "usage",
             usage_from_model(usage_obj),
         )
-    usage: Final = _chat_shaped_usage(_usage_as_mapping(usage_obj))
+    usage: Final = _chat_shaped_usage(_usage_as_mapping(usage_obj), completion_response)
     prompt_tokens_details: Final = "prompt_tokens_details" in usage and usage["prompt_tokens_details"]
     return ResponseTokenCounts(
         prompt_tokens=usage.get("prompt_tokens", 0),  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged

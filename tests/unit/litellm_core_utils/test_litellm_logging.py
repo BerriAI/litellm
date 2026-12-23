@@ -7047,7 +7047,9 @@ def test_get_final_response_obj_redacts_the_served_text_when_message_logging_is_
     "kind, prompt, completion, total, output, expected",
     [
         ("chat.completion", 16, 28, 44, 0, (16, 28, 44)),
-        ("chat.completion", 16, 0, 16, 8, (16, 0, 16)),
+        ("chat.completion", 16, 0, 16, 8, (16, 8, 24)),
+        ("chat.completion", 16, 28, 44, 30, (16, 30, 46)),
+        ("response", 16, 28, 16, 0, (16, 0, 16)),
         ("response", 16, 28, 44, 0, (16, 0, 16)),
         ("chat.completion", 0, 0, 0, 8, (16, 8, 24)),
         ("chat.completion", 16, 28, 16, 0, (16, 0, 16)),
