@@ -22,7 +22,7 @@ from litellm.constants import (
     SESSION_ID_INHERITED_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
 )
-from litellm.exceptions import BadRequestError, MissingMessageRoleError
+from litellm.exceptions import BadRequestError, MalformedRequestFieldError, MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.internal_call_metadata import minted_session_metadata, sanitize_user_api_key_auth
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -52,6 +52,59 @@ RESPONSES_API_PROVIDERS: Final = frozenset({"openai"})
 _PROVIDERS_ROUNDING_REASONING_EFFORT: Final = frozenset({"zai"})
 _LOWEST_REASONING_TIERS: Final = ("minimal", "low")
 _UNCONFIRMED_MINIMAL_LOWEST_TIERS: Final = ("low",)
+
+_ANTHROPIC_TOOL_CHOICE_TYPES: Final = ("auto", "any", "tool", "none")
+_MAX_ECHOED_TOOL_CHOICE_TYPE_LENGTH: Final = 64
+
+
+def _malformed_tool_choice_message(tool_choice: object) -> str | None:
+    choice: Final = as_str_mapping(tool_choice)
+    if choice is None:
+        return "tool_choice: Input should be a valid dictionary or object to extract fields from"
+    if "type" not in choice:
+        return "tool_choice.type: Field required"
+    choice_type: Final = choice["type"]
+    if isinstance(choice_type, str) and choice_type in _ANTHROPIC_TOOL_CHOICE_TYPES:
+        return (
+            "tool_choice.tool.name: Input should be a valid string"
+            if choice_type == "tool" and not isinstance(choice.get("name", ""), str)
+            else None
+        )
+    echoed: Final = (
+        repr(choice_type)
+        if isinstance(choice_type, str) and len(choice_type) <= _MAX_ECHOED_TOOL_CHOICE_TYPE_LENGTH
+        else f"<{type(choice_type).__name__}>"
+    )
+    expected: Final = ", ".join(map(repr, _ANTHROPIC_TOOL_CHOICE_TYPES))
+    return f"tool_choice: Input tag {echoed} found using 'type' does not match any of the expected tags: {expected}"
+
+
+def reject_malformed_anthropic_tool_choice(
+    tool_choice: object, *, model: str = "", llm_provider: str | None = "anthropic"
+) -> None:
+    message: Final = _malformed_tool_choice_message(tool_choice)
+    if message is not None:
+        raise MalformedRequestFieldError(
+            message=message,
+            model=model,
+            llm_provider=llm_provider,
+            body={"type": "invalid_request_error", "param": "tool_choice"},
+        )
+
+
+_ToolChoiceT = TypeVar("_ToolChoiceT")
+
+
+def anthropic_tool_choice_to_send(
+    tool_choice: _ToolChoiceT | None, *, dropped: bool, model: str, llm_provider: str | None
+) -> _ToolChoiceT | None:
+    if not tool_choice and tool_choice != {}:
+        return None
+    if dropped and _malformed_tool_choice_message(tool_choice) is not None:
+        return None
+    reject_malformed_anthropic_tool_choice(tool_choice, model=model, llm_provider=llm_provider)
+    return tool_choice
+
 
 ThinkingOffSwitch: TypeAlias = Literal["disabled", "between_tools"]
 

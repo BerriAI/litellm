@@ -649,14 +649,20 @@ def _claude_code_billing_header_only(system: object) -> str | Sequence[object] |
     return billing_header if blocks is None else blocks[:1]
 
 
-def _system_string_after_guardrail(system: str, guardrail_response: str) -> str:
+def _system_string_after_guardrail(
+    system: str, guardrail_response: str
+) -> str | list[dict[str, str]]:  # mutable-ok: API message payload
     billing_header: Final = claude_code_billing_header_text(system, only_claude_code_fields=True)
-    return guardrail_response if billing_header is None else f"{billing_header}\n{guardrail_response}"
+    if billing_header is None:
+        return guardrail_response
+    if not guardrail_response.strip():
+        return billing_header
+    return [{"type": "text", "text": billing_header}, {"type": "text", "text": guardrail_response}]
 
 
 def _string_system_keeping_billing_header(
     system: object, converted_rows: Sequence[Mapping[str, object] | None]
-) -> str | None:
+) -> str | list[dict[str, str]] | None:  # mutable-ok: API message payload
     if not isinstance(system, str) or claude_code_billing_header_text(system) is None:
         return None
     contents: Final = tuple(row["content"] for row in converted_rows if row is not None)
