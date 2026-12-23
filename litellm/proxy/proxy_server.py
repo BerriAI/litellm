@@ -493,6 +493,7 @@ from litellm.messages.dispatch import messages_target
 from litellm.proxy._lazy_features import attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import *
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
+from litellm.proxy.agent_endpoints.change_request_routes import router as change_request_router
 from litellm.proxy.alerting_endpoints.alerts import router as alerts_router
 from litellm.proxy.alerting_endpoints.model_deprecation_alerts import (
     router as model_deprecation_alerts_router,
@@ -23437,6 +23438,7 @@ include_router(app, pass_through_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, health_router, RouteCategory.HEALTH_PROBE)
 include_router(app, deployment_warning_router, RouteCategory.HEALTH_PROBE)
 include_router(app, key_management_router, RouteCategory.MANAGEMENT)
+include_router(app, change_request_router, RouteCategory.MANAGEMENT)
 include_router(app, internal_user_router, RouteCategory.MANAGEMENT)
 include_router(app, daily_activity_router, RouteCategory.MANAGEMENT)
 include_router(app, password_management_router, RouteCategory.MANAGEMENT)

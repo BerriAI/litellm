@@ -579,9 +579,11 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/identity/providers/okta",
     )
 
+    agent_change_routes = ("/v1/change_requests",)
+
     # Backwards-compat union — virtual keys may be configured with
     # allowed_routes=["agent_routes"], which should cover both halves.
-    agent_routes = agent_inference_routes + agent_management_routes
+    agent_routes = agent_inference_routes + agent_management_routes + agent_change_routes
 
     google_routes = [
         "/antigravity/code-assist/v1internal:{method}",
@@ -785,6 +787,7 @@ class LiteLLMRoutes(enum.Enum):
         + key_management_routes
         + mcp_management_routes
         + list(agent_management_routes)
+        + list(agent_change_routes)
         + list(skill_hub_routes)
     )
 
@@ -1051,6 +1054,7 @@ class LiteLLMRoutes(enum.Enum):
         # Agent registry - reads are role-scoped and writes are proxy-admin-gated
         # inside agent_endpoints/endpoints.py
         *agent_management_routes,
+        *agent_change_routes,
         *skill_hub_routes,
     ]  # routes that manage their own allowed/disallowed logic
 

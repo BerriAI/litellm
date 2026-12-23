@@ -156,6 +156,11 @@ def widened_by_roles(
     return rule_then_role
 
 
+def held(caller: UserAPIKeyAuth) -> frozenset[Permission]:
+    """Only what roles gave the caller on this endpoint. Empty for a proxy admin, whose power is not from a role."""
+    return known_permissions(caller.role_permissions)
+
+
 def may(caller: UserAPIKeyAuth, permission: Permission) -> bool:
     """Whether the caller is a proxy admin, or holds the permission through a role on this endpoint."""
     return caller.user_role == LitellmUserRoles.PROXY_ADMIN or permission in caller.role_permissions

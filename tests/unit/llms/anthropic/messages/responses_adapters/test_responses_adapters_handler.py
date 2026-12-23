@@ -2235,6 +2235,53 @@ def test_additional_drop_params_leaves_out_a_listed_speed_and_container(
     assert {"service_tier", "speed", "container", "top_k", "inference_geo"}.isdisjoint(responses_kwargs)
 
 
+@pytest.mark.parametrize("tool_choice", [{}, {"type": "web_search"}, {"name": "lookup"}])
+def test_a_malformed_tool_choice_is_a_400_that_names_the_target_model_and_provider(
+    tool_choice: dict[str, object],
+) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError) as raised:
+        _build_responses_kwargs(
+            model="openai/gpt-5.6",
+            max_tokens=1024,
+            messages=MESSAGES,
+            tools=[LOOKUP_TOOL],
+            tool_choice=tool_choice,
+            extra_kwargs=OPENAI_API,
+        )
+
+    assert raised.value.status_code == 400
+    assert (raised.value.model, raised.value.llm_provider) == ("openai/gpt-5.6", "openai")
+    assert raised.value.body == {"type": "invalid_request_error", "param": "tool_choice"}
+
+
+@pytest.mark.parametrize("tool_choice", [{}, {"type": "web_search"}, {"name": "lookup"}])
+def test_additional_drop_params_leaves_out_a_listed_malformed_tool_choice(tool_choice: dict[str, object]) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        model="openai/gpt-5.6",
+        max_tokens=1024,
+        messages=MESSAGES,
+        tools=[LOOKUP_TOOL],
+        tool_choice=tool_choice,
+        extra_kwargs={**OPENAI_API, "additional_drop_params": ["tool_choice"]},
+    )
+
+    assert "tool_choice" not in responses_kwargs
+    assert responses_kwargs["tools"]
+
+
+def test_additional_drop_params_keeps_the_parallel_call_limit_of_a_listed_tool_choice() -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        model="openai/gpt-5.6",
+        max_tokens=1024,
+        messages=MESSAGES,
+        tools=[LOOKUP_TOOL],
+        tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+        extra_kwargs={**OPENAI_API, "additional_drop_params": ["tool_choice"]},
+    )
+
+    assert responses_kwargs["parallel_tool_calls"] is False
+
+
 WIRE_RESPONSE: Final = {
     "id": "resp_fields",
     "object": "response",
