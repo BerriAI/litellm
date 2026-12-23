@@ -337,10 +337,7 @@ class ModelInfo(MirroredPricingParams):
     # admin-toggled pause flag; mirrors LiteLLM_ProxyModelTable.blocked
     blocked: bool | None = None
     discoverable: bool | None = None
-
-    # order in the Codex model catalog only, lowest first, rows without it after
-    # the rows that set it in listing order, other listing shapes unchanged
-    codex_priority: int | None = None
+    codex_priority: StrictInt | None = None
 
     access_windows: tuple[ModelAccessWindow, ...] | None = None
 

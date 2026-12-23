@@ -1114,6 +1114,34 @@ class TestCodexModelSync:
         entry = self._entries(tmp_path)["gpt-5.5"]
         assert (entry["display_name"], entry["service_tiers"]) == expected
 
+    def test_a_configured_codex_priority_takes_the_order_the_proxy_serves_this_key(self, tmp_path):
+        names = ("first", "second", "prioritized-last")
+        self._sync(
+            self._listing(*(self._row(name) for name in names)),
+            tmp_path,
+            model_info=self._deployments(
+                self._deployment("first"),
+                self._deployment("second"),
+                self._deployment("prioritized-last", codex_priority=0),
+            ),
+            served=_FakeResponse(
+                200,
+                {
+                    "models": [
+                        {"slug": slug, "display_name": slug, "priority": priority, "visibility": "list"}
+                        for priority, slug in enumerate(("prioritized-last", "first", "second"))
+                    ]
+                },
+            ),
+        )
+
+        written = json.loads((tmp_path / "litellm-models.json").read_text())["models"]
+        assert [(model["slug"], model["priority"]) for model in written] == [
+            ("prioritized-last", 0),
+            ("first", 1),
+            ("second", 2),
+        ]
+
     @pytest.mark.parametrize(
         "configured",
         [{"display_name": "Configured"}, {}],
@@ -1246,7 +1274,7 @@ class TestCodexModelSync:
                 _FakeResponse(500),
                 None,
                 [
-                    "litellm: Codex keeps its own display names and service tiers: "
+                    "litellm: Codex keeps its own display names, service tiers and model order: "
                     "http://localhost:4000/v1/models?client_version=0.165.0 served no Codex catalog"
                 ],
             ),
@@ -1254,7 +1282,10 @@ class TestCodexModelSync:
                 {"display_name": "Configured"},
                 None,
                 _FakeRun(version=None),
-                ["litellm: Codex keeps its own display names and service tiers: `codex --version` printed no version"],
+                [
+                    "litellm: Codex keeps its own display names, service tiers and model order: "
+                    "`codex --version` printed no version"
+                ],
             ),
         ],
         ids=["nothing_configured", "served_catalog_fails", "codex_version_unreadable"],

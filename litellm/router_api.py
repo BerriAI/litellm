@@ -1292,7 +1292,8 @@ class RouterRegistry:
         - ``service_tiers``: (was ``get_configured_service_tiers``)
         - ``pinned_reasoning_efforts``: the ``reasoning_effort`` each routable deployment pins
         - ``max_input_tokens``: each routable deployment's own ``model_info.max_input_tokens``
-        - ``codex_priority``: each routable deployment's own ``model_info.codex_priority``
+        - ``codex_priority``: each routable deployment's own ``model_info.codex_priority``, the
+          wildcard routes' for a name only a wildcard serves
         - ``deployment_model_info``: each routable deployment's model info, merged with the pricing map
         - ``supported_endpoints``: each routable deployment's own ``model_info.supported_endpoints``, else its
           underlying model's catalog list, never one another deployment of that model declared

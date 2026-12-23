@@ -1063,13 +1063,14 @@ class HostModelInfo:
         Return the codex_priority each deployment a request from team_id to
         model_name can route to (see _routable_deployments) sets in its own
         model_info, in model_list order, None for a deployment that sets none
-        or a value that is not an integer.
+        or a value that is not an integer. A wildcard-expanded name with no
+        deployment of its own takes the wildcard routes that serve it.
 
-        Returns an empty tuple for wildcard-expanded or unknown names.
+        Returns an empty tuple for unknown names.
         """
-        return tuple(
-            _operator_codex_priority(deployment) for deployment in self._routable_deployments(model_name, team_id)
-        )
+        named: Final = self._routable_deployments(model_name, team_id)
+        deployments: Final = named or tuple(self._core_wildcard_route_deployments(model_name, team_id))
+        return tuple(_operator_codex_priority(deployment) for deployment in deployments)
 
     def _core_get_routable_supported_endpoints(
         self, model_name: str, team_id: str | None = None

@@ -122,6 +122,26 @@ def test_invalid_pricing_is_rejected():
         ModelInfo(id="x", input_cost_per_token="free")
 
 
+@pytest.mark.parametrize("priority", [True, "1", 1.0], ids=["bool", "numeric_string", "float"])
+def test_a_deployment_rejects_a_codex_priority_that_is_not_an_integer(priority: object) -> None:
+    with pytest.raises(ValidationError, match="codex_priority"):
+        Deployment(
+            model_name="in-house-coder",
+            litellm_params=LiteLLM_Params(model="openai/gpt-5.4-mini"),
+            model_info={"codex_priority": priority},
+        )
+
+
+def test_a_deployment_keeps_an_integer_codex_priority() -> None:
+    deployment: Final = Deployment(
+        model_name="in-house-coder",
+        litellm_params=LiteLLM_Params(model="openai/gpt-5.4-mini"),
+        model_info={"codex_priority": -1},
+    )
+
+    assert deployment.model_info.codex_priority == -1
+
+
 @pytest.mark.parametrize(
     "value, expected",
     [

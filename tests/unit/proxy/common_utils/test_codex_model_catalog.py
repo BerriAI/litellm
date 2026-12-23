@@ -494,8 +494,8 @@ def test_priority_is_listing_order():
     ]
 
 
-def test_codex_priority_orders_the_catalog_lowest_first_and_unprioritized_rows_keep_listing_order_after():
-    entries = _models(
+def test_codex_priority_orders_the_catalog_lowest_first_and_unprioritized_rows_keep_listing_order_after() -> None:
+    entries: Final = _models(
         _row("claude-first"),
         _row("gpt-b", codex_priority=1),
         _row("plain-middle"),
@@ -514,15 +514,15 @@ def test_codex_priority_orders_the_catalog_lowest_first_and_unprioritized_rows_k
     ]
 
 
-def test_codex_priority_survives_the_byte_limit_ahead_of_a_tiered_unprioritized_row():
-    rows = (
+def test_codex_priority_survives_the_byte_limit_ahead_of_a_tiered_unprioritized_row() -> None:
+    rows: Final = (
         _row("tiered-first", service_tiers=["ultrafast"]),
         _row("plain-middle"),
         _row("prioritized-last", codex_priority=0),
     )
-    limit = len(_body(rows[2], byte_limit=None).json.encode())
+    limit: Final = len(_body(rows[2], byte_limit=None).json.encode())
 
-    body = _body(*rows, byte_limit=limit)
+    body: Final = _body(*rows, byte_limit=limit)
 
     assert body.listed == ("prioritized-last",)
     assert body.left_out == ("tiered-first", "plain-middle")
@@ -531,21 +531,29 @@ def test_codex_priority_survives_the_byte_limit_ahead_of_a_tiered_unprioritized_
     ]
 
 
-def test_merged_catalog_orders_added_rows_by_codex_priority_after_the_upstream_entries():
-    upstream = json.dumps({"models": [{"slug": "upstream-model", "priority": 4}]}).encode()
-    rows = (_row("claude-first"), _row("gpt-b", codex_priority=1), _row("gpt-a", codex_priority=0))
+def test_merged_catalog_orders_added_rows_by_codex_priority_after_the_upstream_entries() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 4}]}).encode()
+    rows: Final = (_row("claude-first"), _row("gpt-b", codex_priority=1), _row("gpt-a", codex_priority=0))
 
-    added = json.loads(merged_codex_catalog(upstream, rows, stock=_STOCK, instructions=_PROMPT))["models"][1:]
+    merged: Final = merged_codex_catalog(upstream, rows, stock=_STOCK, instructions=_PROMPT)
 
-    assert [(entry["slug"], entry["priority"]) for entry in added] == [
+    assert merged is not None
+    assert [(entry["slug"], entry["priority"]) for entry in json.loads(merged)["models"][1:]] == [
         ("gpt-a", 5),
         ("gpt-b", 6),
         ("claude-first", 7),
     ]
 
 
-def test_model_list_body_orders_by_the_codex_priority_the_key_team_routes_to():
-    router = litellm.Router(
+def _chat_listing(*names: str) -> tuple[tuple[ModelInfoResponse, ...], tuple[tuple[str, str], ...]]:
+    rows: Final[tuple[ModelInfoResponse, ...]] = tuple(
+        {"id": name, "object": "model", "created": 0, "owned_by": "openai", "mode": "chat"} for name in names
+    )
+    return rows, tuple((name, name) for name in names)
+
+
+def test_model_list_body_orders_by_the_codex_priority_the_key_team_routes_to() -> None:
+    router: Final = litellm.Router(
         model_list=[
             {"model_name": "claude-first", "litellm_params": {"model": "anthropic/claude-x"}},
             {
@@ -570,14 +578,10 @@ def test_model_list_body_orders_by_the_codex_priority_the_key_team_routes_to():
             },
         ]
     )
-    listing = tuple(
-        {"id": name, "object": "model", "created": 0, "owned_by": "openai", "mode": "chat"}
-        for name in ("claude-first", "gpt-second", "shared-gpt")
-    )
-    entries = tuple((name, name) for name in ("claude-first", "gpt-second", "shared-gpt"))
+    listing, entries = _chat_listing("claude-first", "gpt-second", "shared-gpt")
 
-    team_body = json.loads(codex_model_list_body(listing, entries, router, team_id="team-1"))
-    teamless_body = json.loads(codex_model_list_body(listing, entries, router))
+    team_body: Final = json.loads(codex_model_list_body(listing, entries, router, team_id="team-1"))
+    teamless_body: Final = json.loads(codex_model_list_body(listing, entries, router))
 
     assert [(entry["slug"], entry["priority"]) for entry in team_body["models"]] == [
         ("shared-gpt", 0),
@@ -588,6 +592,30 @@ def test_model_list_body_orders_by_the_codex_priority_the_key_team_routes_to():
         ("gpt-second", 0),
         ("shared-gpt", 1),
         ("claude-first", 2),
+    ]
+
+
+def test_a_wildcard_routes_codex_priority_orders_the_models_it_expands_to() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "claude-first", "litellm_params": {"model": "anthropic/claude-x"}},
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"codex_priority": 5},
+            },
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"codex_priority": 0}},
+        ]
+    )
+    listing, entries = _chat_listing("claude-first", "in-house-coder", "openai/gpt-x", "openai/gpt-y")
+
+    body: Final = json.loads(codex_model_list_body(listing, entries, router))
+
+    assert [(entry["slug"], entry["priority"]) for entry in body["models"]] == [
+        ("openai/gpt-x", 0),
+        ("openai/gpt-y", 1),
+        ("in-house-coder", 2),
+        ("claude-first", 3),
     ]
 
 

@@ -158,7 +158,8 @@ class CodexCatalogRow:
     `configured_max_input_tokens` one `model_info.max_input_tokens` per deployment the same way.
     `deployment_capabilities` holds what each deployment's model info, merged with the cost map,
     declares. `supported_reasoning_efforts` is the model group's, None when unknown. `codex_priority`
-    is the smallest `model_info.codex_priority` its routable deployments set, None when none sets one."""
+    is the smallest `model_info.codex_priority` its routable deployments set, or the wildcard routes
+    serving it when it has none of its own, None when none sets one."""
 
     id: str
     mode: str | None = None

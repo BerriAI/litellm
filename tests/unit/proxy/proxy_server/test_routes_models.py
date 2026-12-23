@@ -565,18 +565,35 @@ def test_codex_format_wins_over_the_anthropic_header(client, auth_as, patched_mo
     assert list(response.json()) == ["models"]
 
 
+@pytest.fixture
+def router_with_codex_priorities(monkeypatch: pytest.MonkeyPatch) -> Router:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gpt-4", "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"}},
+            {
+                "model_name": "claude-sonnet",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "sk-ant-test"},
+                "model_info": {"codex_priority": 0},
+            },
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    return router
+
+
+@pytest.mark.usefixtures("router_with_codex_priorities")
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])
-def test_codex_priority_reorders_only_the_codex_shape(client, auth_as, patched_models, path):
+def test_codex_priority_reorders_only_the_codex_shape(client: TestClient, auth_as: _AuthAs, path: str) -> None:
     """``model_info.codex_priority`` puts a model first in the Codex catalog and leaves the OpenAI
     and Anthropic shapes in listing order."""
-    patched_models.get_configured_codex_priorities = MagicMock(
-        side_effect=lambda model_name, team_id=None: (0,) if model_name == "claude-sonnet" else (None,)
-    )
-
     with auth_as():
-        codex_response = client.get(path, params={"client_version": "0.159.3"})
-        openai_response = client.get(path)
-        anthropic_response = client.get(path, headers={"anthropic-version": "2023-06-01"})
+        codex_response: Final = client.get(path, params={"client_version": "0.159.3"})
+        openai_response: Final = client.get(path)
+        anthropic_response: Final = client.get(path, headers={"anthropic-version": "2023-06-01"})
 
     assert [(m["slug"], m["priority"]) for m in codex_response.json()["models"]] == [
         ("claude-sonnet", 0),

@@ -21,6 +21,7 @@ from pydantic import (
     NonNegativeInt,
     PositiveInt,
     PrivateAttr,
+    StrictInt,
     TypeAdapter,
     ValidationError,
     ValidationInfo,
@@ -1277,7 +1278,7 @@ class ModelInfo(LiteLLMPydanticObjectBase):
         | None
     )
     discoverable: bool | None = None
-    codex_priority: int | None = None
+    codex_priority: StrictInt | None = None
 
     model_config = ConfigDict(protected_namespaces=(), extra="allow")
 
