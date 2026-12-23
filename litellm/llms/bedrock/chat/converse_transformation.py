@@ -3587,6 +3587,55 @@ class AmazonConverseConfig(BaseConfig):
         return thinking_blocks_list
 
     @staticmethod
+    def _text_written_before_reasoning(content_blocks: Sequence[ContentBlock]) -> tuple[int, ...]:
+        """
+        For each ``reasoningContent`` block, the length of the response text written before it.
+        """
+        written = 0
+        offsets: Final[list[int]] = []
+        for content in content_blocks:
+            if "text" in content:
+                written += len(parse_content_for_reasoning(content["text"])[1] or "")
+            if "reasoningContent" in content:
+                offsets.append(written)
+            if "citationsContent" in content:
+                written += sum(
+                    len(text)
+                    for part in content["citationsContent"].get("content") or ()
+                    if isinstance(text := part.get("text"), str)
+                )
+        return tuple(offsets)
+
+    @staticmethod
+    def _written_after_text(
+        thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+        content_blocks: Sequence[ContentBlock],
+    ) -> list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
+        """
+        A thinking block is signed over the text written before it, so a block
+        that follows text carries the length of that text as ``text_offset``.
+        """
+        signed_positions: Final = tuple(
+            index
+            for index, block in enumerate(
+                content["reasoningContent"] for content in content_blocks if "reasoningContent" in content
+            )
+            if "reasoningText" in block or "redactedContent" in block
+        )
+        offsets: Final = AmazonConverseConfig._text_written_before_reasoning(content_blocks)
+        if len(signed_positions) != len(thinking_blocks):
+            return list(thinking_blocks)
+        result: Final[list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]] = []
+        for block, position in zip(thinking_blocks, signed_positions):
+            if not offsets[position]:
+                result.append(block)
+            elif block["type"] == "thinking":
+                result.append({**block, "text_offset": offsets[position]})
+            else:
+                result.append({**block, "text_offset": offsets[position]})
+        return result
+
+    @staticmethod
     def _parse_cache_details(usage: ConverseTokenUsageBlock) -> "CacheCreationTokenDetails | None":
         """Split ``cacheDetails`` into 5m/1h buckets, or ``None`` unless the split fully
         accounts for ``cacheWriteInputTokens``, since a partial or unrecognized-ttl
@@ -4082,7 +4131,9 @@ class AmazonConverseConfig(BaseConfig):
 
         if reasoningContentBlocks is not None:
             chat_completion_message["reasoning_content"] = self._transform_reasoning_content(reasoningContentBlocks)
-            chat_completion_message["thinking_blocks"] = self._transform_thinking_blocks(reasoningContentBlocks)
+            chat_completion_message["thinking_blocks"] = self._written_after_text(
+                self._transform_thinking_blocks(reasoningContentBlocks), message["content"] if message else ()
+            )
         chat_completion_message["content"] = content_str
         sent_tools: Final = _with_extra_body_fields(optional_params, True).get("tools")
         tools_as_sent: Final = None if sent_tools is None else _TOOLS_AS_SENT.validate_python(sent_tools)

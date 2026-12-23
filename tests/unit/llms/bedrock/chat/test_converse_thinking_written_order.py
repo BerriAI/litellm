@@ -1,0 +1,145 @@
+"""
+Claude signs each thinking block over the text written before it. Bedrock
+Converse answers 400 "Invalid signature in thinking block" when a turn that
+wrote thinking after text goes back with the thinking moved ahead of the text.
+"""
+
+import asyncio
+
+import pytest
+
+from litellm.litellm_core_utils.prompt_templates.factory import (
+    BedrockConverseMessagesProcessor,
+    _bedrock_converse_messages_pt,
+)
+from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
+
+MODEL = "us.anthropic.claude-opus-5-6"
+TOOL_CALLS = [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}]
+
+
+def _reasoning(text: str, signature: str) -> dict:
+    return {"reasoningContent": {"reasoningText": {"text": text, "signature": signature}}}
+
+
+def _thinking(text: str, signature: str, **extra: int) -> dict:
+    return {"type": "thinking", "thinking": text, "signature": signature, **extra}
+
+
+def _assistant_content(assistant_message: dict, use_async: bool, earlier_text: str | None = None) -> list:
+    messages = [
+        {"role": "user", "content": "hi"},
+        *([{"role": "assistant", "content": earlier_text}] if earlier_text else []),
+        {**assistant_message, "role": "assistant", "tool_calls": TOOL_CALLS},
+        {"role": "tool", "tool_call_id": "call_1", "content": "18C"},
+    ]
+    if use_async:
+        converted = asyncio.run(
+            BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, MODEL, "bedrock_converse")
+        )
+    else:
+        converted = _bedrock_converse_messages_pt(messages, MODEL, "bedrock_converse")
+    return [block for block in converted[1]["content"] if "toolUse" not in block]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_request_puts_thinking_back_where_text_offset_says(use_async: bool):
+    content = _assistant_content(
+        {
+            "content": "PlanAnswerEnd",
+            "thinking_blocks": [
+                _thinking("t0", "s0"),
+                _thinking("t1", "s1", text_offset=4),
+                _thinking("t2", "s2", text_offset=10),
+            ],
+        },
+        use_async,
+    )
+    assert content == [
+        _reasoning("t0", "s0"),
+        {"text": "Plan"},
+        _reasoning("t1", "s1"),
+        {"text": "Answer"},
+        _reasoning("t2", "s2"),
+        {"text": "End"},
+    ]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_request_keeps_thinking_inside_list_content_in_place(use_async: bool):
+    block = _thinking("t1", "s1")
+    content = _assistant_content(
+        {
+            "content": [{"type": "text", "text": "Plan"}, block, {"type": "text", "text": "Answer"}],
+            "thinking_blocks": [block],
+        },
+        use_async,
+    )
+    assert content == [{"text": "Plan"}, _reasoning("t1", "s1"), {"text": "Answer"}]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_request_without_text_offset_still_sends_thinking_first(use_async: bool):
+    content = _assistant_content(
+        {"content": "Answer", "thinking_blocks": [_thinking("t0", "s0"), _thinking("t1", "s1")]}, use_async
+    )
+    assert content == [_reasoning("t0", "s0"), _reasoning("t1", "s1"), {"text": "Answer"}]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_request_keeps_thinking_after_the_text_of_an_earlier_assistant_message(use_async: bool):
+    content = _assistant_content(
+        {"content": "Answer", "thinking_blocks": [_thinking("t1", "s1")]}, use_async, earlier_text="Plan"
+    )
+    assert content == [{"text": "Plan"}, _reasoning("t1", "s1"), {"text": "Answer"}]
+
+
+def test_response_marks_thinking_written_after_text():
+    response = {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    _reasoning("t0", "s0"),
+                    {"text": "Plan"},
+                    _reasoning("t1", "s1"),
+                    {"text": "Answer"},
+                    {"reasoningContent": {"redactedContent": "cmVkYWN0ZWQ="}},
+                    {"toolUse": {"toolUseId": "call_1", "name": "get_weather", "input": {}}},
+                ],
+            }
+        }
+    }
+    config = AmazonConverseConfig()
+    blocks = config._written_after_text(
+        config._transform_thinking_blocks(
+            [
+                block["reasoningContent"]
+                for block in response["output"]["message"]["content"]
+                if "reasoningContent" in block
+            ]
+        ),
+        response["output"]["message"]["content"],
+    )
+    assert [block.get("text_offset") for block in blocks] == [None, 4, 10]
+    assert [block["type"] for block in blocks] == ["thinking", "thinking", "redacted_thinking"]
+
+
+def test_stream_marks_first_fragment_of_thinking_written_after_text():
+    decoder = AWSEventStreamDecoder(model=MODEL)
+    events = [
+        {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "t0"}}},
+        {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "s0"}}},
+        {"contentBlockIndex": 1, "delta": {"text": "Plan"}},
+        {"contentBlockIndex": 2, "delta": {"reasoningContent": {"text": "t1"}}},
+        {"contentBlockIndex": 2, "delta": {"reasoningContent": {"signature": "s1"}}},
+        {"contentBlockIndex": 3, "delta": {"text": "Answer"}},
+        {"contentBlockIndex": 4, "start": {"reasoningContent": {"redactedContent": "cmVkYWN0ZWQ="}}},
+    ]
+    offsets = [
+        block.get("text_offset")
+        for event in events
+        for block in decoder.converse_chunk_parser(event).choices[0].delta.get("thinking_blocks") or ()
+    ]
+    assert offsets == [None, None, 4, None, 10]
