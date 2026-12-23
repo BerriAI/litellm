@@ -638,6 +638,22 @@ class _UploadThatRefusesWholeReads(io.BytesIO):
         return super().read(size)
 
 
+class _UploadWithoutSeekable:
+    """What Starlette hands over on Python 3.10, where SpooledTemporaryFile has no seekable()."""
+
+    def __init__(self, content: bytes) -> None:
+        self._buffer: Final = _UploadThatRefusesWholeReads(content)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buffer.read(size)
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        return self._buffer.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._buffer.tell()
+
+
 def _one_second_wav() -> bytes:
     buffer: Final = io.BytesIO()
     with wave.open(buffer, "wb") as wav:
@@ -665,3 +681,13 @@ def test_request_duration_of_a_seekable_upload_matches_its_bytes_without_reading
     assert calculate_request_duration(("a.wav", upload)) == calculate_request_duration(content) == 1.0
     assert upload.tell() == len(content), "probing the duration must leave the upload where the caller had it"
     assert not upload.closed, "the upload is still needed for the provider request"
+
+
+def test_an_upload_without_seekable_is_hashed_and_probed_without_reading_it_whole():
+    content: Final = _one_second_wav() + os.urandom(2 * 1024 * 1024)
+    upload: Final = _UploadWithoutSeekable(content)
+    _ = upload.seek(7)
+
+    assert get_audio_file_content_hash(("a.wav", upload)) == get_audio_file_content_hash(("a.wav", content))
+    assert calculate_request_duration(("a.wav", upload)) == 1.0
+    assert upload.tell() == 7, "hashing and probing must leave the upload where the caller had it"

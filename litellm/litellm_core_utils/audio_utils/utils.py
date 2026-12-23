@@ -251,7 +251,18 @@ class _SeekableUpload(Protocol):
 
     def tell(self) -> int: ...
 
+
+class _SaysWhetherSeekable(Protocol):
     def seekable(self) -> bool: ...
+
+
+def _seekable_upload(candidate: object) -> _SeekableUpload | None:
+    if not has_attributes(candidate, _SeekableUpload, "read", "seek", "tell"):
+        return None
+    # tempfile.SpooledTemporaryFile, which Starlette uploads are, has no seekable() before Python 3.11
+    if has_attributes(candidate, _SaysWhetherSeekable, "seekable") and not candidate.seekable():
+        return None
+    return candidate
 
 
 def _seekable_content_hash(handle: _SeekableUpload) -> str:
@@ -305,12 +316,9 @@ def get_audio_file_content_hash(file_obj: object) -> str:
             except OSError:
                 fallback_filename = str(file_content_obj)
                 file_content = None
-        elif (
-            has_attributes(file_content_obj, _SeekableUpload, "read", "seek", "tell", "seekable")
-            and file_content_obj.seekable()
-        ):
+        elif (seekable_upload := _seekable_upload(file_content_obj)) is not None:
             try:
-                return _seekable_content_hash(file_content_obj)
+                return _seekable_content_hash(seekable_upload)
             except OSError:
                 file_content = None
         elif file_content_obj is not None and has_attributes(file_content_obj, _ReadableFile, "read"):
@@ -394,8 +402,8 @@ def calculate_request_duration(file: FileTypes) -> float | None:
         return None
 
     try:
-        handle: Final = _upload_handle(file)
-        if has_attributes(handle, _SeekableUpload, "read", "seek", "tell", "seekable") and handle.seekable():
+        handle: Final = _seekable_upload(_upload_handle(file))
+        if handle is not None:
             position: Final = handle.tell()
             _ = handle.seek(0)
             try:
