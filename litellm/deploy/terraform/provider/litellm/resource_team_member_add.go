@@ -113,8 +113,13 @@ const memberSettingsInSyncAttr = "member_settings_in_sync"
 
 // The resource has one settings block for all members, so state can only show
 // one member's values. When members differ, this plans a change of its own so
-// the drift is never hidden behind a member that still matches.
+// the drift is never hidden behind a member that still matches. State written
+// before this attribute existed has no value for it until a refresh sets one,
+// and planning one there would rewrite every member of an unchanged resource.
 func planMemberSettingsInSync(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
+	if state := d.GetRawState(); d.Id() != "" && !state.IsNull() && state.GetAttr(memberSettingsInSyncAttr).IsNull() {
+		return nil
+	}
 	return d.SetNew(memberSettingsInSyncAttr, true)
 }
 

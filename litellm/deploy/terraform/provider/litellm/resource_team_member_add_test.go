@@ -1,6 +1,7 @@
 package litellm
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -489,4 +491,50 @@ func TestTeamMemberAddSendsBudgetOnlyAsConfigured(t *testing.T) {
 
 	planAndApplyTeamMember(t, res, client, nil, config([]string{"user-1"}, 0))
 	assertMemberBudget(t, "create with an explicit zero", lastTeamMemberPayload(t, requests, "/team/member_add"), true, float64(0))
+}
+
+func TestTeamMemberAddPlansSettingsInSyncOnlyOnceRefreshHasSetIt(t *testing.T) {
+	res := resourceLiteLLMTeamMemberAdd()
+	members := []interface{}{map[string]interface{}{"user_id": "user-1", "role": "user"}}
+	cfg := terraform.NewResourceConfigRaw(map[string]interface{}{"team_id": "team-1", "member": members})
+
+	cases := []struct {
+		name     string
+		inSync   cty.Value
+		wantPlan bool
+	}{
+		{"state from before the attribute existed", cty.NullVal(cty.Bool), false},
+		{"refresh found members that differ", cty.False, true},
+		{"refresh found members in sync", cty.True, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{"team_id": "team-1", "member": members})
+			d.SetId("team-1")
+			if !tc.inSync.IsNull() {
+				if err := d.Set(memberSettingsInSyncAttr, tc.inSync.True()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state := d.State()
+			raw := map[string]cty.Value{}
+			for name, ty := range res.CoreConfigSchema().ImpliedType().AttributeTypes() {
+				raw[name] = cty.NullVal(ty)
+			}
+			raw[memberSettingsInSyncAttr] = tc.inSync
+			state.RawState = cty.ObjectVal(raw)
+
+			diff, err := res.Diff(context.Background(), state, cfg, nil)
+			if err != nil {
+				t.Fatalf("diff failed: %v", err)
+			}
+			planned := false
+			if diff != nil {
+				_, planned = diff.Attributes[memberSettingsInSyncAttr]
+			}
+			if planned != tc.wantPlan {
+				t.Errorf("planned %s = %v, want %v (diff %+v)", memberSettingsInSyncAttr, planned, tc.wantPlan, diff)
+			}
+		})
+	}
 }
