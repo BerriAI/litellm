@@ -22,13 +22,23 @@ import { ARIA_AGENT_LABEL } from "./aria-brand";
 import { type LiteAdminSession } from "./useLiteAdmin";
 import { LiteAdminContext } from "./LiteAdminContext";
 
-const AriaSession = lazy(() => import("./AriaSession"));
+const loadAriaSession = () => lazy(() => import("./AriaSession"));
+const firstAriaLoad = () => ({ Session: loadAriaSession(), attempt: 0, failed: false });
+const retryFailedAriaLoad = (load: ReturnType<typeof firstAriaLoad>) =>
+  load.failed ? { Session: loadAriaSession(), attempt: load.attempt + 1, failed: false } : load;
 
-class AriaLoadBoundary extends Component<{ fallback: ReactNode; children: ReactNode }, { failed: boolean }> {
+class AriaLoadBoundary extends Component<
+  { fallback: ReactNode; onError: () => void; children: ReactNode },
+  { failed: boolean }
+> {
   state = { failed: false };
 
   static getDerivedStateFromError() {
     return { failed: true };
+  }
+
+  componentDidCatch() {
+    this.props.onError();
   }
 
   render() {
@@ -101,14 +111,18 @@ export function LiteAdminFrame({ children }: { children: ReactNode }) {
   const router = useRouter();
   const [started, setStarted] = useState(false);
   const [pageContainer, updatePageContainer] = useState<HTMLDivElement | null>(null);
+  const [aria, setAria] = useState(firstAriaLoad);
   const setPageContainer = useCallback((container: HTMLDivElement | null) => {
     updatePageContainer(container);
-    if (container) setStarted(true);
+    if (!container) return;
+    setStarted(true);
+    setAria(retryFailedAriaLoad);
   }, []);
   const [openedSession, setOpenedSession] = useState(sessionKey);
   if (openedSession !== sessionKey) {
     setOpenedSession(sessionKey);
     setStarted(Boolean(pageContainer));
+    setAria(retryFailedAriaLoad);
   }
   useEffect(() => {
     if (sessionKey === null) return;
@@ -139,9 +153,13 @@ export function LiteAdminFrame({ children }: { children: ReactNode }) {
     >
       {children}
       {configured && started && (
-        <AriaLoadBoundary fallback={<AriaPagePlaceholder container={pageContainer} failed />}>
+        <AriaLoadBoundary
+          key={aria.attempt}
+          fallback={<AriaPagePlaceholder container={pageContainer} failed />}
+          onError={() => setAria((load) => ({ ...load, failed: true }))}
+        >
           <Suspense fallback={<AriaPagePlaceholder container={pageContainer} failed={false} />}>
-            <AriaSession key={configured.key} session={configured.session} open={Boolean(pageContainer)} />
+            <aria.Session key={configured.key} session={configured.session} open={Boolean(pageContainer)} />
           </Suspense>
         </AriaLoadBoundary>
       )}

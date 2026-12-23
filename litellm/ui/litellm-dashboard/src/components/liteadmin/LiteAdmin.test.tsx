@@ -2,7 +2,9 @@ import { render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { LiteAdminFrame, LiteAdminPage } from "./LiteAdmin";
 
-const { chunk } = vi.hoisted(() => ({ chunk: { load: (): Promise<never> => new Promise(() => undefined) } }));
+const { chunk } = vi.hoisted(() => ({
+  chunk: { load: (): Promise<{ default: () => string }> => new Promise(() => undefined) },
+}));
 
 vi.mock("./AriaSession", () => chunk.load());
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
@@ -57,4 +59,23 @@ it("keeps the dashboard and reports Aria unavailable when its chunk fails to loa
 
   expect(await screen.findByRole("alert")).toHaveTextContent("Aria is not available for this session.");
   expect(screen.getByText("Dashboard navigation")).toBeInTheDocument();
+});
+
+it("loads Aria again when the page is reopened after a failed chunk load", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  chunk.load = () => Promise.reject(new Error("ChunkLoadError"));
+  vi.resetModules();
+  const failing = await import("./LiteAdmin");
+  const frame = (onAriaPage: boolean) => (
+    <failing.LiteAdminFrame>{onAriaPage && <failing.LiteAdminPage />}</failing.LiteAdminFrame>
+  );
+  const { rerender } = render(frame(true));
+  expect(await screen.findByRole("alert")).toBeInTheDocument();
+
+  chunk.load = () => Promise.resolve({ default: () => "Aria conversation" });
+  rerender(frame(false));
+  rerender(frame(true));
+
+  expect(await screen.findByText("Aria conversation")).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
