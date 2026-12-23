@@ -457,8 +457,14 @@ class FalAIVideoConfig(BaseVideoConfig):
         duration: Final[str | None] = _duration_value(seconds)
         if duration is None:
             raise ValueError("fal.ai seconds must be a numeric value")
+        if duration == "auto" and not profile.integer_duration:
+            return MappingProxyType({"duration": duration})
         if duration == "auto":
-            return MappingProxyType({}) if profile.integer_duration else MappingProxyType({"duration": duration})
+            return (
+                MappingProxyType({})
+                if profile.default_duration is None
+                else MappingProxyType({"duration": int(profile.default_duration)})
+            )
         return MappingProxyType({"duration": int(duration) if profile.integer_duration else duration})
 
     def validate_environment(

@@ -1168,8 +1168,27 @@ def test_first_class_video_fields_are_rejected_or_dropped(field: str) -> None:
             {"duration_seconds": 5.0, "video_resolution": "768p"},
             5 * 0.75,
         ),
+        (
+            "tbc/mischief/mischief-1/image-to-video",
+            {"seconds": "auto", "size": "480p"},
+            {"duration": 5, "resolution": "480p"},
+            {"duration_seconds": 5.0, "video_resolution": "480p"},
+            5 * 0.25,
+        ),
+        (
+            "tbc/mischief/mischief-2/image-to-video",
+            {"seconds": "auto"},
+            {"duration": 5},
+            {"duration_seconds": 5.0, "video_resolution": "768p"},
+            5 * 0.75,
+        ),
     ],
 )
+# Fal facts these cases rely on, read 2026-12-23
+# https://fal.ai/models/tbc/mischief/mischief-1/image-to-video/llms.txt
+#   duration is the integer 3 or 5 and defaults to 5, resolution is 480p or 720p and defaults to 720p
+# https://fal.ai/models/tbc/mischief/mischief-2/image-to-video/llms.txt
+#   duration is the integer 5, 10 or 15 and defaults to 5, there is no resolution field, output is 768p
 async def test_mischief_sends_only_fields_fal_accepts_and_bills_the_clip_fal_renders(
     monkeypatch: pytest.MonkeyPatch,
     model: str,
