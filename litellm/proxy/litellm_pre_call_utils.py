@@ -2443,6 +2443,12 @@ class TenantLoggingMetadata(TypedDict):
     user_api_key_team_metadata: ReadOnly[Mapping[str, object] | None]
 
 
+def _signed_in_without_a_key(caller: UserAPIKeyAuth) -> bool:
+    return caller.jwt_claims is not None or (
+        caller.token is None and (caller.authenticated_by_custom_auth or caller.via_trusted_header)
+    )
+
+
 class LiteLLMProxyRequestSetup:
     @staticmethod
     def get_tenant_logging_metadata(user_api_key_dict: UserAPIKeyAuth) -> TenantLoggingMetadata:
@@ -2881,12 +2887,17 @@ class LiteLLMProxyRequestSetup:
         return data
 
     @staticmethod
-    def get_logged_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    def get_own_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
         if user_api_key_dict.is_session_token and user_api_key_dict.key_alias:
             return user_api_key_dict.key_alias
-        if user_api_key_dict.api_key is None and user_api_key_dict.jwt_claims is not None and user_api_key_dict.user_id:
-            return f"{JWT_SESSION_KEY_PREFIX}-{user_api_key_dict.user_id}"
         return user_api_key_dict.api_key
+
+    @staticmethod
+    def get_logged_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
+        own_api_key: Final = LiteLLMProxyRequestSetup.get_own_api_key(user_api_key_dict)
+        if own_api_key is None and user_api_key_dict.user_id and _signed_in_without_a_key(user_api_key_dict):
+            return f"{JWT_SESSION_KEY_PREFIX}-{user_api_key_dict.user_id}"
+        return own_api_key
 
     @staticmethod
     def get_sanitized_user_information_from_key(

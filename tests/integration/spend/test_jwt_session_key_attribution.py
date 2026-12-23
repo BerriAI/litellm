@@ -2,13 +2,14 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from itertools import chain
 from pathlib import Path
-from typing import Final
+from typing import Final, TypeAlias
 
 import httpx
 import jwt
@@ -30,6 +31,22 @@ KEY_ID: Final = "integration-jwt-signing-key"
 UNREACHABLE_BASE: Final = "http://127.0.0.1:9/v1"
 ANTHROPIC_PASS_THROUGH_MODEL: Final = "claude-sonnet-5-5"
 ADMIN_ONLY_ENTRYPOINTS: Final = frozenset({"queue"})
+CUSTOM_AUTH_DOUBLE: Final = """
+import os
+
+from fastapi import Request
+
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+
+
+async def user_api_key_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
+    if api_key == os.environ["LITELLM_MASTER_KEY"]:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.PROXY_ADMIN)
+    _, team_id, user_id, own_key = api_key.split(":")
+    return UserAPIKeyAuth(team_id=team_id, user_id=user_id or None, api_key=own_key or None)
+"""
+
+SendChat: TypeAlias = Callable[[str, str, str], httpx.Response]
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +63,15 @@ class JwtProxy:
             algorithm="RS256",
             headers={"kid": KEY_ID},
         )
+
+
+@dataclass(frozen=True, slots=True)
+class CustomAuthProxy:
+    gateway: Gateway
+    provider: Wire
+
+    def token(self, team_id: str, subject: str | None = None, own_key: str = "") -> str:
+        return f"custom:{team_id}:{subject or ''}:{own_key}"
 
 
 def _chat_completion(marker: str) -> dict[str, JsonValue]:
@@ -131,6 +157,13 @@ def _provider(request: Request) -> Reply:
     return Reply(body=json.dumps(_chat_completion(marker)).encode())
 
 
+def _config_with(directory: Path, general_settings: Mapping[str, JsonValue]) -> Path:
+    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    path: Final = directory / "jwt_session_key.yaml"
+    path.write_text(yaml.safe_dump({**config, "general_settings": {**config["general_settings"], **general_settings}}))
+    return path
+
+
 @contextmanager
 def _jwt_proxy(
     tmp_path_factory: pytest.TempPathFactory, general_settings: Mapping[str, JsonValue]
@@ -138,20 +171,13 @@ def _jwt_proxy(
     signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_jwk: Final = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key()))
     directory: Final = tmp_path_factory.mktemp("jwt-session-key")
-    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
-    path: Final = directory / "jwt_session_key.yaml"
-    path.write_text(
-        yaml.safe_dump(
-            {
-                **config,
-                "general_settings": {
-                    **config["general_settings"],
-                    "enable_jwt_auth": True,
-                    "litellm_jwtauth": {"user_id_jwt_field": "sub", "team_id_jwt_field": "team_id"},
-                    **general_settings,
-                },
-            }
-        )
+    path: Final = _config_with(
+        directory,
+        {
+            "enable_jwt_auth": True,
+            "litellm_jwtauth": {"user_id_jwt_field": "sub", "team_id_jwt_field": "team_id"},
+            **general_settings,
+        },
     )
 
     def jwks(request: Request) -> Reply:
@@ -180,6 +206,29 @@ def _jwt_proxy(
 def jwt_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[JwtProxy]:
     with _jwt_proxy(tmp_path_factory, {}) as proxy:
         yield proxy
+
+
+@pytest.fixture(scope="module")
+def custom_auth_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[CustomAuthProxy]:
+    directory: Final = tmp_path_factory.mktemp("custom-auth-session-key")
+    (directory / "session_key_custom_auth.py").write_text(CUSTOM_AUTH_DOUBLE)
+    config: Final = _config_with(directory, {"custom_auth": "session_key_custom_auth.user_api_key_auth"})
+    with (
+        gateway_from_environment() as base,
+        wire_server(_provider) as provider,
+        owned_proxy(
+            base,
+            directory,
+            {"ANTHROPIC_API_BASE": provider.url, "ANTHROPIC_API_KEY": "synthetic-anthropic-key"},
+            config=config,
+        ) as owned,
+    ):
+        yield CustomAuthProxy(owned, provider)
+
+
+@pytest.fixture(params=["jwt_proxy", "custom_auth_proxy"], ids=["jwt", "custom_auth"])
+def keyless_proxy(request: pytest.FixtureRequest) -> JwtProxy | CustomAuthProxy:
+    return request.getfixturevalue(request.param)
 
 
 @pytest.fixture(scope="module")
@@ -232,15 +281,16 @@ def _key_owners_in_team_activity(proxy: Gateway, team: str) -> dict[str, JsonVal
     )
     days: Final = activity["results"]
     assert isinstance(days, list), activity
-    return {
-        key: object_value(object_value(entry)["metadata"])["user_id"]
-        for day in days
-        for key, entry in object_value(object_value(object_value(day)["breakdown"])["api_keys"]).items()
-    }
+    keys_by_day: Final = (object_value(object_value(object_value(day)["breakdown"])["api_keys"]) for day in days)
+    entries: Final = chain.from_iterable(keys.items() for keys in keys_by_day)
+    return {key: object_value(object_value(entry)["metadata"])["user_id"] for key, entry in entries}
 
 
-def _assert_one_session_key_per_user(jwt_proxy: JwtProxy) -> None:
-    proxy: Final = jwt_proxy.gateway
+def _chat_with_a_token(proxy: JwtProxy | CustomAuthProxy) -> SendChat:
+    return lambda model, team, user: _chat(proxy.gateway, model, proxy.token(team, user))
+
+
+def _assert_one_session_key_per_user(proxy: Gateway, send: SendChat) -> None:
     with proxy.scenario() as scenario:
         model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
         failing_model: Final = scenario.model(api_base=UNREACHABLE_BASE, cooldown_time=0)
@@ -253,9 +303,9 @@ def _assert_one_session_key_per_user(jwt_proxy: JwtProxy) -> None:
         alice_key: Final = f"jwt-session-{alice}"
         bob_key: Final = f"jwt-session-{bob}"
 
-        assert _chat(proxy, model, jwt_proxy.token(team, alice)).status_code == 200
-        assert _chat(proxy, model, jwt_proxy.token(team, bob)).status_code == 200
-        failed: Final = _chat(proxy, failing_model, jwt_proxy.token(team, alice))
+        assert send(model, team, alice).status_code == 200
+        assert send(model, team, bob).status_code == 200
+        failed: Final = send(failing_model, team, alice)
         assert failed.status_code >= 500, failed.text
 
         logged: Final = eventually(
@@ -313,14 +363,44 @@ def _assert_one_session_key_per_user(jwt_proxy: JwtProxy) -> None:
         assert spent == (pytest.approx(charged), pytest.approx(sum(charged.values())))
 
 
-def test_jwt_requests_are_logged_under_one_session_key_per_user(jwt_proxy: JwtProxy) -> None:
-    _assert_one_session_key_per_user(jwt_proxy)
+def test_requests_without_a_key_are_logged_under_one_session_key_per_user(
+    keyless_proxy: JwtProxy | CustomAuthProxy,
+) -> None:
+    _assert_one_session_key_per_user(keyless_proxy.gateway, _chat_with_a_token(keyless_proxy))
+
+
+def test_trusted_header_logins_are_logged_under_one_session_key_per_user(tmp_path: Path) -> None:
+    config: Final = _config_with(
+        tmp_path,
+        {
+            "enable_oauth2_proxy_auth": True,
+            "trusted_proxy_ranges": ["127.0.0.1/32"],
+            "oauth2_config_mappings": {"user_id": "x-auth-user", "team_id": "x-auth-team"},
+        },
+    )
+    with gateway_from_environment() as admin, owned_proxy(admin, tmp_path, {}, config=config) as header_proxy:
+
+        def send(model: str, team: str, user: str) -> httpx.Response:
+            identity: Final = {"x-auth-user": user, "x-auth-team": team}
+            _ = eventually(
+                lambda: header_proxy.request("GET", "/v1/models", headers=identity),
+                lambda listed: listed.status_code == 200 and model in listed.text,
+                seconds=70,
+            )
+            return header_proxy.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": model, "messages": [{"role": "user", "content": f"trusted header {uuid.uuid4().hex}"}]},
+                headers=identity,
+            )
+
+        _assert_one_session_key_per_user(admin, send)
 
 
 def test_jwt_requests_are_logged_under_one_session_key_per_user_by_the_legacy_spend_writer(
     legacy_writer_jwt_proxy: JwtProxy,
 ) -> None:
-    _assert_one_session_key_per_user(legacy_writer_jwt_proxy)
+    _assert_one_session_key_per_user(legacy_writer_jwt_proxy.gateway, _chat_with_a_token(legacy_writer_jwt_proxy))
 
 
 def _entrypoint_request(entrypoint: str, model: str) -> tuple[str, dict[str, JsonValue]]:
@@ -343,10 +423,12 @@ def _entrypoint_request(entrypoint: str, model: str) -> tuple[str, dict[str, Jso
 @pytest.mark.parametrize(
     "entrypoint", ["chat_stream", "messages", "responses", "embeddings", "queue", "anthropic_pass_through"]
 )
-def test_each_entrypoint_logs_a_jwt_users_request_under_their_session_key(jwt_proxy: JwtProxy, entrypoint: str) -> None:
-    proxy: Final = jwt_proxy.gateway
+def test_each_entrypoint_logs_a_request_without_a_key_under_the_users_session_key(
+    keyless_proxy: JwtProxy | CustomAuthProxy, entrypoint: str
+) -> None:
+    proxy: Final = keyless_proxy.gateway
     with proxy.scenario() as scenario:
-        model: Final = scenario.model(api_base=f"{jwt_proxy.provider.url}/v1")
+        model: Final = scenario.model(api_base=f"{keyless_proxy.provider.url}/v1")
         user: Final = scenario.user(
             user_role="proxy_admin" if entrypoint in ADMIN_ONLY_ENTRYPOINTS else "internal_user"
         )
@@ -355,14 +437,16 @@ def test_each_entrypoint_logs_a_jwt_users_request_under_their_session_key(jwt_pr
         )
         path, body = _entrypoint_request(entrypoint, model)
 
-        response: Final = proxy.request("POST", path, body, key=jwt_proxy.token(team, user))
+        response: Final = proxy.request("POST", path, body, key=keyless_proxy.token(team, user))
 
         assert response.status_code == 200, response.text
         assert _logged_callers(proxy, team) == [{"user": user, "api_key": f"jwt-session-{user}"}]
 
 
-def test_a_jwt_users_mcp_tool_call_is_logged_under_their_session_key(jwt_proxy: JwtProxy) -> None:
-    proxy: Final = jwt_proxy.gateway
+def test_an_mcp_tool_call_without_a_key_is_logged_under_the_users_session_key(
+    keyless_proxy: JwtProxy | CustomAuthProxy,
+) -> None:
+    proxy: Final = keyless_proxy.gateway
     with mcp_peer() as peer, proxy.scenario() as scenario:
         alias: Final = f"jwtsession{uuid.uuid4().hex[:8]}"
         server: Final = register_mcp(scenario, peer, alias, auth_type="none")
@@ -375,7 +459,7 @@ def test_a_jwt_users_mcp_tool_call_is_logged_under_their_session_key(jwt_proxy: 
             "POST",
             "/mcp-rest/tools/call",
             {"server_id": server, "name": f"{alias}-add", "arguments": {"a": 2, "b": 3}},
-            key=jwt_proxy.token(team, user),
+            key=keyless_proxy.token(team, user),
         )
 
         assert called.status_code == 200, called.text
@@ -427,3 +511,20 @@ def test_callers_that_are_not_a_jwt_user_keep_their_logged_key(
         assert _logged_key(proxy, _chat(proxy, model, jwt_proxy.token(team))) == ""
         assert _logged_key(proxy, _chat(proxy, model, virtual_key)) == sha256(virtual_key.encode()).hexdigest()
         assert _logged_key(proxy, _chat(proxy, model, cli_session)) == f"cli-session-{user}"
+
+
+def test_custom_auth_callers_with_their_own_key_or_no_user_keep_their_logged_key(
+    custom_auth_proxy: CustomAuthProxy,
+) -> None:
+    proxy: Final = custom_auth_proxy.gateway
+    with proxy.scenario() as scenario:
+        model: Final = scenario.model()
+        user: Final = scenario.user(user_role="internal_user")
+        team: Final = scenario.team(models=[model], members_with_roles=[{"role": "user", "user_id": user}])
+        own_key: Final = f"partner-{uuid.uuid4().hex}"
+
+        with_a_key: Final = _logged_key(proxy, _chat(proxy, model, custom_auth_proxy.token(team, user, own_key)))
+        without_a_user: Final = _logged_key(proxy, _chat(proxy, model, custom_auth_proxy.token(team)))
+
+        assert with_a_key == sha256(own_key.encode()).hexdigest()
+        assert without_a_user == ""
