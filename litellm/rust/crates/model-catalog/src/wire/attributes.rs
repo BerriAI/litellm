@@ -351,7 +351,6 @@ provider_config! {
     BedrockProviderCostMapConfig {
         converse_reasoning_signer: String,
         converse_supports_strict_tools: bool,
-        converse_supports_tool_result_status: bool,
         cost_per_second: UnitPrice,
         guardrail_cost_per_unit: BTreeMap<String, UnitPrice>,
         invoke_takes_openai_chat_body: bool,
@@ -692,8 +691,6 @@ mod tests {
     #[case::anthropic_provider_config_model_key("anthropic_provider_config", json!({"supports_vision": true}), false)]
     #[case::bedrock_provider_config("bedrock_provider_config", json!({"converse_reasoning_signer": "oai", "output_config_effort_ceiling": "high", "supports_tool_cache_point": true, "token_count_model": {"model": "claude-x"}, "token_count_tokenizer": "kimi_k3", "use_openai_responses_path": true}), true)]
     #[case::bedrock_provider_config_empty("bedrock_provider_config", json!({}), true)]
-    #[case::bedrock_provider_config_tool_result_status("bedrock_provider_config", json!({"converse_supports_tool_result_status": false}), true)]
-    #[case::bedrock_provider_config_tool_result_status_not_a_flag("bedrock_provider_config", json!({"converse_supports_tool_result_status": "yes"}), false)]
     #[case::bedrock_provider_config_unknown_effort("bedrock_provider_config", json!({"output_config_effort_ceiling": "highest"}), false)]
     #[case::bedrock_provider_config_unknown_tokenizer("bedrock_provider_config", json!({"token_count_tokenizer": "other"}), false)]
     #[case::bedrock_provider_config_count_model_without_a_model("bedrock_provider_config", json!({"token_count_model": {"region": "us-east-1"}}), false)]
