@@ -4611,6 +4611,32 @@ def test_anthropic_streaming_invalid_key_maps_to_authentication_error() -> None:
     assert route.calls.last.request.headers["x-api-key"] == "bad-anthropic-key"
 
 
+@pytest.mark.parametrize(
+    ("error_type", "expected_type", "expected_status"),
+    [
+        ("rate_limit_error", litellm.RateLimitError, 429),
+        ("billing_error", litellm.PaymentRequiredError, 402),
+        ("conflict_error", litellm.BadRequestError, 409),
+        ("request_too_large", litellm.BadRequestError, 400),
+        ("api_error", litellm.InternalServerError, 500),
+        ("never_seen_error", litellm.InternalServerError, 500),
+    ],
+)
+def test_stream_error_frame_raises_the_exception_its_http_answer_would(
+    error_type: str, expected_type: type[Exception], expected_status: int
+) -> None:
+    iterator: Final = ModelResponseIterator(None, sync_stream=True)
+    iterator.served_model = "claude-sonnet-4-5"
+
+    with pytest.raises(expected_type) as exc_info:
+        iterator.chunk_parser(
+            chunk={"type": "error", "error": {"type": error_type, "message": f"{error_type} from upstream"}}
+        )
+
+    assert getattr(exc_info.value, "status_code", None) == expected_status
+    assert f"{error_type} from upstream" in str(exc_info.value)
+
+
 def _message_stream_events(stop_reason: str, stop_details: dict | None) -> tuple[dict, ...]:
     return (
         {
