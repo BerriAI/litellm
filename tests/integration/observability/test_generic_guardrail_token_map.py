@@ -51,6 +51,7 @@ JSON_MODEL: Final = "token-map-json"
 PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
 SLOW_READER: Final = "reads-a-slow-stream"
 THINK_FIRST: Final = "Think first."
+CITATIONS: Final[list[JsonValue]] = ["https://crm.example"]
 BEFORE_AND_AFTER: Final = ("pre_call", "post_call")
 REWRITES_STREAMS: Final[Mapping[str, JsonValue]] = MappingProxyType({"streaming_transform_mode": "incremental_diff"})
 RESTORES_AND_REWRITES_STREAMS: Final[Mapping[str, JsonValue]] = MappingProxyType(
@@ -148,8 +149,9 @@ def _pii_service(request: Request) -> Reply:
     )
 
 
-def _chat_frame(identity: str, choice: Mapping[str, JsonValue]) -> bytes:
-    frame: Final = {"id": identity, "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [choice]}
+def _chat_frame(identity: str, choice: Mapping[str, JsonValue], **besides: JsonValue) -> bytes:
+    kind: Final = "chat.completion.chunk"
+    frame: Final = {"id": identity, "object": kind, "created": 1, "model": "m", "choices": [choice], **besides}
     return b"data: " + json.dumps(frame).encode() + b"\n\n"
 
 
@@ -162,7 +164,7 @@ class ToolCall:
     next_on_the_same_index: "ToolCall | None" = None
 
 
-def _tool_call_frames(identity: str, call: ToolCall) -> tuple[bytes, ...]:
+def _tool_call_frames(identity: str, call: ToolCall, **besides: JsonValue) -> tuple[bytes, ...]:
     opening: Final[JsonValue] = {
         "index": 0,
         "id": call.identity,
@@ -174,7 +176,7 @@ def _tool_call_frames(identity: str, call: ToolCall) -> tuple[bytes, ...]:
         *({"arguments": piece} for piece in _pieces(call.arguments or "", 5)),
     )
     return (
-        _chat_frame(identity, {"index": 0, "delta": {"tool_calls": [opening]}}),
+        _chat_frame(identity, {"index": 0, "delta": {"tool_calls": [opening]}}, **besides),
         *(
             _chat_frame(identity, {"index": 0, "delta": {"tool_calls": [{"index": 0, "function": function}]}})
             for function in later
@@ -192,21 +194,23 @@ def _complete_tool_calls(call: ToolCall | None) -> tuple[dict[str, JsonValue], .
 
 
 def _streamed(identity: str, text: str, call: ToolCall | None, reasoning: str, pause: float) -> Reply:
+    besides: Final[dict[str, JsonValue]] = {"citations": CITATIONS} if reasoning else {}
+    opening: Final = _chat_frame(identity, {"index": 0, "delta": {"role": "assistant", "content": ""}})
     thoughts: Final = tuple(
-        _chat_frame(identity, {"index": 0, "delta": {"role": "assistant", "reasoning_content": piece}})
-        for piece in _pieces(reasoning, 4)
+        _chat_frame(identity, {"index": 0, "delta": {"reasoning_content": piece}}) for piece in _pieces(reasoning, 4)
     )
+    role: Final[dict[str, JsonValue]] = {} if reasoning else {"role": "assistant"}
     texts: Final = tuple(
-        _chat_frame(identity, {"index": 0, "delta": {"role": "assistant", "content": piece}})
+        _chat_frame(identity, {"index": 0, "delta": {**role, "content": piece}}, **besides)
         for piece in _pieces(text, 4)
     )
-    tool_call: Final = () if call is None else _tool_call_frames(identity, call)
+    tool_call: Final = () if call is None else _tool_call_frames(identity, call, **besides)
     finish: Final = _chat_frame(
         identity, {"index": 0, "delta": {}, "finish_reason": "stop" if call is None else "tool_calls"}
     )
     return Reply(
         content_type="text/event-stream",
-        chunks=(*thoughts, *texts, *tool_call, finish, b"data: [DONE]\n\n"),
+        chunks=(*((opening, *thoughts) if reasoning else ()), *texts, *tool_call, finish, b"data: [DONE]\n\n"),
         pause_between_chunks=pause,
     )
 
@@ -840,13 +844,15 @@ def test_a_failed_request_logs_the_placeholder_and_never_the_real_value(rig: Rig
 
 
 @pytest.mark.parametrize("tools", [None, TOOLS], ids=["text", "tool_call"])
-def test_turning_the_token_map_on_keeps_the_reasoning_of_a_stream(rig: Rig, tools: list[JsonValue] | None) -> None:
+def test_turning_the_token_map_on_keeps_the_rest_of_a_stream(rig: Rig, tools: list[JsonValue] | None) -> None:
     offered: Final[dict[str, JsonValue]] = {} if tools is None else {"tools": tools}
 
     served: Final = _chat(rig, _marker(), f"{THINK_FIRST} Email {EMAIL}", [TOKEN_MAP], stream=True, **offered)
 
-    deltas: Final = tuple(part for _, part in _choices(_payloads(served.raw, True), "delta"))
+    payloads: Final = _payloads(served.raw, True)
+    deltas: Final = tuple(part for _, part in _choices(payloads, "delta"))
     assert served.text == f"Writing to {EMAIL}." and "<EMAIL" not in served.arguments, served.raw
+    assert CITATIONS in [payload.get("citations") for payload in payloads], served.raw
     reasoning: Final = "".join(str(delta.get("reasoning_content") or "") for delta in deltas)
     assert reasoning == f"They are {[EMAIL_PLACEHOLDER]}", served.raw
     assert [delta["role"] for delta in deltas if delta.get("role")] == ["assistant"], served.raw

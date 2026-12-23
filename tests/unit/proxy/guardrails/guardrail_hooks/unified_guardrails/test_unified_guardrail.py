@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_fo
 from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
+from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
 from litellm.llms import discover_guardrail_translation_mappings, load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.base_llm.guardrail_translation.utils import (
@@ -80,6 +81,7 @@ from litellm.types.utils import (
     ModelResponseStream,
     StandardLoggingGuardrailInformation,
     StreamingChoices,
+    Usage,
 )
 
 if TYPE_CHECKING:
@@ -4121,34 +4123,62 @@ class TestTokenMapReplies:
     ) -> None:
         _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
         thinking: Final = {"type": "thinking", "thinking": f"They are {PLACEHOLDER}", "signature": "signed"}
-        citation: Final = {"type": "url_citation", "url_citation": {"url": "https://crm.example", "title": "CRM"}}
-        reasoning: Final = _delta_chunk(role="assistant", content="", reasoning_content=f"They are {PLACEHOLDER}")
-        answer: Final = (
-            (_delta_chunk(content="Hi <EMAIL"), _delta_chunk(content="_k7f>", annotations=[citation]))
+        annotation: Final = {"type": "url_citation", "url_citation": {"url": "https://crm.example", "title": "CRM"}}
+        call: Final = {"index": 0, "id": "a", "type": "function"}
+        first, second, third = (
+            ({"content": "Hi <EMAIL"}, {"content": "_k7f>"}, {"content": "!"})
             if answers_with == "text"
             else (
-                _tool_call_chunk(0, call_id="a", name="send_email", arguments='{"to": "<EMAIL'),
-                _delta_chunk(
-                    tool_calls=[{"index": 0, "function": {"arguments": '_k7f>"}'}}], annotations=[citation]
-                ),
+                {"tool_calls": [{**call, "function": {"name": "send_email", "arguments": '{"to": "<EMAIL'}}]},
+                {"tool_calls": [{"index": 0, "function": {"arguments": '_k7f>"'}}]},
+                {"tool_calls": [{"index": 0, "function": {"arguments": "}"}}]},
             )
         )
-
-        ending: Final = _delta_chunk("stop").model_copy(update={"citations": ["https://crm.example"]})
+        filtered: Final = {"hate": {"filtered": False, "severity": "safe"}}
+        usage: Final = Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8)
 
         out: Final = await _served_stream(
-            request, [reasoning, _delta_chunk(thinking_blocks=[thinking]), *answer, ending]
+            request,
+            [
+                _delta_chunk(role="assistant", content="").model_copy(update={"prompt_token_ids": [1, 2]}),
+                _delta_chunk(reasoning_content=f"They are {PLACEHOLDER}"),
+                _delta_chunk(thinking_blocks=[thinking]),
+                _delta_chunk(**first, reasoning_content=", so write"),
+                _delta_chunk(reasoning_content=" to them"),
+                _delta_chunk(**second, annotations=[annotation]),
+                _delta_chunk(**third).model_copy(update={"citations": ["https://crm.example"]}),
+                ModelResponseStream(
+                    choices=[
+                        StreamingChoices(
+                            index=0,
+                            delta=Delta(),
+                            finish_reason="stop",
+                            logprobs={"content": [{"token": "!", "logprob": -0.1}]},
+                            content_filter_results=filtered,
+                        )
+                    ]
+                ),
+                ModelResponseStream(choices=[], usage=usage).model_copy(update={"metrics": {"ttft": 1}}),
+            ],
         )
 
-        deltas: Final = tuple(item.choices[0].delta for item in out)
-        assert deltas[0].reasoning_content == f"They are {PLACEHOLDER}"
-        assert deltas[1].thinking_blocks == [thinking]
+        choices: Final = tuple(itertools.chain.from_iterable(item.choices for item in out))
+        deltas: Final = tuple(choice.delta for choice in choices)
+        reasoning: Final = "".join(getattr(delta, "reasoning_content", None) or "" for delta in deltas)
+        assert reasoning == f"They are {PLACEHOLDER}, so write to them"
+        assert [blocks for delta in deltas if (blocks := getattr(delta, "thinking_blocks", None))] == [[thinking]]
         assert [delta.role for delta in deltas if delta.role] == ["assistant"] and deltas[0].role
-        assert [getattr(delta, "annotations", None) for delta in deltas].count([citation]) == 1
-        assert [item.get("citations") for item in out].count(["https://crm.example"]) == 1
-        assert "".join(map(_delta_text, out)) == (f"Hi {EMAIL}" if answers_with == "text" else "")
+        assert [getattr(delta, "annotations", None) for delta in deltas].count([annotation]) == 1
+        citing: Final = tuple(item for item in out if item.get("citations"))
+        assert [item.get("citations") for item in citing] == [["https://crm.example"]]
+        assert not is_injected_stream_usage_artifact(citing[0])
+        assert [choice.get("content_filter_results") for choice in choices].count(filtered) == 1
+        assert "".join(map(_delta_text, out)) == (f"Hi {EMAIL}!" if answers_with == "text" else "")
         assert _streamed_tool_call_arguments(out) == ("" if answers_with == "text" else f'{{"to": "{EMAIL}"}}')
-        assert [item.choices[0].finish_reason for item in out if item.choices[0].finish_reason] == ["stop"]
+        assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["stop"]
+        assert [item for item in out if item.get("usage")] == [out[-1]]
+        assert [item.get("prompt_token_ids") for item in out].count([1, 2]) == 1
+        assert not any(choice.logprobs for choice in choices)
 
     @pytest.mark.asyncio
     async def test_a_reply_that_streams_although_the_request_did_not_ask_for_it_is_still_restored(self) -> None:
@@ -4180,7 +4210,9 @@ class TestTokenMapReplies:
         out: Final = await _served_stream(
             request,
             [
-                _delta_chunk(role="assistant", reasoning_content="Only the first one thinks"),
+                _delta_chunk(role="assistant", reasoning_content="The first one"),
+                ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(reasoning_content="The second"))]),
+                _delta_chunk(reasoning_content=" thinks again"),
                 _stream_chunk(f"first {PLACEHOLDER}", index=0),
                 _stream_chunk(f"second {PLACEHOLDER}", index=1),
                 _stream_chunk("", finish_reason="stop", index=0),

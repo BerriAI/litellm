@@ -194,48 +194,54 @@ _FIELDS_OF_ANY_CHUNK: Final = frozenset(
 )
 
 
-def _delta_without_text(delta: object) -> Delta:
-    return delta.model_copy(update={"content": None, "refusal": None}) if isinstance(delta, Delta) else Delta()
-
-
 def _with_tool_calls_of(held: ModelResponseStream, rewritten: object) -> ModelResponseStream:
     choices: Final = [
-        choice.model_copy(update={"delta": _delta_without_text(getattr(after, "delta", None))})
+        choice.model_copy(
+            update={"delta": Delta(content=None, tool_calls=getattr(getattr(after, "delta", None), "tool_calls", None))}
+        )
         for choice, after in zip(held.choices, _chunk_choices(rewritten), strict=True)
     ]
     return held.model_copy(update={"choices": choices})
 
 
-def _without_text(item: object) -> ModelResponseStream | None:
-    """What a chunk says besides its text, such as reasoning or citations, which leaves as the provider sent it."""
+def _delta_besides_answer(delta: Delta) -> Delta:
+    rest: Final = delta.model_copy(update={"role": None, "content": None, "refusal": None, "tool_calls": None})
+    # The empty text keeps the proxy from dropping a chunk that holds only citations as a usage chunk
+    return rest if any(rest.model_dump().values()) else Delta(content="")
+
+
+def _besides_answer(item: object) -> ModelResponseStream | None:
+    """What a chunk says besides its text and tool calls, such as reasoning, which leaves as the provider sent it."""
     if not isinstance(item, ModelResponseStream):
         return None
     choices: Final = [
-        choice.model_copy(update={"delta": _delta_without_text(choice.delta), "finish_reason": None, "logprobs": None})
+        choice.model_copy(
+            update={"delta": _delta_besides_answer(choice.delta), "finish_reason": None, "logprobs": None}
+        )
         for choice in item.choices
     ]
     said: Final = (
         item.model_dump(exclude=_FIELDS_OF_ANY_CHUNK),
-        *(choice.delta.model_dump(exclude={"role"}) for choice in choices),
+        *(choice.model_dump(exclude={"index", "delta"}) for choice in choices),
+        *(choice.delta.model_dump() for choice in choices),
     )
     return item.model_copy(update={"choices": choices}) if any(any(fields.values()) for fields in said) else None
 
 
-def _choices_with_a_role(item: object) -> frozenset[int]:
-    choices: Final = (choice for choice in _chunk_choices(item) if isinstance(choice, StreamingChoices))
-    return frozenset(choice.index for choice in choices if getattr(choice.delta, "role", None))
+def _choice_indexes(item: object) -> frozenset[int]:
+    return frozenset(choice.index for choice in _chunk_choices(item) if isinstance(choice, StreamingChoices))
 
 
-def _without_roles_of(item: object, choices: frozenset[int]) -> object:
-    if not isinstance(item, ModelResponseStream) or not choices:
+def _naming_the_role_once(item: object, started: frozenset[int]) -> object:
+    if not isinstance(item, ModelResponseStream):
         return item
-    named_once: Final = [
-        choice.model_copy(update={"delta": choice.delta.model_copy(update={"role": None})})
-        if choice.index in choices
-        else choice
+    choices: Final = [
+        choice.model_copy(
+            update={"delta": choice.delta.model_copy(update={"role": None if choice.index in started else "assistant"})}
+        )
         for choice in item.choices
     ]
-    return item.model_copy(update={"choices": named_once})
+    return item.model_copy(update={"choices": choices})
 
 
 def _function_tool_call_fragments(
@@ -590,14 +596,13 @@ class UnifiedLLMGuardrails(CustomLogger):
             mappings=load_guardrail_translation_mappings(),
             rewrites_tool_calls=True,
         )
-        with_a_role: frozenset[int] = frozenset()  # rebind-ok: a client joins the deltas, so each choice names it once
+        started: frozenset[int] = frozenset()  # rebind-ok: a client joins the deltas, so a choice names its role once
         try:
             async with contextlib.aclosing(restored_items):
                 async for item in restored_items:
                     if not cut_short_by or self._chunk_carries_text(item) or self._chunk_has_refusal(item):
-                        named = _choices_with_a_role(item)
-                        yield _without_roles_of(item, with_a_role & named)
-                        with_a_role |= named
+                        yield _naming_the_role_once(item, started)
+                        started |= _choice_indexes(item)
             for ending in cut_short_by:
                 if isinstance(ending, Exception):
                     raise ending
@@ -1092,6 +1097,12 @@ class UnifiedLLMGuardrails(CustomLogger):
 
         try:
             async for item in response:
+                passes_on = rewrites_tool_calls and not self._is_trailing_metadata_chunk(item)
+                besides_answer = _besides_answer(item) if passes_on else None
+                if besides_answer is not None:
+                    responses_yielded.append(besides_answer)
+                    yield besides_answer
+
                 # v1 transforms only text. A chunk carrying tool_calls is passed
                 # through raw so function-calling turns are not dropped, but ONLY
                 # its tool-call fields are forwarded: content is stripped so any
@@ -1140,11 +1151,6 @@ class UnifiedLLMGuardrails(CustomLogger):
                 chunk_counter += 1
                 responses_so_far.append(item)
                 last_chunk = item
-                untransformed = _without_text(item) if rewrites_tool_calls else None
-                if untransformed is not None:
-                    passed_on = _with_stream_prompt_fields(untransformed, responses_so_far, responses_yielded)
-                    responses_yielded.append(passed_on)
-                    yield passed_on
                 self._record_finish_reasons(item, finish_reason_per_choice)
                 saw_text_content = saw_text_content or self._chunk_carries_text(item)
                 # Skip the sampled round for a terminal chunk: the end-of-stream
