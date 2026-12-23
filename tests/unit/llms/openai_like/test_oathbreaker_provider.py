@@ -268,3 +268,38 @@ async def test_an_anthropic_messages_request_goes_to_oathbreaker_messages_with_s
     assert body["model"] == model
     assert body["stop_sequences"] == ["END"]
     assert response["content"][0]["text"] == "pong"
+
+
+@pytest.mark.parametrize("effort", ["low", "high", "max"])
+@pytest.mark.asyncio
+async def test_claude_code_style_adaptive_thinking_reaches_oathbreaker_messages_unchanged(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, effort: str
+) -> None:
+    monkeypatch.setenv("OATHBREAKER_API_KEY", "fake-environment-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    model: Final = "oathbreaker-qwen4-35b-a3b"
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://oathbreaker.ai/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_oathbreaker",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [{"type": "text", "text": "pong"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        )
+        await litellm.anthropic.messages.acreate(
+            model=f"oathbreaker/{model}",
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=4096,
+            thinking={"type": "adaptive", "display": "omitted"},
+            output_config={"effort": effort},
+        )
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["thinking"] == {"type": "adaptive", "display": "omitted"}
+    assert body["output_config"] == {"effort": effort}
