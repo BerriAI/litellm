@@ -1963,6 +1963,7 @@ class LiteLLMCompletionResponsesConfig:
         tool_names: SentToolNames | None = None,
         route_fills_empty_user_turns: Callable[[], bool] | None = None,
         keep_tool_references: bool = False,
+        use_tool_call_cache: bool = True,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2004,6 +2005,12 @@ class LiteLLMCompletionResponsesConfig:
         that builds an Anthropic request: a Claude ``tool_search_call`` and its
         ``tool_search_output`` then go back as the search Claude ran. Everyone
         else drops both items.
+
+        ``use_tool_call_cache`` off keeps a tool output from gaining the
+        assistant tool call this process cached for it. Guardrail write-back
+        turns it off to convert one output alone when an earlier input item
+        already carries that call, so the output reads as it does in the whole
+        request.
         """
         messages: list[
             AllMessageValues
@@ -2044,6 +2051,7 @@ class LiteLLMCompletionResponsesConfig:
             member_chat_names=names.member_chat_names,
             member_name=member_name,
             keep_tool_references=keep_tool_references,
+            use_tool_call_cache=use_tool_call_cache,
         )
         try:
             converted: Final = (
@@ -2282,6 +2290,7 @@ class LiteLLMCompletionResponsesConfig:
         member_chat_names: Mapping[str, str] = MappingProxyType({}),
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
+        use_tool_call_cache: bool = True,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2316,6 +2325,7 @@ class LiteLLMCompletionResponsesConfig:
                         member_chat_names=member_chat_names,
                         member_name=member_name,
                         keep_tool_references=keep_tool_references,
+                        use_tool_call_cache=use_tool_call_cache,
                     )
                 )
 
@@ -2985,6 +2995,7 @@ class LiteLLMCompletionResponsesConfig:
         member_chat_names: Mapping[str, str] = MappingProxyType({}),
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
+        use_tool_call_cache: bool = True,
         late_hosted_tool_results: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
@@ -3042,7 +3053,9 @@ class LiteLLMCompletionResponsesConfig:
             # handle executed tool call results
             return (
                 LiteLLMCompletionResponsesConfig._transform_responses_api_tool_call_output_to_chat_completion_message(
-                    tool_call_output=input_item, keep_tool_references=keep_tool_references
+                    tool_call_output=input_item,
+                    keep_tool_references=keep_tool_references,
+                    use_tool_call_cache=use_tool_call_cache,
                 )
             )
         elif LiteLLMCompletionResponsesConfig._is_input_item_function_call(input_item):
@@ -3252,7 +3265,7 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _transform_responses_api_tool_call_output_to_chat_completion_message(
-        tool_call_output: Mapping[str, object], *, keep_tool_references: bool = False
+        tool_call_output: Mapping[str, object], *, keep_tool_references: bool = False, use_tool_call_cache: bool = True
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
         ChatCompletionToolMessage is used to indicate the output from a tool call
@@ -3270,7 +3283,7 @@ class LiteLLMCompletionResponsesConfig:
                 role="tool", content=tool_content, tool_call_id=call_id, cache_control=output_cache_control
             )
         )
-        if not call_id:
+        if not call_id or not use_tool_call_cache:
             return [tool_output_message]
 
         _tool_use_definition: Final = TOOL_CALLS_CACHE.get_cache(key=sent_call_id)

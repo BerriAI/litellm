@@ -82,10 +82,12 @@ from litellm.constants import (
     MAX_RETRY_DELAY,
     MAX_TOKEN_TRIMMING_ATTEMPTS,
     MINIMUM_PROMPT_CACHE_TOKEN_COUNT_OVERRIDE,
+    MODEL_INFO_CACHE_SIZE,
     NON_INFERENCE_CALL_TYPES,
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
+    RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
@@ -8809,8 +8811,7 @@ def sent_bearer_credential(headers: object, api_key: object) -> str | None:
     return token.strip() or None if scheme.lower() == "bearer" else None
 
 
-@VersionCached
-def _cached_get_model_info(
+def _uncached_get_model_info(
     model: str,
     custom_llm_provider: str | None = None,
     api_base: str | None = None,
@@ -8819,8 +8820,15 @@ def _cached_get_model_info(
     return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key)
 
 
-@VersionCached
-def get_catalog_model_info(model: str, custom_llm_provider: str | None = None) -> ModelInfo | FailedLookup[ModelInfo]:
+_cached_get_model_info: Final = VersionCached(_uncached_get_model_info, maxsize=MODEL_INFO_CACHE_SIZE)
+
+
+_cached_server_model_info: Final = VersionCached(_build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
+
+
+def _uncached_get_catalog_model_info(
+    model: str, custom_llm_provider: str | None = None
+) -> ModelInfo | FailedLookup[ModelInfo]:
     """``get_model_info`` read from the cost map alone, never asking a provider's server about the model."""
     from litellm.cost.shared.batch_rates import with_batch_rates
 
@@ -8828,14 +8836,21 @@ def get_catalog_model_info(model: str, custom_llm_provider: str | None = None) -
     return FailedLookup(with_batch_rates(built.value)) if isinstance(built, FailedLookup) else with_batch_rates(built)
 
 
-@VersionCached
-def _cached_model_info_with_batch_rates(
+get_catalog_model_info: Final = VersionCached(_uncached_get_catalog_model_info, maxsize=MODEL_INFO_CACHE_SIZE)
+
+
+def _uncached_model_info_with_batch_rates(
     model: str, custom_llm_provider: str | None = None, api_base: str | None = None
 ) -> ModelInfo | FailedLookup[ModelInfo]:
     from litellm.cost.shared.batch_rates import with_batch_rates
 
     built: Final = _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base)
     return FailedLookup(with_batch_rates(built.value)) if isinstance(built, FailedLookup) else with_batch_rates(built)
+
+
+_cached_model_info_with_batch_rates: Final = VersionCached(
+    _uncached_model_info_with_batch_rates, maxsize=MODEL_INFO_CACHE_SIZE
+)
 
 
 def get_model_info(
@@ -8935,11 +8950,12 @@ def get_model_info_for_call(
 ) -> ModelInfo:
     if not looks_up_model_info_at_runtime(model, custom_llm_provider):
         return _cached_get_model_info(model, custom_llm_provider)
-    return _cached_get_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
+    return _cached_server_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
 
 
 def _clear_model_info_caches() -> None:
     _cached_get_model_info.cache_clear()
+    _cached_server_model_info.cache_clear()
     _cached_model_info_with_batch_rates.cache_clear()
 
 
